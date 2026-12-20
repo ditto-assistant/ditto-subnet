@@ -147,13 +147,25 @@ def docpointer_matcher(names: list[str]) -> str:
     )
 
 
-def caddyfile(hostname: str, api_key: str, docpointer_models: list[str]) -> str:
+def caddyfile(
+    hostname: str,
+    api_key: str,
+    docpointer_models: list[str],
+    *,
+    enable_tools_head_v1: bool = True,
+) -> str:
     """Render the edge config: TLS on 443 only, bearer first, exact routes."""
     if not HOSTNAME_RE.fullmatch(hostname):
         raise PrepareError("config hostname is not a lowercase DNS name")
     if not API_KEY_RE.fullmatch(api_key):
         raise PrepareError("api key is not 32-256 characters of [A-Za-z0-9._~-]")
     body_match = docpointer_matcher(docpointer_models)
+    upstreams = dict(UPSTREAMS)
+    if not enable_tools_head_v1:
+        # When the retired v1 embed container is disabled, Tools Head v2 lives
+        # inside docpointer_server, so both /v1/embeddings and /health/embeddings
+        # target docpointer:8000.
+        upstreams["embeddings"] = UPSTREAMS["docpointer"]
     proxy = (
         "\t\treverse_proxy {upstream} {{\n"
         "\t\t\thealth_uri /health\n"
@@ -176,7 +188,7 @@ def caddyfile(hostname: str, api_key: str, docpointer_models: list[str]) -> str:
         "\t@docpointer {\n\t\tmethod POST\n\t\tpath /v1/embeddings\n"
         + body_match
         + "\t}\n\thandle @docpointer {\n"
-        + proxy.format(upstream=UPSTREAMS["docpointer"], timeout="60s")
+        + proxy.format(upstream=upstreams["docpointer"], timeout="60s")
         + "\t}\n\n"
     )
     for index, (method, path, name) in enumerate(ROUTES):
@@ -184,7 +196,7 @@ def caddyfile(hostname: str, api_key: str, docpointer_models: list[str]) -> str:
         routes += (
             f"\t@route{index} {{\n\t\tmethod {method}\n\t\tpath {path}\n\t}}\n"
             f"\thandle @route{index} {{\n"
-            + proxy.format(upstream=UPSTREAMS[name], timeout=timeout)
+            + proxy.format(upstream=upstreams[name], timeout=timeout)
             + "\t}\n\n"
         )
     for name in HEALTH:
@@ -192,7 +204,7 @@ def caddyfile(hostname: str, api_key: str, docpointer_models: list[str]) -> str:
             f"\t@health_{name} {{\n\t\tmethod GET\n\t\tpath /health/{name}\n\t}}\n"
             f"\thandle @health_{name} {{\n"
             "\t\trewrite * /health\n"
-            f"\t\treverse_proxy {UPSTREAMS[name]}\n"
+            f"\t\treverse_proxy {upstreams[name]}\n"
             "\t}\n\n"
         )
     return (
@@ -682,7 +694,12 @@ def main() -> int:
     (RUN_DIR / "ready").unlink(missing_ok=True)
 
     api_key = _secret(client, config["api_key_secret_id"], "api key").strip()
-    rendered = caddyfile(config["hostname"], api_key, config["docpointer_models"])
+    rendered = caddyfile(
+        config["hostname"],
+        api_key,
+        config["docpointer_models"],
+        enable_tools_head_v1=config.get("enable_tools_head_v1", True),
+    )
     write_private(RUN_DIR / "api-key", api_key)
     write_private(RUN_DIR / "Caddyfile", rendered)
 

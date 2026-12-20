@@ -3,15 +3,22 @@
 # session; CI roles can never read or write them.
 enable_fast_executor_secrets = true
 
-# Phase 2: the host (one g6e.xlarge, NVIDIA L40S 48 GB / 32 GiB RAM) serving
-# all four models behind Caddy: Code Mode Executor v5.1, Tools Head (t08),
-# shadow CPM packer, and DocPointer (v1 0.6B + DocPointer v2 4B + Tools Head v2
-# 0.6B). gcp-platform's fast_executor_hostname must match and point a DNS-only
-# record at output fast_executor_public_ip.
-enable_fast_executor       = true
-size                       = "gpu-l40s"
-executor_hostname          = "fast-executor.heyditto.ai"
-enable_executor            = true
-enable_docpointer_v2       = true
-docpointer_gpu_memory_gib  = 12.5
-docpointer_host_memory_gib = 4
+# Phase 2: one g6.xlarge (NVIDIA L4 24 GB / 16 GiB RAM, ~$0.80/hr) serving only
+# the latest models behind Caddy: Code Mode Executor v5.1 (2B), DocPointer v2
+# (4B) + Tools Head v2 (0.6B), and shadow CPM packer v2 (0.8B). Retired v1
+# models (DocPointer v1 0.6B base/query and Tools Head v1 t08) are off so all
+# latest models fit on the existing L4 (21.0 / 22.0 GiB VRAM) without upgrading
+# to g6e.xlarge. gcp-platform's fast_executor_hostname must match and point a
+# DNS-only record at output fast_executor_public_ip.
+enable_fast_executor            = true
+size                            = "gpu-l4"
+executor_hostname               = "fast-executor.heyditto.ai"
+enable_executor                 = true
+enable_docpointer_v1            = false
+enable_tools_head_v1            = false
+enable_docpointer_v2            = true
+executor_kv_cache_gib           = 2
+executor_gpu_memory_utilization = 0.35
+docpointer_gpu_memory_gib       = 10
+docpointer_host_memory_gib      = 3
+cpm_gpu_memory_gib              = 3

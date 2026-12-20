@@ -44,14 +44,36 @@ variable "enable_executor" {
   default     = true
 }
 
+variable "enable_docpointer_v1" {
+  description = "Serve the retired v1 doc pointer encoders (Qwen3-Embedding-0.6B base and q1-merged query). Disable when running DocPointer v2 + Tools Head v2 alongside Executor v5.1 on one L4 (gpu-l4)."
+  type        = bool
+  default     = true
+}
+
+variable "enable_tools_head_v1" {
+  description = "Run the retired v1 tools-head vLLM pooling container (ditto/qwen35-tools-head:t08-merged, about 3.1 GiB VRAM). Disable on gpu-l4 when Tools Head v2 (0.6B inside docpointer_server) replaces it."
+  type        = bool
+  default     = true
+}
+
 variable "enable_docpointer_v2" {
-  description = "Serve DocPointer v2 (symmetric 4B) and Tools Head v2 (0.6B) inside the docpointer server alongside the v1 encoders. Requires enable_executor = false on one L4 (gpu-l4), or size = gpu-l40s (48 GB L40S) to run all four servers together."
+  description = "Serve DocPointer v2 (symmetric 4B) and Tools Head v2 (0.6B) inside the docpointer server. On one L4 (gpu-l4) with enable_executor = true, disable the retired v1 models (enable_docpointer_v1 = false, enable_tools_head_v1 = false); otherwise set enable_executor = false or size = gpu-l40s."
   type        = bool
   default     = false
 
   validation {
-    condition     = !(var.enable_docpointer_v2 && var.enable_executor && var.size != "gpu-l40s")
-    error_message = "enable_docpointer_v2 with enable_executor requires size = gpu-l40s (48 GiB L40S); on gpu-l4 (22 GiB usable), set enable_executor = false."
+    condition     = var.enable_docpointer_v1 || var.enable_docpointer_v2
+    error_message = "At least one of enable_docpointer_v1 or enable_docpointer_v2 must be true."
+  }
+
+  validation {
+    condition     = var.enable_tools_head_v1 || var.enable_docpointer_v2
+    error_message = "enable_tools_head_v1 = false requires enable_docpointer_v2 = true so Tools Head v2 serves /v1/embeddings."
+  }
+
+  validation {
+    condition     = !(var.enable_docpointer_v2 && var.enable_executor && var.size != "gpu-l40s" && (var.enable_docpointer_v1 || var.enable_tools_head_v1))
+    error_message = "enable_docpointer_v2 with enable_executor on gpu-l4 requires retiring v1 models (enable_docpointer_v1 = false and enable_tools_head_v1 = false), or size = gpu-l40s (48 GiB L40S)."
   }
 }
 
@@ -513,8 +535,19 @@ locals {
     docpointer_context_gib = 0.5
     # --gpu-memory-utilization guards (user-data.sh.tftpl): vLLM starts only
     # when that fraction of the device is free.
-    executor_guard = 0.5
+    executor_guard = var.executor_gpu_memory_utilization
     embed_guard    = 0.2
+  }
+}
+
+variable "executor_gpu_memory_utilization" {
+  description = "Executor vLLM --gpu-memory-utilization start guard (fraction of GPU memory that must be free when vLLM boots). KV cache size is pinned separately by executor_kv_cache_gib; lower to 0.35 on gpu-l4 when co-hosting DocPointer v2 (10 GiB) + CPM (3 GiB)."
+  type        = number
+  default     = 0.5
+
+  validation {
+    condition     = var.executor_gpu_memory_utilization >= 0.3 && var.executor_gpu_memory_utilization <= 0.85
+    error_message = "executor_gpu_memory_utilization must be from 0.3 to 0.85."
   }
 }
 
@@ -541,13 +574,17 @@ variable "embed_kv_cache_gib" {
 }
 
 variable "docpointer_gpu_memory_gib" {
-  description = "Hard PyTorch cap for the doc pointer server (GiB): bfloat16 weights (about 1.9 GiB for v1, or 10.5 GiB with DocPointer v2 4B + Tools Head v2) plus one batch of at most 8,192 tokens. Over the cap a request gets 503, never another server's memory."
+  description = "Hard PyTorch cap for the doc pointer server (GiB): bfloat16 weights (about 1.9 GiB for v1, 8.7 GiB for v2 4B + Tools Head v2 alone, or 10.5 GiB for v1 + v2 together) plus one batch of at most 8,192 tokens. Over the cap a request gets 503, never another server's memory."
   type        = number
   default     = 2.5
 
   validation {
-    condition     = var.docpointer_gpu_memory_gib >= 2 && var.docpointer_gpu_memory_gib <= (var.enable_executor && var.size != "gpu-l40s" ? 6 : 14)
-    error_message = "docpointer_gpu_memory_gib must be from 2 to 6 when enable_executor is true on gpu-l4 (or up to 14 when enable_executor is false or size is gpu-l40s)."
+    condition = var.docpointer_gpu_memory_gib >= 2 && var.docpointer_gpu_memory_gib <= (
+      var.enable_executor && var.size != "gpu-l40s" ? (
+        !var.enable_docpointer_v1 && !var.enable_tools_head_v1 ? 10 : 6
+      ) : 14
+    )
+    error_message = "docpointer_gpu_memory_gib must be from 2 to 6 with v1 + executor on gpu-l4, up to 10 with v2-only + executor on gpu-l4, or up to 14 when enable_executor is false or size is gpu-l40s."
   }
 }
 
@@ -564,31 +601,32 @@ variable "cpm_gpu_memory_gib" {
   # The whole split, on every plan whether or not the host is enabled:
   # 1. every enabled server at its peak fits the usable memory;
   # 2. when enable_executor is true, the executor's vLLM can start last;
-  # 3. likewise the tools head, with the other enabled servers at peak.
+  # 3. when enable_tools_head_v1 is true, the tools head can start last.
   validation {
-    condition = var.enable_executor ? (
+    condition = (
       (
-        var.executor_kv_cache_gib + var.embed_kv_cache_gib + var.cpm_gpu_memory_gib + var.docpointer_gpu_memory_gib +
-        local.gpu_budget.executor_fixed_gib + local.gpu_budget.embed_fixed_gib + local.gpu_budget.docpointer_context_gib + local.gpu_budget.device_gib
+        (var.enable_executor ? var.executor_kv_cache_gib + local.gpu_budget.executor_fixed_gib : 0) +
+        (var.enable_tools_head_v1 ? var.embed_kv_cache_gib + local.gpu_budget.embed_fixed_gib : 0) +
+        var.cpm_gpu_memory_gib + var.docpointer_gpu_memory_gib +
+        local.gpu_budget.docpointer_context_gib + local.gpu_budget.device_gib
         <= local.gpu_budget.usable_gib
         ) && (
-        var.embed_kv_cache_gib + local.gpu_budget.embed_fixed_gib + var.cpm_gpu_memory_gib + var.docpointer_gpu_memory_gib + local.gpu_budget.docpointer_context_gib + local.gpu_budget.device_gib
-        <= (1 - local.gpu_budget.executor_guard) * local.gpu_budget.usable_gib
+        !var.enable_executor || (
+          (var.enable_tools_head_v1 ? var.embed_kv_cache_gib + local.gpu_budget.embed_fixed_gib : 0) +
+          var.cpm_gpu_memory_gib + var.docpointer_gpu_memory_gib +
+          local.gpu_budget.docpointer_context_gib + local.gpu_budget.device_gib
+          <= (1 - local.gpu_budget.executor_guard) * local.gpu_budget.usable_gib
+        )
         ) && (
-        var.executor_kv_cache_gib + local.gpu_budget.executor_fixed_gib + var.cpm_gpu_memory_gib + var.docpointer_gpu_memory_gib + local.gpu_budget.docpointer_context_gib + local.gpu_budget.device_gib
-        <= (1 - local.gpu_budget.embed_guard) * local.gpu_budget.usable_gib
-      )
-      ) : (
-      (
-        var.embed_kv_cache_gib + var.cpm_gpu_memory_gib + var.docpointer_gpu_memory_gib +
-        local.gpu_budget.embed_fixed_gib + local.gpu_budget.docpointer_context_gib + local.gpu_budget.device_gib
-        <= local.gpu_budget.usable_gib
-        ) && (
-        var.cpm_gpu_memory_gib + var.docpointer_gpu_memory_gib + local.gpu_budget.docpointer_context_gib + local.gpu_budget.device_gib
-        <= (1 - local.gpu_budget.embed_guard) * local.gpu_budget.usable_gib
+        !var.enable_tools_head_v1 || (
+          (var.enable_executor ? var.executor_kv_cache_gib + local.gpu_budget.executor_fixed_gib : 0) +
+          var.cpm_gpu_memory_gib + var.docpointer_gpu_memory_gib +
+          local.gpu_budget.docpointer_context_gib + local.gpu_budget.device_gib
+          <= (1 - local.gpu_budget.embed_guard) * local.gpu_budget.usable_gib
+        )
       )
     )
-    error_message = "The GPU memory split does not fit one L4 (22 GiB usable) with the enabled servers and vLLM start guards."
+    error_message = "The GPU memory split does not fit the selected GPU with the enabled servers and vLLM start guards."
   }
 }
 
