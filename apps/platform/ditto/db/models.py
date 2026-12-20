@@ -18398,6 +18398,53 @@ class PopiReceipt(Base):
     )
 
     __table_args__ = (
+        CheckConstraint(
+            "track IN ('agent', 'generator')", name="popi_receipts_track_check"
+        ),
+        CheckConstraint(
+            "length(miner_coldkey) BETWEEN 1 AND 128",
+            name="popi_receipts_coldkey_check",
+        ),
+        CheckConstraint(
+            "length(miner_hotkey) BETWEEN 1 AND 128",
+            name="popi_receipts_hotkey_check",
+        ),
+        CheckConstraint(
+            "length(submission_id) BETWEEN 1 AND 128",
+            name="popi_receipts_submission_check",
+        ),
+        CheckConstraint(
+            "source_sha256 ~ '^[0-9a-f]{64}$'", name="popi_receipts_source_sha_check"
+        ),
+        CheckConstraint(
+            "feature_slug ~ '^[a-z0-9][a-z0-9_-]{1,95}$'",
+            name="popi_receipts_slug_check",
+        ),
+        CheckConstraint(
+            "length(feature_title) BETWEEN 1 AND 200",
+            name="popi_receipts_title_check",
+        ),
+        CheckConstraint(
+            "length(feature_summary) BETWEEN 1 AND 2000",
+            name="popi_receipts_summary_check",
+        ),
+        CheckConstraint(
+            "impact_tier IN ('T1', 'T2', 'T3')", name="popi_receipts_tier_check"
+        ),
+        CheckConstraint(
+            "length(blog_post_url) BETWEEN 1 AND 512", name="popi_receipts_url_check"
+        ),
+        CheckConstraint(
+            "private_merge_attestation_sha ~ '^[0-9a-f]{64}$'",
+            name="popi_receipts_attestation_sha_check",
+        ),
+        CheckConstraint(
+            "revocation_reason IS NULL OR length(revocation_reason) >= 8",
+            name="popi_receipts_revocation_reason_check",
+        ),
+        CheckConstraint(
+            "length(minted_by) BETWEEN 1 AND 320", name="popi_receipts_minted_by_check"
+        ),
         UniqueConstraint(
             "track",
             "submission_id",

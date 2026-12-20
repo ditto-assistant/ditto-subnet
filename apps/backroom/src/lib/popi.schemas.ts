@@ -36,7 +36,13 @@ export const popiSettingsValuesSchema = z.object({
   taper_tau_days: z.number().gt(0).max(3650),
   taper_power_p: z.number().gt(0).max(10),
   taper_half_life_days: z.number().gt(0).max(3650),
-  tier_credits: z.record(z.string(), z.number().gt(0).max(1000)),
+  tier_credits: z
+    .object({
+      T1: z.number().gt(0).max(1000),
+      T2: z.number().gt(0).max(1000),
+      T3: z.number().gt(0).max(1000),
+    })
+    .strict(),
   gate_window_days: z.number().int().min(1).max(365),
   agent_gate_quality_floor: z.number().min(0).max(1),
   generator_gate_discrimination_floor: z.number().min(0).max(1),
@@ -172,7 +178,14 @@ export const mintPopiReceiptInputSchema = z
         votes: z.array(councilVoteInputSchema).default([]),
         notes: z.string().max(1000).optional(),
       })
-      .strict(),
+      .strict()
+      .refine(
+        (verdict) =>
+          verdict.consensus !== 'unanimous_accept' ||
+          (verdict.votes.length > 0 &&
+            verdict.votes.every((vote) => vote.verdict === 'accept')),
+        { message: 'unanimous_accept requires at least one accept vote and no reject votes' },
+      ),
     shipped_at: z.string().optional(),
     confirmation: z.string().min(1).max(128),
   })
