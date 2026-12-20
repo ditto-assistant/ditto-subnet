@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.558.0 (2026-12-20)
+
+### Features
+
+- **dashboard,cli**: Add SN118 PoPI public dashboard page and ditto popi CLI commands
+  ([#3879](https://github.com/ditto-assistant/ditto-subnet/pull/3879),
+  [`730126b`](https://github.com/ditto-assistant/ditto-subnet/commit/730126bc651d87077b48d04173676aac51d894fb))
+
+
 ## v0.557.0 (2026-12-20)
 
 ### Features
