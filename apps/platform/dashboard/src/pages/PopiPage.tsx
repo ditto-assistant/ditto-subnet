@@ -396,9 +396,11 @@ export function PopiPage(): JSX.Element {
                           <td class="num">
                             {credits() !== null
                               ? num(credits()!)
-                              : receiptsTruncated() && totalReceipts() > 0
-                                ? "Incomplete"
-                                : "–"}
+                              : receiptsData.error && totalReceipts() > 0
+                                ? "Unavailable"
+                                : receiptsTruncated() && totalReceipts() > 0
+                                  ? "Incomplete"
+                                  : "–"}
                           </td>
                           <td class="num">
                             <strong>{pct(row.total_weight)}</strong>
@@ -435,9 +437,13 @@ export function PopiPage(): JSX.Element {
                                 when={minerReceipts().length > 0}
                                 fallback={
                                   <span class="popi-note">
-                                    {receiptsTruncated()
-                                      ? "Receipt ledger exceeded the 20-page fetch cap; older receipts for this hotkey may not be loaded."
-                                      : "No active shipped receipts linked to this hotkey yet (weight may come from the researchability gate slice)."}
+                                    {receiptsData.error
+                                      ? "Receipt ledger could not be loaded; credit sums for this hotkey are unavailable."
+                                      : receiptsData.loading
+                                        ? "Loading shipped receipts…"
+                                        : receiptsTruncated()
+                                          ? "Receipt ledger exceeded the 20-page fetch cap; older receipts for this hotkey may not be loaded."
+                                          : "No active shipped receipts linked to this hotkey yet (weight may come from the researchability gate slice)."}
                                   </span>
                                 }
                               >

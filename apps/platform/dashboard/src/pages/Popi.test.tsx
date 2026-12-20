@@ -437,6 +437,25 @@ describe("PopiPage", () => {
     expect(callsAfterUnmount).toBe(2);
   });
 
+  it("distinguishes a failed receipt fetch from an empty receipt ledger", async () => {
+    vi.mocked(getJSON).mockImplementation(async (path: string) => {
+      if (path.startsWith("/public/popi/leaderboard")) return SAMPLE_BOARD;
+      if (path.startsWith("/public/popi/receipts")) throw new Error("receipts offline");
+      if (path.startsWith("/public/popi/capabilities")) return SAMPLE_CAPABILITIES;
+      throw new Error(`Unexpected path: ${path}`);
+    });
+
+    render(() => <PopiPage />);
+
+    expect(await screen.findByText("Unavailable")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Receipts (0)" }));
+    expect(
+      await screen.findByText(
+        /Receipt ledger could not be loaded; credit sums for this hotkey are unavailable\./,
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("renders an explicit error alert when the PoPI leaderboard fails to load", async () => {
     vi.mocked(getJSON).mockRejectedValue(new Error("offline"));
     render(() => <PopiPage />);
