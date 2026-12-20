@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { refreshAllEndpoints } from "../data/useEndpoint";
 import { getJSON } from "../lib/api";
 import type {
   PopiCapabilityPage,
@@ -344,6 +345,96 @@ describe("PopiPage", () => {
     const toggle = await screen.findByRole("button", { name: "Receipts (2)" });
     fireEvent.click(toggle);
     expect(await screen.findByText("Older Memory Compaction")).toBeInTheDocument();
+  });
+
+  it("handles a truncated receipt ledger truthfully for both missing and partial miner receipts", async () => {
+    const firstReceipt = SAMPLE_RECEIPTS.items[0]!;
+    const secondMinerHotkey = "5HotkeyTest0000000000000000000000000000000000002";
+
+    vi.mocked(getJSON).mockImplementation(async (path: string) => {
+      if (path.startsWith("/public/popi/leaderboard")) {
+        return {
+          ...SAMPLE_BOARD,
+          total_active_receipts: 5000,
+          entries: [
+            {
+              ...SAMPLE_BOARD.entries[0]!,
+              active_agent_receipts: 2,
+            },
+            {
+              ...SAMPLE_BOARD.entries[0]!,
+              miner_hotkey: secondMinerHotkey,
+              active_agent_receipts: 1,
+            },
+          ],
+        };
+      }
+      if (path.startsWith("/public/popi/receipts?")) {
+        const isFirstPage = path.includes("offset=0");
+        const filler = Array.from({ length: isFirstPage ? 199 : 200 }, (_, i) => ({
+          ...firstReceipt,
+          receipt_id: `${path}-filler-${i}`,
+          miner_hotkey: `5OtherMiner000000000000000000000000000000000${String(i).padStart(4, "0")}`,
+        }));
+        return {
+          items: isFirstPage ? [firstReceipt, ...filler] : filler,
+          count: 5000,
+          limit: 200,
+          offset: isFirstPage ? 0 : 200,
+        };
+      }
+      if (path.startsWith("/public/popi/capabilities")) {
+        return SAMPLE_CAPABILITIES;
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    });
+
+    render(() => <PopiPage />);
+
+    // Both miners have incomplete credit sums when truncated
+    const incompleteCells = await screen.findAllByText("Incomplete");
+    expect(incompleteCells).toHaveLength(2);
+
+    // Partial fetched list shows truncation status
+    fireEvent.click(screen.getByRole("button", { name: "Receipts (1)" }));
+    expect(
+      await screen.findByText(
+        /Showing 1 of 2 active receipts \(ledger exceeded the 20-page fetch cap\)/,
+      ),
+    ).toBeInTheDocument();
+
+    // Missing fetched receipts does not falsely claim no shipped receipts exist
+    fireEvent.click(screen.getByRole("button", { name: "Receipts (0)" }));
+    expect(
+      await screen.findByText(/Receipt ledger exceeded the 20-page fetch cap/),
+    ).toBeInTheDocument();
+  });
+
+  it("refetches receipts on refreshAllEndpoints and unregisters on unmount", async () => {
+    mockStandardEndpoints();
+    const { unmount } = render(() => <PopiPage />);
+
+    await screen.findByTestId("popi-mode");
+    const callsBefore = vi
+      .mocked(getJSON)
+      .mock.calls.filter(([p]) => p.startsWith("/public/popi/receipts")).length;
+    expect(callsBefore).toBe(1);
+
+    refreshAllEndpoints();
+    await vi.waitFor(() => {
+      const callsAfter = vi
+        .mocked(getJSON)
+        .mock.calls.filter(([p]) => p.startsWith("/public/popi/receipts")).length;
+      expect(callsAfter).toBe(2);
+    });
+
+    unmount();
+    refreshAllEndpoints();
+    await Promise.resolve();
+    const callsAfterUnmount = vi
+      .mocked(getJSON)
+      .mock.calls.filter(([p]) => p.startsWith("/public/popi/receipts")).length;
+    expect(callsAfterUnmount).toBe(2);
   });
 
   it("renders an explicit error alert when the PoPI leaderboard fails to load", async () => {

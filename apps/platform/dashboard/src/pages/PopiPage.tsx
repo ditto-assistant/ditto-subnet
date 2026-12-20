@@ -1,7 +1,7 @@
 import { For, Show, createMemo, createResource, createSignal } from "solid-js";
 import type { JSX } from "solid-js";
 
-import { useEndpoint } from "../data/useEndpoint";
+import { registerRefresh, useEndpoint } from "../data/useEndpoint";
 import { getJSON } from "../lib/api";
 import { clamp01, num, pct, relTime } from "../lib/format";
 import type {
@@ -129,7 +129,11 @@ export function PopiPage(): JSX.Element {
   const leaderboard = useEndpoint<PopiPublicLeaderboardResponse>(
     "/public/popi/leaderboard?limit=100",
   );
-  const [receiptsData] = createResource<AllReceiptsResult>(fetchAllActiveReceipts);
+  const [receiptsData, { refetch: refetchReceipts }] =
+    createResource<AllReceiptsResult>(fetchAllActiveReceipts);
+  registerRefresh(() => {
+    void Promise.resolve(refetchReceipts()).catch(() => undefined);
+  });
   const capabilities = useEndpoint<PopiCapabilityPage>("/public/popi/capabilities?limit=200");
 
   const [expandedMiner, setExpandedMiner] = createSignal<string | null>(null);
@@ -389,7 +393,13 @@ export function PopiPage(): JSX.Element {
                               </span>
                             </Show>
                           </td>
-                          <td class="num">{credits() !== null ? num(credits()!) : "–"}</td>
+                          <td class="num">
+                            {credits() !== null
+                              ? num(credits()!)
+                              : receiptsTruncated() && totalReceipts() > 0
+                                ? "Incomplete"
+                                : "–"}
+                          </td>
                           <td class="num">
                             <strong>{pct(row.total_weight)}</strong>
                             <span class="popi-subtext">
@@ -425,11 +435,22 @@ export function PopiPage(): JSX.Element {
                                 when={minerReceipts().length > 0}
                                 fallback={
                                   <span class="popi-note">
-                                    No active shipped receipts linked to this hotkey yet (weight may
-                                    come from the researchability gate slice).
+                                    {receiptsTruncated()
+                                      ? "Receipt ledger exceeded the 20-page fetch cap; older receipts for this hotkey may not be loaded."
+                                      : "No active shipped receipts linked to this hotkey yet (weight may come from the researchability gate slice)."}
                                   </span>
                                 }
                               >
+                                <Show
+                                  when={
+                                    receiptsTruncated() && minerReceipts().length < totalReceipts()
+                                  }
+                                >
+                                  <p class="popi-note" role="status">
+                                    Showing {minerReceipts().length} of {totalReceipts()} active
+                                    receipts (ledger exceeded the 20-page fetch cap).
+                                  </p>
+                                </Show>
                                 <div class="popi-receipt-list">
                                   <For each={minerReceipts()}>
                                     {(receipt) => {
