@@ -65,6 +65,8 @@ export const submissionFeeBuybackReceiptSchema = z.object({
 export const submissionFeeBuybackAccountingSchema = z.object({
   generated_at: z.string(),
   deposit_address: z.string(),
+  accrual_start_at: z.string().nullable().optional(),
+  historical_excluded_fees_rao: z.number().int().nonnegative().optional(),
   upload_fees_rao: z.number().int().nonnegative(),
   readmission_fees_rao: z.number().int().nonnegative(),
   gross_eligible_fees_rao: z.number().int().nonnegative(),

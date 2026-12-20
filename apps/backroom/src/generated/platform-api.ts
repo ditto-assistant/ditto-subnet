@@ -53052,9 +53052,15 @@ export interface components {
         };
         /**
          * SubmissionFeeBuybackAccounting
-         * @description Cumulative obligation vs verified on-chain buyback-and-burn executions.
+         * @description Forward-only piecewise obligation vs verified on-chain executions.
+         *
+         *     Fees verified strictly before ``accrual_start_at`` (the timestamp of
+         *     revision 1) are reported in ``historical_excluded_fees_rao`` and never
+         *     create retroactive buyback liability.
          */
         SubmissionFeeBuybackAccounting: {
+            /** Accrual Start At */
+            accrual_start_at?: string | null;
             /** Buyback Burn Bps */
             buyback_burn_bps: number;
             /** Buyback Burn Pct */
@@ -53070,6 +53076,11 @@ export interface components {
             generated_at: string;
             /** Gross Eligible Fees Rao */
             gross_eligible_fees_rao: number;
+            /**
+             * Historical Excluded Fees Rao
+             * @default 0
+             */
+            historical_excluded_fees_rao: number;
             /** Last Execution At */
             last_execution_at?: string | null;
             /** Pending Obligation Rao */

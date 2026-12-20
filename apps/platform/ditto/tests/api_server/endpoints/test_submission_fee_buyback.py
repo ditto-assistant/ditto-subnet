@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -55,67 +55,47 @@ async def test_submission_fee_buyback_lifecycle_and_receipt_accounting(
 ) -> None:
     _ = buyback_app
 
-    # Seed two verified upload fees totaling 2.0 TAO (2_000_000_000 rao).
+    # Seed one historical upload fee (10.0 TAO) paid BEFORE buyback activation —
+    # must stay excluded (forward-only, zero retroactive liability).
     async with session_maker() as session:
-        now = datetime.now(UTC)
-        a1, a2 = uuid4(), uuid4()
-        session.add_all(
-            [
-                Agent(
-                    agent_id=a1,
-                    miner_hotkey=_MINER_CK,
-                    name="agent-1",
-                    sha256=a1.hex * 2,
-                    status="scored",
-                    created_at=now,
-                    screening_policy_version=8,
-                ),
-                Agent(
-                    agent_id=a2,
-                    miner_hotkey=_MINER_CK,
-                    name="agent-2",
-                    sha256=a2.hex * 2,
-                    status="scored",
-                    created_at=now,
-                    screening_policy_version=8,
-                ),
-            ]
+        hist_time = datetime.now(UTC) - timedelta(hours=2)
+        a_hist = uuid4()
+        session.add(
+            Agent(
+                agent_id=a_hist,
+                miner_hotkey=_MINER_CK,
+                name="agent-historical",
+                sha256=a_hist.hex * 2,
+                status="scored",
+                created_at=hist_time,
+                screening_policy_version=8,
+            )
         )
         await session.flush()
-        session.add_all(
-            [
-                EvaluationPayment(
-                    block_hash="0x" + "11" * 32,
-                    extrinsic_index=1,
-                    agent_id=a1,
-                    miner_hotkey=_MINER_CK,
-                    miner_coldkey=_MINER_CK,
-                    dest_address=_DEPOSIT_CK,
-                    amount_rao=1_000_000_000,
-                    timestamp=now,
-                ),
-                EvaluationPayment(
-                    block_hash="0x" + "22" * 32,
-                    extrinsic_index=2,
-                    agent_id=a2,
-                    miner_hotkey=_MINER_CK,
-                    miner_coldkey=_MINER_CK,
-                    dest_address=_DEPOSIT_CK,
-                    amount_rao=1_000_000_000,
-                    timestamp=now,
-                ),
-            ]
+        session.add(
+            EvaluationPayment(
+                block_hash="0x" + "10" * 32,
+                extrinsic_index=0,
+                agent_id=a_hist,
+                miner_hotkey=_MINER_CK,
+                miner_coldkey=_MINER_CK,
+                dest_address=_DEPOSIT_CK,
+                amount_rao=10_000_000_000,
+                timestamp=hist_time,
+            )
         )
         await session.commit()
 
-    # 1. Default policy is off at 0% (0 bps) with 0 target obligation.
+    # 1. Default policy is off at 0% (0 bps); historical 10 TAO is excluded.
     r0 = await client.get("/api/v1/admin/submission-fee-buyback", headers=_ADMIN)
     assert r0.status_code == 200, r0.text
     d0 = r0.json()
     assert d0["current"]["revision"] == 0
     assert d0["current"]["policy"]["mode"] == "off"
     assert d0["current"]["policy"]["buyback_burn_bps"] == 0
-    assert d0["accounting"]["gross_eligible_fees_rao"] == 2_000_000_000
+    assert d0["accounting"]["accrual_start_at"] is None
+    assert d0["accounting"]["historical_excluded_fees_rao"] == 10_000_000_000
+    assert d0["accounting"]["gross_eligible_fees_rao"] == 0
     assert d0["accounting"]["target_buyback_rao"] == 0
     assert d0["accounting"]["pending_obligation_rao"] == 0
 
@@ -148,7 +128,7 @@ async def test_submission_fee_buyback_lifecycle_and_receipt_accounting(
     )
     assert r_bad_conf.status_code == 409
 
-    # 3. Enable shadow mode at 50% (5000 bps) -> target = 1.0 TAO.
+    # 3. Enable shadow mode at 50% (5000 bps) -> still 0 target (no retroactive!).
     r1 = await client.post(
         "/api/v1/admin/submission-fee-buyback",
         headers=_ADMIN,
@@ -173,8 +153,40 @@ async def test_submission_fee_buyback_lifecycle_and_receipt_accounting(
     d1 = r1.json()
     assert d1["current"]["revision"] == 1
     assert d1["current"]["policy"]["buyback_burn_pct"] == 50.0
-    assert d1["accounting"]["target_buyback_rao"] == 1_000_000_000
-    assert d1["accounting"]["pending_obligation_rao"] == 1_000_000_000
+    assert d1["accounting"]["accrual_start_at"] is not None
+    assert d1["accounting"]["historical_excluded_fees_rao"] == 10_000_000_000
+    assert d1["accounting"]["target_buyback_rao"] == 0
+    assert d1["accounting"]["pending_obligation_rao"] == 0
+
+    # Now record a new 2.0 TAO fee AFTER rev 1 -> accrues 1.0 TAO (50%).
+    async with session_maker() as session:
+        t_after_r1 = datetime.now(UTC)
+        a1 = uuid4()
+        session.add(
+            Agent(
+                agent_id=a1,
+                miner_hotkey=_MINER_CK,
+                name="agent-after-r1",
+                sha256=a1.hex * 2,
+                status="scored",
+                created_at=t_after_r1,
+                screening_policy_version=8,
+            )
+        )
+        await session.flush()
+        session.add(
+            EvaluationPayment(
+                block_hash="0x" + "11" * 32,
+                extrinsic_index=1,
+                agent_id=a1,
+                miner_hotkey=_MINER_CK,
+                miner_coldkey=_MINER_CK,
+                dest_address=_DEPOSIT_CK,
+                amount_rao=2_000_000_000,
+                timestamp=t_after_r1,
+            )
+        )
+        await session.commit()
 
     # Stale expected_revision=0 now fails with 409 CAS conflict.
     r_stale = await client.post(
@@ -202,7 +214,8 @@ async def test_submission_fee_buyback_lifecycle_and_receipt_accounting(
     assert p_shadow["eligible_to_execute"] is False
     assert p_shadow["blocked_reason"] == "buyback_mode_shadow"
 
-    # 5. Promote to enforce at 75% (7500 bps) -> target = 1.5 TAO, preview eligible!
+    # 5. Promote to enforce at 25% (2500 bps): prior 2.0 TAO stays at 50% (1.0 TAO),
+    #    and a new 2.0 TAO fee after rev 2 accrues 25% (0.5 TAO) -> total 1.5 TAO.
     r2 = await client.post(
         "/api/v1/admin/submission-fee-buyback",
         headers=_ADMIN,
@@ -210,20 +223,52 @@ async def test_submission_fee_buyback_lifecycle_and_receipt_accounting(
             "expected_revision": 1,
             "policy": {
                 "mode": "enforce",
-                "buyback_burn_bps": 7500,
+                "buyback_burn_bps": 2500,
                 "burn_action": "recycle_alpha",
                 "min_sweep_rao": 100_000_000,
                 "max_sweep_rao": 1_000_000_000,
                 "max_slippage_bps": 150,
             },
-            "reason": "Promote submission-fee buyback-and-burn to 75% enforce",
+            "reason": "Promote submission-fee buyback-and-burn to 25% enforce",
             "actor": "peyton@omniaura.ai",
             "confirmation": submission_fee_buyback_confirmation(
-                mode="enforce", buyback_burn_bps=7500, burn_action="recycle_alpha"
+                mode="enforce", buyback_burn_bps=2500, burn_action="recycle_alpha"
             ),
         },
     )
     assert r2.status_code == 201, r2.text
+
+    # Add a new 2.0 TAO payment AFTER rev 2 -> accrues 0.5 TAO (25%),
+    # so piecewise total = 1.0 (from rev 1 @ 50%) + 0.5 (from rev 2 @ 25%) = 1.5 TAO!
+    async with session_maker() as session:
+        t_after_r2 = datetime.now(UTC)
+        a2 = uuid4()
+        session.add(
+            Agent(
+                agent_id=a2,
+                miner_hotkey=_MINER_CK,
+                name="agent-after-r2",
+                sha256=a2.hex * 2,
+                status="scored",
+                created_at=t_after_r2,
+                screening_policy_version=8,
+            )
+        )
+        await session.flush()
+        session.add(
+            EvaluationPayment(
+                block_hash="0x" + "22" * 32,
+                extrinsic_index=2,
+                agent_id=a2,
+                miner_hotkey=_MINER_CK,
+                miner_coldkey=_MINER_CK,
+                dest_address=_DEPOSIT_CK,
+                amount_rao=2_000_000_000,
+                timestamp=t_after_r2,
+            )
+        )
+        await session.commit()
+
     p_enf = (
         await client.get("/api/v1/admin/submission-fee-buyback/preview", headers=_ADMIN)
     ).json()
@@ -303,8 +348,9 @@ async def test_submission_fee_buyback_lifecycle_and_receipt_accounting(
     assert r_pub.status_code == 200, r_pub.text
     pub = r_pub.json()
     assert pub["mode"] == "enforce"
-    assert pub["buyback_burn_bps"] == 7500
-    assert pub["buyback_burn_pct"] == 75.0
+    assert pub["buyback_burn_bps"] == 2500
+    assert pub["buyback_burn_pct"] == 25.0
+    assert pub["accounting"]["historical_excluded_fees_rao"] == 10_000_000_000
     assert pub["accounting"]["executed_tao_rao"] == 1_000_000_000
     assert pub["accounting"]["pending_obligation_rao"] == 500_000_000
     assert pub["accounting"]["total_alpha_burned_rao"] == 85_000_000_000
