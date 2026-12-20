@@ -118,6 +118,13 @@ _UNTRUSTED_TAG_RE: Final = re.compile(
 _C_COMMENT_OR_STRING_RE: Final = re.compile(
     r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')|//[^\n]*|/\*[\s\S]*?\*/'
 )
+_GO_COMMENT_OR_STRING_RE: Final = re.compile(
+    r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`)|//[^\n]*|/\*[\s\S]*?\*/'
+)
+_JS_COMMENT_OR_STRING_RE: Final = re.compile(
+    r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`)|//[^\n]*|/\*[\s\S]*?\*/'
+)
+_JS_EXTENSIONS: Final[frozenset[str]] = frozenset({".ts", ".tsx", ".js", ".jsx"})
 _PRIVATE_INTERNAL_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"ditto-assistant/backend\S*", flags=re.IGNORECASE),
     re.compile(r"ditto-assistant/heyditto-stack\S*", flags=re.IGNORECASE),
@@ -407,15 +414,21 @@ def _strip_python_comments_and_docstrings(source: str) -> str:
         return source
 
 
-def _strip_c_style_comments(source: str) -> str:
+def _strip_c_style_comments(source: str, *, suffix: str = "") -> str:
     """Strip ``//`` and ``/* ... */`` comments while preserving string literals."""
+    if suffix == ".go":
+        pattern = _GO_COMMENT_OR_STRING_RE
+    elif suffix in _JS_EXTENSIONS:
+        pattern = _JS_COMMENT_OR_STRING_RE
+    else:
+        pattern = _C_COMMENT_OR_STRING_RE
 
     def _repl(match: re.Match[str]) -> str:
         if match.group(1) is not None:
             return match.group(1)
         return ""
 
-    return _C_COMMENT_OR_STRING_RE.sub(_repl, source)
+    return pattern.sub(_repl, source)
 
 
 def strip_comments_and_docstrings(filename: str, content: str) -> str:
@@ -424,7 +437,7 @@ def strip_comments_and_docstrings(filename: str, content: str) -> str:
     if suffix == ".py":
         return _strip_python_comments_and_docstrings(content)
     if suffix in _C_STYLE_EXTENSIONS:
-        return _strip_c_style_comments(content)
+        return _strip_c_style_comments(content, suffix=suffix)
     return content
 
 
@@ -775,6 +788,11 @@ class OpenAICompatibleCouncilClient:
             key = os.environ.get(judge.api_key_env, "").strip()
             if key:
                 return key
+            raise CouncilModelError(
+                f"judge {judge.model_family} declares "
+                f"api_key_env={judge.api_key_env!r} but it is unset; refusing "
+                "to send the shared platform key to this judge's endpoint"
+            )
         key = (
             self._config.api_key.strip()
             or os.environ.get("POPI_COUNCIL_API_KEY", "").strip()
@@ -1259,7 +1277,7 @@ def load_text_tree(root: Path, *, max_file_bytes: int = 256_000) -> dict[str, st
         if any(part.startswith(".") or part == "__pycache__" for part in path.parts):
             continue
         if path.stat().st_size > max_file_bytes:
-            continue
+            raise ValueError(f"{rel} exceeds max_file_bytes ({max_file_bytes})")
         try:
             files[rel] = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
