@@ -32,8 +32,8 @@ curve, champion, next epoch, and your own agents' status, run `$subnet-status`
 Live scoring is **bench 20** (the generalization contract on the dueling bench:
 25% datagen + 5 × 15% generator slice with `min(1, datagen / 0.8)` qualifier,
 v20 Top-5 memory breaker families, 1,400–2,000-tool catalog, multi-call tool
-encounters, $1.00 run budget, and priced-cost-v3 on locked `z-ai/glm-5.3-flash`),
-`run_size=full`, observed tools. Without `--bench-version`, `uv run ditto practice` reads
+encounters, $0.50 per 350-case run budget, and priced-cost-v3 on locked
+`z-ai/glm-5.3-flash`), `run_size=full`, observed tools. Without `--bench-version`, `uv run ditto practice` reads
 the live scoring version (`active_version`) from the public rollout endpoint
 (`https://dittobench.ai/api/v1/public/bench/rollout`) at run time, so the
 default follows Platform activation. `LIVE_SCORING_BENCH_VERSION` in

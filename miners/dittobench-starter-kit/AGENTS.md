@@ -28,8 +28,9 @@ advertises it.
 Bench 20 (the generalization contract on the dueling bench) is the live scoring
 contract: 25% datagen + 5 × 15% generator slice with `min(1, datagen / 0.8)`
 qualifier, v20 breaker families, a 1,400 to 2,000-tool menu, multi-call tool
-encounters and a $1.00 per 350-case run budget, with the kit serving the Jev
-hybrid for an oversized menu. `uv run ditto
+encounters and a $0.50 per 350-case run budget under priced-cost-v3 ($0.20
+reference, 0.20 floor), with the kit serving the Jev hybrid for an oversized
+menu. `uv run ditto
 practice` at 16+ builds a local generator slice from the public default
 generator only (miner generator columns stay private until their source is
 released, so on-chain column means will differ) and prints the composite,
