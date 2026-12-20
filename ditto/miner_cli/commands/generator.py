@@ -1,4 +1,4 @@
-"""``ditto generator``: the DittoBench generator competition (shadow).
+"""``ditto generator``: the DittoBench generator competition.
 
 The counterbalance to the agent competition. A generator miner writes a
 CPU-only Go program that turns a seed into a **challenge pack** (a memory
@@ -6,7 +6,7 @@ haystack plus cases with deterministic gold answers), rehearses it locally
 exactly as the scorer runs it, and uploads its source signed by their hotkey.
 The scorer builds the source offline, runs it in a no-network sandbox on fresh
 secret seeds, and runs the packs against the top agents; generators earn
-credit for cases strong agents split on. The lane is weight-zero in shadow.
+credit for cases strong agents split on.
 
 * ``rehearse DIR``: build and run the generator as the scorer does
   (``challenge rehearse``; ``--sandbox docker`` uses the scorer's images).
@@ -50,6 +50,13 @@ from ditto.miner_cli.errors import (
     GeneratorPaymentRejectedError,
     MinerCliError,
 )
+from ditto.miner_cli.formatting import (
+    format_int,
+    format_score,
+    format_table,
+    short_id,
+    short_ts,
+)
 from ditto.miner_cli.models import PaymentReceipt, WalletHandle
 from ditto.miner_cli.network import resolve_network
 from ditto.miner_cli.payment import preflight_payment_signer, submit_eval_payment
@@ -60,7 +67,7 @@ from ditto.miner_cli.preferences import (
     save_pending_payment,
 )
 from ditto.miner_cli.submission_terms import show_submission_terms
-from ditto.miner_cli.wallet import load_wallet, resolve_wallet_names
+from ditto.miner_cli.wallet import add_wallet_flags, load_wallet, resolve_wallet_names
 
 MAX_ARCHIVE_BYTES = 4 << 20
 SIGNATURE_DOMAIN = "ditto-generator-v1"
@@ -88,20 +95,22 @@ def add_subparser(
     *,
     parents: list[argparse.ArgumentParser] | None = None,
 ) -> argparse.ArgumentParser:
+    sub_parents = parents or []
     parser = subparsers.add_parser(
         "generator",
-        help="Generator competition: rehearse, package, and upload generators.",
+        help="Generator competition: rehearse, package, upload, and inspect.",
         description=(
             "Submit DittoBench case generators: CPU-only programs scored on "
-            "secret seeds by how sharply their cases split the top agents. "
-            "Weight-zero while the competition is in shadow."
+            "secret seeds by how sharply their cases split the top agents."
         ),
-        parents=parents or [],
+        parents=sub_parents,
     )
     subs = parser.add_subparsers(dest="generator_command", required=True)
 
     rehearse = subs.add_parser(
-        "rehearse", help="Build and run a generator exactly as the scorer does."
+        "rehearse",
+        help="Build and run a generator exactly as the scorer does.",
+        parents=sub_parents,
     )
     rehearse.add_argument("dir", type=Path)
     rehearse.add_argument("--ss58", dest="ss58", help="Hotkey the packs bind to.")
@@ -124,10 +133,12 @@ def add_subparser(
     )
     rehearse.add_argument("--out-dir", type=Path, help="Write each seed's pack here.")
     _tool_flag(rehearse)
-    _wallet_flags(rehearse)
+    add_wallet_flags(rehearse, include_yes=True)
     rehearse.set_defaults(func=run)
 
-    package = subs.add_parser("package", help="Write the upload archive.")
+    package = subs.add_parser(
+        "package", help="Write the upload archive.", parents=sub_parents
+    )
     package.add_argument("dir", type=Path)
     package.add_argument(
         "-o", "--out", type=Path, default=Path("generator.tar.gz"), dest="out"
@@ -138,6 +149,7 @@ def add_subparser(
     upload = subs.add_parser(
         "upload",
         help="Check, pay the fee if required, sign, and upload generator source.",
+        parents=sub_parents,
     )
     upload.add_argument("archive", type=Path, nargs="?")
     upload.add_argument("--dir", type=Path, help="Package this directory first.")
@@ -150,7 +162,7 @@ def add_subparser(
         ),
     )
     _tool_flag(upload)
-    _wallet_flags(upload)
+    add_wallet_flags(upload, include_yes=True)
     recovery = upload.add_argument_group(
         "payment recovery",
         "Reuse a finalized fee payment after an upload failed or its response "
@@ -164,6 +176,7 @@ def add_subparser(
     status = subs.add_parser(
         "status",
         help="Inspect a generator by ID or list a hotkey's generators.",
+        parents=sub_parents,
     )
     status.add_argument(
         "submission_id",
@@ -178,12 +191,13 @@ def add_subparser(
         action="store_true",
         help="Emit raw JSON instead of the human-readable summary.",
     )
-    _wallet_flags(status)
+    add_wallet_flags(status, include_yes=True)
     status.set_defaults(func=run)
 
     queue = subs.add_parser(
         "queue",
         help="Show the live generator challenger queue order and aging.",
+        parents=sub_parents,
     )
     queue.add_argument(
         "submission_id",
@@ -204,12 +218,13 @@ def add_subparser(
         action="store_true",
         help="Emit raw JSON instead of the human-readable table.",
     )
-    _wallet_flags(queue)
+    add_wallet_flags(queue, include_yes=True)
     queue.set_defaults(func=run)
 
     rounds = subs.add_parser(
         "rounds",
         help="List recent generator rounds or inspect one round's details.",
+        parents=sub_parents,
     )
     rounds.add_argument(
         "round_index",
@@ -231,7 +246,9 @@ def add_subparser(
     )
     rounds.set_defaults(func=run)
 
-    board = subs.add_parser("board", help="Show the generator ledger.")
+    board = subs.add_parser(
+        "board", help="Show the generator ledger.", parents=sub_parents
+    )
     board.add_argument(
         "--json",
         action="store_true",
@@ -251,22 +268,6 @@ def _tool_flag(parser: argparse.ArgumentParser) -> None:
             "`go run ./cmd/challenge` from this checkout."
         ),
     )
-
-
-def _wallet_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--wallet.name",
-        "--coldkey",
-        dest="coldkey_name",
-        default=os.environ.get("WALLET_NAME"),
-    )
-    parser.add_argument(
-        "--wallet.hotkey",
-        "--hotkey",
-        dest="hotkey_name",
-        default=os.environ.get("HOTKEY_NAME"),
-    )
-    parser.add_argument("-y", "--yes", action="store_true")
 
 
 def _tool_command(explicit: str | None) -> tuple[list[str], Path | None]:
@@ -600,45 +601,12 @@ def _upload(args: argparse.Namespace, archive: Path) -> int:
     return 0
 
 
-def _short_id(value: object) -> str:
-    if not value:
-        return "-"
-    return str(value)[:8]
-
-
-def _short_ts(value: object) -> str:
-    if not isinstance(value, str) or not value:
-        return "-"
-    cleaned = value.replace("T", " ")
-    if len(cleaned) >= 16:
-        return cleaned[:16] + "Z"
-    return cleaned
-
-
-def _format_score(value: object) -> str:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return f"{float(value):.4f}"
-    return "-"
-
-
 def _label(entry: dict[str, Any]) -> str:
     name = entry.get("name")
     version = entry.get("version")
     if isinstance(name, str) and name:
         return f"{name} v{version}" if isinstance(version, int) else name
-    return _short_id(entry.get("submission_id"))
-
-
-def _format_table(headers: list[str], rows: list[list[str]]) -> str:
-    widths = [len(header) for header in headers]
-    for row in rows:
-        for index, cell in enumerate(row):
-            widths[index] = max(widths[index], len(cell))
-    lines = ["  ".join(h.ljust(widths[i]) for i, h in enumerate(headers))]
-    lines.append("  ".join("-" * w for w in widths))
-    for row in rows:
-        lines.append("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)))
-    return "\n".join(lines)
+    return short_id(entry.get("submission_id"))
 
 
 def _format_queue_badge(entry: dict[str, Any], waiting_count: int) -> str:
@@ -654,10 +622,12 @@ def _format_queue_badge(entry: dict[str, Any], waiting_count: int) -> str:
 def _best_effort_queue_index(
     client: ApiClient,
 ) -> tuple[dict[str, dict[str, Any]], int] | None:
-    """Fetch the live challenger queue; return ``None`` on an older Platform."""
+    """Fetch the live challenger queue; return ``None`` on an older Platform (404)."""
     try:
         queue = client.get_generator_queue()
-    except ApiResponseError:
+    except ApiResponseError as err:
+        if "HTTP 404" not in str(err):
+            raise
         return None
     entries = queue.get("entries") or []
     waiting_count = int(queue.get("waiting_count") or 0)
@@ -700,17 +670,17 @@ def _run_board(args: argparse.Namespace) -> int:
         rows.append(
             [
                 str(idx),
-                _short_id(entry.get("submission_id")),
+                short_id(entry.get("submission_id")),
                 _label(entry),
-                _format_score(entry.get("score")),
-                str(entry.get("discriminating_cases", "-")),
-                str(entry.get("rounds_in_window", "-")),
+                format_score(entry.get("score")),
+                format_int(entry.get("discriminating_cases")),
+                format_int(entry.get("rounds_in_window")),
                 "yes" if entry.get("weight_eligible") else "no",
                 str(entry.get("miner_hotkey") or "-")[:12],
             ]
         )
     print(
-        _format_table(
+        format_table(
             [
                 "RANK",
                 "SUBMISSION",
@@ -783,14 +753,21 @@ def _run_queue(args: argparse.Namespace) -> int:
                         f"Match: {sid} ({lbl}) — in_flight in Round "
                         f"{entry['in_flight_round']}"
                     )
+                elif entry.get("queue_position") is None:
+                    print(
+                        f"Match: {sid} ({lbl}) — status={entry.get('status')} "
+                        f"(family_pos={format_int(entry.get('family_position'))}, "
+                        f"age_steps={format_int(entry.get('age_steps'))}, "
+                        f"qualified={short_ts(entry.get('qualified_at'))})"
+                    )
                 else:
                     print(
                         f"Match: {sid} ({lbl}) — #{entry.get('queue_position')} of "
                         f"{waiting_count} waiting (status={entry.get('status')}, "
-                        f"family_pos={entry.get('family_position')}, "
-                        f"age_steps={entry.get('age_steps', 0)}, "
-                        f"eff_pos={entry.get('effective_position')}, "
-                        f"qualified={_short_ts(entry.get('qualified_at'))})"
+                        f"family_pos={format_int(entry.get('family_position'))}, "
+                        f"age_steps={format_int(entry.get('age_steps'))}, "
+                        f"eff_pos={format_int(entry.get('effective_position'))}, "
+                        f"qualified={short_ts(entry.get('qualified_at'))})"
                     )
         elif sub_filter is not None and not filtered:
             # If the user passed a full UUID that is not in the queue, look up
@@ -812,7 +789,7 @@ def _run_queue(args: argparse.Namespace) -> int:
                     latest = rounds[0]
                     reason_parts.append(
                         f"already scored (Round {latest.get('round_index')}, "
-                        f"score={_format_score(latest.get('score'))})"
+                        f"score={format_score(latest.get('score'))})"
                     )
                 print(
                     f"Submission {sub.get('submission_id', sub_filter)} "
@@ -851,17 +828,17 @@ def _run_queue(args: argparse.Namespace) -> int:
                 [
                     pos,
                     str(entry.get("status") or "-"),
-                    _short_id(entry.get("submission_id")),
+                    short_id(entry.get("submission_id")),
                     _label(entry),
-                    str(entry.get("family_position", "-")),
-                    str(entry.get("age_steps", 0)),
+                    format_int(entry.get("family_position")),
+                    format_int(entry.get("age_steps")),
                     eff,
-                    _short_ts(entry.get("qualified_at")),
+                    short_ts(entry.get("qualified_at")),
                     note,
                 ]
             )
         print(
-            _format_table(
+            format_table(
                 [
                     "POS",
                     "STATUS",
@@ -900,42 +877,48 @@ def _run_status(args: argparse.Namespace) -> int:
         print(f"Name:       {_label(sub)}")
         print(f"Hotkey:     {sub.get('miner_hotkey', '-')}")
         print(f"Status:     {sub.get('status', '-')}")
-        print(f"Submitted:  {_short_ts(sub.get('submitted_at'))}")
-        print(f"Qualified:  {_short_ts(sub.get('qualified_at'))}")
+        print(f"Submitted:  {short_ts(sub.get('submitted_at'))}")
+        print(f"Qualified:  {short_ts(sub.get('qualified_at'))}")
         if queue_entry is not None:
             if queue_entry.get("in_flight_round") is not None:
                 print(
                     f"Queue:      in_flight in Round {queue_entry['in_flight_round']}"
                 )
+            elif queue_entry.get("queue_position") is None:
+                print(
+                    f"Queue:      status={queue_entry.get('status')} "
+                    f"(family_pos={format_int(queue_entry.get('family_position'))}, "
+                    f"age_steps={format_int(queue_entry.get('age_steps'))})"
+                )
             else:
                 print(
                     f"Queue:      #{queue_entry.get('queue_position')} of "
                     f"{waiting_count} waiting (status={queue_entry.get('status')}, "
-                    f"family_pos={queue_entry.get('family_position')}, "
-                    f"age_steps={queue_entry.get('age_steps', 0)}, "
-                    f"eff_pos={queue_entry.get('effective_position')})"
+                    f"family_pos={format_int(queue_entry.get('family_position'))}, "
+                    f"age_steps={format_int(queue_entry.get('age_steps'))}, "
+                    f"eff_pos={format_int(queue_entry.get('effective_position'))})"
                 )
         elif sub.get("qualified_at") is None and sub.get("status") == "active":
             print("Queue:      awaiting qualification")
         if sub.get("round_score") is not None:
-            print(f"Score:      {_format_score(sub.get('round_score'))}")
+            print(f"Score:      {format_score(sub.get('round_score'))}")
         if rounds:
             print("")
             rows = [
                 [
-                    str(r.get("round_index", "-")),
+                    format_int(r.get("round_index")),
                     "counted" if r.get("counted") else "challenger",
-                    _format_score(r.get("score")),
-                    f"{r.get('rank', '-')}/{r.get('columns', '-')}",
-                    str(r.get("discriminating", "-")),
-                    str(r.get("trivial", "-")),
-                    str(r.get("unsolved", "-")),
-                    _short_ts(r.get("scored_at")),
+                    format_score(r.get("score")),
+                    f"{format_int(r.get('rank'))}/{format_int(r.get('columns'))}",
+                    format_int(r.get("discriminating")),
+                    format_int(r.get("trivial")),
+                    format_int(r.get("unsolved")),
+                    short_ts(r.get("scored_at")),
                 ]
                 for r in rounds
             ]
             print(
-                _format_table(
+                format_table(
                     [
                         "ROUND",
                         "ROLE",
@@ -978,16 +961,16 @@ def _run_status(args: argparse.Namespace) -> int:
             queue_col = "-"
         rows.append(
             [
-                _short_id(sid),
+                short_id(sid),
                 _label(sub),
                 str(sub.get("status") or "-"),
-                _short_ts(sub.get("qualified_at")),
+                short_ts(sub.get("qualified_at")),
                 queue_col,
-                _format_score(sub.get("round_score")),
+                format_score(sub.get("round_score")),
             ]
         )
     print(
-        _format_table(
+        format_table(
             ["SUBMISSION", "NAME", "STATUS", "QUALIFIED", "QUEUE", "SCORE"],
             rows,
         )
@@ -1014,8 +997,8 @@ def _run_rounds(args: argparse.Namespace) -> int:
             f"results={summary.get('answered_results', 0)}/{summary.get('results', 0)}"
         )
         print(
-            f"Opened: {_short_ts(summary.get('opened_at'))}, "
-            f"Scored: {_short_ts(summary.get('scored_at'))}"
+            f"Opened: {short_ts(summary.get('opened_at'))}, "
+            f"Scored: {short_ts(summary.get('scored_at'))}"
             + (
                 f", Void: {summary.get('void_reason')}"
                 if summary.get("void_reason")
@@ -1026,20 +1009,20 @@ def _run_rounds(args: argparse.Namespace) -> int:
             print("")
             col_rows = [
                 [
-                    str(c.get("column_id", "-")),
+                    str(c.get("column_id") or "-"),
                     "counted" if c.get("counted") else "challenger",
-                    _short_id(c.get("submission_id")),
+                    short_id(c.get("submission_id")),
                     "public-default" if c.get("public_default") else _label(c),
-                    _format_score(c.get("score")),
-                    str(c.get("discriminating", "-")),
-                    str(c.get("trivial", "-")),
-                    str(c.get("unsolved", "-")),
-                    str(c.get("duplicate", "-")),
+                    format_score(c.get("score")),
+                    format_int(c.get("discriminating")),
+                    format_int(c.get("trivial")),
+                    format_int(c.get("unsolved")),
+                    format_int(c.get("duplicate")),
                 ]
                 for c in columns
             ]
             print(
-                _format_table(
+                format_table(
                     [
                         "COL",
                         "ROLE",
@@ -1058,16 +1041,16 @@ def _run_rounds(args: argparse.Namespace) -> int:
             print("")
             st_rows = [
                 [
-                    str(s.get("rank", "-")),
-                    str(s.get("agent_name") or _short_id(s.get("agent_id"))),
-                    _format_score(s.get("pairwise_score")),
+                    format_int(s.get("rank")),
+                    str(s.get("agent_name") or short_id(s.get("agent_id"))),
+                    format_score(s.get("pairwise_score")),
                     f"{s.get('wins', 0)}-{s.get('ties', 0)}-{s.get('losses', 0)}",
-                    _format_score(s.get("common_mean")),
+                    format_score(s.get("common_mean")),
                 ]
                 for s in standings
             ]
             print(
-                _format_table(
+                format_table(
                     ["RANK", "AGENT", "PAIRWISE", "W-T-L", "MEAN"],
                     st_rows,
                 )
@@ -1088,18 +1071,18 @@ def _run_rounds(args: argparse.Namespace) -> int:
         return 0
     rows = [
         [
-            str(r.get("round_index", "-")),
-            str(r.get("status", "-")),
-            str(r.get("column_count", "-")),
-            str(r.get("panel_size", "-")),
+            format_int(r.get("round_index")),
+            str(r.get("status") or "-"),
+            format_int(r.get("column_count")),
+            format_int(r.get("panel_size")),
             f"{r.get('answered_results', 0)}/{r.get('results', 0)}",
-            _short_ts(r.get("opened_at")),
-            _short_ts(r.get("scored_at")),
+            short_ts(r.get("opened_at")),
+            short_ts(r.get("scored_at")),
         ]
         for r in rounds
     ]
     print(
-        _format_table(
+        format_table(
             ["ROUND", "STATUS", "COLS", "PANEL", "RESULTS", "OPENED", "SCORED"],
             rows,
         )

@@ -472,7 +472,7 @@ class ApiClient:
         result: dict[str, Any] = response.json()
         return result
 
-    # ---- /generator (generator competition, shadow) ---------------------
+    # ---- /generator (generator competition) -----------------------------
 
     def post_generator_submission(self, body: dict[str, Any]) -> dict[str, Any]:
         response = self._request("POST", "/api/v1/generator/submissions", json=body)

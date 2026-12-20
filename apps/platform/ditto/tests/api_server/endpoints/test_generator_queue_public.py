@@ -184,7 +184,10 @@ async def test_public_generator_queue_order_aging_in_flight_and_privacy(
         resp = await client.get("/api/v1/generator/queue")
     assert resp.status_code == 200
     body = resp.json()
-    assert body["waiting_count"] == 2
+    # aged_a shares owner_key with scored_a (a counted incumbent), so it is
+    # labeled owner_has_column and does NOT get a pick position or inflate
+    # waiting_count; fresh_b is the sole pickable waiting entry at #1.
+    assert body["waiting_count"] == 1
     assert body["in_flight_count"] == 1
     assert body["awaiting_qualification"] == 1
 
@@ -195,14 +198,17 @@ async def test_public_generator_queue_order_aging_in_flight_and_privacy(
         str(in_flight_c.submission_id),
     ]
 
-    # Aged follow-up promoted ahead of brand-new family via 3 aging steps.
-    assert entries[0]["queue_position"] == 1
+    # Aged follow-up promoted ahead of brand-new family via 3 aging steps,
+    # but blocked because its owner already holds a counted column.
+    assert entries[0]["status"] == "owner_has_column"
+    assert entries[0]["queue_position"] is None
     assert entries[0]["family_position"] == 1
     assert entries[0]["age_steps"] == 3
     assert entries[0]["effective_position"] == -2
     assert entries[0]["name"] == "alpha-v2"
 
-    assert entries[1]["queue_position"] == 2
+    # Pickable entry is #1 (not shifted to #2 by the blocked owner entry).
+    assert entries[1]["queue_position"] == 1
     assert entries[1]["family_position"] == 0
     assert entries[1]["age_steps"] == 0
     assert entries[1]["effective_position"] == 0

@@ -27,7 +27,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import sys
 import time
@@ -38,7 +37,7 @@ from uuid import UUID, uuid4
 from ditto.miner_cli.api_client import ApiClient
 from ditto.miner_cli.errors import MinerCliError
 from ditto.miner_cli.network import resolve_network
-from ditto.miner_cli.wallet import load_wallet, resolve_wallet_names
+from ditto.miner_cli.wallet import add_wallet_flags, load_wallet, resolve_wallet_names
 
 SIGNATURE_DOMAIN = "ditto-model-training-v1"
 COMMITMENT_PREFIX = "dmt1:"
@@ -558,24 +557,6 @@ def _load_wallet(args: argparse.Namespace) -> tuple[str, Any]:
     return str(handle.hotkey_ss58), wallet
 
 
-def _add_wallet_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--wallet.name",
-        "--wallet-name",
-        "--coldkey",
-        dest="coldkey_name",
-        default=os.environ.get("WALLET_NAME"),
-    )
-    parser.add_argument(
-        "--wallet.hotkey",
-        "--wallet-hotkey",
-        "--hotkey",
-        dest="hotkey_name",
-        default=os.environ.get("HOTKEY_NAME"),
-    )
-    parser.add_argument("-y", "--yes", action="store_true")
-
-
 def add_subparser(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     *,
@@ -588,12 +569,16 @@ def add_subparser(
     )
     sub = p.add_subparsers(dest="mt_command", required=True)
 
-    p_init = sub.add_parser("init-recipe", help="Scaffold a starter recipe + dataset")
+    p_init = sub.add_parser(
+        "init-recipe", help="Scaffold a starter recipe + dataset", parents=parents
+    )
     p_init.add_argument("dir", type=Path)
     p_init.add_argument("--role", default="executor", choices=ALLOWED_ROLES)
     p_init.add_argument("--base", default="qwen3.5-2b")
 
-    p_man = sub.add_parser("manifest", help="Generate training-manifest.json")
+    p_man = sub.add_parser(
+        "manifest", help="Generate training-manifest.json", parents=parents
+    )
     p_man.add_argument("dir", type=Path)
     p_man.add_argument("--role", default="executor", choices=ALLOWED_ROLES)
     p_man.add_argument("--base", default="qwen3.5-2b")
@@ -619,40 +604,47 @@ def add_subparser(
     )
 
     p_val = sub.add_parser(
-        "validate", help="Offline validate recipe + datasets + manifest"
+        "validate",
+        help="Offline validate recipe + datasets + manifest",
+        parents=parents,
     )
     p_val.add_argument("dir", type=Path)
 
     p_commit = sub.add_parser(
-        "commit", help="Write on-chain dmt1:<manifest_sha256> commitment"
+        "commit",
+        help="Write on-chain dmt1:<manifest_sha256> commitment",
+        parents=parents,
     )
     p_commit.add_argument("--manifest", type=Path, required=True)
-    _add_wallet_args(p_commit)
-    p_commit.add_argument("--network", default="finney")
+    add_wallet_flags(p_commit, include_yes=True)
     p_commit.add_argument("--netuid", type=int, default=DEFAULT_NETUID)
 
-    p_sub = sub.add_parser("submit", help="Sign and submit a committed training bundle")
+    p_sub = sub.add_parser(
+        "submit",
+        help="Sign and submit a committed training bundle",
+        parents=parents,
+    )
     p_sub.add_argument("--repo", required=True)
     p_sub.add_argument("--revision", required=True)
     p_sub.add_argument("--manifest", type=Path, required=True)
-    _add_wallet_args(p_sub)
-    p_sub.add_argument("--network", default="finney")
+    add_wallet_flags(p_sub, include_yes=True)
 
-    p_stat = sub.add_parser("status", help="List your model_training submissions")
+    p_stat = sub.add_parser(
+        "status", help="List your model_training submissions", parents=parents
+    )
     p_stat.add_argument("--ss58", dest="ss58", help="Hotkey SS58 address to list")
-    _add_wallet_args(p_stat)
-    p_stat.add_argument("--network", default="finney")
+    add_wallet_flags(p_stat, include_yes=True)
     p_stat.add_argument("--limit", type=int, default=20)
 
-    p_board = sub.add_parser(
-        "board", help="Show the current model_training shadow board"
+    sub.add_parser(
+        "board", help="Show the current model_training shadow board", parents=parents
     )
-    p_board.add_argument("--network", default="finney")
 
     p_rel = sub.add_parser(
-        "releases", help="List publicly released crowned datasets & recipes"
+        "releases",
+        help="List publicly released crowned datasets & recipes",
+        parents=parents,
     )
-    p_rel.add_argument("--network", default="finney")
     p_rel.add_argument("--limit", type=int, default=20)
 
     p.set_defaults(func=run)

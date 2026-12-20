@@ -38,7 +38,7 @@ from ditto.miner_cli.api_client import ApiClient
 from ditto.miner_cli.confirm import prompt_input
 from ditto.miner_cli.errors import MinerCliError
 from ditto.miner_cli.network import resolve_network
-from ditto.miner_cli.wallet import load_wallet, resolve_wallet_names
+from ditto.miner_cli.wallet import add_wallet_flags, load_wallet, resolve_wallet_names
 
 # Wire constants. Platform pins the same values in
 # ``apps/platform/ditto/api_models/model_context.py``; the tests check both.
@@ -348,6 +348,7 @@ def add_subparser(
     *,
     parents: list[argparse.ArgumentParser] | None = None,
 ) -> argparse.ArgumentParser:
+    sub_parents = parents or []
     parser = subparsers.add_parser(
         "model-context",
         help="Context-model (CPM) competition: manifest, commit, submit.",
@@ -356,12 +357,14 @@ def add_subparser(
             "of an allowlisted Qwen3.5 base). Weight-zero while the "
             "competition is in shadow."
         ),
-        parents=parents or [],
+        parents=sub_parents,
     )
     subs = parser.add_subparsers(dest="model_context_command", required=True)
 
     manifest = subs.add_parser(
-        "manifest", help="Hash the model files and write cpm-manifest.json."
+        "manifest",
+        help="Hash the model files and write cpm-manifest.json.",
+        parents=sub_parents,
     )
     manifest.add_argument("dir", type=Path)
     manifest.add_argument(
@@ -389,6 +392,7 @@ def add_subparser(
     commit = subs.add_parser(
         "commit",
         help="Write the on-chain commitment dcpm1:<manifest_sha256> for your hotkey.",
+        parents=sub_parents,
     )
     commit.add_argument("--manifest", type=Path, required=True)
     commit.add_argument(
@@ -399,30 +403,38 @@ def add_subparser(
         default=os.environ.get("NETUID") or str(DEFAULT_NETUID),
         help=f"Subnet to commit on. Env: NETUID. Defaults to {DEFAULT_NETUID}.",
     )
-    _wallet_flags(commit)
+    add_wallet_flags(commit, include_yes=True)
     commit.set_defaults(func=run)
 
     submit = subs.add_parser(
-        "submit", help="Sign and submit a public Hugging Face revision."
+        "submit",
+        help="Sign and submit a public Hugging Face revision.",
+        parents=sub_parents,
     )
     submit.add_argument("--repo", required=True, help="Hugging Face OWNER/NAME.")
     submit.add_argument(
         "--revision", required=True, help="Full 40-hex commit SHA, not a branch."
     )
     submit.add_argument("--manifest", type=Path, required=True)
-    _wallet_flags(submit)
+    add_wallet_flags(submit, include_yes=True)
     submit.set_defaults(func=run)
 
-    status = subs.add_parser("status", help="List a hotkey's submissions.")
+    status = subs.add_parser(
+        "status", help="List a hotkey's submissions.", parents=sub_parents
+    )
     status.add_argument("--ss58", dest="ss58", help="Hotkey address to list.")
-    _wallet_flags(status)
+    add_wallet_flags(status, include_yes=True)
     status.set_defaults(func=run)
 
-    board = subs.add_parser("board", help="Show the current season's board.")
+    board = subs.add_parser(
+        "board", help="Show the current season's board.", parents=sub_parents
+    )
     board.set_defaults(func=run)
 
     practice = subs.add_parser(
-        "practice", help="Score a model locally with cpm-scorer (the scorer's path)."
+        "practice",
+        help="Score a model locally with cpm-scorer (the scorer's path).",
+        parents=sub_parents,
     )
     practice.add_argument(
         "model", help="'base', a model directory, or HF_REPO@REVISION."
@@ -442,22 +454,6 @@ def add_subparser(
     )
     practice.set_defaults(func=run)
     return parser
-
-
-def _wallet_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--wallet.name",
-        "--coldkey",
-        dest="coldkey_name",
-        default=os.environ.get("WALLET_NAME"),
-    )
-    parser.add_argument(
-        "--wallet.hotkey",
-        "--hotkey",
-        dest="hotkey_name",
-        default=os.environ.get("HOTKEY_NAME"),
-    )
-    parser.add_argument("-y", "--yes", action="store_true")
 
 
 def _load_wallet(args: argparse.Namespace) -> tuple[str, Any]:

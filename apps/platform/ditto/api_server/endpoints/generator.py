@@ -775,10 +775,6 @@ async def public_challenger_queue(
     for entry in selection.queue:
         row = entry.row
         column = by_submission.get(str(row.submission_id))
-        if entry.in_flight_round is None:
-            position += 1
-        else:
-            in_flight_count += 1
         status: ChallengerQueueStatus
         if column is not None:
             status = "counted" if column["counted"] else "challenger"
@@ -788,10 +784,15 @@ async def public_challenger_queue(
             status = "owner_has_column"
         else:
             status = "waiting"
+        pickable = entry.in_flight_round is None and status != "owner_has_column"
+        if pickable:
+            position += 1
+        elif entry.in_flight_round is not None:
+            in_flight_count += 1
         identity = identities.get(row.submission_id)
         entries.append(
             PublicGeneratorChallengerQueueEntry(
-                queue_position=position if entry.in_flight_round is None else None,
+                queue_position=position if pickable else None,
                 submission_id=row.submission_id,
                 miner_hotkey=row.miner_hotkey,
                 name=identity.name if identity else row.name,
