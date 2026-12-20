@@ -82,12 +82,16 @@ func TestApplySliceRealizationEnforceShadowAndOff(t *testing.T) {
 		t.Fatalf("off posture mutated column: realization=%+v rx=%+v", offCol.Realization, offCol.CaseRxWeights)
 	}
 
+	one := 1
+	zero := 0
+	three := 3
+
 	// Posture "shadow" runs RealizePack for telemetry without mutating col.Pack or CaseRxWeights.
 	shadowCol := col
 	shadowSpec := &duelingRealizationSpec{
 		Posture:         "shadow",
 		SeasonSecretHex: hex.EncodeToString(secret),
-		DecoysPerCase:   1,
+		DecoysPerCase:   &one,
 		Bank:            bank,
 	}
 	shadowSummary, err := applySliceRealization(protocol.BenchVersionV20, shadowSpec, &shadowCol)
@@ -111,25 +115,47 @@ func TestApplySliceRealizationEnforceShadowAndOff(t *testing.T) {
 		t.Fatal("expected error for undersized season_secret_hex")
 	}
 
-	// Missing skeleton collection reports 0 missing once bank is filled, and >0 when bank is empty.
+	// Missing skeleton collection reports 0 missing once bank is filled, >0 when bank
+	// has fewer decoys than configured, and >0 when bank is empty.
 	missingFull, err := collectMissingRealizationSkeletons(shadowSpec, []challenge.SliceDatasetColumn{col})
 	if err != nil || len(missingFull) != 0 {
 		t.Fatalf("expected 0 missing skeletons with full bank, got %d (err=%v)", len(missingFull), err)
 	}
+	missingMoreDecoys, err := collectMissingRealizationSkeletons(&duelingRealizationSpec{
+		Posture:         "shadow",
+		SeasonSecretHex: hex.EncodeToString(secret),
+		DecoysPerCase:   &three,
+		Bank:            bank,
+	}, []challenge.SliceDatasetColumn{col})
+	if err != nil || len(missingMoreDecoys) == 0 {
+		t.Fatalf("expected missing record skeletons when decoys_per_case=3 exceeds 1 stored decoy, got %d (err=%v)", len(missingMoreDecoys), err)
+	}
 	missingEmpty, err := collectMissingRealizationSkeletons(&duelingRealizationSpec{
 		Posture:         "enforce",
 		SeasonSecretHex: hex.EncodeToString(secret),
-		DecoysPerCase:   1,
+		DecoysPerCase:   &one,
 	}, []challenge.SliceDatasetColumn{col})
 	if err != nil || len(missingEmpty) == 0 {
 		t.Fatalf("expected >0 missing skeletons with empty bank, got %d (err=%v)", len(missingEmpty), err)
+	}
+
+	// Explicit decoys_per_case=0 disables decoy injection even when decoy templates exist.
+	zeroDecoyCol := col
+	zeroSummary, err := applySliceRealization(protocol.BenchVersionV20, &duelingRealizationSpec{
+		Posture:         "shadow",
+		SeasonSecretHex: hex.EncodeToString(secret),
+		DecoysPerCase:   &zero,
+		Bank:            bank,
+	}, &zeroDecoyCol)
+	if err != nil || zeroSummary == nil || zeroSummary.DecoysInjected != 0 {
+		t.Fatalf("expected 0 decoys with explicit decoys_per_case=0, got summary=%+v err=%v", zeroSummary, err)
 	}
 
 	// Posture "enforce" realizes pack, injects decoys, and attaches rx weights.
 	spec := &duelingRealizationSpec{
 		Posture:         "enforce",
 		SeasonSecretHex: hex.EncodeToString(secret),
-		DecoysPerCase:   1,
+		DecoysPerCase:   &one,
 		Bank:            bank,
 		CaseRxWeights: map[string]map[string]float64{
 			"c0": {p.Cases[0].ID: protocol.DuelingRxSolvedWeight},
@@ -165,7 +191,7 @@ func TestApplySliceRealizationEnforceShadowAndOff(t *testing.T) {
 	fbSummary, err := applySliceRealization(protocol.BenchVersionV20, &duelingRealizationSpec{
 		Posture:         "enforce",
 		SeasonSecretHex: hex.EncodeToString(secret),
-		DecoysPerCase:   1,
+		DecoysPerCase:   &one,
 		RxSolvedWeight:  &rx,
 		Bank: &challenge.RealizationBank{
 			Contract:    challenge.RealizationBankContractV1,

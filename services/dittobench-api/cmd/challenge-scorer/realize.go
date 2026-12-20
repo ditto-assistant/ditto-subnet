@@ -24,7 +24,7 @@ const (
 type duelingRealizationSpec struct {
 	Posture         string                        `json:"posture,omitempty"` // "off" | "shadow" | "enforce"
 	SeasonSecretHex string                        `json:"season_secret_hex,omitempty"`
-	DecoysPerCase   int                           `json:"decoys_per_case,omitempty"`
+	DecoysPerCase   *int                          `json:"decoys_per_case,omitempty"`
 	RxSolvedWeight  *float64                      `json:"rx_solved_weight,omitempty"`
 	Model           string                        `json:"model,omitempty"`
 	Bank            *challenge.RealizationBank    `json:"bank,omitempty"`
@@ -99,6 +99,16 @@ func realizationActive(benchVersion int, spec *duelingRealizationSpec) bool {
 		(spec.Posture == "shadow" || spec.Posture == "enforce")
 }
 
+func effectiveDecoysPerCase(spec *duelingRealizationSpec) int {
+	if spec == nil || spec.DecoysPerCase == nil {
+		return challenge.DefaultDecoysPerCase
+	}
+	if *spec.DecoysPerCase < 0 {
+		return 0
+	}
+	return *spec.DecoysPerCase
+}
+
 func collectMissingRealizationSkeletons(spec *duelingRealizationSpec, cols []challenge.SliceDatasetColumn) ([]challenge.SkeletonEntry, error) {
 	if spec == nil {
 		return nil, nil
@@ -107,10 +117,7 @@ func collectMissingRealizationSkeletons(spec *duelingRealizationSpec, cols []cha
 	if err != nil || len(secret) != challenge.SeasonSecretBytes {
 		return nil, fmt.Errorf("invalid realization season_secret_hex (must decode to %d bytes)", challenge.SeasonSecretBytes)
 	}
-	decoysWanted := spec.DecoysPerCase
-	if decoysWanted == 0 {
-		decoysWanted = challenge.DefaultDecoysPerCase
-	}
+	decoysWanted := effectiveDecoysPerCase(spec)
 	missingByDigest := map[string]challenge.SkeletonEntry{}
 	for _, col := range cols {
 		if len(col.Pack) == 0 {
@@ -130,7 +137,7 @@ func collectMissingRealizationSkeletons(spec *duelingRealizationSpec, cols []cha
 		}
 		for _, e := range entries {
 			hasPara := spec.Bank != nil && len(spec.Bank.Paraphrases[e.Digest]) > 0
-			hasDecoy := e.Kind != "record" || decoysWanted <= 0 || (spec.Bank != nil && len(spec.Bank.Decoys[e.Digest]) > 0)
+			hasDecoy := e.Kind != "record" || decoysWanted <= 0 || (spec.Bank != nil && len(spec.Bank.Decoys[e.Digest]) >= decoysWanted)
 			if !hasPara || !hasDecoy {
 				if existing, ok := missingByDigest[e.Digest]; !ok || (existing.Kind != "record" && e.Kind == "record") {
 					missingByDigest[e.Digest] = e
@@ -173,10 +180,7 @@ func applySliceRealization(benchVersion int, spec *duelingRealizationSpec, col *
 	if err != nil {
 		return nil, fmt.Errorf("column %s: decode source pack for realization: %w", col.ColumnID, err)
 	}
-	decoys := spec.DecoysPerCase
-	if decoys == 0 {
-		decoys = challenge.DefaultDecoysPerCase
-	}
+	decoys := effectiveDecoysPerCase(spec)
 	realized, rep, err := challenge.RealizePack(p, *spec.Bank, challenge.RealizeOptions{
 		SeasonSecret:  secret,
 		SliceSeed:     col.SliceSeed,

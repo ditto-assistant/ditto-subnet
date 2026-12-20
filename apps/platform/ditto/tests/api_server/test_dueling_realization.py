@@ -16,11 +16,14 @@ from ditto.api_models.dueling import (
 from ditto.api_models.generator import GeneratorCompetitionSettings
 from ditto.api_server.dueling_realization import (
     DEFAULT_REALIZER_MODEL,
+    REALIZATION_ATTEMPTS_DETAIL_KEY,
     REALIZATION_BANK_CONTRACT,
     REALIZATION_BANK_DETAIL_KEY,
     REALIZATION_STATS_DETAIL_KEY,
     RealizationBankError,
+    _build_batch_prompt,
     accumulate_slice_realization_stats,
+    bank_digest,
     build_slice_realization_spec,
     check_decoy_skeleton,
     check_paraphrase_skeleton,
@@ -37,6 +40,7 @@ def _digest(text: str) -> str:
 def _make_season(
     *,
     bench_version: int = 20,
+    season_index: int = 26300,
     status: str = "open",
 ) -> DuelingSeason:
     now = datetime.now(UTC)
@@ -44,7 +48,7 @@ def _make_season(
     return DuelingSeason(
         id=uuid4(),
         bench_version=bench_version,
-        season_index=26300,
+        season_index=season_index,
         shadow=False,
         status=status,
         commitment="a" * 64,
@@ -159,7 +163,56 @@ def test_build_slice_realization_spec_gates_version_and_posture() -> None:
     assert enforce_spec.rx_solved_weight == 0.3
 
     assert REALIZATION_BANK_DETAIL_KEY in _PRIVATE_DETAIL_KEYS
+    assert REALIZATION_ATTEMPTS_DETAIL_KEY in _PRIVATE_DETAIL_KEYS
     assert REALIZATION_STATS_DETAIL_KEY not in _PRIVATE_DETAIL_KEYS
+
+
+def test_bank_digest_matches_go_digest() -> None:
+    # Exact SHA-256 parity with Go challenge.RealizationBank.Digest()
+    # (pinned in research/dittobench-datagen/challenge/realize_test.go).
+    full_bank = {
+        "contract": REALIZATION_BANK_CONTRACT,
+        "model": "google/gemini-2.5-flash",
+        "style_key": "0123456789abcdef",
+        "paraphrases": {
+            "b": ["{S0} < {S1} & {S2} > ok\u2028line\u2029end"],
+            "a": ["plain {S0}"],
+        },
+        "decoys": {"b": ["decoy {S0} & {S1}"]},
+    }
+    assert (
+        bank_digest(full_bank)
+        == "e6adc68061385512246c905e0409a7ee7953f7b1a0dd3d3871f655fb9bec741a"
+    )
+
+    minimal_bank = {
+        "contract": REALIZATION_BANK_CONTRACT,
+        "model": "",
+        "style_key": "",
+        "paraphrases": {"a": ["only para {S0}"]},
+        "decoys": {},
+    }
+    assert (
+        bank_digest(minimal_bank)
+        == "74408de72d412d623df6a2d409d66406976195bf6705cd45b54b1c78019c2fdb"
+    )
+
+
+def test_build_batch_prompt_honors_decoys_per_case() -> None:
+    entry = DuelingRealizationSkeletonEntry(
+        digest=_digest("{S0} visits {S1}."),
+        kind="record",
+        skeleton="{S0} visits {S1}.",
+    )
+    sys0, _ = _build_batch_prompt([entry], style_key="k0", decoys_per_case=0)
+    assert 'For kind="record", return "decoys": [].' in sys0
+    assert "DECOY" not in sys0
+
+    sys1, _ = _build_batch_prompt([entry], style_key="k1", decoys_per_case=1)
+    assert "generate 1 distinct semantic DECOY template" in sys1
+
+    sys4, _ = _build_batch_prompt([entry], style_key="k4", decoys_per_case=4)
+    assert "generate 4 distinct semantic DECOY templates" in sys4
 
 
 @pytest.mark.asyncio
@@ -225,12 +278,12 @@ async def test_fill_season_realization_bank_monotonic_and_guarded(
         entries: list[DuelingRealizationSkeletonEntry],
         model: str,
         style_key: str,
-        want_decoys: bool,
+        decoys_per_case: int,
     ) -> dict[str, dict[str, list[str]]]:
         nonlocal calls
         calls += 1
         assert model == "test/realizer-flash"
-        assert want_decoys is True
+        assert decoys_per_case == 2
         assert style_key
         out: dict[str, dict[str, list[str]]] = {}
         for e in entries:
@@ -242,6 +295,7 @@ async def test_fill_season_realization_bank_monotonic_and_guarded(
                     ],
                     "decoys": [
                         "{S0} passed by {S1} last week and skipped going in.",
+                        "{S0} heard about {S1} from a friend but never went.",
                         "{S0} is a regular at {S1}.",  # rejected as identical
                     ],
                 }
@@ -268,7 +322,8 @@ async def test_fill_season_realization_bank_monotonic_and_guarded(
     assert resp1.newly_realized == 2
     assert resp1.bank.paraphrases[rec_digest] == ["{S0} drops by {S1} all the time."]
     assert resp1.bank.decoys[rec_digest] == [
-        "{S0} passed by {S1} last week and skipped going in."
+        "{S0} passed by {S1} last week and skipped going in.",
+        "{S0} heard about {S1} from a friend but never went.",
     ]
     assert resp1.bank.paraphrases[q_digest] == ["Which spot counts {S0} as a regular?"]
 
@@ -311,3 +366,164 @@ async def test_fill_season_realization_bank_monotonic_and_guarded(
     assert stats["slices_realized"] == 1
     assert stats["decoys_injected"] == 70
     assert stats["rx_discounted_cases"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decoy_count", [0, 1, 4])
+async def test_fill_season_realization_bank_decoys_count_zero_one_and_four(
+    session: AsyncSession,
+    decoy_count: int,
+) -> None:
+    season = _make_season(
+        bench_version=20, season_index=26400 + decoy_count, status="open"
+    )
+    season_id = season.id
+    lease_id = uuid4()
+    now = datetime.now(UTC)
+    prep = DuelingSlicePreparation(
+        id=uuid4(),
+        season_id=season_id,
+        run_seed=100 + decoy_count,
+        status="leased",
+        lease_id=lease_id,
+        lease_expires_at=now + timedelta(minutes=10),
+        attempts=1,
+    )
+    session.add_all([season, prep])
+    await session.commit()
+
+    rec_skel = "{S0} ordered {S1}."
+    rec_digest = _digest(rec_skel)
+    req = DuelingRealizationBankFillRequest(
+        lease_id=lease_id,
+        season_id=season_id,
+        skeletons=[
+            DuelingRealizationSkeletonEntry(
+                digest=rec_digest, kind="record", skeleton=rec_skel
+            )
+        ],
+    )
+    seen_counts: list[int] = []
+
+    async def fake_realizer(
+        entries: list[DuelingRealizationSkeletonEntry],
+        _model: str,
+        _style_key: str,
+        requested_decoys: int,
+    ) -> dict[str, dict[str, list[str]]]:
+        seen_counts.append(requested_decoys)
+        return {
+            entries[0].digest: {
+                "paraphrases": ["{S0} placed an order for {S1}."],
+                "decoys": [
+                    f"{{S0}} considered {{S1}} option {idx} and declined."
+                    for idx in range(requested_decoys)
+                ],
+            }
+        }
+
+    resp = await fill_season_realization_bank(
+        session,
+        payload=req,
+        settings=GeneratorCompetitionSettings(
+            realizer_posture="shadow",
+            realizer_decoys_per_case=decoy_count,
+        ),
+        inference_config=None,
+        realizer_fn=fake_realizer,
+    )
+    assert seen_counts == [decoy_count]
+    assert len(resp.bank.decoys.get(rec_digest, [])) == decoy_count
+
+
+@pytest.mark.asyncio
+async def test_fill_season_realization_bank_caps_rejected_retries_and_refunds_transient(
+    session: AsyncSession,
+) -> None:
+    season = _make_season(bench_version=20, status="open")
+    season_id = season.id
+    lease_id = uuid4()
+    now = datetime.now(UTC)
+    prep = DuelingSlicePreparation(
+        id=uuid4(),
+        season_id=season_id,
+        run_seed=777,
+        status="leased",
+        lease_id=lease_id,
+        lease_expires_at=now + timedelta(minutes=10),
+        attempts=1,
+    )
+    session.add_all([season, prep])
+    await session.commit()
+
+    bad_skel = "{S0} works at {S1}."
+    bad_digest = _digest(bad_skel)
+    req = DuelingRealizationBankFillRequest(
+        lease_id=lease_id,
+        season_id=season_id,
+        skeletons=[
+            DuelingRealizationSkeletonEntry(
+                digest=bad_digest, kind="record", skeleton=bad_skel
+            )
+        ],
+    )
+    settings = GeneratorCompetitionSettings(
+        realizer_posture="shadow",
+        realizer_decoys_per_case=2,
+    )
+
+    # Transient upstream failure must refund the reserved attempt.
+    transient_calls = 0
+
+    async def transient_fail_realizer(
+        _entries: list[DuelingRealizationSkeletonEntry],
+        _model: str,
+        _style_key: str,
+        _decoys: int,
+    ) -> dict[str, dict[str, list[str]]]:
+        nonlocal transient_calls
+        transient_calls += 1
+        raise RealizationBankError("upstream 503", status_code=503)
+
+    with pytest.raises(RealizationBankError) as exc_info:
+        await fill_season_realization_bank(
+            session,
+            payload=req,
+            settings=settings,
+            inference_config=None,
+            realizer_fn=transient_fail_realizer,
+        )
+    assert exc_info.value.status_code == 503
+    assert transient_calls == 1
+
+    # Structurally rejected outputs consume attempts and stop retrying after the limit.
+    rejected_calls = 0
+
+    async def always_invalid_realizer(
+        entries: list[DuelingRealizationSkeletonEntry],
+        _model: str,
+        _style_key: str,
+        _decoys: int,
+    ) -> dict[str, dict[str, list[str]]]:
+        nonlocal rejected_calls
+        rejected_calls += 1
+        return {
+            entries[0].digest: {
+                "paraphrases": ["{S0} never works at {S1}."],  # negation_flip
+                "decoys": ["{S0} works at {S1}."],  # identical_to_original
+            }
+        }
+
+    for _ in range(4):
+        resp = await fill_season_realization_bank(
+            session,
+            payload=req,
+            settings=settings,
+            inference_config=None,
+            realizer_fn=always_invalid_realizer,
+        )
+        assert resp.newly_realized == 0
+        assert bad_digest not in resp.bank.paraphrases
+
+    # Capped at _MAX_ATTEMPTS_PER_SKELETON (2) paid calls despite 4 replays.
+    assert rejected_calls == 2

@@ -60,12 +60,14 @@ logger = logging.getLogger(__name__)
 REALIZATION_BANK_CONTRACT = "dittobench-realization-bank/v1"
 DEFAULT_REALIZER_MODEL = "google/gemini-2.5-flash"
 REALIZATION_BANK_DETAIL_KEY = "realization_bank"
+REALIZATION_ATTEMPTS_DETAIL_KEY = "realization_attempts"
 REALIZATION_STATS_DETAIL_KEY = "realization_stats"
 
 _MAX_SKELETONS_PER_LLM_BATCH = 20
 _MAX_LLM_CONCURRENCY = 4
 _MAX_CANDIDATE_CHARS = 1000
 _LLM_TIMEOUT_SECONDS = 45.0
+_MAX_ATTEMPTS_PER_SKELETON = 2
 
 _SLOT_RE = re.compile(r"\{S\d+\}")
 _WORD_RE = re.compile(r"[A-Za-z][A-Za-z'-]*")
@@ -309,7 +311,7 @@ class RealizationBankError(Exception):
 
 
 RealizerBatchFn = Callable[
-    [list[DuelingRealizationSkeletonEntry], str, str, bool],
+    [list[DuelingRealizationSkeletonEntry], str, str, int],
     Awaitable[dict[str, dict[str, list[str]]]],
 ]
 
@@ -336,21 +338,31 @@ def empty_realization_bank(*, season_secret: bytes, model: str) -> dict[str, Any
 
 
 def bank_digest(bank: dict[str, Any]) -> str:
-    """Canonical SHA-256 of a serialized bank dict (deterministic key order)."""
+    """Canonical SHA-256 matching Go's ``challenge.RealizationBank.Digest()``."""
     payload: dict[str, Any] = {
-        "contract": str(bank.get("contract") or REALIZATION_BANK_CONTRACT),
-        "model": str(bank.get("model") or ""),
-        "style_key": str(bank.get("style_key") or ""),
-        "paraphrases": {
-            str(k): list(v) for k, v in sorted((bank.get("paraphrases") or {}).items())
-        },
+        "contract": str(bank.get("contract") or REALIZATION_BANK_CONTRACT)
+    }
+    model = str(bank.get("model") or "")
+    if model:
+        payload["model"] = model
+    style_key = str(bank.get("style_key") or "")
+    if style_key:
+        payload["style_key"] = style_key
+    payload["paraphrases"] = {
+        str(k): list(v) for k, v in sorted((bank.get("paraphrases") or {}).items())
     }
     decoys = bank.get("decoys") or {}
     if decoys:
         payload["decoys"] = {str(k): list(v) for k, v in sorted(decoys.items())}
-    encoded = json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
+    encoded_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    encoded = (
+        encoded_json.replace("&", r"\u0026")
+        .replace("<", r"\u003c")
+        .replace(">", r"\u003e")
+        .replace("\u2028", r"\u2028")
+        .replace("\u2029", r"\u2029")
+        .encode("utf-8")
+    )
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -483,8 +495,9 @@ def _build_batch_prompt(
     entries: list[DuelingRealizationSkeletonEntry],
     *,
     style_key: str,
-    want_decoys: bool,
+    decoys_per_case: int,
 ) -> tuple[str, str]:
+    decoy_target = max(0, int(decoys_per_case))
     system = (
         "You are a precision benchmark text realizer. You receive value-blind "
         "skeleton templates containing numbered placeholders like {S0}, {S1}, etc. "
@@ -505,13 +518,14 @@ def _build_batch_prompt(
         'question-to-record topical linkage stays intact, and return "decoys": [].\n'
         '4. For kind="record"'
         + (
-            ', also generate 2 semantic DECOY templates in "decoys": each decoy '
-            "MUST keep the exact same placeholders ({S0}, {S1}, ...) but change "
-            "the meaning so it DOES NOT assert the original fact (e.g. ruled out, "
-            "declined, heard about from a friend and never tried, considered and "
-            "skipped, used to years ago and stopped). Never assert the fact in "
-            "a decoy."
-            if want_decoys
+            f", also generate {decoy_target} distinct semantic DECOY "
+            f'{"template" if decoy_target == 1 else "templates"} in "decoys": '
+            "each decoy MUST keep the exact same placeholders ({S0}, {S1}, ...) "
+            "but change the meaning so it DOES NOT assert the original fact "
+            "(e.g. ruled out, declined, heard about from a friend and never "
+            "tried, considered and skipped, used to years ago and stopped). "
+            "Never assert the fact in a decoy."
+            if decoy_target > 0
             else ', return "decoys": [].'
         )
     )
@@ -527,7 +541,7 @@ async def _call_openrouter_batch(
     *,
     model: str,
     style_key: str,
-    want_decoys: bool,
+    decoys_per_case: int,
     inference_config: InferenceProxyConfig,
     http_client: httpx.AsyncClient,
 ) -> dict[str, dict[str, list[str]]]:
@@ -537,7 +551,7 @@ async def _call_openrouter_batch(
             status_code=503,
         )
     system, user = _build_batch_prompt(
-        entries, style_key=style_key, want_decoys=want_decoys
+        entries, style_key=style_key, decoys_per_case=decoys_per_case
     )
     payload: dict[str, Any] = {
         "model": model,
@@ -612,12 +626,13 @@ async def _generate_verified_realizations(
     *,
     model: str,
     style_key: str,
-    want_decoys: bool,
+    decoys_per_case: int,
     inference_config: InferenceProxyConfig | None,
     realizer_fn: RealizerBatchFn | None = None,
 ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
     if not entries:
         return {}, {}
+    decoy_target = max(0, int(decoys_per_case))
     chunks = [
         entries[i : i + _MAX_SKELETONS_PER_LLM_BATCH]
         for i in range(0, len(entries), _MAX_SKELETONS_PER_LLM_BATCH)
@@ -626,7 +641,7 @@ async def _generate_verified_realizations(
     if realizer_fn is not None:
         for chunk in chunks:
             raw_by_digest.update(
-                await realizer_fn(chunk, model, style_key, want_decoys)
+                await realizer_fn(chunk, model, style_key, decoy_target)
             )
     else:
         if inference_config is None or not inference_config.openrouter_api_key:
@@ -645,7 +660,7 @@ async def _generate_verified_realizations(
                         chunk,
                         model=model,
                         style_key=style_key,
-                        want_decoys=want_decoys,
+                        decoys_per_case=decoy_target,
                         inference_config=inference_config,
                         http_client=client,
                     )
@@ -669,7 +684,7 @@ async def _generate_verified_realizations(
         if good_paras:
             verified_paras[entry.digest] = good_paras
 
-        if want_decoys and entry.kind == "record":
+        if decoy_target > 0 and entry.kind == "record":
             good_decoys: list[str] = []
             seen_d: set[str] = set(seen_p)
             for decoy in candidate.get("decoys") or ():
@@ -698,7 +713,9 @@ async def fill_season_realization_bank(
             "realizer_posture is off; bank fill is disabled", status_code=409
         )
 
-    # Phase 1: short read transaction (no lock held across LLM I/O).
+    # Phase 1: short FOR UPDATE transaction to validate the lease, filter
+    # missing skeletons, and durably reserve one attempt per missing digest
+    # before making any external OpenRouter call (no DB lock held across I/O).
     prep = await session.scalar(
         select(DuelingSlicePreparation).where(
             DuelingSlicePreparation.season_id == payload.season_id,
@@ -707,13 +724,20 @@ async def fill_season_realization_bank(
         )
     )
     if prep is None:
+        await session.rollback()
         raise RealizationBankError(
             "slice lease is not active for this season", status_code=409
         )
-    season = await session.get(DuelingSeason, payload.season_id)
+    season = await session.scalar(
+        select(DuelingSeason)
+        .where(DuelingSeason.id == payload.season_id)
+        .with_for_update()
+    )
     if season is None or season.status != "open":
+        await session.rollback()
         raise RealizationBankError("dueling season is not open", status_code=409)
     if not is_realized_bench_version(season.bench_version):
+        await session.rollback()
         raise RealizationBankError(
             f"bench v{season.bench_version} does not use a realization bank",
             status_code=409,
@@ -721,8 +745,9 @@ async def fill_season_realization_bank(
 
     model = resolve_realizer_model(settings)
     style_key = season_style_key(season.secret)
-    want_decoys = settings.realizer_decoys_per_case > 0
-    existing_raw = (season.detail or {}).get(REALIZATION_BANK_DETAIL_KEY)
+    decoys_per_case = max(0, int(settings.realizer_decoys_per_case))
+    season_detail = dict(season.detail or {})
+    existing_raw = season_detail.get(REALIZATION_BANK_DETAIL_KEY)
     existing_bank = (
         dict(existing_raw)
         if isinstance(existing_raw, dict)
@@ -731,6 +756,16 @@ async def fill_season_realization_bank(
     )
     existing_paras: dict[str, list[str]] = dict(existing_bank.get("paraphrases") or {})
     existing_decoys: dict[str, list[str]] = dict(existing_bank.get("decoys") or {})
+    existing_attempts_raw = season_detail.get(REALIZATION_ATTEMPTS_DETAIL_KEY)
+    existing_attempts: dict[str, int] = (
+        {
+            str(k): int(v)
+            for k, v in existing_attempts_raw.items()
+            if isinstance(v, int) and v > 0
+        }
+        if isinstance(existing_attempts_raw, dict)
+        else {}
+    )
 
     missing: list[DuelingRealizationSkeletonEntry] = []
     seen_req: set[str] = set()
@@ -738,17 +773,19 @@ async def fill_season_realization_bank(
         if entry.digest in seen_req:
             continue
         seen_req.add(entry.digest)
+        if existing_attempts.get(entry.digest, 0) >= _MAX_ATTEMPTS_PER_SKELETON:
+            continue
         has_para = bool(existing_paras.get(entry.digest))
         has_decoy = (
             entry.kind != "record"
-            or not want_decoys
-            or bool(existing_decoys.get(entry.digest))
+            or decoys_per_case <= 0
+            or len(existing_decoys.get(entry.digest) or ()) >= decoys_per_case
         )
         if not has_para or not has_decoy:
             missing.append(entry)
-    await session.rollback()
 
     if not missing:
+        await session.rollback()
         bank_model = DuelingRealizationBank.model_validate(existing_bank)
         return DuelingRealizationBankFillResponse(
             bank=bank_model,
@@ -756,17 +793,56 @@ async def fill_season_realization_bank(
             newly_realized=0,
         )
 
-    # Phase 2: external OpenRouter realization outside any DB transaction.
-    new_paras, new_decoys = await _generate_verified_realizations(
-        missing,
-        model=str(existing_bank.get("model") or model),
-        style_key=str(existing_bank.get("style_key") or style_key),
-        want_decoys=want_decoys,
-        inference_config=inference_config,
-        realizer_fn=realizer_fn,
-    )
+    reserved_attempts = dict(existing_attempts)
+    for entry in missing:
+        reserved_attempts[entry.digest] = reserved_attempts.get(entry.digest, 0) + 1
+    season_detail[REALIZATION_ATTEMPTS_DETAIL_KEY] = reserved_attempts
+    season.detail = season_detail
+    await session.commit()
 
-    # Phase 3: brief FOR UPDATE transaction for monotonic merge.
+    # Phase 2: external OpenRouter realization outside any DB transaction.
+    # Transient upstream errors refund the reserved attempt so callers can
+    # retry; structurally rejected outputs keep the consumed attempt.
+    try:
+        new_paras, new_decoys = await _generate_verified_realizations(
+            missing,
+            model=str(existing_bank.get("model") or model),
+            style_key=str(existing_bank.get("style_key") or style_key),
+            decoys_per_case=decoys_per_case,
+            inference_config=inference_config,
+            realizer_fn=realizer_fn,
+        )
+    except RealizationBankError:
+        refund_locked = await session.scalar(
+            select(DuelingSeason)
+            .where(DuelingSeason.id == payload.season_id)
+            .with_for_update()
+        )
+        if refund_locked is not None:
+            refund_detail = dict(refund_locked.detail or {})
+            raw_att = refund_detail.get(REALIZATION_ATTEMPTS_DETAIL_KEY)
+            if isinstance(raw_att, dict):
+                updated_att = {
+                    str(k): int(v)
+                    for k, v in raw_att.items()
+                    if isinstance(v, int) and v > 0
+                }
+                for entry in missing:
+                    remaining = updated_att.get(entry.digest, 0) - 1
+                    if remaining > 0:
+                        updated_att[entry.digest] = remaining
+                    else:
+                        updated_att.pop(entry.digest, None)
+                refund_detail[REALIZATION_ATTEMPTS_DETAIL_KEY] = updated_att
+                refund_locked.detail = refund_detail
+                await session.commit()
+            else:
+                await session.rollback()
+        else:
+            await session.rollback()
+        raise
+
+    # Phase 3: brief FOR UPDATE transaction for monotonic bank merge.
     locked = await session.scalar(
         select(DuelingSeason)
         .where(DuelingSeason.id == payload.season_id)
@@ -793,8 +869,19 @@ async def fill_season_realization_bank(
             merged_paras[digest] = variants
             newly_realized += 1
     for digest, variants in new_decoys.items():
-        if not merged_decoys.get(digest) and variants:
+        if not variants:
+            continue
+        existing_list = list(merged_decoys.get(digest) or ())
+        if not existing_list:
             merged_decoys[digest] = variants
+        elif len(existing_list) < decoys_per_case:
+            seen_existing = {" ".join(s.split()) for s in existing_list}
+            for cand in variants:
+                norm = " ".join(cand.split())
+                if norm not in seen_existing:
+                    seen_existing.add(norm)
+                    existing_list.append(cand)
+            merged_decoys[digest] = existing_list
 
     merged["paraphrases"] = merged_paras
     merged["decoys"] = merged_decoys

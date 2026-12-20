@@ -556,3 +556,42 @@ func TestCollectPackSkeletonsMatchesRealizePackAndTracksUnrealizedCases(t *testi
 			len(outEmpty.Cases), len(emptyRep.UnrealizedCaseIDs))
 	}
 }
+
+func TestRealizationBankDigestCrossLanguageParity(t *testing.T) {
+	// Pinned against Python ditto.api_server.dueling_realization.bank_digest.
+	full := RealizationBank{
+		Contract: RealizationBankContractV1,
+		Model:    "google/gemini-2.5-flash",
+		StyleKey: "0123456789abcdef",
+		Paraphrases: map[string][]string{
+			"b": {"{S0} < {S1} & {S2} > ok\u2028line\u2029end"},
+			"a": {"plain {S0}"},
+		},
+		Decoys: map[string][]string{
+			"b": {"decoy {S0} & {S1}"},
+		},
+	}
+	gotFull, err := full.Digest()
+	if err != nil {
+		t.Fatalf("full.Digest(): %v", err)
+	}
+	const wantFull = "e6adc68061385512246c905e0409a7ee7953f7b1a0dd3d3871f655fb9bec741a"
+	if gotFull != wantFull {
+		t.Fatalf("full.Digest() = %s, want %s", gotFull, wantFull)
+	}
+
+	minimal := RealizationBank{
+		Contract: RealizationBankContractV1,
+		Paraphrases: map[string][]string{
+			"a": {"only para {S0}"},
+		},
+	}
+	gotMinimal, err := minimal.Digest()
+	if err != nil {
+		t.Fatalf("minimal.Digest(): %v", err)
+	}
+	const wantMinimal = "74408de72d412d623df6a2d409d66406976195bf6705cd45b54b1c78019c2fdb"
+	if gotMinimal != wantMinimal {
+		t.Fatalf("minimal.Digest() = %s, want %s", gotMinimal, wantMinimal)
+	}
+}
