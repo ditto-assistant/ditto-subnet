@@ -73,6 +73,72 @@ class DuelingSliceFallback(DuelingModel):
     tree_sha256: str | None = None
 
 
+class DuelingRealizationBank(DuelingModel):
+    """Signed per-season realization bank (``dittobench-realization-bank/v1``)."""
+
+    contract: str = "dittobench-realization-bank/v1"
+    model: str | None = None
+    style_key: str | None = None
+    paraphrases: dict[str, list[str]] = Field(default_factory=dict)
+    decoys: dict[str, list[str]] = Field(default_factory=dict)
+
+
+class DuelingRealizationSpec(DuelingModel):
+    """Bench v20+ realization settings and bank attached to a slice lease."""
+
+    posture: Literal["off", "shadow", "enforce"] = "off"
+    season_secret_hex: str | None = None
+    decoys_per_case: int = 2
+    rx_solved_weight: float | None = None
+    model: str | None = None
+    bank: DuelingRealizationBank | None = None
+    case_rx_weights: dict[str, dict[str, float]] | None = None
+
+
+class DuelingRealizationSkeletonEntry(DuelingModel):
+    """One value-blind skeleton sent by the scorer to populate the bank."""
+
+    digest: Annotated[str, Field(pattern=_SHA256)]
+    kind: Literal["record", "question"]
+    skeleton: Annotated[str, Field(min_length=1, max_length=4096)]
+
+
+class DuelingRealizationBankFillRequest(DuelingModel):
+    """Scorer request to generate missing realizations for an active slice lease."""
+
+    lease_id: UUID
+    season_id: UUID
+    skeletons: Annotated[
+        list[DuelingRealizationSkeletonEntry], Field(min_length=1, max_length=128)
+    ]
+
+
+class DuelingRealizationBankFillResponse(DuelingModel):
+    """Updated season realization bank returned to the scorer."""
+
+    bank: DuelingRealizationBank
+    bank_sha256: Annotated[str, Field(pattern=_SHA256)]
+    newly_realized: int = 0
+
+
+class DuelingSliceColumnRealizationSummary(DuelingModel):
+    """Compact realization telemetry posted per column on ``POST /dueling-slice``."""
+
+    posture: str
+    model: str | None = None
+    bank_sha256: str | None = None
+    realized_sha256: str | None = None
+    total_records: int = 0
+    realized_records: int = 0
+    fallback_records: int = 0
+    total_questions: int = 0
+    realized_questions: int = 0
+    fallback_questions: int = 0
+    decoys_injected: int = 0
+    dropped_cases: int = 0
+    rx_discounted_cases: int = 0
+
+
 class DuelingWork(DuelingModel):
     """One leased dueling work item (``kind`` names which fields are set)."""
 
@@ -92,6 +158,7 @@ class DuelingWork(DuelingModel):
     cases_per_column: int | None = None
     columns: list[DuelingSliceColumnWork] | None = None
     fallback: DuelingSliceFallback | None = None
+    realization: DuelingRealizationSpec | None = None
 
 
 class DuelingWorkResponse(DuelingModel):
@@ -117,6 +184,7 @@ class DuelingSliceColumnResult(DuelingModel):
     ok: bool
     substituted: bool = False
     error: Annotated[str | None, Field(max_length=8192)] = None
+    realization: DuelingSliceColumnRealizationSummary | None = None
 
 
 class DuelingSliceResult(DuelingModel):
@@ -547,6 +615,9 @@ class PublicDuelingSeason(DuelingModel):
     sources: list[PublicGeneratorSource] = Field(default_factory=list)
     slices: int = 0
     """Slices with a published digest (``.../slices`` lists them)."""
+    realization_bank: dict | None = None
+    """Bench v20+ realization bank, revealed once the season closes its privacy
+    window so ``reproduce-slice`` can replay realized slices byte for byte."""
 
 
 class PublicDuelingSeasonList(DuelingModel):

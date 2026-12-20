@@ -47,6 +47,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ditto.api_models.dueling import (
     DuelingBatteryAck,
     DuelingBatteryResult,
+    DuelingRealizationBankFillRequest,
+    DuelingRealizationBankFillResponse,
     DuelingSliceAck,
     DuelingSliceResult,
     DuelingWorkResponse,
@@ -713,3 +715,30 @@ async def post_dueling_slice(
         status=row.status,  # type: ignore[arg-type]
         slice_sha256=row.slice_sha256,
     )
+
+
+@router.post("/realization-bank", response_model=DuelingRealizationBankFillResponse)
+async def post_realization_bank_fill(
+    request: Request,
+    payload: DuelingRealizationBankFillRequest,
+    _scorer: ScorerDep,
+    session: SessionDep,
+) -> DuelingRealizationBankFillResponse:
+    """Populate missing bench v20+ realization bank entries for an active lease."""
+    from ditto.api_server.dueling_realization import (
+        RealizationBankError,
+        fill_season_realization_bank,
+    )
+
+    resolved = await load_settings(session)
+    inference_config = getattr(request.app.state.config, "inference_proxy", None)
+    try:
+        return await fill_season_realization_bank(
+            session,
+            payload=payload,
+            settings=resolved.settings,
+            inference_config=inference_config,
+        )
+    except RealizationBankError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc

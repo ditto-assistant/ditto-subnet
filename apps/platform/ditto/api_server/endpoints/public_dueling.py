@@ -190,6 +190,11 @@ async def _season_view(
             for sub in subs
         ],
         slices=int(slices or 0),
+        realization_bank=(
+            (season.detail or {}).get("realization_bank")
+            if season.status == "revealed"
+            else None
+        ),
     )
 
 

@@ -493,3 +493,66 @@ func TestCheckSliceColumnRejectsUnknownOrDroppedCaseRxWeights(t *testing.T) {
 		t.Fatal("expected error when case_rx_weights names a case absent from the pack")
 	}
 }
+
+func TestCollectPackSkeletonsMatchesRealizePackAndTracksUnrealizedCases(t *testing.T) {
+	p := ReferencePack(22, testHotkey)
+	p.GradingBenchVersion = GradingBenchVersionV20
+	for i := range p.Cases {
+		p.Cases[i].BenchVersion = GradingBenchVersionV20
+	}
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	opts := RealizeOptions{
+		SeasonSecret:  secret,
+		SliceSeed:     p.Generator.Seed,
+		DecoysPerCase: 1,
+	}
+	entries, err := CollectPackSkeletons(p, opts)
+	if err != nil {
+		t.Fatalf("CollectPackSkeletons failed: %v", err)
+	}
+	if len(entries) == 0 {
+		t.Fatal("expected non-empty skeletons from ReferencePack")
+	}
+	// Populate a full bank solely from CollectPackSkeletons output: RealizePack
+	// must hit 0 fallbacks and 0 unrealized cases.
+	fullBank := RealizationBank{
+		Contract:    RealizationBankContractV1,
+		Model:       "test-model",
+		StyleKey:    "test-style",
+		Paraphrases: map[string][]string{},
+		Decoys:      map[string][]string{},
+	}
+	for _, e := range entries {
+		if e.Kind == "record" {
+			fullBank.Paraphrases[e.Digest] = []string{"Note logged: " + e.Skeleton}
+			fullBank.Decoys[e.Digest] = []string{"Declined earlier: " + e.Skeleton}
+		} else {
+			fullBank.Paraphrases[e.Digest] = []string{"Answer carefully: " + e.Skeleton}
+		}
+	}
+	_, fullRep, err := RealizePack(p, fullBank, opts)
+	if err != nil {
+		t.Fatalf("RealizePack with full bank failed: %v", err)
+	}
+	if fullRep.FallbackRecords != 0 || fullRep.FallbackQuestions != 0 {
+		t.Fatalf("expected 0 fallbacks when bank built from CollectPackSkeletons, got rec=%d q=%d",
+			fullRep.FallbackRecords, fullRep.FallbackQuestions)
+	}
+	if len(fullRep.UnrealizedCaseIDs) != 0 {
+		t.Fatalf("expected 0 unrealized cases with full bank, got %v", fullRep.UnrealizedCaseIDs)
+	}
+
+	// Empty bank: every surviving case must appear in UnrealizedCaseIDs.
+	emptyBank := RealizationBank{
+		Contract:    RealizationBankContractV1,
+		Paraphrases: map[string][]string{},
+	}
+	outEmpty, emptyRep, err := RealizePack(p, emptyBank, opts)
+	if err != nil {
+		t.Fatalf("RealizePack with empty bank failed: %v", err)
+	}
+	if len(emptyRep.UnrealizedCaseIDs) != len(outEmpty.Cases) {
+		t.Fatalf("expected all %d surviving cases unrealized on empty bank, got %d",
+			len(outEmpty.Cases), len(emptyRep.UnrealizedCaseIDs))
+	}
+}

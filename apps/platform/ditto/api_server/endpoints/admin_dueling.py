@@ -108,7 +108,7 @@ SessionDep = Annotated[AsyncSession, Depends(get_session)]
 AdminDep = Annotated[None, Depends(require_admin)]
 
 _RECENT = 10
-_PRIVATE_DETAIL_KEYS = frozenset({"fallback"})
+_PRIVATE_DETAIL_KEYS = frozenset({"fallback", "realization_bank"})
 
 
 async def _column_means(
