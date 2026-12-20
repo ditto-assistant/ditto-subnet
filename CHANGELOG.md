@@ -2,6 +2,25 @@
 
 <!-- version list -->
 
+## v0.553.0 (2026-12-20)
+
+### Bug Fixes
+
+- **platform,backroom**: Make submission-fee buyback-and-burn accrual forward-only
+  ([#3868](https://github.com/ditto-assistant/ditto-subnet/pull/3868),
+  [`ce330f6`](https://github.com/ditto-assistant/ditto-subnet/commit/ce330f684684a3f1c463fe331ee52e3574f64e16))
+
+### Features
+
+- **infra**: Add VPC flow log for fast-executor VPC in aws-bootstrap (Vanta SOC 2)
+  ([#3867](https://github.com/ditto-assistant/ditto-subnet/pull/3867),
+  [`19788e5`](https://github.com/ditto-assistant/ditto-subnet/commit/19788e552c61778d86b5dbb44d92795f67b6ef77))
+
+- **infra**: Fit latest-only fast-executor models on existing g6.xlarge L4
+  ([#3869](https://github.com/ditto-assistant/ditto-subnet/pull/3869),
+  [`51eb775`](https://github.com/ditto-assistant/ditto-subnet/commit/51eb77550c5f99826196c6630d02963885316357))
+
+
 ## v0.552.0 (2026-12-20)
 
 ### Documentation
