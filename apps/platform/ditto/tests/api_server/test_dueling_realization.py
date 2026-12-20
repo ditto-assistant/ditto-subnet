@@ -547,3 +547,88 @@ async def test_fill_season_realization_bank_caps_rejected_retries_and_refunds_tr
 
     # Capped at _MAX_ATTEMPTS_PER_SKELETON (2) paid calls despite 4 replays.
     assert rejected_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_fill_season_realization_bank_partial_chunk_failure_keeps_successes(
+    session: AsyncSession,
+) -> None:
+    season = _make_season(bench_version=20, season_index=26450, status="open")
+    season_id = season.id
+    lease_id = uuid4()
+    now = datetime.now(UTC)
+    prep = DuelingSlicePreparation(
+        id=uuid4(),
+        season_id=season_id,
+        run_seed=888,
+        status="leased",
+        lease_id=lease_id,
+        lease_expires_at=now + timedelta(minutes=10),
+        attempts=1,
+    )
+    session.add_all([season, prep])
+    await session.commit()
+
+    # 12 skeletons split into two chunks (8 + 4) under _MAX_SKELETONS_PER_LLM_BATCH=8.
+    entries = [
+        DuelingRealizationSkeletonEntry(
+            digest=_digest(f"{{S0}} visited place {idx} at {{S1}}."),
+            kind="record",
+            skeleton=f"{{S0}} visited place {idx} at {{S1}}.",
+        )
+        for idx in range(12)
+    ]
+    req = DuelingRealizationBankFillRequest(
+        lease_id=lease_id,
+        season_id=season_id,
+        skeletons=entries,
+    )
+    chunk_calls = 0
+
+    async def flaky_chunk_realizer(
+        chunk: list[DuelingRealizationSkeletonEntry],
+        _model: str,
+        _style_key: str,
+        _decoys: int,
+    ) -> dict[str, dict[str, list[str]]]:
+        nonlocal chunk_calls
+        chunk_calls += 1
+        if chunk_calls == 2:
+            raise RealizationBankError("chunk 2 malformed JSON", status_code=503)
+        return {
+            e.digest: {
+                "paraphrases": [f"Stopped by: {e.skeleton}"],
+                "decoys": [
+                    f"Skipped going: {e.skeleton}",
+                    f"Ruled out: {e.skeleton}",
+                ],
+            }
+            for e in chunk
+        }
+
+    settings = GeneratorCompetitionSettings(
+        realizer_posture="shadow",
+        realizer_decoys_per_case=2,
+    )
+    resp1 = await fill_season_realization_bank(
+        session,
+        payload=req,
+        settings=settings,
+        inference_config=None,
+        realizer_fn=flaky_chunk_realizer,
+    )
+    assert chunk_calls == 2
+    assert resp1.newly_realized == 8
+    assert len(resp1.bank.paraphrases) == 8
+
+    # Failed chunk 2's attempts were refunded; next fill gets the remaining 4.
+    resp2 = await fill_season_realization_bank(
+        session,
+        payload=req,
+        settings=settings,
+        inference_config=None,
+        realizer_fn=flaky_chunk_realizer,
+    )
+    assert chunk_calls == 3
+    assert resp2.newly_realized == 4
+    assert len(resp2.bank.paraphrases) == 12

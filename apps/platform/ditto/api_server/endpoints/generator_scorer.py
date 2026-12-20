@@ -741,4 +741,10 @@ async def post_realization_bank_fill(
         )
     except RealizationBankError as exc:
         await session.rollback()
+        logger.warning(
+            "dueling realization bank fill failed season=%s status=%d detail=%s",
+            payload.season_id,
+            exc.status_code,
+            exc.detail,
+        )
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc

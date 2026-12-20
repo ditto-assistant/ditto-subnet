@@ -2,6 +2,7 @@ package challenge
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -593,5 +594,130 @@ func TestRealizationBankDigestCrossLanguageParity(t *testing.T) {
 	const wantMinimal = "74408de72d412d623df6a2d409d66406976195bf6705cd45b54b1c78019c2fdb"
 	if gotMinimal != wantMinimal {
 		t.Fatalf("minimal.Digest() = %s, want %s", gotMinimal, wantMinimal)
+	}
+}
+
+func TestRealizePackRenamesListItemsAndForbiddenAndProtectsDirectionAndSimultaneousApply(t *testing.T) {
+	// 1. Simultaneous Apply must not chain-replace an already emitted pseudo-name.
+	rm := EntityRenameMap{
+		Forward: map[string]string{
+			"Alpha": "Beta",
+			"Beta":  "Gamma",
+		},
+	}
+	if got := rm.Apply("Alpha met Beta."); got != "Beta met Gamma." {
+		t.Fatalf("simultaneous Apply failed: got %q, want %q", got, "Beta met Gamma.")
+	}
+
+	// 2. Pack with AnswerList (AnswerItems + AnswerItemAcceptAny), AnswerDirection,
+	// ForbiddenAnswer, and unique non-evidence filler records.
+	const hotkey = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+	p := ReferencePack(8, hotkey)
+	p.GradingBenchVersion = GradingBenchVersionV20
+	for i := range p.Cases {
+		p.Cases[i].BenchVersion = GradingBenchVersionV20
+	}
+	// Add a list case with proper-noun items and a direction case to an existing wave.
+	w := &p.MemoryWaves[0]
+	w.Pairs = append(w.Pairs,
+		protocol.MemoryPair{
+			PairID:    "p_list_ev",
+			SessionID: "s_list",
+			Timestamp: "2026-01-10T10:00:00Z",
+			Prompt:    "My two favorite studios are Kestrel and Peregrine, not Falcon.",
+			Response:  "Noted.",
+		},
+		protocol.MemoryPair{
+			PairID:    "p_dir_ev",
+			SessionID: "s_dir",
+			Timestamp: "2026-01-11T10:00:00Z",
+			Prompt:    "After the initial decrease in January, the quarterly quota Increased after Q1 review.",
+			Response:  "Noted.",
+		},
+	)
+	// Add 100 unique one-off filler records that are NOT cited by any case.
+	for i := 0; i < 100; i++ {
+		w.Pairs = append(w.Pairs, protocol.MemoryPair{
+			PairID:    fmt.Sprintf("p_filler_%d", i),
+			SessionID: "s_fill",
+			Timestamp: fmt.Sprintf("2026-01-12T10:%02d:%02dZ", i/60, i%60),
+			Prompt:    fmt.Sprintf("Background unique journal entry number %d about weather variant %c.", i, 'a'+(i%26)),
+			Response:  "Okay.",
+		})
+	}
+	p.Cases = append(p.Cases,
+		Case{
+			MemoryCase: protocol.MemoryCase{
+				ID:                  "c_list_rename",
+				BenchVersion:        GradingBenchVersionV20,
+				Question:            "Which two studios are my favorites?",
+				AnswerKind:          protocol.AnswerList,
+				ExpectedAnswer:      "Kestrel, Peregrine",
+				AnswerItems:         []string{"Kestrel", "Peregrine"},
+				AnswerItemAcceptAny: [][]string{{"Kestrel"}, {"Peregrine"}},
+				DistractorAnswers:   []string{"Falcon"},
+				ForbiddenAnswer:     "Falcon",
+			},
+			UserID:          w.UserID,
+			RunAfterWave:    len(p.MemoryWaves) - 1,
+			EvidencePairIDs: []string{"p_list_ev"},
+		},
+		Case{
+			MemoryCase: protocol.MemoryCase{
+				ID:                "c_dir_rename",
+				BenchVersion:      GradingBenchVersionV20,
+				Question:          "Did the quarterly quota go up or down after Q1 review?",
+				AnswerKind:        protocol.AnswerDirection,
+				ExpectedAnswer:    "increase",
+				DistractorAnswers: []string{"decrease"},
+			},
+			UserID:          w.UserID,
+			RunAfterWave:    len(p.MemoryWaves) - 1,
+			EvidencePairIDs: []string{"p_dir_ev"},
+		},
+	)
+	if rep := Validate(p); !rep.Valid {
+		t.Fatalf("fixture pack invalid before realization: %+v", rep.Issues)
+	}
+
+	opts := RealizeOptions{
+		SeasonSecret:  []byte("0123456789abcdef0123456789abcdef"),
+		SliceSeed:     p.Generator.Seed,
+		DecoysPerCase: 1,
+	}
+	skels, err := CollectPackSkeletons(p, opts)
+	if err != nil {
+		t.Fatalf("CollectPackSkeletons: %v", err)
+	}
+	// Unique one-off filler records (100 of them, each count=1) must NOT bloat
+	// CollectPackSkeletons.
+	if len(skels) > 60 {
+		t.Fatalf("expected CollectPackSkeletons to skip unique one-off filler records, got %d skeletons", len(skels))
+	}
+
+	emptyBank := RealizationBank{
+		Contract:    RealizationBankContractV1,
+		Paraphrases: map[string][]string{},
+	}
+	realized, rep, err := RealizePack(p, emptyBank, opts)
+	if err != nil {
+		t.Fatalf("RealizePack failed: %v", err)
+	}
+	if len(rep.DroppedCaseIDs) != 0 {
+		t.Fatalf("expected 0 dropped cases on list/direction/forbidden pack, got %v (reasons=%v)", rep.DroppedCaseIDs, rep.DropReasons)
+	}
+	if len(realized.Cases) != len(p.Cases) {
+		t.Fatalf("case count changed: got %d, want %d", len(realized.Cases), len(p.Cases))
+	}
+	// Verify AnswerItems were renamed alongside ExpectedAnswer.
+	for _, c := range realized.Cases {
+		if c.ID == "c_list_rename" {
+			if c.AnswerItems[0] == "Kestrel" || c.AnswerItems[1] == "Peregrine" {
+				t.Fatalf("expected list AnswerItems to be entity-renamed, got %v", c.AnswerItems)
+			}
+			if c.ForbiddenAnswer == "Falcon" {
+				t.Fatalf("expected ForbiddenAnswer to be entity-renamed, got %q", c.ForbiddenAnswer)
+			}
+		}
 	}
 }

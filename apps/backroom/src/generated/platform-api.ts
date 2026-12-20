@@ -29055,11 +29055,17 @@ export interface components {
              * @default 0
              */
             decoys_injected: number;
+            /** Drop Reasons */
+            drop_reasons?: {
+                [key: string]: number;
+            } | null;
             /**
              * Dropped Cases
              * @default 0
              */
             dropped_cases: number;
+            /** Error */
+            error?: string | null;
             /**
              * Fallback Questions
              * @default 0

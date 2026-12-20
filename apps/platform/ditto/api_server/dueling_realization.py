@@ -60,15 +60,16 @@ from ditto_screening_protocol.dueling import is_realized_bench_version
 logger = logging.getLogger(__name__)
 
 REALIZATION_BANK_CONTRACT = "dittobench-realization-bank/v1"
-DEFAULT_REALIZER_MODEL = "google/gemini-2.5-flash"
+DEFAULT_REALIZER_MODEL = "z-ai/glm-5.3-flash"
 REALIZATION_BANK_DETAIL_KEY = "realization_bank"
 REALIZATION_ATTEMPTS_DETAIL_KEY = "realization_attempts"
 REALIZATION_STATS_DETAIL_KEY = "realization_stats"
 
-_MAX_SKELETONS_PER_LLM_BATCH = 20
+_MAX_SKELETONS_PER_LLM_BATCH = 8
 _MAX_LLM_CONCURRENCY = 4
 _MAX_CANDIDATE_CHARS = 1000
 _LLM_TIMEOUT_SECONDS = 45.0
+_LLM_MAX_TOKENS = 8192
 _MAX_ATTEMPTS_PER_SKELETON = 2
 
 _SLOT_RE = re.compile(r"\{S\d+\}")
@@ -558,6 +559,7 @@ async def _call_openrouter_batch(
     payload: dict[str, Any] = {
         "model": model,
         "temperature": 0.0,
+        "max_tokens": _LLM_MAX_TOKENS,
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": system},
@@ -586,20 +588,39 @@ async def _call_openrouter_batch(
             status_code=503,
         ) from exc
     if resp.status_code >= 400:
+        err_hint = ""
+        try:
+            err_body = resp.json()
+            if isinstance(err_body, dict) and isinstance(err_body.get("error"), dict):
+                msg = str(err_body["error"].get("message") or "").strip()
+                if msg:
+                    err_hint = f": {msg[:200]}"
+        except ValueError:
+            pass
         raise RealizationBankError(
-            f"openrouter realizer returned HTTP {resp.status_code}",
+            f"openrouter realizer returned HTTP {resp.status_code}{err_hint}",
             status_code=503,
         )
     try:
         data = resp.json()
         content = data["choices"][0]["message"]["content"]
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("empty message content")
         parsed = json.loads(_strip_json_fences(content))
     except (ValueError, KeyError, IndexError, TypeError) as exc:
         raise RealizationBankError(
             f"openrouter realizer returned malformed JSON: {exc}",
             status_code=503,
         ) from exc
+    expected_digests = {e.digest for e in entries}
     items = parsed.get("items") if isinstance(parsed, dict) else None
+    if (
+        not isinstance(items, dict)
+        and isinstance(parsed, dict)
+        and any(str(k) in expected_digests for k in parsed)
+    ):
+        # Some models omit the outer "items" wrapper and return {digest: {...}}.
+        items = parsed
     if not isinstance(items, dict):
         raise RealizationBankError(
             "openrouter realizer response missing 'items' object",
@@ -631,20 +652,29 @@ async def _generate_verified_realizations(
     decoys_per_case: int,
     inference_config: InferenceProxyConfig | None,
     realizer_fn: RealizerBatchFn | None = None,
-) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+) -> tuple[dict[str, list[str]], dict[str, list[str]], list[str]]:
     if not entries:
-        return {}, {}
+        return {}, {}, []
     decoy_target = max(0, int(decoys_per_case))
     chunks = [
         entries[i : i + _MAX_SKELETONS_PER_LLM_BATCH]
         for i in range(0, len(entries), _MAX_SKELETONS_PER_LLM_BATCH)
     ]
     raw_by_digest: dict[str, dict[str, list[str]]] = {}
+    failed_digests: list[str] = []
+    first_error: RealizationBankError | None = None
+    succeeded_chunks = 0
     if realizer_fn is not None:
         for chunk in chunks:
-            raw_by_digest.update(
-                await realizer_fn(chunk, model, style_key, decoy_target)
-            )
+            try:
+                raw_by_digest.update(
+                    await realizer_fn(chunk, model, style_key, decoy_target)
+                )
+                succeeded_chunks += 1
+            except RealizationBankError as exc:
+                if first_error is None:
+                    first_error = exc
+                failed_digests.extend(e.digest for e in chunk)
     else:
         if inference_config is None or not inference_config.openrouter_api_key:
             raise RealizationBankError(
@@ -667,13 +697,37 @@ async def _generate_verified_realizations(
                         http_client=client,
                     )
 
-            results = await asyncio.gather(*(_run_chunk(c) for c in chunks))
-            for part in results:
-                raw_by_digest.update(part)
+            results = await asyncio.gather(
+                *(_run_chunk(c) for c in chunks), return_exceptions=True
+            )
+            for chunk, result in zip(chunks, results, strict=True):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                if isinstance(result, RealizationBankError):
+                    if first_error is None:
+                        first_error = result
+                    failed_digests.extend(e.digest for e in chunk)
+                    logger.warning(
+                        "dueling realization chunk failed model=%s size=%d detail=%s",
+                        model,
+                        len(chunk),
+                        result.detail,
+                    )
+                    continue
+                if isinstance(result, BaseException):
+                    raise result
+                succeeded_chunks += 1
+                raw_by_digest.update(result)
+
+    if succeeded_chunks == 0 and first_error is not None:
+        raise first_error
 
     verified_paras: dict[str, list[str]] = {}
     verified_decoys: dict[str, list[str]] = {}
+    failed_set = set(failed_digests)
     for entry in entries:
+        if entry.digest in failed_set:
+            continue
         candidate = raw_by_digest.get(entry.digest) or {}
         good_paras: list[str] = []
         seen_p: set[str] = set()
@@ -697,7 +751,7 @@ async def _generate_verified_realizations(
                         good_decoys.append(decoy.strip())
             if good_decoys:
                 verified_decoys[entry.digest] = good_decoys
-    return verified_paras, verified_decoys
+    return verified_paras, verified_decoys, failed_digests
 
 
 async def _refund_realization_attempts(
@@ -846,7 +900,7 @@ async def fill_season_realization_bank(
     # Transient upstream errors refund the reserved attempt so callers can
     # retry; structurally rejected outputs keep the consumed attempt.
     try:
-        new_paras, new_decoys = await _generate_verified_realizations(
+        new_paras, new_decoys, failed_digests = await _generate_verified_realizations(
             missing,
             model=str(existing_bank.get("model") or model),
             style_key=str(existing_bank.get("style_key") or style_key),
@@ -863,6 +917,13 @@ async def fill_season_realization_bank(
             )
         )
         raise
+
+    if failed_digests:
+        await _refund_realization_attempts(
+            session,
+            season_id=payload.season_id,
+            digests=failed_digests,
+        )
 
     # Phase 3: brief FOR UPDATE transaction for monotonic bank merge.
     locked = await session.scalar(
@@ -972,5 +1033,16 @@ def accumulate_slice_realization_stats(
             "rx_discounted_cases",
         ):
             stats[key] = int(stats.get(key) or 0) + int(summary.get(key) or 0)
+        col_drop_reasons = summary.get("drop_reasons")
+        if isinstance(col_drop_reasons, dict) and col_drop_reasons:
+            merged_reasons = dict(stats.get("drop_reasons") or {})
+            for rule, count in col_drop_reasons.items():
+                merged_reasons[str(rule)] = int(
+                    merged_reasons.get(str(rule)) or 0
+                ) + int(count or 0)
+            stats["drop_reasons"] = merged_reasons
+        if summary.get("error"):
+            stats["column_errors"] = int(stats.get("column_errors") or 0) + 1
+            stats["last_column_error"] = str(summary["error"])[:256]
     detail[REALIZATION_STATS_DETAIL_KEY] = stats
     season.detail = detail

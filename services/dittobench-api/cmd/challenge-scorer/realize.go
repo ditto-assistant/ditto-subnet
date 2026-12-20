@@ -14,7 +14,7 @@ import (
 
 const (
 	realizationBankPath      = "/api/v1/generator-scorer/realization-bank"
-	realizationFillBatchSize = 40
+	realizationFillBatchSize = 20
 )
 
 // duelingRealizationSpec carries optional bench >= 20 slice realization inputs
@@ -45,9 +45,11 @@ type sliceColumnRealizationSummary struct {
 	TotalQuestions    int    `json:"total_questions"`
 	RealizedQuestions int    `json:"realized_questions"`
 	FallbackQuestions int    `json:"fallback_questions"`
-	DecoysInjected    int    `json:"decoys_injected"`
-	DroppedCases      int    `json:"dropped_cases"`
-	RxDiscountedCases int    `json:"rx_discounted_cases"`
+	DecoysInjected    int            `json:"decoys_injected"`
+	DroppedCases      int            `json:"dropped_cases"`
+	DropReasons       map[string]int `json:"drop_reasons,omitempty"`
+	RxDiscountedCases int            `json:"rx_discounted_cases"`
+	Error             string         `json:"error,omitempty"`
 }
 
 type realizationBankFillRequest struct {
@@ -84,7 +86,9 @@ func platformRealizationFiller(client *platformClient, leaseID, seasonID string)
 			}
 			var resp realizationBankFillResponse
 			if err := client.do(ctx, http.MethodPost, realizationBankPath, req, &resp); err != nil {
-				return nil, fmt.Errorf("fill realization bank batch %d..%d: %w", start, end, err)
+				// Return any bank updates accumulated from earlier batches so
+				// shadow telemetry can still apply partial progress.
+				return latest, fmt.Errorf("fill realization bank batch %d..%d: %w", start, end, err)
 			}
 			bankCopy := resp.Bank
 			latest = &bankCopy
@@ -224,6 +228,7 @@ func applySliceRealization(benchVersion int, spec *duelingRealizationSpec, col *
 		FallbackQuestions: rep.FallbackQuestions,
 		DecoysInjected:    rep.DecoysInjected,
 		DroppedCases:      len(rep.DroppedCaseIDs),
+		DropReasons:       rep.DropReasons,
 		RxDiscountedCases: len(mergedRx),
 	}
 

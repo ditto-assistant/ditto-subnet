@@ -136,7 +136,9 @@ class DuelingSliceColumnRealizationSummary(DuelingModel):
     fallback_questions: int = 0
     decoys_injected: int = 0
     dropped_cases: int = 0
+    drop_reasons: dict[str, int] | None = None
     rx_discounted_cases: int = 0
+    error: Annotated[str | None, Field(max_length=1024)] = None
 
 
 class DuelingWork(DuelingModel):
