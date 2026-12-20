@@ -213,3 +213,15 @@ def test_popi_hybrid_empty_legacy_does_not_burn_legacy_share() -> None:
     assert sum(w.values()) == pytest.approx(1.0)
     assert w["hk_a"] == pytest.approx(0.6)
     assert w["hk_b"] == pytest.approx(0.4)
+
+    # Zero hybrid_popi_share_bps with empty legacy burns 100% instead of paying PoPI
+    env_zero = PopiWeightEnvelope(
+        mode="hybrid",
+        hybrid_popi_share_bps=0,
+        weights={"hk_a": 0.6, "hk_b": 0.4},
+        burn_fraction=0.0,
+    )
+    w0, mode0, _, burn0 = apply_popi_weight_envelope({}, env_zero)
+    assert mode0 == "hybrid"
+    assert w0 == {}
+    assert burn0 == pytest.approx(1.0)

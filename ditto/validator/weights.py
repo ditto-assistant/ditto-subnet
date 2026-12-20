@@ -2739,7 +2739,7 @@ def apply_popi_weight_envelope(
     legacy_frac = 1.0 - popi_frac
 
     if not legacy_norm:
-        if popi_norm and popi_paid_share > 0.0:
+        if popi_frac > 0.0 and popi_norm and popi_paid_share > 0.0:
             return popi_norm, "hybrid", l1_diff, env_burn
         return {}, "hybrid", l1_diff, 1.0
 
