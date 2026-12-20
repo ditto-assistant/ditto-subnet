@@ -1,0 +1,306 @@
+# SN118 Proof of Product Improvement (PoPI / PoBI) — Operator Migration Runbook
+
+This runbook walks an SN118 operator through verifying the Platform + Backroom PoPI deployment, seeding the initial **Public Shipped-Capabilities Catalog**, stepping cleanly through **`off → shadow → hybrid → enforce`** via Backroom MCP (`https://backroom.dittobench.ai/mcp`), enabling Stage-1 cost-cut toggles, running the Multi-Model Council evaluator, and executing an instant rollback to `off`.
+
+> **Control plane:** All production PoPI reads and mutations go through Backroom MCP (`backroom:read` / `backroom:write`). Never mutate production Postgres directly.
+
+---
+
+## 1. Verify Platform + Backroom Deployment
+
+### 1.1 Confirm Alembic migrations are applied
+
+Confirm both PoPI migrations are applied on production Platform Postgres:
+
+| Migration file | Revision | Purpose |
+| --- | --- | --- |
+| `apps/platform/alembic/versions/2026_12_20_add_popi_mechanism.py` | `e92a4b7d3f10` | Creates `popi_settings`, `popi_settings_audit`, `popi_capabilities`, `popi_receipts`, `popi_evaluations` (default `mode = 'off'`, all cost-cut toggles `false`). |
+| `apps/platform/alembic/versions/2026_12_20_za_add_popi_dynamic_burn.py` | `f14c8d2a9b31` | Adds dynamic innovation-scaled burn capacity fields (`agent_target_active_credits`, `generator_target_active_credits`, `gate_target_active_submissions`, `min_burn_bps`). |
+
+Check the live migration head (read-only):
+
+```bash
+cd apps/platform && uv run alembic current
+# Expected: f14c8d2a9b31 (head) or a descendant revision
+```
+
+### 1.2 Verify Backroom MCP `get_popi_status` is live
+
+Call `get_popi_status` via Backroom MCP (empty object `{}`):
+
+```json
+{}
+```
+
+Verify the baseline response before making any changes:
+- `settings_view.version == 0` (fresh deploy)
+- `settings_view.settings.mode == "off"`
+- `settings_view.settings.disable_continual_retests == false`
+- `settings_view.settings.disable_dueling_seasons == false`
+- `settings_view.settings.disable_top5_confirmations == false`
+- `settings_view.settings.single_pass_generator_gate == false`
+- `bucket_utilization` exposes `agent_popi`, `generator_pobi`, and `gate_slice`
+
+Also confirm the public read endpoints respond `200 OK`:
+
+```bash
+curl -sf https://dittobench.ai/api/v1/public/popi/leaderboard | jq '{mode, effective_burn_bps, total_active_receipts, total_capabilities}'
+curl -sf https://dittobench.ai/api/v1/public/popi/capabilities | jq '{count}'
+curl -sf https://dittobench.ai/api/v1/public/popi/receipts | jq '{count}'
+```
+
+---
+
+## 2. Seed the Initial Public Shipped-Capabilities Catalog
+
+Before the Multi-Model Council evaluates miner submissions, seed `popi_capabilities` with capabilities **already live in HeyDitto and DittoBench** so the council can deterministically issue `ALREADY_SHIPPED_IN_PRODUCT` rejections with a public blog citation (and zero private backend internals).
+
+> **Note:** Future `mint_popi_receipt` calls automatically upsert `popi_capabilities` with the minted `feature_slug`, `feature_title`, `feature_summary`, and `blog_post_url`.
+
+### 2.1 Initial Catalog Seed List
+
+Save the initial seed manifest (adjust `blog_post_url` and `shipped_at` to match published HeyDitto release posts):
+
+```json
+[
+  {
+    "slug": "hybrid-memory-retrieval",
+    "title": "Hybrid Semantic and Lexical Memory Retrieval",
+    "summary": "Combines dense vector search with lexical matching and subject-scoped recall for long-horizon conversational memory.",
+    "blog_post_url": "https://heyditto.ai/blog/hybrid-memory-retrieval",
+    "track": "agent"
+  },
+  {
+    "slug": "memory-supersede-dedup",
+    "title": "Memory Superseding and Near-Duplicate Collapsing",
+    "summary": "Resolves updated user facts against older memories and collapses near-duplicate memory fragments before prompt assembly.",
+    "blog_post_url": "https://heyditto.ai/blog/memory-supersede-dedup",
+    "track": "agent"
+  },
+  {
+    "slug": "codemode-tool-catalog-search",
+    "title": "Code Mode On-Demand Tool Catalog Search",
+    "summary": "Dynamically discovers and invokes large connected tool catalogs on demand without overflowing the context window.",
+    "blog_post_url": "https://heyditto.ai/blog/codemode-tool-catalog-search",
+    "track": "agent"
+  },
+  {
+    "slug": "conversational-continuity",
+    "title": "Cross-Session Conversational Continuity",
+    "summary": "Maintains structured cross-turn and cross-session user context, open commitments, and entity references.",
+    "blog_post_url": "https://heyditto.ai/blog/conversational-continuity",
+    "track": "agent"
+  },
+  {
+    "slug": "tool-execution-approval-gates",
+    "title": "User Approval Gates for Sensitive Tool Calls",
+    "summary": "Requires explicit user confirmation before executing sensitive external mutations across connected tools.",
+    "blog_post_url": "https://heyditto.ai/blog/tool-execution-approval-gates",
+    "track": "agent"
+  },
+  {
+    "slug": "dittobench-v20-multi-call-generator",
+    "title": "DittoBench v20 Multi-Call Tool and Memory Evaluation Pack",
+    "summary": "Baseline synthetic task generator covering scaled tool catalogs, multi-step tool encounters, and long-horizon memory recall.",
+    "blog_post_url": "https://heyditto.ai/blog/dittobench-v20",
+    "track": "generator"
+  }
+]
+```
+
+### 2.2 Apply the Seed via Platform Admin API
+
+`POST /api/v1/admin/popi/capabilities` is idempotent on `slug` (upserts in place). Run with the Platform admin bearer token:
+
+```bash
+export PLATFORM_BASE_URL="https://dittobench.ai"
+# Export PLATFORM_ADMIN_TOKEN from your operator secret manager (never commit it)
+
+python3 - <<'PY'
+import json, os, urllib.request
+
+base = os.environ["PLATFORM_BASE_URL"].rstrip("/")
+token = os.environ["PLATFORM_ADMIN_TOKEN"]
+actor = os.environ.get("POPI_ACTOR", "operator@heyditto.ai")
+
+with open("popi_initial_capabilities.json", "r", encoding="utf-8") as fh:
+    entries = json.load(fh)
+
+for entry in entries:
+    payload = {**entry, "actor": actor}
+    req = urllib.request.Request(
+        f"{base}/api/v1/admin/popi/capabilities",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        row = json.loads(resp.read().decode("utf-8"))
+        print(f"upserted {row['track']}:{row['slug']} ({resp.status})")
+PY
+```
+
+Verify via Backroom MCP `list_popi_capabilities` (`{}`) that `count` matches the seeded entries.
+
+---
+
+## 3. Running the Multi-Model Council Evaluator
+
+Before stepping into `shadow` or `hybrid`, validate the automated Multi-Model Council on gate-passing submissions in `--dry-run` mode first:
+
+```bash
+cd apps/platform
+
+# 1. Dry-run (prints blind votes & consensus JSON, writes nothing to Postgres)
+uv run python -m ditto.api_server.popi_council \
+  --track agent \
+  --submission-id "<submission_uuid>" \
+  --miner-coldkey "<coldkey_ss58>" \
+  --miner-hotkey "<hotkey_ss58>" \
+  --source-sha256 "<64_hex_sha256>" \
+  --submission-dir /path/to/extracted_submission \
+  --base-dir /path/to/starter_kit_base \
+  --stage1-score 0.86 \
+  --dry-run
+
+# 2. Live persistence into popi_evaluations (requires DATABASE_URL + POPI_COUNCIL_API_KEY)
+uv run python -m ditto.api_server.popi_council \
+  --track agent \
+  --submission-id "<submission_uuid>" \
+  --miner-coldkey "<coldkey_ss58>" \
+  --miner-hotkey "<hotkey_ss58>" \
+  --source-sha256 "<64_hex_sha256>" \
+  --submission-dir /path/to/extracted_submission \
+  --base-dir /path/to/starter_kit_base \
+  --stage1-score 0.86
+```
+
+- `unanimous_accept` / `tiebreaker_accept` → persisted as `council_status = "accepted"` with conservative `recommended_tier` (`T1`/`T2`/`T3`); queue for private productization, then call Backroom MCP `mint_popi_receipt` (`confirmation: "MINT POPI RECEIPT <feature_slug>"`) once merged and blogged.
+- `unanimous_reject` / `tiebreaker_reject` → persisted as `council_status = "rejected"` with structured `rejection_code` and sanitized `public_rationale`.
+- Split without tiebreaker, or any model/JSON/schema error → fails closed to `council_status = "needs_human_review"`.
+
+---
+
+## 4. Staged Rollout: `off → shadow → hybrid → enforce`
+
+Every `set_popi_settings` call requires:
+1. `expectedVersion`: current `settings_view.version` from `get_popi_status` (CAS guard).
+2. `settings`: partial patch merged onto current settings.
+3. `reason`: audit string (`>= 8` characters).
+4. `confirmation`: exact phrase `"APPLY POPI <MODE>"` matching the target mode.
+
+Always call `get_popi_status` before and after each step to read the latest `version` and inspect `shadow_vs_live_diff`, `shadow_l1_distance`, `effective_burn_bps`, and `bucket_utilization`.
+
+### Step 4.1 — `off → shadow` (zero emission impact, live observability)
+
+In `shadow` mode, Platform serves `popi_weight_envelope` on `LedgerResponse`, validators log shadow weights, and **100% of on-chain weights remain KOTH**.
+
+```json
+{
+  "expectedVersion": 0,
+  "settings": {
+    "mode": "shadow"
+  },
+  "reason": "Step 1 PoPI migration: enable shadow mode to observe weight diffs and dynamic burn",
+  "confirmation": "APPLY POPI SHADOW"
+}
+```
+
+**Observe in `get_popi_status` over 1–3 weight epochs:**
+- `shadow_vs_live_diff` and `shadow_l1_distance` behave as expected given minted receipts and rolling `gate_window_days` evaluations.
+- `bucket_utilization.{agent_popi,generator_pobi,gate_slice}` shows accurate `active_load / target`, `paid_bps`, and `burned_bps`.
+- `effective_burn_bps` matches `10000 - sum(paid_bps)` (confirming under-utilized buckets burn cleanly instead of overpaying capital).
+- Validators adopt the `popi_weight_envelope` without errors.
+
+### Step 4.2 — `shadow → hybrid` (blended KOTH + PoPI emissions)
+
+Once at least one PoPI receipt or gate-eligible evaluation batch is verified in `shadow`, step into `hybrid` (default `hybrid_popi_share_bps: 5000` = 50% PoPI / 50% KOTH; start lower such as `2000` if desired):
+
+```json
+{
+  "expectedVersion": 1,
+  "settings": {
+    "mode": "hybrid",
+    "hybrid_popi_share_bps": 2500
+  },
+  "reason": "Step 2 PoPI migration: enable 25% hybrid PoPI weight blend after clean shadow epochs",
+  "confirmation": "APPLY POPI HYBRID"
+}
+```
+
+**Observe in `get_popi_status`:**
+- Confirm on-chain validator weights blend `hybrid_popi_share_bps / 10000` PoPI (including dynamic burn fraction to burn UID) with `(10000 - hybrid_popi_share_bps) / 10000` KOTH.
+- Ramp `hybrid_popi_share_bps` (e.g. `2500 → 5000 → 7500`) as active receipts and utilization climb.
+
+### Step 4.3 — Enable Stage-1 Cost-Cut Toggles
+
+Once `hybrid` is stable (or immediately upon entering `enforce`), disable legacy KOTH spend that PoPI replaces:
+
+```json
+{
+  "expectedVersion": 2,
+  "settings": {
+    "mode": "hybrid",
+    "disable_continual_retests": true,
+    "disable_dueling_seasons": true,
+    "disable_top5_confirmations": true,
+    "single_pass_generator_gate": true
+  },
+  "reason": "Step 3 PoPI migration: enable Stage-1 cost-cut toggles to retire retests, dueling, and top-5 confirmations",
+  "confirmation": "APPLY POPI HYBRID"
+}
+```
+
+| Toggle | Effect when `true` |
+| --- | --- |
+| `disable_continual_retests` | Stops background continual retest scheduling on active KOTH agents. |
+| `disable_dueling_seasons` | Stops head-to-head KOTH dueling seasons. |
+| `disable_top5_confirmations` | Stops expensive top-5 confirmation reruns. |
+| `single_pass_generator_gate` | Runs generator submissions through a single-pass Stage-1 discrimination gate. |
+
+### Step 4.4 — `hybrid → enforce` (100% PoPI / PoBI + dynamic burn)
+
+When `shadow_vs_live_diff` is understood, receipts are flowing, and cost-cut toggles are verified:
+
+```json
+{
+  "expectedVersion": 3,
+  "settings": {
+    "mode": "enforce",
+    "disable_continual_retests": true,
+    "disable_dueling_seasons": true,
+    "disable_top5_confirmations": true,
+    "single_pass_generator_gate": true
+  },
+  "reason": "Step 4 PoPI migration: switch to full enforce mode with dynamic innovation-scaled burn",
+  "confirmation": "APPLY POPI ENFORCE"
+}
+```
+
+Confirm in `get_popi_status` that `settings_view.settings.mode == "enforce"`, `effective_burn_bps` matches expected utilization burn, and `recent_audit` records the full operator trail.
+
+---
+
+## 5. Instant Rollback to `off`
+
+If anything unexpected occurs at any stage, roll back immediately via Backroom MCP `set_popi_settings` (read current `version` from `get_popi_status` first):
+
+```json
+{
+  "expectedVersion": "<current_version_from_get_popi_status>",
+  "settings": {
+    "mode": "off",
+    "disable_continual_retests": false,
+    "disable_dueling_seasons": false,
+    "disable_top5_confirmations": false,
+    "single_pass_generator_gate": false
+  },
+  "reason": "Emergency rollback: return PoPI mode to off and restore legacy KOTH weight envelope",
+  "confirmation": "APPLY POPI OFF"
+}
+```
+
+**Effect:** On the very next validator ledger poll, `build_weight_envelope` returns `null` (`popi_weight_envelope: None`), restoring the byte-identical legacy KOTH `LedgerResponse` and resuming normal KOTH scoring with zero redeploy and zero data loss (all receipts, capabilities, evaluations, and audit rows remain intact).
