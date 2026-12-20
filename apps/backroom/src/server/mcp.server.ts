@@ -44,17 +44,6 @@ import {
 } from './admin.service'
 import { treasuryActivationPreflightInputSchema } from '../lib/treasury-ledger.schemas'
 import { conversationAssessmentInputSchema, conversationSettingsInputSchema, conversationRetryInputSchema } from '../lib/conversation.schemas'
-import {
-  officialControlsInputSchema, officialControlLookupSchema,
-} from '../lib/v13-official-control.schemas'
-import {
-  fetchOfficialV13Controls, fetchOfficialV13ControlApprovals, fetchOfficialV13ControlArtifact,
-} from './v13-official-control.service'
-import {
-  listV13BenignApprovalsInputSchema,
-  v13BenignApprovalLookupInputSchema,
-  v13ReplayPrivateLookupInputSchema,
-} from '../lib/v13-private.schemas'
 import { fetchConversationAssessments, setConversationSettings, authorizeConversationRetry } from './admin.service'
 import { bountyBoardInputSchema, bountyCatalogInputs, bountyQueueInputSchema } from '../lib/bounty.schemas'
 import {
@@ -299,7 +288,6 @@ import {
 import {
   athReviewQueueInputSchema,
   auditReasonSchema,
-  benchmarkContractMigrationLookupInputSchema,
   benchmarkContractRefreshLookupInputSchema,
   getAthReviewInputSchema,
   openAthReviewInputSchema,
@@ -314,7 +302,6 @@ import {
   screeningDisputeResolutionSchema,
   screeningArtifactInputSchema,
   screeningFailureDiagnosticInputSchema,
-  v13GenerationGroupInputSchema,
   adjudicationAttemptsInputSchema,
   screeningReviewCostInputSchema,
   screeningReviewBudgetInputSchema,
@@ -332,7 +319,6 @@ import {
   refreshBenchmarkContractInputSchema,
   screenedImageRebuildLookupInputSchema,
   rebuildScreenedImageInputSchema,
-  migrateBenchmarkContractInputSchema,
   benchmarkRolloutQualificationLookupInputSchema,
   qualifyBenchmarkRolloutInputSchema,
   expandBenchmarkRolloutInputSchema,
@@ -378,7 +364,6 @@ import {
   outlierEscalationDryRunInputSchema,
   rotateScreenerPolicyManifestInputSchema,
   setQueuePolicySettingsInputSchema,
-  restoreScoredScreeningSnapshotInputSchema,
   setValidatorSlotSettingsInputSchema,
   setValidatorIssuancePauseInputSchema,
   updateSubmissionSettingsInputSchema,
@@ -443,13 +428,6 @@ import {
   fetchScreeningReviewCost,
   fetchScreeningReviewBudget,
   fetchScreeningVerificationReadiness,
-  fetchV13GenerationGroup,
-  listV13BenignApprovals,
-  fetchV13BenignApproval,
-  fetchV13ReplayPrivateGroup,
-  fetchV13ReplayPrivateReceipt,
-  fetchV13ReplayPrivateStatistics,
-  fetchScreeningReviewDeadline,
   fetchScreeningSubmission,
   fetchScreeningSubmissions,
   fetchScreeningFailureSummary,
@@ -482,8 +460,6 @@ import {
   fetchOwnerCooldowns,
   setOwnerCooldown,
   revokeOwnerCooldown,
-  fetchBenchmarkContractMigration,
-  migrateBenchmarkContract,
   refreshBenchmarkContract,
   fetchScreenedImageRebuild,
   rebuildScreenedImage,
@@ -527,10 +503,6 @@ import {
   captureRuntimeProfile,
   downloadRuntimeProfile,
   fetchQueuePolicySettings,
-  fetchScreenerPolicyActivation,
-  fetchV13ReviewClock,
-  fetchScoredPolicyRescreen,
-  restoreScoredScreeningSnapshot,
   createScreenerBootstrapGrant,
   fetchScreenerCapacity,
   fetchDatabaseBackupStatus,
@@ -818,521 +790,364 @@ function toolAnnotations(kind: 'read' | 'write', destructive = false) {
 // `z.string().uuid()` schema before any Platform request, so validation is
 // unchanged; only the advertised JSON Schema is shorter.
 const sourceAgentId = () => z.string().meta({ format: 'uuid' })
-const officialControlCatalogId = () => z.string()
-  .refine((value) => officialControlLookupSchema.shape.controlId.safeParse(value).success, { message: 'Invalid UUID' })
-  .meta({ format: 'uuid' })
 
 // Tool descriptions are injected into model context before any tool is used.
 // Keep the catalog decision-grade; the original, detailed operation notes stay
 // available on demand through `get_backroom_tool_help`.
 const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
-  get_screening_submission:
-    'Get one exact SN118 submission by agent UUID with its complete screening attempt history. Returns metadata only: source files, source contents, and artifact download URLs remain available exclusively through separately scoped artifact tools.',
-  list_screening_disputes: 'Page screening/scored-note appeals oldest-first; count/limit/offset. See help.',
-  refresh_benchmark_contract: 'Rescreen exact contract with guards; expire tickets, preserve scores/owner. Write scope; see help.',
-  get_copy_review_source_diff:
-    'Per-file held/reference source diff with rename and normalized identity. Artifact scope; bodies via file reader.',
-  get_lineage_source_diff: 'Any two agents, reference->agent. Artifact scope; see help.',
-  get_screening_review_lineage:
-    'Exact lineage packet one attempt was reviewed with: parent, rulings, prior findings, diff. Artifact scope.',
-  apply_copy_court_settings:
-    'Write complete copy-court posture with expected revision and exact confirmation. Inert or complete signal semantics; see tool help.',
-  expand_benchmark_rollout_cohort:
-    'Append the exact next ranked suffix to an open rollout with fresh ledger guards. No restart or supersession; see tool help.',
-  get_ath_review:
-    'Read exact agent ATH hold, operator rationale and review context; not an automatic policy verdict.',
-  open_ath_review:
-    'Open or reopen one exact scored/live ATH review with audited reason. Not a quarantine or automatic reject; see tool help.',
+  get_backroom_access: 'Staff identity, OAuth grant/client IDs, effective scopes.',
+  get_backroom_tool_help: 'Full operational notes for one Backroom tool.',
+  get_screening_submission: 'One submission + screening attempt history (metadata only; source via artifact tools).',
+  list_screening_disputes: 'Page screening/scored-note appeals oldest-first.',
+  resolve_screening_dispute: 'Accept or uphold a miner dispute; gate_notes only records verdict. Write.',
+  refresh_benchmark_contract: 'Rescreen stale contract with guards; expire tickets, keep scores/owner. Write.',
+  get_benchmark_contract_refresh: 'Inspect stale benchmark contract rebuild guards.',
+  get_screened_image_rebuild: 'Inspect zero-score stale screened-image rebuild guards.',
+  rebuild_screened_image: 'Expire unscored tickets and rebuild stale screened image; keeps verdict/history. Write.',
+  get_benchmark_rollout_qualification: 'Inspect open-rollout enrollment guards for a scored/live top-5 agent.',
+  qualify_scored_benchmark_rollout: 'Enroll scored/live top-5 agent into open rollout + policy rescreen. Write.',
+  get_copy_review_source_diff: 'Per-file held/reference diff manifest; bodies via file reader. Artifact.',
+  read_copy_review_source_diff_file: 'Bounded unified diff (reference->candidate) for one file. Artifact.',
+  get_lineage_source_diff: 'Two-agent diff (reference->agent). Artifact.',
+  get_screening_review_lineage: 'Attempt lineage packet: parent, rulings, prior findings, diff. Artifact.',
+  apply_copy_court_settings: 'Set copy-court posture with CAS + confirmation. Write.',
+  expand_benchmark_rollout_cohort: 'Append next ranked suffix to open rollout with ledger guards. Write.',
+  get_ath_review: 'One ATH hold, rationale and review context; not a policy verdict.',
+  search_ath_precedents: 'Search resolved ATH rulings (case law); not open queue.',
+  open_ath_review: 'Open/reopen ATH review with reason; not quarantine/reject. Write.',
   preview_screening_quarantine_batch:
-    'Validate up to 50 exact release/rescreen/reject selections; the attempt/score guards are for a parked failed release only. Dry-run only; no state or scoring writes.',
-  execute_screening_quarantine_batch:
-    'Apply exactly the previewed decisions with confirmed=true; per-row applied, already-applied and failed results for safe retry. Write scope; see help.',
-  get_ledger_epoch_snapshots:
-    'Read frozen epoch ledger, fold digest, crown and recipients.',
-  create_ath_rulings_upload:
-    'Presigned five-minute PUT (<= 1 MiB JSON) for one ATH rulings document under this operator\'s prefix. Requires backroom:write.',
-  preview_ath_rulings_batch:
-    'Dry-run up to 50 open|clear|reject ATH rulings (uploadKey or inline) against live guards and the crown; per-item disposition, would_change_crown; returns a preview token. Never mutates.',
-  execute_ath_rulings_batch:
-    'Apply the previewed rulings under "APPLY ATH RULINGS BATCH"; re-reads the board, audits per item, refuses rows whose guards or crown outcome moved. Requires backroom:write.',
-  get_validator_weight_diagnostics:
-    'Read finalized vTrust, revealed weights and pending timelock/reveal blocks. No submission.',
-  agent_scoring_readiness:
-    'Read one submission\'s scoring blockers: dataset, screened image, policy version, status, and lease eligibility.',
-  get_screener_capacity:
-    'Read screener capacity, routing and recent jobs before retry.',
-  get_database_backup_status:
-    'Read encrypted PG backup freshness, manifest, object metadata and GCE snapshot. No contents or secrets.',
-  get_registration_freshness:
-    'Read Pylon metagraph snapshot block vs finalized head, lag, and uids corrected from chain storage.',
-  get_screening_infra_retries:
-    'Read infra retry policy, parked agents, per-state counts and signature breakers. Derived at read time.',
-  set_screener_provider_settings:
-    'Apply complete revisioned screener routing and bounded GCE overflow settings after reading get_screener_capacity.',
-  set_screener_node_channel_settings:
-    'Set complete revisioned limits and report-only L2 canary cap for one enrolled node. Read get_screener_capacity first.',
-  set_screener_node_replay_capacity:
-    'Set independent node-2 report-only replay cap 0|1 with hotkey/status/capacity/confirmation/audit guards. Read get_screener_capacity first.',
-  get_screener_replay_process_readiness:
-    'Read node-2 key, signed heartbeat, release gate and missing checks. No secrets.',
-  register_screener_replay_process_key:
-    'Pin one node-2 worker public key only while replay capacity is zero. Exact confirmation and operator audit required.',
-  revoke_screener_replay_process_key:
-    'Revoke one exact node-2 process key, including during an active canary. Exact fingerprint, confirmation and audit required.',
-  create_screener_bootstrap_grant:
-    'Mint one short-lived, single-use, controller-fenced node enrollment grant. Returns the only token copy.',
-  get_screener_review_settings:
-    'Read L1/L2/L3 review settings and worker adoption.',
-  get_conversation_assessments:
-    'Read conversation evidence and spend.',
-  set_conversation_settings:
-    'Set shadow mode by revision.',
-  authorize_conversation_retry:
-    'Authorize one audited retry; preserves identity, history and budget caps.',
-  get_screener_fanout_shadow:
-    'Read bounded baseline/fan-out shadow coverage, disagreements, latency and spend.',
-  get_l2_report_canary:
-    'Read one exact-attempt non-authoritative L2 canary report and lease outcome.',
-  get_l2_report_canary_preflight:
-    'Evaluate each exact-source canary guard; scheduling rechecks them.',
-  get_v13_scorer_cohort:
-    'Read the immutable 3-16 validator V13 scorer pin, including exact signed runtime packet.',
-  get_v13_scorer_cohort_preflight:
-    'Read signed V13 fleet, membership, authority packet, admission and drain.',
-  get_v13_scorer_cohort_history:
-    'Read immutable V13 cohort and packet rotations.',
-  get_v13_report_only_current_packet:
-    'Read live-majority V13 packet and routable members; no authority change.',
-  activate_v13_scorer_cohort:
-    'One-way pin of 3-16 exact managed V13 validators after nonmembers pause and live tickets drain.',
-  rotate_v13_scorer_cohort:
-    'Append a V13 cohort rotation changing packet and/or 3-16 members; majority-signed, guarded, keeps history.',
-  schedule_l2_report_canary:
-    'Queue one isolated exact-artifact non-authoritative report. reviewSettingsRevision pins only canary scopes, never node scopes. See tool help.',
-
-  get_canonical_starter_fixture_preflight:
-    'Pinned starter source, independent review, object integrity and schedule readiness.',
-  get_v13_official_controls:
-    'List official control image identities; no miner, private bytes or verdict.',
-  get_v13_official_control_approvals:
-    'Read immutable official-image review claims; not certification.',
-  get_v13_official_control_artifact:
-    'Download sealed candidate image for independent review; no verdict.',
-  register_canonical_starter_fixture:
-    'Stage exact released starter: operator fixture, no miner submission.',
-  review_canonical_starter_fixture:
-    'Record independent exact-source/served-path review with public evidence and image digests.',
-  schedule_canonical_starter_fixture:
-    'Queue one bounded source-only report after independent review; no screening/score/admission authority.',
-  get_copy_court_settings:
-    'Read copy-court posture, history and last tick.',
-  preview_copy_court_triage:
-    'Dry-run copy-hold family triage; records nothing. Artifact scope.',
-  get_confirmation_seed_anchors:
-    'Read V13+ pinned/waiting confirmation anchors and floors.',
-  list_copy_court_recommendations:
-    'Page court verdicts and evidence for copy holds.',
-  get_unreleased_copy_signal:
-    'Shadow unreleased-copy evidence, path:line both sides. Artifact scope.',
-  list_unreleased_copy_signals:
-    'Page shadow unreleased-copy signals.',
-  get_competition_improvement_metrics:
-    'Frontier, new-high drivers, release forks, embargo windows, noise floor.',
-  get_unreleased_copy_settings:
-    'Read unreleased-copy mode, threshold, history and last tick.',
-  apply_unreleased_copy_settings:
-    'Write unreleased-copy mode/threshold. Confirmation: APPLY UNRELEASED COPY {MODE}.',
-  apply_screener_review_settings:
-    'Write one L1/L2/L3 source-review revision. Confirmation: APPLY SCREENER REVIEW {scope} {MODE}.',
+    'Dry-run <=50 release/rescreen/reject; the attempt/score guards are for a parked failed release only.',
+  execute_screening_quarantine_batch: 'Apply previewed quarantine batch (confirmed=true). Write.',
+  get_ledger_epoch_snapshots: 'Frozen epoch ledger, fold digest, crown, recipients.',
+  create_ath_rulings_upload: '5m presigned PUT (<=1 MiB JSON) for ATH rulings batch. Write.',
+  preview_ath_rulings_batch: 'Dry-run <=50 open|clear|reject ATH rulings; returns preview token.',
+  execute_ath_rulings_batch: 'Apply previewed ATH rulings; confirm "APPLY ATH RULINGS BATCH". Write.',
+  get_validator_weight_diagnostics: 'Finalized vTrust, revealed weights, pending timelock/reveal blocks.',
+  agent_scoring_readiness: 'Submission scoring blockers: dataset, image, policy, status, lease.',
+  get_screener_capacity: 'Screener capacity, routing, recent jobs.',
+  get_database_backup_status: 'Encrypted PG backup freshness, manifest, GCE snapshot.',
+  get_registration_freshness: 'Pylon metagraph block vs finalized head, lag, corrected UIDs.',
+  get_screening_infra_retries: 'Infra retry policy, parked agents, counts, breakers. Derived at read time.',
+  set_screener_provider_settings: 'Set screener routing and GCE overflow with CAS. Write.',
+  set_screener_node_channel_settings: 'Set node limits and report-only L2 canary cap with CAS. Write.',
+  set_screener_node_replay_capacity: 'Set node-2 replay cap 0|1 with guards/confirmation. Write.',
+  get_screener_replay_process_readiness: 'Node-2 key, signed heartbeat, release gate, missing checks.',
+  register_screener_replay_process_key: 'Pin node-2 worker pubkey while replay cap=0; confirmation. Write.',
+  revoke_screener_replay_process_key: 'Revoke exact node-2 process key; fingerprint + confirmation. Write.',
+  create_screener_bootstrap_grant: 'Mint single-use node enrollment grant (only token copy). Write.',
+  get_screener_review_settings: 'L1/L2/L3 review settings and worker adoption.',
+  get_screener_policy_manifest: 'Screener policy manifest identity and adoption.',
+  rotate_screener_policy_manifest: 'Rotate policy profile/ID; confirm ROTATE SCREENER POLICY {scope} {rotationId}. Write.',
+  get_conversation_assessments: 'Conversation evidence and spend.',
+  set_conversation_settings: 'Set conversation shadow mode by revision. Write.',
+  authorize_conversation_retry: 'Authorize one audited conversation retry. Write.',
+  get_screener_fanout_shadow: 'Baseline/fan-out shadow coverage, disagreements, latency, spend.',
+  get_l2_report_canary: 'Exact-attempt non-authoritative L2 canary report and lease.',
+  get_l2_report_canary_preflight: 'Evaluate exact-source L2 canary guards.',
+  schedule_l2_report_canary: 'Queue isolated L2 canary; reviewSettingsRevision pins canary scopes only. Write.',
+  get_canonical_starter_fixture_preflight: 'Starter fixture source, review, integrity, schedule readiness.',
+  register_canonical_starter_fixture: 'Stage released starter fixture (no miner submission). Write.',
+  review_canonical_starter_fixture: 'Record independent starter fixture review + digests. Write.',
+  schedule_canonical_starter_fixture: 'Queue source-only starter report after review. Write.',
+  get_copy_court_settings: 'Copy-court posture, history, last tick.',
+  preview_copy_court_triage: 'Dry-run copy-hold family triage; records nothing. Artifact.',
+  get_confirmation_seed_anchors: 'V13+ pinned/waiting confirmation anchors and floors.',
+  list_copy_court_recommendations: 'Page copy-court verdicts and evidence.',
+  get_unreleased_copy_signal: 'Shadow unreleased-copy evidence (path:line both sides). Artifact.',
+  list_unreleased_copy_signals: 'Page shadow unreleased-copy signals.',
+  get_competition_improvement_metrics: 'Frontier, new-high drivers, release forks, embargo, noise floor.',
+  get_unreleased_copy_settings: 'Unreleased-copy mode, threshold, history, last tick.',
+  apply_unreleased_copy_settings: 'Set unreleased-copy mode/threshold; confirm APPLY UNRELEASED COPY {MODE}. Write.',
+  apply_screener_review_settings: 'Set L1/L2/L3 review revision; confirm APPLY SCREENER REVIEW {scope} {MODE}. Write.',
   set_queue_policy_settings:
-    'Complete subnet policy: expectedRevision/reason/"APPLY QUEUE POLICY SETTINGS". NEVER resizes an in-flight rollout; locked fields REFUSED while a benchmark rollout is open. similarity_budget: queue-fairness and capacity rail; prev_gen_carryover ships DISABLED. The whole nested block is required. Ditto app entitlement flags not served by this server.',
+    'CAS/"APPLY QUEUE POLICY SETTINGS". NEVER resizes an in-flight rollout; locked fields REFUSED while a benchmark rollout is open. similarity_budget: queue-fairness and capacity rail; prev_gen_carryover ships DISABLED. The whole nested block is required. Ditto app flags not served by this server.',
   set_continual_retest_settings:
-    'Apply a complete continual-retest revision with expectedRevision, reason, and "APPLY CONTINUAL RETEST SETTINGS". wave_membership CHANGES WHAT VALIDATORS WEIGHT; every one of these fields is required because revisions store whole policies. Read field_support first for rollout compatibility.',
+    'CAS/"APPLY CONTINUAL RETEST SETTINGS". wave_membership CHANGES WHAT VALIDATORS WEIGHT; every one of these fields is required. Check field_support first. Write.',
   evict_live_validator_leases:
-    'REVERSIBLE capacity escape hatch for a submission holding a live 90-minute lease. Unlike remove_failed_submission_from_queue, this handles rows that can still reach quorum automatically; it is NOT deletion, NOT rejection, and NOT rescreening, and does NOT mint a no-fault retry grant. Requires a fresh snapshot and "EVICT LIVE VALIDATOR LEASES", never "REMOVE FROM VALIDATOR QUEUE". Use reinstate_evicted_submission_to_queue to reverse it.',
+    'REVERSIBLE capacity escape hatch for a 90-minute lease. Unlike remove_failed_submission_from_queue, handles rows that can still reach quorum automatically; NOT deletion, NOT rejection, and NOT rescreening; does NOT mint a no-fault retry grant. Confirm "EVICT LIVE VALIDATOR LEASES", never "REMOVE FROM VALIDATOR QUEUE". Reverse: reinstate_evicted_submission_to_queue.',
   get_validation_retry:
-    'Read parked tickets plus snapshot fields: failure_reason, silently_expired, infra_retry_grants, live_ticket_count, eviction_allowed, eviction_blocking_reason, evicted_validator_hotkeys, reinstatement_allowed, and reinstated_at. Use before retry or queue action.',
-  retry_validator_evaluation:
-    'Manually restore exhausted slots for one verified infra failure with a fresh snapshot; keeps scores/history. Open provider outage: acknowledgeProviderOutage.',
+    'Parked tickets + snapshot: failure_reason, silently_expired, infra_retry_grants, live_ticket_count, eviction_allowed, eviction_blocking_reason, evicted_validator_hotkeys, reinstatement_allowed, reinstated_at.',
+  retry_validator_evaluation: 'Restore exhausted slots for infra failure; outage: acknowledgeProviderOutage. Write.',
   set_validator_slot_settings:
-    'Apply the complete validator-slot policy (global cap, ceilings, pauses, generator_round_reserved_slots, per_validator overrides) with expectedRevision and "APPLY VALIDATOR SLOT CAP <n>". It is deliberately not derived from settings, a partial write is rejected, and a lower cap never revokes tickets a validator already holds. This is subnet dispatch policy; Ditto app entitlement flags are not served by this server.',
+    'Complete slot policy with CAS + "APPLY VALIDATOR SLOT CAP <n>". It is deliberately not derived; a partial write is rejected; never revokes tickets a validator already holds. Subnet policy; Ditto app flags not served by this server.',
   reinstate_evicted_submission_to_queue:
-    'Reverse an active-era removal using a fresh snapshot and "REINSTATE TO VALIDATOR QUEUE", not "EVICT LIVE VALIDATOR LEASES" or "REMOVE FROM VALIDATOR QUEUE". It does not mint a no-fault retry grant or restore attempts; retry_budget_snapshot records that invariant. Refused when the removal era is no longer the active one.',
-  set_inference_concurrency_settings:
-    'Apply complete inference policy with CAS/reason/confirmation. See tool help.',
-  get_inference_runtime_metrics:
-    'Read inference load, relay health and optional grant costs.',
-  get_source_review_queue_slo:
-    'Read source-review and ATH/copy-review queue age, overdue vs per-class SLO, throughput, ghosts.',
-  get_claim_provenance_cases:
-    'Read exact-artifact V13 provenance evidence.',
-  get_outlier_escalation:
-    'Read outlier escalation mode, each setting\'s env source, and audit-chain holds.',
-  get_outlier_escalation_dry_run:
-    'Replay outlier escalation on the scored ledger: rows it would hold.',
-  get_inference_failure_taxonomy:
-    'Read hosted-inference outcome groups, report-only 429 bursts, confirmation-lane (reader/judge) failures and run walls; unknown routes retained.',
-  start_runtime_profile:
-    'Capture bounded private relay pprof.',
-  download_runtime_profile:
-    'Download profile base64; artifact scope.',
+    'Reverse active-era removal with "REINSTATE TO VALIDATOR QUEUE" (not "EVICT LIVE VALIDATOR LEASES" or "REMOVE FROM VALIDATOR QUEUE"). It does not mint a no-fault retry grant; retry_budget_snapshot records that. Refused when era is no longer the active one.',
+  set_inference_concurrency_settings: 'Set complete inference policy with CAS/confirmation. Write.',
+  get_inference_runtime_metrics: 'Inference load, relay health, optional grant costs.',
+  get_source_review_queue_slo: 'Source/ATH/copy review queue age, SLO, throughput, ghosts.',
+  get_claim_provenance_cases: 'Exact-artifact V13+ claim-provenance evidence.',
+  get_outlier_escalation: 'Outlier escalation mode, env sources, audit-chain holds.',
+  get_outlier_escalation_dry_run: 'Dry-run outlier escalation on scored ledger.',
+  get_inference_failure_taxonomy: 'Inference outcome groups, 429 bursts, confirmation failures, run walls.',
+  start_runtime_profile: 'Capture private relay pprof. Write.',
+  download_runtime_profile: 'Download relay pprof base64. Artifact.',
   list_inference_traces: 'Page trace archive objects by partition.',
-  download_inference_trace: 'Presigned trace URL; artifact scope.',
-  peek_inference_trace: 'Peek trace records; artifact scope.',
-  get_miner_github_link: 'Read active verified GitHub/hotkey proof. See help.',
-  get_github_link_revocation_preflight: 'Read exact-link revoke guard, audit and confirmation. See help.',
-  get_miner_status_brief: 'Miner-safe public status of a hotkey\'s newest agents.',
-  prepare_miner_reply: 'Leak/promise scan of a miner reply draft; sends nothing.',
-  prepare_github_issue: 'Deduped, leak-scanned issue body and gh argv; files nothing.',
-  prepare_pr_review_request: 'Verified miner reviewers and comment; never merge; posts nothing.',
-  record_watcher_event: 'Append one self-reported watcher event; idempotent eventId.',
-  list_watcher_events: 'Page watcher events; filter run, kind, subject, dedupeKey.',
-  revoke_miner_github_link: 'Revoke exact link; actor, reason and confirmation. Write; see help.',
-  get_github_contributor_status: 'Numeric GitHub ID to hotkey and CLA; never payee authority. See help.',
-  get_miner_cla_status: 'Read effective CLA and hotkey consent receipt. See help.',
-  get_cla_policy: 'Read CLA mode, notice, history and adoption. See help.',
-  set_cla_policy: 'Set CLA mode with revision and confirmation. Write; see help.',
-  publish_cla_version: 'Publish approved pinned CLA; no activation. Write; see help.',
+  download_inference_trace: 'Presigned trace URL. Artifact.',
+  peek_inference_trace: 'Peek trace records. Artifact.',
+  get_miner_github_link: 'Active verified GitHub/hotkey link.',
+  get_github_link_revocation_preflight: 'Exact-link revoke guard, audit, confirmation.',
+  get_miner_status_brief: "Miner-safe public status of a hotkey's newest agents.",
+  prepare_miner_reply: 'Leak/promise scan of miner reply draft; sends nothing.',
+  prepare_github_issue: 'Deduped, leak-scanned issue body + gh argv; files nothing.',
+  prepare_pr_review_request: 'Verified miner reviewers + comment; posts nothing.',
+  record_watcher_event: 'Append self-reported watcher event (idempotent eventId).',
+  list_watcher_events: 'Page watcher events by run, kind, subject, dedupeKey.',
+  revoke_miner_github_link: 'Revoke exact GitHub link with reason + confirmation. Write.',
+  get_github_contributor_status: 'Numeric GitHub ID -> hotkey + CLA; not payee authority.',
+  get_miner_cla_status: 'Effective CLA and hotkey consent receipt.',
+  get_cla_policy: 'CLA mode, notice, history, adoption.',
+  set_cla_policy: 'Set CLA mode with CAS + confirmation. Write.',
+  publish_cla_version: 'Publish pinned CLA version (no activation). Write.',
   get_bounty_board: 'List build bounties: terms, slots, pause, awards.',
-  get_generator_competition_settings: 'Read generator competition policy, mode and optional history.',
-  set_generator_competition_settings: 'Write complete generator policy with CAS and APPLY GENERATOR COMPETITION {MODE}.',
-  list_generator_submissions: 'Page generator submissions with latest run; filter hotkey/status.',
-  get_generator_submission: 'Read one generator submission, lease, runs and reinstate blockers (source via list_generator_source_files).',
-  list_generator_unreleased_copy_signals: 'Page generator unreleased-copy signals and hold coverage.',
-  get_generator_unreleased_copy_signal: 'Generator unreleased-copy evidence, path:line both sides. Artifact scope.',
-  get_generator_run: 'Read one qualification run: evaluation and outcome; seeds once finished.',
-  list_generator_source_files: 'Generator archive manifest; has_more/truncated means incomplete. Artifact scope.',
-  search_generator_source: 'Search generator source: regex/literal, pathGlob, context, has_more paging. Artifact scope.',
-  read_generator_source_file: 'Read generator source range (max 400 lines); locate via search_generator_source. Artifact scope.',
-  download_generator_source_archive: 'Whole stored generator .tar.gz, any status/version: base64 chunks, digest-verified, audited. Artifact scope.',
-  download_screening_artifact: 'Whole stored agent tarball, any status: base64 chunks, digest-verified, audited. Artifact scope.',
-  get_generator_probe: 'Read probe epochs and probed counts; the probe seed is never served.',
-  rotate_generator_probe_seed: 'Retire the probe seed; every active generator re-qualifies.',
+  get_generator_competition_settings: 'Generator policy, mode, optional history.',
+  set_generator_competition_settings: 'Set generator policy; CAS + APPLY GENERATOR COMPETITION {MODE}. Write.',
+  list_generator_submissions: 'Page generator submissions + latest run.',
+  get_generator_submission: 'One generator submission, lease, runs, reinstate blockers.',
+  list_generator_unreleased_copy_signals: 'Page generator unreleased-copy signals + holds.',
+  get_generator_unreleased_copy_signal: 'Generator unreleased-copy evidence (path:line). Artifact.',
+  get_generator_run: 'One generator qualification run; seeds once finished.',
+  list_generator_source_files: 'Generator archive manifest. Artifact.',
+  search_generator_source: 'Search generator source (regex/literal/glob). Artifact.',
+  read_generator_source_file: 'Read generator source range (<=400 lines). Artifact.',
+  download_generator_source_archive: 'Whole generator .tar.gz in base64 chunks, digest-verified. Artifact.',
+  download_screening_artifact: 'Whole agent tarball in base64 chunks, digest-verified. Artifact.',
+  get_screening_artifact: '5m signed tarball URL (audited). Artifact.',
+  get_generator_probe: 'Probe epochs and counts (seed never served).',
+  rotate_generator_probe_seed: 'Retire probe seed; active generators re-qualify. Write.',
   list_generator_promotion_candidates: 'Discriminating round cases, highest credit first.',
-  get_generator_board: 'Read the shadow generator ledger (weight_eligible=false).',
-  get_model_context_settings: 'Read model_context (CPM) policy, mode and optional history.',
-  set_model_context_settings: 'Write complete CPM policy with CAS and APPLY MODEL CONTEXT COMPETITION {MODE}.',
-  list_model_context_submissions: 'Page CPM submissions with latest run; filter hotkey/status.',
-  get_model_context_submission: 'Read one CPM submission: manifest, screening, runs, operator audit.',
-  get_model_context_run: 'Read one CPM run: score, components, per-seed, fault, season floor.',
-  rescore_model_context_submission: 'Queue another run of an active CPM submission; RESCORE MODEL CONTEXT SUBMISSION.',
-  reject_model_context_submission: 'Reject a CPM submission by ruling; REJECT MODEL CONTEXT SUBMISSION.',
-  get_model_context_board: 'Read the CPM board and its open season: seeds, floors, eligibility.',
-  get_model_context_scorer: 'Read CPM scorer heartbeats, run backlog and season loop.',
-  rotate_model_context_season: 'Open the next CPM season now; ROTATE MODEL CONTEXT SEASON. Write.',
-  get_model_training_settings: 'Read model_training (Data + Methodology + Weights) policy, mode and history.',
-  set_model_training_settings: 'Write complete model_training policy with CAS and APPLY MODEL TRAINING COMPETITION {MODE}.',
-  list_model_training_submissions: 'Page model_training submissions with latest run; filter hotkey/status.',
-  get_model_training_submission: 'Read one model_training submission: manifest, recipe, credits, screening, runs, audit.',
-  get_model_training_run: 'Read one model_training run: score, KL, recitation, paired_z, per-seed, fault.',
-  rescore_model_training_submission: 'Queue another run of an active model_training submission; RESCORE MODEL TRAINING SUBMISSION.',
-  reject_model_training_submission: 'Reject a model_training submission by ruling; REJECT MODEL TRAINING SUBMISSION.',
-  get_model_training_board: 'Read the model_training shadow board and open season: King, paired deltas, eligibility.',
-  get_model_training_scorer: 'Read model_training GPU trainer/scorer heartbeats, backlog, credit refunds and loop.',
-  rotate_model_training_season: 'Close current season, crown leader, open next season; ROTATE MODEL TRAINING SEASON.',
-  list_generator_rounds: 'Page chain-epoch generator rounds with schedule and counts by status.',
-  list_generator_prescreens: 'Page pre-screen batches (never paid; order the challenger queue).',
-  get_generator_round: 'Read one round: columns, panel and drops, generation, leases, results, pending agents, matrix.',
-  preview_generator_round: 'What a round opened now would freeze, and every blocker.',
-  get_generator_round_loop: 'Read the round driver\'s last tick, actions, errors, chain position and skips.',
-  get_generator_scorer: 'Read generator scorers\' version, case bounds, grading versions and last poll.',
-  get_dueling_season: 'Read dueling seasons: target, current, next, by id; columns, batteries, column means, rotation re-tests.',
-  list_dueling_slices: 'List dueling slice preparations: status, attempts, latency, digests.',
-  list_generator_source_releases: 'List paid or pinned generators\' source releases: reason, clocks, status.',
-  rotate_dueling_season: 'Rotate the open dueling season with ROTATE DUELING SEASON; audited. Write.',
-  republish_dueling_season_commitment: 'Re-elect validators to publish a committed season\'s dds1 commitment. Write.',
-  retry_dueling_slice_preparation: 'Re-queue one failed dueling slice; RETRY DUELING SLICE {id}. Write.',
-  tick_generator_rounds: 'Run one idempotent round-driver tick now.',
-  get_generator_round_dataset: 'Page a closed round\'s exact dataset bytes by offset to reproduce it. Artifact scope.',
-  void_generator_round: 'Void a round with VOID GENERATOR ROUND {n}; expires its live leases.',
-  close_generator_round: 'Close a running round now with CLOSE GENERATOR ROUND {n}; scores what it has.',
-  republish_generator_round_commitment: 'Re-elect validators to publish a committed round\'s commitment.',
-  release_generator_round_lease: 'Release one validator\'s stuck round lease so the agent re-leases.',
-  list_generator_frontier_audits: 'Frontier audit queue: sampled oracle-attested cases awaiting a ruling.',
-  get_generator_round_frontier: 'A round\'s frontier lane: candidates, oracle results, attestations, audits, applied credit.',
-  get_generator_frontier_audit: 'One column\'s frontier audit cases with evidence and memory search. Artifact scope.',
-  rule_generator_frontier_audit: 'Rule a frontier audit VALID or INVALID; RULE FRONTIER AUDIT {round} {column} ... Write.',
-  settle_generator_round_frontier: 'Settle a round\'s frontier now with SETTLE GENERATOR FRONTIER {n}. Write.',
-  rerun_generator_round_frontier: 'Re-run a held/zero-credit frontier oracle with RERUN GENERATOR FRONTIER {n}. Write.',
-  preview_generator_frontier_affected_datasets: 'Dry-run report of non-top-N datasets penalized during a broken-oracle window.',
-  reselect_generator_frontier_affected_datasets: 'Bounded dry-run/re-selection of broken-oracle datasets; RESELECT FRONTIER AFFECTED DATASETS. Write.',
-  register_default_generator: 'Register the public default generator (uploadKey or sourceBase64) that fills empty counted columns.',
-  create_default_generator_upload: 'Presigned five-minute PUT for one default-generator archive under this operator\'s prefix.',
-  rescore_generator_submission: 'Re-qualify an active generator now on fresh seeds.',
-  reject_generator_submission: 'Reject a generator by ruling; abandons its live run, drops it from the ledger.',
-  reinstate_generator_submission: 'Reinstate a rejected generator with REINSTATE GENERATOR SUBMISSION; fresh qualification run.',
-  get_bounty: 'Operator view of one bounty: claims, appeals, full private audit.',
-  get_bounty_claim: 'Read one bounty claim: submissions, obligations, facts.',
-  get_bounty_queue: 'Review queue (overdue first), settlement queue with approvers, or pending appeals.',
-  get_bounty_payout_policy: 'Read approval thresholds in force, or one exact revision; null when unset.',
-  preview_bounty_revision: 'Digest, exact phrase and refusals for a revision; writes nothing.',
-  publish_bounty_revision: 'Publish a previewed bounty revision. Write; see help.',
-  set_bounty_claims_paused: 'Pause or resume new holds. Write; see help.',
-  review_bounty_submission: 'Accept, request changes, or reject one submission. Write; see help.',
-  reassign_bounty_reviewer: 'Name the reviewer in force. Write; see help.',
-  control_bounty_slot: 'Cancel (refunds) or reopen (retains) a slot. Write; see help.',
-  decide_bounty_appeal: 'Uphold or deny an appeal; not its reviewer. Write; see help.',
-  award_bounty_claim: 'Award accepted work within its claim\'s pool. Write; see help.',
-  set_bounty_payout_policy: 'Append approval thresholds. Write; see help.',
-  approve_bounty_obligation: 'Approve exact payee, amount, policy. Write; see help.',
-  dispatch_bounty_obligation: 'Dispatch an approved round once. Write; see help.',
-  reconcile_bounty_transfer: 'Settle a dispatched or uncertain transfer. Write; see help.',
-  record_bounty_fact: 'Record a merge, deploy or adoption fact. Write; see help.',
-  record_bounty_evaluation: 'Record a bounty estimate or actual. Write; see help.',
-  decide_bounty_evaluation: 'Record expand, revise or stop for a bounty pilot. Write; see help.',
-  get_owner_attestations:
-    'Read signed direct owner links/revocations; non-transitive copy-review evidence.',
+  get_generator_board: 'Shadow generator ledger (weight_eligible=false).',
+  get_model_context_settings: 'CPM (model_context) policy, mode, history.',
+  set_model_context_settings: 'Set CPM policy; CAS + APPLY MODEL CONTEXT COMPETITION {MODE}. Write.',
+  list_model_context_submissions: 'Page CPM submissions + latest run.',
+  get_model_context_submission: 'One CPM submission: manifest, screening, runs, audit.',
+  get_model_context_run: 'One CPM run: score, components, per-seed, fault, floor.',
+  rescore_model_context_submission: 'Queue CPM rescore; confirm RESCORE MODEL CONTEXT SUBMISSION. Write.',
+  reject_model_context_submission: 'Reject CPM submission; confirm REJECT MODEL CONTEXT SUBMISSION. Write.',
+  get_model_context_board: 'CPM board and open season: seeds, floors, eligibility.',
+  get_model_context_scorer: 'CPM scorer heartbeats, backlog, season loop.',
+  rotate_model_context_season: 'Open next CPM season; confirm ROTATE MODEL CONTEXT SEASON. Write.',
+  get_model_training_settings: 'model_training policy, mode, history.',
+  set_model_training_settings: 'Set model_training policy; CAS + APPLY MODEL TRAINING COMPETITION {MODE}. Write.',
+  list_model_training_submissions: 'Page model_training submissions + latest run.',
+  get_model_training_submission: 'One model_training submission: manifest, recipe, credits, runs, audit.',
+  get_model_training_run: 'One model_training run: score, KL, recitation, paired_z, fault.',
+  rescore_model_training_submission: 'Queue model_training rescore; RESCORE MODEL TRAINING SUBMISSION. Write.',
+  reject_model_training_submission: 'Reject model_training submission; REJECT MODEL TRAINING SUBMISSION. Write.',
+  get_model_training_board: 'model_training shadow board + open season (King, deltas).',
+  get_model_training_scorer: 'model_training GPU scorer heartbeats, backlog, refunds, loop.',
+  rotate_model_training_season: 'Rotate model_training season; ROTATE MODEL TRAINING SEASON. Write.',
+  list_generator_rounds: 'Page generator rounds + schedule/status counts.',
+  list_generator_prescreens: 'Page pre-screen batches (unpaid; queue ordering).',
+  get_generator_round: 'One round: columns, panel, generation, leases, results, matrix.',
+  preview_generator_round: 'What a round opened now would freeze + blockers.',
+  get_generator_round_loop: 'Round driver last tick, actions, errors, skips.',
+  get_generator_scorer: 'Generator scorer versions, case bounds, grading versions, last poll.',
+  get_dueling_season: 'Dueling seasons: target, current, next, columns, batteries, means.',
+  list_dueling_slices: 'Dueling slice preps: status, attempts, latency, digests.',
+  list_generator_source_releases: 'Paid/pinned generator source release clocks and status.',
+  rotate_dueling_season: 'Rotate dueling season; confirm ROTATE DUELING SEASON. Write.',
+  republish_dueling_season_commitment: 'Re-elect validators to publish dds1 season commitment. Write.',
+  retry_dueling_slice_preparation: 'Re-queue failed dueling slice; RETRY DUELING SLICE {id}. Write.',
+  tick_generator_rounds: 'Run one idempotent round-driver tick. Write.',
+  get_generator_round_dataset: 'Page closed round dataset bytes by offset. Artifact.',
+  void_generator_round: 'Void round; confirm VOID GENERATOR ROUND {n}. Write.',
+  close_generator_round: 'Close running round now; CLOSE GENERATOR ROUND {n}. Write.',
+  republish_generator_round_commitment: 'Re-elect validators to publish round commitment. Write.',
+  release_generator_round_lease: 'Release stuck validator round lease. Write.',
+  list_generator_frontier_audits: 'Frontier audit queue awaiting ruling.',
+  get_generator_round_frontier: 'Round frontier lane: candidates, oracle, attestations, audits, credit.',
+  get_generator_frontier_audit: 'Column frontier audit cases, evidence, memory search. Artifact.',
+  rule_generator_frontier_audit: 'Rule frontier audit; RULE FRONTIER AUDIT {round} {column} VALID|INVALID. Write.',
+  settle_generator_round_frontier: 'Settle round frontier; SETTLE GENERATOR FRONTIER {n}. Write.',
+  rerun_generator_round_frontier: 'Rerun frontier oracle; RERUN GENERATOR FRONTIER {n}. Write.',
+  preview_generator_frontier_affected_datasets: 'Dry-run non-top-N datasets hit by broken-oracle window.',
+  reselect_generator_frontier_affected_datasets: 'Priority re-select broken-oracle datasets; RESELECT FRONTIER AFFECTED DATASETS. Write.',
+  register_default_generator: 'Register public default generator (uploadKey or sourceBase64). Write.',
+  create_default_generator_upload: '5m presigned PUT for default-generator archive. Write.',
+  rescore_generator_submission: 'Re-qualify active generator on fresh seeds. Write.',
+  reject_generator_submission: 'Reject generator; drops from ledger. Write.',
+  reinstate_generator_submission: 'Reinstate rejected generator; REINSTATE GENERATOR SUBMISSION. Write.',
+  get_bounty: 'One bounty: claims, appeals, private audit.',
+  get_bounty_claim: 'One bounty claim: submissions, obligations, facts.',
+  get_bounty_queue: 'Bounty review, settlement, or appeals queue.',
+  get_bounty_payout_policy: 'Bounty approval thresholds in force or by revision.',
+  preview_bounty_revision: 'Preview bounty revision digest, phrase, refusals.',
+  publish_bounty_revision: 'Publish previewed bounty revision. Write.',
+  set_bounty_claims_paused: 'Pause/resume bounty holds. Write.',
+  review_bounty_submission: 'Accept, request changes, or reject bounty submission. Write.',
+  reassign_bounty_reviewer: 'Set bounty reviewer in force. Write.',
+  control_bounty_slot: 'Cancel (refund) or reopen bounty slot. Write.',
+  decide_bounty_appeal: 'Uphold/deny bounty appeal (not its reviewer). Write.',
+  award_bounty_claim: 'Award accepted bounty work within pool. Write.',
+  set_bounty_payout_policy: 'Append bounty approval thresholds. Write.',
+  approve_bounty_obligation: 'Approve exact payee, amount, policy. Write.',
+  dispatch_bounty_obligation: 'Dispatch approved bounty round once. Write.',
+  reconcile_bounty_transfer: 'Settle dispatched/uncertain bounty transfer. Write.',
+  record_bounty_fact: 'Record merge, deploy, or adoption fact. Write.',
+  record_bounty_evaluation: 'Record bounty estimate or actual. Write.',
+  decide_bounty_evaluation: 'Record expand, revise, or stop for bounty pilot. Write.',
+  get_owner_attestations: 'Signed direct owner links/revocations (non-transitive).',
   list_lease_revocations:
-    'Page ended leases with operator_evicted and exact verdicts. Evidence is WHOLE AND UNTYPED validator_lease_audit context. AN EMPTY RESULT IS A FINDING, NOT AN UNWIRED FEATURE.',
-  list_stuck_submissions:
-    'Page stuck urgency, ticket counts and silent_expiry_count; generation=all. infra_retry_grants: get_validation_retry.',
-  list_screening_submissions:
-    'Newest-first submissions/latest attempt. For name/hotkey/coldkey/SHA/status/reason code use search_submissions, never page and grep.',
-  search_submissions:
-    'Find submissions by exact/prefix name, hotkey, coldkey, SHA-256, status, reason code, or submitted window. Filtered count; identity rows by default; all generations.',
-  summarize_screening_failures:
-    'Group current-bench failures; generation=all for history; exact row: get_screening_submission.',
-  get_screening_failure_diagnostic:
-    'Read verified exact-attempt fixed diagnostics; older null. Artifact scope.',
-  get_screening_verification_readiness:
-    'Read V13 receipt presence; no pass or CLEAR. Artifact scope.',
-  get_v13_private_generation_group:
-    'Read V13 group or optional role package digests; unverified, no verdict.',
-  get_screening_review_deadline:
-    'Exact V13 artifact review window; null/not_configured means none. Attempt leases are not finalizer dates.',
-  reject_screening_submission:
-    'Reject a screening row. Confirmation: REJECT SCREENING SUBMISSION. Requires backroom:write.',
-  amend_screening_reject_reason:
-    'Amend reject reason; decision unchanged. Confirm AMEND PUBLIC REJECT REASON. backroom:write.',
-  release_verified_v13_court_clear:
-    'Release a held V13 court clear after Platform re-verifies its signed receipt. Confirmation: RELEASE VERIFIED V13 COURT CLEAR. Requires backroom:write.',
-  get_queue_policy_settings:
-    'Read queue policy, rollout locks, defaults and optional history (default 0). Settings do not resize open rollout snapshots.',
-  get_screener_policy_activation:
-    'Screening-policy activation and history; latest=null if never scheduled. Scheduling retired 2026-11-07.',
-  get_v13_review_clock:
-    'V13 first-claim clock; absent means no authoritative deadline. Scheduling retired 2026-11-07.',
-  restore_scored_screening_snapshot:
-    'Restore one displaced scored cohort using exact activation, policy, benchmark and count guards. See tool help.',
-  get_continual_retest_settings:
-    'Read retest policy, fleet/support and paged history (default 0).',
-  get_agent_scores:
-    'Read accepted scores/seeds/aggregates; current benchmark default.',
-  void_infra_scores:
-    'Void retest samples or canonical scores whose grant shows outage-class failures; guarded, dryRun default. See tool help.',
-  list_infra_voids:
-    'List infra voids (operator and outage sweep) with evidence and re-run result.',
-  get_provider_outages:
-    'Read provider-outage circuits and post-outage sweep runs (voids, windows, flagged canonicals).',
-  resolve_ath_review:
-    'Clear or reject one ATH hold with a public reason; a v16+ clear queues a free season re-test (season_retest). Write.',
-  get_continual_retest_diagnostic:
-    'Exact agent scoring, owner-family cutoff/tie band, cohort reason, claim eligibility and per-sample grant failures. Read-only.',
+    'Ended leases with operator_evicted and verdicts. Evidence is WHOLE AND UNTYPED validator_lease_audit. AN EMPTY RESULT IS A FINDING, NOT AN UNWIRED FEATURE.',
+  list_stuck_submissions: 'Stuck urgency, tickets, silent_expiry_count; infra_retry_grants: get_validation_retry.',
+  list_screening_submissions: 'Newest-first submissions; for lookup/filter use search_submissions.',
+  search_submissions: 'Find submissions by name, hotkey, coldkey, SHA, status, reason, window.',
+  summarize_screening_failures: 'Group screening failures (current bench default; generation=all).',
+  get_screening_failure_diagnostic: 'Verified exact-attempt diagnostics. Artifact.',
+  get_screening_verification_readiness: 'V13 receipt + retained source-review finding; no CLEAR. Artifact.',
+  resolve_screening_quarantine: 'Release, rescreen, or reject one quarantined submission. Write.',
+  rescreen_rejected_submission: 'Return terminally rejected submission to screening with guards. Write.',
+  expire_running_screening: 'Expire/park stuck screening attempt with guards (no auto-retry). Write.',
+  reject_screening_submission: 'Reject screening row; confirm REJECT SCREENING SUBMISSION. Write.',
+  amend_screening_reject_reason: 'Amend public reject reason; confirm AMEND PUBLIC REJECT REASON. Write.',
+  release_verified_v13_court_clear: 'Release verified V13 court clear; RELEASE VERIFIED V13 COURT CLEAR. Write.',
+  get_queue_policy_settings: 'Queue policy, rollout locks, defaults, optional history.',
+  get_continual_retest_settings: 'Retest policy, fleet support, optional history.',
+  get_agent_scores: 'Accepted scores/seeds/aggregates (current bench default).',
+  get_validator_score_replacement: 'Inspect accepted validator score + snapshot before replacement.',
+  replace_validator_score: 'Request same-validator re-test for infra failure using snapshot + runId. Write.',
+  list_v9_contract_retests: 'List accepted v9 contract mismatches, runs, snapshots, blockers.',
+  queue_validator_score_retests: 'Queue guarded same-validator v9 score re-tests. Write.',
+  void_infra_scores: 'Void outage-contaminated retest/canonical scores (dryRun default). Write.',
+  list_infra_voids: 'List infra voids with evidence and re-run result.',
+  get_provider_outages: 'Provider-outage circuits and post-outage sweep runs.',
+  resolve_ath_review: 'Clear/reject ATH hold; v16+ clear queues season_retest. Write.',
+  get_continual_retest_diagnostic: 'Agent scoring, owner-family cutoff, cohort reason, claim gates, sample failures.',
   get_validator_slot_settings:
-    'Read slot/disk policy, per-validator overrides, round reservation, per-validator fleet sizing and history (default 0). A validator advertising above cap is not an underutilized host.',
-  get_validator_fleet:
-    'Read validator heartbeats, stack identity, scorer source-free/round/dueling-slice status, and version histograms.',
-  get_scoring_lease_settings:
-    'Read the scoring ticket TTL for new leases, bounds, and history.',
-  set_scoring_lease_settings:
-    'Set the scoring TTL for NEW leases only; live deadlines never change.',
-  list_validator_assignments:
-    'Active validator leases.',
-  get_validator_capacity:
-    'Read per-slot state and unusable reason, serviceable/claimed slots, queue age, relay load, run health vs peers.',
-  get_validator_request_outcomes:
-    'Per-validator/slot job-poll outcomes (204 gates, 428/426/409) and allocator fence holder.',
-  get_platform_api_saturation:
-    'Platform API DB pool checkout state, pool timeouts, and public-read gate shedding.',
-  list_harness_memory:
-    'Operator-only harness memory per agent: peak, P50/P95 medians, OOM runs.',
-  get_agent_harness_memory:
-    'One agent\'s harness memory rollup and per-run peak/P50/P95.',
-  get_miner_owner_footprint:
-    'Read payment links; common-control signal, not ownership. Verify chain.',
-  get_upload_payment_proof:
-    'Read what one upload-fee proof funded.',
-  get_inference_concurrency_settings:
-    'Read hosted budgets/concurrency, relay policy and optional history (default 0).',
-  get_decision_lane:
-    'Read the dark decision-model lane: switch, pinned model, price, walls and ledger usage.',
-  get_inference_ledger_cost_distribution:
-    'Read per-run ledger cost by bench version to size the cost ceiling. See tool help.',
-  set_source_release_policy:
-    'Set complete disclosure policy with CAS, reason and exact confirmation. Shortening may publish; releases cannot be recalled. See tool help.',
-  set_efficiency_bonus_settings:
-    'Set complete subnet scoring policy with CAS and matching mode confirmation; epoch snapshots immutable. Ditto app flags not served by this server. See tool help.',
-  batch_retry_validator_evaluation:
-    'Restore exhausted slots for <=100 verified infra failures with fresh snapshots; per-item outcomes.',
-  retry_trusted_image_build:
-    'Retry one terminal trusted-image build with fresh ID/status/attempt guards; keeps history and audit.',
-  retry_failed_screening_now:
-    'Retry latest terminal screening with fresh artifact/score-count/attempt guards; keeps history.',
-  get_screening_baseline_diff:
-    'Starter diff. Incomplete custom lines are lower bounds; omitted paths are unexamined. Bodies via file reader. Artifact scope.',
-  list_screening_source_files:
-    'Archive manifest; has_more/truncated means incomplete. Artifact scope.',
-  get_efficiency_bonus_settings:
-    'Read subnet efficiency policy, fold and optional history (default 0).',
-  get_leaderboard:
-    'Read rank, score, eligibility and registration; current benchmark default.',
-  get_source_release_policy:
-    'Read disclosure gate and receipts; history default 0.',
-  get_agent_source_release_evidence:
-    'Exact-SHA public handoffs versus candidate upload; derived eligibility is not publication proof. Missing audit is unknown, not private. See tool help.',
-  get_artifact_fetch_audit:
-    'Who got source/image URLs before a time; agentId or sha. IPs hashed. See help.',
-  get_validator_artifact_fetch_summary:
-    'Fleet-wide validator served_source/screened-image fetch counts over a bounded window (default 30d, max 90d). See help.',
-  get_first_seen_proof:
-    'Signed first-seen leaf, RFC-6962 Merkle path and signed checkpoint for an artifactId, sourceSha256 or treeSha256; hashes only, verifiable offline.',
-  get_ditto_account_links:
-    'Read DITTO_LINK_* config posture, active hotkey/coldkey link counts, and filtered active links; no secrets.',
-  set_burn_settings:
-    'Set burn/payout curve; an allocation owns burn once set. MOVES TAO. See tool help.',
-  get_submission_fee_buyback:
-    'Read submission-fee buyback-and-burn policy (% in bps), cumulative obligation and burn receipts.',
-  preview_submission_fee_buyback_sweep:
-    'Dry-run next SN118 submission-fee buyback-and-burn sweep; moves zero funds.',
-  set_submission_fee_buyback:
-    'Set SN118 submission-fee buyback-and-burn mode/bps/burn_action with CAS + confirmation. See help.',
-  record_submission_fee_buyback_receipt:
-    'Record an immutable on-chain submission-fee buyback-and-burn receipt (replay-protected). See help.',
-  get_gamma_route:
-    'SN118->SN117 gamma route: dry-run reserve, spend, share and unsigned signing requests.',
-  set_gamma_route_settings:
-    'Set gamma-route policy (off|dry_run, watermarks, cap, stop). Never signs. See help.',
-  get_burn_settings:
-    'Read burn, miner remainder, revision and fleet fold. Optional history, default 0.',
-  get_clean_board_policy:
-    'Read clean-board burn for unattested paid slots: share, grace, v36 serving; history opt-in.',
-  set_clean_board_policy:
-    'Enable/tune the clean-board burn of unattested paid slots. MOVES TAO. See tool help.',
-  get_edge_lane_settings: 'Ditto Edge shadow lane policy (off|shadow), revision; history opt-in.',
-  get_edge_lane_overview: 'Ditto Edge shadow lane: mode, nodes, objects, recent windows; pays nothing.',
-  list_edge_lane_nodes: 'Ditto Edge nodes: status, held bytes, last poll, latest window.',
-  get_edge_lane_ledger: 'Ditto Edge shadow ledger by window/node; scores closed windows first.',
-  get_cathedral_eval_settings: 'Cathedral eval offload knob (off|shadow|canary|cutover); audit opt-in.',
-  set_cathedral_eval_settings: 'Set Cathedral eval knob: version guard, reason, exact phrase. Write.',
-  list_cathedral_eval_attestations: 'Cathedral bundles: verdict, code, hotel, cost; filter status/code/agent.',
-  get_cathedral_eval_attestation: 'One Cathedral bundle: lease, policy, statement, validator verdicts.',
-  get_cathedral_shadow_diffs: 'Cathedral vs validator-median composites per agent; z-band summary.',
-  get_cathedral_verifier_fleet: 'Validator Cathedral verdicts, disagreements, protocol-38 adoption.',
-  list_cathedral_eval_leases: 'Cathedral eval leases: status, purpose, replicate, failure code.',
-  get_popi_status: 'PoPI migration status, cost-cut toggles, shadow diff, queue.',
-  list_popi_receipts: 'List PoPI/PoBI receipts with live time-tapered credits.',
-  list_popi_capabilities: 'List Public Shipped-Capabilities Catalog (agent/generator).',
-  set_popi_settings: 'Set PoPI mode, taper, split & cost-cut toggles (CAS). Write.',
-  record_popi_evaluation: 'Record Stage-1 gate, council votes, or rejection code. Write.',
-  mint_popi_receipt: 'Mint signed PoPI/PoBI receipt & update catalog. Write.',
-  get_track_share_settings:
-    'Read per-track emission split, what validators fold now, v33 gate, generator mode; history opt-in.',
-  set_track_share_settings:
-    'Legacy track split; refused once an allocation exists. MOVES TAO. See tool help.',
-  get_emission_allocation:
-    'Read burn/track/Gamma split as % of emission: in force, pinned, history.',
-  set_emission_allocation:
-    'Set burn, tracks and Gamma in bps summing to 10000. MOVES TAO. See tool help.',
-  get_emission_eligibility_policy:
-    'Read emission gates, fleet fold, revision, windows and shadow withheld count; optional history.',
-  get_treasury_settings: 'Read shadow buckets/history; no weights or funds.',
-  get_treasury_activation_preflight: 'Read managed Gamma readiness; no activation. See tool help.',
-  get_treasury_runtime: 'Read durable Gamma control; not dispatch proof.',
-  get_runtime_interface_report:
-    'Read whether a Subtensor runtime upgrade is admitted and which calls/entries moved; no approval.',
-  record_treasury_runtime: 'Control Gamma with CAS, policy and managed roster; no transfers. See tool help.',
-  get_treasury_ledger_readiness: 'Read epoch/policy readiness; no activation.',
-  record_treasury_settings: 'Record buckets with CAS; in-range Gamma % under signed range moves next epoch.',
-  get_treasury_receipts: 'Read treasury receipt history/publication.',
-  get_treasury_ledger: 'Read per-epoch Gamma earnings, balance, lock and unreceipted outflow.',
-  get_treasury_funding_history: 'Read GM funding.',
-  preview_treasury_funding_reconciliation: 'Preview GM funding.',
-  record_treasury_funding_reconciliation: 'Record GM funding.',
-  get_treasury_manual_transfers: 'Read manual custody readiness, requests and public receipts; no funds.',
-  preview_airdrop: 'Dry-run an airdrop: totals, cap, balance, digest, phrase. No writes; see help.',
-  execute_airdrop: 'Run a previewed airdrop; dry_run defaults true. Manual alpha requires approval. See help.',
-  get_airdrop_run: 'One airdrop run and its recipient results.',
-  list_airdrop_runs: 'Airdrop runs, caps and executors.',
-  preview_treasury_manual_transfer: 'Preview one Gamma collector transfer: envelope, digest and the exact confirmation to echo. not_queued; nothing moves.',
-  queue_treasury_manual_transfer: "Queues a real on-chain SN118 alpha transfer from the Gamma collector to the named bucket's holding coldkey. Call preview first; exact confirmation. Custody re-verifies everything; one unresolved claim blocks another.",
-  get_treasury_receipt_preflight: 'Read exact receipt readiness/archive checkpoint; no writes.',
-  record_treasury_receipt: 'Ingest finalized receipt; no signing/provider credit.',
-  quote_treasury_topup: 'Quote GM routes/impact; no execution.',
-  preview_treasury_topup: 'Preview GM against shadow limits; no execution.',
-  get_agent_emission_eligibility:
-    'Read exact earning/withheld reason, clear time and fleet visibility.',
-  get_submission_cooldown:
-    'Read coldkey cooldown, default fee, per-competition fee overrides, each lane\'s effective fee and readmission activation; optional history, default 0.',
-  set_submission_cooldown:
-    'Set cooldown, default fee and optional per-competition fees with CAS and exact phrase; see help.',
-  get_owner_submission_cooldowns: 'Per-owner cooldown overrides; one key adds history.',
-  set_owner_submission_cooldown: 'Set one owner cooldown override; CAS, exact phrase.',
-  revoke_owner_submission_cooldown: 'Revoke one owner cooldown override; CAS, phrase.',
-  get_competition_submission_terms:
-    'Read every competition\'s submission terms: artifact contract and limits (with source), cooldown, and own fee.',
+    'Slot/disk policy, overrides, round reserve, fleet sizing. Above-cap validator is not an underutilized host.',
+  get_validator_fleet: 'Validator heartbeats, stack, scorer capabilities, version histograms.',
+  get_scoring_lease_settings: 'Scoring ticket TTL for new leases, bounds, history.',
+  set_scoring_lease_settings: 'Set scoring TTL for NEW leases only; live deadlines unchanged. Write.',
+  set_validator_issuance_pause: 'Pause/resume one validator by hotkey. Existing tickets continue. Write.',
+  list_validator_assignments: 'Active validator leases.',
+  get_validator_capacity: 'Per-slot state, serviceable/claimed slots, queue age, relay load, run health.',
+  get_validator_request_outcomes: 'Per-validator job-poll outcomes (204/428/426/409) and fence holder.',
+  get_platform_api_saturation: 'Platform DB pool checkout, timeouts, public-read shedding.',
+  list_harness_memory: 'Harness memory per agent: peak, P50/P95 medians, OOM runs.',
+  get_agent_harness_memory: 'One agent harness memory rollup and per-run peak/P50/P95.',
+  get_miner_owner_footprint: 'Payment links (common-control signal, not ownership).',
+  get_upload_payment_proof: 'What one upload-fee proof funded.',
+  get_inference_concurrency_settings: 'Hosted inference budgets/concurrency, relay policy, history.',
+  get_decision_lane: 'Dark decision-model lane: switch, model, price, walls, usage.',
+  get_inference_ledger_cost_distribution: 'Per-run ledger cost by bench version.',
+  set_source_release_policy: 'Set disclosure policy with CAS + confirmation (irreversible). Write.',
+  set_efficiency_bonus_settings: 'Set subnet scoring policy with CAS + confirmation. Ditto app flags not served by this server. Write.',
+  batch_retry_validator_evaluation: 'Restore exhausted slots for <=100 infra failures. Write.',
+  retry_trusted_image_build: 'Retry terminal trusted-image build with guards. Write.',
+  retry_failed_screening_now: 'Retry terminal screening with guards. Write.',
+  get_screening_baseline_diff: 'Starter-kit diff manifest; bodies via file reader. Artifact.',
+  read_screening_baseline_diff_file: 'Bounded unified diff (starter kit->submission) for one file. Artifact.',
+  list_screening_source_files: 'Submission archive manifest. Artifact.',
+  get_efficiency_bonus_settings: 'Subnet efficiency policy, fold, history.',
+  get_leaderboard: 'Rank, score, eligibility, registration (current bench default).',
+  get_source_release_policy: 'Disclosure gate and receipts.',
+  get_agent_source_release_evidence: 'Exact-SHA public handoffs vs upload (missing audit != private).',
+  get_artifact_fetch_audit: 'Who got source/image URLs before time (agentId or sha).',
+  get_validator_artifact_fetch_summary: 'Fleet validator source/image fetch counts (default 30d, max 90d).',
+  get_first_seen_proof: 'Signed first-seen leaf, RFC-6962 Merkle path, checkpoint (hashes only).',
+  get_ditto_account_links: 'DITTO_LINK_* posture, link counts, filtered active links.',
+  set_burn_settings: 'Set burn/payout curve (allocation owns burn once set). MOVES TAO. Write.',
+  get_submission_fee_buyback: 'Submission-fee buyback/burn policy, obligation, receipts.',
+  preview_submission_fee_buyback_sweep: 'Dry-run next buyback-and-burn sweep.',
+  set_submission_fee_buyback: 'Set buyback-and-burn mode/bps/action with CAS + confirmation. Write.',
+  record_submission_fee_buyback_receipt: 'Record immutable on-chain buyback/burn receipt. Write.',
+  get_gamma_route: 'SN118->SN117 gamma route: reserve, spend, share, unsigned requests.',
+  set_gamma_route_settings: 'Set gamma-route policy (off|dry_run, watermarks, cap). Never signs. Write.',
+  get_burn_settings: 'Burn, miner remainder, revision, fleet fold.',
+  get_clean_board_policy: 'Clean-board burn for unattested paid slots.',
+  set_clean_board_policy: 'Set clean-board burn policy. MOVES TAO. Write.',
+  get_edge_lane_settings: 'Ditto Edge shadow policy (off|shadow), revision.',
+  get_edge_lane_overview: 'Ditto Edge shadow lane: mode, nodes, objects, windows.',
+  list_edge_lane_nodes: 'Ditto Edge nodes: status, held bytes, last poll, window.',
+  get_edge_lane_ledger: 'Ditto Edge shadow ledger by window/node.',
+  get_cathedral_eval_settings: 'Cathedral eval offload knob (off|shadow|canary|cutover).',
+  set_cathedral_eval_settings: 'Set Cathedral eval knob with CAS + phrase. Write.',
+  list_cathedral_eval_attestations: 'Cathedral bundles: verdict, code, hotel, cost.',
+  get_cathedral_eval_attestation: 'One Cathedral bundle: lease, policy, statement, verdicts.',
+  get_cathedral_shadow_diffs: 'Cathedral vs validator-median composites + z-bands.',
+  get_cathedral_verifier_fleet: 'Validator Cathedral verdicts, disagreements, protocol-38.',
+  list_cathedral_eval_leases: 'Cathedral eval leases: status, purpose, failure code.',
+  get_popi_status: 'PoPI status, cost-cut toggles, shadow diff, queue.',
+  list_popi_receipts: 'PoPI/PoBI receipts with live tapered credits.',
+  list_popi_capabilities: 'Public Shipped-Capabilities Catalog (agent/generator).',
+  set_popi_settings: 'Set PoPI mode, taper, split, cost-cut toggles (CAS). Write.',
+  record_popi_evaluation: 'Record Stage-1 gate, council votes, or rejection. Write.',
+  mint_popi_receipt: 'Mint signed PoPI/PoBI receipt + update catalog. Write.',
+  get_track_share_settings: 'Per-track emission split, fleet fold, v33 gate, generator mode.',
+  set_track_share_settings: 'Legacy track split (refused if allocation exists). MOVES TAO. Write.',
+  get_emission_allocation: 'Burn/track/Gamma split (% of emission): live, pinned, history.',
+  set_emission_allocation: 'Set burn/tracks/Gamma in bps (sum 10000). MOVES TAO. Write.',
+  get_emission_eligibility_policy: 'Emission gates, fleet fold, windows, withheld count.',
+  get_treasury_settings: 'Shadow treasury buckets/history.',
+  get_treasury_activation_preflight: 'Managed Gamma readiness (no activation).',
+  get_treasury_runtime: 'Durable Gamma control (not dispatch proof).',
+  get_runtime_interface_report: 'Subtensor runtime upgrade admission + moved calls/entries.',
+  record_treasury_runtime: 'Control Gamma with CAS, policy, roster (no transfers). Write.',
+  get_treasury_ledger_readiness: 'Epoch/policy treasury readiness.',
+  record_treasury_settings: 'Record treasury buckets with CAS. Write.',
+  get_treasury_receipts: 'Treasury receipt history/publication.',
+  get_treasury_ledger: 'Per-epoch Gamma earnings, balance, lock, unreceipted outflow.',
+  get_treasury_funding_history: 'GM funding history.',
+  preview_treasury_funding_reconciliation: 'Preview GM funding batch.',
+  record_treasury_funding_reconciliation: 'Record GM funding batch. Write.',
+  get_treasury_manual_transfers: 'Manual custody readiness, requests, public receipts.',
+  preview_airdrop: 'Dry-run airdrop: totals, cap, balance, digest, phrase.',
+  execute_airdrop: 'Run previewed airdrop (dry_run default true). Write.',
+  get_airdrop_run: 'One airdrop run and recipient results.',
+  list_airdrop_runs: 'Airdrop runs, caps, executors.',
+  preview_treasury_manual_transfer: 'Preview Gamma collector transfer: envelope, digest, phrase (not_queued).',
+  queue_treasury_manual_transfer:
+    "Queue real on-chain SN118 alpha transfer from the Gamma collector to named bucket's holding coldkey. Call preview first; exact confirmation. Custody re-verifies everything; one unresolved claim blocks another.",
+  get_treasury_receipt_preflight: 'Exact receipt readiness/archive checkpoint.',
+  record_treasury_receipt: 'Ingest finalized treasury receipt. Write.',
+  quote_treasury_topup: 'Quote GM routes/impact.',
+  preview_treasury_topup: 'Preview GM against shadow limits.',
+  get_agent_emission_eligibility: 'Earning/withheld reason, clear time, fleet visibility.',
+  get_submission_cooldown: 'Cooldown, default/per-competition fees, readmission activation.',
+  set_submission_cooldown: 'Set cooldown + fees with CAS + phrase. Write.',
+  get_owner_submission_cooldowns: 'Per-owner cooldown overrides.',
+  set_owner_submission_cooldown: 'Set owner cooldown override; CAS + phrase. Write.',
+  revoke_owner_submission_cooldown: 'Revoke owner cooldown override; CAS + phrase. Write.',
+  get_competition_submission_terms: 'Every competition submission contract, limits, cooldown, fee.',
   list_hotkey_bans: 'Hotkey bans.',
-  unban_hotkey: 'Unban.',
-  get_confirmation_bundle_settings:
-    'Read issuance/history; shadow cannot confirm or activate rewards.',
-  set_confirmation_bundle_settings:
-    'Apply a complete bounded confirmation policy with revision guard, reason, and exact mode phrase. Does not activate rewards.',
-  list_confirmation_bundles:
-    'Page active-era LongMem evidence; generation=all audits historical bundles.',
-  get_confirmation_lane_diagnosis:
-    'Diagnose LongMem issuance vs execution: counts, failure histograms, lease age, and likely_cause. Read-only.',
-  get_confirmation_bundle:
-    'Read one complete confirmation root, signature, typed evidence, tickets, and subject projections.',
-  get_benchmark_rollout_control:
-    'Read rollout control: versions, start_ready, cohort, targets. Starts nothing.',
-  list_stranded_previous_era_submissions:
-    'Scored prior-bench agents the active era never admits. Read-only.',
-  admit_stranded_submission:
-    'Admit ONE stranded prior-bench agent to the active era. Guards + confirmation; see tool help.',
-  get_stranded_admissions:
-    'Audited stranded admissions: origin, category, admitted state and lease progress. Read-only.',
-  list_readmissions:
-    'SN-485 readmissions: paid, credited and classified uploads; totals and cost basis. Read-only.',
-  start_benchmark_rollout:
-    'Start a forward-only rollout. Confirmation: START BENCHMARK V{n}.',
-  list_benchmark_canaries: 'Page isolated benchmark canaries. No score or rollout authority.',
-  get_benchmark_canary: 'Read one diagnostic lease/non-authoritative result.',
-  issue_benchmark_canary: 'Issue bounded diagnostic lease for explicit bench version/agent/validator. Never activates.',
-  cancel_benchmark_canary: 'Cancel exact canary and its inference; canonical scores unchanged.',
-  get_operator_diagnostic: 'Read operator diagnostic eligibility.',
-  isolate_operator_diagnostic: 'Isolate an operator-owned new agent.',
-  authorize_confirmation_bundle_retest:
-    'Authorize one manual retest for a completed or failed bundle. Requires current generation, request UUID, reason, and exact phrase. Automatic retries stay disabled.',
+  unban_hotkey: 'Unban hotkey. Write.',
+  get_confirmation_bundle_settings: 'Confirmation bundle issuance/history (shadow non-confirming).',
+  set_confirmation_bundle_settings: 'Set bounded confirmation policy with CAS + phrase. Write.',
+  list_confirmation_bundles: 'Page active-era LongMem bundles (generation=all for history).',
+  get_confirmation_lane_diagnosis: 'LongMem issuance vs execution counts, failures, likely_cause.',
+  get_confirmation_bundle: 'One confirmation root, signature, evidence, tickets, projections.',
+  get_benchmark_rollout_control: 'Rollout control: versions, start_ready, cohort, targets.',
+  list_stranded_previous_era_submissions: 'Scored prior-bench agents active era never admits.',
+  admit_stranded_submission: 'Admit one stranded prior-bench agent; guards + phrase. Write.',
+  get_stranded_admissions: 'Audited stranded admissions and lease progress.',
+  list_readmissions: 'SN-485 readmissions: paid, credited, classified uploads.',
+  start_benchmark_rollout: 'Start forward-only rollout; confirm START BENCHMARK V{n}. Write.',
+  list_benchmark_canaries: 'Page isolated benchmark canaries.',
+  get_benchmark_canary: 'One canary lease/result.',
+  issue_benchmark_canary: 'Issue diagnostic canary lease (never activates). Write.',
+  cancel_benchmark_canary: 'Cancel exact canary + inference. Write.',
+  get_operator_diagnostic: 'Operator diagnostic eligibility.',
+  isolate_operator_diagnostic: 'Isolate operator-owned new agent. Write.',
+  authorize_confirmation_bundle_retest: 'Authorize one manual bundle retest with guards + phrase. Write.',
   remove_failed_submission_from_queue:
-    'Withdraw an exhausted submission using a fresh snapshot and "REMOVE FROM VALIDATOR QUEUE". Preserves the record, scores, artifact, payment, and history. Use evict_live_validator_leases instead when live leases still consume capacity.',
-  get_score_history:
-    'Accepted scores for one agent; exact decimal seeds, newest versions first; unscored versions omitted.',
-  get_screening_review_queue:
-    'Unresolved ATH holds: forks of a public release first, then oldest first. Identity, hold kind, reference_public_release. Filter reviewKind. agent_status outside ath_pending_review is stranded (resolve 409s). Not screener quarantines.',
-  // The two quarantine reads below get catalog summaries in the same change
-  // that fixes the queue. list_screening_quarantines is the pre-score hold
-  // queue (anti-cheat and inconclusive holds), separate from the ATH queue
-  // above; long-form notes belong in get_backroom_tool_help rather than in
-  // every session's context — which is also what buys the budget the queue's
-  // own entry needs.
-  list_screening_quarantines:
-    'Page screener quarantines (active | resolved | all), newest first; sort=oldest for chronology, detail=full for every evidence row. Active rows are open operator holds (anti-cheat or inconclusive); resolve with resolve_screening_quarantine. ATH holds: get_screening_review_queue.',
-  list_screening_review_events:
-    'Read append-only source-review decisions with exact attempt, artifact SHA, policy version, model or actor, evidence and receipt snapshots, and state transitions.',
-  get_screening_review_cost:
-    'Review tokens/cost per attempt by lineage scope and status; budget stops.',
-  get_screening_review_budget:
-    'One attempt: tokens/cost/wall time per review stage, budgets, tripped limit, lineage scope and diff size.',
-  list_screening_adjudication_attempts:
-    'Recent L4 outcomes with attempt SHA, manifest and pinned settings; observed timing/provider only when recorded. Null success telemetry is unavailable, not zero.',
-  get_screening_quarantine_context:
-    'Before a decision: verified findings/locations, evidence, attempts, miner history and duplicates. shadow_review is advisory; divergence requires source review, never authorizes a decision.',
-  search_screening_source:
-    'Search readable source: regex/literal, pathGlob, context, has_more paging, opaque_skipped binaries. Returns path/line/text. Artifact scope.',
-  // Paired with the tool above: an operator now arrives here already holding a
-  // line number, so the catalog entry says where to get one instead of
-  // repeating the excerpt semantics that get_backroom_tool_help carries.
-  read_screening_source_file:
-    'Read source range (max 400 lines); locate via search_screening_source or finding citations. Artifact scope.',
+    'Withdraw exhausted submission with "REMOVE FROM VALIDATOR QUEUE"; keeps record/scores/history. Live leases: use evict_live_validator_leases.',
+  get_score_history: 'Accepted scores for one agent (exact decimal seeds, newest first).',
+  get_screening_review_queue: 'Unresolved ATH holds (public-release forks first, then oldest). Not quarantines.',
+  list_screening_quarantines: 'Page pre-score quarantines (active|resolved|all); ATH holds: get_screening_review_queue.',
+  list_screening_review_events: 'Append-only source-review decisions, receipts, transitions.',
+  get_screening_review_cost: 'Review tokens/cost per attempt by lineage scope and status.',
+  get_screening_review_budget: 'One attempt review spend, budgets, tripped limit, diff size.',
+  list_screening_adjudication_attempts: 'Recent L4 adjudication outcomes, SHA, manifest, settings.',
+  get_screening_quarantine_context: 'Pre-decision context: findings, evidence, attempts, history, advisory shadow_review.',
+  get_screening_quarantine_contexts: 'Batch review context for <=50 quarantines (metadata only).',
+  search_screening_source: 'Search submission source (regex/literal/glob). Artifact.',
+  read_screening_source_file: 'Read submission source range (<=400 lines). Artifact.',
+  get_v13_scorer_cohort: 'Immutable 3-16 validator V13 scorer pin + signed packet.',
+  get_v13_scorer_cohort_preflight: 'Signed V13 fleet, membership, packet, admission, drain.',
+  get_v13_scorer_cohort_history: 'Immutable V13 cohort and packet rotations.',
+  get_v13_report_only_current_packet: 'Live-majority V13 packet and routable members.',
+  activate_v13_scorer_cohort: 'One-way pin of 3-16 V13 validators after drain. Write.',
+  rotate_v13_scorer_cohort: 'Append V13 cohort/packet rotation (3-16 members). Write.',
 }
 
 // Three to sixteen scorer hotkeys as a plain bounded array. The per-agent
@@ -1842,18 +1657,6 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   )
 
   registerTool(
-    'get_screening_review_deadline',
-    {
-      title: 'Get screening review deadline',
-      description:
-        'Read exact V13 artifact deadline evidence. Null/not_configured means no bound window; attempt lease dates are not finalizer dates. Attempts and distinct hotkeys do not prove retry or independence. Read-only metadata.',
-      inputSchema: screeningSubmissionLookupInputSchema,
-      annotations: toolAnnotations('read'),
-    },
-    async (input) => result(await fetchScreeningReviewDeadline(input)),
-  )
-
-  registerTool(
     'get_screening_failure_diagnostic',
     {
       title: 'Get screening failure diagnostic',
@@ -1922,73 +1725,6 @@ export function createBackroomMcpServer(props: McpGrantProps) {
       artifact(() =>
         fetchScreeningVerificationReadiness(input, props.session.email),
       ),
-  )
-
-  registerTool(
-    'get_v13_private_generation_group',
-    {
-      title: 'Get V13 private generation group',
-      description:
-        'Read V13 generation group or role package metadata with optional role. Digest-only, recorded_unverified; no private cases or verdict.',
-      inputSchema: v13GenerationGroupInputSchema,
-      annotations: toolAnnotations('read'),
-    },
-    async (input) => result(await fetchV13GenerationGroup(input)),
-  )
-
-  registerTool(
-    'list_v13_benign_approvals',
-    {
-      title: 'List V13 known benign approvals',
-      description: 'Read immutable digest-only known benign control approvals. Recorded evidence is unverified and grants no terminal decision.',
-      inputSchema: listV13BenignApprovalsInputSchema,
-      annotations: toolAnnotations('read'),
-    },
-    async (input) => result(await listV13BenignApprovals(input)),
-  )
-
-  registerTool(
-    'get_v13_benign_approval',
-    {
-      title: 'Get V13 known benign approval',
-      description: 'Read one exact known benign control approval by ID; no private bank contents or verdict.',
-      inputSchema: v13BenignApprovalLookupInputSchema,
-      annotations: toolAnnotations('read'),
-    },
-    async (input) => result(await fetchV13BenignApproval(input)),
-  )
-
-  registerTool(
-    'get_v13_replay_private_group',
-    {
-      title: 'Get V13 replay private group',
-      description: 'Read the exact replay-bound group or role package digests. Recorded unverified; no private case bytes or verdict.',
-      inputSchema: v13ReplayPrivateLookupInputSchema,
-      annotations: toolAnnotations('read'),
-    },
-    async (input) => result(await fetchV13ReplayPrivateGroup(input)),
-  )
-
-  registerTool(
-    'get_v13_replay_private_receipt',
-    {
-      title: 'Get V13 replay private receipt',
-      description: 'Read a signed replay receipt digest and identity. Recorded unverified; policy verification remains incomplete.',
-      inputSchema: v13ReplayPrivateLookupInputSchema,
-      annotations: toolAnnotations('read'),
-    },
-    async (input) => result(await fetchV13ReplayPrivateReceipt(input)),
-  )
-
-  registerTool(
-    'get_v13_replay_private_statistics',
-    {
-      title: 'Get V13 replay private statistics',
-      description: 'Read conservative paired statistics and source-binding status. Signal is not a policy pass or terminal verdict.',
-      inputSchema: v13ReplayPrivateLookupInputSchema,
-      annotations: toolAnnotations('read'),
-    },
-    async (input) => result(await fetchV13ReplayPrivateStatistics(input)),
   )
 
   registerTool('get_github_link_revocation_preflight', {
@@ -3547,26 +3283,6 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     async (input) => write(() => scheduleCanonicalStarter(input, props.session.email)),
   )
 
-  registerTool('get_v13_official_controls', {
-    title: 'List official V13 control images',
-    description: 'Read operator-owned official control identities and archive verification time. No miner Agent or ScreeningAttempt is created. No storage URL, private cases, execution verification or policy verdict. Requires backroom:read.',
-    inputSchema: officialControlsInputSchema, annotations: toolAnnotations('read'),
-  }, async (input) => result(await fetchOfficialV13Controls(input)))
-
-  // Keep compact catalog UUIDs runtime-validated as well. Every service also
-  // reparses its strict schema before creating a Platform URL or proof.
-  registerTool('get_v13_official_control_approvals', {
-    title: 'Read official V13 control approvals',
-    description: 'Read append-only authenticated operator attestations for a controlId. Each binds the official fixture, exact image, profile and review evidence. recorded_unverified is not a semantic pass or terminal authorization. Requires backroom:read.',
-    inputSchema: officialControlLookupSchema.extend({ controlId: officialControlCatalogId() }), annotations: toolAnnotations('read'),
-  }, async (input) => result(await fetchOfficialV13ControlApprovals(input)))
-
-  registerTool('get_v13_official_control_artifact', {
-    title: 'Download official V13 control candidate',
-    description: 'Return a short-lived GET for the verified protected archive and its exact size, SHA and claimed config image ID. Available before independent source attestation so the reviewer can inspect these actual bytes. A candidate can be unreviewed; verify the digest and use isolated review without credentials or host mounts. No private case bytes or verdict authority. Requires backroom:artifact:read and a current write-level account.',
-    inputSchema: officialControlLookupSchema.extend({ controlId: officialControlCatalogId() }), annotations: toolAnnotations('read'),
-  }, async (input) => artifact(() => fetchOfficialV13ControlArtifact(input, props.session.email)))
-
   registerTool(
     'authorize_conversation_retry',
     {
@@ -3764,52 +3480,6 @@ export function createBackroomMcpServer(props: McpGrantProps) {
       annotations: toolAnnotations('write', true),
     },
     async (input) => write(() => rotateScreenerPolicyManifest(props.session.email, input)),
-  )
-
-  registerTool(
-    'get_screener_policy_activation',
-    {
-      title: 'Get screener policy activation',
-      description:
-        'Read effective screening policy, version bounds, latest scheduled activation, and revision history. Scheduling is retired (source review retired 2026-11-07); this is read-only audit. Requires backroom:read.',
-      annotations: toolAnnotations('read'),
-    },
-    async () => result(await fetchScreenerPolicyActivation()),
-  )
-
-  registerTool(
-    'get_v13_review_clock',
-    {
-      title: 'Get V13 review clock schedule',
-      description:
-        'Read V13 first-claim clock revisions. No row means no configured deadline. Scheduling is retired (source review retired 2026-11-07). Requires backroom:read.',
-      annotations: toolAnnotations('read'),
-    },
-    async () => result(await fetchV13ReviewClock()),
-  )
-
-  registerTool(
-    'get_scored_policy_rescreen',
-    {
-      title: 'Get scored policy rescreen checkpoint',
-      description:
-        'Read the bounded score-preserving policy rollout: every active release and the next top-down candidate. Existing scores remain visible. Advancing is retired (source review retired 2026-11-07). Requires backroom:read.',
-      annotations: toolAnnotations('read'),
-    },
-    async () => result(await fetchScoredPolicyRescreen()),
-  )
-
-  registerTool(
-    'restore_scored_screening_snapshot',
-    {
-      title: 'Restore scored screening snapshot',
-      description:
-        'Restore an exact scored cohort displaced by policy rescreen, preserving scores and audit history. Requires current/source activation and policy revisions, bench version, expected count, reason, and confirmation RESTORE SCORED SCREENING SNAPSHOT. Requires backroom:write.',
-      inputSchema: restoreScoredScreeningSnapshotInputSchema,
-      annotations: toolAnnotations('write', true),
-    },
-    async (input) =>
-      write(() => restoreScoredScreeningSnapshot(input, props.session.email)),
   )
 
   registerTool(
@@ -4331,7 +4001,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
         'Read what one scoring run costs, to size the per-run cost ceiling (#3271) before shadow and again before enforce. Per bench version, over leases that ENDED in the window (a live run is excluded so its partial spend cannot drag a percentile down): grants, p50/p95/p99/max and total ledger cost in micro-USD, shadow_grants and enforce_grants (grants minted with that mode), would_decline (shadow admissions enforce would have refused, summed) and grants_with_would_decline, and cost_wall_grants (enforced grants that reached their ceiling). Ledger cost is receipted units times the list prices stamped on the grant at mint, over every lane; it is never the provider bill, so routing and cache hits do not move it. unbooked_grants receipted usage but booked no ledger (leases settled before the ledger existed) and are left out of every figure. The ceiling, mode and case threshold in force now are returned for comparison; each grant ran under the one stamped at its own mint. Set them with set_inference_concurrency_settings. hours is 1-744, default 168. Requires backroom:read and changes nothing.',
       inputSchema: {
         hours: z.number().int().min(1).max(744).optional()
-          .describe('Window of ended leases, default 168.'),
+          .describe('Ended-lease hours (default 168).'),
       },
       annotations: toolAnnotations('read'),
     },
@@ -4346,7 +4016,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
         'Read the current hosted chat and embedding load plus 1, 5, 15, and 60 minute calls, tokens, latency, failures, timeouts, concurrency peaks, live concurrency AND request-per-minute admission limits, exact relay revisions, and per-process capacity-decline counters. Each relay may report danilabs_binding: loaded key presence, scope, deadline, and whether the Router competition lane takes precedence; null means unknown, including older relays. This is process configuration, not credential validity, actual route selection, provider readiness, or the live routing percentage. No key or fingerprint is returned. Compare peak_*_concurrency_60m to per_*_limit AND to per_*_rpm_limit. A ticket glued to per_ticket_rpm_limit with idle concurrency is a rate-limit failure, not a full lane. This is the first tool to call before changing a concurrency or RPM setting.',
       inputSchema: {
         costWindowHours: z.number().int().min(1).max(744).optional()
-          .describe('Optional grant lifetime costs; not an invoice.'),
+          .describe('Grant cost window (h); not invoice.'),
       },
       annotations: toolAnnotations('read'),
     },
@@ -4913,7 +4583,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Read the Gamma collector ledger',
       description: 'Read per-epoch finalized public readings of the Gamma collector: earnings per epoch, balance, conviction-lock mass and mode, owner-hotkey conviction, holding-wallet balances, and each interval where alpha left the collector, split into receipted and unreceipted amounts. An unreceipted outflow stays listed until record_treasury_receipt ingests its verified receipt. Amounts are rao (1e-9 alpha). Includes sampler status. No writes. Requires backroom:read.',
-      inputSchema: { limit: z.number().int().min(1).max(480).optional().describe('Epochs to read, newest first; default 72.') },
+      inputSchema: { limit: z.number().int().min(1).max(480).optional().describe('Epochs newest-first (default 72).') },
       annotations: toolAnnotations('read'),
     },
     async (input) => result(await fetchTreasuryLedger(input.limit ?? 72)),
@@ -4925,7 +4595,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   )
   registerTool(
     'preview_treasury_funding_reconciliation',
-    { title: 'Preview GM funding reconciliation', description: 'Validate historical observations against the GM holding wallet and immutable history. Returns an exact digest and confirmation. Does not record or move funds. Requires backroom:write.', inputSchema: { batchJson: z.string().min(2).max(131072).describe('FundingBatch JSON: holding_wallet, reason (at least 8 chars), records (1-100). Each record: purchase {purchase_id UUID, occurred_at ISO timezone, credited_usd_cents integer, method x402-relayed, status completed}; payment {reference block-index, kind payment, occurred_at, input_asset TAO, input_amount_atomic positive integer string, recipient exact GM address}; optional preceding_sale and earlier_conversions with kind sale/swap, explicit input/output assets and atomic amounts. See docs/gamma-manual-funding.md. No keys.') }, annotations: toolAnnotations('read') },
+    { title: 'Preview GM funding reconciliation', description: 'Validate historical observations against the GM holding wallet and immutable history. FundingBatch JSON requires holding_wallet, reason (at least 8 chars), and records (1-100): purchase {purchase_id UUID, occurred_at ISO timezone, credited_usd_cents integer, method x402-relayed, status completed}; payment {reference block-index, kind payment, occurred_at, input_asset TAO, input_amount_atomic positive integer string, recipient exact GM address}; optional preceding_sale and earlier_conversions with kind sale/swap, explicit input/output assets and atomic amounts. See docs/gamma-manual-funding.md. Returns an exact digest and confirmation. Does not record or move funds. Requires backroom:write.', inputSchema: { batchJson: z.string().min(2).max(131072).describe('FundingBatch JSON; see help. No keys.') }, annotations: toolAnnotations('read') },
     async (input) => write(() => previewTreasuryFunding(JSON.parse(input.batchJson), props.session.email)),
   )
   registerTool(
@@ -5034,7 +4704,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   )
   registerTool(
     'get_treasury_receipt_preflight',
-    { title: 'Preflight exact finalized treasury receipt', description: 'Read-only exact historical policy, destination, finalized runtime and effect validation with sanitized archive checkpoint on failure. No receipt publication, allocation reservation, signing or provider credit. Ingress repeats all checks. Requires backroom:read.', inputSchema: { selectorJson: z.string().min(2).max(65536).describe('Exact receipt selector JSON (with source_claims); no secrets.') }, annotations: toolAnnotations('read') },
+    { title: 'Preflight exact finalized treasury receipt', description: 'Read-only exact historical policy, destination, finalized runtime and effect validation with sanitized archive checkpoint on failure. No receipt publication, allocation reservation, signing or provider credit. Ingress repeats all checks. Requires backroom:read.', inputSchema: { selectorJson: z.string().min(2).max(65536).describe('Receipt selector JSON (source_claims); no secrets.') }, annotations: toolAnnotations('read') },
     async (input) => result(await fetchTreasuryReceiptPreflight(JSON.parse(input.selectorJson))),
   )
   registerTool(
@@ -5387,31 +5057,6 @@ export function createBackroomMcpServer(props: McpGrantProps) {
       annotations: toolAnnotations('write', true),
     },
     async (input) => write(() => rebuildScreenedImage(input, props.session.email)),
-  )
-
-  registerTool(
-    'get_benchmark_contract_migration',
-    {
-      title: 'Inspect zero-score legacy bench-2 migration',
-      description:
-        'Inspect whether one zero-score legacy bench-2 submission can be safely migrated onto the open rollout target contract without replacing its artifact or history. The source contract is pinned to bench_version 2; the target is whatever the open rollout desires, so this reports blocked when no rollout is open. Returns score, dataset, screening, and active-validator guards. Requires backroom:read and does not change production.',
-      inputSchema: benchmarkContractMigrationLookupInputSchema,
-      annotations: toolAnnotations('read'),
-    },
-    async (input) => result(await fetchBenchmarkContractMigration(input)),
-  )
-
-  registerTool(
-    'migrate_zero_score_benchmark_contract',
-    {
-      title: 'Migrate zero-score legacy bench-2 submission',
-      description:
-        'Preserve one exact zero-score bench-2 submission and its history while expiring unscored legacy tickets, pinning a dataset for the open rollout target contract, clearing stale screened-image metadata, and queuing rescreening before fresh ticket issuance. The source is pinned to bench_version 2; the target follows the open rollout, not a fixed version. Requires backroom:write.',
-      inputSchema: migrateBenchmarkContractInputSchema,
-      annotations: toolAnnotations('write', true),
-    },
-    async (input) =>
-      write(() => migrateBenchmarkContract(input, props.session.email)),
   )
 
   registerTool(

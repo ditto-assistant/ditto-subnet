@@ -778,7 +778,6 @@ describe('Backroom MCP tools', () => {
         'get_ath_review',
         'search_ath_precedents',
         'get_benchmark_contract_refresh',
-        'get_benchmark_contract_migration',
         'get_benchmark_rollout_control',
         'get_benchmark_rollout_qualification',
         'list_stranded_previous_era_submissions',
@@ -846,16 +845,10 @@ describe('Backroom MCP tools', () => {
         'get_l2_report_canary',
         'get_l2_report_canary_preflight',
         'get_canonical_starter_fixture_preflight',
-        'get_v13_official_controls',
-        'get_v13_official_control_approvals',
-        'get_v13_official_control_artifact',
         'get_conversation_assessments',
         'apply_screener_review_settings',
         'get_screener_policy_manifest',
         'rotate_screener_policy_manifest',
-        'get_screener_policy_activation',
-        'get_v13_review_clock',
-        'restore_scored_screening_snapshot',
         'get_validator_fleet',
         'get_validator_slot_settings',
         'get_scoring_lease_settings',
@@ -886,17 +879,11 @@ describe('Backroom MCP tools', () => {
         'get_screening_quarantine_context',
         'get_screening_quarantine_contexts',
         'get_screening_review_queue',
-        'get_screening_review_deadline',
         'get_screening_failure_diagnostic',
         'list_screening_adjudication_attempts',
         'get_screening_review_cost',
         'get_screening_review_budget',
         'get_screening_verification_readiness',
-        'get_v13_private_generation_group',
-        'get_v13_benign_approval',
-        'get_v13_replay_private_group',
-        'get_v13_replay_private_receipt',
-        'get_v13_replay_private_statistics',
         'get_v13_scorer_cohort',
         'get_v13_scorer_cohort_history',
         'get_v13_scorer_cohort_preflight',
@@ -982,11 +969,9 @@ describe('Backroom MCP tools', () => {
         'get_miner_owner_footprint',
         'get_upload_payment_proof',
         'get_score_history',
-        'get_scored_policy_rescreen',
         'get_screened_image_rebuild',
         'get_validator_score_replacement',
         'list_v9_contract_retests',
-        'list_v13_benign_approvals',
         'open_ath_review',
         'preview_screening_quarantine_batch',
         'list_screening_quarantines',
@@ -1006,7 +991,6 @@ describe('Backroom MCP tools', () => {
         'rebuild_screened_image',
         'get_screening_artifact',
         'refresh_benchmark_contract',
-        'migrate_zero_score_benchmark_contract',
         'remove_failed_submission_from_queue',
         'evict_live_validator_leases',
         'reinstate_evicted_submission_to_queue',
@@ -1328,94 +1312,53 @@ describe('Backroom MCP tools', () => {
     // capabilities, CAS settings write, evaluation/rejection record, receipt mint;
     // one-line summaries, detail in tool help) add ~8.8 KB: measured 304,037 bytes;
     // keep ~1 KB headroom.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(305_000)
+    // Retiring 16 obsolete MCP tools (V13 private-audit/official-control reads,
+    // retired 2026-11-07 policy activation/review-clock/scored-rescreen tools,
+    // and bench-v2 migration) plus tightening catalog descriptions and parameter
+    // .describe() strings brought the catalog from 304,037 bytes (35,909 desc
+    // chars) down to ~279.7 KB (~20.6 KB desc chars). Lock in tighter ceilings.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(282_000)
+    const retiredTools = [
+      'get_v13_private_generation_group',
+      'list_v13_benign_approvals',
+      'get_v13_benign_approval',
+      'get_v13_replay_private_group',
+      'get_v13_replay_private_receipt',
+      'get_v13_replay_private_statistics',
+      'get_v13_official_controls',
+      'get_v13_official_control_approvals',
+      'get_v13_official_control_artifact',
+      'get_screener_policy_activation',
+      'get_v13_review_clock',
+      'get_screening_review_deadline',
+      'get_scored_policy_rescreen',
+      'restore_scored_screening_snapshot',
+      'get_benchmark_contract_migration',
+      'migrate_zero_score_benchmark_contract',
+    ]
+    for (const retired of retiredTools) {
+      expect(response.tools.some((tool) => tool.name === retired), retired).toBe(false)
+    }
     const descriptions = response.tools.map((tool) => tool.description ?? '')
-    // Includes concise rollout and protected-policy controls; tutorials live
-    // in get_backroom_tool_help, not here. The budget admits the screener
-    // policy-activation pair, four short shadow qualification catalog lines,
-    // and the bootstrap-grant line; operational tutorials stay in
-    // get_backroom_tool_help. Raised from 24_000 for the epoch-pin history
-    // line (its catalog entry is already the concise 157-char form, and the
-    // catalog had no headroom left under 24_000), then to 25_100 to admit the
-    // three one-line batched ATH rulings catalog entries (upload, preview,
-    // execute). The two one-line policy-v13 decision-record reads
-    // (get_screening_decision_record, list_screening_decisions) and the
-    // resolve_ath_review citation rule fit under that bound (24_938); the
-    // one-line bench v13+ confirmation seed anchor read (its notes live in the
-    // detailed help) lands at 25_047, so the bound moves to 25_200;
-    // the one-line bench v13 gate-evidence and dispute-kind notes on the score
-    // and dispute tools land at 25_237, so it moves to 25_400. The short
-    // L4 cohort diagnostic adds one catalog line without another tutorial.
-    // The infra-retry read summary lands at 25,990, so the bound moves to 26_200.
     expect(descriptions.reduce((total, value) => total + value.length, 0)).toBeLessThanOrEqual(
-      // Includes the V13 clock, independent replay, infra-retry, ordinary
-      // source-review queue-age SLO, failure taxonomy route_basis,
-      // reopened-hold reason, three process-key summaries, and current V13
-      // provenance reads plus scorer pin rotation and history; measured at 29,121.
-      // The one-line outlier-escalation read (79 chars; detail in tool help)
-      // plus later main summaries measured 29,329. Two short treasury
-      // shadow-policy descriptions bring the measured total to 29,850.
-      // The taxonomy's rate_limit_bursts catalog note measured 30,520; the
-      // one-line outlier-escalation dry-run read brings it to 30,794, and the
-      // claim-provenance read summary to 30,878. The two one-line
-      // terminal-review eligibility reads (#2041) measure 31,038.
-      // Naming the fleet-effective posture (protocol 28) measures 31,074;
-      // main adds the validator-capacity summary (#2036) and the guarded
-      // verified V13 court-clear release summary.
-      // Four fixture tool summaries bring the measured total to 31,772.
-      // The canary review-posture pin clause measured 31,854; the node
-      // canary cap (#2447) also adds a short catalog note.
-      // Six concise official-control summaries, with procedure text in help.
-      // Retiring the thirteen coding-track summaries (SN-186) measures 25,588.
-      // The eleven generator-competition summaries bring it to 26,304, and
-      // the eleven generator-round summaries to 27,023; keep about 200 chars
-      // of headroom. The one-line emission allocation pair (SN-350) adds
-      // about 150 chars. The one-line generator scorer capability read
-      // measures 27,441. The validator request-outcome read (job polls and
-      // the weight ledger, one line) brings the measured total to 27,653.
-      // The one-line decision-lane read measures 27,740; the one-line
-      // per-attempt review budget read brings it to 27,845. The two one-line
-      // unreleased-copy reads measure 28,028; keep about 200 chars.
-      // The two one-line infra-void summaries bring it to 28,306.
-      // The one-line provider-outage read brings the measured total to
-      // 28,400; keep about 200 chars.
-      // The unreleased-copy settings pair adds two one-line summaries; measured
-      // 28,613 after the competition-improvement read.
-      // The one-line stranded admission write and effect read measure 28,856;
-      // keep about 200 chars.
-      // The per-owner submission cooldown trio's three short summaries bring
-      // it to 29,006; keep about 200 chars.
-      // The three one-line dueling-season summaries measure 29,233; keep
-      // about 200 chars.
-      // The combined catalog's descriptions measure 29,531 characters.
-      // With the five one-line generator frontier summaries (401 chars) the
-      // catalog measures 29,457, still under this bound.
-      // The three one-line generator source summaries and the source pointer
-      // on get_generator_submission measure 29,886; keep about 200 chars.
-      // The four one-line Ditto Edge shadow lane reads (SN-481) measure
-      // 30,227; keep about 200 chars.
-      // The four one-line airdrop run summaries (SN-490) measure 30,364;
-      // keep about 200 chars.
-      // The ten one-line model_context (CPM) summaries add 665 chars:
-      // measured 31,153; keep about 200 chars.
-      // The two one-line whole-archive download summaries (generator source
-      // and agent tarball) measure 31,550; keep about 200 chars.
-      // The two one-line clean-board policy summaries (#2911) bring it to ~31,725;
-      // the SN-522 validator fetch summary, SN-521 first-seen proof summary, and
-      // SN-520 two generator unreleased-copy reads bring it to ~32,165; keep ~200 chars.
-      // The two one-line SN117 gamma-route summaries measure 32,474; keep ~200 chars.
-      // The one-line SN-531 API saturation summary measures 32,684; keep ~200 chars.
-      // The six one-line subnet-watcher summaries add ~530 chars; keep ~200 chars.
-      // The ten one-line model_training summaries add ~780 chars; keep ~200 chars.
-      // The ledger cost distribution summary and the run walls in the failure
-      // taxonomy summary (#3271) bring it to 34,336; keep ~200 chars.
-      // The seven one-line Cathedral eval offload summaries add 474 chars:
-      // measured 34,810; keep ~200 chars.
-      // The six one-line PoPI/PoBI summaries add ~340 chars: measured ~35,150;
-      // keep ~350 chars headroom.
-      35_500,
+      21_000,
     )
-    expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(600)
+    expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(400)
+    const collectParamDescriptions = (node: unknown, out: Array<string>) => {
+      if (Array.isArray(node)) {
+        for (const item of node) collectParamDescriptions(item, out)
+      } else if (node && typeof node === 'object') {
+        for (const [key, value] of Object.entries(node)) {
+          if (key === 'description' && typeof value === 'string') out.push(value)
+          else collectParamDescriptions(value, out)
+        }
+      }
+    }
+    const paramDescriptions: Array<string> = []
+    for (const tool of response.tools) collectParamDescriptions(tool.inputSchema, paramDescriptions)
+    expect(
+      paramDescriptions.reduce((total, value) => total + value.length, 0),
+    ).toBeLessThanOrEqual(300)
     expect(
       response.tools.find((tool) => tool.name === 'get_screening_review_queue')?.annotations
         ?.readOnlyHint,
@@ -7187,222 +7130,6 @@ describe('Backroom MCP tools', () => {
     await server.close()
   })
 
-  const screenerPolicyActivationView = {
-    effective_policy_version: 10,
-    floor_policy_version: 10,
-    builtin_policy_version: 11,
-    latest: {
-      revision: 3,
-      parent_revision: 2,
-      target_policy_version: 11,
-      activate_at: '2026-08-29T13:00:00Z',
-      rescreen_scored: true,
-      reason: 'scheduled v11 activation for the planner-forced I7 amendment',
-      actor: 'peyton@omniaura.ai',
-      created_at: '2026-08-28T12:00:00Z',
-      state: 'pending',
-    },
-    revisions: [
-      {
-        revision: 3,
-        parent_revision: 2,
-        target_policy_version: 11,
-        activate_at: '2026-08-29T13:00:00Z',
-        rescreen_scored: true,
-        reason: 'scheduled v11 activation for the planner-forced I7 amendment',
-        actor: 'peyton@omniaura.ai',
-        created_at: '2026-08-28T12:00:00Z',
-        state: 'pending',
-      },
-    ],
-    fleet: null,
-  }
-  const scoredPolicyRescreenView = {
-    activation_revision: 3,
-    target_policy_version: 11,
-    current: {
-      activation_revision: 3,
-      target_policy_version: 11,
-      agent_id: '22222222-2222-4222-8222-222222222222',
-      position: 1,
-      state: 'paused',
-      attempt_id: '33333333-3333-4333-8333-333333333333',
-      review_settings_revision: null,
-    },
-    active: [
-      {
-        activation_revision: 3,
-        target_policy_version: 11,
-        agent_id: '22222222-2222-4222-8222-222222222222',
-        position: 1,
-        state: 'paused',
-        attempt_id: '33333333-3333-4333-8333-333333333333',
-        review_settings_revision: null,
-      },
-    ],
-    next_agent_id: null,
-    next_position: null,
-  }
-
-  it('reads the future screening-policy activation', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(Response.json(screenerPolicyActivationView))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-
-    const response = await client.callTool({
-      name: 'get_screener_policy_activation',
-      arguments: {},
-    })
-    expect(response.isError).not.toBe(true)
-    expect(readJsonResult(response)).toEqual(screenerPolicyActivationView)
-    expect(fetchMock).toHaveBeenLastCalledWith(
-      'https://platform-api.heyditto.ai/api/v1/admin/screener-policy-activation',
-      expect.objectContaining({ method: 'GET' }),
-    )
-
-    await client.close()
-    await server.close()
-  })
-
-  it('reads the scored-policy checkpoint without releasing any score', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json(scoredPolicyRescreenView))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-
-    const response = await client.callTool({
-      name: 'get_scored_policy_rescreen',
-      arguments: {},
-    })
-    expect(response.isError).not.toBe(true)
-    expect(readJsonResult(response)).toEqual(scoredPolicyRescreenView)
-    expect(fetchMock).toHaveBeenLastCalledWith(
-      'https://platform-api.heyditto.ai/api/v1/admin/screener-policy-activation/scored-rescreen',
-      expect.objectContaining({ method: 'GET' }),
-    )
-
-    await client.close()
-    await server.close()
-  })
-
-  it('reads the default-off V13 review clock', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const empty = {
-      current_policy_document_digest: 'a'.repeat(64),
-      latest: null,
-      revisions: [],
-      finalizer_state: 'not_configured',
-    }
-    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(Response.json(empty)))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-
-    const read = await client.callTool({ name: 'get_v13_review_clock', arguments: {} })
-    expect(read.isError).not.toBe(true)
-    expect(readJsonResult(read)).toEqual(empty)
-    expect(fetchMock).toHaveBeenLastCalledWith(
-      'https://platform-api.heyditto.ai/api/v1/admin/screener-policy-activation/review-clock',
-      expect.objectContaining({ method: 'GET' }),
-    )
-
-    await client.close()
-    await server.close()
-  })
-
-  it('restores one exact scored screening snapshot cohort', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const restoreResponse = {
-      batch_id: '11111111-1111-4111-8111-111111111111',
-      restored_count: 1,
-      source_activation_revision: 1,
-      current_activation_revision: 2,
-      source_policy_version: 11,
-      target_policy_version: 10,
-      bench_version: 12,
-      submissions: [
-        {
-          agent_id: '22222222-2222-4222-8222-222222222222',
-          displaced_attempt_id: '33333333-3333-4333-8333-333333333333',
-          restored_attempt_id: '44444444-4444-4444-8444-444444444444',
-          restored_policy_version: 10,
-          score_count: 3,
-        },
-      ],
-    }
-    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json(restoreResponse))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
-
-    const response = await client.callTool({
-      name: 'restore_scored_screening_snapshot',
-      arguments: {
-        expectedCurrentActivationRevision: 2,
-        sourceActivationRevision: 1,
-        sourcePolicyVersion: 11,
-        targetPolicyVersion: 10,
-        benchVersion: 12,
-        expectedCount: 1,
-        reason: 'restore the pre-v11 scored screening snapshot',
-        confirmation: 'RESTORE SCORED SCREENING SNAPSHOT',
-      },
-    })
-    expect(response.isError).not.toBe(true)
-    expect(readJsonResult(response)).toEqual(restoreResponse)
-
-    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
-    expect(url).toBe(
-      'https://platform-api.heyditto.ai/api/v1/admin/screener-policy-activation/restore-scored-snapshot',
-    )
-    expect(init.method).toBe('POST')
-    expect(init.headers).toMatchObject({
-      Authorization: 'Bearer platform-admin-token',
-      'X-Admin-Actor': 'peyton@omniaura.ai',
-    })
-    expect(JSON.parse(String(init.body))).toEqual({
-      expected_current_activation_revision: 2,
-      source_activation_revision: 1,
-      source_policy_version: 11,
-      target_policy_version: 10,
-      bench_version: 12,
-      expected_count: 1,
-      reason: 'restore the pre-v11 scored screening snapshot',
-      actor: 'peyton@omniaura.ai',
-      confirmation: 'RESTORE SCORED SCREENING SNAPSHOT',
-    })
-
-    await client.close()
-    await server.close()
-  })
-
-  it('rejects scored snapshot restoration with the wrong confirmation locally', async () => {
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
-
-    const response = await client.callTool({
-      name: 'restore_scored_screening_snapshot',
-      arguments: {
-        expectedCurrentActivationRevision: 2,
-        sourceActivationRevision: 1,
-        sourcePolicyVersion: 11,
-        targetPolicyVersion: 10,
-        benchVersion: 12,
-        expectedCount: 35,
-        reason: 'restore the pre-v11 scored screening snapshot',
-        confirmation: 'RESTORE SCREENING SNAPSHOT',
-      },
-    })
-
-    expect(response.isError).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
-
-    await client.close()
-    await server.close()
-  })
-
   it('reads the validator slot policy the dispatch path resolves', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
     const settings = {
@@ -9523,53 +9250,6 @@ describe('Backroom MCP tools', () => {
       expect.any(Object),
     )
 
-    await client.close()
-    await server.close()
-  })
-
-  it('reads an unconfigured exact review deadline with read scope only', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const agentId = '90cb5697-cbc1-40f4-a27e-439a7986a054'
-    const diagnostic = {
-      agent_id: agentId,
-      artifact_sha256: 'ab'.repeat(32),
-      agent_status: 'uploaded',
-      policy_version: 0,
-      quarantine_id: null,
-      quarantine_status: null,
-      quarantine_resolution: null,
-      quarantine_attempt_id: null,
-      quarantine_artifact_matches: null,
-      manifest_digest: null,
-      deadline_state: 'not_configured',
-      finalizer_state: 'not_configured',
-      activation_revision: null,
-      activation_actor: null,
-      activation_reason: null,
-      activated_at: null,
-      start_event: null,
-      window_started_at: null,
-      deadline_at: null,
-      recorded_attempts: [],
-      observed_worker_hotkeys: [],
-      required_retries: null,
-      independent_worker_count: null,
-      failure_domain: null,
-      outstanding_mandatory_checks: null,
-    }
-    const fetchMock = vi.fn().mockResolvedValue(Response.json(diagnostic))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    const response = await client.callTool({
-      name: 'get_screening_review_deadline',
-      arguments: { agentId },
-    })
-    expect(response.isError).not.toBe(true)
-    expect(readJsonResult(response)).toEqual(diagnostic)
-    expect(fetchMock).toHaveBeenCalledWith(
-      `https://platform-api.heyditto.ai/api/v1/admin/screening-submissions/${agentId}/review-deadline`,
-      expect.any(Object),
-    )
     await client.close()
     await server.close()
   })
