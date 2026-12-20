@@ -115,8 +115,16 @@ cd ../..
 uv run ditto generator upload --dir miners/dittobench-generator-starter-kit \
   --name "my-generator" --wallet.name <coldkey> --wallet.hotkey <hotkey>
 uv run ditto generator status --wallet.name <coldkey> --wallet.hotkey <hotkey>
+uv run ditto generator status <submission_id>
+uv run ditto generator queue                   # full challenger queue order & aging
+uv run ditto generator queue <submission_id>   # check one generator's queue position
+uv run ditto generator rounds                  # recent rounds & schedule
+uv run ditto generator rounds <round_index>    # columns and standings for one round
 uv run ditto generator board
 ```
+
+All read-only observability subcommands (`status`, `queue`, `rounds`, `board`)
+accept `--json` for machine-readable output.
 
 `uv run ditto generator rehearse DIR` and `uv run ditto generator package DIR`
 wrap the same tool.

@@ -13,8 +13,11 @@ credit for cases strong agents split on. The lane is weight-zero in shadow.
 * ``package DIR``: write the deterministic, vendored source archive.
 * ``upload [ARCHIVE | --dir DIR]``: check, pay the upload fee when Platform
   requires one, sign ``ditto-generator-v1``, upload.
-* ``status``: list your generators, their qualification, and latest round score.
-* ``board``: the shadow generator ledger.
+* ``status [SUBMISSION_ID]``: inspect one generator or list your hotkey's
+  generators, including live challenger queue position and round scores.
+* ``queue [SUBMISSION_ID]``: show the live challenger queue order and aging.
+* ``rounds [ROUND_INDEX]``: list recent generator rounds or inspect one round.
+* ``board``: the generator ledger.
 
 See ``research/dittobench-datagen/docs/generator-competition.md`` and
 ``miners/dittobench-generator-starter-kit``.
@@ -35,14 +38,18 @@ import time
 import unicodedata
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import bittensor
 
 from ditto.miner_cli.api_client import ApiClient
 from ditto.miner_cli.commands.upload import _recovery_receipt_from_args
 from ditto.miner_cli.confirm import confirm_payment
-from ditto.miner_cli.errors import GeneratorPaymentRejectedError, MinerCliError
+from ditto.miner_cli.errors import (
+    ApiResponseError,
+    GeneratorPaymentRejectedError,
+    MinerCliError,
+)
 from ditto.miner_cli.models import PaymentReceipt, WalletHandle
 from ditto.miner_cli.network import resolve_network
 from ditto.miner_cli.payment import preflight_payment_signer, submit_eval_payment
@@ -154,12 +161,82 @@ def add_subparser(
     recovery.add_argument("--payment-extrinsic-index", type=int)
     upload.set_defaults(func=run)
 
-    status = subs.add_parser("status", help="List a hotkey's generators.")
+    status = subs.add_parser(
+        "status",
+        help="Inspect a generator by ID or list a hotkey's generators.",
+    )
+    status.add_argument(
+        "submission_id",
+        nargs="?",
+        type=UUID,
+        default=None,
+        help="Optional generator submission UUID to inspect in detail.",
+    )
     status.add_argument("--ss58", dest="ss58", help="Hotkey address to list.")
+    status.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit raw JSON instead of the human-readable summary.",
+    )
     _wallet_flags(status)
     status.set_defaults(func=run)
 
-    board = subs.add_parser("board", help="Show the shadow generator ledger.")
+    queue = subs.add_parser(
+        "queue",
+        help="Show the live generator challenger queue order and aging.",
+    )
+    queue.add_argument(
+        "submission_id",
+        nargs="?",
+        default=None,
+        help="Optional submission UUID (or unique hex prefix) to highlight/filter.",
+    )
+    queue.add_argument(
+        "--ss58", dest="ss58", help="Filter the queue to this hotkey address."
+    )
+    queue.add_argument(
+        "--mine",
+        action="store_true",
+        help="Filter the queue to your configured wallet hotkey.",
+    )
+    queue.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit raw JSON instead of the human-readable table.",
+    )
+    _wallet_flags(queue)
+    queue.set_defaults(func=run)
+
+    rounds = subs.add_parser(
+        "rounds",
+        help="List recent generator rounds or inspect one round's details.",
+    )
+    rounds.add_argument(
+        "round_index",
+        nargs="?",
+        type=int,
+        default=None,
+        help="Optional round index to inspect in detail.",
+    )
+    rounds.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        help="Maximum recent rounds to list (1-50, default 10).",
+    )
+    rounds.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit raw JSON instead of the human-readable table.",
+    )
+    rounds.set_defaults(func=run)
+
+    board = subs.add_parser("board", help="Show the generator ledger.")
+    board.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit raw JSON instead of the human-readable table.",
+    )
     board.set_defaults(func=run)
     return parser
 
@@ -523,23 +600,527 @@ def _upload(args: argparse.Namespace, archive: Path) -> int:
     return 0
 
 
+def _short_id(value: object) -> str:
+    if not value:
+        return "-"
+    return str(value)[:8]
+
+
+def _short_ts(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        return "-"
+    cleaned = value.replace("T", " ")
+    if len(cleaned) >= 16:
+        return cleaned[:16] + "Z"
+    return cleaned
+
+
+def _format_score(value: object) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{float(value):.4f}"
+    return "-"
+
+
+def _label(entry: dict[str, Any]) -> str:
+    name = entry.get("name")
+    version = entry.get("version")
+    if isinstance(name, str) and name:
+        return f"{name} v{version}" if isinstance(version, int) else name
+    return _short_id(entry.get("submission_id"))
+
+
+def _format_table(headers: list[str], rows: list[list[str]]) -> str:
+    widths = [len(header) for header in headers]
+    for row in rows:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], len(cell))
+    lines = ["  ".join(h.ljust(widths[i]) for i, h in enumerate(headers))]
+    lines.append("  ".join("-" * w for w in widths))
+    for row in rows:
+        lines.append("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)))
+    return "\n".join(lines)
+
+
+def _format_queue_badge(entry: dict[str, Any], waiting_count: int) -> str:
+    if entry.get("in_flight_round") is not None:
+        return f"in_flight (R{entry['in_flight_round']})"
+    pos = entry.get("queue_position")
+    status = entry.get("status", "waiting")
+    if pos is not None:
+        return f"#{pos}/{waiting_count} ({status})"
+    return str(status)
+
+
+def _best_effort_queue_index(
+    client: ApiClient,
+) -> tuple[dict[str, dict[str, Any]], int] | None:
+    """Fetch the live challenger queue; return ``None`` on an older Platform."""
+    try:
+        queue = client.get_generator_queue()
+    except ApiResponseError:
+        return None
+    entries = queue.get("entries") or []
+    waiting_count = int(queue.get("waiting_count") or 0)
+    by_id = {
+        str(entry["submission_id"]): entry
+        for entry in entries
+        if isinstance(entry, dict) and entry.get("submission_id")
+    }
+    return by_id, waiting_count
+
+
+def _format_schedule_line(schedule: dict[str, Any]) -> str:
+    parts = [f"mode={schedule.get('mode', '?')}"]
+    if schedule.get("current_round") is not None:
+        parts.append(f"current_round={schedule['current_round']}")
+    if schedule.get("epochs_per_round") is not None:
+        parts.append(f"epochs_per_round={schedule['epochs_per_round']}")
+    if schedule.get("next_round_epoch") is not None:
+        parts.append(f"next_round_epoch={schedule['next_round_epoch']}")
+    return ", ".join(parts)
+
+
+def _run_board(args: argparse.Namespace) -> int:
+    network = resolve_network(args.network)
+    with ApiClient(base_url=network.api_url) as client:
+        data = client.get_generator_board()
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    entries = data.get("entries") or []
+    print(
+        f"Generator board: mode={data.get('mode', '?')}, "
+        f"window={data.get('window_days', '?')}d, entries={len(entries)}"
+    )
+    if not entries:
+        print("(no scored generators in the current window)")
+        return 0
+    rows = []
+    for idx, entry in enumerate(entries, start=1):
+        rows.append(
+            [
+                str(idx),
+                _short_id(entry.get("submission_id")),
+                _label(entry),
+                _format_score(entry.get("score")),
+                str(entry.get("discriminating_cases", "-")),
+                str(entry.get("rounds_in_window", "-")),
+                "yes" if entry.get("weight_eligible") else "no",
+                str(entry.get("miner_hotkey") or "-")[:12],
+            ]
+        )
+    print(
+        _format_table(
+            [
+                "RANK",
+                "SUBMISSION",
+                "NAME",
+                "SCORE",
+                "DISC",
+                "ROUNDS",
+                "ELIGIBLE",
+                "HOTKEY",
+            ],
+            rows,
+        )
+    )
+    return 0
+
+
+def _run_queue(args: argparse.Namespace) -> int:
+    network = resolve_network(args.network)
+    hotkey_filter: str | None = None
+    if args.mine:
+        hotkey_filter = _resolve_hotkey(args)
+    elif args.ss58:
+        hotkey_filter = str(args.ss58)
+    sub_filter = args.submission_id.strip().lower() if args.submission_id else None
+
+    with ApiClient(base_url=network.api_url) as client:
+        data = client.get_generator_queue()
+        entries: list[dict[str, Any]] = list(data.get("entries") or [])
+        filtered = entries
+        if hotkey_filter is not None:
+            filtered = [
+                e for e in filtered if str(e.get("miner_hotkey") or "") == hotkey_filter
+            ]
+        if sub_filter is not None:
+            filtered = [
+                e
+                for e in filtered
+                if str(e.get("submission_id") or "").lower().startswith(sub_filter)
+            ]
+
+        if args.json:
+            payload = (
+                data
+                if hotkey_filter is None and sub_filter is None
+                else {**data, "entries": filtered}
+            )
+            print(json.dumps(payload, indent=2))
+            return 0
+
+        waiting_count = int(data.get("waiting_count") or 0)
+        in_flight_count = int(data.get("in_flight_count") or 0)
+        awaiting = int(data.get("awaiting_qualification") or 0)
+        schedule = data.get("schedule") or {}
+        print(
+            f"Challenger queue: {waiting_count} waiting, {in_flight_count} in flight, "
+            f"{awaiting} awaiting qualification"
+        )
+        print(
+            f"Schedule: {_format_schedule_line(schedule)}, "
+            f"challenger_columns={data.get('challenger_columns', '?')}, "
+            f"aging=1 step/{data.get('aging_interval_hours', '?')}h"
+        )
+
+        if (hotkey_filter is not None or sub_filter is not None) and filtered:
+            for entry in filtered:
+                sid = entry.get("submission_id")
+                lbl = _label(entry)
+                if entry.get("in_flight_round") is not None:
+                    print(
+                        f"Match: {sid} ({lbl}) — in_flight in Round "
+                        f"{entry['in_flight_round']}"
+                    )
+                else:
+                    print(
+                        f"Match: {sid} ({lbl}) — #{entry.get('queue_position')} of "
+                        f"{waiting_count} waiting (status={entry.get('status')}, "
+                        f"family_pos={entry.get('family_position')}, "
+                        f"age_steps={entry.get('age_steps', 0)}, "
+                        f"eff_pos={entry.get('effective_position')}, "
+                        f"qualified={_short_ts(entry.get('qualified_at'))})"
+                    )
+        elif sub_filter is not None and not filtered:
+            # If the user passed a full UUID that is not in the queue, look up
+            # the submission so we can tell them why (e.g. already scored or
+            # still qualifying).
+            try:
+                UUID(sub_filter)
+            except ValueError:
+                print(f"No challenger queue entry matching '{args.submission_id}'.")
+                return 0
+            try:
+                detail = client.get_generator_submission(submission_id=sub_filter)
+                sub = detail.get("submission") or {}
+                rounds = detail.get("rounds") or []
+                reason_parts = [f"status={sub.get('status', '?')}"]
+                if sub.get("qualified_at") is None:
+                    reason_parts.append("not yet qualified")
+                elif rounds:
+                    latest = rounds[0]
+                    reason_parts.append(
+                        f"already scored (Round {latest.get('round_index')}, "
+                        f"score={_format_score(latest.get('score'))})"
+                    )
+                print(
+                    f"Submission {sub.get('submission_id', sub_filter)} "
+                    f"({_label(sub)}) is not in the challenger queue "
+                    f"({', '.join(reason_parts)})."
+                )
+            except ApiResponseError:
+                print(f"No challenger queue entry matching '{args.submission_id}'.")
+            return 0
+        elif hotkey_filter is not None and not filtered:
+            print(f"No challenger queue entries for hotkey {hotkey_filter}.")
+            return 0
+
+        if not filtered:
+            print("(challenger queue is empty)")
+            return 0
+
+        rows = []
+        for entry in filtered:
+            pos = (
+                f"#{entry['queue_position']}"
+                if entry.get("queue_position") is not None
+                else "-"
+            )
+            eff = (
+                str(entry["effective_position"])
+                if entry.get("effective_position") is not None
+                else "-"
+            )
+            note = (
+                f"Round {entry['in_flight_round']}"
+                if entry.get("in_flight_round") is not None
+                else ""
+            )
+            rows.append(
+                [
+                    pos,
+                    str(entry.get("status") or "-"),
+                    _short_id(entry.get("submission_id")),
+                    _label(entry),
+                    str(entry.get("family_position", "-")),
+                    str(entry.get("age_steps", 0)),
+                    eff,
+                    _short_ts(entry.get("qualified_at")),
+                    note,
+                ]
+            )
+        print(
+            _format_table(
+                [
+                    "POS",
+                    "STATUS",
+                    "SUBMISSION",
+                    "NAME",
+                    "FAM_POS",
+                    "AGE",
+                    "EFF",
+                    "QUALIFIED",
+                    "ROUND",
+                ],
+                rows,
+            )
+        )
+        return 0
+
+
+def _run_status(args: argparse.Namespace) -> int:
+    network = resolve_network(args.network)
+    if args.submission_id is not None:
+        sid = str(args.submission_id)
+        with ApiClient(base_url=network.api_url) as client:
+            detail = client.get_generator_submission(submission_id=sid)
+            queue_info = _best_effort_queue_index(client)
+        queue_entry = queue_info[0].get(sid) if queue_info is not None else None
+        waiting_count = queue_info[1] if queue_info is not None else 0
+        if args.json:
+            payload = (
+                {**detail, "queue": queue_entry} if queue_entry is not None else detail
+            )
+            print(json.dumps(payload, indent=2))
+            return 0
+        sub = detail.get("submission") or {}
+        rounds = detail.get("rounds") or []
+        print(f"Submission: {sub.get('submission_id', sid)}")
+        print(f"Name:       {_label(sub)}")
+        print(f"Hotkey:     {sub.get('miner_hotkey', '-')}")
+        print(f"Status:     {sub.get('status', '-')}")
+        print(f"Submitted:  {_short_ts(sub.get('submitted_at'))}")
+        print(f"Qualified:  {_short_ts(sub.get('qualified_at'))}")
+        if queue_entry is not None:
+            if queue_entry.get("in_flight_round") is not None:
+                print(
+                    f"Queue:      in_flight in Round {queue_entry['in_flight_round']}"
+                )
+            else:
+                print(
+                    f"Queue:      #{queue_entry.get('queue_position')} of "
+                    f"{waiting_count} waiting (status={queue_entry.get('status')}, "
+                    f"family_pos={queue_entry.get('family_position')}, "
+                    f"age_steps={queue_entry.get('age_steps', 0)}, "
+                    f"eff_pos={queue_entry.get('effective_position')})"
+                )
+        elif sub.get("qualified_at") is None and sub.get("status") == "active":
+            print("Queue:      awaiting qualification")
+        if sub.get("round_score") is not None:
+            print(f"Score:      {_format_score(sub.get('round_score'))}")
+        if rounds:
+            print("")
+            rows = [
+                [
+                    str(r.get("round_index", "-")),
+                    "counted" if r.get("counted") else "challenger",
+                    _format_score(r.get("score")),
+                    f"{r.get('rank', '-')}/{r.get('columns', '-')}",
+                    str(r.get("discriminating", "-")),
+                    str(r.get("trivial", "-")),
+                    str(r.get("unsolved", "-")),
+                    _short_ts(r.get("scored_at")),
+                ]
+                for r in rounds
+            ]
+            print(
+                _format_table(
+                    [
+                        "ROUND",
+                        "ROLE",
+                        "SCORE",
+                        "RANK",
+                        "DISC",
+                        "TRIV",
+                        "UNSOLV",
+                        "SCORED",
+                    ],
+                    rows,
+                )
+            )
+        return 0
+
+    hotkey = _resolve_hotkey(args)
+    with ApiClient(base_url=network.api_url) as client:
+        data = client.list_generator_submissions(hotkey=hotkey)
+        queue_info = _best_effort_queue_index(client)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    submissions = data.get("submissions") or []
+    print(f"Generators for {hotkey}: {len(submissions)} submission(s)")
+    if not submissions:
+        print("(no generator submissions found)")
+        return 0
+    by_id, waiting_count = queue_info if queue_info is not None else ({}, 0)
+    rows = []
+    for sub in submissions:
+        sid = str(sub.get("submission_id") or "")
+        q_entry = by_id.get(sid)
+        if q_entry is not None:
+            queue_col = _format_queue_badge(q_entry, waiting_count)
+        elif sub.get("status") == "active" and sub.get("qualified_at") is None:
+            queue_col = "qualifying"
+        elif sub.get("round_score") is not None:
+            queue_col = "scored"
+        else:
+            queue_col = "-"
+        rows.append(
+            [
+                _short_id(sid),
+                _label(sub),
+                str(sub.get("status") or "-"),
+                _short_ts(sub.get("qualified_at")),
+                queue_col,
+                _format_score(sub.get("round_score")),
+            ]
+        )
+    print(
+        _format_table(
+            ["SUBMISSION", "NAME", "STATUS", "QUALIFIED", "QUEUE", "SCORE"],
+            rows,
+        )
+    )
+    return 0
+
+
+def _run_rounds(args: argparse.Namespace) -> int:
+    network = resolve_network(args.network)
+    if args.round_index is not None:
+        with ApiClient(base_url=network.api_url) as client:
+            detail = client.get_generator_round(round_index=args.round_index)
+        if args.json:
+            print(json.dumps(detail, indent=2))
+            return 0
+        summary = detail.get("summary") or {}
+        columns = detail.get("columns") or []
+        standings = detail.get("standings") or []
+        print(
+            f"Round {summary.get('round_index', args.round_index)}: "
+            f"status={summary.get('status', '?')}, "
+            f"columns={summary.get('column_count', len(columns))}, "
+            f"panel={summary.get('panel_size', '?')}, "
+            f"results={summary.get('answered_results', 0)}/{summary.get('results', 0)}"
+        )
+        print(
+            f"Opened: {_short_ts(summary.get('opened_at'))}, "
+            f"Scored: {_short_ts(summary.get('scored_at'))}"
+            + (
+                f", Void: {summary.get('void_reason')}"
+                if summary.get("void_reason")
+                else ""
+            )
+        )
+        if columns:
+            print("")
+            col_rows = [
+                [
+                    str(c.get("column_id", "-")),
+                    "counted" if c.get("counted") else "challenger",
+                    _short_id(c.get("submission_id")),
+                    "public-default" if c.get("public_default") else _label(c),
+                    _format_score(c.get("score")),
+                    str(c.get("discriminating", "-")),
+                    str(c.get("trivial", "-")),
+                    str(c.get("unsolved", "-")),
+                    str(c.get("duplicate", "-")),
+                ]
+                for c in columns
+            ]
+            print(
+                _format_table(
+                    [
+                        "COL",
+                        "ROLE",
+                        "SUBMISSION",
+                        "NAME",
+                        "SCORE",
+                        "DISC",
+                        "TRIV",
+                        "UNSOLV",
+                        "DUP",
+                    ],
+                    col_rows,
+                )
+            )
+        if standings:
+            print("")
+            st_rows = [
+                [
+                    str(s.get("rank", "-")),
+                    str(s.get("agent_name") or _short_id(s.get("agent_id"))),
+                    _format_score(s.get("pairwise_score")),
+                    f"{s.get('wins', 0)}-{s.get('ties', 0)}-{s.get('losses', 0)}",
+                    _format_score(s.get("common_mean")),
+                ]
+                for s in standings
+            ]
+            print(
+                _format_table(
+                    ["RANK", "AGENT", "PAIRWISE", "W-T-L", "MEAN"],
+                    st_rows,
+                )
+            )
+        return 0
+
+    limit = max(1, min(50, int(args.limit)))
+    with ApiClient(base_url=network.api_url) as client:
+        data = client.list_generator_rounds(limit=limit)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    schedule = data.get("schedule") or {}
+    rounds = data.get("rounds") or []
+    print(f"Generator rounds ({_format_schedule_line(schedule)}):")
+    if not rounds:
+        print("(no rounds found)")
+        return 0
+    rows = [
+        [
+            str(r.get("round_index", "-")),
+            str(r.get("status", "-")),
+            str(r.get("column_count", "-")),
+            str(r.get("panel_size", "-")),
+            f"{r.get('answered_results', 0)}/{r.get('results', 0)}",
+            _short_ts(r.get("opened_at")),
+            _short_ts(r.get("scored_at")),
+        ]
+        for r in rounds
+    ]
+    print(
+        _format_table(
+            ["ROUND", "STATUS", "COLS", "PANEL", "RESULTS", "OPENED", "SCORED"],
+            rows,
+        )
+    )
+    return 0
+
+
 def run(args: argparse.Namespace) -> int:
     command = args.generator_command
 
     if command == "board":
-        network = resolve_network(args.network)
-        with ApiClient(base_url=network.api_url) as client:
-            print(json.dumps(client.get_generator_board(), indent=2))
-        return 0
+        return _run_board(args)
+
+    if command == "queue":
+        return _run_queue(args)
+
+    if command == "rounds":
+        return _run_rounds(args)
 
     if command == "status":
-        hotkey = _resolve_hotkey(args)
-        network = resolve_network(args.network)
-        with ApiClient(base_url=network.api_url) as client:
-            print(
-                json.dumps(client.list_generator_submissions(hotkey=hotkey), indent=2)
-            )
-        return 0
+        return _run_status(args)
 
     if command == "rehearse":
         hotkey = _resolve_hotkey(args)

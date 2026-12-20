@@ -160,6 +160,9 @@ class QueueEntry:
     novelty: float | None = None
     """Share of its probe cases new to every measured generator and every
     generator ahead of it; ``None`` while it is in flight."""
+    age_steps: int = 0
+    """Aging steps earned from ``FAMILY_POSITION_AGING_INTERVAL`` behind the
+    newest waiting submission; ``0`` while in flight."""
 
 
 def challenger_queue(
@@ -229,12 +232,14 @@ def challenger_queue(
 
     anchor = max((_qualified_at(row) for row in remaining), default=None)
 
+    def _age_steps(row: GeneratorSubmission) -> int:
+        if anchor is None or aging_interval <= timedelta(0):
+            return 0
+        return max(0, int((anchor - _qualified_at(row)) // aging_interval))
+
     def effective_position(row: GeneratorSubmission) -> int:
         position = placed.get(families[row.submission_id], 0)
-        if anchor is None or aging_interval <= timedelta(0):
-            return position
-        age_steps = int((anchor - _qualified_at(row)) // aging_interval)
-        return position - max(0, age_steps)
+        return position - _age_steps(row)
 
     def rank(row: GeneratorSubmission) -> tuple[int, int, float, float, tuple]:
         score = row.prescreen_score
@@ -262,6 +267,7 @@ def challenger_queue(
                 family_position=placed.get(family, 0),
                 in_flight_round=None,
                 novelty=novelty(row.submission_id),
+                age_steps=_age_steps(row),
             )
         )
         placed[family] = placed.get(family, 0) + 1

@@ -432,3 +432,306 @@ def test_a_recovery_upload_clears_whatever_is_saved_for_the_archive(
         assert f"--payment-block-hash {_BLOCK}" in err
     else:
         assert "removed a different saved payment proof" not in err
+
+
+_SUB_WAIT = "1e5a9d7b-1eee-4b55-b848-f8bb34a81bf8"
+_SUB_FLIGHT = "2f6b0e8c-2fff-4c66-a959-a9cc45b92ca9"
+_SUB_SCORED = "3a7c1f9d-3000-4d77-ba6a-badd56ca3db0"
+
+
+_SAMPLE_QUEUE: dict[str, Any] = {
+    "schedule": {
+        "mode": "enforce",
+        "epochs_per_round": 4,
+        "current_round": 26300,
+        "next_round_epoch": 26304,
+    },
+    "challenger_columns": 2,
+    "aging_interval_hours": 12,
+    "waiting_count": 1,
+    "in_flight_count": 1,
+    "awaiting_qualification": 1,
+    "entries": [
+        {
+            "queue_position": 1,
+            "submission_id": _SUB_WAIT,
+            "miner_hotkey": _KEY.ss58_address,
+            "name": "permit-history-generator",
+            "version": 2,
+            "qualified_at": "2026-12-13T18:25:00+00:00",
+            "family_position": 2,
+            "age_steps": 3,
+            "effective_position": -1,
+            "status": "challenger",
+            "in_flight_round": None,
+        },
+        {
+            "queue_position": None,
+            "submission_id": _SUB_FLIGHT,
+            "miner_hotkey": "5" + "Z" * 47,
+            "name": "other-gen",
+            "version": 1,
+            "qualified_at": "2026-12-15T10:00:00+00:00",
+            "family_position": 0,
+            "age_steps": 0,
+            "effective_position": None,
+            "status": "in_flight",
+            "in_flight_round": 26300,
+        },
+    ],
+    "generated_at": "2026-12-20T04:00:00+00:00",
+}
+
+
+class _ObservabilityFakeClient:
+    queue: dict[str, Any] = _SAMPLE_QUEUE
+    queue_error: Exception | None = None
+    submission_detail: dict[str, Any] = {
+        "submission": {
+            "submission_id": _SUB_SCORED,
+            "miner_hotkey": _KEY.ss58_address,
+            "name": "scored-gen",
+            "version": 1,
+            "status": "active",
+            "submitted_at": "2026-12-10T12:00:00+00:00",
+            "qualified_at": "2026-12-10T12:15:00+00:00",
+            "round_score": 0.6125,
+        },
+        "versions": [],
+        "rounds": [
+            {
+                "round_index": 26299,
+                "scored_at": "2026-12-19T20:00:00+00:00",
+                "column_id": "c0",
+                "counted": True,
+                "score": 0.6125,
+                "rank": 1,
+                "columns": 5,
+                "discriminating": 12,
+                "trivial": 3,
+                "unsolved": 1,
+                "duplicate": 0,
+                "panel_size": 5,
+            }
+        ],
+    }
+    submissions_list: dict[str, Any] = {
+        "submissions": [
+            {
+                "submission_id": _SUB_WAIT,
+                "miner_hotkey": _KEY.ss58_address,
+                "name": "permit-history-generator",
+                "version": 2,
+                "status": "active",
+                "submitted_at": "2026-12-13T18:00:00+00:00",
+                "qualified_at": "2026-12-13T18:25:00+00:00",
+                "round_score": None,
+            },
+            {
+                "submission_id": _SUB_SCORED,
+                "miner_hotkey": _KEY.ss58_address,
+                "name": "scored-gen",
+                "version": 1,
+                "status": "active",
+                "submitted_at": "2026-12-10T12:00:00+00:00",
+                "qualified_at": "2026-12-10T12:15:00+00:00",
+                "round_score": 0.6125,
+            },
+        ]
+    }
+    rounds_list: dict[str, Any] = {
+        "schedule": _SAMPLE_QUEUE["schedule"],
+        "rounds": [
+            {
+                "round_index": 26300,
+                "status": "running",
+                "column_count": 7,
+                "panel_size": 5,
+                "results": 5,
+                "answered_results": 3,
+                "opened_at": "2026-12-20T01:00:00+00:00",
+                "scored_at": None,
+            }
+        ],
+    }
+    round_detail: dict[str, Any] = {
+        "summary": rounds_list["rounds"][0],
+        "columns": [
+            {
+                "column_id": "c0",
+                "submission_id": _SUB_SCORED,
+                "name": "scored-gen",
+                "version": 1,
+                "counted": True,
+                "public_default": False,
+                "score": 0.6125,
+                "discriminating": 12,
+                "trivial": 3,
+                "unsolved": 1,
+                "duplicate": 0,
+            }
+        ],
+        "standings": [
+            {
+                "rank": 1,
+                "agent_id": "aaaa1111-1111-4111-8111-111111111111",
+                "agent_name": "quartz-47",
+                "pairwise_score": 0.875,
+                "wins": 4,
+                "ties": 0,
+                "losses": 0,
+                "common_mean": 0.81,
+            }
+        ],
+    }
+    board: dict[str, Any] = {
+        "mode": "enforce",
+        "window_days": 7,
+        "count": 1,
+        "entries": [
+            {
+                "submission_id": _SUB_SCORED,
+                "miner_hotkey": _KEY.ss58_address,
+                "name": "scored-gen",
+                "version": 1,
+                "score": 0.6125,
+                "discriminating_cases": 12,
+                "rounds_in_window": 3,
+                "weight_eligible": True,
+            }
+        ],
+    }
+
+    def __init__(self, **_kwargs: Any) -> None:
+        pass
+
+    def __enter__(self) -> _ObservabilityFakeClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def get_generator_queue(self) -> dict[str, Any]:
+        if _ObservabilityFakeClient.queue_error is not None:
+            raise _ObservabilityFakeClient.queue_error
+        return _ObservabilityFakeClient.queue
+
+    def get_generator_submission(self, *, submission_id: str) -> dict[str, Any]:
+        assert submission_id
+        return _ObservabilityFakeClient.submission_detail
+
+    def list_generator_submissions(
+        self, *, hotkey: str, limit: int = 25
+    ) -> dict[str, Any]:
+        assert hotkey
+        assert limit > 0
+        return _ObservabilityFakeClient.submissions_list
+
+    def list_generator_rounds(
+        self, *, limit: int = 10, offset: int = 0
+    ) -> dict[str, Any]:
+        assert limit >= 1 and offset == 0
+        return _ObservabilityFakeClient.rounds_list
+
+    def get_generator_round(self, *, round_index: int) -> dict[str, Any]:
+        assert round_index == 26300
+        return _ObservabilityFakeClient.round_detail
+
+    def get_generator_board(self) -> dict[str, Any]:
+        return _ObservabilityFakeClient.board
+
+
+def _parse_generator_args(*argv: str) -> argparse.Namespace:
+    from ditto.miner_cli.__main__ import _build_parser
+
+    return _build_parser().parse_args(["--network", "local", "generator", *argv])
+
+
+def test_generator_queue_table_filter_and_json(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(gen_cmd, "ApiClient", _ObservabilityFakeClient)
+    _ObservabilityFakeClient.queue_error = None
+
+    assert gen_cmd.run(_parse_generator_args("queue")) == 0
+    out = capsys.readouterr().out
+    assert "Challenger queue: 1 waiting, 1 in flight, 1 awaiting qualification" in out
+    assert "permit-history-generator v2" in out
+    assert "Round 26300" in out
+
+    # Filter by short UUID prefix.
+    assert gen_cmd.run(_parse_generator_args("queue", "1e5a9d7b")) == 0
+    out = capsys.readouterr().out
+    assert f"Match: {_SUB_WAIT}" in out
+    assert "#1 of 1 waiting" in out
+    assert "other-gen" not in out
+
+    # JSON output preserves global counts while filtering entries.
+    import json as _json
+
+    assert gen_cmd.run(_parse_generator_args("queue", "1e5a9d7b", "--json")) == 0
+    parsed = _json.loads(capsys.readouterr().out)
+    assert parsed["waiting_count"] == 1
+    assert len(parsed["entries"]) == 1
+    assert parsed["entries"][0]["submission_id"] == _SUB_WAIT
+
+    # Already-scored full UUID not in queue explains why via submission lookup.
+    assert gen_cmd.run(_parse_generator_args("queue", _SUB_SCORED)) == 0
+    out = capsys.readouterr().out
+    assert "not in the challenger queue" in out
+    assert "already scored (Round 26299" in out
+
+
+def test_generator_status_by_id_and_by_hotkey(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(gen_cmd, "ApiClient", _ObservabilityFakeClient)
+    _ObservabilityFakeClient.queue_error = None
+
+    assert (
+        gen_cmd.run(_parse_generator_args("status", "--ss58", _KEY.ss58_address)) == 0
+    )
+    out = capsys.readouterr().out
+    assert "#1/1 (challenger)" in out
+    assert "0.6125" in out
+
+    assert gen_cmd.run(_parse_generator_args("status", _SUB_SCORED)) == 0
+    out = capsys.readouterr().out
+    assert f"Submission: {_SUB_SCORED}" in out
+    assert "26299" in out
+    assert "0.6125" in out
+
+    # Older Platform without /queue still renders status cleanly.
+    _ObservabilityFakeClient.queue_error = ApiResponseError("404")
+    assert (
+        gen_cmd.run(_parse_generator_args("status", "--ss58", _KEY.ss58_address)) == 0
+    )
+    out = capsys.readouterr().out
+    assert "permit-history-generator v2" in out
+    _ObservabilityFakeClient.queue_error = None
+
+
+def test_generator_rounds_and_board(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(gen_cmd, "ApiClient", _ObservabilityFakeClient)
+
+    assert gen_cmd.run(_parse_generator_args("rounds")) == 0
+    out = capsys.readouterr().out
+    assert "26300" in out
+    assert "running" in out
+
+    assert gen_cmd.run(_parse_generator_args("rounds", "26300")) == 0
+    out = capsys.readouterr().out
+    assert "Round 26300: status=running" in out
+    assert "scored-gen v1" in out
+    assert "quartz-47" in out
+
+    assert gen_cmd.run(_parse_generator_args("board")) == 0
+    out = capsys.readouterr().out
+    assert "Generator board: mode=enforce" in out
+    assert "scored-gen v1" in out
+    assert "0.6125" in out

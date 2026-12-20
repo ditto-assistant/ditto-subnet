@@ -533,6 +533,44 @@ class ApiClient:
         result: dict[str, Any] = response.json()
         return result
 
+    def get_generator_submission(self, *, submission_id: str) -> dict[str, Any]:
+        response = self._request(
+            "GET", f"/api/v1/generator/submissions/{submission_id}"
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="generator submission")
+            )
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_generator_queue(self) -> dict[str, Any]:
+        response = self._request("GET", "/api/v1/generator/queue")
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="generator queue"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    def list_generator_rounds(
+        self, *, limit: int = 10, offset: int = 0
+    ) -> dict[str, Any]:
+        response = self._request(
+            "GET",
+            "/api/v1/generator/rounds",
+            params={"limit": limit, "offset": offset},
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="generator rounds"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_generator_round(self, *, round_index: int) -> dict[str, Any]:
+        response = self._request("GET", f"/api/v1/generator/rounds/{round_index}")
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="generator round"))
+        result: dict[str, Any] = response.json()
+        return result
+
     # ---- /model-context (CPM competition, shadow) ------------------------
 
     def get_model_context_upload_terms(

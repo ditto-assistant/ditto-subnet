@@ -36,6 +36,7 @@ from uuid import UUID
 
 import bittensor
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -50,11 +51,14 @@ from ditto.api_models.generator import (
     source_signature_payload,
 )
 from ditto.api_models.generator_rounds import (
+    ChallengerQueueStatus,
     GeneratorRoundDetail,
     GeneratorRoundListResponse,
     GeneratorRoundSchedule,
     PublicGeneratorBoardEntry,
     PublicGeneratorBoardResponse,
+    PublicGeneratorChallengerQueueEntry,
+    PublicGeneratorChallengerQueueResponse,
     PublicGeneratorSubmissionDetail,
 )
 from ditto.api_server.dependencies import (
@@ -62,6 +66,7 @@ from ditto.api_server.dependencies import (
     get_payment_verifier,
     get_session,
 )
+from ditto.api_server.generator_challenger_queue import FAMILY_POSITION_AGING_INTERVAL
 from ditto.api_server.generator_competition import (
     UploadRejected,
     build_ledger,
@@ -80,6 +85,7 @@ from ditto.api_server.generator_rounds import (
     list_rounds,
     round_summaries,
     round_summary,
+    select_round_columns,
     standing_views,
     submission_round_views,
 )
@@ -92,6 +98,7 @@ from ditto.api_server.payment_verifier import (
 )
 from ditto.api_server.upload_feedback import hotkey_not_registered_message
 from ditto.chain.errors import ChainError
+from ditto.db.models import GeneratorSubmission
 from ditto.db.queries.attestation import get_bound_coldkey_for_hotkey
 from ditto.db.queries.bans import is_hotkey_banned
 from ditto.db.queries.first_seen_log import append_first_seen_entry
@@ -130,7 +137,6 @@ from ditto.db.queries.submission_settings import (
 
 if TYPE_CHECKING:
     from ditto.chain.client import ChainClient
-    from ditto.db.models import GeneratorSubmission
 
 logger = logging.getLogger(__name__)
 
@@ -718,6 +724,103 @@ async def board(
         window_days=ledger.window_days,
         mode=ledger.mode,
         generated_at=ledger.generated_at,
+    )
+
+
+@router.get("/queue", response_model=PublicGeneratorChallengerQueueResponse)
+async def public_challenger_queue(
+    request: Request,
+    session: SessionDep,
+    response: Response,
+) -> PublicGeneratorChallengerQueueResponse:
+    """Public challenger queue order for never-scored qualified generators.
+
+    Reflects the exact pick order the next round opener will use, without
+    exposing coldkey ownership, cross-owner template clustering, or secret
+    probe-overlap metrics.
+    """
+    response.headers["Cache-Control"] = _PUBLIC_READ_CACHE
+    resolved = await load_settings(session)
+    settings = resolved.settings
+    now = datetime.now(UTC)
+    selection = await select_round_columns(session, settings)
+    columns = selection.columns
+    by_submission = {column["submission_id"]: column for column in columns}
+    owners = {column["owner_key"] for column in columns if not column["public_default"]}
+    identities = await generator_identities(
+        session, [entry.row.submission_id for entry in selection.queue]
+    )
+    awaiting = int(
+        await session.scalar(
+            select(func.count()).where(
+                GeneratorSubmission.status == "active",
+                GeneratorSubmission.qualified_at.is_(None),
+                GeneratorSubmission.public_default.is_(False),
+            )
+        )
+        or 0
+    )
+    loop = getattr(request.app.state, "generator_round_loop", None)
+    schedule = (
+        loop.schedule
+        if loop is not None and loop.schedule is not None
+        else GeneratorRoundSchedule(
+            mode=settings.mode,
+            epochs_per_round=settings.epochs_per_round,
+        )
+    )
+    entries: list[PublicGeneratorChallengerQueueEntry] = []
+    position = 0
+    in_flight_count = 0
+    for entry in selection.queue:
+        row = entry.row
+        column = by_submission.get(str(row.submission_id))
+        if entry.in_flight_round is None:
+            position += 1
+        else:
+            in_flight_count += 1
+        status: ChallengerQueueStatus
+        if column is not None:
+            status = "counted" if column["counted"] else "challenger"
+        elif entry.in_flight_round is not None:
+            status = "in_flight"
+        elif row.owner_key in owners:
+            status = "owner_has_column"
+        else:
+            status = "waiting"
+        identity = identities.get(row.submission_id)
+        entries.append(
+            PublicGeneratorChallengerQueueEntry(
+                queue_position=position if entry.in_flight_round is None else None,
+                submission_id=row.submission_id,
+                miner_hotkey=row.miner_hotkey,
+                name=identity.name if identity else row.name,
+                name_handle=identity.name_handle if identity else None,
+                avatar_url=identity.avatar_url if identity else None,
+                version=identity.version if identity else None,
+                qualified_at=row.qualified_at,
+                family_position=entry.family_position,
+                age_steps=entry.age_steps,
+                effective_position=(
+                    entry.family_position - entry.age_steps
+                    if entry.in_flight_round is None
+                    else None
+                ),
+                status=status,
+                in_flight_round=entry.in_flight_round,
+            )
+        )
+    return PublicGeneratorChallengerQueueResponse(
+        schedule=schedule.model_copy(update={"last_error": None}),
+        challenger_columns=settings.challenger_columns,
+        aging_interval_hours=int(
+            FAMILY_POSITION_AGING_INTERVAL.total_seconds() // 3600
+        ),
+        waiting_count=position,
+        in_flight_count=in_flight_count,
+        awaiting_qualification=awaiting,
+        entries=entries,
+        generated_at=now,
     )
 
 

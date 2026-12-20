@@ -45,6 +45,9 @@ CommitmentPublicationStatus = Literal["claimed", "confirmed", "failed", "expired
 RoundCaseStatus = Literal[
     "discriminating", "trivial", "unsolved", "duplicate", "insufficient_panel"
 ]
+ChallengerQueueStatus = Literal[
+    "challenger", "counted", "in_flight", "owner_has_column", "waiting"
+]
 
 REGISTER_DEFAULT_GENERATOR_CONFIRMATION = "REGISTER DEFAULT GENERATOR"
 # A starter-kit archive with its vendored datagen is a few hundred KiB, too
@@ -265,6 +268,50 @@ class PublicGeneratorSubmissionDetail(RoundModel):
     """Scored rounds with a column for this generator, newest first."""
 
 
+class PublicGeneratorChallengerQueueEntry(RoundModel):
+    """Public view of one never-scored qualified generator in the challenger queue."""
+
+    queue_position: int | None
+    """1-based pick order; ``None`` while its column in an earlier round is in
+    flight (that round is already measuring it)."""
+    submission_id: UUID
+    miner_hotkey: str
+    name: str | None = None
+    name_handle: PublicNameHandle | None = None
+    avatar_url: str | None = None
+    version: int | None = None
+    qualified_at: datetime | None = None
+    family_position: int
+    """Measured family members plus the family's members ahead of this one."""
+    age_steps: int = 0
+    """Wait-time aging steps earned (one per ``aging_interval_hours`` behind
+    the newest waiting submission); ``0`` while in flight."""
+    effective_position: int | None = None
+    """``family_position - age_steps`` while waiting; ``None`` while in flight."""
+    status: ChallengerQueueStatus
+    """What a round opened now would do with it: ``challenger`` or ``counted``,
+    ``in_flight`` (see ``in_flight_round``), ``owner_has_column``, or ``waiting``."""
+    in_flight_round: int | None = None
+
+
+class PublicGeneratorChallengerQueueResponse(RoundModel):
+    """Public challenger queue order and round cadence for never-scored generators."""
+
+    schedule: GeneratorRoundSchedule
+    challenger_columns: int
+    """Minimum challenger columns seated per round when waiting generators exist."""
+    aging_interval_hours: int
+    """Hours behind the newest waiting submission required to earn one aging step."""
+    waiting_count: int
+    """Total never-scored qualified generators currently waiting in the queue."""
+    in_flight_count: int
+    """Total never-scored qualified generators currently being measured in a round."""
+    awaiting_qualification: int
+    """Active generator submissions still waiting to qualify."""
+    entries: list[PublicGeneratorChallengerQueueEntry] = Field(default_factory=list)
+    generated_at: datetime
+
+
 # --- admin ------------------------------------------------------------------
 
 
@@ -476,11 +523,6 @@ class GeneratorRoundBenchContractPreview(RoundModel):
     scorer_grading_versions: list[int] | None = None
     """The pack grading policies the live generator scorer grades (its
     advertised list, or v13 only when it advertised none)."""
-
-
-ChallengerQueueStatus = Literal[
-    "challenger", "counted", "in_flight", "owner_has_column", "waiting"
-]
 
 
 class GeneratorChallengerQueueEntry(RoundModel):
