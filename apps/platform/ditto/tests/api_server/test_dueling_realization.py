@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -415,9 +416,10 @@ async def test_fill_season_realization_bank_decoys_count_zero_one_and_four(
         return {
             entries[0].digest: {
                 "paraphrases": ["{S0} placed an order for {S1}."],
+                # Overproduce decoys to verify merge caps at decoys_per_case.
                 "decoys": [
                     f"{{S0}} considered {{S1}} option {idx} and declined."
-                    for idx in range(requested_decoys)
+                    for idx in range(requested_decoys + 3)
                 ],
             }
         }
@@ -495,6 +497,24 @@ async def test_fill_season_realization_bank_caps_rejected_retries_and_refunds_tr
         )
     assert exc_info.value.status_code == 503
     assert transient_calls == 1
+
+    # Cancellation during external generation must also refund the attempt.
+    async def cancelled_realizer(
+        _entries: list[DuelingRealizationSkeletonEntry],
+        _model: str,
+        _style_key: str,
+        _decoys: int,
+    ) -> dict[str, dict[str, list[str]]]:
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await fill_season_realization_bank(
+            session,
+            payload=req,
+            settings=settings,
+            inference_config=None,
+            realizer_fn=cancelled_realizer,
+        )
 
     # Structurally rejected outputs consume attempts and stop retrying after the limit.
     rejected_calls = 0

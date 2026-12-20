@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import hashlib
 import hmac
 import json
@@ -38,6 +39,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
+from uuid import UUID
 
 import httpx
 from sqlalchemy import select
@@ -698,6 +700,46 @@ async def _generate_verified_realizations(
     return verified_paras, verified_decoys
 
 
+async def _refund_realization_attempts(
+    session: AsyncSession,
+    *,
+    season_id: UUID,
+    digests: list[str],
+) -> None:
+    try:
+        refund_locked = await session.scalar(
+            select(DuelingSeason).where(DuelingSeason.id == season_id).with_for_update()
+        )
+        if refund_locked is None:
+            await session.rollback()
+            return
+        refund_detail = dict(refund_locked.detail or {})
+        raw_att = refund_detail.get(REALIZATION_ATTEMPTS_DETAIL_KEY)
+        if not isinstance(raw_att, dict):
+            await session.rollback()
+            return
+        updated_att = {
+            str(k): int(v) for k, v in raw_att.items() if isinstance(v, int) and v > 0
+        }
+        for digest in digests:
+            remaining = updated_att.get(digest, 0) - 1
+            if remaining > 0:
+                updated_att[digest] = remaining
+            else:
+                updated_att.pop(digest, None)
+        refund_detail[REALIZATION_ATTEMPTS_DETAIL_KEY] = updated_att
+        refund_locked.detail = refund_detail
+        await session.commit()
+    except Exception:
+        logger.warning(
+            "failed to refund realization attempts season=%s",
+            season_id,
+            exc_info=True,
+        )
+        with contextlib.suppress(Exception):
+            await session.rollback()
+
+
 async def fill_season_realization_bank(
     session: AsyncSession,
     *,
@@ -812,34 +854,14 @@ async def fill_season_realization_bank(
             inference_config=inference_config,
             realizer_fn=realizer_fn,
         )
-    except RealizationBankError:
-        refund_locked = await session.scalar(
-            select(DuelingSeason)
-            .where(DuelingSeason.id == payload.season_id)
-            .with_for_update()
+    except (Exception, asyncio.CancelledError):
+        await asyncio.shield(
+            _refund_realization_attempts(
+                session,
+                season_id=payload.season_id,
+                digests=[entry.digest for entry in missing],
+            )
         )
-        if refund_locked is not None:
-            refund_detail = dict(refund_locked.detail or {})
-            raw_att = refund_detail.get(REALIZATION_ATTEMPTS_DETAIL_KEY)
-            if isinstance(raw_att, dict):
-                updated_att = {
-                    str(k): int(v)
-                    for k, v in raw_att.items()
-                    if isinstance(v, int) and v > 0
-                }
-                for entry in missing:
-                    remaining = updated_att.get(entry.digest, 0) - 1
-                    if remaining > 0:
-                        updated_att[entry.digest] = remaining
-                    else:
-                        updated_att.pop(entry.digest, None)
-                refund_detail[REALIZATION_ATTEMPTS_DETAIL_KEY] = updated_att
-                refund_locked.detail = refund_detail
-                await session.commit()
-            else:
-                await session.rollback()
-        else:
-            await session.rollback()
         raise
 
     # Phase 3: brief FOR UPDATE transaction for monotonic bank merge.
@@ -869,18 +891,18 @@ async def fill_season_realization_bank(
             merged_paras[digest] = variants
             newly_realized += 1
     for digest, variants in new_decoys.items():
-        if not variants:
+        if not variants or decoys_per_case <= 0:
             continue
         existing_list = list(merged_decoys.get(digest) or ())
-        if not existing_list:
-            merged_decoys[digest] = variants
-        elif len(existing_list) < decoys_per_case:
-            seen_existing = {" ".join(s.split()) for s in existing_list}
-            for cand in variants:
-                norm = " ".join(cand.split())
-                if norm not in seen_existing:
-                    seen_existing.add(norm)
-                    existing_list.append(cand)
+        seen_existing = {" ".join(s.split()) for s in existing_list}
+        for cand in variants:
+            if len(existing_list) >= decoys_per_case:
+                break
+            norm = " ".join(cand.split())
+            if norm not in seen_existing:
+                seen_existing.add(norm)
+                existing_list.append(cand)
+        if existing_list:
             merged_decoys[digest] = existing_list
 
     merged["paraphrases"] = merged_paras
