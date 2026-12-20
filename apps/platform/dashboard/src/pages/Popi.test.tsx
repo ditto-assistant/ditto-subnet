@@ -1,0 +1,465 @@
+import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { refreshAllEndpoints } from "../data/useEndpoint";
+import { getJSON } from "../lib/api";
+import type {
+  PopiCapabilityPage,
+  PopiEvaluationPage,
+  PopiPublicLeaderboardResponse,
+  PopiReceiptPage,
+} from "../types/popi";
+import { PopiPage } from "./PopiPage";
+
+vi.mock("../lib/api", () => ({ getJSON: vi.fn() }));
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+const SAMPLE_BOARD: PopiPublicLeaderboardResponse = {
+  mode: "hybrid",
+  as_of: "2026-12-20T15:00:00Z",
+  taper_curve: "power_law",
+  taper_tau_days: 30,
+  taper_power_p: 1.5,
+  taper_half_life_days: 45,
+  bucket_shares_bps: {
+    agent_popi: 7200,
+    generator_pobi: 1600,
+    gate_slice: 1200,
+  },
+  burn_fraction: 0.42,
+  effective_burn_bps: 4200,
+  bucket_utilization: {
+    agent_popi: {
+      active_load: 6.0,
+      target: 10.0,
+      utilization: 0.6,
+      paid_bps: 4320,
+      burned_bps: 2880,
+    },
+    generator_pobi: {
+      active_load: 2.0,
+      target: 4.0,
+      utilization: 0.5,
+      paid_bps: 800,
+      burned_bps: 800,
+    },
+    gate_slice: {
+      active_load: 3.0,
+      target: 5.0,
+      utilization: 0.6,
+      paid_bps: 680,
+      burned_bps: 520,
+    },
+  },
+  tier_credits: { T1: 1, T2: 3, T3: 8 },
+  entries: [
+    {
+      miner_hotkey: "5HotkeyTest0000000000000000000000000000000000001",
+      miner_coldkey: "5ColdkeyTest000000000000000000000000000000000001",
+      agent_popi_weight: 0.432,
+      generator_pobi_weight: 0.08,
+      gate_slice_weight: 0.068,
+      total_weight: 0.58,
+      active_agent_receipts: 1,
+      active_generator_receipts: 0,
+      gate_slice_submissions: 1,
+    },
+  ],
+  total_active_receipts: 1,
+  total_capabilities: 2,
+};
+
+const SAMPLE_RECEIPTS: PopiReceiptPage = {
+  items: [
+    {
+      receipt_id: "11111111-1111-1111-1111-111111111111",
+      track: "agent",
+      miner_coldkey: "5ColdkeyTest000000000000000000000000000000000001",
+      miner_hotkey: "5HotkeyTest0000000000000000000000000000000000001",
+      submission_id: "sub-alpha",
+      source_sha256: "a".repeat(64),
+      feature_slug: "episodic-memory-rerank",
+      feature_title: "Episodic Memory Reranker",
+      feature_summary: "Hybrid temporal-semantic reranking for long-horizon recall.",
+      impact_tier: "T3",
+      tier_credit: 8.0,
+      current_taper: 0.75,
+      current_effective_credit: 6.0,
+      blog_post_url: "https://heyditto.ai/blog/episodic-memory-rerank",
+      private_merge_attestation_sha: "b".repeat(64),
+      council_verdict_json: { consensus: "unanimous_accept" },
+      shipped_at: "2026-12-10T12:00:00Z",
+      revoked_at: null,
+      revocation_reason: null,
+      minted_by: "backroom",
+      created_at: "2026-12-10T12:05:00Z",
+    },
+  ],
+  count: 1,
+  limit: 200,
+  offset: 0,
+};
+
+const SAMPLE_CAPABILITIES: PopiCapabilityPage = {
+  items: [
+    {
+      slug: "episodic-memory-rerank",
+      title: "Episodic Memory Reranker",
+      summary: "Hybrid temporal-semantic reranking for long-horizon recall.",
+      blog_post_url: "https://heyditto.ai/blog/episodic-memory-rerank",
+      track: "agent",
+      shipped_at: "2026-12-10T12:00:00Z",
+      created_by: "backroom",
+      created_at: "2026-12-10T12:05:00Z",
+    },
+    {
+      slug: "multi-hop-calendar-pack",
+      title: "Multi-Hop Calendar Challenge Pack",
+      summary: "Deterministic timezone conflict generator pack.",
+      blog_post_url: "https://heyditto.ai/blog/multi-hop-calendar-pack",
+      track: "generator",
+      shipped_at: "2026-12-12T12:00:00Z",
+      created_by: "backroom",
+      created_at: "2026-12-12T12:05:00Z",
+    },
+  ],
+  count: 2,
+  limit: 200,
+  offset: 0,
+};
+
+const SAMPLE_EVALUATION: PopiEvaluationPage = {
+  items: [
+    {
+      evaluation_id: "22222222-2222-2222-2222-222222222222",
+      track: "agent",
+      submission_id: "sub-rejected-1",
+      miner_coldkey: "5ColdkeyTest000000000000000000000000000000000001",
+      miner_hotkey: "5HotkeyTest0000000000000000000000000000000000001",
+      source_sha256: "c".repeat(64),
+      stage1_gate_passed: true,
+      stage1_score: 0.78,
+      council_status: "rejected",
+      recommended_tier: null,
+      council_votes: [
+        {
+          model_family: "anthropic",
+          model_id: "claude-opus-4-6",
+          verdict: "reject",
+          novelty: 2,
+          generalizability: 4,
+          product_fit: 3,
+          impact_tier: null,
+          rationale: "Already shipped in HeyDitto episodic reranker.",
+        },
+      ],
+      rejection_code: "ALREADY_SHIPPED_IN_PRODUCT",
+      public_rationale: "Duplicate of shipped episodic-memory-rerank capability.",
+      cited_blog_url: "https://heyditto.ai/blog/episodic-memory-rerank",
+      cited_submission_id: "sub-alpha",
+      gate_slice_eligible: true,
+      recorded_by: "council",
+      evaluated_at: "2026-12-19T10:00:00Z",
+    },
+  ],
+  count: 1,
+  limit: 50,
+  offset: 0,
+};
+
+function mockStandardEndpoints(boardOverrides: Partial<PopiPublicLeaderboardResponse> = {}): void {
+  vi.mocked(getJSON).mockImplementation(async (path: string) => {
+    if (path.startsWith("/public/popi/leaderboard")) {
+      return { ...SAMPLE_BOARD, ...boardOverrides };
+    }
+    if (path.startsWith("/public/popi/receipts")) {
+      return SAMPLE_RECEIPTS;
+    }
+    if (path.startsWith("/public/popi/capabilities")) {
+      return SAMPLE_CAPABILITIES;
+    }
+    if (path.startsWith("/public/popi/evaluations/sub-rejected-1")) {
+      return SAMPLE_EVALUATION;
+    }
+    if (path.startsWith("/public/popi/evaluations/sub-missing")) {
+      return { items: [], count: 0, limit: 50, offset: 0 };
+    }
+    throw new Error(`Unexpected path: ${path}`);
+  });
+}
+
+describe("PopiPage", () => {
+  it("renders dynamic burn, 3-bucket utilization bars, and expandable shipped receipts", async () => {
+    mockStandardEndpoints();
+    render(() => <PopiPage />);
+
+    expect(await screen.findByTestId("popi-mode")).toHaveTextContent("Mode: hybrid");
+    expect(screen.getByTestId("popi-effective-burn")).toHaveTextContent("42%");
+    expect(screen.getByRole("progressbar", { name: "Agent PoPI utilization" })).toHaveAttribute(
+      "aria-valuenow",
+      "60",
+    );
+    expect(screen.getByRole("progressbar", { name: "Generator PoBI utilization" })).toHaveAttribute(
+      "aria-valuenow",
+      "50",
+    );
+    expect(
+      screen.getByRole("progressbar", { name: "Researchability Gate Slice utilization" }),
+    ).toHaveAttribute("aria-valuenow", "60");
+
+    // Expand miner receipts
+    const toggle = screen.getByRole("button", { name: "Receipts (1)" });
+    fireEvent.click(toggle);
+
+    expect(await screen.findByText("T3")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Public writeup/ })).toHaveAttribute(
+      "href",
+      "https://heyditto.ai/blog/episodic-memory-rerank",
+    );
+  });
+
+  it("shows a clear preview/migration prep banner when mode is off", async () => {
+    mockStandardEndpoints({ mode: "off", effective_burn_bps: 10000, burn_fraction: 1.0 });
+    render(() => <PopiPage />);
+
+    expect(await screen.findByTestId("popi-off-banner")).toHaveTextContent(
+      "PoPI is in preview / migration prep",
+    );
+  });
+
+  it("filters shipped capabilities by search query and track", async () => {
+    mockStandardEndpoints();
+    render(() => <PopiPage />);
+
+    expect(await screen.findByText("Episodic Memory Reranker")).toBeInTheDocument();
+    expect(screen.getByText("Multi-Hop Calendar Challenge Pack")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Generator" }));
+    expect(screen.queryByText("Episodic Memory Reranker")).not.toBeInTheDocument();
+    expect(screen.getByText("Multi-Hop Calendar Challenge Pack")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    const search = screen.getByLabelText("Filter shipped capabilities");
+    fireEvent.input(search, { target: { value: "episodic" } });
+    expect(screen.getByText("Episodic Memory Reranker")).toBeInTheDocument();
+    expect(screen.queryByText("Multi-Hop Calendar Challenge Pack")).not.toBeInTheDocument();
+  });
+
+  it("looks up submission evaluations with rejection codes, council votes, and cited blog links", async () => {
+    mockStandardEndpoints();
+    render(() => <PopiPage />);
+
+    const input = await screen.findByLabelText("Submission ID");
+    fireEvent.input(input, { target: { value: "sub-rejected-1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Look up" }));
+
+    const card = await screen.findByTestId("popi-eval-card");
+    expect(card).toHaveTextContent("Stage-1 Gate: PASSED");
+    expect(card).toHaveTextContent("Council: rejected");
+    expect(card).toHaveTextContent("ALREADY_SHIPPED_IN_PRODUCT");
+    expect(card).toHaveTextContent("Duplicate of shipped episodic-memory-rerank capability.");
+    expect(card).toHaveTextContent("anthropic");
+    expect(screen.getByRole("link", { name: /Cited blog post/ })).toHaveAttribute(
+      "href",
+      "https://heyditto.ai/blog/episodic-memory-rerank",
+    );
+  });
+
+  it("reports when no evaluations exist for a submission ID", async () => {
+    mockStandardEndpoints();
+    render(() => <PopiPage />);
+
+    const input = await screen.findByLabelText("Submission ID");
+    fireEvent.input(input, { target: { value: "sub-missing" } });
+    fireEvent.click(screen.getByRole("button", { name: "Look up" }));
+
+    expect(
+      await screen.findByText(/No PoPI evaluations recorded for submission/),
+    ).toBeInTheDocument();
+  });
+
+  it("paginates active receipts beyond 200 so per-miner credit totals and expansions stay complete", async () => {
+    const firstReceipt = SAMPLE_RECEIPTS.items[0]!;
+    const fillerReceipts = Array.from({ length: 199 }, (_, i) => ({
+      ...firstReceipt,
+      receipt_id: `filler-${i}`,
+      miner_hotkey: `5OtherMiner000000000000000000000000000000000${String(i).padStart(4, "0")}`,
+      feature_slug: `filler-feature-${i}`,
+      feature_title: `Filler Feature ${i}`,
+      current_effective_credit: 1.0,
+    }));
+    const olderReceipt = {
+      ...firstReceipt,
+      receipt_id: "33333333-3333-3333-3333-333333333333",
+      feature_slug: "older-memory-compaction",
+      feature_title: "Older Memory Compaction",
+      impact_tier: "T2" as const,
+      tier_credit: 3.0,
+      current_taper: 0.5,
+      current_effective_credit: 1.5,
+      shipped_at: "2026-11-01T12:00:00Z",
+    };
+
+    vi.mocked(getJSON).mockImplementation(async (path: string) => {
+      if (path.startsWith("/public/popi/leaderboard")) {
+        return {
+          ...SAMPLE_BOARD,
+          total_active_receipts: 201,
+          entries: [
+            {
+              ...SAMPLE_BOARD.entries[0]!,
+              active_agent_receipts: 2,
+            },
+          ],
+        };
+      }
+      if (path === "/public/popi/receipts?limit=200&offset=0") {
+        return {
+          items: [firstReceipt, ...fillerReceipts],
+          count: 201,
+          limit: 200,
+          offset: 0,
+        };
+      }
+      if (path === "/public/popi/receipts?limit=200&offset=200") {
+        return {
+          items: [olderReceipt],
+          count: 201,
+          limit: 200,
+          offset: 200,
+        };
+      }
+      if (path.startsWith("/public/popi/capabilities")) {
+        return SAMPLE_CAPABILITIES;
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    });
+
+    render(() => <PopiPage />);
+
+    // 6.0 (page 1) + 1.5 (page 2) = 7.5 active credits, and 2 expanded receipts
+    expect(await screen.findByText("7.5")).toBeInTheDocument();
+    const toggle = await screen.findByRole("button", { name: "Receipts (2)" });
+    fireEvent.click(toggle);
+    expect(await screen.findByText("Older Memory Compaction")).toBeInTheDocument();
+  });
+
+  it("handles a truncated receipt ledger truthfully for both missing and partial miner receipts", async () => {
+    const firstReceipt = SAMPLE_RECEIPTS.items[0]!;
+    const secondMinerHotkey = "5HotkeyTest0000000000000000000000000000000000002";
+
+    vi.mocked(getJSON).mockImplementation(async (path: string) => {
+      if (path.startsWith("/public/popi/leaderboard")) {
+        return {
+          ...SAMPLE_BOARD,
+          total_active_receipts: 5000,
+          entries: [
+            {
+              ...SAMPLE_BOARD.entries[0]!,
+              active_agent_receipts: 2,
+            },
+            {
+              ...SAMPLE_BOARD.entries[0]!,
+              miner_hotkey: secondMinerHotkey,
+              active_agent_receipts: 1,
+            },
+          ],
+        };
+      }
+      if (path.startsWith("/public/popi/receipts?")) {
+        const isFirstPage = path.includes("offset=0");
+        const filler = Array.from({ length: isFirstPage ? 199 : 200 }, (_, i) => ({
+          ...firstReceipt,
+          receipt_id: `${path}-filler-${i}`,
+          miner_hotkey: `5OtherMiner000000000000000000000000000000000${String(i).padStart(4, "0")}`,
+        }));
+        return {
+          items: isFirstPage ? [firstReceipt, ...filler] : filler,
+          count: 5000,
+          limit: 200,
+          offset: isFirstPage ? 0 : 200,
+        };
+      }
+      if (path.startsWith("/public/popi/capabilities")) {
+        return SAMPLE_CAPABILITIES;
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    });
+
+    render(() => <PopiPage />);
+
+    // Both miners have incomplete credit sums when truncated
+    const incompleteCells = await screen.findAllByText("Incomplete");
+    expect(incompleteCells).toHaveLength(2);
+
+    // Partial fetched list shows truncation status
+    fireEvent.click(screen.getByRole("button", { name: "Receipts (1)" }));
+    expect(
+      await screen.findByText(
+        /Showing 1 of 2 active receipts \(ledger exceeded the 20-page fetch cap\)/,
+      ),
+    ).toBeInTheDocument();
+
+    // Missing fetched receipts does not falsely claim no shipped receipts exist
+    fireEvent.click(screen.getByRole("button", { name: "Receipts (0)" }));
+    expect(
+      await screen.findByText(/Receipt ledger exceeded the 20-page fetch cap/),
+    ).toBeInTheDocument();
+  });
+
+  it("refetches receipts on refreshAllEndpoints and unregisters on unmount", async () => {
+    mockStandardEndpoints();
+    const { unmount } = render(() => <PopiPage />);
+
+    await screen.findByTestId("popi-mode");
+    const callsBefore = vi
+      .mocked(getJSON)
+      .mock.calls.filter(([p]) => p.startsWith("/public/popi/receipts")).length;
+    expect(callsBefore).toBe(1);
+
+    refreshAllEndpoints();
+    await vi.waitFor(() => {
+      const callsAfter = vi
+        .mocked(getJSON)
+        .mock.calls.filter(([p]) => p.startsWith("/public/popi/receipts")).length;
+      expect(callsAfter).toBe(2);
+    });
+
+    unmount();
+    refreshAllEndpoints();
+    await Promise.resolve();
+    const callsAfterUnmount = vi
+      .mocked(getJSON)
+      .mock.calls.filter(([p]) => p.startsWith("/public/popi/receipts")).length;
+    expect(callsAfterUnmount).toBe(2);
+  });
+
+  it("distinguishes a failed receipt fetch from an empty receipt ledger", async () => {
+    vi.mocked(getJSON).mockImplementation(async (path: string) => {
+      if (path.startsWith("/public/popi/leaderboard")) return SAMPLE_BOARD;
+      if (path.startsWith("/public/popi/receipts")) throw new Error("receipts offline");
+      if (path.startsWith("/public/popi/capabilities")) return SAMPLE_CAPABILITIES;
+      throw new Error(`Unexpected path: ${path}`);
+    });
+
+    render(() => <PopiPage />);
+
+    expect(await screen.findByText("Unavailable")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Receipts (0)" }));
+    expect(
+      await screen.findByText(
+        /Receipt ledger could not be loaded; credit sums for this hotkey are unavailable\./,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("renders an explicit error alert when the PoPI leaderboard fails to load", async () => {
+    vi.mocked(getJSON).mockRejectedValue(new Error("offline"));
+    render(() => <PopiPage />);
+
+    expect(await screen.findByText(/PoPI leaderboard could not be loaded/)).toBeInTheDocument();
+  });
+});

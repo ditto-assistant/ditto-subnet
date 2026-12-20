@@ -1,0 +1,509 @@
+/* Proof of Product Improvement (/popi). Uses the dashboard's shared design
+   tokens and section cadence so it sits beside Generators and Gamma. */
+
+.popi-page {
+  max-width: 1120px;
+}
+
+.popi-page p {
+  max-width: 72ch;
+  line-height: 1.6;
+}
+
+.popi-intro {
+  margin-bottom: 24px;
+}
+
+.popi-mode-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.popi-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  background: var(--bg-elev);
+  color: var(--text);
+}
+
+.popi-mode-pill.mode-enforce {
+  border-color: var(--good);
+  color: var(--good);
+}
+
+.popi-mode-pill.mode-hybrid {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.popi-mode-pill.mode-shadow {
+  border-color: var(--router);
+  color: var(--router);
+}
+
+.popi-mode-pill.mode-off {
+  border-color: var(--border);
+  color: var(--text-dim);
+}
+
+.popi-mode-meta {
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.popi-preview-banner {
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  padding: 16px 20px;
+  margin: 12px 0 4px;
+  background: var(--bg-elev);
+}
+
+.popi-preview-banner strong {
+  display: block;
+  margin-bottom: 4px;
+}
+
+.popi-preview-banner p {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.popi-section {
+  border-top: 1px solid var(--border);
+  padding: 24px 0;
+}
+
+.popi-section h3 {
+  font-size: 19px;
+  margin: 0 0 12px;
+}
+
+.popi-section-title {
+  display: flex;
+  gap: 16px;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.popi-section-title span,
+.popi-note {
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.popi-note {
+  margin-top: 10px;
+}
+
+.popi-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px 36px;
+  margin: 12px 0 20px;
+}
+
+.popi-stats dt {
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.popi-stats dd {
+  margin: 6px 0 0;
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.popi-stats dd small {
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.popi-burn-value {
+  color: var(--warn);
+}
+
+/* 3-bucket dynamic utilization bars */
+.popi-buckets {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 14px;
+  margin-top: 12px;
+}
+
+.popi-bucket-card {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px 16px;
+}
+
+.popi-bucket-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.popi-bucket-head strong {
+  font-size: 14px;
+}
+
+.popi-bucket-share {
+  color: var(--text-dim);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.popi-bar-track {
+  height: 10px;
+  border-radius: 999px;
+  background: var(--bg-elev-2);
+  overflow: hidden;
+  margin-bottom: 10px;
+}
+
+.popi-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 180ms var(--ease-out-quart);
+}
+
+.popi-bar-fill.bucket-agent_popi {
+  background: var(--split-agent);
+}
+
+.popi-bar-fill.bucket-generator_pobi {
+  background: var(--split-generator);
+}
+
+.popi-bar-fill.bucket-gate_slice {
+  background: var(--split-gamma);
+}
+
+.popi-bucket-meta {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tables */
+.popi-table-scroll {
+  overflow-x: auto;
+  margin-top: 14px;
+}
+
+.popi-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+.popi-table th,
+.popi-table td {
+  padding: 12px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  font-variant-numeric: tabular-nums;
+}
+
+.popi-table th {
+  font-size: 12px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.popi-table td.num,
+.popi-table th.num {
+  text-align: right;
+}
+
+.popi-mono {
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.popi-subtext {
+  display: block;
+  color: var(--text-dim);
+  font-size: 12px;
+  margin-top: 3px;
+}
+
+.popi-receipts-cell {
+  background: var(--bg-elev);
+  padding: 14px 16px !important;
+}
+
+.popi-receipt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.popi-receipt-item {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: var(--bg);
+}
+
+.popi-receipt-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.popi-receipt-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-top: 6px;
+}
+
+/* Badges */
+.popi-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.popi-badge.tier-T3 {
+  border-color: var(--good);
+  color: var(--good);
+}
+
+.popi-badge.tier-T2 {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.popi-badge.tier-T1 {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.popi-badge.status-good {
+  border-color: var(--good);
+  color: var(--good);
+}
+
+.popi-badge.status-warn {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.popi-badge.status-danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.popi-badge.status-neutral {
+  border-color: var(--border);
+  color: var(--text-dim);
+}
+
+/* Catalog toolbar & grid */
+.popi-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0 16px;
+}
+
+.popi-input {
+  flex: 1 1 240px;
+  min-width: 200px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.popi-input:focus {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.popi-filter-group {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.popi-filter-btn {
+  padding: 7px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text-dim);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.popi-filter-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.popi-catalog-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 14px;
+}
+
+.popi-cap-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px 16px;
+  background: var(--bg-elev);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.popi-cap-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.popi-cap-summary {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.popi-cap-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+/* Evaluation lookup */
+.popi-lookup-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 12px 0 16px;
+}
+
+.popi-eval-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px 18px;
+  background: var(--bg-elev);
+  margin-top: 12px;
+}
+
+.popi-eval-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+}
+
+.popi-eval-rationale {
+  margin: 10px 0;
+  padding: 12px 14px;
+  border-left: 3px solid var(--border-strong);
+  background: var(--bg);
+  font-size: 13px;
+}
+
+.popi-eval-rationale.rejected {
+  border-left-color: var(--danger);
+}
+
+.popi-eval-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 12px;
+  margin-top: 8px;
+}
+
+.popi-votes-list {
+  margin-top: 12px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+}
+
+.popi-vote-item {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: var(--bg);
+  font-size: 12px;
+}
+
+.popi-vote-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.popi-vote-scores {
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  margin-bottom: 6px;
+}
+
+.popi-vote-rationale {
+  margin: 0;
+  color: var(--text);
+}
+
+@media (max-width: 640px) {
+  .popi-section-title {
+    flex-direction: column;
+    gap: 4px;
+  }
+}

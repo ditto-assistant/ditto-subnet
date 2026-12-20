@@ -1,0 +1,339 @@
+"""``ditto popi``: inspect SN118 Proof of Product Improvement (PoPI / PoBI).
+
+Read-only public observability commands backed by ``/api/v1/public/popi/*``:
+
+* ``leaderboard [--limit N] [--json]``: dynamic burn summary, 3-bucket
+  utilization, and ranked time-tapered miner weights.
+* ``capabilities [--track agent|generator] [--json]``: Public Shipped-Capabilities
+  Catalog ("Already Shipped" map) with public blog links.
+* ``status <submission_id> [--json]``: Stage-1 Researchability Gate result,
+  Multi-Model Council verdict, structured rejection code, and cited blog link.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from typing import Any
+
+from ditto.miner_cli.api_client import ApiClient
+from ditto.miner_cli.errors import MinerCliError
+from ditto.miner_cli.formatting import (
+    format_int,
+    format_score,
+    format_table,
+    short_id,
+    short_ts,
+)
+from ditto.miner_cli.network import resolve_network
+
+_BUCKET_ORDER: tuple[tuple[str, str], ...] = (
+    ("agent_popi", "Agent PoPI"),
+    ("generator_pobi", "Generator PoBI"),
+    ("gate_slice", "Researchability Gate"),
+)
+
+
+def add_subparser(
+    subparsers: argparse._SubParsersAction,
+    *,
+    parents: list[argparse.ArgumentParser] | None = None,
+) -> argparse.ArgumentParser:
+    sub_parents = parents or []
+    parser = subparsers.add_parser(
+        "popi",
+        help=(
+            "Inspect SN118 PoPI leaderboard, shipped capabilities, and "
+            "submission verdicts."
+        ),
+        description=(
+            "Read-only observability for SN118 Proof of Product Improvement "
+            "(PoPI / PoBI): dynamic burn, shipped capabilities catalog, and "
+            "per-submission gate/council evaluations."
+        ),
+        parents=sub_parents,
+    )
+    subs = parser.add_subparsers(dest="popi_command", required=True)
+
+    leaderboard = subs.add_parser(
+        "leaderboard",
+        help="Show PoPI mode, dynamic burn, bucket utilization, and ranked miners.",
+        parents=sub_parents,
+    )
+    leaderboard.add_argument(
+        "--limit",
+        type=int,
+        default=25,
+        help="Maximum ranked miners to display (1-200, default: 25).",
+    )
+    leaderboard.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit the raw JSON response.",
+    )
+    leaderboard.set_defaults(func=run)
+
+    capabilities = subs.add_parser(
+        "capabilities",
+        help="List the Public Shipped-Capabilities Catalog ('Already Shipped' map).",
+        parents=sub_parents,
+    )
+    capabilities.add_argument(
+        "--track",
+        choices=("agent", "generator"),
+        default=None,
+        help="Filter shipped capabilities by track (agent or generator).",
+    )
+    capabilities.add_argument(
+        "--limit",
+        type=int,
+        default=100,
+        help="Maximum capabilities to fetch (1-200, default: 100).",
+    )
+    capabilities.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit the raw JSON response.",
+    )
+    capabilities.set_defaults(func=run)
+
+    status = subs.add_parser(
+        "status",
+        help=(
+            "Inspect Stage-1 gate status, council verdict, or rejection code "
+            "for a submission."
+        ),
+        parents=sub_parents,
+    )
+    status.add_argument(
+        "submission_id",
+        help="Submission ID to inspect.",
+    )
+    status.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit the raw JSON response.",
+    )
+    status.set_defaults(func=run)
+
+    return parser
+
+
+def _fmt_pct(value: object) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{float(value) * 100:.1f}%"
+    return "-"
+
+
+def _fmt_bps_pct(bps: object) -> str:
+    if isinstance(bps, (int, float)) and not isinstance(bps, bool):
+        return f"{float(bps) / 100:.1f}%"
+    return "-"
+
+
+def _fmt_num(value: object) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        num = float(value)
+        return f"{num:g}"
+    return "-"
+
+
+def _bounded_limit(raw: int) -> int:
+    return max(1, min(200, int(raw)))
+
+
+def _run_leaderboard(args: argparse.Namespace) -> int:
+    network = resolve_network(args.network)
+    limit = _bounded_limit(args.limit)
+    with ApiClient(base_url=network.api_url) as client:
+        data = client.get_popi_leaderboard(limit=limit)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    mode = str(data.get("mode") or "unknown")
+    burn_bps = data.get("effective_burn_bps")
+    print(
+        f"PoPI Leaderboard: mode={mode}, "
+        f"effective_burn={_fmt_bps_pct(burn_bps)} ({format_int(burn_bps)} bps), "
+        f"active_receipts={format_int(data.get('total_active_receipts'))}, "
+        f"capabilities={format_int(data.get('total_capabilities'))}, "
+        f"as_of={short_ts(data.get('as_of'))}"
+    )
+    if mode == "off":
+        print(
+            "Note: PoPI is currently in preview / migration prep (mode=off); "
+            "emissions are not yet routed through PoPI."
+        )
+
+    shares: dict[str, Any] = data.get("bucket_shares_bps") or {}
+    utilization: dict[str, Any] = data.get("bucket_utilization") or {}
+    bucket_rows: list[list[str]] = []
+    for key, label in _BUCKET_ORDER:
+        u = utilization.get(key) or {}
+        load_str = (
+            f"{_fmt_num(u.get('active_load'))}/{_fmt_num(u.get('target'))}"
+            if u
+            else "-"
+        )
+        bucket_rows.append(
+            [
+                label,
+                _fmt_bps_pct(shares.get(key)),
+                load_str,
+                _fmt_pct(u.get("utilization")),
+                _fmt_bps_pct(u.get("paid_bps")),
+                _fmt_bps_pct(u.get("burned_bps")),
+            ]
+        )
+    print("")
+    print(
+        format_table(
+            ["BUCKET", "POOL", "LOAD/TARGET", "UTIL", "PAID", "BURNED"],
+            bucket_rows,
+        )
+    )
+
+    entries: list[dict[str, Any]] = data.get("entries") or []
+    print("")
+    if not entries:
+        print("(no active PoPI entries)")
+        return 0
+
+    rows: list[list[str]] = []
+    for idx, entry in enumerate(entries, start=1):
+        hotkey = str(entry.get("miner_hotkey") or "-")
+        hotkey_short = f"{hotkey[:8]}...{hotkey[-6:]}" if len(hotkey) > 18 else hotkey
+        receipts = (
+            f"{format_int(entry.get('active_agent_receipts'))}A/"
+            f"{format_int(entry.get('active_generator_receipts'))}G/"
+            f"{format_int(entry.get('gate_slice_submissions'))}gate"
+        )
+        rows.append(
+            [
+                str(idx),
+                hotkey_short,
+                _fmt_pct(entry.get("total_weight")),
+                _fmt_pct(entry.get("agent_popi_weight")),
+                _fmt_pct(entry.get("generator_pobi_weight")),
+                _fmt_pct(entry.get("gate_slice_weight")),
+                receipts,
+            ]
+        )
+    print(
+        format_table(
+            ["RANK", "HOTKEY", "SHARE", "AGENT", "GEN", "GATE", "RECEIPTS"],
+            rows,
+        )
+    )
+    return 0
+
+
+def _run_capabilities(args: argparse.Namespace) -> int:
+    network = resolve_network(args.network)
+    limit = _bounded_limit(args.limit)
+    with ApiClient(base_url=network.api_url) as client:
+        data = client.get_popi_capabilities(track=args.track, limit=limit)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    items: list[dict[str, Any]] = data.get("items") or []
+    count = data.get("count", len(items))
+    track_note = f" (track={args.track})" if args.track else ""
+    print(f"PoPI Shipped Capabilities{track_note}: {format_int(count)} total")
+    if not items:
+        print("(no shipped capabilities found)")
+        return 0
+
+    rows = [
+        [
+            str(item.get("track") or "-"),
+            str(item.get("slug") or "-"),
+            str(item.get("title") or "-"),
+            short_ts(item.get("shipped_at")),
+            str(item.get("blog_post_url") or "-"),
+        ]
+        for item in items
+    ]
+    print(format_table(["TRACK", "SLUG", "TITLE", "SHIPPED", "BLOG"], rows))
+    return 0
+
+
+def _run_status(args: argparse.Namespace) -> int:
+    submission_id = str(args.submission_id).strip()
+    if not submission_id:
+        raise MinerCliError("submission_id must not be empty")
+    network = resolve_network(args.network)
+    with ApiClient(base_url=network.api_url) as client:
+        data = client.get_popi_evaluations(submission_id=submission_id)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    items: list[dict[str, Any]] = data.get("items") or []
+    print(f"PoPI Evaluation Status for {submission_id}: {len(items)} record(s)")
+    if not items:
+        print(f"(no PoPI evaluations found for {submission_id})")
+        return 0
+
+    for idx, ev in enumerate(items):
+        if idx > 0:
+            print("")
+        gate = "PASSED" if ev.get("stage1_gate_passed") else "FAILED"
+        gate_score = format_score(ev.get("stage1_score"))
+        gate_slice = "yes" if ev.get("gate_slice_eligible") else "no"
+        council = str(ev.get("council_status") or "-")
+        tier = str(ev.get("recommended_tier") or "-")
+        print(
+            f"- Track: {ev.get('track') or '-'} | "
+            f"Evaluated: {short_ts(ev.get('evaluated_at'))} | "
+            f"Source: {short_id(ev.get('source_sha256'))}"
+        )
+        print(
+            f"  Stage-1 Gate: {gate} "
+            f"(score={gate_score}, gate_slice_eligible={gate_slice})"
+        )
+        print(f"  Council Verdict: {council} (recommended_tier={tier})")
+        if ev.get("rejection_code"):
+            print(f"  Rejection Code: {ev['rejection_code']}")
+        if ev.get("public_rationale"):
+            print(f"  Rationale: {ev['public_rationale']}")
+        if ev.get("cited_blog_url"):
+            print(f"  Cited Blog: {ev['cited_blog_url']}")
+        if ev.get("cited_submission_id"):
+            print(f"  Cited Submission: {ev['cited_submission_id']}")
+
+        votes: list[dict[str, Any]] = ev.get("council_votes") or []
+        if votes:
+            vote_rows = [
+                [
+                    str(v.get("model_family") or "-"),
+                    str(v.get("model_id") or "-"),
+                    str(v.get("verdict") or "-"),
+                    format_int(v.get("novelty")),
+                    format_int(v.get("generalizability")),
+                    format_int(v.get("product_fit")),
+                    str(v.get("impact_tier") or "-"),
+                ]
+                for v in votes
+            ]
+            print("")
+            print(
+                format_table(
+                    ["FAMILY", "MODEL", "VERDICT", "NOV", "GEN", "FIT", "TIER"],
+                    vote_rows,
+                )
+            )
+    return 0
+
+
+def run(args: argparse.Namespace) -> int:
+    command = args.popi_command
+    if command == "leaderboard":
+        return _run_leaderboard(args)
+    if command == "capabilities":
+        return _run_capabilities(args)
+    if command == "status":
+        return _run_status(args)
+    raise MinerCliError(f"unknown popi command {command!r}")

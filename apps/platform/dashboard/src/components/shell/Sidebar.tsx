@@ -147,6 +147,16 @@ const NAV_ITEMS: NavItem[] = [
     ),
   },
   {
+    page: "popi",
+    label: "PoPI",
+    desc: () => "Shipped receipts & dynamic burn",
+    icon: () => (
+      <svg class="ic" viewBox="0 0 24 24">
+        <path d="M12 2 15 8.5 22 9.3 17 14l1.2 7L12 17.7 5.8 21 7 14 2 9.3 9 8.5Z" />
+      </svg>
+    ),
+  },
+  {
     page: "activity",
     label: "Admin activity",
     desc: () => "Backroom action history",

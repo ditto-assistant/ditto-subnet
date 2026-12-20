@@ -22,6 +22,7 @@ export type PageName =
   | "bounties"
   | "generators"
   | "context-models"
+  | "popi"
   | "benchmark";
 
 export type OperationsView = "validators" | "screeners" | "builds";
@@ -76,6 +77,10 @@ export const PAGES: Record<PageName, { title: string; sub: string }> = {
   "context-models": {
     title: "Context models",
     sub: "Open-weight context-packet models · season seeds, base floors, and the board",
+  },
+  popi: {
+    title: "PoPI",
+    sub: "Proof of Product Improvement · dynamic burn, shipped receipts, capabilities, and council verdicts",
   },
   benchmark: {
     title: "Benchmark",
