@@ -191,6 +191,13 @@ CRAWLABLE_PAGES += (
         "Case-generator rounds: committed seeds, per-generator case outcomes, "
         "panel standings, projected payouts, and the emission split.",
     ),
+    (
+        "/popi",
+        "popi",
+        "PoPI · Proof of Product Improvement · Ditto SN118",
+        "Dynamic innovation-scaled burn, time-tapered lifetime PoPI leaderboard, "
+        "shipped capabilities catalog, and public council evaluation lookup.",
+    ),
 )
 
 CRAWLABLE_PAGE_PATHS: tuple[str, ...] = tuple(

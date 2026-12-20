@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 from typing import IO, Any
+from urllib.parse import quote
 from uuid import UUID
 
 import httpx
@@ -568,6 +569,60 @@ class ApiClient:
         response = self._request("GET", f"/api/v1/generator/rounds/{round_index}")
         if response.status_code != 200:
             raise ApiResponseError(_format_error(response, prefix="generator round"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    # ---- /public/popi (Proof of Product Improvement) ---------------------
+
+    def get_popi_leaderboard(self, *, limit: int = 100) -> dict[str, Any]:
+        """Fetch the public PoPI/PoBI leaderboard and dynamic burn summary."""
+        response = self._request(
+            "GET",
+            "/api/v1/public/popi/leaderboard",
+            params={"limit": limit},
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="popi leaderboard"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_popi_capabilities(
+        self,
+        *,
+        track: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Fetch the Public Shipped-Capabilities Catalog."""
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        if track is not None:
+            params["track"] = track
+        response = self._request(
+            "GET",
+            "/api/v1/public/popi/capabilities",
+            params=params,
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="popi capabilities"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_popi_evaluations(
+        self,
+        *,
+        submission_id: str,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Fetch public PoPI evaluation and rejection records for a submission."""
+        encoded = quote(submission_id, safe="")
+        response = self._request(
+            "GET",
+            f"/api/v1/public/popi/evaluations/{encoded}",
+            params={"limit": limit, "offset": offset},
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="popi evaluations"))
         result: dict[str, Any] = response.json()
         return result
 
