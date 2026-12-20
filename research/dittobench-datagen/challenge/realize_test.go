@@ -721,3 +721,88 @@ func TestRealizePackRenamesListItemsAndForbiddenAndProtectsDirectionAndSimultane
 		}
 	}
 }
+
+func TestRealizePackAtomicPairLengthGuard(t *testing.T) {
+	const hotkey = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+	p := ReferencePack(8, hotkey)
+	p.GradingBenchVersion = GradingBenchVersionV20
+	for i := range p.Cases {
+		p.Cases[i].BenchVersion = GradingBenchVersionV20
+	}
+	// Create a short 3-char proper name ("Zor") that expands to a longer pseudo-name
+	// when renamed, and pad responses to MaxPairTextRunes so renaming expands them
+	// past MaxPairTextRunes.
+	pad := strings.Repeat("x", MaxPairTextRunes-len("Zor "))
+	w := &p.MemoryWaves[0]
+	w.Pairs = append(w.Pairs,
+		protocol.MemoryPair{
+			PairID:    "p_ev_long_resp",
+			SessionID: "s_len",
+			Timestamp: "2026-01-10T10:00:00Z",
+			Prompt:    "My studio contact switched from Vex to Zor.",
+			Response:  "Zor " + pad,
+		},
+		protocol.MemoryPair{
+			PairID:    "p_fill_long_resp",
+			SessionID: "s_len",
+			Timestamp: "2026-01-10T10:01:00Z",
+			Prompt:    "Background mention of Zor yesterday.",
+			Response:  "Zor " + pad,
+		},
+	)
+	p.Cases = append(p.Cases, Case{
+		MemoryCase: protocol.MemoryCase{
+			ID:                "c_len_ev",
+			BenchVersion:      GradingBenchVersionV20,
+			Question:          "Who is my studio contact?",
+			AnswerKind:        protocol.AnswerValue,
+			ExpectedAnswer:    "Zor",
+			DistractorAnswers: []string{"Vex"},
+		},
+		UserID:          w.UserID,
+		RunAfterWave:    len(p.MemoryWaves) - 1,
+		EvidencePairIDs: []string{"p_ev_long_resp"},
+	})
+	if rep := Validate(p); !rep.Valid {
+		t.Fatalf("fixture invalid before realization: %+v", rep.Issues)
+	}
+
+	opts := RealizeOptions{
+		SeasonSecret:  []byte("0123456789abcdef0123456789abcdef"),
+		SliceSeed:     p.Generator.Seed,
+		DecoysPerCase: 0,
+	}
+	rename := BuildEntityRenameMap(p, opts.SeasonSecret, opts.SliceSeed)
+	zorPseudo, ok := rename.Forward["Zor"]
+	if !ok || len(zorPseudo) <= len("Zor") {
+		t.Fatalf("expected Zor to rename to a longer pseudo-name, got %q (ok=%v)", zorPseudo, ok)
+	}
+
+	out, _, err := RealizePack(p, RealizationBank{
+		Contract:    RealizationBankContractV1,
+		Paraphrases: map[string][]string{},
+	}, opts)
+	if err != nil {
+		t.Fatalf("RealizePack failed: %v", err)
+	}
+	for _, pr := range out.MemoryWaves[0].Pairs {
+		switch pr.PairID {
+		case "p_ev_long_resp":
+			// Atomic fallback: neither prompt nor response carries mixed entity names.
+			if strings.Contains(pr.Prompt, zorPseudo) || strings.Contains(pr.Response, zorPseudo) {
+				t.Fatalf("evidence pair mixed/partially renamed when response overflowed: prompt=%q resp_len=%d", pr.Prompt, len(pr.Response))
+			}
+			if !strings.Contains(pr.Prompt, "Zor") || !strings.Contains(pr.Response, "Zor") {
+				t.Fatalf("evidence pair did not retain original pair atomically")
+			}
+		case "p_fill_long_resp":
+			// Filler pair uses renamed prompt + neutral "Noted." response (no original entity leak).
+			if !strings.Contains(pr.Prompt, zorPseudo) || strings.Contains(pr.Prompt, "Zor") {
+				t.Fatalf("filler prompt expected renamed entity %q, got %q", zorPseudo, pr.Prompt)
+			}
+			if pr.Response != "Noted." {
+				t.Fatalf("filler oversized response expected neutral 'Noted.', got len=%d", len(pr.Response))
+			}
+		}
+	}
+}

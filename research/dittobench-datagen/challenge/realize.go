@@ -1205,17 +1205,21 @@ func RealizePack(pack Pack, bank RealizationBank, opts RealizeOptions) (Pack, Re
 				// Realize filler record when its template skeleton is already
 				// in the bank (e.g. shared or repeated templates), otherwise
 				// entity-rename in place without counting as an unrealized
-				// evidence fallback.
+				// evidence fallback. Keep prompt and response entity-consistent
+				// as an atomic pair: if renamed response exceeds the rune limit,
+				// fall back to a neutral acknowledgement ("Noted.") rather than
+				// leaving original entity text mixed with renamed text.
+				renamedResp := rename.Apply(pr.Response)
+				if utf8.RuneCountInString(renamedResp) > MaxPairTextRunes || strings.TrimSpace(renamedResp) == "" {
+					renamedResp = "Noted."
+				}
 				if len(bank.Paraphrases) > 0 {
 					skel, slots, digest := Skeletonize(pr.Prompt, packValues, rename)
 					if cand := pickVariant("ditto-v20-paraphrase", digest, bank.Paraphrases[digest]); cand != "" && CheckParaphrase(skel, cand).OK {
 						realizedPrompt := FillSkeleton(cand, slots, rename)
 						if utf8.RuneCountInString(realizedPrompt) <= MaxPairTextRunes && strings.TrimSpace(realizedPrompt) != "" {
 							pr.Prompt = realizedPrompt
-							renamedResp := rename.Apply(pr.Response)
-							if utf8.RuneCountInString(renamedResp) <= MaxPairTextRunes && strings.TrimSpace(renamedResp) != "" {
-								pr.Response = renamedResp
-							}
+							pr.Response = renamedResp
 							realPromptByID[pr.PairID] = pr.Prompt
 							continue
 						}
@@ -1224,9 +1228,6 @@ func RealizePack(pack Pack, bank RealizationBank, opts RealizeOptions) (Pack, Re
 				renamedPrompt := rename.Apply(pr.Prompt)
 				if utf8.RuneCountInString(renamedPrompt) <= MaxPairTextRunes && strings.TrimSpace(renamedPrompt) != "" {
 					pr.Prompt = renamedPrompt
-				}
-				renamedResp := rename.Apply(pr.Response)
-				if utf8.RuneCountInString(renamedResp) <= MaxPairTextRunes && strings.TrimSpace(renamedResp) != "" {
 					pr.Response = renamedResp
 				}
 				realPromptByID[pr.PairID] = pr.Prompt
@@ -1241,33 +1242,37 @@ func RealizePack(pack Pack, bank RealizationBank, opts RealizeOptions) (Pack, Re
 			}{digest: digest, slots: slots}
 
 			cand := pickVariant("ditto-v20-paraphrase", digest, bank.Paraphrases[digest])
+			realizedThisPair := false
+			nextPrompt := ""
 			if cand != "" && CheckParaphrase(skel, cand).OK {
 				realizedPrompt := FillSkeleton(cand, slots, rename)
 				if utf8.RuneCountInString(realizedPrompt) <= MaxPairTextRunes && strings.TrimSpace(realizedPrompt) != "" {
-					pr.Prompt = realizedPrompt
+					nextPrompt = realizedPrompt
+					realizedThisPair = true
+				}
+			}
+			if !realizedThisPair {
+				nextPrompt = FillSkeleton(skel, slots, rename)
+			}
+			// Keep prompt and response entity-consistent as a unit. If either
+			// renamed field exceeds MaxPairTextRunes, retain both original
+			// fields and record the pair as a fallback.
+			renamedResp := rename.Apply(pr.Response)
+			if utf8.RuneCountInString(nextPrompt) > MaxPairTextRunes || strings.TrimSpace(nextPrompt) == "" ||
+				utf8.RuneCountInString(renamedResp) > MaxPairTextRunes || strings.TrimSpace(renamedResp) == "" {
+				pr.Prompt = origPromptByID[pr.PairID]
+				report.FallbackRecords++
+				pairRealizedByID[pr.PairID] = false
+			} else {
+				pr.Prompt = nextPrompt
+				pr.Response = renamedResp
+				if realizedThisPair {
 					report.RealizedRecords++
 					pairRealizedByID[pr.PairID] = true
 				} else {
-					pr.Prompt = FillSkeleton(skel, slots, rename)
 					report.FallbackRecords++
 					pairRealizedByID[pr.PairID] = false
 				}
-			} else {
-				pr.Prompt = FillSkeleton(skel, slots, rename)
-				report.FallbackRecords++
-				pairRealizedByID[pr.PairID] = false
-			}
-			// Guard against rename expansion pushing a prompt/response past
-			// MaxPairTextRunes (would fail pack-level Validate).
-			if utf8.RuneCountInString(pr.Prompt) > MaxPairTextRunes {
-				pr.Prompt = origPromptByID[pr.PairID]
-				pairRealizedByID[pr.PairID] = false
-			}
-			// Keep assistant responses entity-consistent without altering
-			// structure.
-			renamedResp := rename.Apply(pr.Response)
-			if utf8.RuneCountInString(renamedResp) <= MaxPairTextRunes {
-				pr.Response = renamedResp
 			}
 			realPromptByID[pr.PairID] = pr.Prompt
 		}
