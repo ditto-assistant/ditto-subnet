@@ -56,8 +56,8 @@ const SAMPLE_BOARD: PopiPublicLeaderboardResponse = {
   tier_credits: { T1: 1, T2: 3, T3: 8 },
   entries: [
     {
-      miner_hotkey: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
-      miner_coldkey: "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+      miner_hotkey: "5HotkeyTest0000000000000000000000000000000000001",
+      miner_coldkey: "5ColdkeyTest000000000000000000000000000000000001",
       agent_popi_weight: 0.432,
       generator_pobi_weight: 0.08,
       gate_slice_weight: 0.068,
@@ -76,8 +76,8 @@ const SAMPLE_RECEIPTS: PopiReceiptPage = {
     {
       receipt_id: "11111111-1111-1111-1111-111111111111",
       track: "agent",
-      miner_coldkey: "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
-      miner_hotkey: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+      miner_coldkey: "5ColdkeyTest000000000000000000000000000000000001",
+      miner_hotkey: "5HotkeyTest0000000000000000000000000000000000001",
       submission_id: "sub-alpha",
       source_sha256: "a".repeat(64),
       feature_slug: "episodic-memory-rerank",
@@ -136,8 +136,8 @@ const SAMPLE_EVALUATION: PopiEvaluationPage = {
       evaluation_id: "22222222-2222-2222-2222-222222222222",
       track: "agent",
       submission_id: "sub-rejected-1",
-      miner_coldkey: "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
-      miner_hotkey: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+      miner_coldkey: "5ColdkeyTest000000000000000000000000000000000001",
+      miner_hotkey: "5HotkeyTest0000000000000000000000000000000000001",
       source_sha256: "c".repeat(64),
       stage1_gate_passed: true,
       stage1_score: 0.78,

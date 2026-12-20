@@ -53,8 +53,8 @@ _SAMPLE_LEADERBOARD: dict[str, Any] = {
     "tier_credits": {"T1": 1.0, "T2": 3.0, "T3": 8.0},
     "entries": [
         {
-            "miner_hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
-            "miner_coldkey": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+            "miner_hotkey": "5HotkeyTest0000000000000000000000000000000000001",
+            "miner_coldkey": "5ColdkeyTest000000000000000000000000000000000001",
             "agent_popi_weight": 0.432,
             "generator_pobi_weight": 0.08,
             "gate_slice_weight": 0.068,
@@ -92,8 +92,8 @@ _SAMPLE_EVALUATIONS: dict[str, Any] = {
             "evaluation_id": "22222222-2222-2222-2222-222222222222",
             "track": "agent",
             "submission_id": "sub-42",
-            "miner_coldkey": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
-            "miner_hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+            "miner_coldkey": "5ColdkeyTest000000000000000000000000000000000001",
+            "miner_hotkey": "5HotkeyTest0000000000000000000000000000000000001",
             "source_sha256": "c" * 64,
             "stage1_gate_passed": True,
             "stage1_score": 0.8125,
@@ -181,7 +181,7 @@ def test_popi_leaderboard_table_and_limit(capsys: pytest.CaptureFixture[str]) ->
     assert "mode=hybrid" in out
     assert "effective_burn=42.0% (4200 bps)" in out
     assert "Agent PoPI" in out
-    assert "5GrwvaEF...GKutQY" in out
+    assert "5HotkeyT...000001" in out
     assert "58.0%" in out
     assert _FakePopiClient.calls == [("leaderboard", {"limit": 10})]
 
