@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal } from "solid-js";
+import { For, Show, createMemo, createResource, createSignal } from "solid-js";
 import type { JSX } from "solid-js";
 
 import { useEndpoint } from "../data/useEndpoint";
@@ -98,11 +98,38 @@ function formatTaperSummary(board: PopiPublicLeaderboardResponse): string {
   return `Power-law taper · τ=${num(board.taper_tau_days)}d, p=${num(board.taper_power_p)}`;
 }
 
+const RECEIPT_PAGE_SIZE = 200;
+const MAX_RECEIPT_PAGES = 20;
+
+interface AllReceiptsResult {
+  items: PopiReceiptRow[];
+  totalCount: number;
+  truncated: boolean;
+}
+
+async function fetchAllActiveReceipts(): Promise<AllReceiptsResult> {
+  const items: PopiReceiptRow[] = [];
+  let offset = 0;
+  let totalCount = 0;
+  for (let page = 0; page < MAX_RECEIPT_PAGES; page += 1) {
+    const res = await getJSON<PopiReceiptPage>(
+      `/public/popi/receipts?limit=${RECEIPT_PAGE_SIZE}&offset=${offset}`,
+    );
+    totalCount = res.count;
+    items.push(...res.items);
+    if (res.items.length < RECEIPT_PAGE_SIZE || items.length >= totalCount) {
+      return { items, totalCount, truncated: false };
+    }
+    offset += res.items.length;
+  }
+  return { items, totalCount, truncated: items.length < totalCount };
+}
+
 export function PopiPage(): JSX.Element {
   const leaderboard = useEndpoint<PopiPublicLeaderboardResponse>(
     "/public/popi/leaderboard?limit=100",
   );
-  const receipts = useEndpoint<PopiReceiptPage>("/public/popi/receipts?limit=200");
+  const [receiptsData] = createResource<AllReceiptsResult>(fetchAllActiveReceipts);
   const capabilities = useEndpoint<PopiCapabilityPage>("/public/popi/capabilities?limit=200");
 
   const [expandedMiner, setExpandedMiner] = createSignal<string | null>(null);
@@ -117,8 +144,9 @@ export function PopiPage(): JSX.Element {
 
   const boardData = () => (leaderboard.error() ? undefined : leaderboard.data());
   const receiptItems = createMemo<PopiReceiptRow[]>(() =>
-    receipts.error() ? [] : (receipts.data()?.items ?? []),
+    receiptsData.error ? [] : (receiptsData()?.items ?? []),
   );
+  const receiptsTruncated = () => Boolean(!receiptsData.error && receiptsData()?.truncated);
 
   const receiptsByHotkey = createMemo<Map<string, PopiReceiptRow[]>>(() => {
     const map = new Map<string, PopiReceiptRow[]>();
@@ -130,9 +158,10 @@ export function PopiPage(): JSX.Element {
     return map;
   });
 
-  const activeCreditsForMiner = (hotkey: string): number | null => {
+  const activeCreditsForMiner = (hotkey: string, expectedReceipts: number): number | null => {
     const list = receiptsByHotkey().get(hotkey);
     if (!list || list.length === 0) return null;
+    if (receiptsTruncated() && list.length < expectedReceipts) return null;
     return list.reduce((acc, r) => acc + r.current_effective_credit, 0);
   };
 
@@ -342,9 +371,9 @@ export function PopiPage(): JSX.Element {
                 <For each={boardData()?.entries ?? []}>
                   {(row, index) => {
                     const minerReceipts = () => receiptsByHotkey().get(row.miner_hotkey) ?? [];
-                    const credits = () => activeCreditsForMiner(row.miner_hotkey);
                     const totalReceipts = () =>
                       row.active_agent_receipts + row.active_generator_receipts;
+                    const credits = () => activeCreditsForMiner(row.miner_hotkey, totalReceipts());
                     const isOpen = () => expandedMiner() === row.miner_hotkey;
                     return (
                       <>

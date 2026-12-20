@@ -280,6 +280,72 @@ describe("PopiPage", () => {
     ).toBeInTheDocument();
   });
 
+  it("paginates active receipts beyond 200 so per-miner credit totals and expansions stay complete", async () => {
+    const firstReceipt = SAMPLE_RECEIPTS.items[0]!;
+    const fillerReceipts = Array.from({ length: 199 }, (_, i) => ({
+      ...firstReceipt,
+      receipt_id: `filler-${i}`,
+      miner_hotkey: `5OtherMiner000000000000000000000000000000000${String(i).padStart(4, "0")}`,
+      feature_slug: `filler-feature-${i}`,
+      feature_title: `Filler Feature ${i}`,
+      current_effective_credit: 1.0,
+    }));
+    const olderReceipt = {
+      ...firstReceipt,
+      receipt_id: "33333333-3333-3333-3333-333333333333",
+      feature_slug: "older-memory-compaction",
+      feature_title: "Older Memory Compaction",
+      impact_tier: "T2" as const,
+      tier_credit: 3.0,
+      current_taper: 0.5,
+      current_effective_credit: 1.5,
+      shipped_at: "2026-11-01T12:00:00Z",
+    };
+
+    vi.mocked(getJSON).mockImplementation(async (path: string) => {
+      if (path.startsWith("/public/popi/leaderboard")) {
+        return {
+          ...SAMPLE_BOARD,
+          total_active_receipts: 201,
+          entries: [
+            {
+              ...SAMPLE_BOARD.entries[0]!,
+              active_agent_receipts: 2,
+            },
+          ],
+        };
+      }
+      if (path === "/public/popi/receipts?limit=200&offset=0") {
+        return {
+          items: [firstReceipt, ...fillerReceipts],
+          count: 201,
+          limit: 200,
+          offset: 0,
+        };
+      }
+      if (path === "/public/popi/receipts?limit=200&offset=200") {
+        return {
+          items: [olderReceipt],
+          count: 201,
+          limit: 200,
+          offset: 200,
+        };
+      }
+      if (path.startsWith("/public/popi/capabilities")) {
+        return SAMPLE_CAPABILITIES;
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    });
+
+    render(() => <PopiPage />);
+
+    // 6.0 (page 1) + 1.5 (page 2) = 7.5 active credits, and 2 expanded receipts
+    expect(await screen.findByText("7.5")).toBeInTheDocument();
+    const toggle = await screen.findByRole("button", { name: "Receipts (2)" });
+    fireEvent.click(toggle);
+    expect(await screen.findByText("Older Memory Compaction")).toBeInTheDocument();
+  });
+
   it("renders an explicit error alert when the PoPI leaderboard fails to load", async () => {
     vi.mocked(getJSON).mockRejectedValue(new Error("offline"));
     render(() => <PopiPage />);
