@@ -11,8 +11,8 @@ output "fast_executor_model" {
 }
 
 output "fast_executor_tools_head_model" {
-  description = "The \"model\" for POST <base_url>/embeddings (the tools head). Empty when disabled."
-  value       = var.enable_fast_executor ? var.tools_head_served_name : ""
+  description = "The \"model\" for POST <base_url>/embeddings (the active tools head: v1 when enable_tools_head_v1 is true, otherwise Tools Head v2). Empty when disabled."
+  value       = var.enable_fast_executor ? (var.enable_tools_head_v1 ? var.tools_head_served_name : var.tools_head_v2_served_name) : ""
 }
 
 output "fast_executor_cpm_model" {

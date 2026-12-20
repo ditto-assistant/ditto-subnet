@@ -32,14 +32,19 @@ mock_provider "aws" {
 # Test-file variables override prod.auto.tfvars, so every run starts from the
 # disabled defaults whatever production intent says.
 variables {
-  enable_fast_executor_secrets = false
-  enable_fast_executor         = false
-  size                         = "gpu-l4"
-  executor_hostname            = "executor.test.heyditto.ai"
-  enable_executor              = true
-  enable_docpointer_v2         = false
-  docpointer_gpu_memory_gib    = 2.5
-  docpointer_host_memory_gib   = 2.5
+  enable_fast_executor_secrets    = false
+  enable_fast_executor            = false
+  size                            = "gpu-l4"
+  executor_hostname               = "executor.test.heyditto.ai"
+  enable_executor                 = true
+  enable_docpointer_v1            = true
+  enable_tools_head_v1            = true
+  enable_docpointer_v2            = false
+  executor_kv_cache_gib           = 4
+  executor_gpu_memory_utilization = 0.5
+  docpointer_gpu_memory_gib       = 2.5
+  docpointer_host_memory_gib      = 2.5
+  cpm_gpu_memory_gib              = 4
 }
 
 run "merging_creates_nothing" {
@@ -507,4 +512,76 @@ run "allows_docpointer_v2_with_executor_on_l40s" {
     condition     = contains(keys(local.executor_config.models), "executor") && local.executor_config.models.executor.revision == "v5.1" && contains(keys(local.executor_config.models), "docpointer_v2") && strcontains(local.user_data, "NVIDIA L40S")
     error_message = "On gpu-l40s (48 GB L40S), executor v5.1 and DocPointer v2 run together with the NVIDIA L40S GPU check."
   }
+}
+
+run "latest_only_models_fit_on_l4" {
+  command = plan
+  variables {
+    enable_fast_executor_secrets    = true
+    enable_fast_executor            = true
+    size                            = "gpu-l4"
+    enable_executor                 = true
+    enable_docpointer_v1            = false
+    enable_tools_head_v1            = false
+    enable_docpointer_v2            = true
+    executor_kv_cache_gib           = 2
+    executor_gpu_memory_utilization = 0.35
+    docpointer_gpu_memory_gib       = 10
+    docpointer_host_memory_gib      = 3
+    cpm_gpu_memory_gib              = 3
+  }
+
+  assert {
+    condition = (
+      contains(keys(local.executor_config.models), "executor") &&
+      contains(keys(local.executor_config.models), "docpointer_v2") &&
+      contains(keys(local.executor_config.models), "tools_head_v2") &&
+      contains(keys(local.executor_config.models), "cpm") &&
+      !contains(keys(local.executor_config.models), "tools_head") &&
+      !contains(keys(local.executor_config.models), "docpointer_base") &&
+      !contains(keys(local.executor_config.models), "docpointer_query")
+    )
+    error_message = "Latest-only L4 config pulls only Executor v5.1, DocPointer v2, Tools Head v2, and CPM v2, omitting retired v1 checkpoints."
+  }
+  assert {
+    condition = (
+      jsonencode(output.fast_executor_docpointer_models) == jsonencode([
+        "ditto/qwen3-emb-docpointer-v2",
+        "ditto/qwen3-emb-toolshead-v2",
+      ]) &&
+      output.fast_executor_tools_head_model == "ditto/qwen3-emb-toolshead-v2" &&
+      local.executor_config.enable_tools_head_v1 == false
+    )
+    error_message = "Latest-only L4 config routes only v2 embedding models and publishes Tools Head v2 as the active tools head."
+  }
+  assert {
+    condition = (
+      strcontains(local.user_data, "NVIDIA L4") &&
+      !strcontains(local.user_data, "NVIDIA L40S") &&
+      strcontains(local.user_data, "--gpu-memory-utilization '0.35'") &&
+      strcontains(local.user_data, "--kv-cache-memory-bytes '2147483648'") &&
+      !strcontains(local.user_data, "--model 'ditto/qwen3-emb-0.6b=/models/base'") &&
+      strcontains(local.user_data, "--model 'ditto/qwen3-emb-docpointer-v2=/models/v2'") &&
+      strcontains(local.user_data, "--model 'ditto/qwen3-emb-toolshead-v2=/models/toolshead_v2'")
+    )
+    error_message = "Latest-only L4 user data checks for NVIDIA L4, sets executor 2 GiB KV / 0.35 guard, and serves only v2 docpointer/tools-head models."
+  }
+}
+
+run "rejects_disabling_all_docpointer_models" {
+  command = plan
+  variables {
+    enable_docpointer_v1 = false
+    enable_docpointer_v2 = false
+  }
+  expect_failures = [var.enable_docpointer_v2]
+}
+
+run "rejects_disabling_tools_head_v1_without_v2" {
+  command = plan
+  variables {
+    enable_tools_head_v1 = false
+    enable_docpointer_v2 = false
+  }
+  expect_failures = [var.enable_docpointer_v2]
 }
