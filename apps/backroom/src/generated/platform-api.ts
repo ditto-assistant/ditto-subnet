@@ -8046,6 +8046,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/generator/queue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Public Challenger Queue
+         * @description Public challenger queue order for never-scored qualified generators.
+         *
+         *     Reflects the exact pick order the next round opener will use, without
+         *     exposing coldkey ownership, cross-owner template clustering, or secret
+         *     probe-overlap metrics.
+         */
+        get: operations["public_challenger_queue_api_v1_generator_queue_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/generator/rounds": {
         parameters: {
             query?: never;
@@ -43874,6 +43898,70 @@ export interface components {
             window_days: number;
         };
         /**
+         * PublicGeneratorChallengerQueueEntry
+         * @description Public view of one never-scored qualified generator in the challenger queue.
+         */
+        PublicGeneratorChallengerQueueEntry: {
+            /**
+             * Age Steps
+             * @default 0
+             */
+            age_steps: number;
+            /** Avatar Url */
+            avatar_url?: string | null;
+            /** Effective Position */
+            effective_position?: number | null;
+            /** Family Position */
+            family_position: number;
+            /** In Flight Round */
+            in_flight_round?: number | null;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Name */
+            name?: string | null;
+            name_handle?: components["schemas"]["PublicNameHandle"] | null;
+            /** Qualified At */
+            qualified_at?: string | null;
+            /** Queue Position */
+            queue_position: number | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "challenger" | "counted" | "in_flight" | "owner_has_column" | "waiting";
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /** Version */
+            version?: number | null;
+        };
+        /**
+         * PublicGeneratorChallengerQueueResponse
+         * @description Public challenger queue order and round cadence for never-scored generators.
+         */
+        PublicGeneratorChallengerQueueResponse: {
+            /** Aging Interval Hours */
+            aging_interval_hours: number;
+            /** Awaiting Qualification */
+            awaiting_qualification: number;
+            /** Challenger Columns */
+            challenger_columns: number;
+            /** Entries */
+            entries?: components["schemas"]["PublicGeneratorChallengerQueueEntry"][];
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** In Flight Count */
+            in_flight_count: number;
+            schedule: components["schemas"]["GeneratorRoundSchedule"];
+            /** Waiting Count */
+            waiting_count: number;
+        };
+        /**
          * PublicGeneratorSource
          * @description Where one paid or pinned generator's exact source stands.
          */
@@ -74430,6 +74518,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PublicGeneratorBoardResponse"];
+                };
+            };
+        };
+    };
+    public_challenger_queue_api_v1_generator_queue_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicGeneratorChallengerQueueResponse"];
                 };
             };
         };
