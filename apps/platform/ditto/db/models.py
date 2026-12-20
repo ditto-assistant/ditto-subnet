@@ -18272,3 +18272,177 @@ class CathedralEvalValidatorVerdict(Base):
             "reported_at",
         ),
     )
+
+
+class PopiSettings(Base):
+    """Singleton operator policy for SN118 Proof of Product Improvement (PoPI)."""
+
+    __tablename__ = "popi_settings"
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, default=1)
+    mode: Mapped[str] = mapped_column(Text, nullable=False, default="off")
+    hybrid_popi_share_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=5000
+    )
+    agent_popi_share_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=7200
+    )
+    generator_pobi_share_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1600
+    )
+    gate_slice_share_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1200
+    )
+    taper_curve: Mapped[str] = mapped_column(Text, nullable=False, default="power_law")
+    taper_tau_days: Mapped[float] = mapped_column(Float, nullable=False, default=30.0)
+    taper_power_p: Mapped[float] = mapped_column(Float, nullable=False, default=1.5)
+    taper_half_life_days: Mapped[float] = mapped_column(
+        Float, nullable=False, default=45.0
+    )
+    tier_credits_json: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, default=lambda: {"T1": 1.0, "T2": 3.0, "T3": 8.0}
+    )
+    gate_window_days: Mapped[int] = mapped_column(Integer, nullable=False, default=14)
+    agent_gate_quality_floor: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.70
+    )
+    generator_gate_discrimination_floor: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.15
+    )
+    disable_continual_retests: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    disable_dueling_seasons: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    disable_top5_confirmations: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    single_pass_generator_gate: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class PopiSettingsAudit(Base):
+    """Append-only operator audit trail for PoPI settings mutations."""
+
+    __tablename__ = "popi_settings_audit"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    before: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    after: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class PopiCapability(Base):
+    """Public Shipped-Capabilities Catalog updated when PoPI/PoBI receipts ship."""
+
+    __tablename__ = "popi_capabilities"
+
+    slug: Mapped[str] = mapped_column(Text, primary_key=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    blog_post_url: Mapped[str] = mapped_column(Text, nullable=False)
+    track: Mapped[str] = mapped_column(Text, nullable=False)
+    shipped_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    created_by: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("popi_capabilities_track_shipped_idx", "track", "shipped_at"),
+    )
+
+
+class PopiReceipt(Base):
+    """Signed PoPI / PoBI receipt ledger row (zero private backend source)."""
+
+    __tablename__ = "popi_receipts"
+
+    receipt_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    track: Mapped[str] = mapped_column(Text, nullable=False)
+    miner_coldkey: Mapped[str] = mapped_column(Text, nullable=False)
+    miner_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    submission_id: Mapped[str] = mapped_column(Text, nullable=False)
+    source_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    feature_slug: Mapped[str] = mapped_column(Text, nullable=False)
+    feature_title: Mapped[str] = mapped_column(Text, nullable=False)
+    feature_summary: Mapped[str] = mapped_column(Text, nullable=False)
+    impact_tier: Mapped[str] = mapped_column(Text, nullable=False)
+    blog_post_url: Mapped[str] = mapped_column(Text, nullable=False)
+    private_merge_attestation_sha: Mapped[str] = mapped_column(Text, nullable=False)
+    council_verdict_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    shipped_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    revocation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    minted_by: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "track",
+            "submission_id",
+            "feature_slug",
+            name="popi_receipts_submission_feature_uq",
+        ),
+        Index("popi_receipts_track_shipped_idx", "track", "shipped_at"),
+        Index("popi_receipts_coldkey_shipped_idx", "miner_coldkey", "shipped_at"),
+        Index("popi_receipts_hotkey_idx", "miner_hotkey"),
+    )
+
+
+class PopiEvaluation(Base):
+    """Stage-1 Researchability Gate record, council votes, and structured rejection."""
+
+    __tablename__ = "popi_evaluations"
+
+    evaluation_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    track: Mapped[str] = mapped_column(Text, nullable=False)
+    submission_id: Mapped[str] = mapped_column(Text, nullable=False)
+    miner_coldkey: Mapped[str] = mapped_column(Text, nullable=False)
+    miner_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    source_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    stage1_gate_passed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    stage1_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    council_status: Mapped[str] = mapped_column(Text, nullable=False)
+    recommended_tier: Mapped[str | None] = mapped_column(Text, nullable=True)
+    council_votes_json: Mapped[list] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    rejection_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    public_rationale: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cited_blog_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cited_submission_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    gate_slice_eligible: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    recorded_by: Mapped[str] = mapped_column(Text, nullable=False)
+    evaluated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("popi_evaluations_track_eval_idx", "track", "evaluated_at"),
+        Index("popi_evaluations_submission_idx", "submission_id"),
+        Index("popi_evaluations_status_idx", "council_status", "evaluated_at"),
+        Index("popi_evaluations_gate_slice_idx", "gate_slice_eligible", "evaluated_at"),
+    )

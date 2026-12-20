@@ -56,6 +56,7 @@ from ditto.api_models.confirmation_progress import (
 )
 from ditto.api_models.inference import InferenceGrantOffer
 from ditto.api_models.inference_concurrency_settings import BenchmarkRuntimeSettings
+from ditto.api_models.popi import PopiWeightEnvelope
 from ditto.api_models.private_dataset import (
     PrivateDatasetRequest as PrivateDatasetRequest,
 )
@@ -2656,6 +2657,19 @@ class LedgerResponse(BaseModel):
         default=None,
         description="Immutable ledger snapshot identity for commit provenance.",
     )
+    popi_weight_envelope: Annotated[
+        PopiWeightEnvelope | None,
+        Field(
+            default=None,
+            exclude_if=lambda value: value is None,
+            description=(
+                "SN118 Proof of Product Improvement (PoPI / PoBI) weight "
+                "envelope and Phase-1 cost-cut toggles. Omitted while mode is "
+                "off and no cost-cut toggle is active so the legacy ledger "
+                "wire stays byte-identical on deploy."
+            ),
+        ),
+    ] = None
     epoch_index: Annotated[
         int | None,
         Field(

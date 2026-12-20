@@ -187,6 +187,9 @@ export const WRITE_TOOL_NAMES = new Set([
   'set_emission_allocation',
   'set_confirmation_bundle_settings',
   'set_cathedral_eval_settings',
+  'set_popi_settings',
+  'record_popi_evaluation',
+  'mint_popi_receipt',
   'authorize_confirmation_bundle_retest',
 ])
 

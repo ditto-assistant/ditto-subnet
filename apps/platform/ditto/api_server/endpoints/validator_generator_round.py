@@ -66,6 +66,7 @@ from ditto.api_models.inference_concurrency_settings import (
     InferenceConcurrencySettings,
 )
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_server import popi as popi_lane
 from ditto.api_server.config import InferenceProxyConfig
 from ditto.api_server.dueling_season_commitments import (
     SeasonCommitmentReportRejected,
@@ -265,6 +266,9 @@ async def request_generator_round_job(
         resolved = await load_settings(session)
         settings = resolved.settings
         if settings.mode == "off" or not settings.validator_rounds_enabled:
+            return _no_work()
+        popi_settings, _ = await popi_lane.load_settings(session)
+        if popi_settings.single_pass_generator_gate:
             return _no_work()
         current = await running_round(session)
         heartbeat = await session.get(ValidatorHeartbeat, payload.validator_hotkey)

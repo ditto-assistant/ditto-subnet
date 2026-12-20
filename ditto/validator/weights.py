@@ -2638,3 +2638,94 @@ def contested_confirmation_set(
     if not contested:
         return []
     return [champion, *contested]
+
+
+def apply_popi_weight_envelope(
+    legacy_weights: Mapping[str, float],
+    envelope: object | None,
+    *,
+    registered_hotkeys: Iterable[str] | None = None,
+) -> tuple[dict[str, float], str, float]:
+    """Apply Platform's ``PopiWeightEnvelope`` onto the legacy miner weight vector.
+
+    Returns ``(resolved_weights, effective_mode, l1_diff)``:
+    - ``envelope is None`` or ``mode == "off"``: returns ``legacy_weights`` unchanged.
+    - ``mode == "shadow"``: returns ``legacy_weights`` unchanged and reports the
+      L1 distance against the normalized PoPI vector for shadow telemetry.
+    - ``mode == "hybrid"``: blends ``p * popi + (1 - p) * legacy`` where
+      ``p = hybrid_popi_share_bps / 10000``. If PoPI has no eligible registered
+      miners, falls back cleanly to ``legacy_weights``.
+    - ``mode == "enforce"``: replaces ``legacy_weights`` with the normalized
+      PoPI weight vector (filtered to ``registered_hotkeys`` when provided).
+    """
+    legacy = {
+        hk: float(w)
+        for hk, w in legacy_weights.items()
+        if isinstance(w, (int, float))
+        and not isinstance(w, bool)
+        and math.isfinite(w)
+        and w > 0.0
+    }
+    if envelope is None:
+        return legacy, "off", 0.0
+
+    mode = getattr(envelope, "mode", "off")
+    if mode not in ("off", "shadow", "hybrid", "enforce") or mode == "off":
+        return legacy, "off", 0.0
+
+    raw_popi = getattr(envelope, "weights", None)
+    if not isinstance(raw_popi, Mapping):
+        raw_popi = {}
+    allowed = set(registered_hotkeys) if registered_hotkeys is not None else None
+    popi_clean = {
+        str(hk): float(w)
+        for hk, w in raw_popi.items()
+        if isinstance(hk, str)
+        and hk
+        and (allowed is None or hk in allowed)
+        and isinstance(w, (int, float))
+        and not isinstance(w, bool)
+        and math.isfinite(w)
+        and w > 0.0
+    }
+    popi_total = sum(popi_clean.values())
+    popi_norm = (
+        {hk: w / popi_total for hk, w in popi_clean.items()} if popi_total > 0.0 else {}
+    )
+
+    legacy_total = sum(legacy.values())
+    legacy_norm = (
+        {hk: w / legacy_total for hk, w in legacy.items()} if legacy_total > 0.0 else {}
+    )
+    all_keys = set(legacy_norm) | set(popi_norm)
+    l1_diff = sum(
+        abs(popi_norm.get(hk, 0.0) - legacy_norm.get(hk, 0.0)) for hk in all_keys
+    )
+
+    if mode == "shadow":
+        return legacy, "shadow", l1_diff
+
+    if mode == "enforce":
+        return popi_norm, "enforce", l1_diff
+
+    # mode == "hybrid"
+    bps = getattr(envelope, "hybrid_popi_share_bps", 5000)
+    if (
+        not isinstance(bps, int)
+        or isinstance(bps, bool)
+        or not 0 <= bps <= BASIS_POINT_SCALE
+    ):
+        bps = 5000
+    popi_frac = bps / BASIS_POINT_SCALE
+    if not popi_norm:
+        return legacy, "hybrid", l1_diff
+    if not legacy_norm:
+        return popi_norm, "hybrid", l1_diff
+    blended: dict[str, float] = {}
+    for hk in sorted(all_keys):
+        val = popi_frac * popi_norm.get(hk, 0.0) + (1.0 - popi_frac) * legacy_norm.get(
+            hk, 0.0
+        )
+        if val > 0.0:
+            blended[hk] = val
+    return blended, "hybrid", l1_diff

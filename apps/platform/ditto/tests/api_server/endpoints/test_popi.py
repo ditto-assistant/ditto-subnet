@@ -1,0 +1,496 @@
+"""Tests for SN118 Proof of Product Improvement (PoPI / PoBI) math, council, and API."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+import pytest
+from fastapi import FastAPI
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ditto.api_models.popi import (
+    PopiCouncilVote,
+    PopiSettingsValues,
+    popi_settings_confirmation,
+)
+from ditto.api_server import popi as popi_lane
+from ditto.api_server.dependencies import get_session
+from ditto.db.models import PopiEvaluation, PopiReceipt
+
+ADMIN_TOKEN = "test-popi-admin-token-at-least-32-chars"
+ADMIN_HEADERS = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+SHA_A = "a" * 64
+SHA_B = "b" * 64
+SHA_C = "c" * 64
+ATT_A = "1" * 64
+ATT_B = "2" * 64
+
+
+def _make_vote(
+    family: str,
+    verdict: str,
+    tier: str | None = "T2",
+) -> PopiCouncilVote:
+    return PopiCouncilVote(
+        model_family=family,
+        model_id=f"{family}-pro-v1",
+        verdict=verdict,  # type: ignore[arg-type]
+        novelty=4 if verdict == "accept" else 2,
+        generalizability=4 if verdict == "accept" else 2,
+        product_fit=5 if verdict == "accept" else 1,
+        impact_tier=tier if verdict == "accept" else None,  # type: ignore[arg-type]
+        rationale="Sanitized public rubric finding.",
+    )
+
+
+def _make_receipt(
+    *,
+    hotkey: str,
+    coldkey: str,
+    track: str = "agent",
+    tier: str = "T2",
+    shipped_at: datetime,
+    revoked_at: datetime | None = None,
+    slug: str = "feat-a",
+) -> PopiReceipt:
+    return PopiReceipt(
+        receipt_id=uuid4(),
+        track=track,
+        miner_coldkey=coldkey,
+        miner_hotkey=hotkey,
+        submission_id=str(uuid4()),
+        source_sha256=SHA_A,
+        feature_slug=slug,
+        feature_title="Feature Title",
+        feature_summary="Public summary.",
+        impact_tier=tier,
+        blog_post_url="https://heyditto.ai/blog/feat-a",
+        private_merge_attestation_sha=ATT_A,
+        council_verdict_json={"consensus": "unanimous_accept", "votes": []},
+        shipped_at=shipped_at,
+        revoked_at=revoked_at,
+        minted_by="peyton@heyditto.ai",
+        created_at=shipped_at,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pure math & Sybil-resistance unit tests
+# ---------------------------------------------------------------------------
+
+
+def test_taper_curves_power_law_and_exponential() -> None:
+    s_power = PopiSettingsValues(
+        taper_curve="power_law", taper_tau_days=30.0, taper_power_p=1.5
+    )
+    assert popi_lane.compute_taper(0.0, s_power) == pytest.approx(1.0)
+    assert popi_lane.compute_taper(-5.0, s_power) == pytest.approx(1.0)
+    # Day 30: 1 / (1 + 1)^1.5 = 2^-1.5 ~= 0.353553
+    assert popi_lane.compute_taper(30.0, s_power) == pytest.approx(2.0**-1.5)
+
+    s_exp = PopiSettingsValues(taper_curve="exponential", taper_half_life_days=45.0)
+    assert popi_lane.compute_taper(0.0, s_exp) == pytest.approx(1.0)
+    assert popi_lane.compute_taper(45.0, s_exp) == pytest.approx(0.5)
+    assert popi_lane.compute_taper(90.0, s_exp) == pytest.approx(0.25)
+
+
+def test_sybil_resistance_linear_additive_sum() -> None:
+    """Splitting receipts across multiple hotkeys gives ZERO Sybil advantage."""
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    settings = PopiSettingsValues()
+    other = _make_receipt(
+        hotkey="hk_other",
+        coldkey="ck_other",
+        tier="T2",
+        shipped_at=now - timedelta(days=10),
+        slug="other-feat",
+    )
+
+    # Scenario 1: Miner holds both receipts under one hotkey
+    r1_single = _make_receipt(
+        hotkey="hk_miner",
+        coldkey="ck_miner",
+        tier="T1",
+        shipped_at=now - timedelta(days=5),
+        slug="f1",
+    )
+    r2_single = _make_receipt(
+        hotkey="hk_miner",
+        coldkey="ck_miner",
+        tier="T3",
+        shipped_at=now - timedelta(days=20),
+        slug="f2",
+    )
+    w_single = popi_lane.compute_popi_weights(
+        receipts=[other, r1_single, r2_single],
+        gate_evaluations=[],
+        settings=settings,
+        as_of=now,
+    ).weights
+
+    # Scenario 2: Miner splits receipts across two Sybil hotkeys
+    r1_sybil = _make_receipt(
+        hotkey="hk_sybil_1",
+        coldkey="ck_sybil_1",
+        tier="T1",
+        shipped_at=now - timedelta(days=5),
+        slug="f1",
+    )
+    r2_sybil = _make_receipt(
+        hotkey="hk_sybil_2",
+        coldkey="ck_sybil_2",
+        tier="T3",
+        shipped_at=now - timedelta(days=20),
+        slug="f2",
+    )
+    w_sybil = popi_lane.compute_popi_weights(
+        receipts=[other, r1_sybil, r2_sybil],
+        gate_evaluations=[],
+        settings=settings,
+        as_of=now,
+    ).weights
+
+    assert w_single["hk_miner"] == pytest.approx(
+        w_sybil["hk_sybil_1"] + w_sybil["hk_sybil_2"]
+    )
+    assert w_single["hk_other"] == pytest.approx(w_sybil["hk_other"])
+
+
+def test_three_bucket_allocation_and_gate_window() -> None:
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    settings = PopiSettingsValues(
+        agent_popi_share_bps=7200,
+        generator_pobi_share_bps=1600,
+        gate_slice_share_bps=1200,
+        gate_window_days=14,
+    )
+    agent_r = _make_receipt(
+        hotkey="hk_agent", coldkey="ck_a", track="agent", tier="T2", shipped_at=now
+    )
+    gen_r = _make_receipt(
+        hotkey="hk_gen", coldkey="ck_g", track="generator", tier="T1", shipped_at=now
+    )
+    revoked_r = _make_receipt(
+        hotkey="hk_revoked",
+        coldkey="ck_r",
+        track="agent",
+        tier="T3",
+        shipped_at=now,
+        revoked_at=now,
+    )
+    gate_ok = PopiEvaluation(
+        evaluation_id=uuid4(),
+        track="agent",
+        submission_id="sub-1",
+        miner_coldkey="ck_small",
+        miner_hotkey="hk_small",
+        source_sha256=SHA_B,
+        stage1_gate_passed=True,
+        stage1_score=0.81,
+        council_status="gate_only",
+        recommended_tier=None,
+        council_votes_json=[],
+        rejection_code=None,
+        public_rationale=None,
+        cited_blog_url=None,
+        cited_submission_id=None,
+        gate_slice_eligible=True,
+        recorded_by="admin",
+        evaluated_at=now - timedelta(days=3),
+    )
+    # Expired outside 14-day window -> excluded
+    gate_old = PopiEvaluation(
+        evaluation_id=uuid4(),
+        track="agent",
+        submission_id="sub-old",
+        miner_coldkey="ck_old",
+        miner_hotkey="hk_old",
+        source_sha256=SHA_C,
+        stage1_gate_passed=True,
+        stage1_score=0.80,
+        council_status="gate_only",
+        recommended_tier=None,
+        council_votes_json=[],
+        rejection_code=None,
+        public_rationale=None,
+        cited_blog_url=None,
+        cited_submission_id=None,
+        gate_slice_eligible=True,
+        recorded_by="admin",
+        evaluated_at=now - timedelta(days=20),
+    )
+    # Overfit rejection -> excluded even if gate_slice_eligible was True
+    gate_overfit = PopiEvaluation(
+        evaluation_id=uuid4(),
+        track="agent",
+        submission_id="sub-overfit",
+        miner_coldkey="ck_overfit",
+        miner_hotkey="hk_overfit",
+        source_sha256=SHA_C,
+        stage1_gate_passed=True,
+        stage1_score=0.80,
+        council_status="rejected",
+        recommended_tier=None,
+        council_votes_json=[],
+        rejection_code="OVERFIT_OR_BENCH_SPECIFIC",
+        public_rationale="Regex table.",
+        cited_blog_url=None,
+        cited_submission_id=None,
+        gate_slice_eligible=True,
+        recorded_by="admin",
+        evaluated_at=now - timedelta(days=1),
+    )
+
+    comp = popi_lane.compute_popi_weights(
+        receipts=[agent_r, gen_r, revoked_r],
+        gate_evaluations=[gate_ok, gate_old, gate_overfit],
+        settings=settings,
+        as_of=now,
+    )
+    assert comp.weights["hk_agent"] == pytest.approx(0.72)
+    assert comp.weights["hk_gen"] == pytest.approx(0.16)
+    assert comp.weights["hk_small"] == pytest.approx(0.12)
+    assert "hk_revoked" not in comp.weights
+    assert "hk_old" not in comp.weights
+    assert "hk_overfit" not in comp.weights
+
+
+def test_council_consensus_rules() -> None:
+    # Unanimous accept -> conservative lower-median tier (min of T2 and T3 = T2)
+    status, tier = popi_lane.resolve_council_consensus(
+        stage1_gate_passed=True,
+        votes=[
+            _make_vote("gemini", "accept", "T3"),
+            _make_vote("openai", "accept", "T2"),
+        ],
+    )
+    assert (status, tier) == ("accepted", "T2")
+
+    # Unanimous reject -> rejected
+    status, tier = popi_lane.resolve_council_consensus(
+        stage1_gate_passed=True,
+        votes=[_make_vote("gemini", "reject"), _make_vote("openai", "reject")],
+    )
+    assert (status, tier) == ("rejected", None)
+
+    # 2-vote split -> needs_tiebreaker
+    status, tier = popi_lane.resolve_council_consensus(
+        stage1_gate_passed=True,
+        votes=[_make_vote("gemini", "accept", "T2"), _make_vote("openai", "reject")],
+    )
+    assert (status, tier) == ("needs_tiebreaker", None)
+
+    # 3-vote tiebreaker accept -> accepted
+    status, tier = popi_lane.resolve_council_consensus(
+        stage1_gate_passed=True,
+        votes=[
+            _make_vote("gemini", "accept", "T2"),
+            _make_vote("openai", "reject"),
+            _make_vote("anthropic", "accept", "T1"),
+        ],
+    )
+    assert (status, tier) == ("accepted", "T1")
+
+    # Stage-1 gate fail -> rejected
+    status, tier = popi_lane.resolve_council_consensus(
+        stage1_gate_passed=False, votes=[]
+    )
+    assert (status, tier) == ("rejected", None)
+
+
+# ---------------------------------------------------------------------------
+# End-to-end Postgres + FastAPI integration tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def popi_client(
+    app: FastAPI,
+    client: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> AsyncClient:
+    app.state.config = replace(app.state.config, admin_api_token=ADMIN_TOKEN)
+    app.state.session_maker = session_maker
+
+    async def _session() -> AsyncIterator[AsyncSession]:
+        async with session_maker() as session:
+            yield session
+
+    app.dependency_overrides[get_session] = _session
+    return client
+
+
+@pytest.mark.asyncio
+async def test_popi_end_to_end_lifecycle(
+    popi_client: AsyncClient, session_maker: async_sessionmaker[AsyncSession]
+) -> None:
+    client = popi_client
+    if True:
+        # 1. Default state is off, envelope is None (legacy wire unchanged)
+        async with session_maker() as s:
+            assert await popi_lane.build_weight_envelope(s) is None
+
+        st = await client.get("/api/v1/admin/popi/status", headers=ADMIN_HEADERS)
+        assert st.status_code == 200
+        body = st.json()
+        assert body["settings_view"]["version"] == 0
+        assert body["settings_view"]["settings"]["mode"] == "off"
+
+        # 2. Wrong confirmation rejected with 400
+        bad_conf = await client.put(
+            "/api/v1/admin/popi/settings",
+            headers=ADMIN_HEADERS,
+            json={
+                "expected_version": 0,
+                "settings": {"mode": "shadow", "disable_continual_retests": True},
+                "reason": "Phase 1 cost cut + shadow mode",
+                "actor": "peyton@heyditto.ai",
+                "confirmation": "WRONG PHRASE",
+            },
+        )
+        assert bad_conf.status_code == 400
+
+        # 3. Valid CAS update to shadow + Phase 1 cost cuts
+        ok_set = await client.put(
+            "/api/v1/admin/popi/settings",
+            headers=ADMIN_HEADERS,
+            json={
+                "expected_version": 0,
+                "settings": {
+                    "mode": "shadow",
+                    "disable_continual_retests": True,
+                    "disable_dueling_seasons": True,
+                    "disable_top5_confirmations": True,
+                    "single_pass_generator_gate": True,
+                },
+                "reason": "Phase 1 cost cut + shadow mode",
+                "actor": "peyton@heyditto.ai",
+                "confirmation": popi_settings_confirmation("shadow"),
+            },
+        )
+        assert ok_set.status_code == 200
+        assert ok_set.json()["version"] == 1
+        assert ok_set.json()["settings"]["mode"] == "shadow"
+        assert ok_set.json()["settings"]["disable_continual_retests"] is True
+
+        # 4. Stale expected_version returns 409
+        stale = await client.put(
+            "/api/v1/admin/popi/settings",
+            headers=ADMIN_HEADERS,
+            json={
+                "expected_version": 0,
+                "settings": {"mode": "off"},
+                "reason": "Stale version test",
+                "actor": "peyton@heyditto.ai",
+                "confirmation": "APPLY POPI OFF",
+            },
+        )
+        assert stale.status_code == 409
+
+        # 5. Record a structured rejection + a gate-slice-eligible council accept
+        ev_rej = await client.post(
+            "/api/v1/admin/popi/evaluations",
+            headers=ADMIN_HEADERS,
+            json={
+                "track": "agent",
+                "submission_id": "sub-already-shipped",
+                "miner_coldkey": "ck_m1",
+                "miner_hotkey": "hk_m1",
+                "source_sha256": SHA_A,
+                "stage1_gate_passed": True,
+                "stage1_score": 0.78,
+                "council_votes": [
+                    _make_vote("gemini", "reject").model_dump(),
+                    _make_vote("openai", "reject").model_dump(),
+                ],
+                "rejection_code": "ALREADY_SHIPPED_IN_PRODUCT",
+                "public_rationale": "Already live in HeyDitto memory compaction.",
+                "cited_blog_url": "https://heyditto.ai/blog/memory-compaction",
+                "actor": "council-bot@heyditto.ai",
+            },
+        )
+        assert ev_rej.status_code == 201
+        assert ev_rej.json()["council_status"] == "rejected"
+        assert ev_rej.json()["rejection_code"] == "ALREADY_SHIPPED_IN_PRODUCT"
+        assert ev_rej.json()["gate_slice_eligible"] is True
+
+        # 6. Mint a PoPI receipt -> auto-upserts popi_capabilities
+        mint = await client.post(
+            "/api/v1/admin/popi/receipts",
+            headers=ADMIN_HEADERS,
+            json={
+                "track": "agent",
+                "miner_coldkey": "ck_winner",
+                "miner_hotkey": "hk_winner",
+                "submission_id": "sub-winner-1",
+                "source_sha256": SHA_B,
+                "feature_slug": "temporal-graph-recall",
+                "feature_title": "Temporal Graph Recall",
+                "feature_summary": (
+                    "Time-aware episodic graph indexing for multi-hop recall."
+                ),
+                "impact_tier": "T2",
+                "blog_post_url": "https://heyditto.ai/blog/temporal-graph-recall",
+                "private_merge_attestation_sha": ATT_B,
+                "council_verdict": {
+                    "consensus": "unanimous_accept",
+                    "votes": [
+                        _make_vote("gemini", "accept", "T2").model_dump(),
+                        _make_vote("openai", "accept", "T2").model_dump(),
+                    ],
+                },
+                "actor": "peyton@heyditto.ai",
+                "confirmation": "MINT POPI RECEIPT temporal-graph-recall",
+            },
+        )
+        assert mint.status_code == 201
+        receipt_id = mint.json()["receipt_id"]
+        assert mint.json()["tier_credit"] == 3.0
+
+        # 7. Verify public endpoints expose catalog, leaderboard, and rejections
+        pub_caps = await client.get("/api/v1/public/popi/capabilities")
+        assert pub_caps.status_code == 200
+        assert pub_caps.json()["count"] == 1
+        assert pub_caps.json()["items"][0]["slug"] == "temporal-graph-recall"
+
+        pub_lb = await client.get("/api/v1/public/popi/leaderboard")
+        assert pub_lb.status_code == 200
+        lb_data = pub_lb.json()
+        assert lb_data["mode"] == "shadow"
+        assert lb_data["total_active_receipts"] == 1
+        hotkeys = {e["miner_hotkey"]: e["total_weight"] for e in lb_data["entries"]}
+        # Agent PoPI (7200) + Gate Slice (1200) active => 7200/8400 and 1200/8400
+        assert hotkeys["hk_winner"] == pytest.approx(7200 / 8400)
+        assert hotkeys["hk_m1"] == pytest.approx(1200 / 8400)
+
+        pub_ev = await client.get("/api/v1/public/popi/evaluations/sub-already-shipped")
+        assert pub_ev.status_code == 200
+        assert (
+            pub_ev.json()["items"][0]["rejection_code"] == "ALREADY_SHIPPED_IN_PRODUCT"
+        )
+
+        # 8. Weight envelope is populated now
+        async with session_maker() as s:
+            env = await popi_lane.build_weight_envelope(s)
+            assert env is not None
+            assert env.mode == "shadow"
+            assert env.disable_continual_retests is True
+            assert env.weights["hk_winner"] == pytest.approx(7200 / 8400)
+
+        # 9. Revoke receipt zeroes its weight
+        rev = await client.post(
+            f"/api/v1/admin/popi/receipts/{receipt_id}/revoke",
+            headers=ADMIN_HEADERS,
+            json={
+                "reason": "Reverted due to regression in prod",
+                "actor": "peyton@heyditto.ai",
+                "confirmation": f"REVOKE POPI RECEIPT {receipt_id}",
+            },
+        )
+        assert rev.status_code == 200
+        assert rev.json()["current_taper"] == 0.0
+        assert rev.json()["revoked_at"] is not None

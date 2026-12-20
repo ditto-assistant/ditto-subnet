@@ -4182,6 +4182,112 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/popi/capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Popi Capabilities */
+        get: operations["list_popi_capabilities_api_v1_admin_popi_capabilities_get"];
+        put?: never;
+        /** Upsert Popi Capability */
+        post: operations["upsert_popi_capability_api_v1_admin_popi_capabilities_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/evaluations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Popi Evaluations */
+        get: operations["list_popi_evaluations_api_v1_admin_popi_evaluations_get"];
+        put?: never;
+        /** Record Popi Evaluation */
+        post: operations["record_popi_evaluation_api_v1_admin_popi_evaluations_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/receipts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Popi Receipts */
+        get: operations["list_popi_receipts_api_v1_admin_popi_receipts_get"];
+        put?: never;
+        /** Mint Popi Receipt */
+        post: operations["mint_popi_receipt_api_v1_admin_popi_receipts_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/receipts/{receipt_id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Revoke Popi Receipt */
+        post: operations["revoke_popi_receipt_api_v1_admin_popi_receipts__receipt_id__revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Popi Settings */
+        get: operations["get_popi_settings_api_v1_admin_popi_settings_get"];
+        /** Put Popi Settings */
+        put: operations["put_popi_settings_api_v1_admin_popi_settings_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Popi Status */
+        get: operations["get_popi_status_api_v1_admin_popi_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/provider-outages": {
         parameters: {
             query?: never;
@@ -10181,6 +10287,74 @@ export interface paths {
          * @description Atomic dashboard snapshot for submission pipeline and validator fleet health.
          */
         get: operations["operations_api_v1_public_operations_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/popi/capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Public Popi Capabilities */
+        get: operations["public_popi_capabilities_api_v1_public_popi_capabilities_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/popi/evaluations/{submission_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Public Popi Submission Evaluations */
+        get: operations["public_popi_submission_evaluations_api_v1_public_popi_evaluations__submission_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/popi/leaderboard": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Public Popi Leaderboard */
+        get: operations["public_popi_leaderboard_api_v1_public_popi_leaderboard_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/popi/receipts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Public Popi Receipts */
+        get: operations["public_popi_receipts_api_v1_public_popi_receipts_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -36420,6 +36594,8 @@ export interface components {
              * @description Head block the pin's epoch schedule was read at.
              */
             pinned_block?: number | null;
+            /** @description SN118 Proof of Product Improvement (PoPI / PoBI) weight envelope and Phase-1 cost-cut toggles. Omitted while mode is off and no cost-cut toggle is active so the legacy ledger wire stays byte-identical on deploy. */
+            popi_weight_envelope?: components["schemas"]["PopiWeightEnvelope"] | null;
             /** @description Protocol 28. The crown incumbent when the operator's terminal-review emission gate withholds its exact artifact: it is deliberately NOT in entries, because it may not be paid, and is served only on an epoch pin whose crown_mode is incumbent, with crown_incumbent_agent_id equal to its agent_id. The fold adds it to the pool as the incumbent, derives champion, tail, tie pooling and the score-ceiling cohort exactly as for any entry, then burns every share it allocated to this entry instead of renormalizing it onto other miners: a held champion keeps the crown and its slot goes unpaid rather than reassigned. Absent on every other ledger, which then folds exactly as protocol 27. */
             provisional_incumbent?: components["schemas"]["LedgerEntry"] | null;
             /**
@@ -40691,6 +40867,668 @@ export interface components {
             status: "active" | "suspended" | "retired";
             /** Window Index */
             window_index: number;
+        };
+        /** PopiCapabilityPage */
+        PopiCapabilityPage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["PopiCapabilityRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /**
+         * PopiCapabilityRow
+         * @description Public Shipped-Capabilities Catalog entry.
+         */
+        PopiCapabilityRow: {
+            /** Blog Post Url */
+            blog_post_url: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /**
+             * Shipped At
+             * Format: date-time
+             */
+            shipped_at: string;
+            /** Slug */
+            slug: string;
+            /** Summary */
+            summary: string;
+            /** Title */
+            title: string;
+            /**
+             * Track
+             * @enum {string}
+             */
+            track: "agent" | "generator";
+        };
+        /** PopiCapabilityUpsertRequest */
+        PopiCapabilityUpsertRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Blog Post Url */
+            blog_post_url: string;
+            /** Shipped At */
+            shipped_at?: string | null;
+            /** Slug */
+            slug: string;
+            /** Summary */
+            summary: string;
+            /** Title */
+            title: string;
+            /**
+             * Track
+             * @enum {string}
+             */
+            track: "agent" | "generator";
+        };
+        /**
+         * PopiCouncilVerdictSummary
+         * @description Sanitized council verdict stored on a PoPI/PoBI receipt.
+         */
+        PopiCouncilVerdictSummary: {
+            /**
+             * Consensus
+             * @enum {string}
+             */
+            consensus: "unanimous_accept" | "tiebreaker_accept" | "human_override";
+            /** Notes */
+            notes?: string | null;
+            /** Votes */
+            votes?: components["schemas"]["PopiCouncilVote"][];
+        };
+        /**
+         * PopiCouncilVote
+         * @description One independent model family's blind rubric evaluation.
+         */
+        PopiCouncilVote: {
+            /** Generalizability */
+            generalizability: number;
+            /** Impact Tier */
+            impact_tier?: ("T1" | "T2" | "T3") | null;
+            /** Model Family */
+            model_family: string;
+            /** Model Id */
+            model_id: string;
+            /** Novelty */
+            novelty: number;
+            /** Product Fit */
+            product_fit: number;
+            /** Rationale */
+            rationale: string;
+            /**
+             * Verdict
+             * @enum {string}
+             */
+            verdict: "accept" | "reject";
+        };
+        /** PopiEvaluationPage */
+        PopiEvaluationPage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["PopiEvaluationRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /**
+         * PopiEvaluationRecordRequest
+         * @description Record a Stage-1 Researchability Gate result, council votes, or rejection.
+         */
+        PopiEvaluationRecordRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Cited Blog Url */
+            cited_blog_url?: string | null;
+            /** Cited Submission Id */
+            cited_submission_id?: string | null;
+            /** Council Votes */
+            council_votes?: components["schemas"]["PopiCouncilVote"][];
+            /** Gate Slice Eligible */
+            gate_slice_eligible?: boolean | null;
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Override Status */
+            override_status?: ("accepted" | "rejected" | "needs_tiebreaker" | "needs_human_review" | "gate_only") | null;
+            /** Override Tier */
+            override_tier?: ("T1" | "T2" | "T3") | null;
+            /** Public Rationale */
+            public_rationale?: string | null;
+            /** Rejection Code */
+            rejection_code?: ("BELOW_RESEARCHABILITY_GATE" | "ALREADY_SHIPPED_IN_PRODUCT" | "OVERFIT_OR_BENCH_SPECIFIC" | "NO_MATERIAL_NOVELTY" | "HARNESS_ONLY_OPTIMIZATION") | null;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Stage1 Gate Passed */
+            stage1_gate_passed: boolean;
+            /** Stage1 Score */
+            stage1_score?: number | null;
+            /** Submission Id */
+            submission_id: string;
+            /**
+             * Track
+             * @enum {string}
+             */
+            track: "agent" | "generator";
+        };
+        /** PopiEvaluationRow */
+        PopiEvaluationRow: {
+            /** Cited Blog Url */
+            cited_blog_url?: string | null;
+            /** Cited Submission Id */
+            cited_submission_id?: string | null;
+            /**
+             * Council Status
+             * @enum {string}
+             */
+            council_status: "accepted" | "rejected" | "needs_tiebreaker" | "needs_human_review" | "gate_only";
+            /** Council Votes */
+            council_votes?: components["schemas"]["PopiCouncilVote"][];
+            /**
+             * Evaluated At
+             * Format: date-time
+             */
+            evaluated_at: string;
+            /**
+             * Evaluation Id
+             * Format: uuid
+             */
+            evaluation_id: string;
+            /** Gate Slice Eligible */
+            gate_slice_eligible: boolean;
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Public Rationale */
+            public_rationale?: string | null;
+            /** Recommended Tier */
+            recommended_tier?: ("T1" | "T2" | "T3") | null;
+            /** Recorded By */
+            recorded_by: string;
+            /** Rejection Code */
+            rejection_code?: ("BELOW_RESEARCHABILITY_GATE" | "ALREADY_SHIPPED_IN_PRODUCT" | "OVERFIT_OR_BENCH_SPECIFIC" | "NO_MATERIAL_NOVELTY" | "HARNESS_ONLY_OPTIMIZATION") | null;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Stage1 Gate Passed */
+            stage1_gate_passed: boolean;
+            /** Stage1 Score */
+            stage1_score?: number | null;
+            /** Submission Id */
+            submission_id: string;
+            /**
+             * Track
+             * @enum {string}
+             */
+            track: "agent" | "generator";
+        };
+        /**
+         * PopiMinerWeightRow
+         * @description Per-miner weight breakdown across the 3 PoPI emission buckets.
+         */
+        PopiMinerWeightRow: {
+            /** Active Agent Receipts */
+            active_agent_receipts: number;
+            /** Active Generator Receipts */
+            active_generator_receipts: number;
+            /** Agent Popi Weight */
+            agent_popi_weight: number;
+            /** Gate Slice Submissions */
+            gate_slice_submissions: number;
+            /** Gate Slice Weight */
+            gate_slice_weight: number;
+            /** Generator Pobi Weight */
+            generator_pobi_weight: number;
+            /** Miner Coldkey */
+            miner_coldkey?: string | null;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Total Weight */
+            total_weight: number;
+        };
+        /**
+         * PopiPublicLeaderboardResponse
+         * @description Public time-tapered PoPI / PoBI lifetime leaderboard.
+         */
+        PopiPublicLeaderboardResponse: {
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
+            /** Bucket Shares Bps */
+            bucket_shares_bps: {
+                [key: string]: number;
+            };
+            /** Entries */
+            entries: components["schemas"]["PopiMinerWeightRow"][];
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
+            /**
+             * Taper Curve
+             * @enum {string}
+             */
+            taper_curve: "power_law" | "exponential";
+            /** Taper Half Life Days */
+            taper_half_life_days: number;
+            /** Taper Power P */
+            taper_power_p: number;
+            /** Taper Tau Days */
+            taper_tau_days: number;
+            /** Tier Credits */
+            tier_credits: {
+                [key: string]: number;
+            };
+            /** Total Active Receipts */
+            total_active_receipts: number;
+            /** Total Capabilities */
+            total_capabilities: number;
+        };
+        /**
+         * PopiReceiptMintRequest
+         * @description Mint a signed PoPI / PoBI receipt and auto-update the capability catalog.
+         */
+        PopiReceiptMintRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Blog Post Url */
+            blog_post_url: string;
+            /** Confirmation */
+            confirmation: string;
+            council_verdict: components["schemas"]["PopiCouncilVerdictSummary"];
+            /** Feature Slug */
+            feature_slug: string;
+            /** Feature Summary */
+            feature_summary: string;
+            /** Feature Title */
+            feature_title: string;
+            /**
+             * Impact Tier
+             * @enum {string}
+             */
+            impact_tier: "T1" | "T2" | "T3";
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Private Merge Attestation Sha */
+            private_merge_attestation_sha: string;
+            /** Shipped At */
+            shipped_at?: string | null;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Submission Id */
+            submission_id: string;
+            /**
+             * Track
+             * @enum {string}
+             */
+            track: "agent" | "generator";
+        };
+        /** PopiReceiptPage */
+        PopiReceiptPage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["PopiReceiptRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /** PopiReceiptRevokeRequest */
+        PopiReceiptRevokeRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Reason */
+            reason: string;
+        };
+        /**
+         * PopiReceiptRow
+         * @description Verifiable PoPI / PoBI receipt (public proof, opaque private merge hash).
+         */
+        PopiReceiptRow: {
+            /** Blog Post Url */
+            blog_post_url: string;
+            /** Council Verdict Json */
+            council_verdict_json: {
+                [key: string]: unknown;
+            };
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Current Effective Credit */
+            current_effective_credit: number;
+            /** Current Taper */
+            current_taper: number;
+            /** Feature Slug */
+            feature_slug: string;
+            /** Feature Summary */
+            feature_summary: string;
+            /** Feature Title */
+            feature_title: string;
+            /**
+             * Impact Tier
+             * @enum {string}
+             */
+            impact_tier: "T1" | "T2" | "T3";
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Minted By */
+            minted_by: string;
+            /** Private Merge Attestation Sha */
+            private_merge_attestation_sha: string;
+            /**
+             * Receipt Id
+             * Format: uuid
+             */
+            receipt_id: string;
+            /** Revocation Reason */
+            revocation_reason?: string | null;
+            /** Revoked At */
+            revoked_at?: string | null;
+            /**
+             * Shipped At
+             * Format: date-time
+             */
+            shipped_at: string;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Submission Id */
+            submission_id: string;
+            /** Tier Credit */
+            tier_credit: number;
+            /**
+             * Track
+             * @enum {string}
+             */
+            track: "agent" | "generator";
+        };
+        /** PopiSettingsAuditRow */
+        PopiSettingsAuditRow: {
+            /** Actor */
+            actor: string;
+            /** After */
+            after: {
+                [key: string]: unknown;
+            };
+            /** Before */
+            before: {
+                [key: string]: unknown;
+            };
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Id */
+            id: number;
+            /** Reason */
+            reason: string;
+            /** Version */
+            version: number;
+        };
+        /**
+         * PopiSettingsUpdate
+         * @description CAS-guarded operator mutation of PoPI policy settings.
+         */
+        PopiSettingsUpdate: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Version */
+            expected_version: number;
+            /** Reason */
+            reason: string;
+            settings: components["schemas"]["PopiSettingsValues"];
+        };
+        /**
+         * PopiSettingsValues
+         * @description Complete operator-controlled PoPI policy stored in ``popi_settings``.
+         */
+        PopiSettingsValues: {
+            /**
+             * Agent Gate Quality Floor
+             * @default 0.7
+             */
+            agent_gate_quality_floor: number;
+            /**
+             * Agent Popi Share Bps
+             * @default 7200
+             */
+            agent_popi_share_bps: number;
+            /**
+             * Disable Continual Retests
+             * @default false
+             */
+            disable_continual_retests: boolean;
+            /**
+             * Disable Dueling Seasons
+             * @default false
+             */
+            disable_dueling_seasons: boolean;
+            /**
+             * Disable Top5 Confirmations
+             * @default false
+             */
+            disable_top5_confirmations: boolean;
+            /**
+             * Gate Slice Share Bps
+             * @default 1200
+             */
+            gate_slice_share_bps: number;
+            /**
+             * Gate Window Days
+             * @default 14
+             */
+            gate_window_days: number;
+            /**
+             * Generator Gate Discrimination Floor
+             * @default 0.15
+             */
+            generator_gate_discrimination_floor: number;
+            /**
+             * Generator Pobi Share Bps
+             * @default 1600
+             */
+            generator_pobi_share_bps: number;
+            /**
+             * Hybrid Popi Share Bps
+             * @default 5000
+             */
+            hybrid_popi_share_bps: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
+            /**
+             * Single Pass Generator Gate
+             * @default false
+             */
+            single_pass_generator_gate: boolean;
+            /**
+             * Taper Curve
+             * @default power_law
+             * @enum {string}
+             */
+            taper_curve: "power_law" | "exponential";
+            /**
+             * Taper Half Life Days
+             * @default 45
+             */
+            taper_half_life_days: number;
+            /**
+             * Taper Power P
+             * @default 1.5
+             */
+            taper_power_p: number;
+            /**
+             * Taper Tau Days
+             * @default 30
+             */
+            taper_tau_days: number;
+            /** Tier Credits */
+            tier_credits?: {
+                [key: string]: number;
+            };
+        };
+        /**
+         * PopiSettingsView
+         * @description Read view of the current PoPI policy singleton.
+         */
+        PopiSettingsView: {
+            /** Confirmation Hint */
+            confirmation_hint: string;
+            settings: components["schemas"]["PopiSettingsValues"];
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+            /** Version */
+            version: number;
+        };
+        /**
+         * PopiStatusResponse
+         * @description Unified Backroom MCP observability view for the PoPI migration.
+         */
+        PopiStatusResponse: {
+            /** Accepted Unminted Count */
+            accepted_unminted_count: number;
+            /** Active Agent Receipts */
+            active_agent_receipts: number;
+            /** Active Generator Receipts */
+            active_generator_receipts: number;
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
+            /** Capabilities Count */
+            capabilities_count: number;
+            /** Effective Bucket Shares */
+            effective_bucket_shares: {
+                [key: string]: number;
+            };
+            /** Gate Slice Active Submissions */
+            gate_slice_active_submissions: number;
+            /** Pending Human Review Count */
+            pending_human_review_count: number;
+            /** Pending Tiebreaker Count */
+            pending_tiebreaker_count: number;
+            /** Recent Audit */
+            recent_audit: components["schemas"]["PopiSettingsAuditRow"][];
+            /** Revoked Receipts */
+            revoked_receipts: number;
+            settings_view: components["schemas"]["PopiSettingsView"];
+            /** Shadow L1 Distance */
+            shadow_l1_distance: number;
+            /** Shadow Vs Live Diff */
+            shadow_vs_live_diff: components["schemas"]["PopiWeightDiffEntry"][];
+            /** Top Miners */
+            top_miners: components["schemas"]["PopiMinerWeightRow"][];
+        };
+        /**
+         * PopiWeightDiffEntry
+         * @description Per-hotkey comparison between shadow/PoPI weights and live KOTH weights.
+         */
+        PopiWeightDiffEntry: {
+            /** Delta */
+            delta: number;
+            /** Live Weight */
+            live_weight: number;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Popi Weight */
+            popi_weight: number;
+        };
+        /**
+         * PopiWeightEnvelope
+         * @description Compact deterministic PoPI policy + weight vector served on ``LedgerResponse``.
+         *
+         *     Omitted (``None``) when ``mode == "off"`` and all cost-cut toggles are
+         *     ``False`` so the legacy scoring ledger wire is byte-identical on deploy.
+         */
+        PopiWeightEnvelope: {
+            /** As Of */
+            as_of?: string | null;
+            /**
+             * Disable Continual Retests
+             * @default false
+             */
+            disable_continual_retests: boolean;
+            /**
+             * Disable Dueling Seasons
+             * @default false
+             */
+            disable_dueling_seasons: boolean;
+            /**
+             * Disable Top5 Confirmations
+             * @default false
+             */
+            disable_top5_confirmations: boolean;
+            /**
+             * Hybrid Popi Share Bps
+             * @default 5000
+             */
+            hybrid_popi_share_bps: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
+            /**
+             * Settings Version
+             * @default 0
+             */
+            settings_version: number;
+            /**
+             * Single Pass Generator Gate
+             * @default false
+             */
+            single_pass_generator_gate: boolean;
+            /** Weights */
+            weights?: {
+                [key: string]: number;
+            };
         };
         /**
          * PrevGenCarryoverSettings
@@ -66864,6 +67702,355 @@ export interface operations {
             };
         };
     };
+    list_popi_capabilities_api_v1_admin_popi_capabilities_get: {
+        parameters: {
+            query?: {
+                track?: ("agent" | "generator") | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiCapabilityPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upsert_popi_capability_api_v1_admin_popi_capabilities_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiCapabilityUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiCapabilityRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_popi_evaluations_api_v1_admin_popi_evaluations_get: {
+        parameters: {
+            query?: {
+                track?: ("agent" | "generator") | null;
+                council_status?: ("accepted" | "rejected" | "needs_tiebreaker" | "needs_human_review" | "gate_only") | null;
+                submission_id?: string | null;
+                miner_coldkey?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiEvaluationPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_popi_evaluation_api_v1_admin_popi_evaluations_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiEvaluationRecordRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiEvaluationRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_popi_receipts_api_v1_admin_popi_receipts_get: {
+        parameters: {
+            query?: {
+                track?: ("agent" | "generator") | null;
+                miner_coldkey?: string | null;
+                include_revoked?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiReceiptPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    mint_popi_receipt_api_v1_admin_popi_receipts_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiReceiptMintRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiReceiptRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_popi_receipt_api_v1_admin_popi_receipts__receipt_id__revoke_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                receipt_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiReceiptRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiReceiptRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_popi_settings_api_v1_admin_popi_settings_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiSettingsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_popi_settings_api_v1_admin_popi_settings_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiSettingsUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiSettingsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_popi_status_api_v1_admin_popi_status_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_provider_outages_api_v1_admin_provider_outages_get: {
         parameters: {
             query?: {
@@ -78182,6 +79369,138 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PublicOperationsResponse"];
+                };
+            };
+        };
+    };
+    public_popi_capabilities_api_v1_public_popi_capabilities_get: {
+        parameters: {
+            query?: {
+                track?: ("agent" | "generator") | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiCapabilityPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    public_popi_submission_evaluations_api_v1_public_popi_evaluations__submission_id__get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiEvaluationPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    public_popi_leaderboard_api_v1_public_popi_leaderboard_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiPublicLeaderboardResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    public_popi_receipts_api_v1_public_popi_receipts_get: {
+        parameters: {
+            query?: {
+                track?: ("agent" | "generator") | null;
+                miner_coldkey?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiReceiptPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

@@ -177,6 +177,7 @@ from ditto.validator.weights import (
     _entry_has_seeds,
     agents_needing_rescore,
     apply_miner_emission_cap,
+    apply_popi_weight_envelope,
     blend_track_weights,
     cathedral_bundle_refs,
     cathedral_fold_dropped,
@@ -3500,6 +3501,22 @@ class ValidatorWorker:
         miner_weights, paid_fraction = split_unpaid_share(
             blend_track_weights(eligible_vectors, paying_shares_bps)
         )
+        popi_envelope = getattr(ledger, "popi_weight_envelope", None)
+        if popi_envelope is not None:
+            miner_weights, popi_mode, popi_l1 = apply_popi_weight_envelope(
+                miner_weights,
+                popi_envelope,
+                registered_hotkeys=registered_hotkeys,
+            )
+            if popi_mode in ("shadow", "hybrid", "enforce"):
+                logger.info(
+                    "PoPI weight envelope active (mode=%s l1_vs_legacy=%.4f miners=%d)",
+                    popi_mode,
+                    popi_l1,
+                    len(miner_weights),
+                )
+            if popi_mode == "enforce":
+                paid_fraction = 1.0
         if paid_fraction < 1.0:
             # The map names every unattested ledger entry past grace, paid or
             # not; only those among the fold's recipients burn anything.

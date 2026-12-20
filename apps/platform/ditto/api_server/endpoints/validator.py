@@ -1954,6 +1954,11 @@ async def _activate_dueling_rotation_retest(
         skip_agent_ids=skip_agent_ids,
     ):
         return None
+    from ditto.api_server import popi as popi_lane
+
+    popi_settings, _ = await popi_lane.load_settings(session)
+    if popi_settings.disable_dueling_seasons:
+        return None
     protocol = heartbeat.protocol_version if heartbeat is not None else None
     if (
         season_seeds
@@ -6427,6 +6432,20 @@ async def request_top5_confirmation_job(
                         "is deferred"
                     ),
                 )
+        from ditto.api_server import popi as popi_lane
+
+        popi_settings, _ = await popi_lane.load_settings(session)
+        if (
+            popi_settings.disable_continual_retests
+            or popi_settings.disable_top5_confirmations
+        ) and live_retest is None:
+            logger.info(
+                "declined continual retest reason=popi_cost_cut validator=%s member=%s",
+                payload.validator_hotkey,
+                payload.member_agent_id,
+            )
+            note_decline_reason("popi_cost_cut")
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
         heartbeat = await session.get(ValidatorHeartbeat, payload.validator_hotkey)
         if heartbeat is None or heartbeat.protocol_version < 13:
             raise HTTPException(

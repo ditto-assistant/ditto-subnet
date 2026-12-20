@@ -5283,6 +5283,65 @@
         ],
         "type": "object"
       },
+      "PopiWeightEnvelope": {
+        "properties": {
+          "as_of": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "disable_continual_retests": {
+            "default": false,
+            "type": "boolean"
+          },
+          "disable_dueling_seasons": {
+            "default": false,
+            "type": "boolean"
+          },
+          "disable_top5_confirmations": {
+            "default": false,
+            "type": "boolean"
+          },
+          "hybrid_popi_share_bps": {
+            "default": 5000,
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "default": "off",
+            "enum": [
+              "off",
+              "shadow",
+              "hybrid",
+              "enforce"
+            ],
+            "type": "string"
+          },
+          "settings_version": {
+            "default": 0,
+            "type": "integer"
+          },
+          "single_pass_generator_gate": {
+            "default": false,
+            "type": "boolean"
+          },
+          "weights": {
+            "additionalProperties": {
+              "type": "number"
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
       "TreasuryBucketAllocation": {
         "properties": {
           "allocation_bps": {
@@ -6736,6 +6795,17 @@
           {
             "minimum": 0,
             "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "popi_weight_envelope": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/PopiWeightEnvelope"
           },
           {
             "type": "null"
