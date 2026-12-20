@@ -131,7 +131,6 @@ export const WRITE_TOOL_NAMES = new Set([
   'queue_validator_score_retests',
   'refresh_benchmark_contract',
   'rebuild_screened_image',
-  'migrate_zero_score_benchmark_contract',
   'qualify_scored_benchmark_rollout',
   'expand_benchmark_rollout_cohort',
   'admit_stranded_submission',
@@ -144,7 +143,6 @@ export const WRITE_TOOL_NAMES = new Set([
   'set_queue_policy_settings',
   'apply_screener_review_settings',
   'rotate_screener_policy_manifest',
-  'restore_scored_screening_snapshot',
   'set_validator_slot_settings',
   'set_validator_issuance_pause',
   'set_scoring_lease_settings',
@@ -219,7 +217,6 @@ export const TOOL_SCOPE_REQUIREMENTS = new Map<string, string>([
   // A frontier audit serves sampled cases, gold answers and the user's
   // visible memory from a scored round's private dataset.
   ['get_generator_frontier_audit', BACKROOM_ARTIFACT_SCOPE],
-  ['get_v13_official_control_artifact', BACKROOM_ARTIFACT_SCOPE],
   ['get_screening_failure_diagnostic', BACKROOM_ARTIFACT_SCOPE],
   ['get_screening_verification_readiness', BACKROOM_ARTIFACT_SCOPE],
   ['download_runtime_profile', BACKROOM_ARTIFACT_SCOPE],
