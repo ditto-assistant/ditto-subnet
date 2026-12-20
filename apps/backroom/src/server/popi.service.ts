@@ -1,0 +1,81 @@
+import {
+  listPopiCapabilitiesInputSchema,
+  listPopiReceiptsInputSchema,
+  mintPopiReceiptInputSchema,
+  popiCapabilityPageSchema,
+  popiEvaluationRowSchema,
+  popiReceiptPageSchema,
+  popiReceiptRowSchema,
+  popiSettingsViewSchema,
+  popiStatusResponseSchema,
+  recordPopiEvaluationInputSchema,
+  setPopiSettingsInputSchema,
+} from '../lib/popi.schemas'
+import { platformAdminRequest } from './ditto.server'
+
+const BASE = '/api/v1/admin/popi'
+
+export async function fetchPopiStatus() {
+  return popiStatusResponseSchema.parse(await platformAdminRequest(`${BASE}/status`))
+}
+
+export async function listPopiReceipts(rawInput: unknown = {}) {
+  const input = listPopiReceiptsInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    limit: String(input.limit),
+    offset: String(input.offset),
+    include_revoked: String(input.includeRevoked),
+  })
+  if (input.track) params.set('track', input.track)
+  if (input.minerColdkey) params.set('miner_coldkey', input.minerColdkey)
+  return popiReceiptPageSchema.parse(await platformAdminRequest(`${BASE}/receipts?${params}`))
+}
+
+export async function listPopiCapabilities(rawInput: unknown = {}) {
+  const input = listPopiCapabilitiesInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    limit: String(input.limit),
+    offset: String(input.offset),
+  })
+  if (input.track) params.set('track', input.track)
+  return popiCapabilityPageSchema.parse(
+    await platformAdminRequest(`${BASE}/capabilities?${params}`),
+  )
+}
+
+export async function setPopiSettings(rawInput: unknown, actor: string) {
+  const input = setPopiSettingsInputSchema.parse(rawInput)
+  const current = popiSettingsViewSchema.parse(await platformAdminRequest(`${BASE}/settings`))
+  const payload = await platformAdminRequest(`${BASE}/settings`, {
+    method: 'PUT',
+    actor,
+    body: {
+      expected_version: input.expectedVersion,
+      settings: { ...current.settings, ...input.settings },
+      reason: input.reason,
+      actor,
+      confirmation: input.confirmation,
+    },
+  })
+  return popiSettingsViewSchema.parse(payload)
+}
+
+export async function recordPopiEvaluation(rawInput: unknown, actor: string) {
+  const input = recordPopiEvaluationInputSchema.parse(rawInput)
+  const payload = await platformAdminRequest(`${BASE}/evaluations`, {
+    method: 'POST',
+    actor,
+    body: { ...input, actor },
+  })
+  return popiEvaluationRowSchema.parse(payload)
+}
+
+export async function mintPopiReceipt(rawInput: unknown, actor: string) {
+  const input = mintPopiReceiptInputSchema.parse(rawInput)
+  const payload = await platformAdminRequest(`${BASE}/receipts`, {
+    method: 'POST',
+    actor,
+    body: { ...input, actor },
+  })
+  return popiReceiptRowSchema.parse(payload)
+}

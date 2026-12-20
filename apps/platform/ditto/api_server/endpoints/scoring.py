@@ -53,6 +53,7 @@ from ditto.api_models.emission_eligibility import AgentEmissionEligibility
 from ditto.api_models.generator_ledger import GeneratorLedgerResponse
 from ditto.api_models.model_context import ModelContextLedgerResponse
 from ditto.api_models.model_training import ModelTrainingLedgerResponse
+from ditto.api_models.popi import PopiWeightEnvelope
 from ditto.api_models.router_ledger import RouterLedgerResponse
 from ditto.api_models.track_share_settings import (
     TRACK_SHARES_PROTOCOL,
@@ -65,6 +66,7 @@ from ditto.api_models.validator import (
     V9BaseEvidence,
     V9ConfirmationReceipt,
 )
+from ditto.api_server import popi as popi_lane
 from ditto.api_server.cathedral_eval import ledger_bundle_refs
 from ditto.api_server.clean_board import unpaid_fractions as clean_board_fractions
 from ditto.api_server.config import EfficiencyBonusConfig
@@ -308,6 +310,7 @@ class _LedgerSnapshot:
     """Whether the fleet may defend the crown from a served incumbent. Only the
     epoch pin carries the incumbent itself; a live read never does."""
     owner_roots: dict[UUID, str | None] | None = None
+    popi_weight_envelope: PopiWeightEnvelope | None = None
     """Internal owner family per entry, for carrying the crown across pins.
     Never serialized onto any wire."""
     withheld_entries: list[LedgerEntry] | None = None
@@ -745,6 +748,7 @@ def _fresh_response_from_snapshot(snapshot: _LedgerSnapshot) -> LedgerResponse:
         # is visible, but never an incumbent: only a pin has a previous epoch.
         crown_mode=None,
         confirmation_seed_anchors=list(snapshot.confirmation_seed_anchors),
+        popi_weight_envelope=snapshot.popi_weight_envelope,
     )
 
 
@@ -1481,6 +1485,7 @@ async def materialize_ledger_snapshot(
             efficiency_projection=efficiency_projection,
             duel_active=duel_active,
         )
+    popi_envelope = await popi_lane.build_weight_envelope(session, as_of=generated_at)
     return _LedgerSnapshot(
         efficiency_context=(
             efficiency_projection.context if efficiency_projection else None
@@ -1519,6 +1524,7 @@ async def materialize_ledger_snapshot(
         owner_roots={
             r.agent_id: r.emission_owner_root for r in (*rows, *withheld_rows)
         },
+        popi_weight_envelope=popi_envelope,
         withheld_entries=withheld_entries,
         reward_eligibility_records=(
             eligibility.records if eligibility_policy.evaluating else None
@@ -2298,4 +2304,5 @@ def _serve_last_known(
         track_shares_bps=dict(snapshot.track_shares_bps or {}),
         # Chain facts pinned once per reign; replaying them cannot go stale.
         confirmation_seed_anchors=list(snapshot.confirmation_seed_anchors),
+        popi_weight_envelope=snapshot.popi_weight_envelope,
     )

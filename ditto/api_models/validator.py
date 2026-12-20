@@ -2237,6 +2237,22 @@ class CrownGateMarker(BaseModel):
 _UUID_KEY: TypeAdapter[UUID] = TypeAdapter(UUID)
 
 
+class PopiWeightEnvelope(BaseModel):
+    """SN118 Proof of Product Improvement (PoPI / PoBI) weight envelope."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    mode: Literal["off", "shadow", "hybrid", "enforce"] = "off"
+    hybrid_popi_share_bps: Annotated[int, Field(ge=0, le=10_000)] = 5000
+    weights: dict[str, float] = Field(default_factory=dict)
+    disable_continual_retests: bool = False
+    disable_dueling_seasons: bool = False
+    disable_top5_confirmations: bool = False
+    single_pass_generator_gate: bool = False
+    settings_version: int = 0
+    as_of: datetime | None = None
+
+
 class LedgerResponse(BaseModel):
     """Returned by ``GET /scoring/scores``.
 
@@ -2468,6 +2484,17 @@ class LedgerResponse(BaseModel):
         default=None,
         description="Immutable ledger snapshot identity for commit provenance.",
     )
+    popi_weight_envelope: Annotated[
+        PopiWeightEnvelope | None,
+        Field(
+            default=None,
+            exclude_if=lambda value: value is None,
+            description=(
+                "SN118 Proof of Product Improvement (PoPI / PoBI) weight "
+                "envelope and Phase-1 cost-cut toggles."
+            ),
+        ),
+    ] = None
     epoch_index: Annotated[
         int | None,
         Field(

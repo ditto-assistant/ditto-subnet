@@ -1052,6 +1052,12 @@ describe('Backroom MCP tools', () => {
         'set_conversation_settings',
         'authorize_conversation_retry',
         'unban_hotkey',
+        'get_popi_status',
+        'list_popi_receipts',
+        'list_popi_capabilities',
+        'set_popi_settings',
+        'record_popi_evaluation',
+        'mint_popi_receipt',
       ].sort(),
     )
     expect(response.tools.map((tool) => tool.name)).not.toContain(
@@ -1318,7 +1324,11 @@ describe('Backroom MCP tools', () => {
     // The seven Cathedral eval offload tools (settings get/set, attestations
     // list/get, shadow diffs, verifier fleet, leases; one-line summaries, detail
     // in tool help) add ~5.3 KB: measured 295,287 bytes; keep ~0.7 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(296_000)
+    // The six SN118 PoPI/PoBI migration & observability tools (status, receipts,
+    // capabilities, CAS settings write, evaluation/rejection record, receipt mint;
+    // one-line summaries, detail in tool help) add ~8.8 KB: measured 304,037 bytes;
+    // keep ~1 KB headroom.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(305_000)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener
@@ -1401,7 +1411,9 @@ describe('Backroom MCP tools', () => {
       // taxonomy summary (#3271) bring it to 34,336; keep ~200 chars.
       // The seven one-line Cathedral eval offload summaries add 474 chars:
       // measured 34,810; keep ~200 chars.
-      35_000,
+      // The six one-line PoPI/PoBI summaries add ~340 chars: measured ~35,150;
+      // keep ~350 chars headroom.
+      35_500,
     )
     expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(600)
     expect(

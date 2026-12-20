@@ -1,0 +1,849 @@
+"""Core domain logic for SN118 Proof of Product Improvement (PoPI / PoBI).
+
+Implements:
+1. Sybil-proof time-tapered lifetime weighting (Power-Law Royalty & Exponential
+   Half-Life) summed linearly per miner hotkey across non-revoked receipts.
+2. Three-bucket emission allocation (Agent PoPI, Generator PoBI, Researchability
+   Gate Engagement Slice) with deterministic renormalization across active buckets.
+3. Multi-Model Council consensus resolution (unanimous accept/reject, split-vote
+   tiebreaker escalation, conservative/median tier selection).
+4. CAS-guarded settings updates, receipt minting (+ automatic capability catalog
+   upsert), receipt revocation, evaluation recording, and live-vs-shadow diff.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Final
+from uuid import UUID, uuid4
+
+from fastapi import HTTPException
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ditto.api_models.popi import (
+    DEFAULT_TIER_CREDITS,
+    PopiCapabilityRow,
+    PopiCapabilityUpsertRequest,
+    PopiCouncilStatus,
+    PopiCouncilVote,
+    PopiEvaluationRecordRequest,
+    PopiEvaluationRow,
+    PopiImpactTier,
+    PopiMinerWeightRow,
+    PopiReceiptMintRequest,
+    PopiReceiptRevokeRequest,
+    PopiReceiptRow,
+    PopiSettingsAuditRow,
+    PopiSettingsUpdate,
+    PopiSettingsValues,
+    PopiSettingsView,
+    PopiStatusResponse,
+    PopiWeightDiffEntry,
+    PopiWeightEnvelope,
+    popi_settings_confirmation,
+)
+from ditto.db.models import (
+    PopiCapability,
+    PopiEvaluation,
+    PopiReceipt,
+    PopiSettings,
+    PopiSettingsAudit,
+)
+
+logger = logging.getLogger(__name__)
+
+SETTINGS_ID: Final = 1
+TIER_ORDER: Final[tuple[PopiImpactTier, ...]] = ("T1", "T2", "T3")
+DEFAULT_SETTINGS: Final = PopiSettingsValues()
+
+
+def compute_taper(age_days: float, settings: PopiSettingsValues) -> float:
+    """Compute time-based royalty taper in ``(0, 1]`` for an improvement age.
+
+    Negative ages (clock skew) are clamped to ``0.0`` (full weight ``1.0``).
+    """
+    age = max(0.0, float(age_days))
+    if not math.isfinite(age):
+        return 0.0
+    if settings.taper_curve == "exponential":
+        return float(0.5 ** (age / settings.taper_half_life_days))
+    # Default: Power-Law Royalty: 1 / (1 + age / tau)^p
+    return float(
+        1.0 / ((1.0 + age / settings.taper_tau_days) ** settings.taper_power_p)
+    )
+
+
+def resolve_council_consensus(
+    *,
+    stage1_gate_passed: bool,
+    votes: Sequence[PopiCouncilVote],
+    override_status: PopiCouncilStatus | None = None,
+    override_tier: PopiImpactTier | None = None,
+) -> tuple[PopiCouncilStatus, PopiImpactTier | None]:
+    """Resolve Multi-Model Council consensus from independent blind votes.
+
+    Rules:
+    - Explicit operator override takes precedence when supplied.
+    - Stage-1 gate failure with no votes -> ``rejected``
+      (``BELOW_RESEARCHABILITY_GATE``).
+    - No votes on a gate-passing submission -> ``gate_only``.
+    - 1 vote -> ``needs_tiebreaker`` (requires >= 2 independent model families).
+    - 2+ votes:
+      - Unanimous ``accept`` -> ``accepted`` with conservative/lower-median tier.
+      - Unanimous ``reject`` -> ``rejected``.
+      - Split 2-vote (1 accept, 1 reject) -> ``needs_tiebreaker``.
+      - 3+ votes with strict majority ``accept`` -> ``accepted`` (lower-median of
+        accept votes); strict majority ``reject`` -> ``rejected``;
+        tie -> ``needs_human_review``.
+    """
+    if override_status is not None:
+        return override_status, override_tier
+    if not stage1_gate_passed:
+        return "rejected", None
+    if not votes:
+        return "gate_only", None
+    if len(votes) == 1:
+        return "needs_tiebreaker", None
+
+    accept_votes = [v for v in votes if v.verdict == "accept"]
+    reject_votes = [v for v in votes if v.verdict == "reject"]
+
+    if len(accept_votes) == len(votes):
+        return "accepted", _conservative_tier(accept_votes)
+    if len(reject_votes) == len(votes):
+        return "rejected", None
+    if len(votes) == 2:
+        return "needs_tiebreaker", None
+    if len(accept_votes) > len(reject_votes):
+        return "accepted", _conservative_tier(accept_votes)
+    if len(reject_votes) > len(accept_votes):
+        return "rejected", None
+    return "needs_human_review", None
+
+
+def _conservative_tier(accept_votes: Sequence[PopiCouncilVote]) -> PopiImpactTier:
+    """Return the lower-median (conservative) impact tier across accept votes."""
+    indices = sorted(
+        TIER_ORDER.index(v.impact_tier)
+        for v in accept_votes
+        if v.impact_tier is not None
+    )
+    if not indices:
+        return "T1"
+    # Lower median: for 2 votes picks min; for 3 votes picks middle.
+    mid = (len(indices) - 1) // 2
+    return TIER_ORDER[indices[mid]]
+
+
+@dataclass(frozen=True)
+class PopiWeightComputation:
+    weights: dict[str, float]
+    rows: list[PopiMinerWeightRow]
+    effective_bucket_shares: dict[str, float]
+
+
+def compute_popi_weights(
+    *,
+    receipts: Sequence[PopiReceipt],
+    gate_evaluations: Sequence[PopiEvaluation],
+    settings: PopiSettingsValues,
+    as_of: datetime,
+) -> PopiWeightComputation:
+    """Deterministic, Sybil-proof lifetime PoPI/PoBI + Gate Slice weight fold.
+
+    Each non-revoked receipt contributes ``TierCredit_i * Taper(as_of - shipped_at_i)``
+    linearly to its miner hotkey inside its track bucket (``agent`` or ``generator``).
+    Gate-slice-eligible evaluations inside the rolling ``gate_window_days`` window
+    split the gate engagement bucket equally per qualifying submission.
+
+    Non-empty buckets are renormalized proportionally to their configured bps so
+    the resulting miner weight vector sums to ``1.0`` (or ``{}`` if all three
+    buckets are empty).
+    """
+    now_utc = as_of.astimezone(UTC) if as_of.tzinfo else as_of.replace(tzinfo=UTC)
+    window_start = now_utc - timedelta(days=settings.gate_window_days)
+
+    agent_raw: dict[str, float] = {}
+    gen_raw: dict[str, float] = {}
+    gate_raw: dict[str, float] = {}
+    coldkey_by_hotkey: dict[str, str] = {}
+    agent_counts: dict[str, int] = {}
+    gen_counts: dict[str, int] = {}
+    gate_counts: dict[str, int] = {}
+
+    for receipt in receipts:
+        if receipt.revoked_at is not None:
+            continue
+        shipped = (
+            receipt.shipped_at.astimezone(UTC)
+            if receipt.shipped_at.tzinfo
+            else receipt.shipped_at.replace(tzinfo=UTC)
+        )
+        age_days = max(0.0, (now_utc - shipped).total_seconds() / 86400.0)
+        tier: PopiImpactTier = receipt.impact_tier  # type: ignore[assignment]
+        credit = float(settings.tier_credits.get(tier, DEFAULT_TIER_CREDITS["T1"]))
+        effective = credit * compute_taper(age_days, settings)
+        if effective <= 0.0:
+            continue
+        hk = receipt.miner_hotkey
+        coldkey_by_hotkey.setdefault(hk, receipt.miner_coldkey)
+        if receipt.track == "agent":
+            agent_raw[hk] = agent_raw.get(hk, 0.0) + effective
+            agent_counts[hk] = agent_counts.get(hk, 0) + 1
+        elif receipt.track == "generator":
+            gen_raw[hk] = gen_raw.get(hk, 0.0) + effective
+            gen_counts[hk] = gen_counts.get(hk, 0) + 1
+
+    # Deduplicate gate-eligible evaluations per (track, submission_id) in rolling window
+    seen_gate_subs: set[tuple[str, str]] = set()
+    for ev in gate_evaluations:
+        if not ev.gate_slice_eligible or not ev.stage1_gate_passed:
+            continue
+        if ev.rejection_code in (
+            "BELOW_RESEARCHABILITY_GATE",
+            "OVERFIT_OR_BENCH_SPECIFIC",
+        ):
+            continue
+        ev_time = (
+            ev.evaluated_at.astimezone(UTC)
+            if ev.evaluated_at.tzinfo
+            else ev.evaluated_at.replace(tzinfo=UTC)
+        )
+        if ev_time < window_start:
+            continue
+        key = (ev.track, ev.submission_id)
+        if key in seen_gate_subs:
+            continue
+        seen_gate_subs.add(key)
+        hk = ev.miner_hotkey
+        coldkey_by_hotkey.setdefault(hk, ev.miner_coldkey)
+        gate_raw[hk] = gate_raw.get(hk, 0.0) + 1.0
+        gate_counts[hk] = gate_counts.get(hk, 0) + 1
+
+    agent_total = sum(agent_raw.values())
+    gen_total = sum(gen_raw.values())
+    gate_total = sum(gate_raw.values())
+
+    active_bps = (
+        (settings.agent_popi_share_bps if agent_total > 0.0 else 0)
+        + (settings.generator_pobi_share_bps if gen_total > 0.0 else 0)
+        + (settings.gate_slice_share_bps if gate_total > 0.0 else 0)
+    )
+    if active_bps <= 0:
+        return PopiWeightComputation(
+            weights={},
+            rows=[],
+            effective_bucket_shares={
+                "agent_popi": 0.0,
+                "generator_pobi": 0.0,
+                "gate_slice": 0.0,
+            },
+        )
+
+    agent_share = (
+        settings.agent_popi_share_bps / active_bps if agent_total > 0.0 else 0.0
+    )
+    gen_share = (
+        settings.generator_pobi_share_bps / active_bps if gen_total > 0.0 else 0.0
+    )
+    gate_share = settings.gate_slice_share_bps / active_bps if gate_total > 0.0 else 0.0
+
+    all_hotkeys = sorted(set(agent_raw) | set(gen_raw) | set(gate_raw))
+    weights: dict[str, float] = {}
+    rows: list[PopiMinerWeightRow] = []
+
+    for hk in all_hotkeys:
+        a_w = (
+            (agent_raw.get(hk, 0.0) / agent_total) * agent_share
+            if agent_total > 0.0
+            else 0.0
+        )
+        g_w = (gen_raw.get(hk, 0.0) / gen_total) * gen_share if gen_total > 0.0 else 0.0
+        s_w = (
+            (gate_raw.get(hk, 0.0) / gate_total) * gate_share
+            if gate_total > 0.0
+            else 0.0
+        )
+        total_w = a_w + g_w + s_w
+        if total_w <= 0.0:
+            continue
+        weights[hk] = total_w
+        rows.append(
+            PopiMinerWeightRow(
+                miner_hotkey=hk,
+                miner_coldkey=coldkey_by_hotkey.get(hk),
+                agent_popi_weight=a_w,
+                generator_pobi_weight=g_w,
+                gate_slice_weight=s_w,
+                total_weight=total_w,
+                active_agent_receipts=agent_counts.get(hk, 0),
+                active_generator_receipts=gen_counts.get(hk, 0),
+                gate_slice_submissions=gate_counts.get(hk, 0),
+            )
+        )
+
+    rows.sort(key=lambda r: (-r.total_weight, r.miner_hotkey))
+    return PopiWeightComputation(
+        weights=weights,
+        rows=rows,
+        effective_bucket_shares={
+            "agent_popi": agent_share,
+            "generator_pobi": gen_share,
+            "gate_slice": gate_share,
+        },
+    )
+
+
+def compute_shadow_diff(
+    popi_weights: Mapping[str, float],
+    live_weights: Mapping[str, float],
+    *,
+    limit: int = 20,
+) -> tuple[list[PopiWeightDiffEntry], float]:
+    """Compare PoPI weights against live KOTH weights (L1 distance + top movers)."""
+    keys = sorted(set(popi_weights) | set(live_weights))
+    entries: list[PopiWeightDiffEntry] = []
+    l1 = 0.0
+    for hk in keys:
+        pw = float(popi_weights.get(hk, 0.0))
+        lw = float(live_weights.get(hk, 0.0))
+        delta = pw - lw
+        l1 += abs(delta)
+        entries.append(
+            PopiWeightDiffEntry(
+                miner_hotkey=hk,
+                popi_weight=pw,
+                live_weight=lw,
+                delta=delta,
+            )
+        )
+    entries.sort(key=lambda e: (-abs(e.delta), e.miner_hotkey))
+    return entries[:limit], l1
+
+
+def _row_to_settings_values(row: PopiSettings | None) -> PopiSettingsValues:
+    if row is None:
+        return DEFAULT_SETTINGS
+    return PopiSettingsValues(
+        mode=row.mode,  # type: ignore[arg-type]
+        hybrid_popi_share_bps=row.hybrid_popi_share_bps,
+        agent_popi_share_bps=row.agent_popi_share_bps,
+        generator_pobi_share_bps=row.generator_pobi_share_bps,
+        gate_slice_share_bps=row.gate_slice_share_bps,
+        taper_curve=row.taper_curve,  # type: ignore[arg-type]
+        taper_tau_days=row.taper_tau_days,
+        taper_power_p=row.taper_power_p,
+        taper_half_life_days=row.taper_half_life_days,
+        tier_credits=row.tier_credits_json or dict(DEFAULT_TIER_CREDITS),  # type: ignore[arg-type]
+        gate_window_days=row.gate_window_days,
+        agent_gate_quality_floor=row.agent_gate_quality_floor,
+        generator_gate_discrimination_floor=row.generator_gate_discrimination_floor,
+        disable_continual_retests=row.disable_continual_retests,
+        disable_dueling_seasons=row.disable_dueling_seasons,
+        disable_top5_confirmations=row.disable_top5_confirmations,
+        single_pass_generator_gate=row.single_pass_generator_gate,
+    )
+
+
+def settings_view(
+    values: PopiSettingsValues, row: PopiSettings | None
+) -> PopiSettingsView:
+    return PopiSettingsView(
+        version=row.version if row is not None else 0,
+        settings=values,
+        updated_by=row.updated_by if row is not None else None,
+        updated_at=row.updated_at if row is not None else None,
+        confirmation_hint=popi_settings_confirmation(values.mode),
+    )
+
+
+async def load_settings(
+    session: AsyncSession,
+) -> tuple[PopiSettingsValues, PopiSettings | None]:
+    row = await session.get(PopiSettings, SETTINGS_ID)
+    return _row_to_settings_values(row), row
+
+
+async def apply_settings(
+    session: AsyncSession,
+    payload: PopiSettingsUpdate,
+    *,
+    now: datetime | None = None,
+) -> PopiSettingsView:
+    """CAS-guarded update to ``popi_settings`` with explicit confirmation and audit."""
+    expected_phrase = popi_settings_confirmation(payload.settings.mode)
+    if payload.confirmation != expected_phrase:
+        raise HTTPException(
+            status_code=400,
+            detail=f"confirmation must match exact phrase: {expected_phrase!r}",
+        )
+    ts = now or datetime.now(UTC)
+    row = await session.get(PopiSettings, SETTINGS_ID, with_for_update=True)
+    if row is None:
+        row = PopiSettings(id=SETTINGS_ID, version=0)
+        session.add(row)
+        await session.flush()
+
+    if row.version != payload.expected_version:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"stale popi_settings version: expected {payload.expected_version}, "
+                f"current is {row.version}"
+            ),
+        )
+
+    before_dict = _row_to_settings_values(row).model_dump(mode="json")
+    s = payload.settings
+    row.mode = s.mode
+    row.hybrid_popi_share_bps = s.hybrid_popi_share_bps
+    row.agent_popi_share_bps = s.agent_popi_share_bps
+    row.generator_pobi_share_bps = s.generator_pobi_share_bps
+    row.gate_slice_share_bps = s.gate_slice_share_bps
+    row.taper_curve = s.taper_curve
+    row.taper_tau_days = s.taper_tau_days
+    row.taper_power_p = s.taper_power_p
+    row.taper_half_life_days = s.taper_half_life_days
+    row.tier_credits_json = dict(s.tier_credits)
+    row.gate_window_days = s.gate_window_days
+    row.agent_gate_quality_floor = s.agent_gate_quality_floor
+    row.generator_gate_discrimination_floor = s.generator_gate_discrimination_floor
+    row.disable_continual_retests = s.disable_continual_retests
+    row.disable_dueling_seasons = s.disable_dueling_seasons
+    row.disable_top5_confirmations = s.disable_top5_confirmations
+    row.single_pass_generator_gate = s.single_pass_generator_gate
+    row.version = row.version + 1
+    row.updated_by = payload.actor
+    row.updated_at = ts
+
+    after_dict = s.model_dump(mode="json")
+    session.add(
+        PopiSettingsAudit(
+            version=row.version,
+            actor=payload.actor,
+            reason=payload.reason,
+            before=before_dict,
+            after=after_dict,
+            created_at=ts,
+        )
+    )
+    await session.flush()
+    return settings_view(s, row)
+
+
+def receipt_to_row(
+    receipt: PopiReceipt,
+    *,
+    settings: PopiSettingsValues,
+    as_of: datetime,
+) -> PopiReceiptRow:
+    now_utc = as_of.astimezone(UTC) if as_of.tzinfo else as_of.replace(tzinfo=UTC)
+    shipped = (
+        receipt.shipped_at.astimezone(UTC)
+        if receipt.shipped_at.tzinfo
+        else receipt.shipped_at.replace(tzinfo=UTC)
+    )
+    age_days = max(0.0, (now_utc - shipped).total_seconds() / 86400.0)
+    tier: PopiImpactTier = receipt.impact_tier  # type: ignore[assignment]
+    credit = float(settings.tier_credits.get(tier, DEFAULT_TIER_CREDITS["T1"]))
+    taper = 0.0 if receipt.revoked_at is not None else compute_taper(age_days, settings)
+    return PopiReceiptRow(
+        receipt_id=receipt.receipt_id,
+        track=receipt.track,  # type: ignore[arg-type]
+        miner_coldkey=receipt.miner_coldkey,
+        miner_hotkey=receipt.miner_hotkey,
+        submission_id=receipt.submission_id,
+        source_sha256=receipt.source_sha256,
+        feature_slug=receipt.feature_slug,
+        feature_title=receipt.feature_title,
+        feature_summary=receipt.feature_summary,
+        impact_tier=tier,
+        tier_credit=credit,
+        current_taper=taper,
+        current_effective_credit=credit * taper,
+        blog_post_url=receipt.blog_post_url,
+        private_merge_attestation_sha=receipt.private_merge_attestation_sha,
+        council_verdict_json=dict(receipt.council_verdict_json or {}),
+        shipped_at=receipt.shipped_at,
+        revoked_at=receipt.revoked_at,
+        revocation_reason=receipt.revocation_reason,
+        minted_by=receipt.minted_by,
+        created_at=receipt.created_at,
+    )
+
+
+def evaluation_to_row(ev: PopiEvaluation) -> PopiEvaluationRow:
+    votes = [PopiCouncilVote.model_validate(v) for v in (ev.council_votes_json or [])]
+    return PopiEvaluationRow(
+        evaluation_id=ev.evaluation_id,
+        track=ev.track,  # type: ignore[arg-type]
+        submission_id=ev.submission_id,
+        miner_coldkey=ev.miner_coldkey,
+        miner_hotkey=ev.miner_hotkey,
+        source_sha256=ev.source_sha256,
+        stage1_gate_passed=ev.stage1_gate_passed,
+        stage1_score=ev.stage1_score,
+        council_status=ev.council_status,  # type: ignore[arg-type]
+        recommended_tier=ev.recommended_tier,  # type: ignore[arg-type]
+        council_votes=votes,
+        rejection_code=ev.rejection_code,  # type: ignore[arg-type]
+        public_rationale=ev.public_rationale,
+        cited_blog_url=ev.cited_blog_url,
+        cited_submission_id=ev.cited_submission_id,
+        gate_slice_eligible=ev.gate_slice_eligible,
+        recorded_by=ev.recorded_by,
+        evaluated_at=ev.evaluated_at,
+    )
+
+
+def capability_to_row(cap: PopiCapability) -> PopiCapabilityRow:
+    return PopiCapabilityRow(
+        slug=cap.slug,
+        title=cap.title,
+        summary=cap.summary,
+        blog_post_url=cap.blog_post_url,
+        track=cap.track,  # type: ignore[arg-type]
+        shipped_at=cap.shipped_at,
+        created_by=cap.created_by,
+        created_at=cap.created_at,
+    )
+
+
+async def upsert_capability(
+    session: AsyncSession,
+    payload: PopiCapabilityUpsertRequest,
+    *,
+    now: datetime | None = None,
+) -> PopiCapabilityRow:
+    ts = now or datetime.now(UTC)
+    existing = await session.get(PopiCapability, payload.slug)
+    if existing is None:
+        cap = PopiCapability(
+            slug=payload.slug,
+            title=payload.title,
+            summary=payload.summary,
+            blog_post_url=payload.blog_post_url,
+            track=payload.track,
+            shipped_at=payload.shipped_at or ts,
+            created_by=payload.actor,
+            created_at=ts,
+        )
+        session.add(cap)
+    else:
+        existing.title = payload.title
+        existing.summary = payload.summary
+        existing.blog_post_url = payload.blog_post_url
+        existing.track = payload.track
+        if payload.shipped_at is not None:
+            existing.shipped_at = payload.shipped_at
+        cap = existing
+    await session.flush()
+    return capability_to_row(cap)
+
+
+async def mint_receipt(
+    session: AsyncSession,
+    payload: PopiReceiptMintRequest,
+    *,
+    now: datetime | None = None,
+) -> PopiReceiptRow:
+    """Mint a PoPI / PoBI receipt and automatically upsert ``popi_capabilities``."""
+    expected_phrase = f"MINT POPI RECEIPT {payload.feature_slug}"
+    if payload.confirmation != expected_phrase:
+        raise HTTPException(
+            status_code=400,
+            detail=f"confirmation must match exact phrase: {expected_phrase!r}",
+        )
+    ts = now or datetime.now(UTC)
+    shipped_at = payload.shipped_at or ts
+    receipt = PopiReceipt(
+        receipt_id=uuid4(),
+        track=payload.track,
+        miner_coldkey=payload.miner_coldkey,
+        miner_hotkey=payload.miner_hotkey,
+        submission_id=payload.submission_id,
+        source_sha256=payload.source_sha256,
+        feature_slug=payload.feature_slug,
+        feature_title=payload.feature_title,
+        feature_summary=payload.feature_summary,
+        impact_tier=payload.impact_tier,
+        blog_post_url=payload.blog_post_url,
+        private_merge_attestation_sha=payload.private_merge_attestation_sha,
+        council_verdict_json=payload.council_verdict.model_dump(mode="json"),
+        shipped_at=shipped_at,
+        minted_by=payload.actor,
+        created_at=ts,
+    )
+    session.add(receipt)
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"a receipt for track={payload.track!r} "
+                f"submission_id={payload.submission_id!r} "
+                f"feature_slug={payload.feature_slug!r} already exists"
+            ),
+        ) from exc
+
+    # Auto-update Public Shipped-Capabilities Catalog so miners & council know
+    # what is already live in HeyDitto / DittoBench.
+    await upsert_capability(
+        session,
+        PopiCapabilityUpsertRequest(
+            slug=payload.feature_slug,
+            title=payload.feature_title,
+            summary=payload.feature_summary,
+            blog_post_url=payload.blog_post_url,
+            track=payload.track,
+            shipped_at=shipped_at,
+            actor=payload.actor,
+        ),
+        now=ts,
+    )
+
+    values, _ = await load_settings(session)
+    return receipt_to_row(receipt, settings=values, as_of=ts)
+
+
+async def revoke_receipt(
+    session: AsyncSession,
+    receipt_id: UUID,
+    payload: PopiReceiptRevokeRequest,
+    *,
+    now: datetime | None = None,
+) -> PopiReceiptRow:
+    expected_phrase = f"REVOKE POPI RECEIPT {receipt_id}"
+    if payload.confirmation != expected_phrase:
+        raise HTTPException(
+            status_code=400,
+            detail=f"confirmation must match exact phrase: {expected_phrase!r}",
+        )
+    receipt = await session.get(PopiReceipt, receipt_id, with_for_update=True)
+    if receipt is None:
+        raise HTTPException(status_code=404, detail="PoPI receipt not found")
+    if receipt.revoked_at is not None:
+        raise HTTPException(status_code=409, detail="PoPI receipt is already revoked")
+    ts = now or datetime.now(UTC)
+    receipt.revoked_at = ts
+    receipt.revocation_reason = payload.reason
+    await session.flush()
+    values, _ = await load_settings(session)
+    return receipt_to_row(receipt, settings=values, as_of=ts)
+
+
+async def record_evaluation(
+    session: AsyncSession,
+    payload: PopiEvaluationRecordRequest,
+    *,
+    now: datetime | None = None,
+) -> PopiEvaluationRow:
+    ts = now or datetime.now(UTC)
+    status, tier = resolve_council_consensus(
+        stage1_gate_passed=payload.stage1_gate_passed,
+        votes=payload.council_votes,
+        override_status=payload.override_status,
+        override_tier=payload.override_tier,
+    )
+    rejection_code = payload.rejection_code
+    if not payload.stage1_gate_passed and rejection_code is None:
+        rejection_code = "BELOW_RESEARCHABILITY_GATE"
+
+    if payload.gate_slice_eligible is not None:
+        gate_eligible = payload.gate_slice_eligible
+    else:
+        gate_eligible = payload.stage1_gate_passed and rejection_code not in (
+            "BELOW_RESEARCHABILITY_GATE",
+            "OVERFIT_OR_BENCH_SPECIFIC",
+        )
+
+    ev = PopiEvaluation(
+        evaluation_id=uuid4(),
+        track=payload.track,
+        submission_id=payload.submission_id,
+        miner_coldkey=payload.miner_coldkey,
+        miner_hotkey=payload.miner_hotkey,
+        source_sha256=payload.source_sha256,
+        stage1_gate_passed=payload.stage1_gate_passed,
+        stage1_score=payload.stage1_score,
+        council_status=status,
+        recommended_tier=tier,
+        council_votes_json=[v.model_dump(mode="json") for v in payload.council_votes],
+        rejection_code=rejection_code,
+        public_rationale=payload.public_rationale,
+        cited_blog_url=payload.cited_blog_url,
+        cited_submission_id=payload.cited_submission_id,
+        gate_slice_eligible=gate_eligible,
+        recorded_by=payload.actor,
+        evaluated_at=ts,
+    )
+    session.add(ev)
+    await session.flush()
+    return evaluation_to_row(ev)
+
+
+async def build_weight_envelope(
+    session: AsyncSession,
+    *,
+    as_of: datetime | None = None,
+) -> PopiWeightEnvelope | None:
+    """Build the ``LedgerResponse.popi_weight_envelope`` field.
+
+    Returns ``None`` when ``mode == "off"`` and all cost-cut toggles are
+    ``False`` so the legacy scoring ledger wire is byte-identical on deploy.
+    """
+    values, row = await load_settings(session)
+    any_cost_cut = (
+        values.disable_continual_retests
+        or values.disable_dueling_seasons
+        or values.disable_top5_confirmations
+        or values.single_pass_generator_gate
+    )
+    if values.mode == "off" and not any_cost_cut:
+        return None
+
+    ts = as_of or datetime.now(UTC)
+    weights: dict[str, float] = {}
+    if values.mode != "off":
+        receipts = (
+            await session.scalars(
+                select(PopiReceipt).where(PopiReceipt.revoked_at.is_(None))
+            )
+        ).all()
+        window_start = ts - timedelta(days=values.gate_window_days)
+        evals = (
+            await session.scalars(
+                select(PopiEvaluation).where(
+                    PopiEvaluation.gate_slice_eligible.is_(True),
+                    PopiEvaluation.evaluated_at >= window_start,
+                )
+            )
+        ).all()
+        computed = compute_popi_weights(
+            receipts=receipts,
+            gate_evaluations=evals,
+            settings=values,
+            as_of=ts,
+        )
+        weights = computed.weights
+
+    return PopiWeightEnvelope(
+        mode=values.mode,
+        hybrid_popi_share_bps=values.hybrid_popi_share_bps,
+        weights=weights,
+        disable_continual_retests=values.disable_continual_retests,
+        disable_dueling_seasons=values.disable_dueling_seasons,
+        disable_top5_confirmations=values.disable_top5_confirmations,
+        single_pass_generator_gate=values.single_pass_generator_gate,
+        settings_version=row.version if row is not None else 0,
+        as_of=ts,
+    )
+
+
+async def build_status(
+    session: AsyncSession,
+    *,
+    live_weights: Mapping[str, float] | None = None,
+    as_of: datetime | None = None,
+) -> PopiStatusResponse:
+    ts = as_of or datetime.now(UTC)
+    values, row = await load_settings(session)
+    all_receipts = (await session.scalars(select(PopiReceipt))).all()
+    active_receipts = [r for r in all_receipts if r.revoked_at is None]
+    revoked_count = len(all_receipts) - len(active_receipts)
+
+    window_start = ts - timedelta(days=values.gate_window_days)
+    gate_evals = (
+        await session.scalars(
+            select(PopiEvaluation).where(
+                PopiEvaluation.gate_slice_eligible.is_(True),
+                PopiEvaluation.evaluated_at >= window_start,
+            )
+        )
+    ).all()
+
+    computed = compute_popi_weights(
+        receipts=active_receipts,
+        gate_evaluations=gate_evals,
+        settings=values,
+        as_of=ts,
+    )
+
+    cap_count = int(
+        await session.scalar(select(func.count()).select_from(PopiCapability)) or 0
+    )
+    pending_tiebreaker = int(
+        await session.scalar(
+            select(func.count())
+            .select_from(PopiEvaluation)
+            .where(PopiEvaluation.council_status == "needs_tiebreaker")
+        )
+        or 0
+    )
+    pending_human = int(
+        await session.scalar(
+            select(func.count())
+            .select_from(PopiEvaluation)
+            .where(PopiEvaluation.council_status == "needs_human_review")
+        )
+        or 0
+    )
+    accepted_subs = set(
+        (
+            await session.scalars(
+                select(PopiEvaluation.submission_id).where(
+                    PopiEvaluation.council_status == "accepted"
+                )
+            )
+        ).all()
+    )
+    minted_subs = {r.submission_id for r in active_receipts}
+    accepted_unminted = len(accepted_subs - minted_subs)
+
+    audit_rows = (
+        await session.scalars(
+            select(PopiSettingsAudit).order_by(PopiSettingsAudit.id.desc()).limit(10)
+        )
+    ).all()
+
+    diff_entries, l1 = compute_shadow_diff(computed.weights, live_weights or {})
+
+    return PopiStatusResponse(
+        settings_view=settings_view(values, row),
+        as_of=ts,
+        active_agent_receipts=sum(1 for r in active_receipts if r.track == "agent"),
+        active_generator_receipts=sum(
+            1 for r in active_receipts if r.track == "generator"
+        ),
+        revoked_receipts=revoked_count,
+        capabilities_count=cap_count,
+        gate_slice_active_submissions=sum(
+            r.gate_slice_submissions for r in computed.rows
+        ),
+        pending_tiebreaker_count=pending_tiebreaker,
+        pending_human_review_count=pending_human,
+        accepted_unminted_count=accepted_unminted,
+        effective_bucket_shares=computed.effective_bucket_shares,
+        top_miners=computed.rows[:25],
+        shadow_vs_live_diff=diff_entries,
+        shadow_l1_distance=l1,
+        recent_audit=[
+            PopiSettingsAuditRow(
+                id=a.id,
+                version=a.version,
+                actor=a.actor,
+                reason=a.reason,
+                before=a.before,
+                after=a.after,
+                created_at=a.created_at,
+            )
+            for a in audit_rows
+        ],
+    )

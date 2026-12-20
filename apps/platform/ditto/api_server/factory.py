@@ -198,7 +198,9 @@ from ditto.api_server.endpoints.admin_edge_lane import router as admin_edge_lane
 from ditto.api_server.endpoints.admin_operator_diagnostic import (
     router as admin_operator_diagnostic_router,
 )
+from ditto.api_server.endpoints.admin_popi import router as admin_popi_router
 from ditto.api_server.endpoints.edge import router as edge_router
+from ditto.api_server.endpoints.public_popi import router as public_popi_router
 from ditto.api_server.endpoints.screener_conversation import (
     router as screener_conversation_router,
 )
@@ -1108,6 +1110,9 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(cathedral_eval_endpoints.worker_router, prefix="/api/v1")
     app.include_router(cathedral_eval_endpoints.validator_router, prefix="/api/v1")
     app.include_router(cathedral_eval_endpoints.public_router, prefix="/api/v1")
+    # SN118 Proof of Product Improvement (PoPI / PoBI); default mode=off.
+    app.include_router(admin_popi_router, prefix="/api/v1")
+    app.include_router(public_popi_router, prefix="/api/v1")
     app.include_router(admin_track_share_settings_router, prefix="/api/v1")
     app.include_router(admin_emission_allocation_router, prefix="/api/v1")
     app.include_router(admin_emission_eligibility_router, prefix="/api/v1")

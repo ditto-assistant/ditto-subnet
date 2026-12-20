@@ -96,6 +96,14 @@ import {
   setCathedralEvalSettings,
 } from './cathedral-eval.service'
 import {
+  fetchPopiStatus,
+  listPopiCapabilities,
+  listPopiReceipts,
+  mintPopiReceipt,
+  recordPopiEvaluation,
+  setPopiSettings,
+} from './popi.service'
+import {
   cathedralAttestationInputSchema,
   cathedralAttestationsInputSchema,
   cathedralLeasesInputSchema,
@@ -103,6 +111,14 @@ import {
   cathedralShadowDiffsInputSchema,
   setCathedralEvalSettingsInputSchema,
 } from '../lib/cathedral-eval.schemas'
+import {
+  listPopiCapabilitiesInputSchema,
+  listPopiReceiptsInputSchema,
+  mintPopiReceiptInputSchema,
+  popiStatusInputSchema,
+  recordPopiEvaluationInputSchema,
+  setPopiSettingsInputSchema,
+} from '../lib/popi.schemas'
 import {
   fetchDuelingSeason,
   listDuelingSlices,
@@ -1203,6 +1219,12 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_cathedral_shadow_diffs: 'Cathedral vs validator-median composites per agent; z-band summary.',
   get_cathedral_verifier_fleet: 'Validator Cathedral verdicts, disagreements, protocol-38 adoption.',
   list_cathedral_eval_leases: 'Cathedral eval leases: status, purpose, replicate, failure code.',
+  get_popi_status: 'PoPI migration status, cost-cut toggles, shadow diff, queue.',
+  list_popi_receipts: 'List PoPI/PoBI receipts with live time-tapered credits.',
+  list_popi_capabilities: 'List Public Shipped-Capabilities Catalog (agent/generator).',
+  set_popi_settings: 'Set PoPI mode, taper, split & cost-cut toggles (CAS). Write.',
+  record_popi_evaluation: 'Record Stage-1 gate, council votes, or rejection code. Write.',
+  mint_popi_receipt: 'Mint signed PoPI/PoBI receipt & update catalog. Write.',
   get_track_share_settings:
     'Read per-track emission split, what validators fold now, v33 gate, generator mode; history opt-in.',
   set_track_share_settings:
@@ -4737,6 +4759,87 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     },
     async (input) =>
       result(compacted(await listCathedralEvalLeases(input), { items: { pin: ['lease_id'] } })),
+  )
+
+  registerTool(
+    'get_popi_status',
+    {
+      title: 'Get PoPI migration status',
+      description:
+        'Read SN118 Proof of Product Improvement (PoPI/PoBI) status: migration mode (off|shadow|hybrid|enforce), cost-cut toggles (disable_continual_retests, disable_dueling_seasons, disable_top5_confirmations, single_pass_generator_gate), active receipt counts, gate slice submissions, pending tiebreaker/human review queues, effective 3-bucket shares, top miners, and shadow-vs-live weight diff. Requires backroom:read.',
+      inputSchema: popiStatusInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async () =>
+      result(
+        compacted(await fetchPopiStatus(), {
+          top_miners: { pin: ['miner_hotkey'] },
+          shadow_vs_live_diff: { pin: ['miner_hotkey'] },
+          recent_audit: { pin: ['id'] },
+        }),
+      ),
+  )
+
+  registerTool(
+    'list_popi_receipts',
+    {
+      title: 'List PoPI / PoBI receipts',
+      description:
+        'List PoPI/PoBI receipts newest first, filtered by track (agent|generator), minerColdkey, and includeRevoked. Returns tier credit, live time-based taper, effective credit, blog_post_url, and opaque private_merge_attestation_sha. Requires backroom:read.',
+      inputSchema: listPopiReceiptsInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) =>
+      result(compacted(await listPopiReceipts(input), { items: { pin: ['receipt_id'] } })),
+  )
+
+  registerTool(
+    'list_popi_capabilities',
+    {
+      title: 'List PoPI shipped capabilities',
+      description:
+        'List the Public Shipped-Capabilities Catalog (slug, title, summary, blog_post_url, track, shipped_at) used by miners and the Multi-Model Council to detect already-shipped features. Requires backroom:read.',
+      inputSchema: listPopiCapabilitiesInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) =>
+      result(compacted(await listPopiCapabilities(input), { items: { pin: ['slug'] } })),
+  )
+
+  registerTool(
+    'set_popi_settings',
+    {
+      title: 'Set PoPI policy settings',
+      description:
+        'Mutate SN118 PoPI policy with CAS (expectedVersion from get_popi_status), partial settings patch (mode off|shadow|hybrid|enforce, taper curve/tau/p/half_life, 3-bucket bps summing to 10000, Phase-1 cost-cut toggles), reason (>=8 chars), and exact confirmation "APPLY POPI <MODE>". Audited under signed-in operator actor. Requires backroom:write.',
+      inputSchema: setPopiSettingsInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) => write(() => setPopiSettings(input, props.session.email)),
+  )
+
+  registerTool(
+    'record_popi_evaluation',
+    {
+      title: 'Record PoPI evaluation / council verdict',
+      description:
+        'Record a Stage-1 Researchability Gate result, independent Multi-Model Council votes (novelty, generalizability, product_fit, impact_tier), consensus status, or structured public rejection code (BELOW_RESEARCHABILITY_GATE, ALREADY_SHIPPED_IN_PRODUCT, OVERFIT_OR_BENCH_SPECIFIC, NO_MATERIAL_NOVELTY, HARNESS_ONLY_OPTIMIZATION). Requires backroom:write.',
+      inputSchema: recordPopiEvaluationInputSchema,
+      annotations: toolAnnotations('write', false),
+    },
+    async (input) => write(() => recordPopiEvaluation(input, props.session.email)),
+  )
+
+  registerTool(
+    'mint_popi_receipt',
+    {
+      title: 'Mint PoPI / PoBI receipt',
+      description:
+        'Mint a verifiable PoPI/PoBI receipt (blog_post_url + opaque private_merge_attestation_sha + sanitized council_verdict) and automatically upsert the Public Shipped-Capabilities Catalog. Requires exact confirmation "MINT POPI RECEIPT <feature_slug>" and backroom:write.',
+      inputSchema: mintPopiReceiptInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) => write(() => mintPopiReceipt(input, props.session.email)),
   )
 
   registerTool(

@@ -7148,6 +7148,202 @@ ALTER TABLE public.owner_submission_cooldown_revisions ALTER COLUMN revision_id 
 
 
 --
+-- Name: popi_capabilities; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.popi_capabilities (
+    slug text NOT NULL,
+    title text NOT NULL,
+    summary text NOT NULL,
+    blog_post_url text NOT NULL,
+    track text NOT NULL,
+    shipped_at timestamp with time zone DEFAULT now() NOT NULL,
+    created_by text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_popi_capabilities_popi_capabilities_created_by_check CHECK (((length(created_by) >= 1) AND (length(created_by) <= 320))),
+    CONSTRAINT ck_popi_capabilities_popi_capabilities_slug_check CHECK ((slug ~ '^[a-z0-9][a-z0-9_-]{1,95}$'::text)),
+    CONSTRAINT ck_popi_capabilities_popi_capabilities_summary_check CHECK (((length(summary) >= 1) AND (length(summary) <= 2000))),
+    CONSTRAINT ck_popi_capabilities_popi_capabilities_title_check CHECK (((length(title) >= 1) AND (length(title) <= 200))),
+    CONSTRAINT ck_popi_capabilities_popi_capabilities_track_check CHECK ((track = ANY (ARRAY['agent'::text, 'generator'::text]))),
+    CONSTRAINT ck_popi_capabilities_popi_capabilities_url_check CHECK (((length(blog_post_url) >= 1) AND (length(blog_post_url) <= 512)))
+);
+
+
+--
+-- Name: popi_evaluations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.popi_evaluations (
+    evaluation_id uuid NOT NULL,
+    track text NOT NULL,
+    submission_id text NOT NULL,
+    miner_coldkey text NOT NULL,
+    miner_hotkey text NOT NULL,
+    source_sha256 text NOT NULL,
+    stage1_gate_passed boolean NOT NULL,
+    stage1_score double precision,
+    council_status text NOT NULL,
+    recommended_tier text,
+    council_votes_json jsonb DEFAULT '[]'::jsonb NOT NULL,
+    rejection_code text,
+    public_rationale text,
+    cited_blog_url text,
+    cited_submission_id text,
+    gate_slice_eligible boolean DEFAULT false NOT NULL,
+    recorded_by text NOT NULL,
+    evaluated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_blog_url_check CHECK (((cited_blog_url IS NULL) OR ((length(cited_blog_url) >= 1) AND (length(cited_blog_url) <= 512)))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_cited_sub_check CHECK (((cited_submission_id IS NULL) OR ((length(cited_submission_id) >= 1) AND (length(cited_submission_id) <= 128)))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_coldkey_check CHECK (((length(miner_coldkey) >= 1) AND (length(miner_coldkey) <= 128))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_hotkey_check CHECK (((length(miner_hotkey) >= 1) AND (length(miner_hotkey) <= 128))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_rationale_check CHECK (((public_rationale IS NULL) OR ((length(public_rationale) >= 1) AND (length(public_rationale) <= 2000)))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_recorded_by_check CHECK (((length(recorded_by) >= 1) AND (length(recorded_by) <= 320))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_rejection_code_check CHECK (((rejection_code IS NULL) OR (rejection_code = ANY (ARRAY['BELOW_RESEARCHABILITY_GATE'::text, 'ALREADY_SHIPPED_IN_PRODUCT'::text, 'OVERFIT_OR_BENCH_SPECIFIC'::text, 'NO_MATERIAL_NOVELTY'::text, 'HARNESS_ONLY_OPTIMIZATION'::text])))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_source_sha_check CHECK ((source_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_status_check CHECK ((council_status = ANY (ARRAY['accepted'::text, 'rejected'::text, 'needs_tiebreaker'::text, 'needs_human_review'::text, 'gate_only'::text]))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_submission_check CHECK (((length(submission_id) >= 1) AND (length(submission_id) <= 128))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_tier_check CHECK (((recommended_tier IS NULL) OR (recommended_tier = ANY (ARRAY['T1'::text, 'T2'::text, 'T3'::text])))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_track_check CHECK ((track = ANY (ARRAY['agent'::text, 'generator'::text])))
+);
+
+
+--
+-- Name: popi_receipts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.popi_receipts (
+    receipt_id uuid NOT NULL,
+    track text NOT NULL,
+    miner_coldkey text NOT NULL,
+    miner_hotkey text NOT NULL,
+    submission_id text NOT NULL,
+    source_sha256 text NOT NULL,
+    feature_slug text NOT NULL,
+    feature_title text NOT NULL,
+    feature_summary text NOT NULL,
+    impact_tier text NOT NULL,
+    blog_post_url text NOT NULL,
+    private_merge_attestation_sha text NOT NULL,
+    council_verdict_json jsonb NOT NULL,
+    shipped_at timestamp with time zone NOT NULL,
+    revoked_at timestamp with time zone,
+    revocation_reason text,
+    minted_by text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_popi_receipts_popi_receipts_attestation_sha_check CHECK ((private_merge_attestation_sha ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_popi_receipts_popi_receipts_coldkey_check CHECK (((length(miner_coldkey) >= 1) AND (length(miner_coldkey) <= 128))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_hotkey_check CHECK (((length(miner_hotkey) >= 1) AND (length(miner_hotkey) <= 128))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_minted_by_check CHECK (((length(minted_by) >= 1) AND (length(minted_by) <= 320))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_revocation_reason_check CHECK (((revocation_reason IS NULL) OR (length(revocation_reason) >= 8))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_slug_check CHECK ((feature_slug ~ '^[a-z0-9][a-z0-9_-]{1,95}$'::text)),
+    CONSTRAINT ck_popi_receipts_popi_receipts_source_sha_check CHECK ((source_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_popi_receipts_popi_receipts_submission_check CHECK (((length(submission_id) >= 1) AND (length(submission_id) <= 128))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_summary_check CHECK (((length(feature_summary) >= 1) AND (length(feature_summary) <= 2000))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_tier_check CHECK ((impact_tier = ANY (ARRAY['T1'::text, 'T2'::text, 'T3'::text]))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_title_check CHECK (((length(feature_title) >= 1) AND (length(feature_title) <= 200))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_track_check CHECK ((track = ANY (ARRAY['agent'::text, 'generator'::text]))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_url_check CHECK (((length(blog_post_url) >= 1) AND (length(blog_post_url) <= 512)))
+);
+
+
+--
+-- Name: popi_settings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.popi_settings (
+    id smallint NOT NULL,
+    mode text DEFAULT 'off'::text NOT NULL,
+    hybrid_popi_share_bps integer DEFAULT 5000 NOT NULL,
+    agent_popi_share_bps integer DEFAULT 7200 NOT NULL,
+    generator_pobi_share_bps integer DEFAULT 1600 NOT NULL,
+    gate_slice_share_bps integer DEFAULT 1200 NOT NULL,
+    taper_curve text DEFAULT 'power_law'::text NOT NULL,
+    taper_tau_days double precision DEFAULT '30'::double precision NOT NULL,
+    taper_power_p double precision DEFAULT '1.5'::double precision NOT NULL,
+    taper_half_life_days double precision DEFAULT '45'::double precision NOT NULL,
+    tier_credits_json jsonb DEFAULT '{"T1": 1.0, "T2": 3.0, "T3": 8.0}'::jsonb NOT NULL,
+    gate_window_days integer DEFAULT 14 NOT NULL,
+    agent_gate_quality_floor double precision DEFAULT '0.7'::double precision NOT NULL,
+    generator_gate_discrimination_floor double precision DEFAULT '0.15'::double precision NOT NULL,
+    disable_continual_retests boolean DEFAULT false NOT NULL,
+    disable_dueling_seasons boolean DEFAULT false NOT NULL,
+    disable_top5_confirmations boolean DEFAULT false NOT NULL,
+    single_pass_generator_gate boolean DEFAULT false NOT NULL,
+    version integer DEFAULT 0 NOT NULL,
+    updated_by text,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_popi_settings_popi_settings_agent_bps_check CHECK (((agent_popi_share_bps >= 0) AND (agent_popi_share_bps <= 10000))),
+    CONSTRAINT ck_popi_settings_popi_settings_agent_floor_check CHECK (((agent_gate_quality_floor >= (0)::double precision) AND (agent_gate_quality_floor <= (1.0)::double precision))),
+    CONSTRAINT ck_popi_settings_popi_settings_bucket_sum_check CHECK ((((agent_popi_share_bps + generator_pobi_share_bps) + gate_slice_share_bps) = 10000)),
+    CONSTRAINT ck_popi_settings_popi_settings_gate_bps_check CHECK (((gate_slice_share_bps >= 0) AND (gate_slice_share_bps <= 10000))),
+    CONSTRAINT ck_popi_settings_popi_settings_gate_window_check CHECK (((gate_window_days >= 1) AND (gate_window_days <= 365))),
+    CONSTRAINT ck_popi_settings_popi_settings_generator_bps_check CHECK (((generator_pobi_share_bps >= 0) AND (generator_pobi_share_bps <= 10000))),
+    CONSTRAINT ck_popi_settings_popi_settings_generator_floor_check CHECK (((generator_gate_discrimination_floor >= (0)::double precision) AND (generator_gate_discrimination_floor <= (1.0)::double precision))),
+    CONSTRAINT ck_popi_settings_popi_settings_hybrid_bps_check CHECK (((hybrid_popi_share_bps >= 0) AND (hybrid_popi_share_bps <= 10000))),
+    CONSTRAINT ck_popi_settings_popi_settings_mode_check CHECK ((mode = ANY (ARRAY['off'::text, 'shadow'::text, 'hybrid'::text, 'enforce'::text]))),
+    CONSTRAINT ck_popi_settings_popi_settings_singleton_check CHECK ((id = 1)),
+    CONSTRAINT ck_popi_settings_popi_settings_taper_curve_check CHECK ((taper_curve = ANY (ARRAY['power_law'::text, 'exponential'::text]))),
+    CONSTRAINT ck_popi_settings_popi_settings_taper_half_life_check CHECK (((taper_half_life_days > (0)::double precision) AND (taper_half_life_days <= (3650)::double precision))),
+    CONSTRAINT ck_popi_settings_popi_settings_taper_power_check CHECK (((taper_power_p > (0)::double precision) AND (taper_power_p <= (10)::double precision))),
+    CONSTRAINT ck_popi_settings_popi_settings_taper_tau_check CHECK (((taper_tau_days > (0)::double precision) AND (taper_tau_days <= (3650)::double precision))),
+    CONSTRAINT ck_popi_settings_popi_settings_updated_by_check CHECK (((updated_by IS NULL) OR ((length(updated_by) >= 1) AND (length(updated_by) <= 320)))),
+    CONSTRAINT ck_popi_settings_popi_settings_version_check CHECK ((version >= 0))
+);
+
+
+--
+-- Name: popi_settings_audit; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.popi_settings_audit (
+    id bigint NOT NULL,
+    version integer NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    before jsonb NOT NULL,
+    after jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_popi_settings_audit_popi_settings_audit_actor_check CHECK (((length(actor) >= 1) AND (length(actor) <= 320))),
+    CONSTRAINT ck_popi_settings_audit_popi_settings_audit_reason_check CHECK ((length(reason) >= 8)),
+    CONSTRAINT ck_popi_settings_audit_popi_settings_audit_version_check CHECK ((version >= 1))
+);
+
+
+--
+-- Name: popi_settings_audit_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.popi_settings_audit ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (
+    SEQUENCE NAME public.popi_settings_audit_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: popi_settings_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.popi_settings_id_seq
+    AS smallint
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: popi_settings_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.popi_settings_id_seq OWNED BY public.popi_settings.id;
+
+
+--
 -- Name: private_benchmark_datasets; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -10129,6 +10325,13 @@ ALTER TABLE ONLY public.model_training_settings_revisions ALTER COLUMN revision 
 
 
 --
+-- Name: popi_settings id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_settings ALTER COLUMN id SET DEFAULT nextval('public.popi_settings_id_seq'::regclass);
+
+
+--
 -- Name: queue_policy_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -12773,6 +12976,46 @@ ALTER TABLE ONLY public.owner_submission_cooldown_revisions
 
 
 --
+-- Name: popi_capabilities pk_popi_capabilities; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_capabilities
+    ADD CONSTRAINT pk_popi_capabilities PRIMARY KEY (slug);
+
+
+--
+-- Name: popi_evaluations pk_popi_evaluations; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_evaluations
+    ADD CONSTRAINT pk_popi_evaluations PRIMARY KEY (evaluation_id);
+
+
+--
+-- Name: popi_receipts pk_popi_receipts; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_receipts
+    ADD CONSTRAINT pk_popi_receipts PRIMARY KEY (receipt_id);
+
+
+--
+-- Name: popi_settings pk_popi_settings; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_settings
+    ADD CONSTRAINT pk_popi_settings PRIMARY KEY (id);
+
+
+--
+-- Name: popi_settings_audit pk_popi_settings_audit; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_settings_audit
+    ADD CONSTRAINT pk_popi_settings_audit PRIMARY KEY (id);
+
+
+--
 -- Name: private_benchmark_datasets pk_private_benchmark_datasets; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -13370,6 +13613,14 @@ ALTER TABLE ONLY public.validator_weights_fold_history
 
 ALTER TABLE ONLY public.watcher_events
     ADD CONSTRAINT pk_watcher_events PRIMARY KEY (seq);
+
+
+--
+-- Name: popi_receipts popi_receipts_submission_feature_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_receipts
+    ADD CONSTRAINT popi_receipts_submission_feature_uq UNIQUE (track, submission_id, feature_slug);
 
 
 --
@@ -15829,6 +16080,62 @@ CREATE INDEX owner_attestations_hi_idx ON public.owner_attestations USING btree 
 --
 
 CREATE INDEX owner_attestations_lo_idx ON public.owner_attestations USING btree (netuid, hotkey_lo);
+
+
+--
+-- Name: popi_capabilities_track_shipped_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_capabilities_track_shipped_idx ON public.popi_capabilities USING btree (track, shipped_at);
+
+
+--
+-- Name: popi_evaluations_gate_slice_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_evaluations_gate_slice_idx ON public.popi_evaluations USING btree (gate_slice_eligible, evaluated_at);
+
+
+--
+-- Name: popi_evaluations_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_evaluations_status_idx ON public.popi_evaluations USING btree (council_status, evaluated_at);
+
+
+--
+-- Name: popi_evaluations_submission_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_evaluations_submission_idx ON public.popi_evaluations USING btree (submission_id);
+
+
+--
+-- Name: popi_evaluations_track_eval_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_evaluations_track_eval_idx ON public.popi_evaluations USING btree (track, evaluated_at);
+
+
+--
+-- Name: popi_receipts_coldkey_shipped_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_receipts_coldkey_shipped_idx ON public.popi_receipts USING btree (miner_coldkey, shipped_at);
+
+
+--
+-- Name: popi_receipts_hotkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_receipts_hotkey_idx ON public.popi_receipts USING btree (miner_hotkey);
+
+
+--
+-- Name: popi_receipts_track_shipped_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_receipts_track_shipped_idx ON public.popi_receipts USING btree (track, shipped_at);
 
 
 --

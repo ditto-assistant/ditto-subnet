@@ -1,0 +1,179 @@
+import { z } from 'zod'
+
+// SN118 Proof of Product Improvement (PoPI / PoBI). Mirrors
+// apps/platform/ditto/api_models/popi.py. Platform stays authoritative on
+// validation, CAS version checks, and exact confirmation phrases.
+
+const popiMode = z.enum(['off', 'shadow', 'hybrid', 'enforce'])
+const popiTrack = z.enum(['agent', 'generator'])
+const popiTaperCurve = z.enum(['power_law', 'exponential'])
+const popiImpactTier = z.enum(['T1', 'T2', 'T3'])
+const popiCouncilStatus = z.enum([
+  'accepted',
+  'rejected',
+  'needs_tiebreaker',
+  'needs_human_review',
+  'gate_only',
+])
+const popiRejectionCode = z.enum([
+  'BELOW_RESEARCHABILITY_GATE',
+  'ALREADY_SHIPPED_IN_PRODUCT',
+  'OVERFIT_OR_BENCH_SPECIFIC',
+  'NO_MATERIAL_NOVELTY',
+  'HARNESS_ONLY_OPTIMIZATION',
+])
+
+const sha256 = z.string().regex(/^[0-9a-f]{64}$/)
+const slug = z.string().regex(/^[a-z0-9][a-z0-9_-]{1,95}$/)
+
+export const popiSettingsValuesSchema = z.object({
+  mode: popiMode,
+  hybrid_popi_share_bps: z.number().int().min(0).max(10000),
+  agent_popi_share_bps: z.number().int().min(0).max(10000),
+  generator_pobi_share_bps: z.number().int().min(0).max(10000),
+  gate_slice_share_bps: z.number().int().min(0).max(10000),
+  taper_curve: popiTaperCurve,
+  taper_tau_days: z.number().gt(0).max(3650),
+  taper_power_p: z.number().gt(0).max(10),
+  taper_half_life_days: z.number().gt(0).max(3650),
+  tier_credits: z.record(z.string(), z.number().gt(0).max(1000)),
+  gate_window_days: z.number().int().min(1).max(365),
+  agent_gate_quality_floor: z.number().min(0).max(1),
+  generator_gate_discrimination_floor: z.number().min(0).max(1),
+  disable_continual_retests: z.boolean(),
+  disable_dueling_seasons: z.boolean(),
+  disable_top5_confirmations: z.boolean(),
+  single_pass_generator_gate: z.boolean(),
+})
+
+export const popiSettingsViewSchema = z.object({
+  version: z.number().int(),
+  settings: popiSettingsValuesSchema,
+  updated_by: z.string().nullable().optional(),
+  updated_at: z.string().nullable().optional(),
+  confirmation_hint: z.string(),
+})
+
+export const popiStatusResponseSchema = z.object({
+  settings_view: popiSettingsViewSchema,
+  as_of: z.string(),
+  active_agent_receipts: z.number().int(),
+  active_generator_receipts: z.number().int(),
+  revoked_receipts: z.number().int(),
+  capabilities_count: z.number().int(),
+  gate_slice_active_submissions: z.number().int(),
+  pending_tiebreaker_count: z.number().int(),
+  pending_human_review_count: z.number().int(),
+  accepted_unminted_count: z.number().int(),
+  effective_bucket_shares: z.record(z.string(), z.number()),
+  top_miners: z.array(z.record(z.string(), z.unknown())),
+  shadow_vs_live_diff: z.array(z.record(z.string(), z.unknown())),
+  shadow_l1_distance: z.number(),
+  recent_audit: z.array(z.record(z.string(), z.unknown())),
+})
+
+export const popiReceiptPageSchema = z.object({
+  items: z.array(z.record(z.string(), z.unknown())),
+  count: z.number().int(),
+  limit: z.number().int(),
+  offset: z.number().int(),
+})
+
+export const popiCapabilityPageSchema = z.object({
+  items: z.array(z.record(z.string(), z.unknown())),
+  count: z.number().int(),
+  limit: z.number().int(),
+  offset: z.number().int(),
+})
+
+export const popiReceiptRowSchema = z.record(z.string(), z.unknown())
+export const popiEvaluationRowSchema = z.record(z.string(), z.unknown())
+
+// --- Compact MCP tool input schemas (keep catalog JSON tight) ---
+
+export const popiStatusInputSchema = z.object({}).strict()
+
+export const listPopiReceiptsInputSchema = z
+  .object({
+    track: popiTrack.optional(),
+    minerColdkey: z.string().min(1).max(128).optional(),
+    includeRevoked: z.boolean().default(false),
+    limit: z.number().int().min(1).max(200).default(50),
+    offset: z.number().int().min(0).max(100000).default(0),
+  })
+  .strict()
+
+export const listPopiCapabilitiesInputSchema = z
+  .object({
+    track: popiTrack.optional(),
+    limit: z.number().int().min(1).max(200).default(50),
+    offset: z.number().int().min(0).max(100000).default(0),
+  })
+  .strict()
+
+export const setPopiSettingsInputSchema = z
+  .object({
+    expectedVersion: z.number().int().min(0),
+    settings: popiSettingsValuesSchema.partial(),
+    reason: z.string().min(8),
+    confirmation: z.string().min(1).max(128),
+  })
+  .strict()
+
+const councilVoteInputSchema = z
+  .object({
+    model_family: z.string().min(1).max(64),
+    model_id: z.string().min(1).max(128),
+    verdict: z.enum(['accept', 'reject']),
+    novelty: z.number().int().min(1).max(5),
+    generalizability: z.number().int().min(1).max(5),
+    product_fit: z.number().int().min(1).max(5),
+    impact_tier: popiImpactTier.optional(),
+    rationale: z.string().min(1).max(1000),
+  })
+  .strict()
+
+export const recordPopiEvaluationInputSchema = z
+  .object({
+    track: popiTrack,
+    submission_id: z.string().min(1).max(128),
+    miner_coldkey: z.string().min(1).max(128),
+    miner_hotkey: z.string().min(1).max(128),
+    source_sha256: sha256,
+    stage1_gate_passed: z.boolean(),
+    stage1_score: z.number().min(0).max(1).optional(),
+    council_votes: z.array(councilVoteInputSchema).default([]),
+    override_status: popiCouncilStatus.optional(),
+    override_tier: popiImpactTier.optional(),
+    rejection_code: popiRejectionCode.optional(),
+    public_rationale: z.string().max(2000).optional(),
+    cited_blog_url: z.string().max(512).optional(),
+    cited_submission_id: z.string().max(128).optional(),
+    gate_slice_eligible: z.boolean().optional(),
+  })
+  .strict()
+
+export const mintPopiReceiptInputSchema = z
+  .object({
+    track: popiTrack,
+    miner_coldkey: z.string().min(1).max(128),
+    miner_hotkey: z.string().min(1).max(128),
+    submission_id: z.string().min(1).max(128),
+    source_sha256: sha256,
+    feature_slug: slug,
+    feature_title: z.string().min(1).max(200),
+    feature_summary: z.string().min(1).max(2000),
+    impact_tier: popiImpactTier,
+    blog_post_url: z.string().min(1).max(512),
+    private_merge_attestation_sha: sha256,
+    council_verdict: z
+      .object({
+        consensus: z.enum(['unanimous_accept', 'tiebreaker_accept', 'human_override']),
+        votes: z.array(councilVoteInputSchema).default([]),
+        notes: z.string().max(1000).optional(),
+      })
+      .strict(),
+    shipped_at: z.string().optional(),
+    confirmation: z.string().min(1).max(128),
+  })
+  .strict()
