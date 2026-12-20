@@ -703,13 +703,22 @@ def test_generator_status_by_id_and_by_hotkey(
     assert "26299" in out
     assert "0.6125" in out
 
-    # Older Platform without /queue still renders status cleanly.
-    _ObservabilityFakeClient.queue_error = ApiResponseError("404")
+    # Older Platform without /queue (HTTP 404) still renders status cleanly.
+    _ObservabilityFakeClient.queue_error = ApiResponseError(
+        "generator queue failed: HTTP 404 code=3002 Not Found"
+    )
     assert (
         gen_cmd.run(_parse_generator_args("status", "--ss58", _KEY.ss58_address)) == 0
     )
     out = capsys.readouterr().out
     assert "permit-history-generator v2" in out
+
+    # Non-404 API failures (e.g. 500) must propagate instead of silently disappearing.
+    _ObservabilityFakeClient.queue_error = ApiResponseError(
+        "generator queue failed: HTTP 500 Internal Server Error"
+    )
+    with pytest.raises(ApiResponseError, match="HTTP 500"):
+        gen_cmd.run(_parse_generator_args("status", "--ss58", _KEY.ss58_address))
     _ObservabilityFakeClient.queue_error = None
 
 
@@ -730,8 +739,50 @@ def test_generator_rounds_and_board(
     assert "scored-gen v1" in out
     assert "quartz-47" in out
 
+    # Unscored columns with None counts render '-' rather than literal 'None'.
+    orig_cols = _ObservabilityFakeClient.round_detail["columns"]
+    try:
+        _ObservabilityFakeClient.round_detail["columns"] = [
+            {
+                "column_id": "c7",
+                "submission_id": _SUB_WAIT,
+                "name": "permit-history-generator",
+                "version": 6,
+                "counted": False,
+                "public_default": False,
+                "score": None,
+                "discriminating": None,
+                "trivial": None,
+                "unsolved": None,
+                "duplicate": None,
+            }
+        ]
+        assert gen_cmd.run(_parse_generator_args("rounds", "26300")) == 0
+        out = capsys.readouterr().out
+        assert "None" not in out
+        assert "permit-history-generator v6" in out
+    finally:
+        _ObservabilityFakeClient.round_detail["columns"] = orig_cols
+
     assert gen_cmd.run(_parse_generator_args("board")) == 0
     out = capsys.readouterr().out
     assert "Generator board: mode=enforce" in out
     assert "scored-gen v1" in out
     assert "0.6125" in out
+
+
+def test_shared_flags_accepted_after_nested_subcommands() -> None:
+    from ditto.miner_cli.__main__ import _build_parser
+
+    parser = _build_parser()
+    for argv in (
+        ["generator", "queue", "--network", "test", "-v"],
+        ["generator", "rounds", "26300", "--network", "local"],
+        ["name", "list", "--network", "test"],
+        ["avatar", "clear", "--network", "test"],
+        ["model-context", "board", "--network", "test"],
+        ["model-training", "board", "--network", "test"],
+        ["login", "status", "--network", "test"],
+    ):
+        ns = parser.parse_args(argv)
+        assert ns.network in ("test", "local")
