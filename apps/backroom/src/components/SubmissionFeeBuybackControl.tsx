@@ -166,8 +166,9 @@ export function SubmissionFeeBuybackControl({
               Submission-fee buyback &amp; burn
             </h2>
             <p className="mt-1 max-w-[72ch] text-xs leading-5 text-[var(--muted)]">
-              Allocate a Backroom-controlled percentage of verified miner
-              submission fees to buy back SN118 Alpha and burn or recycle it on
+              Allocate a Backroom-controlled percentage of new miner submission
+              fees (forward-only from activation; prior historical fees are
+              excluded) to buy back SN118 Alpha and burn or recycle it on
               Subtensor. Policy revisions are CAS-guarded; custody signing
               remains separate.
             </p>

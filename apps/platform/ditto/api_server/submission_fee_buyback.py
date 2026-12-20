@@ -28,10 +28,10 @@ from ditto.api_server.payment_verifier.verifier import _to_ss58
 from ditto.chain.errors import ChainError, ExtrinsicNotFoundError
 from ditto.db.models import (
     EvaluationPayment,
+    ReadmissionPayment,
     SubmissionFeeBuybackExecution,
     SubmissionFeeBuybackRevision,
 )
-from ditto.db.queries.readmission import readmission_fee_totals
 from ditto.db.queries.submission_deposit_address import (
     effective_submission_deposit_address,
 )
@@ -475,6 +475,44 @@ async def list_buyback_receipts(
     )
 
 
+async def _sum_fees_in_window(
+    session: AsyncSession,
+    *,
+    start: datetime | None = None,
+    end: datetime | None = None,
+) -> tuple[int, int]:
+    """Return ``(upload_fees_rao, fresh_readmission_fees_rao)`` in ``[start, end)``."""
+    eval_filters = []
+    readm_filters = [
+        ReadmissionPayment.outcome == "admitted",
+        ReadmissionPayment.funding == "fresh",
+    ]
+    if start is not None:
+        eval_filters.append(EvaluationPayment.timestamp >= start)
+        readm_filters.append(ReadmissionPayment.timestamp >= start)
+    if end is not None:
+        eval_filters.append(EvaluationPayment.timestamp < end)
+        readm_filters.append(ReadmissionPayment.timestamp < end)
+
+    upload_rao = int(
+        await session.scalar(
+            select(func.coalesce(func.sum(EvaluationPayment.amount_rao), 0)).where(
+                *eval_filters
+            )
+        )
+        or 0
+    )
+    readm_rao = int(
+        await session.scalar(
+            select(func.coalesce(func.sum(ReadmissionPayment.amount_rao), 0)).where(
+                *readm_filters
+            )
+        )
+        or 0
+    )
+    return upload_rao, readm_rao
+
+
 async def compute_buyback_accounting(
     session: AsyncSession,
     *,
@@ -482,28 +520,60 @@ async def compute_buyback_accounting(
     default_deposit_address: str,
     now: datetime | None = None,
 ) -> SubmissionFeeBuybackAccounting:
+    """Compute forward-only piecewise buyback obligation across policy revisions.
+
+    Historical fees verified strictly before revision 1's ``created_at`` are
+    reported in ``historical_excluded_fees_rao`` and accrue zero retroactive
+    obligation. Each revision window ``[rev_i.created_at, rev_{i+1}.created_at)``
+    accrues at that revision's ``buyback_burn_bps`` when ``mode != "off"``.
+    """
     ts = now or datetime.now(UTC)
     deposit_address = await effective_submission_deposit_address(
         session, default_address=default_deposit_address
     )
-    upload_fees_rao = int(
-        await session.scalar(
-            select(func.coalesce(func.sum(EvaluationPayment.amount_rao), 0))
-        )
-        or 0
+    revisions = list(
+        (
+            await session.scalars(
+                select(SubmissionFeeBuybackRevision).order_by(
+                    SubmissionFeeBuybackRevision.revision.asc()
+                )
+            )
+        ).all()
     )
-    lane = await readmission_fee_totals(session)
-    # Freshly paid readmissions are separate from evaluation_payments (see
-    # admin_miner_fees.py); credit-funded ones may already be counted above.
-    readmission_fees_rao = max(
-        0, int(lane.admitted_amount_rao) - int(lane.credited_amount_rao)
-    )
-    gross_eligible_fees_rao = upload_fees_rao + (
-        readmission_fees_rao if policy.include_readmissions else 0
-    )
-    target_buyback_rao = (
-        gross_eligible_fees_rao * policy.buyback_burn_bps
-    ) // BASIS_POINTS_DENOMINATOR
+
+    accrual_start_at: datetime | None = None
+    historical_excluded_fees_rao = 0
+    upload_fees_rao = 0
+    readmission_fees_rao = 0
+    gross_eligible_fees_rao = 0
+    target_buyback_rao = 0
+
+    if not revisions:
+        hist_up, hist_readm = await _sum_fees_in_window(session)
+        historical_excluded_fees_rao = hist_up + hist_readm
+    else:
+        accrual_start_at = _aware(revisions[0].created_at)
+        hist_up, hist_readm = await _sum_fees_in_window(session, end=accrual_start_at)
+        historical_excluded_fees_rao = hist_up + hist_readm
+
+        for idx, rev in enumerate(revisions):
+            win_start = _aware(rev.created_at)
+            win_end = (
+                _aware(revisions[idx + 1].created_at)
+                if idx + 1 < len(revisions)
+                else None
+            )
+            win_up, win_readm = await _sum_fees_in_window(
+                session, start=win_start, end=win_end
+            )
+            upload_fees_rao += win_up
+            readmission_fees_rao += win_readm
+            if rev.mode != "off" and rev.buyback_burn_bps > 0:
+                win_eligible = win_up + (win_readm if rev.include_readmissions else 0)
+                gross_eligible_fees_rao += win_eligible
+                target_buyback_rao += (
+                    win_eligible * rev.buyback_burn_bps
+                ) // BASIS_POINTS_DENOMINATOR
 
     exec_totals = (
         await session.execute(
@@ -526,6 +596,8 @@ async def compute_buyback_accounting(
     return SubmissionFeeBuybackAccounting(
         generated_at=ts,
         deposit_address=deposit_address,
+        accrual_start_at=accrual_start_at,
+        historical_excluded_fees_rao=historical_excluded_fees_rao,
         upload_fees_rao=upload_fees_rao,
         readmission_fees_rao=readmission_fees_rao,
         gross_eligible_fees_rao=gross_eligible_fees_rao,

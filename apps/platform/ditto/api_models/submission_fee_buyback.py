@@ -149,12 +149,19 @@ class SubmissionFeeBuybackReceiptView(BaseModel):
 
 
 class SubmissionFeeBuybackAccounting(BaseModel):
-    """Cumulative obligation vs verified on-chain buyback-and-burn executions."""
+    """Forward-only piecewise obligation vs verified on-chain executions.
+
+    Fees verified strictly before ``accrual_start_at`` (the timestamp of
+    revision 1) are reported in ``historical_excluded_fees_rao`` and never
+    create retroactive buyback liability.
+    """
 
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     generated_at: datetime
     deposit_address: str
+    accrual_start_at: datetime | None = None
+    historical_excluded_fees_rao: int = Field(default=0, ge=0)
     upload_fees_rao: int = Field(ge=0)
     readmission_fees_rao: int = Field(ge=0)
     gross_eligible_fees_rao: int = Field(ge=0)
