@@ -2645,18 +2645,23 @@ def apply_popi_weight_envelope(
     envelope: object | None,
     *,
     registered_hotkeys: Iterable[str] | None = None,
-) -> tuple[dict[str, float], str, float]:
+) -> tuple[dict[str, float], str, float, float]:
     """Apply Platform's ``PopiWeightEnvelope`` onto the legacy miner weight vector.
 
-    Returns ``(resolved_weights, effective_mode, l1_diff)``:
-    - ``envelope is None`` or ``mode == "off"``: returns ``legacy_weights`` unchanged.
-    - ``mode == "shadow"``: returns ``legacy_weights`` unchanged and reports the
-      L1 distance against the normalized PoPI vector for shadow telemetry.
+    Returns ``(resolved_weights, effective_mode, l1_diff, popi_burn_fraction)``:
+    - ``envelope is None`` or ``mode == "off"``: returns ``legacy_weights``
+      unchanged with ``popi_burn_fraction == 0.0``.
+    - ``mode == "shadow"``: returns ``legacy_weights`` unchanged with
+      ``popi_burn_fraction == 0.0`` and reports the L1 distance against the
+      PoPI vector for shadow telemetry.
     - ``mode == "hybrid"``: blends ``p * popi + (1 - p) * legacy`` where
-      ``p = hybrid_popi_share_bps / 10000``. If PoPI has no eligible registered
-      miners, falls back cleanly to ``legacy_weights``.
-    - ``mode == "enforce"``: replaces ``legacy_weights`` with the normalized
-      PoPI weight vector (filtered to ``registered_hotkeys`` when provided).
+      ``p = hybrid_popi_share_bps / 10000``. Any PoPI dynamic burn
+      (``envelope.burn_fraction`` or empty PoPI pool) accrues to
+      ``popi_burn_fraction`` rather than overpaying miners.
+    - ``mode == "enforce"``: replaces ``legacy_weights`` with the PoPI weight
+      vector (filtered to ``registered_hotkeys`` when provided) and surfaces
+      ``envelope.burn_fraction`` (or ``1.0`` when no registered PoPI miners
+      exist) so unused emission capacity routes to the burn UID.
     """
     legacy = {
         hk: float(w)
@@ -2667,11 +2672,22 @@ def apply_popi_weight_envelope(
         and w > 0.0
     }
     if envelope is None:
-        return legacy, "off", 0.0
+        return legacy, "off", 0.0, 0.0
 
     mode = getattr(envelope, "mode", "off")
     if mode not in ("off", "shadow", "hybrid", "enforce") or mode == "off":
-        return legacy, "off", 0.0
+        return legacy, "off", 0.0, 0.0
+
+    raw_burn = getattr(envelope, "burn_fraction", 0.0)
+    if (
+        isinstance(raw_burn, (int, float))
+        and not isinstance(raw_burn, bool)
+        and math.isfinite(raw_burn)
+        and 0.0 <= float(raw_burn) <= 1.0
+    ):
+        env_burn = float(raw_burn)
+    else:
+        env_burn = 0.0
 
     raw_popi = getattr(envelope, "weights", None)
     if not isinstance(raw_popi, Mapping):
@@ -2689,24 +2705,29 @@ def apply_popi_weight_envelope(
         and w > 0.0
     }
     popi_total = sum(popi_clean.values())
-    popi_norm = (
-        {hk: w / popi_total for hk, w in popi_clean.items()} if popi_total > 0.0 else {}
+    popi_paid_share = 1.0 - env_burn if (popi_total > 0.0 and env_burn < 1.0) else 0.0
+    popi_scaled = (
+        {hk: (w / popi_total) * popi_paid_share for hk, w in popi_clean.items()}
+        if popi_paid_share > 0.0
+        else {}
     )
 
     legacy_total = sum(legacy.values())
     legacy_norm = (
         {hk: w / legacy_total for hk, w in legacy.items()} if legacy_total > 0.0 else {}
     )
-    all_keys = set(legacy_norm) | set(popi_norm)
+    all_keys = set(legacy_norm) | set(popi_scaled)
     l1_diff = sum(
-        abs(popi_norm.get(hk, 0.0) - legacy_norm.get(hk, 0.0)) for hk in all_keys
+        abs(popi_scaled.get(hk, 0.0) - legacy_norm.get(hk, 0.0)) for hk in all_keys
     )
 
     if mode == "shadow":
-        return legacy, "shadow", l1_diff
+        return legacy, "shadow", l1_diff, 0.0
 
     if mode == "enforce":
-        return popi_norm, "enforce", l1_diff
+        if not popi_scaled:
+            return {}, "enforce", l1_diff, 1.0
+        return popi_scaled, "enforce", l1_diff, env_burn
 
     # mode == "hybrid"
     bps = getattr(envelope, "hybrid_popi_share_bps", 5000)
@@ -2717,15 +2738,22 @@ def apply_popi_weight_envelope(
     ):
         bps = 5000
     popi_frac = bps / BASIS_POINT_SCALE
-    if not popi_norm:
-        return legacy, "hybrid", l1_diff
-    if not legacy_norm:
-        return popi_norm, "hybrid", l1_diff
+    legacy_frac = 1.0 - popi_frac
+
     blended: dict[str, float] = {}
     for hk in sorted(all_keys):
-        val = popi_frac * popi_norm.get(hk, 0.0) + (1.0 - popi_frac) * legacy_norm.get(
+        val = popi_frac * popi_scaled.get(hk, 0.0) + legacy_frac * legacy_norm.get(
             hk, 0.0
         )
         if val > 0.0:
             blended[hk] = val
-    return blended, "hybrid", l1_diff
+
+    if not blended:
+        return {}, "hybrid", l1_diff, 1.0
+    if legacy_norm and popi_scaled and env_burn == 0.0:
+        return blended, "hybrid", l1_diff, 0.0
+
+    legacy_paid = legacy_frac if legacy_norm else 0.0
+    popi_paid = popi_frac * popi_paid_share if popi_scaled else 0.0
+    effective_burn = min(1.0, max(0.0, 1.0 - (legacy_paid + popi_paid)))
+    return blended, "hybrid", l1_diff, effective_burn

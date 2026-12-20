@@ -5283,6 +5283,39 @@
         ],
         "type": "object"
       },
+      "PopiBucketUtilization": {
+        "properties": {
+          "active_load": {
+            "default": 0.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "burned_bps": {
+            "default": 0,
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "paid_bps": {
+            "default": 0,
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target": {
+            "default": 1.0,
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          },
+          "utilization": {
+            "default": 0.0,
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
       "PopiWeightEnvelope": {
         "properties": {
           "as_of": {
@@ -5297,6 +5330,18 @@
             ],
             "default": null
           },
+          "bucket_utilization": {
+            "additionalProperties": {
+              "$ref": "#/$defs/PopiBucketUtilization"
+            },
+            "type": "object"
+          },
+          "burn_fraction": {
+            "default": 0.0,
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
           "disable_continual_retests": {
             "default": false,
             "type": "boolean"
@@ -5308,6 +5353,12 @@
           "disable_top5_confirmations": {
             "default": false,
             "type": "boolean"
+          },
+          "effective_burn_bps": {
+            "default": 0,
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
           },
           "hybrid_popi_share_bps": {
             "default": 5000,

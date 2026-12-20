@@ -63,6 +63,10 @@ class PopiSettingsValues(BaseModel):
     agent_popi_share_bps: _Bps = 7200
     generator_pobi_share_bps: _Bps = 1600
     gate_slice_share_bps: _Bps = 1200
+    agent_target_active_credits: Annotated[float, Field(gt=0.0, le=100_000.0)] = 10.0
+    generator_target_active_credits: Annotated[float, Field(gt=0.0, le=100_000.0)] = 4.0
+    gate_target_active_submissions: Annotated[int, Field(ge=1, le=10_000)] = 5
+    min_burn_bps: _Bps = 0
     taper_curve: PopiTaperCurve = "power_law"
     taper_tau_days: Annotated[float, Field(gt=0.0, le=3650.0)] = 30.0
     taper_power_p: Annotated[float, Field(gt=0.0, le=10.0)] = 1.5
@@ -349,6 +353,18 @@ class PopiMinerWeightRow(BaseModel):
     gate_slice_submissions: int
 
 
+class PopiBucketUtilization(BaseModel):
+    """Per-bucket active innovation load, target capacity, and burn breakdown."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    active_load: Annotated[float, Field(ge=0.0)] = 0.0
+    target: Annotated[float, Field(gt=0.0)] = 1.0
+    utilization: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
+    paid_bps: _Bps = 0
+    burned_bps: _Bps = 0
+
+
 class PopiWeightEnvelope(BaseModel):
     """Compact deterministic PoPI policy + weight vector served on ``LedgerResponse``.
 
@@ -361,6 +377,9 @@ class PopiWeightEnvelope(BaseModel):
     mode: PopiMode = "off"
     hybrid_popi_share_bps: _Bps = 5000
     weights: dict[str, float] = Field(default_factory=dict)
+    burn_fraction: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
+    effective_burn_bps: _Bps = 0
+    bucket_utilization: dict[str, PopiBucketUtilization] = Field(default_factory=dict)
     disable_continual_retests: bool = False
     disable_dueling_seasons: bool = False
     disable_top5_confirmations: bool = False
@@ -396,6 +415,9 @@ class PopiStatusResponse(BaseModel):
     pending_human_review_count: int
     accepted_unminted_count: int
     effective_bucket_shares: dict[str, float]
+    burn_fraction: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
+    effective_burn_bps: _Bps = 0
+    bucket_utilization: dict[str, PopiBucketUtilization] = Field(default_factory=dict)
     top_miners: list[PopiMinerWeightRow]
     shadow_vs_live_diff: list[PopiWeightDiffEntry]
     shadow_l1_distance: float
@@ -414,6 +436,9 @@ class PopiPublicLeaderboardResponse(BaseModel):
     taper_power_p: float
     taper_half_life_days: float
     bucket_shares_bps: dict[str, int]
+    burn_fraction: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
+    effective_burn_bps: _Bps = 0
+    bucket_utilization: dict[str, PopiBucketUtilization] = Field(default_factory=dict)
     tier_credits: dict[str, float]
     entries: list[PopiMinerWeightRow]
     total_active_receipts: int
