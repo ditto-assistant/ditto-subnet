@@ -3576,15 +3576,9 @@ class ValidatorWorker:
             service_bps = treasury_pin.service_bps
         else:
             service_bps = 0
-        if popi_mode == "enforce":
-            effective_paid_miner_fraction = paid_fraction * (1.0 - popi_burn_fraction)
-        elif popi_mode == "hybrid":
-            base_alloc = allocated if allocated > 0.0 else 1.0
-            effective_paid_miner_fraction = (
-                base_alloc * paid_fraction * (1.0 - popi_burn_fraction)
-            )
-        else:
-            effective_paid_miner_fraction = allocated * paid_fraction
+        effective_paid_miner_fraction = allocated * paid_fraction
+        if popi_mode in ("hybrid", "enforce"):
+            effective_paid_miner_fraction *= max(0.0, 1.0 - popi_burn_fraction)
         if self._config.burn_hotkey is not None or owner_burn_destination_required(
             miner_weights,
             miner_share=miner_share,

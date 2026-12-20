@@ -159,3 +159,57 @@ def test_popi_dynamic_burn_full_utilization_zero_and_min_burn_floor() -> None:
     assert final_floor["hk_g"] == pytest.approx(0.128)
     assert final_floor["hk_s"] == pytest.approx(0.096)
     assert final_floor["burn_uid0"] == pytest.approx(0.2)
+
+
+def test_popi_enforce_50_percent_burn_not_double_applied() -> None:
+    """50% PoPI burn returns normalized weights + 0.5 burn so cap pays 50%, not 25%."""
+    legacy = {"hk_legacy": 1.0}
+    env = PopiWeightEnvelope(
+        mode="enforce",
+        weights={"hk_a": 0.3, "hk_b": 0.2},
+        burn_fraction=0.5,
+        effective_burn_bps=5000,
+    )
+    w, mode, _, burn = apply_popi_weight_envelope(legacy, env)
+    assert mode == "enforce"
+    assert burn == pytest.approx(0.5)
+    assert sum(w.values()) == pytest.approx(1.0)
+    assert w["hk_a"] == pytest.approx(0.6)
+    assert w["hk_b"] == pytest.approx(0.4)
+
+    final = apply_miner_emission_cap(w, miner_share=1.0 - burn, burn_hotkey="burn_uid0")
+    assert final["hk_a"] == pytest.approx(0.3)
+    assert final["hk_b"] == pytest.approx(0.2)
+    assert final["burn_uid0"] == pytest.approx(0.5)
+
+
+def test_popi_shadow_l1_ignores_burn_fraction() -> None:
+    """Identical normalized distributions report L1 == 0 even with nonzero burn."""
+    legacy = {"hk_a": 0.6, "hk_b": 0.4}
+    env = PopiWeightEnvelope(
+        mode="shadow",
+        weights={"hk_a": 0.3, "hk_b": 0.2},
+        burn_fraction=0.5,
+        effective_burn_bps=5000,
+    )
+    w, mode, diff, burn = apply_popi_weight_envelope(legacy, env)
+    assert mode == "shadow"
+    assert w == legacy
+    assert burn == 0.0
+    assert diff == pytest.approx(0.0)
+
+
+def test_popi_hybrid_empty_legacy_does_not_burn_legacy_share() -> None:
+    """Empty legacy + active PoPI at 0% burn pays 100% to PoPI in hybrid mode."""
+    env = PopiWeightEnvelope(
+        mode="hybrid",
+        hybrid_popi_share_bps=5000,
+        weights={"hk_a": 0.6, "hk_b": 0.4},
+        burn_fraction=0.0,
+    )
+    w, mode, _, burn = apply_popi_weight_envelope({}, env)
+    assert mode == "hybrid"
+    assert burn == pytest.approx(0.0)
+    assert sum(w.values()) == pytest.approx(1.0)
+    assert w["hk_a"] == pytest.approx(0.6)
+    assert w["hk_b"] == pytest.approx(0.4)

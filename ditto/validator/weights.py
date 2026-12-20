@@ -2705,29 +2705,27 @@ def apply_popi_weight_envelope(
         and w > 0.0
     }
     popi_total = sum(popi_clean.values())
-    popi_paid_share = 1.0 - env_burn if (popi_total > 0.0 and env_burn < 1.0) else 0.0
-    popi_scaled = (
-        {hk: (w / popi_total) * popi_paid_share for hk, w in popi_clean.items()}
-        if popi_paid_share > 0.0
-        else {}
+    popi_norm = (
+        {hk: w / popi_total for hk, w in popi_clean.items()} if popi_total > 0.0 else {}
     )
+    popi_paid_share = 1.0 - env_burn if (popi_total > 0.0 and env_burn < 1.0) else 0.0
 
     legacy_total = sum(legacy.values())
     legacy_norm = (
         {hk: w / legacy_total for hk, w in legacy.items()} if legacy_total > 0.0 else {}
     )
-    all_keys = set(legacy_norm) | set(popi_scaled)
+    all_keys = set(legacy_norm) | set(popi_norm)
     l1_diff = sum(
-        abs(popi_scaled.get(hk, 0.0) - legacy_norm.get(hk, 0.0)) for hk in all_keys
+        abs(popi_norm.get(hk, 0.0) - legacy_norm.get(hk, 0.0)) for hk in all_keys
     )
 
     if mode == "shadow":
         return legacy, "shadow", l1_diff, 0.0
 
     if mode == "enforce":
-        if not popi_scaled:
+        if not popi_norm or popi_paid_share <= 0.0:
             return {}, "enforce", l1_diff, 1.0
-        return popi_scaled, "enforce", l1_diff, env_burn
+        return popi_norm, "enforce", l1_diff, env_burn
 
     # mode == "hybrid"
     bps = getattr(envelope, "hybrid_popi_share_bps", 5000)
@@ -2740,20 +2738,24 @@ def apply_popi_weight_envelope(
     popi_frac = bps / BASIS_POINT_SCALE
     legacy_frac = 1.0 - popi_frac
 
+    if not legacy_norm:
+        if popi_norm and popi_paid_share > 0.0:
+            return popi_norm, "hybrid", l1_diff, env_burn
+        return {}, "hybrid", l1_diff, 1.0
+
+    popi_paid = popi_frac * popi_paid_share if popi_norm else 0.0
+    legacy_paid = legacy_frac
+    total_paid = legacy_paid + popi_paid
+    if total_paid <= 0.0:
+        return {}, "hybrid", l1_diff, 1.0
+
     blended: dict[str, float] = {}
     for hk in sorted(all_keys):
-        val = popi_frac * popi_scaled.get(hk, 0.0) + legacy_frac * legacy_norm.get(
-            hk, 0.0
-        )
+        val = (
+            popi_paid * popi_norm.get(hk, 0.0) + legacy_paid * legacy_norm.get(hk, 0.0)
+        ) / total_paid
         if val > 0.0:
             blended[hk] = val
 
-    if not blended:
-        return {}, "hybrid", l1_diff, 1.0
-    if legacy_norm and popi_scaled and env_burn == 0.0:
-        return blended, "hybrid", l1_diff, 0.0
-
-    legacy_paid = legacy_frac if legacy_norm else 0.0
-    popi_paid = popi_frac * popi_paid_share if popi_scaled else 0.0
-    effective_burn = min(1.0, max(0.0, 1.0 - (legacy_paid + popi_paid)))
+    effective_burn = min(1.0, max(0.0, 1.0 - total_paid))
     return blended, "hybrid", l1_diff, effective_burn
