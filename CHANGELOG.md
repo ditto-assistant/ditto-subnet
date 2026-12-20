@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.554.0 (2026-12-20)
+
+### Features
+
+- **platform,cli**: Add public generator challenger queue endpoint and CLI observability commands
+  ([#3870](https://github.com/ditto-assistant/ditto-subnet/pull/3870),
+  [`7057594`](https://github.com/ditto-assistant/ditto-subnet/commit/7057594fa9f790659cb9e3fa1266049c36f227dc))
+
+
 ## v0.553.0 (2026-12-20)
 
 ### Bug Fixes
