@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.556.0 (2026-12-20)
+
+### Features
+
+- **platform,backroom,validator**: Add dynamic innovation-scaled emission burn to PoPI
+  ([#3876](https://github.com/ditto-assistant/ditto-subnet/pull/3876),
+  [`78e8e64`](https://github.com/ditto-assistant/ditto-subnet/commit/78e8e64b3e44f438e17eb4da1e03f96b85f61e63))
+
+
 ## v0.555.1 (2026-12-20)
 
 ### Bug Fixes
