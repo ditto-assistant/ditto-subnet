@@ -2,9 +2,9 @@
   "files": {
     ".dockerignore": "95998932eeb7a61253ebf7cad048d736c014a4800bd3cad35e0dedee899f2f9e",
     ".gitignore": "e483849d3524da4102dca5406ca9bd2bef2ad6b177f65810b3aef084c7f0b484",
-    "AGENTS.md": "f695ca67f9553802bb04e526746a97ccf26b9c7ea23b70a4ce09ecdec2cd64a7",
+    "AGENTS.md": "a8f8d852b02a40bd8c523239dbd3cac0254475fb3fce1868beddfdf5a6c9b79f",
     "BASELINES.md": "78ae3053982a24076d10b76550d1fc7d9b6fbbe9c34305adca672d0f3f62b9f0",
-    "CLAUDE.md": "8efdcf6e3c1e3697725074f2e7b9ad365d9442a7ec6f782cd1e34934b58ce313",
+    "CLAUDE.md": "0fe53570ac6e8749b78b99119525970bf21074840813187f96f97db3b2172702",
     "Cargo.lock": "3feeb4f14c990228a31a95673f84abdd781237fc64b52cb537a5fca08ef8d19c",
     "Cargo.toml": "b24a8066bdebd2dbb27f928d0063eca2cfa4f184814c92d25d741a604ee507ae",
     "Dockerfile": "db986ab58b22f541ca372b7d4f282f5b4efcecd229101ea31e57c02ba0df0df3",
@@ -57,6 +57,6 @@
     "tests/store_concurrency.rs": "7cf956ffa08d2632ecb400f1f5aa7580df6e684fa831861beca8ba947c8578cd"
   },
   "origin": "ditto-assistant/ditto-subnet/miners/dittobench-starter-kit",
-  "revision": "fc0b03fa349c6cff0dc873735c6c38ac4e34abb5",
+  "revision": "a4ba0ec4997482b719a995944a3a2773d196a354",
   "version": 1
 }
