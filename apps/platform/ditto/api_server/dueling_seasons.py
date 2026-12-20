@@ -2454,7 +2454,10 @@ async def _open_pending_slice_count(session: AsyncSession) -> int:
 
 
 async def lease_slice_work(
-    session: AsyncSession, *, now: datetime
+    session: AsyncSession,
+    *,
+    now: datetime,
+    resolved: ResolvedSettings | None = None,
 ) -> DuelingWork | None:
     """Lease the highest-priority pending slice preparation for an open season.
 
@@ -2532,6 +2535,13 @@ async def lease_slice_work(
     row.attempts += 1
     row.first_leased_at = row.first_leased_at or now
     await session.flush()
+    from ditto.api_server.dueling_realization import build_slice_realization_spec
+
+    realization = (
+        build_slice_realization_spec(season=season, settings=resolved.settings)
+        if resolved is not None
+        else None
+    )
     return DuelingWork(
         kind="slice",
         lease_id=row.lease_id,
@@ -2550,6 +2560,7 @@ async def lease_slice_work(
             source_base64=_b64(fallback_sub.source_bytes),
             tree_sha256=fallback_sub.tree_sha256,
         ),
+        realization=realization,
     )
 
 
@@ -2716,7 +2727,7 @@ async def lease_dueling_work(
     if resolved.settings.mode == "off":
         return None
     if "slice" in kinds:
-        work = await lease_slice_work(session, now=now)
+        work = await lease_slice_work(session, now=now, resolved=resolved)
         if work is not None:
             return work
     if "battery" in kinds:
@@ -2867,6 +2878,11 @@ async def record_slice(
             "ok": c.ok,
             "substituted": c.substituted,
             "error": c.error,
+            **(
+                {"realization": c.realization.model_dump(mode="json")}
+                if c.realization is not None
+                else {}
+            ),
         }
         for c in payload.columns
     ]
@@ -2891,10 +2907,14 @@ async def record_slice(
     if hashlib.sha256(raw).hexdigest() != payload.slice_sha256:
         raise DuelingResultRejected("slice_sha256 does not match the slice bytes")
     checked = _check_slice_bytes(raw, season=season, row=row)
+    realization_summaries: list[dict[str, Any]] = []
     for column in column_errors:
         entry = checked.get(str(column["column_id"]))
         if entry is not None:  # a report for an unpinned column is ignored
             entry.update({"ok": column["ok"], "error": column["error"]})
+            if "realization" in column:
+                entry["realization"] = column["realization"]
+                realization_summaries.append(column["realization"])
     row.status = "ready"
     row.slice_bytes = raw
     row.slice_sha256 = payload.slice_sha256
@@ -2903,6 +2923,12 @@ async def record_slice(
     row.ready_at = now
     row.lease_id = None
     row.lease_expires_at = None
+    if realization_summaries:
+        from ditto.api_server.dueling_realization import (
+            accumulate_slice_realization_stats,
+        )
+
+        accumulate_slice_realization_stats(season, realization_summaries)
     substituted = sorted(
         {
             pin["submission_id"]

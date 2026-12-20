@@ -7896,6 +7896,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/generator-scorer/realization-bank": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Realization Bank Fill
+         * @description Populate missing bench v20+ realization bank entries for an active lease.
+         */
+        post: operations["post_realization_bank_fill_api_v1_generator_scorer_realization_bank_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/generator-scorer/results": {
         parameters: {
             query?: never;
@@ -28317,6 +28337,61 @@ export interface components {
             submission_id: string;
         };
         /**
+         * DuelingRealizationBank
+         * @description Signed per-season realization bank (``dittobench-realization-bank/v1``).
+         */
+        DuelingRealizationBank: {
+            /**
+             * Contract
+             * @default dittobench-realization-bank/v1
+             */
+            contract: string;
+            /** Decoys */
+            decoys?: {
+                [key: string]: string[];
+            };
+            /** Model */
+            model?: string | null;
+            /** Paraphrases */
+            paraphrases?: {
+                [key: string]: string[];
+            };
+            /** Style Key */
+            style_key?: string | null;
+        };
+        /**
+         * DuelingRealizationBankFillRequest
+         * @description Scorer request to generate missing realizations for an active slice lease.
+         */
+        DuelingRealizationBankFillRequest: {
+            /**
+             * Lease Id
+             * Format: uuid
+             */
+            lease_id: string;
+            /**
+             * Season Id
+             * Format: uuid
+             */
+            season_id: string;
+            /** Skeletons */
+            skeletons: components["schemas"]["DuelingRealizationSkeletonEntry"][];
+        };
+        /**
+         * DuelingRealizationBankFillResponse
+         * @description Updated season realization bank returned to the scorer.
+         */
+        DuelingRealizationBankFillResponse: {
+            bank: components["schemas"]["DuelingRealizationBank"];
+            /** Bank Sha256 */
+            bank_sha256: string;
+            /**
+             * Newly Realized
+             * @default 0
+             */
+            newly_realized: number;
+        };
+        /**
          * DuelingRealizationDetails
          * @description Bench >= 20 seeded realization and semantic-decoy metadata on a slice.
          *
@@ -28337,6 +28412,51 @@ export interface components {
             realized_columns: number;
             /** Rx Discounted */
             rx_discounted: number;
+        };
+        /**
+         * DuelingRealizationSkeletonEntry
+         * @description One value-blind skeleton sent by the scorer to populate the bank.
+         */
+        DuelingRealizationSkeletonEntry: {
+            /** Digest */
+            digest: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "record" | "question";
+            /** Skeleton */
+            skeleton: string;
+        };
+        /**
+         * DuelingRealizationSpec
+         * @description Bench v20+ realization settings and bank attached to a slice lease.
+         */
+        DuelingRealizationSpec: {
+            bank?: components["schemas"]["DuelingRealizationBank"] | null;
+            /** Case Rx Weights */
+            case_rx_weights?: {
+                [key: string]: {
+                    [key: string]: number;
+                };
+            } | null;
+            /**
+             * Decoys Per Case
+             * @default 2
+             */
+            decoys_per_case: number;
+            /** Model */
+            model?: string | null;
+            /**
+             * Posture
+             * @default off
+             * @enum {string}
+             */
+            posture: "off" | "shadow" | "enforce";
+            /** Rx Solved Weight */
+            rx_solved_weight?: number | null;
+            /** Season Secret Hex */
+            season_secret_hex?: string | null;
         };
         /**
          * DuelingReport
@@ -28725,6 +28845,65 @@ export interface components {
              */
             status: "pending" | "leased" | "ready" | "failed";
         };
+        /**
+         * DuelingSliceColumnRealizationSummary
+         * @description Compact realization telemetry posted per column on ``POST /dueling-slice``.
+         */
+        DuelingSliceColumnRealizationSummary: {
+            /** Bank Sha256 */
+            bank_sha256?: string | null;
+            /**
+             * Decoys Injected
+             * @default 0
+             */
+            decoys_injected: number;
+            /**
+             * Dropped Cases
+             * @default 0
+             */
+            dropped_cases: number;
+            /**
+             * Fallback Questions
+             * @default 0
+             */
+            fallback_questions: number;
+            /**
+             * Fallback Records
+             * @default 0
+             */
+            fallback_records: number;
+            /** Model */
+            model?: string | null;
+            /** Posture */
+            posture: string;
+            /**
+             * Realized Questions
+             * @default 0
+             */
+            realized_questions: number;
+            /**
+             * Realized Records
+             * @default 0
+             */
+            realized_records: number;
+            /** Realized Sha256 */
+            realized_sha256?: string | null;
+            /**
+             * Rx Discounted Cases
+             * @default 0
+             */
+            rx_discounted_cases: number;
+            /**
+             * Total Questions
+             * @default 0
+             */
+            total_questions: number;
+            /**
+             * Total Records
+             * @default 0
+             */
+            total_records: number;
+        };
         /** DuelingSliceColumnResult */
         DuelingSliceColumnResult: {
             /** Column Id */
@@ -28733,6 +28912,7 @@ export interface components {
             error?: string | null;
             /** Ok */
             ok: boolean;
+            realization?: components["schemas"]["DuelingSliceColumnRealizationSummary"] | null;
             /**
              * Substituted
              * @default false
@@ -28924,6 +29104,7 @@ export interface components {
             lease_id: string;
             /** Preparation Id */
             preparation_id?: string | null;
+            realization?: components["schemas"]["DuelingRealizationSpec"] | null;
             /** Run Seed */
             run_seed?: number | null;
             /**
@@ -43078,6 +43259,10 @@ export interface components {
             /** Opened At */
             opened_at: string | null;
             pins: components["schemas"]["PublicDuelingPins"];
+            /** Realization Bank */
+            realization_bank?: {
+                [key: string]: unknown;
+            } | null;
             /** Revealed At */
             revealed_at: string | null;
             /** Season Index */
@@ -73985,6 +74170,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GeneratorScorerFaultAck"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_realization_bank_fill_api_v1_generator_scorer_realization_bank_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DuelingRealizationBankFillRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DuelingRealizationBankFillResponse"];
                 };
             };
             /** @description Validation Error */

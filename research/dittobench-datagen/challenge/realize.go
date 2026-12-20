@@ -99,6 +99,55 @@ type RealizeReport struct {
 	RenamedEntities   int      `json:"renamed_entities"`
 	NearTwinsKept     int      `json:"near_twins_kept"`
 	DroppedCaseIDs    []string `json:"dropped_case_ids,omitempty"`
+	UnrealizedCaseIDs []string `json:"unrealized_case_ids,omitempty"`
+}
+
+// SkeletonEntry is one unique value-blind record or question skeleton extracted
+// from a pack for scorer-side realization bank construction.
+type SkeletonEntry struct {
+	Digest   string `json:"digest"`
+	Kind     string `json:"kind"` // "record" | "question"
+	Skeleton string `json:"skeleton"`
+}
+
+// CollectPackSkeletons extracts the deduplicated, sorted value-blind record and
+// question skeletons that RealizePack will look up in a RealizationBank.
+func CollectPackSkeletons(pack Pack, opts RealizeOptions) ([]SkeletonEntry, error) {
+	if len(opts.SeasonSecret) == 0 {
+		return nil, errors.New("realize: season secret must be non-empty")
+	}
+	var rename EntityRenameMap
+	if !opts.DisableRename {
+		rename = BuildEntityRenameMap(pack, opts.SeasonSecret, opts.SliceSeed)
+	}
+	packValues := collectPackValues(pack)
+	byDigest := map[string]SkeletonEntry{}
+	for _, w := range pack.MemoryWaves {
+		for _, pr := range w.Pairs {
+			skel, _, digest := Skeletonize(pr.Prompt, packValues, rename)
+			byDigest[digest] = SkeletonEntry{
+				Digest:   digest,
+				Kind:     "record",
+				Skeleton: skel,
+			}
+		}
+	}
+	for _, c := range pack.Cases {
+		skel, _, digest := Skeletonize(c.Question, packValues, rename)
+		if _, exists := byDigest[digest]; !exists {
+			byDigest[digest] = SkeletonEntry{
+				Digest:   digest,
+				Kind:     "question",
+				Skeleton: skel,
+			}
+		}
+	}
+	out := make([]SkeletonEntry, 0, len(byDigest))
+	for _, entry := range byDigest {
+		out = append(out, entry)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Digest < out[j].Digest })
+	return out, nil
 }
 
 // SliceColumnRealization is the compact audit record attached to a bench >= 20
@@ -989,6 +1038,8 @@ func RealizePack(pack Pack, bank RealizationBank, opts RealizeOptions) (Pack, Re
 	// generation.
 	origPromptByID := map[string]string{}
 	realPromptByID := map[string]string{}
+	pairRealizedByID := map[string]bool{}
+	questionRealizedByID := map[string]bool{}
 	pairSkelByID := map[string]struct {
 		digest string
 		slots  []string
@@ -1028,9 +1079,11 @@ func RealizePack(pack Pack, bank RealizationBank, opts RealizeOptions) (Pack, Re
 			if cand != "" && CheckParaphrase(skel, cand).OK {
 				pr.Prompt = FillSkeleton(cand, slots, rename)
 				report.RealizedRecords++
+				pairRealizedByID[pr.PairID] = true
 			} else {
 				pr.Prompt = FillSkeleton(skel, slots, rename)
 				report.FallbackRecords++
+				pairRealizedByID[pr.PairID] = false
 			}
 			// Keep assistant responses entity-consistent without altering
 			// structure.
@@ -1048,9 +1101,11 @@ func RealizePack(pack Pack, bank RealizationBank, opts RealizeOptions) (Pack, Re
 		if cand != "" && CheckParaphrase(skel, cand).OK {
 			c.Question = FillSkeleton(cand, slots, rename)
 			report.RealizedQuestions++
+			questionRealizedByID[c.ID] = true
 		} else {
 			c.Question = FillSkeleton(skel, slots, rename)
 			report.FallbackQuestions++
+			questionRealizedByID[c.ID] = false
 		}
 		c.ExpectedAnswer = rename.Apply(c.ExpectedAnswer)
 		for i := range c.AcceptAny {
@@ -1213,6 +1268,21 @@ func RealizePack(pack Pack, bank RealizationBank, opts RealizeOptions) (Pack, Re
 		sort.Strings(report.DroppedCaseIDs)
 		out.Cases = kept
 	}
+	for _, c := range out.Cases {
+		unrealized := !questionRealizedByID[c.ID]
+		if !unrealized {
+			for _, evID := range c.EvidencePairIDs {
+				if !pairRealizedByID[evID] {
+					unrealized = true
+					break
+				}
+			}
+		}
+		if unrealized {
+			report.UnrealizedCaseIDs = append(report.UnrealizedCaseIDs, c.ID)
+		}
+	}
+	sort.Strings(report.UnrealizedCaseIDs)
 
 	if finalVal := Validate(out); !finalVal.Valid {
 		return Pack{}, report, fmt.Errorf("realize: realized pack invalid (%d issues, first %s: %s)",

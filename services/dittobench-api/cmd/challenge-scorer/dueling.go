@@ -127,10 +127,11 @@ type batteryResult struct {
 // set whenever the column was substituted or failed, so Platform can exclude
 // the generator from the next season.
 type sliceColumnResult struct {
-	ColumnID    string `json:"column_id"`
-	OK          bool   `json:"ok"`
-	Substituted bool   `json:"substituted"`
-	Error       string `json:"error,omitempty"`
+	ColumnID    string                         `json:"column_id"`
+	OK          bool                           `json:"ok"`
+	Substituted bool                           `json:"substituted"`
+	Error       string                         `json:"error,omitempty"`
+	Realization *sliceColumnRealizationSummary `json:"realization,omitempty"`
 }
 
 // sliceResult carries the encoded slice only when every column is OK.
@@ -232,7 +233,7 @@ func processDuelingKind(ctx context.Context, client *platformClient, cache *buil
 		}
 		return true, client.do(ctx, http.MethodPost, "/api/v1/generator-scorer/dueling-battery", result, nil)
 	case "slice":
-		result, err := runSlice(ctx, cache, w)
+		result, err := runSliceWithClient(ctx, client, cache, w)
 		if err != nil {
 			return true, reportFault(ctx, client, fault, fmt.Errorf("dueling slice %s: %w", w.PreparationID, err))
 		}
@@ -410,6 +411,7 @@ type sliceSpec struct {
 	Columns     []duelingSliceColumn
 	Fallback    *duelingSource
 	Realization *duelingRealizationSpec
+	FillBank    realizationBankFiller
 }
 
 // checkSliceSpec refuses a slice this build cannot produce before anything is
@@ -546,13 +548,6 @@ func buildSlice(ctx context.Context, cache *buildCache, spec sliceSpec) ([]slice
 					}
 				}
 			}
-			if res.OK && spec.Realization != nil {
-				if err := applySliceRealization(spec.Header.BenchVersion, spec.Realization, &col); err != nil {
-					errs[idx] = err
-					cancel()
-					return
-				}
-			}
 			results[idx] = res
 			dsCols[idx] = col
 		}(i, pin)
@@ -571,6 +566,38 @@ func buildSlice(ctx context.Context, cache *buildCache, spec sliceSpec) ([]slice
 	if !complete {
 		return results, nil, "", nil
 	}
+	if realizationActive(spec.Header.BenchVersion, spec.Realization) {
+		if spec.FillBank != nil {
+			missing, err := collectMissingRealizationSkeletons(spec.Realization, dsCols)
+			if err != nil {
+				if spec.Realization.Posture == "enforce" {
+					return nil, nil, "", err
+				}
+				log.Printf("dueling slice %s shadow realization skeleton collection skipped: %v", spec.Header.SeasonID, err)
+			} else if len(missing) > 0 {
+				bank, err := spec.FillBank(ctx, missing)
+				if err != nil {
+					if spec.Realization.Posture == "enforce" {
+						return nil, nil, "", err
+					}
+					log.Printf("dueling slice %s shadow realization bank fill skipped: %v", spec.Header.SeasonID, err)
+				} else if bank != nil {
+					spec.Realization.Bank = bank
+				}
+			}
+		}
+		for i := range dsCols {
+			summary, err := applySliceRealization(spec.Header.BenchVersion, spec.Realization, &dsCols[i])
+			if err != nil {
+				if spec.Realization.Posture == "enforce" {
+					return nil, nil, "", err
+				}
+				log.Printf("dueling slice %s column %s shadow realization skipped: %v", spec.Header.SeasonID, dsCols[i].ColumnID, err)
+				continue
+			}
+			results[i].Realization = summary
+		}
+	}
 	ds := spec.Header
 	ds.Contract = challenge.SliceContractV1
 	ds.Columns = dsCols
@@ -588,8 +615,15 @@ func buildSlice(ctx context.Context, cache *buildCache, spec sliceSpec) ([]slice
 	return results, raw, sum, nil
 }
 
-// runSlice generates one agent run's slice.
+// runSlice generates one agent run's slice without a live Platform bank filler
+// (used by offline tests and callers supplying a pre-built bank).
 func runSlice(ctx context.Context, cache *buildCache, w *duelingWork) (sliceResult, error) {
+	return runSliceWithClient(ctx, nil, cache, w)
+}
+
+// runSliceWithClient generates one agent run's slice, filling any missing v20
+// realization skeletons through Platform before applying realization.
+func runSliceWithClient(ctx context.Context, client *platformClient, cache *buildCache, w *duelingWork) (sliceResult, error) {
 	out := sliceResult{LeaseID: w.LeaseID, PreparationID: w.PreparationID, ScorerVersion: ScorerVersion}
 	spec := sliceSpec{
 		Header: challenge.SliceDataset{
@@ -598,6 +632,7 @@ func runSlice(ctx context.Context, cache *buildCache, w *duelingWork) (sliceResu
 		Columns:     append([]duelingSliceColumn(nil), w.Columns...),
 		Fallback:    w.Fallback,
 		Realization: w.Realization,
+		FillBank:    platformRealizationFiller(client, w.LeaseID, w.SeasonID),
 	}
 	if err := checkSliceSpec(&spec, w.CasesPerColumn); err != nil {
 		return out, err
