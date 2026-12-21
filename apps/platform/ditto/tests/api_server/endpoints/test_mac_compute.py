@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ditto.api_models.mac_compute import (
     DEFAULT_EXPECTED_TEAM_ID,
     DEFAULT_V126_BINARY_SHA256,
+    DEFAULT_V1261_BINARY_SHA256,
     MacComputeAttestationReportWire,
     MacComputeSettingsValues,
     mac_compute_settings_confirmation,
@@ -390,6 +391,7 @@ async def test_mac_compute_shadow_mode_e2e_flow(
     assert st0_body["live_emission_share_bps"] == 0
     assert st0_body["expected_team_id"] == DEFAULT_EXPECTED_TEAM_ID
     assert DEFAULT_V126_BINARY_SHA256 in st0_body["allowed_binary_sha256s"]
+    assert DEFAULT_V1261_BINARY_SHA256 in st0_body["allowed_binary_sha256s"]
     assert st0_body["require_strict_mdm"] is False
 
     # 1. Mint challenge & register Peyton's MacBook via Ditto Desktop sidecar
@@ -564,16 +566,26 @@ async def test_mac_compute_shadow_mode_e2e_flow(
 
     # 7. Admin settings CAS update with confirmation guard
     # (require_strict_mdm=True zeroes non-MDM shadow weights)
+    cur_settings_resp = await client.get(
+        "/api/v1/admin/mac-compute/settings",
+        headers=ADMIN_HEADERS,
+    )
+    assert cur_settings_resp.status_code == 200
+    initial_version = cur_settings_resp.json()["version"]
+
     bad_conf = await client.post(
         "/api/v1/admin/mac-compute/settings",
         headers=ADMIN_HEADERS,
         json={
-            "expected_version": 0,
+            "expected_version": initial_version,
             "settings": {
                 "mode": "shadow",
                 "shadow_emission_share_bps": 1000,
                 "expected_team_id": DEFAULT_EXPECTED_TEAM_ID,
-                "allowed_binary_sha256s": [DEFAULT_V126_BINARY_SHA256],
+                "allowed_binary_sha256s": [
+                    DEFAULT_V1261_BINARY_SHA256,
+                    DEFAULT_V126_BINARY_SHA256,
+                ],
                 "require_strict_mdm": True,
                 "min_tier": "tier2",
             },
@@ -588,12 +600,15 @@ async def test_mac_compute_shadow_mode_e2e_flow(
         "/api/v1/admin/mac-compute/settings",
         headers=ADMIN_HEADERS,
         json={
-            "expected_version": 0,
+            "expected_version": initial_version,
             "settings": {
                 "mode": "shadow",
                 "shadow_emission_share_bps": 1000,
                 "expected_team_id": DEFAULT_EXPECTED_TEAM_ID,
-                "allowed_binary_sha256s": [DEFAULT_V126_BINARY_SHA256],
+                "allowed_binary_sha256s": [
+                    DEFAULT_V1261_BINARY_SHA256,
+                    DEFAULT_V126_BINARY_SHA256,
+                ],
                 "require_strict_mdm": True,
                 "min_tier": "tier2",
             },
@@ -603,7 +618,7 @@ async def test_mac_compute_shadow_mode_e2e_flow(
         },
     )
     assert ok_mdm.status_code == 200
-    assert ok_mdm.json()["version"] == 1
+    assert ok_mdm.json()["version"] == initial_version + 1
     assert ok_mdm.json()["settings"]["require_strict_mdm"] is True
     assert ok_mdm.json()["live_emissions_active"] is False
 

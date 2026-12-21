@@ -6252,7 +6252,7 @@ CREATE TABLE public.mac_compute_im_settings (
     mode text DEFAULT 'shadow'::text NOT NULL,
     shadow_emission_share_bps integer DEFAULT 1000 NOT NULL,
     expected_team_id text DEFAULT 'HS4W876DT9'::text NOT NULL,
-    allowed_binary_sha256s jsonb DEFAULT '["04509447560686e51966dac12f2f5f6f5ba6177ae4a2852a2c871aea20937201"]'::jsonb NOT NULL,
+    allowed_binary_sha256s jsonb DEFAULT '["65638d4cf2e83ce0b9ee678606142fd2a34fe2f455fa5ea4f5580f782cae3198", "04509447560686e51966dac12f2f5f6f5ba6177ae4a2852a2c871aea20937201"]'::jsonb NOT NULL,
     require_strict_mdm boolean DEFAULT false NOT NULL,
     min_tier text DEFAULT 'tier2'::text NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
