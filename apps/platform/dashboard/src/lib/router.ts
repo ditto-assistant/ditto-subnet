@@ -23,6 +23,7 @@ export type PageName =
   | "generators"
   | "context-models"
   | "popi"
+  | "mac-compute"
   | "benchmark";
 
 export type OperationsView = "validators" | "screeners" | "builds";
@@ -80,7 +81,11 @@ export const PAGES: Record<PageName, { title: string; sub: string }> = {
   },
   popi: {
     title: "PoPI",
-    sub: "Proof of Product Improvement · dynamic burn, shipped receipts, capabilities, and council verdicts",
+    sub: "Proof of Product Improvement · dynamic burn, shipped receipts, capabilities, security pentest rubric, and council verdicts",
+  },
+  "mac-compute": {
+    title: "Mac Compute (Shadow)",
+    sub: "Apple Silicon Sub-IM · Secure Enclave Tier 2 attestation, VM slots, Metal GFLOPS, and simulated shadow weights (0% live emissions)",
   },
   benchmark: {
     title: "Benchmark",

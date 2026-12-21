@@ -682,3 +682,173 @@ def test_ledger_pin_persists_and_replays_popi_weight_envelope() -> None:
         resp = response_from_pin(pin, stale=stale, now=now)
         assert resp.popi_weight_envelope == envelope
         assert resp.stale is stale
+
+
+@pytest.mark.asyncio
+async def test_popi_mac_runner_security_track_tiers_and_private_disclosure_guard(
+    popi_client: AsyncClient,
+) -> None:
+    client = popi_client
+
+    # 1. Public security policy endpoint exposes T1/T2/T3 rubric and disclosure rules
+    pol = await client.get("/api/v1/public/popi/security-policy")
+    assert pol.status_code == 200
+    pol_body = pol.json()
+    assert pol_body["track"] == "mac_runner_security"
+    assert pol_body["target_repo"] == "ditto-assistant/mac-runner"
+    assert pol_body["disclosure_channel"] == "private_advisory_or_encrypted_submission"
+    assert pol_body["reproducible_poc_required"] is True
+    assert {t["tier"]: t["credits"] for t in pol_body["tier_rubric"]} == {
+        "T1": 1.0,
+        "T2": 3.0,
+        "T3": 8.0,
+    }
+
+    # 2. Private disclosure guard rejects public channel or missing PoC requirement
+    bad_public = await client.post(
+        "/api/v1/admin/popi/evaluations",
+        headers=ADMIN_HEADERS,
+        json={
+            "track": "mac_runner_security",
+            "submission_id": "sec-bad-public",
+            "miner_coldkey": "ck_sec",
+            "miner_hotkey": "hk_sec",
+            "source_sha256": SHA_A,
+            "stage1_gate_passed": True,
+            "disclosure_channel": "public",
+            "reproducible_poc_required": True,
+            "target_repo": "ditto-assistant/mac-runner",
+            "actor": "council-bot@heyditto.ai",
+        },
+    )
+    assert bad_public.status_code == 422
+
+    bad_no_poc = await client.post(
+        "/api/v1/admin/popi/evaluations",
+        headers=ADMIN_HEADERS,
+        json={
+            "track": "mac_runner_security",
+            "submission_id": "sec-bad-nopoc",
+            "miner_coldkey": "ck_sec",
+            "miner_hotkey": "hk_sec",
+            "source_sha256": SHA_A,
+            "stage1_gate_passed": True,
+            "disclosure_channel": "private_advisory_or_encrypted_submission",
+            "reproducible_poc_required": False,
+            "target_repo": "ditto-assistant/mac-runner",
+            "actor": "council-bot@heyditto.ai",
+        },
+    )
+    assert bad_no_poc.status_code == 422
+
+    # 3. Record unpatched (fix_merged=False) security eval: redacted publicly
+    ev_priv = await client.post(
+        "/api/v1/admin/popi/evaluations",
+        headers=ADMIN_HEADERS,
+        json={
+            "track": "mac_runner_security",
+            "submission_id": "sec-0day-001",
+            "miner_coldkey": "ck_sec",
+            "miner_hotkey": "hk_sec",
+            "source_sha256": SHA_A,
+            "stage1_gate_passed": True,
+            "stage1_score": 1.0,
+            "council_votes": [
+                _make_vote("gemini", "accept", "T3").model_dump(),
+                _make_vote("openai", "accept", "T3").model_dump(),
+            ],
+            "public_rationale": "SENSITIVE: 0-day VM escape PoC details.",
+            "fix_merged": False,
+            "actor": "council-bot@heyditto.ai",
+        },
+    )
+    assert ev_priv.status_code == 201
+    ev_priv_body = ev_priv.json()
+    assert ev_priv_body["recommended_tier"] == "T3"
+    assert (
+        ev_priv_body["disclosure_channel"] == "private_advisory_or_encrypted_submission"
+    )
+    assert ev_priv_body["reproducible_poc_required"] is True
+    assert ev_priv_body["target_repo"] == "ditto-assistant/mac-runner"
+    assert ev_priv_body["fix_merged"] is False
+
+    # Public endpoint must redact sensitive 0-day details until fix_merged=True
+    pub_sec_ev = await client.get("/api/v1/public/popi/evaluations/sec-0day-001")
+    assert pub_sec_ev.status_code == 200
+    pub_item = pub_sec_ev.json()["items"][0]
+    assert pub_item["redacted_for_responsible_disclosure"] is True
+    assert "SENSITIVE" not in (pub_item["public_rationale"] or "")
+    assert all(
+        "Withheld under responsible disclosure" in v["rationale"]
+        for v in pub_item["council_votes"]
+    )
+
+    # Admin endpoint preserves the full internal rationale for council/operator review
+    adm_sec_ev = await client.get(
+        "/api/v1/admin/popi/evaluations",
+        headers=ADMIN_HEADERS,
+        params={"submission_id": "sec-0day-001"},
+    )
+    assert adm_sec_ev.status_code == 200
+    assert "SENSITIVE" in adm_sec_ev.json()["items"][0]["public_rationale"]
+
+    # 4. Mint T1 (1), T2 (3), and T3 (8) receipts on mac_runner_security track
+    for tier, slug, expected_credit in [
+        ("T1", "mac-runner-pf-regression-guard", 1.0),
+        ("T2", "mac-runner-sidecar-csrf-fix", 3.0),
+        ("T3", "mac-runner-tier2-vm-escape-fix", 8.0),
+    ]:
+        mint = await client.post(
+            "/api/v1/admin/popi/receipts",
+            headers=ADMIN_HEADERS,
+            json={
+                "track": "mac_runner_security",
+                "miner_coldkey": f"ck_{tier}",
+                "miner_hotkey": f"hk_{tier}",
+                "submission_id": f"sub-sec-{tier.lower()}",
+                "source_sha256": SHA_B,
+                "feature_slug": slug,
+                "feature_title": f"Mac Runner Security {tier}",
+                "feature_summary": f"Verified {tier} hardening fix in mac-runner.",
+                "impact_tier": tier,
+                "blog_post_url": f"https://heyditto.ai/security/{slug}",
+                "private_merge_attestation_sha": ATT_A,
+                "council_verdict": {
+                    "consensus": "unanimous_accept",
+                    "votes": [
+                        _make_vote("gemini", "accept", tier).model_dump(),
+                        _make_vote("openai", "accept", tier).model_dump(),
+                    ],
+                },
+                "actor": "peyton@heyditto.ai",
+                "confirmation": f"MINT POPI RECEIPT {slug}",
+            },
+        )
+        assert mint.status_code == 201
+        m_body = mint.json()
+        assert m_body["track"] == "mac_runner_security"
+        assert m_body["tier_credit"] == expected_credit
+        assert (
+            m_body["disclosure_channel"] == "private_advisory_or_encrypted_submission"
+        )
+        assert m_body["target_repo"] == "ditto-assistant/mac-runner"
+
+    # Capabilities catalog filters cleanly by track=mac_runner_security
+    sec_caps = await client.get(
+        "/api/v1/public/popi/capabilities",
+        params={"track": "mac_runner_security"},
+    )
+    assert sec_caps.status_code == 200
+    assert sec_caps.json()["count"] == 3
+
+    # Leaderboard weights reflect 1:3:8 credit ratio for T1/T2/T3 security receipts
+    lb = await client.get("/api/v1/public/popi/leaderboard")
+    assert lb.status_code == 200
+    entries = {e["miner_hotkey"]: e for e in lb.json()["entries"]}
+    assert entries["hk_T3"]["active_security_receipts"] == 1
+    assert entries["hk_T3"]["total_weight"] == pytest.approx(
+        entries["hk_T1"]["total_weight"] * 8.0, rel=1e-3
+    )
+    assert entries["hk_T2"]["total_weight"] == pytest.approx(
+        entries["hk_T1"]["total_weight"] * 3.0, rel=1e-3
+    )

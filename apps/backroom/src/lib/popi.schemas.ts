@@ -5,7 +5,11 @@ import { z } from 'zod'
 // validation, CAS version checks, and exact confirmation phrases.
 
 const popiMode = z.enum(['off', 'shadow', 'hybrid', 'enforce'])
-const popiTrack = z.enum(['agent', 'generator'])
+const popiTrack = z.enum(['agent', 'generator', 'mac_runner_security'])
+const popiDisclosureChannel = z.enum([
+  'public',
+  'private_advisory_or_encrypted_submission',
+])
 const popiTaperCurve = z.enum(['power_law', 'exponential'])
 const popiImpactTier = z.enum(['T1', 'T2', 'T3'])
 const popiCouncilStatus = z.enum([
@@ -77,6 +81,7 @@ export const popiStatusResponseSchema = z.object({
   as_of: z.string(),
   active_agent_receipts: z.number().int(),
   active_generator_receipts: z.number().int(),
+  active_security_receipts: z.number().int().default(0),
   revoked_receipts: z.number().int(),
   capabilities_count: z.number().int(),
   gate_slice_active_submissions: z.number().int(),
@@ -171,6 +176,10 @@ export const recordPopiEvaluationInputSchema = z
     cited_blog_url: z.string().max(512).optional(),
     cited_submission_id: z.string().max(128).optional(),
     gate_slice_eligible: z.boolean().optional(),
+    disclosure_channel: popiDisclosureChannel.optional(),
+    reproducible_poc_required: z.boolean().optional(),
+    target_repo: z.string().min(1).max(200).optional(),
+    fix_merged: z.boolean().optional(),
   })
   .strict()
 
@@ -202,6 +211,8 @@ export const mintPopiReceiptInputSchema = z
         { message: 'unanimous_accept requires at least one accept vote and no reject votes' },
       ),
     shipped_at: z.string().optional(),
+    disclosure_channel: popiDisclosureChannel.optional(),
+    target_repo: z.string().min(1).max(200).optional(),
     confirmation: z.string().min(1).max(128),
   })
   .strict()

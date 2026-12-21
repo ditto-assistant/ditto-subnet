@@ -204,6 +204,7 @@ def compute_popi_weights(
     coldkey_by_hotkey: dict[str, str] = {}
     agent_counts: dict[str, int] = {}
     gen_counts: dict[str, int] = {}
+    sec_counts: dict[str, int] = {}
     gate_counts: dict[str, int] = {}
 
     for receipt in receipts:
@@ -225,6 +226,10 @@ def compute_popi_weights(
         if receipt.track == "agent":
             agent_raw[hk] = agent_raw.get(hk, 0.0) + effective
             agent_counts[hk] = agent_counts.get(hk, 0) + 1
+        elif receipt.track == "mac_runner_security":
+            # Security hardening receipts earn T1/T2/T3 product-improvement credits.
+            agent_raw[hk] = agent_raw.get(hk, 0.0) + effective
+            sec_counts[hk] = sec_counts.get(hk, 0) + 1
         elif receipt.track == "generator":
             gen_raw[hk] = gen_raw.get(hk, 0.0) + effective
             gen_counts[hk] = gen_counts.get(hk, 0) + 1
@@ -334,6 +339,7 @@ def compute_popi_weights(
                 total_weight=total_w,
                 active_agent_receipts=agent_counts.get(hk, 0),
                 active_generator_receipts=gen_counts.get(hk, 0),
+                active_security_receipts=sec_counts.get(hk, 0),
                 gate_slice_submissions=gate_counts.get(hk, 0),
             )
         )
@@ -534,13 +540,37 @@ def receipt_to_row(
         shipped_at=receipt.shipped_at,
         revoked_at=receipt.revoked_at,
         revocation_reason=receipt.revocation_reason,
+        disclosure_channel=receipt.disclosure_channel,  # type: ignore[arg-type]
+        target_repo=receipt.target_repo,
         minted_by=receipt.minted_by,
         created_at=receipt.created_at,
     )
 
 
-def evaluation_to_row(ev: PopiEvaluation) -> PopiEvaluationRow:
+_REDACTED_DISCLOSURE_NOTICE = (
+    "Private security evaluation for ditto-assistant/mac-runner is under "
+    "responsible disclosure. Technical details remain withheld until a fix merges."
+)
+_REDACTED_VOTE_RATIONALE = (
+    "[Withheld under responsible disclosure until fix merges in "
+    "ditto-assistant/mac-runner]"
+)
+
+
+def evaluation_to_row(
+    ev: PopiEvaluation, *, public_view: bool = False
+) -> PopiEvaluationRow:
     votes = [PopiCouncilVote.model_validate(v) for v in (ev.council_votes_json or [])]
+    redact = (
+        public_view and ev.track == "mac_runner_security" and not bool(ev.fix_merged)
+    )
+    if redact:
+        votes = [
+            v.model_copy(update={"rationale": _REDACTED_VOTE_RATIONALE}) for v in votes
+        ]
+        public_rationale: str | None = _REDACTED_DISCLOSURE_NOTICE
+    else:
+        public_rationale = ev.public_rationale
     return PopiEvaluationRow(
         evaluation_id=ev.evaluation_id,
         track=ev.track,  # type: ignore[arg-type]
@@ -554,10 +584,15 @@ def evaluation_to_row(ev: PopiEvaluation) -> PopiEvaluationRow:
         recommended_tier=ev.recommended_tier,  # type: ignore[arg-type]
         council_votes=votes,
         rejection_code=ev.rejection_code,  # type: ignore[arg-type]
-        public_rationale=ev.public_rationale,
+        public_rationale=public_rationale,
         cited_blog_url=ev.cited_blog_url,
         cited_submission_id=ev.cited_submission_id,
         gate_slice_eligible=ev.gate_slice_eligible,
+        disclosure_channel=ev.disclosure_channel,  # type: ignore[arg-type]
+        reproducible_poc_required=bool(ev.reproducible_poc_required),
+        target_repo=ev.target_repo,
+        fix_merged=bool(ev.fix_merged),
+        redacted_for_responsible_disclosure=redact,
         recorded_by=ev.recorded_by,
         evaluated_at=ev.evaluated_at,
     )
@@ -638,6 +673,8 @@ async def mint_receipt(
         private_merge_attestation_sha=payload.private_merge_attestation_sha,
         council_verdict_json=payload.council_verdict.model_dump(mode="json"),
         shipped_at=shipped_at,
+        disclosure_channel=payload.disclosure_channel,
+        target_repo=payload.target_repo,
         minted_by=payload.actor,
         created_at=ts,
     )
@@ -742,6 +779,10 @@ async def record_evaluation(
         cited_blog_url=payload.cited_blog_url,
         cited_submission_id=payload.cited_submission_id,
         gate_slice_eligible=gate_eligible,
+        disclosure_channel=payload.disclosure_channel,
+        reproducible_poc_required=bool(payload.reproducible_poc_required),
+        target_repo=payload.target_repo,
+        fix_merged=bool(payload.fix_merged),
         recorded_by=payload.actor,
         evaluated_at=ts,
     )
@@ -891,6 +932,9 @@ async def build_status(
         active_agent_receipts=sum(1 for r in active_receipts if r.track == "agent"),
         active_generator_receipts=sum(
             1 for r in active_receipts if r.track == "generator"
+        ),
+        active_security_receipts=sum(
+            1 for r in active_receipts if r.track == "mac_runner_security"
         ),
         revoked_receipts=revoked_count,
         capabilities_count=cap_count,

@@ -3661,6 +3661,75 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/mac-compute/nodes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Admin Mac Compute Nodes */
+        get: operations["list_admin_mac_compute_nodes_api_v1_admin_mac_compute_nodes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/mac-compute/probe-receipt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Admin Mac Compute Probe Receipt */
+        post: operations["post_admin_mac_compute_probe_receipt_api_v1_admin_mac_compute_probe_receipt_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/mac-compute/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Admin Mac Compute Settings */
+        get: operations["get_admin_mac_compute_settings_api_v1_admin_mac_compute_settings_get"];
+        put?: never;
+        /** Post Admin Mac Compute Settings */
+        post: operations["post_admin_mac_compute_settings_api_v1_admin_mac_compute_settings_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/mac-compute/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Admin Mac Compute Status */
+        get: operations["get_admin_mac_compute_status_api_v1_admin_mac_compute_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/miner-fees": {
         parameters: {
             query?: never;
@@ -8386,6 +8455,91 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mac-compute/challenge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create Mac Compute Challenge */
+        post: operations["create_mac_compute_challenge_api_v1_mac_compute_challenge_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mac-compute/heartbeat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Heartbeat Mac Compute Node */
+        post: operations["heartbeat_mac_compute_node_api_v1_mac_compute_heartbeat_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mac-compute/leaderboard": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Mac Compute Leaderboard */
+        get: operations["get_mac_compute_leaderboard_api_v1_mac_compute_leaderboard_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mac-compute/register": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Register Mac Compute Node */
+        post: operations["register_mac_compute_node_api_v1_mac_compute_register_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mac-compute/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Mac Compute Status */
+        get: operations["get_mac_compute_status_api_v1_mac_compute_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me": {
         parameters: {
             query?: never;
@@ -10355,6 +10509,23 @@ export interface paths {
         };
         /** Public Popi Receipts */
         get: operations["public_popi_receipts_api_v1_public_popi_receipts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/popi/security-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Public Popi Security Policy */
+        get: operations["public_popi_security_policy_api_v1_public_popi_security_policy_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -36837,6 +37008,490 @@ export interface components {
             /** Per Capability */
             per_capability: components["schemas"]["LongMemCapabilityScore"][];
         };
+        /**
+         * MacComputeAttestationReportWire
+         * @description Wire shape of ``mac-runner`` ``AttestationReport`` JSON.
+         *
+         *     ``payload`` is kept as a raw dict so canonical sorted-key JSON signature
+         *     verification matches Swift ``JSONEncoder`` byte-for-byte without injecting
+         *     default/null keys that were omitted when signing.
+         */
+        MacComputeAttestationReportWire: {
+            /** Payload */
+            payload: {
+                [key: string]: unknown;
+            };
+            /** Publickeybase64 */
+            publicKeyBase64?: string | null;
+            /** Publickeypem */
+            publicKeyPEM?: string | null;
+            /**
+             * Signaturealgorithm
+             * @default ECDSA-P256-SHA256
+             */
+            signatureAlgorithm: string;
+            /** Signaturebase64 */
+            signatureBase64: string;
+        };
+        /**
+         * MacComputeChallengeRequest
+         * @description Request a single-use 32-byte hex attestation challenge.
+         */
+        MacComputeChallengeRequest: {
+            /** Miner Hotkey */
+            miner_hotkey: string;
+        };
+        /**
+         * MacComputeChallengeResponse
+         * @description Single-use replay-protected attestation challenge.
+         */
+        MacComputeChallengeResponse: {
+            /** Challenge */
+            challenge: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Ttl Seconds */
+            ttl_seconds: number;
+        };
+        /**
+         * MacComputeHeartbeatRequest
+         * @description Periodic liveness/slot heartbeat with optional fresh attestation.
+         */
+        MacComputeHeartbeatRequest: {
+            attestation_report?: components["schemas"]["MacComputeAttestationReportWire"] | null;
+            /** Available Vm Slots */
+            available_vm_slots: number;
+            /** Challenge */
+            challenge?: string | null;
+            /** Max Vm Slots */
+            max_vm_slots?: number | null;
+            /** Metal Gflops */
+            metal_gflops?: number | null;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Node Id */
+            node_id: string;
+            /**
+             * Paused
+             * @default false
+             */
+            paused: boolean;
+            /** Uptime Seconds 24H */
+            uptime_seconds_24h?: number | null;
+        };
+        /**
+         * MacComputeHostCapabilities
+         * @description Apple Silicon host hardware summary from ``mac-runner probe``.
+         */
+        MacComputeHostCapabilities: {
+            /**
+             * Available Vm Slots
+             * @default 2
+             */
+            available_vm_slots: number;
+            /**
+             * Chip Model
+             * @default Apple Silicon
+             */
+            chip_model: string;
+            /**
+             * Hardware Model
+             * @default Mac
+             */
+            hardware_model: string;
+            /**
+             * Max Vm Slots
+             * @default 2
+             */
+            max_vm_slots: number;
+            /**
+             * Metal Gflops
+             * @default 0
+             */
+            metal_gflops: number;
+            /**
+             * Total Physical Cores
+             * @default 0
+             */
+            total_physical_cores: number;
+            /**
+             * Unified Memory Bytes
+             * @default 0
+             */
+            unified_memory_bytes: number;
+        };
+        /**
+         * MacComputeHotkeyWeightRow
+         * @description Aggregated shadow & live weight per owner hotkey.
+         */
+        MacComputeHotkeyWeightRow: {
+            /** Available Vm Slots */
+            available_vm_slots: number;
+            /**
+             * Live Weight Bps
+             * @default 0
+             */
+            live_weight_bps: number;
+            /** Node Count */
+            node_count: number;
+            /** Owner Hotkey */
+            owner_hotkey: string;
+            /** Shadow Score */
+            shadow_score: number;
+            /** Shadow Weight Bps */
+            shadow_weight_bps: number;
+            /** Tier2 Node Count */
+            tier2_node_count: number;
+            /** Total Metal Gflops */
+            total_metal_gflops: number;
+            /** Total Vm Slots */
+            total_vm_slots: number;
+        };
+        /**
+         * MacComputeLeaderboardResponse
+         * @description Public Shadow-Mode Mac Compute leaderboard.
+         */
+        MacComputeLeaderboardResponse: {
+            /** Active Tier2 Nodes */
+            active_tier2_nodes: number;
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
+            /** Available Vm Slots */
+            available_vm_slots: number;
+            /** Hotkeys */
+            hotkeys: components["schemas"]["MacComputeHotkeyWeightRow"][];
+            /** Live Emission Share Bps */
+            live_emission_share_bps: number;
+            /** Live Emissions Active */
+            live_emissions_active: boolean;
+            /**
+             * Min Tier
+             * @enum {string}
+             */
+            min_tier: "tier1" | "tier2" | "tier2-mdm";
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
+            /** Nodes */
+            nodes: components["schemas"]["MacComputeNodeRow"][];
+            /** Require Strict Mdm */
+            require_strict_mdm: boolean;
+            /** Shadow Emission Share Bps */
+            shadow_emission_share_bps: number;
+            /** Total Metal Gflops */
+            total_metal_gflops: number;
+            /** Total Nodes */
+            total_nodes: number;
+            /** Total Vm Slots */
+            total_vm_slots: number;
+        };
+        /** MacComputeNodePage */
+        MacComputeNodePage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["MacComputeNodeRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /**
+         * MacComputeNodeRow
+         * @description Public / admin view of a registered Mac Compute node.
+         */
+        MacComputeNodeRow: {
+            /** Available Vm Slots */
+            available_vm_slots: number;
+            /** Blocking Reasons */
+            blocking_reasons?: string[];
+            /** Chip Model */
+            chip_model: string;
+            /** Hardware Model */
+            hardware_model: string;
+            /**
+             * Key Backing
+             * @enum {string}
+             */
+            key_backing: "secure-enclave" | "software-fallback";
+            /** Last Attestation At */
+            last_attestation_at?: string | null;
+            /** Last Heartbeat At */
+            last_heartbeat_at?: string | null;
+            /**
+             * Live Weight Bps
+             * @default 0
+             */
+            live_weight_bps: number;
+            /** Max Vm Slots */
+            max_vm_slots: number;
+            /** Metal Gflops */
+            metal_gflops: number;
+            /** Node Fingerprint */
+            node_fingerprint: string;
+            /** Node Id */
+            node_id: string;
+            /** Owner Hotkey */
+            owner_hotkey: string;
+            /** Runner Binary Sha256 */
+            runner_binary_sha256?: string | null;
+            /**
+             * Security Tier
+             * @enum {string}
+             */
+            security_tier: "tier1" | "tier2" | "tier2-mdm";
+            /** Shadow Score */
+            shadow_score: number;
+            /** Shadow Weight Bps */
+            shadow_weight_bps: number;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "ditto_desktop_sidecar" | "standalone_miner";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "paused" | "drained" | "revoked";
+            /** Team Identifier */
+            team_identifier?: string | null;
+            /** Tier2 Eligible */
+            tier2_eligible: boolean;
+            /** Tier2 Strict Mdm Eligible */
+            tier2_strict_mdm_eligible: boolean;
+            /** Total Physical Cores */
+            total_physical_cores: number;
+            /** Unified Memory Bytes */
+            unified_memory_bytes: number;
+            /** Uptime Seconds 24H */
+            uptime_seconds_24h: number;
+            /** Verified Probe Passes */
+            verified_probe_passes: number;
+        };
+        /**
+         * MacComputeProbeReceiptRequest
+         * @description Record a synthetic liveness/attestation/benchmark probe receipt.
+         */
+        MacComputeProbeReceiptRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Challenge */
+            challenge?: string | null;
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            /** Latency Ms */
+            latency_ms?: number | null;
+            /** Metal Gflops */
+            metal_gflops?: number | null;
+            /** Node Id */
+            node_id: string;
+            /** Passed */
+            passed: boolean;
+            /**
+             * Probe Type
+             * @enum {string}
+             */
+            probe_type: "liveness" | "attestation" | "benchmark";
+        };
+        /** MacComputeProbeReceiptRow */
+        MacComputeProbeReceiptRow: {
+            /** Challenge */
+            challenge?: string | null;
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            /** Latency Ms */
+            latency_ms?: number | null;
+            /** Metal Gflops */
+            metal_gflops?: number | null;
+            /** Node Id */
+            node_id: string;
+            /** Passed */
+            passed: boolean;
+            /**
+             * Probe Type
+             * @enum {string}
+             */
+            probe_type: "liveness" | "attestation" | "benchmark";
+            /**
+             * Receipt Id
+             * Format: uuid
+             */
+            receipt_id: string;
+            /**
+             * Recorded At
+             * Format: date-time
+             */
+            recorded_at: string;
+            /** Recorded By */
+            recorded_by: string;
+        };
+        /**
+         * MacComputeRegisterRequest
+         * @description Register or re-attest an Apple Silicon node using a signed report.
+         */
+        MacComputeRegisterRequest: {
+            attestation_report: components["schemas"]["MacComputeAttestationReportWire"];
+            capabilities?: components["schemas"]["MacComputeHostCapabilities"];
+            /** Challenge */
+            challenge: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /**
+             * Source
+             * @default standalone_miner
+             * @enum {string}
+             */
+            source: "ditto_desktop_sidecar" | "standalone_miner";
+        };
+        /**
+         * MacComputeSettingsUpdate
+         * @description CAS-guarded operator mutation of Mac Compute Sub-IM settings.
+         */
+        MacComputeSettingsUpdate: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Version */
+            expected_version: number;
+            /** Reason */
+            reason: string;
+            settings: components["schemas"]["MacComputeSettingsValues"];
+        };
+        /**
+         * MacComputeSettingsValues
+         * @description Operator-controlled policy stored in ``mac_compute_im_settings``.
+         */
+        MacComputeSettingsValues: {
+            /** Allowed Binary Sha256S */
+            allowed_binary_sha256s?: string[];
+            /**
+             * Expected Team Id
+             * @default HS4W876DT9
+             */
+            expected_team_id: string;
+            /**
+             * Min Tier
+             * @default tier2
+             * @enum {string}
+             */
+            min_tier: "tier1" | "tier2" | "tier2-mdm";
+            /**
+             * Mode
+             * @default shadow
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
+            /**
+             * Require Strict Mdm
+             * @default false
+             */
+            require_strict_mdm: boolean;
+            /**
+             * Shadow Emission Share Bps
+             * @default 1000
+             */
+            shadow_emission_share_bps: number;
+        };
+        /**
+         * MacComputeSettingsView
+         * @description Read view of ``mac_compute_im_settings`` singleton.
+         */
+        MacComputeSettingsView: {
+            /** Confirmation Hint */
+            confirmation_hint: string;
+            /** Live Emissions Active */
+            live_emissions_active: boolean;
+            settings: components["schemas"]["MacComputeSettingsValues"];
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+            /** Version */
+            version: number;
+        };
+        /**
+         * MacComputeStatusResponse
+         * @description Public or admin summary of Shadow-Mode Mac Compute Sub-IM.
+         */
+        MacComputeStatusResponse: {
+            /** Active Nodes */
+            active_nodes: number;
+            /** Active Strict Mdm Nodes */
+            active_strict_mdm_nodes: number;
+            /** Active Tier2 Nodes */
+            active_tier2_nodes: number;
+            /** Allowed Binary Sha256S */
+            allowed_binary_sha256s: string[];
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
+            /** Available Vm Slots */
+            available_vm_slots: number;
+            /** Ditto Desktop Nodes */
+            ditto_desktop_nodes: number;
+            /** Expected Team Id */
+            expected_team_id: string;
+            /** Live Emission Share Bps */
+            live_emission_share_bps: number;
+            /** Live Emissions Active */
+            live_emissions_active: boolean;
+            /**
+             * Min Tier
+             * @enum {string}
+             */
+            min_tier: "tier1" | "tier2" | "tier2-mdm";
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
+            /** Passed Probe Receipts */
+            passed_probe_receipts: number;
+            /** Require Strict Mdm */
+            require_strict_mdm: boolean;
+            /** Settings Version */
+            settings_version: number;
+            /** Shadow Emission Share Bps */
+            shadow_emission_share_bps: number;
+            /** Standalone Miner Nodes */
+            standalone_miner_nodes: number;
+            /** Total Live Weight Bps */
+            total_live_weight_bps: number;
+            /** Total Metal Gflops */
+            total_metal_gflops: number;
+            /** Total Nodes */
+            total_nodes: number;
+            /** Total Probe Receipts */
+            total_probe_receipts: number;
+            /** Total Shadow Weight Bps */
+            total_shadow_weight_bps: number;
+            /** Total Vm Slots */
+            total_vm_slots: number;
+        };
         /** ManualBatchEnvelope */
         ManualBatchEnvelope: {
             /** Collector Policy Digest */
@@ -40945,7 +41600,7 @@ export interface components {
              * Track
              * @enum {string}
              */
-            track: "agent" | "generator";
+            track: "agent" | "generator" | "mac_runner_security";
         };
         /** PopiCapabilityUpsertRequest */
         PopiCapabilityUpsertRequest: {
@@ -40968,7 +41623,7 @@ export interface components {
              * Track
              * @enum {string}
              */
-            track: "agent" | "generator";
+            track: "agent" | "generator" | "mac_runner_security";
         };
         /**
          * PopiCouncilVerdictSummary
@@ -41037,6 +41692,13 @@ export interface components {
             cited_submission_id?: string | null;
             /** Council Votes */
             council_votes?: components["schemas"]["PopiCouncilVote"][];
+            /** Disclosure Channel */
+            disclosure_channel?: ("public" | "private_advisory_or_encrypted_submission") | null;
+            /**
+             * Fix Merged
+             * @default false
+             */
+            fix_merged: boolean;
             /** Gate Slice Eligible */
             gate_slice_eligible?: boolean | null;
             /** Miner Coldkey */
@@ -41051,6 +41713,8 @@ export interface components {
             public_rationale?: string | null;
             /** Rejection Code */
             rejection_code?: ("BELOW_RESEARCHABILITY_GATE" | "ALREADY_SHIPPED_IN_PRODUCT" | "OVERFIT_OR_BENCH_SPECIFIC" | "NO_MATERIAL_NOVELTY" | "HARNESS_ONLY_OPTIMIZATION") | null;
+            /** Reproducible Poc Required */
+            reproducible_poc_required?: boolean | null;
             /** Source Sha256 */
             source_sha256: string;
             /** Stage1 Gate Passed */
@@ -41059,11 +41723,13 @@ export interface components {
             stage1_score?: number | null;
             /** Submission Id */
             submission_id: string;
+            /** Target Repo */
+            target_repo?: string | null;
             /**
              * Track
              * @enum {string}
              */
-            track: "agent" | "generator";
+            track: "agent" | "generator" | "mac_runner_security";
         };
         /** PopiEvaluationRow */
         PopiEvaluationRow: {
@@ -41078,6 +41744,8 @@ export interface components {
             council_status: "accepted" | "rejected" | "needs_tiebreaker" | "needs_human_review" | "gate_only";
             /** Council Votes */
             council_votes?: components["schemas"]["PopiCouncilVote"][];
+            /** Disclosure Channel */
+            disclosure_channel?: ("public" | "private_advisory_or_encrypted_submission") | null;
             /**
              * Evaluated At
              * Format: date-time
@@ -41088,6 +41756,11 @@ export interface components {
              * Format: uuid
              */
             evaluation_id: string;
+            /**
+             * Fix Merged
+             * @default false
+             */
+            fix_merged: boolean;
             /** Gate Slice Eligible */
             gate_slice_eligible: boolean;
             /** Miner Coldkey */
@@ -41100,8 +41773,18 @@ export interface components {
             recommended_tier?: ("T1" | "T2" | "T3") | null;
             /** Recorded By */
             recorded_by: string;
+            /**
+             * Redacted For Responsible Disclosure
+             * @default false
+             */
+            redacted_for_responsible_disclosure: boolean;
             /** Rejection Code */
             rejection_code?: ("BELOW_RESEARCHABILITY_GATE" | "ALREADY_SHIPPED_IN_PRODUCT" | "OVERFIT_OR_BENCH_SPECIFIC" | "NO_MATERIAL_NOVELTY" | "HARNESS_ONLY_OPTIMIZATION") | null;
+            /**
+             * Reproducible Poc Required
+             * @default false
+             */
+            reproducible_poc_required: boolean;
             /** Source Sha256 */
             source_sha256: string;
             /** Stage1 Gate Passed */
@@ -41110,11 +41793,13 @@ export interface components {
             stage1_score?: number | null;
             /** Submission Id */
             submission_id: string;
+            /** Target Repo */
+            target_repo?: string | null;
             /**
              * Track
              * @enum {string}
              */
-            track: "agent" | "generator";
+            track: "agent" | "generator" | "mac_runner_security";
         };
         /**
          * PopiMinerWeightRow
@@ -41125,6 +41810,11 @@ export interface components {
             active_agent_receipts: number;
             /** Active Generator Receipts */
             active_generator_receipts: number;
+            /**
+             * Active Security Receipts
+             * @default 0
+             */
+            active_security_receipts: number;
             /** Agent Popi Weight */
             agent_popi_weight: number;
             /** Gate Slice Submissions */
@@ -41175,6 +41865,7 @@ export interface components {
              * @enum {string}
              */
             mode: "off" | "shadow" | "hybrid" | "enforce";
+            security_track_policy?: components["schemas"]["PopiSecurityTrackPolicy"];
             /**
              * Taper Curve
              * @enum {string}
@@ -41210,6 +41901,8 @@ export interface components {
             /** Confirmation */
             confirmation: string;
             council_verdict: components["schemas"]["PopiCouncilVerdictSummary"];
+            /** Disclosure Channel */
+            disclosure_channel?: ("public" | "private_advisory_or_encrypted_submission") | null;
             /** Feature Slug */
             feature_slug: string;
             /** Feature Summary */
@@ -41233,11 +41926,13 @@ export interface components {
             source_sha256: string;
             /** Submission Id */
             submission_id: string;
+            /** Target Repo */
+            target_repo?: string | null;
             /**
              * Track
              * @enum {string}
              */
-            track: "agent" | "generator";
+            track: "agent" | "generator" | "mac_runner_security";
         };
         /** PopiReceiptPage */
         PopiReceiptPage: {
@@ -41282,6 +41977,8 @@ export interface components {
             current_effective_credit: number;
             /** Current Taper */
             current_taper: number;
+            /** Disclosure Channel */
+            disclosure_channel?: ("public" | "private_advisory_or_encrypted_submission") | null;
             /** Feature Slug */
             feature_slug: string;
             /** Feature Summary */
@@ -41319,13 +42016,72 @@ export interface components {
             source_sha256: string;
             /** Submission Id */
             submission_id: string;
+            /** Target Repo */
+            target_repo?: string | null;
             /** Tier Credit */
             tier_credit: number;
             /**
              * Track
              * @enum {string}
              */
-            track: "agent" | "generator";
+            track: "agent" | "generator" | "mac_runner_security";
+        };
+        /**
+         * PopiSecurityRubricTier
+         * @description One severity tier in the PoPI mac_runner_security pentest rubric.
+         */
+        PopiSecurityRubricTier: {
+            /** Credits */
+            credits: number;
+            /** Severity */
+            severity: string;
+            /** Summary */
+            summary: string;
+            /**
+             * Tier
+             * @enum {string}
+             */
+            tier: "T1" | "T2" | "T3";
+        };
+        /**
+         * PopiSecurityTrackPolicy
+         * @description Authoritative PoPI policy & responsible disclosure rules for mac-runner.
+         */
+        PopiSecurityTrackPolicy: {
+            /**
+             * Disclosure Channel
+             * @default private_advisory_or_encrypted_submission
+             * @enum {string}
+             */
+            disclosure_channel: "public" | "private_advisory_or_encrypted_submission";
+            /**
+             * Private Until Fix Merged
+             * @default true
+             */
+            private_until_fix_merged: boolean;
+            /**
+             * Reproducible Poc Required
+             * @default true
+             */
+            reproducible_poc_required: boolean;
+            /**
+             * Target Repo
+             * @default ditto-assistant/mac-runner
+             */
+            target_repo: string;
+            /** Tier Rubric */
+            tier_rubric?: components["schemas"]["PopiSecurityRubricTier"][];
+            /**
+             * Title
+             * @default Mac Runner Security & Pentest
+             */
+            title: string;
+            /**
+             * Track
+             * @default mac_runner_security
+             * @constant
+             */
+            track: "mac_runner_security";
         };
         /** PopiSettingsAuditRow */
         PopiSettingsAuditRow: {
@@ -41508,6 +42264,11 @@ export interface components {
             /** Active Generator Receipts */
             active_generator_receipts: number;
             /**
+             * Active Security Receipts
+             * @default 0
+             */
+            active_security_receipts: number;
+            /**
              * As Of
              * Format: date-time
              */
@@ -41542,6 +42303,7 @@ export interface components {
             recent_audit: components["schemas"]["PopiSettingsAuditRow"][];
             /** Revoked Receipts */
             revoked_receipts: number;
+            security_track_policy?: components["schemas"]["PopiSecurityTrackPolicy"];
             settings_view: components["schemas"]["PopiSettingsView"];
             /** Shadow L1 Distance */
             shadow_l1_distance: number;
@@ -66902,6 +67664,176 @@ export interface operations {
             };
         };
     };
+    list_admin_mac_compute_nodes_api_v1_admin_mac_compute_nodes_get: {
+        parameters: {
+            query?: {
+                owner_hotkey?: string | null;
+                source?: ("ditto_desktop_sidecar" | "standalone_miner") | null;
+                status?: ("active" | "paused" | "drained" | "revoked") | null;
+                tier2_only?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeNodePage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_admin_mac_compute_probe_receipt_api_v1_admin_mac_compute_probe_receipt_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MacComputeProbeReceiptRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeProbeReceiptRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_mac_compute_settings_api_v1_admin_mac_compute_settings_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeSettingsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_admin_mac_compute_settings_api_v1_admin_mac_compute_settings_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MacComputeSettingsUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeSettingsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_mac_compute_status_api_v1_admin_mac_compute_status_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_miner_fee_summary_api_v1_admin_miner_fees_get: {
         parameters: {
             query?: never;
@@ -67804,7 +68736,7 @@ export interface operations {
     list_popi_capabilities_api_v1_admin_popi_capabilities_get: {
         parameters: {
             query?: {
-                track?: ("agent" | "generator") | null;
+                track?: ("agent" | "generator" | "mac_runner_security") | null;
                 limit?: number;
                 offset?: number;
             };
@@ -67874,7 +68806,7 @@ export interface operations {
     list_popi_evaluations_api_v1_admin_popi_evaluations_get: {
         parameters: {
             query?: {
-                track?: ("agent" | "generator") | null;
+                track?: ("agent" | "generator" | "mac_runner_security") | null;
                 council_status?: ("accepted" | "rejected" | "needs_tiebreaker" | "needs_human_review" | "gate_only") | null;
                 submission_id?: string | null;
                 miner_coldkey?: string | null;
@@ -67947,7 +68879,7 @@ export interface operations {
     list_popi_receipts_api_v1_admin_popi_receipts_get: {
         parameters: {
             query?: {
-                track?: ("agent" | "generator") | null;
+                track?: ("agent" | "generator" | "mac_runner_security") | null;
                 miner_coldkey?: string | null;
                 include_revoked?: boolean;
                 limit?: number;
@@ -76199,6 +77131,156 @@ export interface operations {
             };
         };
     };
+    create_mac_compute_challenge_api_v1_mac_compute_challenge_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MacComputeChallengeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeChallengeResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    heartbeat_mac_compute_node_api_v1_mac_compute_heartbeat_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MacComputeHeartbeatRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeNodeRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_mac_compute_leaderboard_api_v1_mac_compute_leaderboard_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeLeaderboardResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    register_mac_compute_node_api_v1_mac_compute_register_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MacComputeRegisterRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeNodeRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_mac_compute_status_api_v1_mac_compute_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeStatusResponse"];
+                };
+            };
+        };
+    };
     me_api_v1_me_get: {
         parameters: {
             query?: never;
@@ -79475,7 +80557,7 @@ export interface operations {
     public_popi_capabilities_api_v1_public_popi_capabilities_get: {
         parameters: {
             query?: {
-                track?: ("agent" | "generator") | null;
+                track?: ("agent" | "generator" | "mac_runner_security") | null;
                 limit?: number;
                 offset?: number;
             };
@@ -79573,7 +80655,7 @@ export interface operations {
     public_popi_receipts_api_v1_public_popi_receipts_get: {
         parameters: {
             query?: {
-                track?: ("agent" | "generator") | null;
+                track?: ("agent" | "generator" | "mac_runner_security") | null;
                 miner_coldkey?: string | null;
                 limit?: number;
                 offset?: number;
@@ -79600,6 +80682,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    public_popi_security_policy_api_v1_public_popi_security_policy_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiSecurityTrackPolicy"];
                 };
             };
         };

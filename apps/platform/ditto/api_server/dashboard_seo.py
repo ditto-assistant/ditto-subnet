@@ -198,6 +198,14 @@ CRAWLABLE_PAGES += (
         "Dynamic innovation-scaled burn, time-tapered lifetime PoPI leaderboard, "
         "shipped capabilities catalog, and public council evaluation lookup.",
     ),
+    (
+        "/mac-compute",
+        "mac-compute",
+        "Mac Compute (Shadow) · Apple Silicon Sub-IM · Ditto SN118",
+        "Shadow-mode Apple Silicon compute leaderboard: Secure Enclave Tier 2 "
+        "attestation, Metal GFLOPS, VM slot capacity, and simulated shadow weights "
+        "(0% live emissions).",
+    ),
 )
 
 CRAWLABLE_PAGE_PATHS: tuple[str, ...] = tuple(
