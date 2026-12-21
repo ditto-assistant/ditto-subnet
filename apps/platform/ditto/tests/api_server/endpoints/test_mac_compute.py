@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -1399,3 +1400,277 @@ async def test_im_v2_e2e_network_probes_lease_outcomes_and_audit_settings(
     assert crash_hb.status_code == 200
     assert crash_hb.json()["unscheduled_restarts_7d"] == 5
     assert crash_hb.json()["consecutive_uptime_seconds"] == 0
+
+
+def test_im_v2_uptime_factor_respects_configured_floor() -> None:
+    """Severe streak and restart penalties must never breach uptime_floor."""
+    from ditto.api_models.mac_compute import MacComputeScoringParams
+
+    now = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+    settings = MacComputeSettingsValues(
+        scoring_params=MacComputeScoringParams(uptime_floor=0.22)
+    )
+    worst_case_node = _make_node(
+        uptime_seconds_24h=0,
+        uptime_seconds_7d=0,
+        consecutive_uptime_seconds=0,
+        unscheduled_restarts_7d=20,
+    )
+    bd = mac_lane.compute_node_score_breakdown(
+        worst_case_node, settings=settings, now=now
+    )
+    assert bd.uptime_factor == pytest.approx(0.22)
+
+
+@pytest.mark.asyncio
+async def test_im_v2_delayed_heartbeat_not_counted_as_unscheduled_restart(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A delayed heartbeat >900s without explicit restart preserves continuity."""
+    from ditto.api_models.mac_compute import (
+        MacComputeChallengeRequest,
+        MacComputeHeartbeatRequest,
+        MacComputeRegisterRequest,
+    )
+
+    t0 = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+    async with session_maker() as session:
+        ch = await mac_lane.mint_challenge(
+            session,
+            MacComputeChallengeRequest(miner_hotkey="hk_gap_test"),
+            now=t0,
+        )
+        raw_report, _, node_id = _make_signed_v126_report(
+            challenge=ch.challenge,
+            timestamp=t0,
+            hardware_fingerprint="fp-gap-test-001",
+            binary_sha256=DEFAULT_V1261_BINARY_SHA256,
+        )
+        await mac_lane.register_node(
+            session,
+            MacComputeRegisterRequest.model_validate(
+                {
+                    "miner_hotkey": "hk_gap_test",
+                    "challenge": ch.challenge,
+                    "source": "standalone_miner",
+                    "attestation_report": raw_report,
+                }
+            ),
+            now=t0,
+        )
+        await mac_lane.heartbeat_node(
+            session,
+            MacComputeHeartbeatRequest(
+                node_id=node_id,
+                miner_hotkey="hk_gap_test",
+                available_vm_slots=2,
+                uptime_seconds_24h=7200,
+                uptime_seconds_7d=7200,
+                consecutive_uptime_seconds=7200,
+                unscheduled_restarts_7d=0,
+            ),
+            now=t0,
+        )
+
+        # Delayed heartbeat 1800s later (>900s) without explicit restart flag
+        delayed = await mac_lane.heartbeat_node(
+            session,
+            MacComputeHeartbeatRequest(
+                node_id=node_id,
+                miner_hotkey="hk_gap_test",
+                available_vm_slots=2,
+            ),
+            now=t0 + timedelta(seconds=1800),
+        )
+        assert delayed.unscheduled_restarts_7d == 0
+        assert delayed.consecutive_uptime_seconds == 7500  # 7200 + capped 300s
+
+        # Explicit unscheduled_restart still increments counter and resets streak
+        restarted = await mac_lane.heartbeat_node(
+            session,
+            MacComputeHeartbeatRequest(
+                node_id=node_id,
+                miner_hotkey="hk_gap_test",
+                available_vm_slots=2,
+                unscheduled_restart=True,
+            ),
+            now=t0 + timedelta(seconds=1860),
+        )
+        assert restarted.unscheduled_restarts_7d == 1
+        assert restarted.consecutive_uptime_seconds == 0
+        await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_im_v2_future_dated_lease_outcome_capped_at_server_time(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Future occurred_at is capped at server ts; >30d old events stay excluded."""
+    from ditto.api_models.mac_compute import (
+        MacComputeChallengeRequest,
+        MacComputeLeaseOutcomeRequest,
+        MacComputeRegisterRequest,
+    )
+
+    t0 = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+    async with session_maker() as session:
+        ch = await mac_lane.mint_challenge(
+            session,
+            MacComputeChallengeRequest(miner_hotkey="hk_future_evt"),
+            now=t0,
+        )
+        raw_report, _, node_id = _make_signed_v126_report(
+            challenge=ch.challenge,
+            timestamp=t0,
+            hardware_fingerprint="fp-future-evt-001",
+            binary_sha256=DEFAULT_V1261_BINARY_SHA256,
+        )
+        await mac_lane.register_node(
+            session,
+            MacComputeRegisterRequest.model_validate(
+                {
+                    "miner_hotkey": "hk_future_evt",
+                    "challenge": ch.challenge,
+                    "source": "standalone_miner",
+                    "attestation_report": raw_report,
+                }
+            ),
+            now=t0,
+        )
+
+        # 1. Event older than the 30-day lookback stays old & excluded from scoring
+        old_res = await mac_lane.record_lease_outcome(
+            session,
+            MacComputeLeaseOutcomeRequest(
+                event_id="evt-ancient-lost",
+                node_id=node_id,
+                lease_id="lease-ancient",
+                outcome="lease_node_lost",
+                occurred_at=t0 - timedelta(days=45),
+                actor="compute_router",
+            ),
+            now=t0,
+        )
+        assert old_res.occurred_at == t0 - timedelta(days=45)
+        assert old_res.node_score_breakdown is not None
+        assert old_res.node_score_breakdown.decayed_node_lost_faults == 0.0
+
+        # 2. Future-dated lease_node_lost is capped at server timestamp t0
+        future_res = await mac_lane.record_lease_outcome(
+            session,
+            MacComputeLeaseOutcomeRequest(
+                event_id="evt-future-lost",
+                node_id=node_id,
+                lease_id="lease-future",
+                outcome="lease_node_lost",
+                occurred_at=t0 + timedelta(days=10),
+                actor="compute_router",
+            ),
+            now=t0,
+        )
+        assert future_res.occurred_at == t0
+        assert future_res.node_score_breakdown is not None
+        assert (
+            future_res.node_score_breakdown.decayed_node_lost_faults
+            == pytest.approx(1.0)
+        )
+
+        # 3. After one 72h half-life, the fault decays to 0.5 instead of staying at 1.0
+        settings, _ = await mac_lane.load_settings(session)
+        nodes = await mac_lane.recompute_fleet_shadow_weights(
+            session, settings=settings, now=t0 + timedelta(hours=72)
+        )
+        node_row = mac_lane.node_to_row(nodes[0], settings=settings)
+        assert node_row.score_breakdown.decayed_node_lost_faults == pytest.approx(
+            0.5, rel=1e-3
+        )
+        await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_im_v2_concurrent_duplicate_lease_outcomes_are_idempotent(
+    mac_compute_client: AsyncClient,
+) -> None:
+    """Concurrent submissions of the same event_id never 500 or double-count."""
+    client = mac_compute_client
+
+    async def _register(hotkey: str, fp: str) -> str:
+        ch = (
+            await client.post(
+                "/api/v1/mac-compute/challenge", json={"miner_hotkey": hotkey}
+            )
+        ).json()["challenge"]
+        report, _, nid = _make_signed_v126_report(
+            challenge=ch,
+            hardware_fingerprint=fp,
+            binary_sha256=DEFAULT_V1261_BINARY_SHA256,
+        )
+        resp = await client.post(
+            "/api/v1/mac-compute/register",
+            json={
+                "miner_hotkey": hotkey,
+                "challenge": ch,
+                "source": "standalone_miner",
+                "attestation_report": report,
+            },
+        )
+        assert resp.status_code == 201
+        return nid
+
+    node_a = await _register("hk_conc_a", "fp-conc-a")
+    node_b = await _register("hk_conc_b", "fp-conc-b")
+
+    # 1. Six concurrent identical submissions -> all 201, exactly 1 non-replay
+    identical_payload = {
+        "event_id": "evt-concurrent-same-1",
+        "node_id": node_a,
+        "lease_id": "lease-conc-1",
+        "outcome": "lease_completed",
+        "duration_seconds": 300.0,
+        "actor": "compute_router",
+    }
+    responses = await asyncio.gather(
+        *[
+            client.post(
+                "/api/v1/admin/mac-compute/lease-outcome",
+                headers=ADMIN_HEADERS,
+                json=identical_payload,
+            )
+            for _ in range(6)
+        ]
+    )
+    assert all(r.status_code == 201 for r in responses)
+    replays = [r.json()["idempotent_replay"] for r in responses]
+    assert replays.count(False) == 1
+    assert replays.count(True) == 5
+
+    node_a_after = (await client.get(f"/api/v1/mac-compute/nodes/{node_a}")).json()
+    assert node_a_after["lease_completed_count"] == 1
+
+    # 2. Concurrent conflicting submissions across two nodes -> one 201, one 409
+    conflict_responses = await asyncio.gather(
+        client.post(
+            "/api/v1/admin/mac-compute/lease-outcome",
+            headers=ADMIN_HEADERS,
+            json={
+                "event_id": "evt-concurrent-conflict-1",
+                "node_id": node_a,
+                "lease_id": "lease-conc-2",
+                "outcome": "lease_completed",
+                "actor": "compute_router",
+            },
+        ),
+        client.post(
+            "/api/v1/admin/mac-compute/lease-outcome",
+            headers=ADMIN_HEADERS,
+            json={
+                "event_id": "evt-concurrent-conflict-1",
+                "node_id": node_b,
+                "lease_id": "lease-conc-2",
+                "outcome": "lease_node_lost",
+                "actor": "compute_router",
+            },
+        ),
+    )
+    statuses = sorted(r.status_code for r in conflict_responses)
+    assert statuses == [201, 409]

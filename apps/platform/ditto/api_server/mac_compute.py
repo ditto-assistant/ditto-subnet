@@ -40,6 +40,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import HTTPException
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.mac_compute import (
@@ -83,7 +84,6 @@ DEFAULT_CHALLENGE_TTL_SECONDS: Final = 300
 DEFAULT_MAX_REPORT_AGE_SECONDS: Final = 300
 DEFAULT_ALLOWED_FUTURE_SKEW_SECONDS: Final = 60
 EXPECTED_SIGNATURE_ALGORITHM: Final = "ECDSA-P256-SHA256"
-HEARTBEAT_UNSCHEDULED_GAP_SECONDS: Final = 900
 NETWORK_P95_SAMPLE_WINDOW: Final = 20
 LEASE_OUTCOME_LOOKBACK_DAYS: Final = 30
 
@@ -786,7 +786,7 @@ def compute_node_score_breakdown(
         math.exp(-p.uptime_restart_penalty_rate * float(restarts)),
     )
     base_uptime = p.uptime_floor + (1.0 - p.uptime_floor) * window_ratio
-    min_uptime = min(p.uptime_floor, 0.05)
+    min_uptime = max(p.uptime_floor, 0.05)
     uptime_factor = round(
         max(min_uptime, min(1.0, base_uptime * streak_mult * restart_mult)), 6
     )
@@ -1454,13 +1454,7 @@ async def heartbeat_node(
         prev = _as_utc(node.last_heartbeat_at)
         delta = max(0, int((ts - prev).total_seconds()))
 
-    unscheduled_gap = (
-        node.status == "active"
-        and node.last_heartbeat_at is not None
-        and delta > HEARTBEAT_UNSCHEDULED_GAP_SECONDS
-        and not payload.draining
-    )
-    restart_triggered = bool(payload.unscheduled_restart or unscheduled_gap)
+    restart_triggered = bool(payload.unscheduled_restart)
 
     if payload.unscheduled_restarts_7d is not None:
         node.unscheduled_restarts_7d = int(payload.unscheduled_restarts_7d)
@@ -1643,6 +1637,24 @@ def _lease_outcome_to_row(
     )
 
 
+def _validate_lease_outcome_replay(
+    existing: MacComputeLeaseOutcome,
+    payload: MacComputeLeaseOutcomeRequest,
+) -> None:
+    if (
+        existing.node_id != payload.node_id
+        or existing.lease_id != payload.lease_id
+        or existing.outcome != payload.outcome
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"event_id {payload.event_id!r} already exists with different "
+                f"node_id/lease_id/outcome"
+            ),
+        )
+
+
 async def record_lease_outcome(
     session: AsyncSession,
     payload: MacComputeLeaseOutcomeRequest,
@@ -1651,25 +1663,12 @@ async def record_lease_outcome(
 ) -> MacComputeLeaseOutcomeRow:
     """Idempotently record a Compute Router lease outcome and recompute weights."""
     ts = _as_utc(now or datetime.now(UTC))
-    occurred_at = _as_utc(payload.occurred_at) if payload.occurred_at else ts
+    occurred_at = min(_as_utc(payload.occurred_at), ts) if payload.occurred_at else ts
     settings, _ = await load_settings(session)
 
-    existing = await session.get(
-        MacComputeLeaseOutcome, payload.event_id, with_for_update=True
-    )
+    existing = await session.get(MacComputeLeaseOutcome, payload.event_id)
     if existing is not None:
-        if (
-            existing.node_id != payload.node_id
-            or existing.lease_id != payload.lease_id
-            or existing.outcome != payload.outcome
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"event_id {payload.event_id!r} already exists with different "
-                    f"node_id/lease_id/outcome"
-                ),
-            )
+        _validate_lease_outcome_replay(existing, payload)
         node = await session.get(MacComputeNode, existing.node_id)
         return _lease_outcome_to_row(
             existing,
@@ -1678,22 +1677,48 @@ async def record_lease_outcome(
             settings=settings,
         )
 
-    node = await session.get(MacComputeNode, payload.node_id, with_for_update=True)
-    if node is None:
+    node_exists = await session.scalar(
+        select(MacComputeNode.node_id).where(MacComputeNode.node_id == payload.node_id)
+    )
+    if node_exists is None:
         raise HTTPException(status_code=404, detail="Mac Compute node not found")
 
-    evt = MacComputeLeaseOutcome(
-        event_id=payload.event_id,
-        node_id=node.node_id,
-        lease_id=payload.lease_id,
-        outcome=payload.outcome,
-        duration_seconds=payload.duration_seconds,
-        details_json=dict(payload.details),
-        recorded_by=payload.actor,
-        occurred_at=occurred_at,
-        recorded_at=ts,
+    inserted_event_id = await session.scalar(
+        pg_insert(MacComputeLeaseOutcome)
+        .values(
+            event_id=payload.event_id,
+            node_id=payload.node_id,
+            lease_id=payload.lease_id,
+            outcome=payload.outcome,
+            duration_seconds=payload.duration_seconds,
+            details_json=dict(payload.details),
+            recorded_by=payload.actor,
+            occurred_at=occurred_at,
+            recorded_at=ts,
+        )
+        .on_conflict_do_nothing(index_elements=[MacComputeLeaseOutcome.event_id])
+        .returning(MacComputeLeaseOutcome.event_id)
     )
-    session.add(evt)
+    if inserted_event_id is None:
+        existing = await session.get(MacComputeLeaseOutcome, payload.event_id)
+        if existing is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"concurrent conflict recording event_id {payload.event_id!r}",
+            )
+        _validate_lease_outcome_replay(existing, payload)
+        node = await session.get(MacComputeNode, existing.node_id)
+        return _lease_outcome_to_row(
+            existing,
+            idempotent_replay=True,
+            node=node,
+            settings=settings,
+        )
+
+    evt = await session.get(MacComputeLeaseOutcome, inserted_event_id)
+    node = await session.get(MacComputeNode, payload.node_id, with_for_update=True)
+    if evt is None or node is None:
+        raise HTTPException(status_code=404, detail="Mac Compute node not found")
 
     if payload.outcome == "lease_completed":
         node.lease_completed_count = int(node.lease_completed_count) + 1
