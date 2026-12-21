@@ -38,7 +38,9 @@ def upgrade() -> None:
             f"""
             UPDATE mac_compute_im_settings
             SET allowed_binary_sha256s =
-                '["{_V1261_BINARY_SHA256}"]'::jsonb || allowed_binary_sha256s
+                    '["{_V1261_BINARY_SHA256}"]'::jsonb || allowed_binary_sha256s,
+                version = version + 1,
+                updated_at = NOW()
             WHERE id = 1
               AND NOT (allowed_binary_sha256s @> '["{_V1261_BINARY_SHA256}"]'::jsonb)
             """
@@ -52,7 +54,9 @@ def downgrade() -> None:
             f"""
             UPDATE mac_compute_im_settings
             SET allowed_binary_sha256s =
-                allowed_binary_sha256s - '{_V1261_BINARY_SHA256}'
+                    allowed_binary_sha256s - '{_V1261_BINARY_SHA256}',
+                version = version + 1,
+                updated_at = NOW()
             WHERE id = 1
               AND (allowed_binary_sha256s @> '["{_V1261_BINARY_SHA256}"]'::jsonb)
             """
