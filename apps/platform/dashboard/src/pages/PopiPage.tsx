@@ -40,6 +40,36 @@ const BUCKET_META: Record<
   },
 };
 
+const TRACK_LABELS: Record<PopiTrack, string> = {
+  agent: "Agent PoPI",
+  generator: "Generator PoBI",
+  mac_runner_security: "Mac Runner Security",
+};
+
+const DEFAULT_SECURITY_RUBRIC = [
+  {
+    tier: "T1" as const,
+    credits: 1,
+    severity: "Low / Medium",
+    summary:
+      "Verified Low/Medium hardening PR or defense-in-depth fix in ditto-assistant/mac-runner (with regression test).",
+  },
+  {
+    tier: "T2" as const,
+    credits: 3,
+    severity: "High",
+    summary:
+      "Verified High-severity vulnerability + PoC/fix (e.g., sidecar auth/CSRF bypass, pf network leak, host-integrity spoofing, race bypassing 2-VM cap).",
+  },
+  {
+    tier: "T3" as const,
+    credits: 8,
+    severity: "Critical",
+    summary:
+      "Verified Critical Tier 2 bypass / VM isolation escape / operator-reads-renter-memory or renter-escapes-to-host vulnerability + reproducible PoC + fix.",
+  },
+];
+
 const MODE_COPY: Record<PopiMode, string> = {
   off: "PoPI is in preview / migration prep. Emissions are not yet routed through PoPI; receipts, shipped capabilities, and evaluation verdicts remain inspectable here.",
   shadow:
@@ -376,7 +406,9 @@ export function PopiPage(): JSX.Element {
                   {(row, index) => {
                     const minerReceipts = () => receiptsByHotkey().get(row.miner_hotkey) ?? [];
                     const totalReceipts = () =>
-                      row.active_agent_receipts + row.active_generator_receipts;
+                      row.active_agent_receipts +
+                      row.active_generator_receipts +
+                      (row.active_security_receipts ?? 0);
                     const credits = () => activeCreditsForMiner(row.miner_hotkey, totalReceipts());
                     const isOpen = () => expandedMiner() === row.miner_hotkey;
                     return (
@@ -414,6 +446,9 @@ export function PopiPage(): JSX.Element {
                             <span class="popi-subtext">
                               {row.active_agent_receipts} agent · {row.active_generator_receipts}{" "}
                               gen
+                              <Show when={(row.active_security_receipts ?? 0) > 0}>
+                                {` · ${row.active_security_receipts} security`}
+                              </Show>
                               <Show when={row.gate_slice_submissions > 0}>
                                 {` · ${row.gate_slice_submissions} gate`}
                               </Show>
@@ -468,7 +503,7 @@ export function PopiPage(): JSX.Element {
                                               {receipt.impact_tier}
                                             </span>
                                             <span class="popi-badge status-neutral">
-                                              {receipt.track}
+                                              {TRACK_LABELS[receipt.track] ?? receipt.track}
                                             </span>
                                             <strong>{receipt.feature_title}</strong>
                                             <code class="popi-mono">{receipt.feature_slug}</code>
@@ -517,6 +552,52 @@ export function PopiPage(): JSX.Element {
         </Show>
       </section>
 
+      {/* 2b. Mac Runner Security & Pentest Track */}
+      <section
+        class="popi-section"
+        aria-label="Mac Runner Security and Pentest Track"
+        data-testid="popi-security-track"
+      >
+        <div class="popi-section-title">
+          <h3>Mac Runner Security &amp; Pentest</h3>
+          <span>
+            Target:{" "}
+            <code class="popi-mono">
+              {boardData()?.security_track_policy?.target_repo ?? "ditto-assistant/mac-runner"}
+            </code>{" "}
+            · Responsible disclosure:{" "}
+            <code class="popi-mono">
+              {boardData()?.security_track_policy?.disclosure_channel ??
+                "private_advisory_or_encrypted_submission"}
+            </code>{" "}
+            · Reproducible PoC required
+          </span>
+        </div>
+        <p class="popi-note">
+          Security and pentest submissions are evaluated privately by the PoPI Multi-Model Council;
+          technical details stay withheld from public endpoints until a fix merges to prevent 0-day
+          exposure.
+        </p>
+        <div class="popi-catalog-grid">
+          <For each={boardData()?.security_track_policy?.tier_rubric ?? DEFAULT_SECURITY_RUBRIC}>
+            {(item) => (
+              <article class="popi-cap-card">
+                <div class="popi-cap-head">
+                  <div>
+                    <strong>{item.severity}</strong>
+                    <span class="popi-subtext">
+                      {item.credits} {item.credits === 1 ? "credit" : "credits"}
+                    </span>
+                  </div>
+                  <span class={"popi-badge tier-" + item.tier}>Tier {item.tier}</span>
+                </div>
+                <p class="popi-cap-summary">{item.summary}</p>
+              </article>
+            )}
+          </For>
+        </div>
+      </section>
+
       {/* 3. Public Shipped-Capabilities Catalog ("Already Shipped" Map) */}
       <section class="popi-section" aria-label="Shipped capabilities catalog">
         <div class="popi-section-title">
@@ -559,6 +640,14 @@ export function PopiPage(): JSX.Element {
             >
               Generator
             </button>
+            <button
+              type="button"
+              class="popi-filter-btn"
+              classList={{ active: capTrack() === "mac_runner_security" }}
+              onClick={() => setCapTrack("mac_runner_security")}
+            >
+              Mac Runner Security
+            </button>
           </div>
         </div>
         <Show when={capabilities.error()}>
@@ -585,7 +674,9 @@ export function PopiPage(): JSX.Element {
                         <strong>{cap.title}</strong>
                         <span class="popi-subtext popi-mono">{cap.slug}</span>
                       </div>
-                      <span class="popi-badge status-neutral">{cap.track}</span>
+                      <span class="popi-badge status-neutral">
+                        {TRACK_LABELS[cap.track] ?? cap.track}
+                      </span>
                     </div>
                     <p class="popi-cap-summary">{cap.summary}</p>
                     <div class="popi-cap-foot">
@@ -678,7 +769,14 @@ export function PopiPage(): JSX.Element {
                         <Show when={ev.gate_slice_eligible}>
                           <span class="popi-badge status-good">Gate slice eligible</span>
                         </Show>
-                        <span class="popi-badge status-neutral">{ev.track}</span>
+                        <span class="popi-badge status-neutral">
+                          {TRACK_LABELS[ev.track] ?? ev.track}
+                        </span>
+                        <Show when={ev.redacted_for_responsible_disclosure}>
+                          <span class="popi-badge status-warn">
+                            Private disclosure · withheld until patched
+                          </span>
+                        </Show>
                         <span class="popi-mode-meta" title={ev.evaluated_at}>
                           Evaluated {relTime(ev.evaluated_at)}
                         </span>

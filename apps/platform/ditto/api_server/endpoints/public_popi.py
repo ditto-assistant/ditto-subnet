@@ -22,10 +22,12 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.popi import (
+    MAC_RUNNER_SECURITY_TRACK_POLICY,
     PopiCapabilityPage,
     PopiEvaluationPage,
     PopiPublicLeaderboardResponse,
     PopiReceiptPage,
+    PopiSecurityTrackPolicy,
     PopiTrack,
 )
 from ditto.api_server import popi as lane
@@ -180,8 +182,13 @@ async def public_popi_submission_evaluations(
     ).all()
     count = int(await session.scalar(count_stmt) or 0)
     return PopiEvaluationPage(
-        items=[lane.evaluation_to_row(e) for e in rows],
+        items=[lane.evaluation_to_row(e, public_view=True) for e in rows],
         count=count,
         limit=limit,
         offset=offset,
     )
+
+
+@router.get("/security-policy", response_model=PopiSecurityTrackPolicy)
+async def public_popi_security_policy() -> PopiSecurityTrackPolicy:
+    return MAC_RUNNER_SECURITY_TRACK_POLICY

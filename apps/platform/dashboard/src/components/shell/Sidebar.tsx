@@ -149,10 +149,21 @@ const NAV_ITEMS: NavItem[] = [
   {
     page: "popi",
     label: "PoPI",
-    desc: () => "Shipped receipts & dynamic burn",
+    desc: () => "Shipped receipts & security pentest",
     icon: () => (
       <svg class="ic" viewBox="0 0 24 24">
         <path d="M12 2 15 8.5 22 9.3 17 14l1.2 7L12 17.7 5.8 21 7 14 2 9.3 9 8.5Z" />
+      </svg>
+    ),
+  },
+  {
+    page: "mac-compute",
+    label: "Mac Compute (Shadow)",
+    desc: () => "Apple Silicon Tier 2 · 0% live",
+    icon: () => (
+      <svg class="ic" viewBox="0 0 24 24">
+        <rect x="4" y="4" width="16" height="12" rx="2" />
+        <path d="M8 20h8M12 16v4" />
       </svg>
     ),
   },

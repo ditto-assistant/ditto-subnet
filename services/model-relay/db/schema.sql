@@ -6229,6 +6229,144 @@ CREATE TABLE public.ledger_epoch_snapshots (
 
 
 --
+-- Name: mac_compute_challenges; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mac_compute_challenges (
+    challenge text NOT NULL,
+    miner_hotkey text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    consumed_at timestamp with time zone,
+    CONSTRAINT ck_mac_compute_challenges_mac_compute_challenges_hex_check CHECK ((challenge ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_mac_compute_challenges_mac_compute_challenges_hotkey_check CHECK (((length(miner_hotkey) >= 1) AND (length(miner_hotkey) <= 128)))
+);
+
+
+--
+-- Name: mac_compute_im_settings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mac_compute_im_settings (
+    id smallint NOT NULL,
+    mode text DEFAULT 'shadow'::text NOT NULL,
+    shadow_emission_share_bps integer DEFAULT 1000 NOT NULL,
+    expected_team_id text DEFAULT 'HS4W876DT9'::text NOT NULL,
+    allowed_binary_sha256s jsonb DEFAULT '["04509447560686e51966dac12f2f5f6f5ba6177ae4a2852a2c871aea20937201"]'::jsonb NOT NULL,
+    require_strict_mdm boolean DEFAULT false NOT NULL,
+    min_tier text DEFAULT 'tier2'::text NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_by text,
+    version integer DEFAULT 0 NOT NULL,
+    CONSTRAINT ck_mac_compute_im_settings_mac_compute_im_settings_min__4ed7 CHECK ((min_tier = ANY (ARRAY['tier1'::text, 'tier2'::text, 'tier2-mdm'::text]))),
+    CONSTRAINT ck_mac_compute_im_settings_mac_compute_im_settings_mode_check CHECK ((mode = ANY (ARRAY['off'::text, 'shadow'::text, 'hybrid'::text, 'enforce'::text]))),
+    CONSTRAINT ck_mac_compute_im_settings_mac_compute_im_settings_shad_0ae7 CHECK (((shadow_emission_share_bps >= 0) AND (shadow_emission_share_bps <= 10000))),
+    CONSTRAINT ck_mac_compute_im_settings_mac_compute_im_settings_sing_1129 CHECK ((id = 1)),
+    CONSTRAINT ck_mac_compute_im_settings_mac_compute_im_settings_team_92b2 CHECK (((length(expected_team_id) >= 1) AND (length(expected_team_id) <= 64))),
+    CONSTRAINT ck_mac_compute_im_settings_mac_compute_im_settings_upda_dd38 CHECK (((updated_by IS NULL) OR ((length(updated_by) >= 1) AND (length(updated_by) <= 320)))),
+    CONSTRAINT ck_mac_compute_im_settings_mac_compute_im_settings_vers_4832 CHECK ((version >= 0))
+);
+
+
+--
+-- Name: mac_compute_im_settings_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.mac_compute_im_settings_id_seq
+    AS smallint
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: mac_compute_im_settings_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.mac_compute_im_settings_id_seq OWNED BY public.mac_compute_im_settings.id;
+
+
+--
+-- Name: mac_compute_nodes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mac_compute_nodes (
+    node_id text NOT NULL,
+    node_fingerprint text NOT NULL,
+    owner_hotkey text NOT NULL,
+    source text DEFAULT 'standalone_miner'::text NOT NULL,
+    public_key_pem text NOT NULL,
+    public_key_base64 text,
+    key_backing text NOT NULL,
+    chip_model text NOT NULL,
+    hardware_model text NOT NULL,
+    unified_memory_bytes bigint DEFAULT '0'::bigint NOT NULL,
+    total_physical_cores integer DEFAULT 0 NOT NULL,
+    metal_gflops double precision DEFAULT '0'::double precision NOT NULL,
+    max_vm_slots integer DEFAULT 0 NOT NULL,
+    available_vm_slots integer DEFAULT 0 NOT NULL,
+    security_tier text DEFAULT 'tier1'::text NOT NULL,
+    tier2_eligible boolean DEFAULT false NOT NULL,
+    tier2_strict_mdm_eligible boolean DEFAULT false NOT NULL,
+    runner_binary_sha256 text,
+    team_identifier text,
+    blocking_reasons jsonb DEFAULT '[]'::jsonb NOT NULL,
+    status text DEFAULT 'active'::text NOT NULL,
+    last_attestation_at timestamp with time zone,
+    last_heartbeat_at timestamp with time zone,
+    uptime_seconds_24h integer DEFAULT 0 NOT NULL,
+    verified_probe_passes integer DEFAULT 0 NOT NULL,
+    shadow_score double precision DEFAULT '0'::double precision NOT NULL,
+    shadow_weight_bps integer DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_binary_sha_check CHECK (((runner_binary_sha256 IS NULL) OR (runner_binary_sha256 ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_chip_model_check CHECK (((length(chip_model) >= 1) AND (length(chip_model) <= 200))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_cores_check CHECK ((total_physical_cores >= 0)),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_fingerprint_check CHECK (((length(node_fingerprint) >= 1) AND (length(node_fingerprint) <= 256))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_hardware_model_check CHECK (((length(hardware_model) >= 1) AND (length(hardware_model) <= 128))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_key_backing_check CHECK ((key_backing = ANY (ARRAY['secure-enclave'::text, 'software-fallback'::text]))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_memory_check CHECK ((unified_memory_bytes >= 0)),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_metal_gflops_check CHECK ((metal_gflops >= (0)::double precision)),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_node_id_check CHECK (((length(node_id) >= 1) AND (length(node_id) <= 128))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_owner_hotkey_check CHECK (((length(owner_hotkey) >= 1) AND (length(owner_hotkey) <= 128))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_probe_passes_check CHECK ((verified_probe_passes >= 0)),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_security_tier_check CHECK ((security_tier = ANY (ARRAY['tier1'::text, 'tier2'::text, 'tier2-mdm'::text]))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_shadow_score_check CHECK ((shadow_score >= (0)::double precision)),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_shadow_weight_bps_check CHECK (((shadow_weight_bps >= 0) AND (shadow_weight_bps <= 10000))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_slots_check CHECK (((max_vm_slots >= 0) AND (available_vm_slots >= 0) AND (available_vm_slots <= max_vm_slots))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_source_check CHECK ((source = ANY (ARRAY['ditto_desktop_sidecar'::text, 'standalone_miner'::text]))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_status_check CHECK ((status = ANY (ARRAY['active'::text, 'paused'::text, 'drained'::text, 'revoked'::text]))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_team_id_check CHECK (((team_identifier IS NULL) OR ((length(team_identifier) >= 1) AND (length(team_identifier) <= 64)))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_uptime_check CHECK (((uptime_seconds_24h >= 0) AND (uptime_seconds_24h <= 86400)))
+);
+
+
+--
+-- Name: mac_compute_probe_receipts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mac_compute_probe_receipts (
+    receipt_id uuid NOT NULL,
+    node_id text NOT NULL,
+    probe_type text NOT NULL,
+    passed boolean NOT NULL,
+    challenge text,
+    metal_gflops double precision,
+    latency_ms double precision,
+    details_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    recorded_by text NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_3b13 CHECK (((latency_ms IS NULL) OR (latency_ms >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_635d CHECK (((length(recorded_by) >= 1) AND (length(recorded_by) <= 320))),
+    CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_88cb CHECK ((probe_type = ANY (ARRAY['liveness'::text, 'attestation'::text, 'benchmark'::text]))),
+    CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_c159 CHECK (((metal_gflops IS NULL) OR (metal_gflops >= (0)::double precision)))
+);
+
+
+--
 -- Name: miner_avatar_nonces; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -7164,7 +7302,7 @@ CREATE TABLE public.popi_capabilities (
     CONSTRAINT ck_popi_capabilities_popi_capabilities_slug_check CHECK ((slug ~ '^[a-z0-9][a-z0-9_-]{1,95}$'::text)),
     CONSTRAINT ck_popi_capabilities_popi_capabilities_summary_check CHECK (((length(summary) >= 1) AND (length(summary) <= 2000))),
     CONSTRAINT ck_popi_capabilities_popi_capabilities_title_check CHECK (((length(title) >= 1) AND (length(title) <= 200))),
-    CONSTRAINT ck_popi_capabilities_popi_capabilities_track_check CHECK ((track = ANY (ARRAY['agent'::text, 'generator'::text]))),
+    CONSTRAINT ck_popi_capabilities_popi_capabilities_track_check CHECK ((track = ANY (ARRAY['agent'::text, 'generator'::text, 'mac_runner_security'::text]))),
     CONSTRAINT ck_popi_capabilities_popi_capabilities_url_check CHECK (((length(blog_post_url) >= 1) AND (length(blog_post_url) <= 512)))
 );
 
@@ -7192,9 +7330,14 @@ CREATE TABLE public.popi_evaluations (
     gate_slice_eligible boolean DEFAULT false NOT NULL,
     recorded_by text NOT NULL,
     evaluated_at timestamp with time zone DEFAULT now() NOT NULL,
+    disclosure_channel text,
+    reproducible_poc_required boolean DEFAULT false NOT NULL,
+    target_repo text,
+    fix_merged boolean DEFAULT false NOT NULL,
     CONSTRAINT ck_popi_evaluations_popi_evaluations_blog_url_check CHECK (((cited_blog_url IS NULL) OR ((length(cited_blog_url) >= 1) AND (length(cited_blog_url) <= 512)))),
     CONSTRAINT ck_popi_evaluations_popi_evaluations_cited_sub_check CHECK (((cited_submission_id IS NULL) OR ((length(cited_submission_id) >= 1) AND (length(cited_submission_id) <= 128)))),
     CONSTRAINT ck_popi_evaluations_popi_evaluations_coldkey_check CHECK (((length(miner_coldkey) >= 1) AND (length(miner_coldkey) <= 128))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_disclosure_channel_check CHECK (((disclosure_channel IS NULL) OR (disclosure_channel = ANY (ARRAY['public'::text, 'private_advisory_or_encrypted_submission'::text])))),
     CONSTRAINT ck_popi_evaluations_popi_evaluations_hotkey_check CHECK (((length(miner_hotkey) >= 1) AND (length(miner_hotkey) <= 128))),
     CONSTRAINT ck_popi_evaluations_popi_evaluations_rationale_check CHECK (((public_rationale IS NULL) OR ((length(public_rationale) >= 1) AND (length(public_rationale) <= 2000)))),
     CONSTRAINT ck_popi_evaluations_popi_evaluations_recorded_by_check CHECK (((length(recorded_by) >= 1) AND (length(recorded_by) <= 320))),
@@ -7202,8 +7345,9 @@ CREATE TABLE public.popi_evaluations (
     CONSTRAINT ck_popi_evaluations_popi_evaluations_source_sha_check CHECK ((source_sha256 ~ '^[0-9a-f]{64}$'::text)),
     CONSTRAINT ck_popi_evaluations_popi_evaluations_status_check CHECK ((council_status = ANY (ARRAY['accepted'::text, 'rejected'::text, 'needs_tiebreaker'::text, 'needs_human_review'::text, 'gate_only'::text]))),
     CONSTRAINT ck_popi_evaluations_popi_evaluations_submission_check CHECK (((length(submission_id) >= 1) AND (length(submission_id) <= 128))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_target_repo_check CHECK (((target_repo IS NULL) OR ((length(target_repo) >= 1) AND (length(target_repo) <= 200)))),
     CONSTRAINT ck_popi_evaluations_popi_evaluations_tier_check CHECK (((recommended_tier IS NULL) OR (recommended_tier = ANY (ARRAY['T1'::text, 'T2'::text, 'T3'::text])))),
-    CONSTRAINT ck_popi_evaluations_popi_evaluations_track_check CHECK ((track = ANY (ARRAY['agent'::text, 'generator'::text])))
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_track_check CHECK ((track = ANY (ARRAY['agent'::text, 'generator'::text, 'mac_runner_security'::text])))
 );
 
 
@@ -7230,8 +7374,11 @@ CREATE TABLE public.popi_receipts (
     revocation_reason text,
     minted_by text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    disclosure_channel text,
+    target_repo text,
     CONSTRAINT ck_popi_receipts_popi_receipts_attestation_sha_check CHECK ((private_merge_attestation_sha ~ '^[0-9a-f]{64}$'::text)),
     CONSTRAINT ck_popi_receipts_popi_receipts_coldkey_check CHECK (((length(miner_coldkey) >= 1) AND (length(miner_coldkey) <= 128))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_disclosure_channel_check CHECK (((disclosure_channel IS NULL) OR (disclosure_channel = ANY (ARRAY['public'::text, 'private_advisory_or_encrypted_submission'::text])))),
     CONSTRAINT ck_popi_receipts_popi_receipts_hotkey_check CHECK (((length(miner_hotkey) >= 1) AND (length(miner_hotkey) <= 128))),
     CONSTRAINT ck_popi_receipts_popi_receipts_minted_by_check CHECK (((length(minted_by) >= 1) AND (length(minted_by) <= 320))),
     CONSTRAINT ck_popi_receipts_popi_receipts_revocation_reason_check CHECK (((revocation_reason IS NULL) OR (length(revocation_reason) >= 8))),
@@ -7239,9 +7386,10 @@ CREATE TABLE public.popi_receipts (
     CONSTRAINT ck_popi_receipts_popi_receipts_source_sha_check CHECK ((source_sha256 ~ '^[0-9a-f]{64}$'::text)),
     CONSTRAINT ck_popi_receipts_popi_receipts_submission_check CHECK (((length(submission_id) >= 1) AND (length(submission_id) <= 128))),
     CONSTRAINT ck_popi_receipts_popi_receipts_summary_check CHECK (((length(feature_summary) >= 1) AND (length(feature_summary) <= 2000))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_target_repo_check CHECK (((target_repo IS NULL) OR ((length(target_repo) >= 1) AND (length(target_repo) <= 200)))),
     CONSTRAINT ck_popi_receipts_popi_receipts_tier_check CHECK ((impact_tier = ANY (ARRAY['T1'::text, 'T2'::text, 'T3'::text]))),
     CONSTRAINT ck_popi_receipts_popi_receipts_title_check CHECK (((length(feature_title) >= 1) AND (length(feature_title) <= 200))),
-    CONSTRAINT ck_popi_receipts_popi_receipts_track_check CHECK ((track = ANY (ARRAY['agent'::text, 'generator'::text]))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_track_check CHECK ((track = ANY (ARRAY['agent'::text, 'generator'::text, 'mac_runner_security'::text]))),
     CONSTRAINT ck_popi_receipts_popi_receipts_url_check CHECK (((length(blog_post_url) >= 1) AND (length(blog_post_url) <= 512)))
 );
 
@@ -10298,6 +10446,13 @@ ALTER TABLE ONLY public.inference_concurrency_settings_revisions ALTER COLUMN re
 
 
 --
+-- Name: mac_compute_im_settings id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_im_settings ALTER COLUMN id SET DEFAULT nextval('public.mac_compute_im_settings_id_seq'::regclass);
+
+
+--
 -- Name: model_context_operator_actions id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -11533,6 +11688,14 @@ ALTER TABLE ONLY public.inference_provider_routes
 
 ALTER TABLE ONLY public.ledger_epoch_snapshots
     ADD CONSTRAINT ledger_epoch_snapshots_epoch_key UNIQUE (netuid, epoch_index);
+
+
+--
+-- Name: mac_compute_nodes mac_compute_nodes_fingerprint_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_nodes
+    ADD CONSTRAINT mac_compute_nodes_fingerprint_uq UNIQUE (node_fingerprint);
 
 
 --
@@ -12797,6 +12960,38 @@ ALTER TABLE ONLY public.inference_routing_policies
 
 ALTER TABLE ONLY public.ledger_epoch_snapshots
     ADD CONSTRAINT pk_ledger_epoch_snapshots PRIMARY KEY (snapshot_id);
+
+
+--
+-- Name: mac_compute_challenges pk_mac_compute_challenges; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_challenges
+    ADD CONSTRAINT pk_mac_compute_challenges PRIMARY KEY (challenge);
+
+
+--
+-- Name: mac_compute_im_settings pk_mac_compute_im_settings; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_im_settings
+    ADD CONSTRAINT pk_mac_compute_im_settings PRIMARY KEY (id);
+
+
+--
+-- Name: mac_compute_nodes pk_mac_compute_nodes; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_nodes
+    ADD CONSTRAINT pk_mac_compute_nodes PRIMARY KEY (node_id);
+
+
+--
+-- Name: mac_compute_probe_receipts pk_mac_compute_probe_receipts; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_probe_receipts
+    ADD CONSTRAINT pk_mac_compute_probe_receipts PRIMARY KEY (receipt_id);
 
 
 --
@@ -15759,6 +15954,41 @@ CREATE INDEX ix_watcher_events_run_id ON public.watcher_events USING btree (run_
 --
 
 CREATE INDEX ledger_epoch_snapshots_recent_idx ON public.ledger_epoch_snapshots USING btree (netuid, epoch_index DESC);
+
+
+--
+-- Name: mac_compute_challenges_hotkey_expires_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mac_compute_challenges_hotkey_expires_idx ON public.mac_compute_challenges USING btree (miner_hotkey, expires_at);
+
+
+--
+-- Name: mac_compute_nodes_owner_hotkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mac_compute_nodes_owner_hotkey_idx ON public.mac_compute_nodes USING btree (owner_hotkey);
+
+
+--
+-- Name: mac_compute_nodes_shadow_score_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mac_compute_nodes_shadow_score_idx ON public.mac_compute_nodes USING btree (shadow_score);
+
+
+--
+-- Name: mac_compute_nodes_status_tier2_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mac_compute_nodes_status_tier2_idx ON public.mac_compute_nodes USING btree (status, tier2_eligible);
+
+
+--
+-- Name: mac_compute_probe_receipts_node_recorded_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mac_compute_probe_receipts_node_recorded_idx ON public.mac_compute_probe_receipts USING btree (node_id, recorded_at);
 
 
 --
@@ -19628,6 +19858,14 @@ ALTER TABLE ONLY public.generator_unreleased_copy_signals
 
 ALTER TABLE ONLY public.harness_memory_observations
     ADD CONSTRAINT harness_memory_observations_agent_fkey FOREIGN KEY (agent_id) REFERENCES public.agents(agent_id) ON DELETE CASCADE;
+
+
+--
+-- Name: mac_compute_probe_receipts mac_compute_probe_receipts_node_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_probe_receipts
+    ADD CONSTRAINT mac_compute_probe_receipts_node_fk FOREIGN KEY (node_id) REFERENCES public.mac_compute_nodes(node_id) ON DELETE CASCADE;
 
 
 --

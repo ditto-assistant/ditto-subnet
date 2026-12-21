@@ -93,6 +93,11 @@ import {
   setPopiSettings,
 } from './popi.service'
 import {
+  fetchMacComputeStatus,
+  listMacComputeNodes,
+  setMacComputeSettings,
+} from './mac-compute.service'
+import {
   cathedralAttestationInputSchema,
   cathedralAttestationsInputSchema,
   cathedralLeasesInputSchema,
@@ -108,6 +113,11 @@ import {
   recordPopiEvaluationInputSchema,
   setPopiSettingsInputSchema,
 } from '../lib/popi.schemas'
+import {
+  listMacComputeNodesInputSchema,
+  macComputeStatusInputSchema,
+  setMacComputeSettingsInputSchema,
+} from '../lib/mac-compute.schemas'
 import {
   fetchDuelingSeason,
   listDuelingSlices,
@@ -1002,11 +1012,14 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_cathedral_verifier_fleet: 'Validator Cathedral verdicts, disagreements, protocol-38.',
   list_cathedral_eval_leases: 'Cathedral eval leases: status, purpose, failure code.',
   get_popi_status: 'PoPI status, burn/utilization, toggles, shadow diff.',
-  list_popi_receipts: 'PoPI/PoBI receipts with live tapered credits.',
-  list_popi_capabilities: 'Public Shipped-Capabilities Catalog (agent/generator).',
+  list_popi_receipts: 'PoPI/PoBI/security receipts with live tapered credits.',
+  list_popi_capabilities: 'Shipped Capabilities Catalog (agent/generator/mac_runner_security).',
   set_popi_settings: 'Set PoPI mode, burn targets, taper, toggles (CAS). Write.',
   record_popi_evaluation: 'Record Stage-1 gate, council votes, or rejection. Write.',
-  mint_popi_receipt: 'Mint signed PoPI/PoBI receipt + update catalog. Write.',
+  mint_popi_receipt: 'Mint signed PoPI/security receipt + update catalog. Write.',
+  get_mac_compute_status: 'Mac Compute Sub-IM mode, Tier 2 nodes, VM slots, shadow weights.',
+  list_mac_compute_nodes: 'List attested Apple Silicon Mac Compute nodes (filters/paging).',
+  set_mac_compute_settings: 'Set Mac Compute mode, Team ID, binary hashes, MDM (CAS). Write.',
   get_track_share_settings: 'Per-track emission split, fleet fold, v33 gate, generator mode.',
   get_emission_allocation: 'Burn/track/Gamma split (% of emission): live, pinned, history.',
   set_emission_allocation: 'Set burn/tracks/Gamma in bps (sum 10000). MOVES TAO. Write.',
@@ -4046,11 +4059,48 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Mint PoPI / PoBI receipt',
       description:
-        'Mint a verifiable PoPI/PoBI receipt (blog_post_url + opaque private_merge_attestation_sha + sanitized council_verdict) and automatically upsert the Public Shipped-Capabilities Catalog. Requires exact confirmation "MINT POPI RECEIPT <feature_slug>" and backroom:write.',
+        'Mint a verifiable PoPI/PoBI/mac_runner_security receipt (blog_post_url + opaque private_merge_attestation_sha + sanitized council_verdict) and automatically upsert the Public Shipped-Capabilities Catalog. Requires exact confirmation "MINT POPI RECEIPT <feature_slug>" and backroom:write.',
       inputSchema: mintPopiReceiptInputSchema,
       annotations: toolAnnotations('write', true),
     },
     async (input) => write(() => mintPopiReceipt(input, props.session.email)),
+  )
+
+  registerTool(
+    'get_mac_compute_status',
+    {
+      title: 'Get Mac Compute Sub-IM status',
+      description:
+        'Read SN118 Shadow-Mode Mac Compute Sub-IM status: mode (off|shadow|hybrid|enforce; 0% live emissions in off/shadow), active Tier 2 & Strict MDM node counts, Ditto Desktop vs standalone counts, VM slot capacity, total Metal GFLOPS, probe pass counts, and simulated vs live weight bps. Requires backroom:read.',
+      inputSchema: macComputeStatusInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async () => result(await fetchMacComputeStatus()),
+  )
+
+  registerTool(
+    'list_mac_compute_nodes',
+    {
+      title: 'List Mac Compute nodes',
+      description:
+        'List registered Apple Silicon Mac Compute nodes ordered by shadow weight/score, filtered by ownerHotkey, source (ditto_desktop_sidecar|standalone_miner), status, and tier2Only. Returns chip, RAM, VM slots, Metal GFLOPS, Tier 2 status, blocking_reasons, and shadow_weight_bps. Requires backroom:read.',
+      inputSchema: listMacComputeNodesInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) =>
+      result(compacted(await listMacComputeNodes(input), { items: { pin: ['node_id'] } })),
+  )
+
+  registerTool(
+    'set_mac_compute_settings',
+    {
+      title: 'Set Mac Compute Sub-IM settings',
+      description:
+        'Mutate SN118 Mac Compute Sub-IM policy with CAS (expectedVersion from get_mac_compute_status), partial settings patch (mode off|shadow|hybrid|enforce, shadow_emission_share_bps, expected_team_id, allowed_binary_sha256s, require_strict_mdm, min_tier), reason (>=8 chars), and exact confirmation "APPLY MAC COMPUTE <MODE>". Audited under signed-in operator actor. Requires backroom:write.',
+      inputSchema: setMacComputeSettingsInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) => write(() => setMacComputeSettings(input, props.session.email)),
   )
 
   registerTool(

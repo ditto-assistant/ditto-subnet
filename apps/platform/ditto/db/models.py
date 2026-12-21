@@ -18402,6 +18402,8 @@ class PopiReceipt(Base):
         TIMESTAMP(timezone=True), nullable=True
     )
     revocation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    disclosure_channel: Mapped[str | None] = mapped_column(Text, nullable=True)
+    target_repo: Mapped[str | None] = mapped_column(Text, nullable=True)
     minted_by: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
@@ -18409,7 +18411,8 @@ class PopiReceipt(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "track IN ('agent', 'generator')", name="popi_receipts_track_check"
+            "track IN ('agent', 'generator', 'mac_runner_security')",
+            name="popi_receipts_track_check",
         ),
         CheckConstraint(
             "length(miner_coldkey) BETWEEN 1 AND 128",
@@ -18453,6 +18456,15 @@ class PopiReceipt(Base):
             name="popi_receipts_revocation_reason_check",
         ),
         CheckConstraint(
+            "disclosure_channel IS NULL OR disclosure_channel IN "
+            "('public', 'private_advisory_or_encrypted_submission')",
+            name="popi_receipts_disclosure_channel_check",
+        ),
+        CheckConstraint(
+            "target_repo IS NULL OR length(target_repo) BETWEEN 1 AND 200",
+            name="popi_receipts_target_repo_check",
+        ),
+        CheckConstraint(
             "length(minted_by) BETWEEN 1 AND 320", name="popi_receipts_minted_by_check"
         ),
         UniqueConstraint(
@@ -18492,6 +18504,12 @@ class PopiEvaluation(Base):
     gate_slice_eligible: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False
     )
+    disclosure_channel: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reproducible_poc_required: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    target_repo: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fix_merged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     recorded_by: Mapped[str] = mapped_column(Text, nullable=False)
     evaluated_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
@@ -18502,4 +18520,156 @@ class PopiEvaluation(Base):
         Index("popi_evaluations_submission_idx", "submission_id"),
         Index("popi_evaluations_status_idx", "council_status", "evaluated_at"),
         Index("popi_evaluations_gate_slice_idx", "gate_slice_eligible", "evaluated_at"),
+    )
+
+
+class MacComputeImSettings(Base):
+    """Singleton policy for SN118 Shadow-Mode Mac Compute Sub-IM (default: shadow)."""
+
+    __tablename__ = "mac_compute_im_settings"
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, default=1)
+    mode: Mapped[str] = mapped_column(Text, nullable=False, default="shadow")
+    shadow_emission_share_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1000
+    )
+    expected_team_id: Mapped[str] = mapped_column(
+        Text, nullable=False, default="HS4W876DT9"
+    )
+    allowed_binary_sha256s: Mapped[list[str]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=lambda: [
+            "04509447560686e51966dac12f2f5f6f5ba6177ae4a2852a2c871aea20937201"
+        ],
+    )
+    require_strict_mdm: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    min_tier: Mapped[str] = mapped_column(Text, nullable=False, default="tier2")
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class MacComputeChallenge(Base):
+    """Single-use replay-protected 32-byte hex challenge for Mac Compute attestation."""
+
+    __tablename__ = "mac_compute_challenges"
+
+    challenge: Mapped[str] = mapped_column(Text, primary_key=True)
+    miner_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    consumed_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        Index(
+            "mac_compute_challenges_hotkey_expires_idx",
+            "miner_hotkey",
+            "expires_at",
+        ),
+    )
+
+
+class MacComputeNode(Base):
+    """Registered Apple Silicon Mac Compute node attested via mac-runner."""
+
+    __tablename__ = "mac_compute_nodes"
+
+    node_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    node_fingerprint: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    owner_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(
+        Text, nullable=False, default="standalone_miner"
+    )
+    public_key_pem: Mapped[str] = mapped_column(Text, nullable=False)
+    public_key_base64: Mapped[str | None] = mapped_column(Text, nullable=True)
+    key_backing: Mapped[str] = mapped_column(Text, nullable=False)
+    chip_model: Mapped[str] = mapped_column(Text, nullable=False)
+    hardware_model: Mapped[str] = mapped_column(Text, nullable=False)
+    unified_memory_bytes: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0
+    )
+    total_physical_cores: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    metal_gflops: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    max_vm_slots: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    available_vm_slots: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    security_tier: Mapped[str] = mapped_column(Text, nullable=False, default="tier1")
+    tier2_eligible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    tier2_strict_mdm_eligible: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    runner_binary_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    team_identifier: Mapped[str | None] = mapped_column(Text, nullable=True)
+    blocking_reasons: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="active")
+    last_attestation_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    uptime_seconds_24h: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    verified_probe_passes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    shadow_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    shadow_weight_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("mac_compute_nodes_owner_hotkey_idx", "owner_hotkey"),
+        Index("mac_compute_nodes_status_tier2_idx", "status", "tier2_eligible"),
+        Index("mac_compute_nodes_shadow_score_idx", "shadow_score"),
+    )
+
+
+class MacComputeProbeReceipt(Base):
+    """Synthetic liveness/attestation/benchmark probe receipt in shadow mode."""
+
+    __tablename__ = "mac_compute_probe_receipts"
+
+    receipt_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    node_id: Mapped[str] = mapped_column(Text, nullable=False)
+    probe_type: Mapped[str] = mapped_column(Text, nullable=False)
+    passed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    challenge: Mapped[str | None] = mapped_column(Text, nullable=True)
+    metal_gflops: Mapped[float | None] = mapped_column(Float, nullable=True)
+    latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    details_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    recorded_by: Mapped[str] = mapped_column(Text, nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["node_id"],
+            ["mac_compute_nodes.node_id"],
+            name="mac_compute_probe_receipts_node_fk",
+            ondelete="CASCADE",
+        ),
+        Index(
+            "mac_compute_probe_receipts_node_recorded_idx",
+            "node_id",
+            "recorded_at",
+        ),
     )

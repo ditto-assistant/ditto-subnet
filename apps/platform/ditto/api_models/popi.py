@@ -15,7 +15,8 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 PopiMode = Literal["off", "shadow", "hybrid", "enforce"]
-PopiTrack = Literal["agent", "generator"]
+PopiTrack = Literal["agent", "generator", "mac_runner_security"]
+PopiDisclosureChannel = Literal["public", "private_advisory_or_encrypted_submission"]
 PopiTaperCurve = Literal["power_law", "exponential"]
 PopiImpactTier = Literal["T1", "T2", "T3"]
 PopiCouncilStatus = Literal[
@@ -42,6 +43,71 @@ DEFAULT_TIER_CREDITS: dict[PopiImpactTier, float] = {
     "T2": 3.0,
     "T3": 8.0,
 }
+
+MAC_RUNNER_SECURITY_TARGET_REPO = "ditto-assistant/mac-runner"
+PRIVATE_DISCLOSURE_CHANNEL: PopiDisclosureChannel = (
+    "private_advisory_or_encrypted_submission"
+)
+
+
+class PopiSecurityRubricTier(BaseModel):
+    """One severity tier in the PoPI mac_runner_security pentest rubric."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    tier: PopiImpactTier
+    credits: float
+    severity: str
+    summary: str
+
+
+class PopiSecurityTrackPolicy(BaseModel):
+    """Authoritative PoPI policy & responsible disclosure rules for mac-runner."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    track: Literal["mac_runner_security"] = "mac_runner_security"
+    title: str = "Mac Runner Security & Pentest"
+    target_repo: str = MAC_RUNNER_SECURITY_TARGET_REPO
+    disclosure_channel: PopiDisclosureChannel = PRIVATE_DISCLOSURE_CHANNEL
+    reproducible_poc_required: bool = True
+    private_until_fix_merged: bool = True
+    tier_rubric: list[PopiSecurityRubricTier] = Field(
+        default_factory=lambda: [
+            PopiSecurityRubricTier(
+                tier="T1",
+                credits=1.0,
+                severity="Low / Medium",
+                summary=(
+                    "Verified Low/Medium hardening PR or defense-in-depth fix in "
+                    "ditto-assistant/mac-runner (with regression test)."
+                ),
+            ),
+            PopiSecurityRubricTier(
+                tier="T2",
+                credits=3.0,
+                severity="High",
+                summary=(
+                    "Verified High-severity vulnerability + PoC/fix (e.g., sidecar "
+                    "auth/CSRF bypass, pf network leak, host-integrity spoofing, "
+                    "race bypassing 2-VM cap)."
+                ),
+            ),
+            PopiSecurityRubricTier(
+                tier="T3",
+                credits=8.0,
+                severity="Critical",
+                summary=(
+                    "Verified Critical Tier 2 bypass / VM isolation escape / "
+                    "operator-reads-renter-memory or renter-escapes-to-host "
+                    "vulnerability + reproducible PoC + fix."
+                ),
+            ),
+        ]
+    )
+
+
+MAC_RUNNER_SECURITY_TRACK_POLICY = PopiSecurityTrackPolicy()
 
 _Hex64 = Annotated[str, Field(pattern=HEX64_PATTERN)]
 _Slug = Annotated[str, Field(pattern=SLUG_PATTERN)]
@@ -237,6 +303,8 @@ class PopiReceiptRow(BaseModel):
     shipped_at: datetime
     revoked_at: datetime | None = None
     revocation_reason: str | None = None
+    disclosure_channel: PopiDisclosureChannel | None = None
+    target_repo: str | None = None
     minted_by: str
     created_at: datetime
 
@@ -259,8 +327,35 @@ class PopiReceiptMintRequest(BaseModel):
     private_merge_attestation_sha: _Hex64
     council_verdict: PopiCouncilVerdictSummary
     shipped_at: datetime | None = None
+    disclosure_channel: PopiDisclosureChannel | None = None
+    target_repo: Annotated[
+        str | None, Field(default=None, min_length=1, max_length=200)
+    ] = None
     actor: Annotated[str, Field(min_length=1, max_length=320)] = "admin_api"
     confirmation: Annotated[str, Field(min_length=1, max_length=128)]
+
+    @model_validator(mode="after")
+    def _enforce_security_disclosure(self) -> PopiReceiptMintRequest:
+        if self.track == "mac_runner_security":
+            if (
+                self.disclosure_channel is not None
+                and self.disclosure_channel != PRIVATE_DISCLOSURE_CHANNEL
+            ):
+                raise ValueError(
+                    "mac_runner_security receipts require disclosure_channel="
+                    f"{PRIVATE_DISCLOSURE_CHANNEL!r}"
+                )
+            self.disclosure_channel = PRIVATE_DISCLOSURE_CHANNEL
+            if (
+                self.target_repo is not None
+                and self.target_repo != MAC_RUNNER_SECURITY_TARGET_REPO
+            ):
+                raise ValueError(
+                    "mac_runner_security receipts must target "
+                    f"{MAC_RUNNER_SECURITY_TARGET_REPO!r}"
+                )
+            self.target_repo = MAC_RUNNER_SECURITY_TARGET_REPO
+        return self
 
 
 class PopiReceiptRevokeRequest(BaseModel):
@@ -302,7 +397,45 @@ class PopiEvaluationRecordRequest(BaseModel):
         None
     )
     gate_slice_eligible: bool | None = None
+    disclosure_channel: PopiDisclosureChannel | None = None
+    reproducible_poc_required: bool | None = None
+    target_repo: Annotated[
+        str | None, Field(default=None, min_length=1, max_length=200)
+    ] = None
+    fix_merged: bool = False
     actor: Annotated[str, Field(min_length=1, max_length=320)] = "admin_api"
+
+    @model_validator(mode="after")
+    def _enforce_security_disclosure(self) -> PopiEvaluationRecordRequest:
+        if self.track == "mac_runner_security":
+            if (
+                self.disclosure_channel is not None
+                and self.disclosure_channel != PRIVATE_DISCLOSURE_CHANNEL
+            ):
+                raise ValueError(
+                    "mac_runner_security evaluations require disclosure_channel="
+                    f"{PRIVATE_DISCLOSURE_CHANNEL!r}"
+                )
+            self.disclosure_channel = PRIVATE_DISCLOSURE_CHANNEL
+            if self.reproducible_poc_required is False:
+                raise ValueError(
+                    "mac_runner_security evaluations require "
+                    "reproducible_poc_required=True"
+                )
+            self.reproducible_poc_required = True
+            if (
+                self.target_repo is not None
+                and self.target_repo != MAC_RUNNER_SECURITY_TARGET_REPO
+            ):
+                raise ValueError(
+                    "mac_runner_security evaluations must target "
+                    f"{MAC_RUNNER_SECURITY_TARGET_REPO!r}"
+                )
+            self.target_repo = MAC_RUNNER_SECURITY_TARGET_REPO
+        else:
+            if self.reproducible_poc_required is None:
+                self.reproducible_poc_required = False
+        return self
 
 
 class PopiEvaluationRow(BaseModel):
@@ -324,6 +457,11 @@ class PopiEvaluationRow(BaseModel):
     cited_blog_url: str | None = None
     cited_submission_id: str | None = None
     gate_slice_eligible: bool
+    disclosure_channel: PopiDisclosureChannel | None = None
+    reproducible_poc_required: bool = False
+    target_repo: str | None = None
+    fix_merged: bool = False
+    redacted_for_responsible_disclosure: bool = False
     recorded_by: str
     evaluated_at: datetime
 
@@ -350,6 +488,7 @@ class PopiMinerWeightRow(BaseModel):
     total_weight: float
     active_agent_receipts: int
     active_generator_receipts: int
+    active_security_receipts: int = 0
     gate_slice_submissions: int
 
 
@@ -408,6 +547,7 @@ class PopiStatusResponse(BaseModel):
     as_of: datetime
     active_agent_receipts: int
     active_generator_receipts: int
+    active_security_receipts: int = 0
     revoked_receipts: int
     capabilities_count: int
     gate_slice_active_submissions: int
@@ -422,6 +562,9 @@ class PopiStatusResponse(BaseModel):
     shadow_vs_live_diff: list[PopiWeightDiffEntry]
     shadow_l1_distance: float
     recent_audit: list[PopiSettingsAuditRow]
+    security_track_policy: PopiSecurityTrackPolicy = Field(
+        default_factory=lambda: MAC_RUNNER_SECURITY_TRACK_POLICY
+    )
 
 
 class PopiPublicLeaderboardResponse(BaseModel):
@@ -443,3 +586,6 @@ class PopiPublicLeaderboardResponse(BaseModel):
     entries: list[PopiMinerWeightRow]
     total_active_receipts: int
     total_capabilities: int
+    security_track_policy: PopiSecurityTrackPolicy = Field(
+        default_factory=lambda: MAC_RUNNER_SECURITY_TRACK_POLICY
+    )

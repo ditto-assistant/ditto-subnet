@@ -960,6 +960,9 @@ describe('Backroom MCP tools', () => {
         'set_popi_settings',
         'record_popi_evaluation',
         'mint_popi_receipt',
+        'get_mac_compute_status',
+        'list_mac_compute_nodes',
+        'set_mac_compute_settings',
       ].sort(),
     )
     expect(response.tools.map((tool) => tool.name)).not.toContain(

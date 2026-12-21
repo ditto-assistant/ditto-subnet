@@ -4,10 +4,12 @@ Read-only public observability commands backed by ``/api/v1/public/popi/*``:
 
 * ``leaderboard [--limit N] [--json]``: dynamic burn summary, 3-bucket
   utilization, and ranked time-tapered miner weights.
-* ``capabilities [--track agent|generator] [--json]``: Public Shipped-Capabilities
-  Catalog ("Already Shipped" map) with public blog links.
+* ``capabilities [--track agent|generator|mac_runner_security] [--json]``:
+  Public Shipped-Capabilities Catalog ("Already Shipped" map) and Mac Runner
+  Security & Pentest rubric.
 * ``status <submission_id> [--json]``: Stage-1 Researchability Gate result,
-  Multi-Model Council verdict, structured rejection code, and cited blog link.
+  Multi-Model Council verdict, structured rejection code, disclosure metadata,
+  and cited blog link.
 """
 
 from __future__ import annotations
@@ -31,6 +33,39 @@ _BUCKET_ORDER: tuple[tuple[str, str], ...] = (
     ("agent_popi", "Agent PoPI"),
     ("generator_pobi", "Generator PoBI"),
     ("gate_slice", "Researchability Gate"),
+)
+
+_TRACK_LABELS: dict[str, str] = {
+    "agent": "Agent PoPI",
+    "generator": "Generator PoBI",
+    "mac_runner_security": "Mac Runner Security & Pentest",
+}
+
+_SECURITY_RUBRIC_SUMMARY: tuple[tuple[str, str, str], ...] = (
+    (
+        "T1 (1 credit)",
+        "Low/Medium",
+        (
+            "Hardening PR or defense-in-depth fix in "
+            "ditto-assistant/mac-runner (with regression test)."
+        ),
+    ),
+    (
+        "T2 (3 credits)",
+        "High",
+        (
+            "High-severity vuln + PoC/fix (sidecar auth/CSRF bypass, "
+            "pf leak, host-integrity spoof, 2-VM cap race)."
+        ),
+    ),
+    (
+        "T3 (8 credits)",
+        "Critical",
+        (
+            "Critical Tier 2 bypass / VM isolation escape / host-renter "
+            "memory boundary break + reproducible PoC + fix."
+        ),
+    ),
 )
 
 
@@ -80,9 +115,12 @@ def add_subparser(
     )
     capabilities.add_argument(
         "--track",
-        choices=("agent", "generator"),
+        choices=("agent", "generator", "mac_runner_security"),
         default=None,
-        help="Filter shipped capabilities by track (agent or generator).",
+        help=(
+            "Filter shipped capabilities by track "
+            "(agent, generator, or mac_runner_security)."
+        ),
     )
     capabilities.add_argument(
         "--limit",
@@ -204,9 +242,12 @@ def _run_leaderboard(args: argparse.Namespace) -> int:
     for idx, entry in enumerate(entries, start=1):
         hotkey = str(entry.get("miner_hotkey") or "-")
         hotkey_short = f"{hotkey[:8]}...{hotkey[-6:]}" if len(hotkey) > 18 else hotkey
+        sec_count = entry.get("active_security_receipts") or 0
+        sec_part = f"{format_int(sec_count)}S/" if sec_count else ""
         receipts = (
             f"{format_int(entry.get('active_agent_receipts'))}A/"
             f"{format_int(entry.get('active_generator_receipts'))}G/"
+            f"{sec_part}"
             f"{format_int(entry.get('gate_slice_submissions'))}gate"
         )
         rows.append(
@@ -242,6 +283,20 @@ def _run_capabilities(args: argparse.Namespace) -> int:
     count = data.get("count", len(items))
     track_note = f" (track={args.track})" if args.track else ""
     print(f"PoPI Shipped Capabilities{track_note}: {format_int(count)} total")
+    if args.track in (None, "mac_runner_security"):
+        print("")
+        print(
+            "Mac Runner Security & Pentest Track (mac_runner_security) — "
+            "target: ditto-assistant/mac-runner | "
+            "channel: private_advisory_or_encrypted_submission (PoC required)"
+        )
+        print(
+            format_table(
+                ["TIER", "SEVERITY", "RUBRIC"],
+                [[tier, sev, desc] for tier, sev, desc in _SECURITY_RUBRIC_SUMMARY],
+            )
+        )
+        print("")
     if not items:
         print("(no shipped capabilities found)")
         return 0
@@ -285,11 +340,35 @@ def _run_status(args: argparse.Namespace) -> int:
         gate_slice = "yes" if ev.get("gate_slice_eligible") else "no"
         council = str(ev.get("council_status") or "-")
         tier = str(ev.get("recommended_tier") or "-")
+        raw_track = str(ev.get("track") or "-")
+        track_label = (
+            f"{raw_track} ({_TRACK_LABELS[raw_track]})"
+            if raw_track == "mac_runner_security"
+            else raw_track
+        )
         print(
-            f"- Track: {ev.get('track') or '-'} | "
+            f"- Track: {track_label} | "
             f"Evaluated: {short_ts(ev.get('evaluated_at'))} | "
             f"Source: {short_id(ev.get('source_sha256'))}"
         )
+        if raw_track == "mac_runner_security" or ev.get("disclosure_channel"):
+            channel = (
+                ev.get("disclosure_channel")
+                or "private_advisory_or_encrypted_submission"
+            )
+            repo = ev.get("target_repo") or "ditto-assistant/mac-runner"
+            poc_req = "yes" if ev.get("reproducible_poc_required", True) else "no"
+            fix_merged = "yes" if ev.get("fix_merged") else "no (private until patched)"
+            print(
+                f"  Responsible Disclosure: channel={channel}, "
+                f"target_repo={repo}, reproducible_poc_required={poc_req}, "
+                f"fix_merged={fix_merged}"
+            )
+            if ev.get("redacted_for_responsible_disclosure"):
+                print(
+                    "  Note: Technical rationale is withheld until a fix merges "
+                    "to prevent 0-day exposure."
+                )
         print(
             f"  Stage-1 Gate: {gate} "
             f"(score={gate_score}, gate_slice_eligible={gate_slice})"

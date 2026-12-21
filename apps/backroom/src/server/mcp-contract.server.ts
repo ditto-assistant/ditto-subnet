@@ -174,6 +174,7 @@ export const WRITE_TOOL_NAMES = new Set([
   'set_popi_settings',
   'record_popi_evaluation',
   'mint_popi_receipt',
+  'set_mac_compute_settings',
   'authorize_confirmation_bundle_retest',
 ])
 

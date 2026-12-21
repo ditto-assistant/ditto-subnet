@@ -2,7 +2,8 @@
 // Mirrors `apps/platform/ditto/api_models/popi.py`.
 
 export type PopiMode = "off" | "shadow" | "hybrid" | "enforce";
-export type PopiTrack = "agent" | "generator";
+export type PopiTrack = "agent" | "generator" | "mac_runner_security";
+export type PopiDisclosureChannel = "public" | "private_advisory_or_encrypted_submission";
 export type PopiTaperCurve = "power_law" | "exponential";
 export type PopiImpactTier = "T1" | "T2" | "T3";
 export type PopiCouncilStatus =
@@ -26,6 +27,23 @@ export interface PopiBucketUtilization {
   burned_bps: number;
 }
 
+export interface PopiSecurityRubricTier {
+  tier: PopiImpactTier;
+  credits: number;
+  severity: string;
+  summary: string;
+}
+
+export interface PopiSecurityTrackPolicy {
+  track: "mac_runner_security";
+  title: string;
+  target_repo: string;
+  disclosure_channel: PopiDisclosureChannel;
+  reproducible_poc_required: boolean;
+  private_until_fix_merged: boolean;
+  tier_rubric: PopiSecurityRubricTier[];
+}
+
 export interface PopiMinerWeightRow {
   miner_hotkey: string;
   miner_coldkey: string | null;
@@ -35,6 +53,7 @@ export interface PopiMinerWeightRow {
   total_weight: number;
   active_agent_receipts: number;
   active_generator_receipts: number;
+  active_security_receipts?: number;
   gate_slice_submissions: number;
 }
 
@@ -53,6 +72,7 @@ export interface PopiPublicLeaderboardResponse {
   entries: PopiMinerWeightRow[];
   total_active_receipts: number;
   total_capabilities: number;
+  security_track_policy?: PopiSecurityTrackPolicy;
 }
 
 export interface PopiCouncilVote {
@@ -86,6 +106,8 @@ export interface PopiReceiptRow {
   shipped_at: string;
   revoked_at: string | null;
   revocation_reason: string | null;
+  disclosure_channel?: PopiDisclosureChannel | null;
+  target_repo?: string | null;
   minted_by: string;
   created_at: string;
 }
@@ -132,6 +154,11 @@ export interface PopiEvaluationRow {
   cited_blog_url: string | null;
   cited_submission_id: string | null;
   gate_slice_eligible: boolean;
+  disclosure_channel?: PopiDisclosureChannel | null;
+  reproducible_poc_required?: boolean;
+  target_repo?: string | null;
+  fix_merged?: boolean;
+  redacted_for_responsible_disclosure?: boolean;
   recorded_by: string;
   evaluated_at: string;
 }

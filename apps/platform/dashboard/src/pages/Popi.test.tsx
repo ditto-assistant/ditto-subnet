@@ -462,4 +462,42 @@ describe("PopiPage", () => {
 
     expect(await screen.findByText(/PoPI leaderboard could not be loaded/)).toBeInTheDocument();
   });
+
+  it("surfaces the Mac Runner Security & Pentest track rubric and capability filter", async () => {
+    vi.mocked(getJSON).mockImplementation(async (path: string) => {
+      if (path.startsWith("/public/popi/leaderboard")) return SAMPLE_BOARD;
+      if (path.startsWith("/public/popi/receipts")) return SAMPLE_RECEIPTS;
+      if (path.startsWith("/public/popi/capabilities")) {
+        return {
+          ...SAMPLE_CAPABILITIES,
+          items: [
+            ...SAMPLE_CAPABILITIES.items,
+            {
+              slug: "mac-runner-pf-lockdown",
+              title: "pf Isolation Hardening",
+              summary: "Blocks VM egress leak on mac-runner.",
+              blog_post_url: "https://heyditto.ai/security/pf-lockdown",
+              track: "mac_runner_security",
+              shipped_at: "2026-12-21T12:00:00Z",
+              created_by: "backroom",
+              created_at: "2026-12-21T12:00:00Z",
+            },
+          ],
+          count: SAMPLE_CAPABILITIES.count + 1,
+        };
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    });
+
+    render(() => <PopiPage />);
+    const secSection = await screen.findByTestId("popi-security-track");
+    expect(secSection).toHaveTextContent("Mac Runner Security & Pentest");
+    expect(secSection).toHaveTextContent("ditto-assistant/mac-runner");
+    expect(secSection).toHaveTextContent("private_advisory_or_encrypted_submission");
+    expect(secSection).toHaveTextContent("8 credits");
+
+    fireEvent.click(screen.getByRole("button", { name: "Mac Runner Security" }));
+    expect(screen.getByText("pf Isolation Hardening")).toBeInTheDocument();
+    expect(screen.queryByText("Episodic Memory Reranker")).not.toBeInTheDocument();
+  });
 });

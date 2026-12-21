@@ -296,3 +296,65 @@ def test_api_client_popi_methods_http_transport() -> None:
         "GET",
         "https://api.example.test/api/v1/public/popi/evaluations/sub%2F42?limit=50&offset=0",
     )
+
+
+def test_popi_cli_mac_runner_security_capabilities_and_status(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _FakePopiClient.capabilities_payload = {
+        "items": [
+            {
+                "slug": "mac-runner-pf-lockdown",
+                "title": "pf NAT Isolation Hardening",
+                "summary": "Prevents VM egress bypass.",
+                "blog_post_url": "https://heyditto.ai/security/pf-lockdown",
+                "track": "mac_runner_security",
+                "shipped_at": "2026-12-21T12:00:00Z",
+                "created_by": "backroom",
+                "created_at": "2026-12-21T12:00:00Z",
+            }
+        ],
+        "count": 1,
+        "limit": 100,
+        "offset": 0,
+    }
+    rc = cli_main(["popi", "capabilities", "--track", "mac_runner_security"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Mac Runner Security & Pentest Track (mac_runner_security)" in out
+    assert "T1 (1 credit)" in out
+    assert "T2 (3 credits)" in out
+    assert "T3 (8 credits)" in out
+    assert "private_advisory_or_encrypted_submission" in out
+    assert "mac-runner-pf-lockdown" in out
+
+    _FakePopiClient.evaluations_payload = {
+        "items": [
+            {
+                **_SAMPLE_EVALUATIONS["items"][0],
+                "track": "mac_runner_security",
+                "submission_id": "sec-sub-1",
+                "council_status": "accepted",
+                "recommended_tier": "T3",
+                "rejection_code": None,
+                "disclosure_channel": "private_advisory_or_encrypted_submission",
+                "reproducible_poc_required": True,
+                "target_repo": "ditto-assistant/mac-runner",
+                "fix_merged": False,
+                "redacted_for_responsible_disclosure": True,
+                "public_rationale": (
+                    "Private security evaluation withheld until fix merges."
+                ),
+            }
+        ],
+        "count": 1,
+        "limit": 50,
+        "offset": 0,
+    }
+    rc_st = cli_main(["popi", "status", "sec-sub-1"])
+    assert rc_st == 0
+    st_out = capsys.readouterr().out
+    assert "mac_runner_security (Mac Runner Security & Pentest)" in st_out
+    assert "private_advisory_or_encrypted_submission" in st_out
+    assert "ditto-assistant/mac-runner" in st_out
+    assert "withheld until a fix merges" in st_out

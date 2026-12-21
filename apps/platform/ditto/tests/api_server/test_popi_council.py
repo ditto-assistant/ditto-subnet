@@ -595,3 +595,76 @@ def test_load_text_tree_and_cli_arg_parsing(tmp_path: Path) -> None:
     )
     assert args.dry_run is True
     assert args.track == "agent"
+
+
+@pytest.mark.asyncio
+async def test_council_mac_runner_security_rubric_and_disclosure_guard() -> None:
+    bad_artifact = SubmissionArtifact(
+        track="mac_runner_security",
+        submission_id="sub-sec-public-attempt",
+        miner_coldkey="ck_sec",
+        miner_hotkey="hk_sec",
+        source_sha256=SHA_A,
+        stage1_gate_passed=True,
+        disclosure_channel="public",
+        reproducible_poc_required=True,
+        target_repo="ditto-assistant/mac-runner",
+    )
+    evaluator = PopiCouncilEvaluator(
+        CouncilConfig(),
+        client=FakeCouncilClient(
+            {
+                "gemini": _vote_json(decision="accept", impact_tier="T2"),
+                "openai": _vote_json(decision="accept", impact_tier="T2"),
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="private_advisory_or_encrypted_submission"):
+        await evaluator.evaluate(bad_artifact, capabilities=[])
+
+    client = FakeCouncilClient(
+        {
+            "gemini": _vote_json(
+                decision="accept",
+                impact_tier="T3",
+                rationale="Verified critical Tier 2 VM isolation fix with PoC.",
+            ),
+            "openai": _vote_json(
+                decision="accept",
+                impact_tier="T2",
+                rationale="Verified high-severity sidecar auth bypass fix with PoC.",
+            ),
+        }
+    )
+    sec_evaluator = PopiCouncilEvaluator(CouncilConfig(), client=client)
+    sec_artifact = SubmissionArtifact(
+        track="mac_runner_security",
+        submission_id="sub-sec-002",
+        miner_coldkey="ck_sec",
+        miner_hotkey="hk_sec",
+        source_sha256=SHA_A,
+        stage1_gate_passed=True,
+        submission_files={
+            "Sources/Compute/SidecarServer.swift": (
+                "// Harden origin check\n"
+                "guard validateCSRFToken(req) else { return .forbidden }\n"
+            ),
+        },
+        base_files={
+            "Sources/Compute/SidecarServer.swift": "return .ok\n",
+        },
+        disclosure_channel="private_advisory_or_encrypted_submission",
+        reproducible_poc_required=True,
+        target_repo="ditto-assistant/mac-runner",
+    )
+    res = await sec_evaluator.evaluate(sec_artifact, capabilities=[])
+    assert res.council_status == "accepted"
+    assert res.recommended_tier == "T2"
+    assert len(client.calls) == 2
+    assert "ditto-assistant/mac-runner" in client.calls[0][1]
+    assert "T3 (8 credits)" in client.calls[0][1]
+    record_req = res.to_record_request(sec_artifact, actor="council-bot")
+    assert record_req.disclosure_channel == "private_advisory_or_encrypted_submission"
+    assert record_req.reproducible_poc_required is True
+    assert record_req.target_repo == "ditto-assistant/mac-runner"
+    assert record_req.fix_merged is False
