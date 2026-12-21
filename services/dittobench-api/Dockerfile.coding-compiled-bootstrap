@@ -10,7 +10,7 @@ FROM rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288
 COPY services/dittobench-api/coding_runtime/compiled/probe.rs /src/probe.rs
 RUN rustc --version && rustc --edition=2021 -D warnings /src/probe.rs -o /rust-init
 
-FROM python:3.13.14-slim@sha256:69e18bd8d831d88e0ef70239dc7771ab7c28bc296ae78ac75cde71e60aa4434f
+FROM python:3.13.17-slim@sha256:d98cc29d3266e535dd9da1099688d9cb3ca4753813571e071763d17725460962
 RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade ca-certificates && rm -rf /var/lib/apt/lists/*
 LABEL io.heyditto.dittobench.coding-supervisor-fixture="true"
 COPY --from=go-build --chmod=0555 /out/bootstrap /usr/local/libexec/dittobench-compiled-bootstrap
