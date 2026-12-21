@@ -2,6 +2,73 @@
 
 <!-- version list -->
 
+## v0.559.0 (2026-12-21)
+
+### Chores
+
+- **deps**: Bump actions/create-github-app-token to 3.4.0
+  ([#3853](https://github.com/ditto-assistant/ditto-subnet/pull/3853),
+  [`c4289e6`](https://github.com/ditto-assistant/ditto-subnet/commit/c4289e698def80d61d38f0e56205824d82d68104))
+
+- **deps**: Bump docker to 29.10.1-cli in /services/dittobench-api
+  ([#3835](https://github.com/ditto-assistant/ditto-subnet/pull/3835),
+  [`074e00a`](https://github.com/ditto-assistant/ditto-subnet/commit/074e00aaa788dd985c5b2846d04212c95f7723c2))
+
+- **deps**: Bump golang to 1.27.5-bookworm in /services/dittobench-api
+  ([#3836](https://github.com/ditto-assistant/ditto-subnet/pull/3836),
+  [`0a93a49`](https://github.com/ditto-assistant/ditto-subnet/commit/0a93a495aa0b26aa6b11fc70d00bee783be2e054))
+
+- **deps**: Bump golang.org/x/crypto and golang.org/x/text in /services/dittobench-api
+  ([#3838](https://github.com/ditto-assistant/ditto-subnet/pull/3838),
+  [`1166848`](https://github.com/ditto-assistant/ditto-subnet/commit/11668481b782be200023d3dee824f23fbcb64915))
+
+- **deps**: Bump node to 24.24.0-bookworm-slim in /services/dittobench-api
+  ([#3834](https://github.com/ditto-assistant/ditto-subnet/pull/3834),
+  [`8abda71`](https://github.com/ditto-assistant/ditto-subnet/commit/8abda715fe001c79be78707926d0fe4d530aeafd))
+
+- **deps**: Bump python to 3.13.17-slim in /services/dittobench-api
+  ([#3839](https://github.com/ditto-assistant/ditto-subnet/pull/3839),
+  [`247dfbc`](https://github.com/ditto-assistant/ditto-subnet/commit/247dfbcd976e080364107e979acf1d258db2858d))
+
+- **deps**: Bump python-minor-and-patch group in /workers/screener
+  ([#3847](https://github.com/ditto-assistant/ditto-subnet/pull/3847),
+  [`6991b57`](https://github.com/ditto-assistant/ditto-subnet/commit/6991b57f90dc2ac453a4518bb88ebdb84cca0d21))
+
+- **deps**: Bump ruff to 0.17.7 in /research/dittobench-coding-datagen
+  ([#3843](https://github.com/ditto-assistant/ditto-subnet/pull/3843),
+  [`f72a4d1`](https://github.com/ditto-assistant/ditto-subnet/commit/f72a4d1172c8897008cfe7324552b8bb99ed143f))
+
+- **deps**: Bump ruff to 0.17.7 in /services/screener-orchestrator
+  ([#3842](https://github.com/ditto-assistant/ditto-subnet/pull/3842),
+  [`dfd2047`](https://github.com/ditto-assistant/ditto-subnet/commit/dfd2047bdd9efe3c4d2d5263c4922f2b41156c84))
+
+- **deps**: Bump rust to 1.98.1-bookworm in /services/dittobench-api
+  ([#3837](https://github.com/ditto-assistant/ditto-subnet/pull/3837),
+  [`3334564`](https://github.com/ditto-assistant/ditto-subnet/commit/33345643b91de5d491cf4bf88b07e99cc9589fff))
+
+- **deps**: Bump serde and serde_json in /miners/dittobench-coding-starter-kit
+  ([#3840](https://github.com/ditto-assistant/ditto-subnet/pull/3840),
+  [`a3c81d9`](https://github.com/ditto-assistant/ditto-subnet/commit/a3c81d962acaedf2ee26bbc16e0d2e2d678ffc45))
+
+- **deps**: Bump serde and serde_json in /miners/dittobench-router-starter-kit
+  ([#3844](https://github.com/ditto-assistant/ditto-subnet/pull/3844),
+  [`b71b680`](https://github.com/ditto-assistant/ditto-subnet/commit/b71b680b0adbfdf2ec38502224f982996bdfbb25))
+
+- **deps**: Bump serde_json to 1.0.157 in /miners/dittobench-unified-starter-kit
+  ([#3846](https://github.com/ditto-assistant/ditto-subnet/pull/3846),
+  [`42daa29`](https://github.com/ditto-assistant/ditto-subnet/commit/42daa2906b58af2e0ac3210371c600ddfa349fe7))
+
+- **deps**: Bump vitest to 5.1.2 in /apps/backroom
+  ([#3856](https://github.com/ditto-assistant/ditto-subnet/pull/3856),
+  [`cd60d82`](https://github.com/ditto-assistant/ditto-subnet/commit/cd60d8248dc3b224f9ba235126bad826e318cf0f))
+
+### Features
+
+- Add shadow-mode mac compute sub-im and popi security track
+  ([#3881](https://github.com/ditto-assistant/ditto-subnet/pull/3881),
+  [`7bfbd7e`](https://github.com/ditto-assistant/ditto-subnet/commit/7bfbd7e3a024b32c89f04925361b10afa02c1fd4))
+
+
 ## v0.558.0 (2026-12-20)
 
 ### Features
