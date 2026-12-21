@@ -18540,7 +18540,8 @@ class MacComputeImSettings(Base):
         JSONB,
         nullable=False,
         default=lambda: [
-            "04509447560686e51966dac12f2f5f6f5ba6177ae4a2852a2c871aea20937201"
+            "65638d4cf2e83ce0b9ee678606142fd2a34fe2f455fa5ea4f5580f782cae3198",
+            "04509447560686e51966dac12f2f5f6f5ba6177ae4a2852a2c871aea20937201",
         ],
     )
     require_strict_mdm: Mapped[bool] = mapped_column(

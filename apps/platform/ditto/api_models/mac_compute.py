@@ -27,6 +27,13 @@ DEFAULT_EXPECTED_TEAM_ID = "HS4W876DT9"
 DEFAULT_V126_BINARY_SHA256 = (
     "04509447560686e51966dac12f2f5f6f5ba6177ae4a2852a2c871aea20937201"
 )
+DEFAULT_V1261_BINARY_SHA256 = (
+    "65638d4cf2e83ce0b9ee678606142fd2a34fe2f455fa5ea4f5580f782cae3198"
+)
+DEFAULT_ALLOWED_BINARY_SHA256S: tuple[str, ...] = (
+    DEFAULT_V1261_BINARY_SHA256,
+    DEFAULT_V126_BINARY_SHA256,
+)
 
 _Hex64 = Annotated[str, Field(pattern=HEX64_PATTERN)]
 _Bps = Annotated[int, Field(ge=0, le=BASIS_POINT_SCALE)]
@@ -48,7 +55,7 @@ class MacComputeSettingsValues(BaseModel):
         DEFAULT_EXPECTED_TEAM_ID
     )
     allowed_binary_sha256s: list[str] = Field(
-        default_factory=lambda: [DEFAULT_V126_BINARY_SHA256]
+        default_factory=lambda: list(DEFAULT_ALLOWED_BINARY_SHA256S)
     )
     require_strict_mdm: bool = False
     min_tier: MacComputeTier = "tier2"
