@@ -18548,11 +18548,30 @@ class MacComputeImSettings(Base):
         Boolean, nullable=False, default=False
     )
     min_tier: Mapped[str] = mapped_column(Text, nullable=False, default="tier2")
+    scoring_params: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     updated_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
     updated_by: Mapped[str | None] = mapped_column(Text, nullable=True)
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class MacComputeImSettingsRevision(Base):
+    """Append-only audit trail for ``mac_compute_im_settings`` mutations."""
+
+    __tablename__ = "mac_compute_im_settings_revisions"
+
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    settings_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("mac_compute_im_settings_revisions_created_idx", "created_at"),
+    )
 
 
 class MacComputeChallenge(Base):
@@ -18624,8 +18643,41 @@ class MacComputeNode(Base):
         TIMESTAMP(timezone=True), nullable=True
     )
     uptime_seconds_24h: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    uptime_seconds_7d: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    consecutive_uptime_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    unscheduled_restarts_7d: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    network_latency_ewma_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    network_latency_p95_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    network_jitter_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    network_upload_mbps: Mapped[float | None] = mapped_column(Float, nullable=True)
+    network_download_mbps: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_network_probe_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    lease_completed_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    lease_failed_start_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    lease_node_lost_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    lease_graceful_drain_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    last_node_lost_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
     verified_probe_passes: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0
+    )
+    score_breakdown_json: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, default=dict
     )
     shadow_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     shadow_weight_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -18644,7 +18696,7 @@ class MacComputeNode(Base):
 
 
 class MacComputeProbeReceipt(Base):
-    """Synthetic liveness/attestation/benchmark probe receipt in shadow mode."""
+    """Synthetic liveness/attestation/benchmark/network probe receipt in shadow mode."""
 
     __tablename__ = "mac_compute_probe_receipts"
 
@@ -18655,6 +18707,9 @@ class MacComputeProbeReceipt(Base):
     challenge: Mapped[str | None] = mapped_column(Text, nullable=True)
     metal_gflops: Mapped[float | None] = mapped_column(Float, nullable=True)
     latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    jitter_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    upload_mbps: Mapped[float | None] = mapped_column(Float, nullable=True)
+    download_mbps: Mapped[float | None] = mapped_column(Float, nullable=True)
     details_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     recorded_by: Mapped[str] = mapped_column(Text, nullable=False)
     recorded_at: Mapped[datetime] = mapped_column(
@@ -18672,5 +18727,45 @@ class MacComputeProbeReceipt(Base):
             "mac_compute_probe_receipts_node_recorded_idx",
             "node_id",
             "recorded_at",
+        ),
+    )
+
+
+class MacComputeLeaseOutcome(Base):
+    """Idempotent lease execution outcome reported by Ditto's Compute Router."""
+
+    __tablename__ = "mac_compute_lease_outcomes"
+
+    event_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    node_id: Mapped[str] = mapped_column(Text, nullable=False)
+    lease_id: Mapped[str] = mapped_column(Text, nullable=False)
+    outcome: Mapped[str] = mapped_column(Text, nullable=False)
+    duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    details_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    recorded_by: Mapped[str] = mapped_column(Text, nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    recorded_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["node_id"],
+            ["mac_compute_nodes.node_id"],
+            name="mac_compute_lease_outcomes_node_fk",
+            ondelete="CASCADE",
+        ),
+        Index(
+            "mac_compute_lease_outcomes_node_occurred_idx",
+            "node_id",
+            "occurred_at",
+        ),
+        Index(
+            "mac_compute_lease_outcomes_node_outcome_idx",
+            "node_id",
+            "outcome",
+            "occurred_at",
         ),
     )

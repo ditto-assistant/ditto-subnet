@@ -1,17 +1,24 @@
-"""Core domain logic for SN118 Shadow-Mode Mac Compute Sub-IM.
+"""Core domain logic for SN118 Shadow-Mode Mac Compute Sub-IM (v2).
 
 Implements:
 1. Pure-Python ``cryptography`` ECDSA-P256-SHA256 verification of ``mac-runner``
-   ``v1.26.0`` ``AttestationReport`` payloads (supporting both Apple
-   ``JSONEncoder``'s escaped ``\\/`` canonicalization and unescaped ``/``).
+   ``v1.26.0`` / ``v1.26.1`` ``AttestationReport`` payloads (supporting both
+   Apple ``JSONEncoder``'s escaped ``\\/`` canonicalization and unescaped ``/``).
 2. Fail-closed independent host security posture verification (SIP, SSV,
    Full Boot Security, Hardened Runtime, no ``get-task-allow``, no debugger,
    Secure Enclave key backing, VM lockdown compliance, Team ID & binary SHA-256
    pinning, and optional strict MDM).
 3. Single-use replay-protected 32-byte hex challenges.
-4. Deterministic Shadow Weight Engine computing per-node and per-hotkey shadow
-   scores and simulated basis-point weights with **zero live on-chain impact**
-   while ``mode in ("off", "shadow")``.
+4. Deterministic Shadow Weight Engine (IM v2) combining:
+   - Apple Silicon hardware & capacity scoring with anti-gaming caps
+   - Multi-window uptime (24h + 7d), consecutive streak ramp, and unscheduled
+     restart penalties
+   - Verified active-probe network quality (EWMA/p95 RTT, jitter, upload and
+     download throughput)
+   - Lease execution reliability (completion bonus, steep time-decaying
+     ``lease_node_lost`` slash, no slash for graceful ``drain``)
+   - Synthetic probe pass rate and per-hotkey anti-Sybil normalization
+   with **zero live on-chain impact** while ``mode in ("off", "shadow")``.
 """
 
 from __future__ import annotations
@@ -21,6 +28,7 @@ import hashlib
 import json
 import math
 import secrets
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -42,11 +50,17 @@ from ditto.api_models.mac_compute import (
     MacComputeHeartbeatRequest,
     MacComputeHotkeyWeightRow,
     MacComputeLeaderboardResponse,
+    MacComputeLeaseOutcomePage,
+    MacComputeLeaseOutcomeRequest,
+    MacComputeLeaseOutcomeRow,
     MacComputeNodePage,
     MacComputeNodeRow,
     MacComputeProbeReceiptRequest,
     MacComputeProbeReceiptRow,
     MacComputeRegisterRequest,
+    MacComputeScoreBreakdown,
+    MacComputeScoringParams,
+    MacComputeSettingsRevisionRow,
     MacComputeSettingsUpdate,
     MacComputeSettingsValues,
     MacComputeSettingsView,
@@ -57,6 +71,8 @@ from ditto.api_models.mac_compute import (
 from ditto.db.models import (
     MacComputeChallenge,
     MacComputeImSettings,
+    MacComputeImSettingsRevision,
+    MacComputeLeaseOutcome,
     MacComputeNode,
     MacComputeProbeReceipt,
 )
@@ -67,6 +83,9 @@ DEFAULT_CHALLENGE_TTL_SECONDS: Final = 300
 DEFAULT_MAX_REPORT_AGE_SECONDS: Final = 300
 DEFAULT_ALLOWED_FUTURE_SKEW_SECONDS: Final = 60
 EXPECTED_SIGNATURE_ALGORITHM: Final = "ECDSA-P256-SHA256"
+HEARTBEAT_UNSCHEDULED_GAP_SECONDS: Final = 900
+NETWORK_P95_SAMPLE_WINDOW: Final = 20
+LEASE_OUTCOME_LOOKBACK_DAYS: Final = 30
 
 _TIER_RANK: Final[dict[str, int]] = {
     "tier1": 1,
@@ -76,7 +95,67 @@ _TIER_RANK: Final[dict[str, int]] = {
 
 
 # ---------------------------------------------------------------------------
-# Cryptographic Attestation Verifier (mac-runner v1.26.0)
+# Numeric & Time Sanitizers (anti-NaN / anti-Inf / strict monotonic bounds)
+# ---------------------------------------------------------------------------
+
+
+def _as_utc(dt: datetime) -> datetime:
+    return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+def _safe_nonneg_int(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        ival = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, ival)
+
+
+def _safe_optional_nonneg_float(value: Any) -> float | None:
+    """Return finite non-negative float, or None for None/NaN/Inf/negative."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        fval = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fval) or fval < 0.0:
+        return None
+    return fval
+
+
+def _compute_ewma(prev: float | None, sample: float, alpha: float) -> float:
+    safe_prev = _safe_optional_nonneg_float(prev)
+    if safe_prev is None:
+        return round(sample, 4)
+    return round(alpha * sample + (1.0 - alpha) * safe_prev, 4)
+
+
+def _compute_p95(samples: Sequence[float]) -> float | None:
+    clean = sorted(
+        s for s in (_safe_optional_nonneg_float(v) for v in samples) if s is not None
+    )
+    if not clean:
+        return None
+    idx = min(len(clean) - 1, max(0, math.ceil(0.95 * len(clean)) - 1))
+    return round(clean[idx], 4)
+
+
+def _estimate_jitter_from_latencies(samples: Sequence[float]) -> float | None:
+    """Estimate mean absolute successive difference (RFC 3550 style jitter)."""
+    clean = [
+        s for s in (_safe_optional_nonneg_float(v) for v in samples) if s is not None
+    ]
+    if len(clean) < 2:
+        return None
+    diffs = [abs(clean[i] - clean[i - 1]) for i in range(1, len(clean))]
+    return round(sum(diffs) / float(len(diffs)), 4)
+
+
+# ---------------------------------------------------------------------------
+# Cryptographic Attestation Verifier (mac-runner v1.26.x)
 # ---------------------------------------------------------------------------
 
 
@@ -128,7 +207,7 @@ def _parse_iso8601(raw: Any) -> datetime | None:
         dt = datetime.fromisoformat(text)
     except ValueError:
         return None
-    return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+    return _as_utc(dt)
 
 
 def _load_p256_public_key(
@@ -218,7 +297,7 @@ def verify_mac_runner_attestation(
     max_report_age_seconds: int = DEFAULT_MAX_REPORT_AGE_SECONDS,
     allowed_future_skew_seconds: int = DEFAULT_ALLOWED_FUTURE_SKEW_SECONDS,
 ) -> AttestationVerificationResult:
-    """Independently verify a ``mac-runner`` ``v1.26.0`` ``AttestationReport``.
+    """Independently verify a ``mac-runner`` ``v1.26.x`` ``AttestationReport``.
 
     Never trusts self-reported booleans (``tier2Eligible``, ``highestEligibleTier``);
     independently validates the P-256 ECDSA signature, challenge binding, timestamp
@@ -305,7 +384,6 @@ def verify_mac_runner_attestation(
         tier2_blocks.append("key-not-secure-enclave-backed")
 
     # 7. Independent evaluation of host security posture
-    # Support both v1.26.0 Swift key ("hostSecurityPosture") and "securityPosture".
     posture = payload.get("hostSecurityPosture")
     if not isinstance(posture, dict):
         posture = payload.get("securityPosture")
@@ -480,7 +558,7 @@ def verify_mac_runner_attestation(
 
 
 # ---------------------------------------------------------------------------
-# Shadow Weight Engine (strictly 0% live weight in off / shadow mode)
+# Shadow Weight Engine v2 (strictly 0% live weight in off / shadow mode)
 # ---------------------------------------------------------------------------
 
 
@@ -498,46 +576,313 @@ def node_meets_policy(
     return True
 
 
+def _compute_network_factor(
+    node: MacComputeNode,
+    p: MacComputeScoringParams,
+) -> tuple[float, bool]:
+    """Compute monotonic verified network quality factor in [network_floor, 1.0]."""
+    ewma_ms = _safe_optional_nonneg_float(node.network_latency_ewma_ms)
+    p95_ms = _safe_optional_nonneg_float(node.network_latency_p95_ms)
+    jitter_ms = _safe_optional_nonneg_float(node.network_jitter_ms)
+    up_mbps = _safe_optional_nonneg_float(node.network_upload_mbps)
+    down_mbps = _safe_optional_nonneg_float(node.network_download_mbps)
+
+    has_any = any(
+        v is not None for v in (ewma_ms, p95_ms, jitter_ms, up_mbps, down_mbps)
+    )
+    if not has_any:
+        return round(p.network_unprobed_factor, 6), False
+
+    # Neutral raw score corresponding to network_unprobed_factor for unmeasured dims
+    span = max(1e-9, 1.0 - p.network_floor)
+    unprobed_raw = max(
+        0.0, min(1.0, (p.network_unprobed_factor - p.network_floor) / span)
+    )
+
+    # Latency sub-score: blend EWMA (60%) + p95 (40%) when both are available
+    eff_lat: float | None
+    if ewma_ms is not None and p95_ms is not None:
+        eff_lat = 0.60 * ewma_ms + 0.40 * p95_ms
+    elif ewma_ms is not None:
+        eff_lat = ewma_ms
+    else:
+        eff_lat = p95_ms
+
+    if eff_lat is not None:
+        lat_span = max(1e-9, p.network_latency_bad_ms - p.network_latency_good_ms)
+        lat_score = max(0.0, min(1.0, (p.network_latency_bad_ms - eff_lat) / lat_span))
+    else:
+        lat_score = unprobed_raw
+
+    # Jitter sub-score
+    if jitter_ms is not None:
+        jit_span = max(1e-9, p.network_jitter_bad_ms - p.network_jitter_good_ms)
+        jitter_score = max(
+            0.0, min(1.0, (p.network_jitter_bad_ms - jitter_ms) / jit_span)
+        )
+    else:
+        jitter_score = unprobed_raw
+
+    # Bandwidth sub-scores: concave monotonic curve rewarding high upload/download
+    if up_mbps is not None:
+        up_score = min(1.0, up_mbps / p.network_upload_target_mbps) ** 0.7
+    else:
+        up_score = unprobed_raw
+
+    if down_mbps is not None:
+        down_score = min(1.0, down_mbps / p.network_download_target_mbps) ** 0.7
+    else:
+        down_score = unprobed_raw
+
+    w_sum = (
+        p.network_latency_weight
+        + p.network_jitter_weight
+        + p.network_upload_weight
+        + p.network_download_weight
+    )
+    raw = (
+        p.network_latency_weight * lat_score
+        + p.network_jitter_weight * jitter_score
+        + p.network_upload_weight * up_score
+        + p.network_download_weight * down_score
+    ) / max(1e-9, w_sum)
+
+    factor = max(
+        p.network_floor, min(1.0, p.network_floor + (1.0 - p.network_floor) * raw)
+    )
+    return round(factor, 6), True
+
+
+def _compute_reliability_factor(
+    node: MacComputeNode,
+    p: MacComputeScoringParams,
+    *,
+    now: datetime,
+    lease_outcomes: Sequence[MacComputeLeaseOutcome] | None,
+) -> tuple[float, float, float]:
+    """Compute lease execution reliability with time-decaying mid-lease drop slash.
+
+    ``lease_graceful_drain`` events are never penalized. ``lease_node_lost``
+    events apply a steep multiplicative slash that decays exponentially over
+    ``reliability_node_lost_halflife_hours`` as the operator proves sustained
+    fault-free execution.
+    """
+    decayed_lost = 0.0
+    decayed_failed_start = 0.0
+
+    if lease_outcomes is not None:
+        for evt in lease_outcomes:
+            occurred = _as_utc(evt.occurred_at)
+            age_hours = max(0.0, (now - occurred).total_seconds() / 3600.0)
+            if evt.outcome == "lease_node_lost":
+                decayed_lost += 0.5 ** (
+                    age_hours / p.reliability_node_lost_halflife_hours
+                )
+            elif evt.outcome == "lease_failed_start":
+                decayed_failed_start += 0.5 ** (
+                    age_hours / p.reliability_failed_start_halflife_hours
+                )
+    else:
+        lost_count = _safe_nonneg_int(node.lease_node_lost_count)
+        if lost_count > 0:
+            if node.last_node_lost_at is not None:
+                age_hours = max(
+                    0.0,
+                    (now - _as_utc(node.last_node_lost_at)).total_seconds() / 3600.0,
+                )
+                decayed_lost = float(lost_count) * (
+                    0.5 ** (age_hours / p.reliability_node_lost_halflife_hours)
+                )
+            else:
+                decayed_lost = float(lost_count)
+        decayed_failed_start = float(_safe_nonneg_int(node.lease_failed_start_count))
+
+    node_lost_mult = (1.0 - p.reliability_node_lost_slash) ** decayed_lost
+    failed_start_mult = (
+        1.0 - p.reliability_failed_start_penalty
+    ) ** decayed_failed_start
+    completed_count = _safe_nonneg_int(node.lease_completed_count)
+    completion_bonus = min(
+        p.reliability_completion_bonus_cap,
+        float(completed_count) * p.reliability_completion_bonus_step,
+    )
+
+    raw = (1.0 + completion_bonus) * node_lost_mult * failed_start_mult
+    cap = 1.0 + p.reliability_completion_bonus_cap
+    factor = max(p.reliability_floor, min(cap, raw))
+    return (
+        round(factor, 6),
+        round(decayed_lost, 6),
+        round(decayed_failed_start, 6),
+    )
+
+
+def compute_node_score_breakdown(
+    node: MacComputeNode,
+    *,
+    settings: MacComputeSettingsValues,
+    probe_total: int = 0,
+    probe_passed: int = 0,
+    now: datetime | None = None,
+    lease_outcomes: Sequence[MacComputeLeaseOutcome] | None = None,
+    hotkey_active_node_count: int = 1,
+) -> MacComputeScoreBreakdown:
+    """Deterministic IM v2 multi-factor score & full observability breakdown."""
+    if not node_meets_policy(node, settings):
+        return MacComputeScoreBreakdown(
+            formula_version="v2",
+            policy_eligible=False,
+            capacity_factor=0.0,
+            uptime_factor=0.0,
+            network_factor=0.0,
+            reliability_factor=0.0,
+            probe_factor=0.0,
+            sybil_factor=1.0,
+            composite_score=0.0,
+        )
+
+    ts = _as_utc(now or datetime.now(UTC))
+    p = settings.scoring_params
+
+    # 1. Hardware & capacity factor (monotonic + capped against self-report gaming)
+    gflops = _safe_optional_nonneg_float(node.metal_gflops) or 0.0
+    gflops_norm = min(p.capacity_max_gflops_norm, max(0.1, gflops / 10_000.0))
+    ram_gb = float(_safe_nonneg_int(node.unified_memory_bytes)) / float(1024**3)
+    ram_norm = min(p.capacity_max_ram_norm, max(0.25, ram_gb / 32.0))
+    slot_cap = max(1, _safe_nonneg_int(node.max_vm_slots))
+    slot_norm = min(p.capacity_max_slot_norm, float(slot_cap) / 2.0)
+    avail_slots = min(slot_cap, _safe_nonneg_int(node.available_vm_slots))
+    slot_avail_ratio = float(avail_slots) / float(slot_cap)
+    slot_avail_factor = (
+        p.capacity_slot_avail_floor
+        + (1.0 - p.capacity_slot_avail_floor) * slot_avail_ratio
+    )
+    cap_wsum = p.capacity_gflops_weight + p.capacity_ram_weight + p.capacity_slot_weight
+    hw_core = (
+        p.capacity_gflops_weight * gflops_norm
+        + p.capacity_ram_weight * ram_norm
+        + p.capacity_slot_weight * slot_norm
+    ) / max(1e-9, cap_wsum)
+    mdm_bonus = p.tier2_mdm_bonus if node.tier2_strict_mdm_eligible else 1.0
+    capacity_factor = round(hw_core * slot_avail_factor * mdm_bonus, 6)
+
+    # 2. Multi-window uptime & continuity factor
+    u24_sec = _safe_nonneg_int(node.uptime_seconds_24h)
+    u7d_sec = max(u24_sec, _safe_nonneg_int(node.uptime_seconds_7d))
+    u24_ratio = min(1.0, float(u24_sec) / 86_400.0)
+    u7d_ratio = min(1.0, float(u7d_sec) / 604_800.0)
+    u_wsum = p.uptime_24h_weight + p.uptime_7d_weight
+    window_ratio = (
+        p.uptime_24h_weight * u24_ratio + p.uptime_7d_weight * u7d_ratio
+    ) / max(1e-9, u_wsum)
+    streak_hours = float(_safe_nonneg_int(node.consecutive_uptime_seconds)) / 3600.0
+    streak_progress = min(1.0, streak_hours / p.uptime_streak_ramp_hours)
+    streak_mult = (
+        p.uptime_streak_floor + (1.0 - p.uptime_streak_floor) * streak_progress
+    )
+    restarts = _safe_nonneg_int(node.unscheduled_restarts_7d)
+    restart_mult = max(
+        p.uptime_restart_floor,
+        math.exp(-p.uptime_restart_penalty_rate * float(restarts)),
+    )
+    base_uptime = p.uptime_floor + (1.0 - p.uptime_floor) * window_ratio
+    min_uptime = min(p.uptime_floor, 0.05)
+    uptime_factor = round(
+        max(min_uptime, min(1.0, base_uptime * streak_mult * restart_mult)), 6
+    )
+
+    # 3. Verified network quality factor
+    network_factor, network_probed = _compute_network_factor(node, p)
+
+    # 4. Lease execution reliability factor
+    reliability_factor, decayed_lost, decayed_failed_start = (
+        _compute_reliability_factor(
+            node,
+            p,
+            now=ts,
+            lease_outcomes=lease_outcomes,
+        )
+    )
+
+    # 5. Synthetic probe pass factor
+    total_p = _safe_nonneg_int(probe_total)
+    passed_p = min(total_p, _safe_nonneg_int(probe_passed))
+    if total_p > 0:
+        pass_rate = float(passed_p) / float(total_p)
+        probe_factor = round(p.probe_floor + (1.0 - p.probe_floor) * pass_rate, 6)
+    else:
+        bonus_room = max(0.0, 1.0 - p.probe_unprobed_base)
+        probe_bonus = min(
+            bonus_room, 0.05 * _safe_nonneg_int(node.verified_probe_passes)
+        )
+        probe_factor = round(min(1.0, p.probe_unprobed_base + probe_bonus), 6)
+
+    # 6. Anti-Sybil per-hotkey concentration normalization
+    hk_count = max(1, _safe_nonneg_int(hotkey_active_node_count))
+    start = p.hotkey_diminishing_returns_start
+    if hk_count <= start:
+        sybil_factor = 1.0
+    else:
+        effective = float(start) + (
+            float(hk_count - start) ** p.hotkey_diminishing_returns_exponent
+        )
+        sybil_factor = round(max(0.05, min(1.0, effective / float(hk_count))), 6)
+
+    raw_composite = (
+        capacity_factor
+        * uptime_factor
+        * network_factor
+        * reliability_factor
+        * probe_factor
+        * sybil_factor
+    )
+    composite = (
+        round(raw_composite, 6)
+        if math.isfinite(raw_composite) and raw_composite > 0.0
+        else 0.0
+    )
+
+    return MacComputeScoreBreakdown(
+        formula_version="v2",
+        policy_eligible=True,
+        capacity_factor=capacity_factor,
+        uptime_factor=uptime_factor,
+        network_factor=network_factor,
+        reliability_factor=reliability_factor,
+        probe_factor=probe_factor,
+        sybil_factor=sybil_factor,
+        composite_score=composite,
+        uptime_24h_ratio=round(u24_ratio, 6),
+        uptime_7d_ratio=round(u7d_ratio, 6),
+        uptime_streak_multiplier=round(streak_mult, 6),
+        uptime_restart_multiplier=round(restart_mult, 6),
+        network_probed=network_probed,
+        decayed_node_lost_faults=decayed_lost,
+        decayed_failed_start_faults=decayed_failed_start,
+    )
+
+
 def compute_node_shadow_score(
     node: MacComputeNode,
     *,
     settings: MacComputeSettingsValues,
     probe_total: int = 0,
     probe_passed: int = 0,
+    now: datetime | None = None,
+    lease_outcomes: Sequence[MacComputeLeaseOutcome] | None = None,
+    hotkey_active_node_count: int = 1,
 ) -> float:
-    """Deterministic Apple Silicon capacity × uptime × probe-reliability score."""
-    if not node_meets_policy(node, settings):
-        return 0.0
-
-    # Normalized Apple Silicon capacity
-    gflops_norm = max(0.1, float(node.metal_gflops) / 10_000.0)
-    ram_gb = float(node.unified_memory_bytes) / float(1024**3)
-    ram_norm = max(0.25, min(8.0, ram_gb / 32.0))
-    slot_cap = max(1, int(node.max_vm_slots))
-    slot_norm = min(4.0, float(slot_cap) / 2.0)
-    slot_avail_ratio = max(0.0, min(1.0, float(node.available_vm_slots) / slot_cap))
-    slot_avail_factor = 0.5 + 0.5 * slot_avail_ratio
-
-    capacity_score = (
-        0.50 * gflops_norm + 0.30 * ram_norm + 0.20 * slot_norm
-    ) * slot_avail_factor
-
-    # 24h verified uptime factor in [0.5, 1.0]
-    uptime_ratio = max(0.0, min(1.0, float(node.uptime_seconds_24h) / 86_400.0))
-    uptime_factor = 0.5 + 0.5 * uptime_ratio
-
-    # Verified probe pass factor in [0.25, 1.0]
-    if probe_total > 0:
-        pass_rate = max(0.0, min(1.0, float(probe_passed) / float(probe_total)))
-        probe_factor = 0.25 + 0.75 * pass_rate
-    else:
-        probe_bonus = min(0.25, 0.05 * max(0, int(node.verified_probe_passes)))
-        probe_factor = 0.75 + probe_bonus
-
-    score = capacity_score * uptime_factor * probe_factor
-    if not math.isfinite(score) or score <= 0.0:
-        return 0.0
-    return round(score, 6)
+    """Deterministic IM v2 composite shadow score for a Mac Compute node."""
+    breakdown = compute_node_score_breakdown(
+        node,
+        settings=settings,
+        probe_total=probe_total,
+        probe_passed=probe_passed,
+        now=now,
+        lease_outcomes=lease_outcomes,
+        hotkey_active_node_count=hotkey_active_node_count,
+    )
+    return breakdown.composite_score
 
 
 def allocate_bps_largest_remainder(
@@ -548,9 +893,11 @@ def allocate_bps_largest_remainder(
     out = dict.fromkeys(scores, 0)
     if total_bps <= 0:
         return out
-    positive = [(k, float(v)) for k, v in scores.items() if v > 0.0]
+    positive = [
+        (k, float(v)) for k, v in scores.items() if math.isfinite(v) and v > 0.0
+    ]
     total_score = sum(v for _, v in positive)
-    if total_score <= 0.0:
+    if total_score <= 0.0 or not math.isfinite(total_score):
         return out
 
     exact = {k: (v / total_score) * total_bps for k, v in positive}
@@ -576,8 +923,10 @@ async def recompute_fleet_shadow_weights(
     session: AsyncSession,
     *,
     settings: MacComputeSettingsValues,
+    now: datetime | None = None,
 ) -> list[MacComputeNode]:
-    """Recompute ``shadow_score`` and ``shadow_weight_bps`` across all nodes."""
+    """Recompute IM v2 breakdown, ``shadow_score``, and ``shadow_weight_bps``."""
+    ts = _as_utc(now or datetime.now(UTC))
     nodes = list(
         (
             await session.scalars(
@@ -603,17 +952,45 @@ async def recompute_fleet_shadow_weights(
         str(row[0]): (int(row[1]), int(row[2])) for row in probe_rows
     }
 
+    lookback_cutoff = ts - timedelta(days=LEASE_OUTCOME_LOOKBACK_DAYS)
+    outcome_rows = (
+        await session.scalars(
+            select(MacComputeLeaseOutcome).where(
+                MacComputeLeaseOutcome.occurred_at >= lookback_cutoff,
+                MacComputeLeaseOutcome.outcome.in_(
+                    ("lease_node_lost", "lease_failed_start")
+                ),
+            )
+        )
+    ).all()
+    outcomes_by_node: dict[str, list[MacComputeLeaseOutcome]] = defaultdict(list)
+    for evt in outcome_rows:
+        outcomes_by_node[evt.node_id].append(evt)
+
+    # Anti-Sybil count of active policy-eligible nodes per owner hotkey
+    hotkey_active_counts: dict[str, int] = defaultdict(int)
+    for node in nodes:
+        if node_meets_policy(node, settings):
+            hotkey_active_counts[node.owner_hotkey] += 1
+
     scores: dict[str, float] = {}
     for node in nodes:
         total_p, passed_p = probe_stats.get(node.node_id, (0, 0))
-        score = compute_node_shadow_score(
+        node_outcomes = outcomes_by_node.get(node.node_id, [])
+        breakdown = compute_node_score_breakdown(
             node,
             settings=settings,
             probe_total=total_p,
             probe_passed=passed_p,
+            now=ts,
+            lease_outcomes=node_outcomes,
+            hotkey_active_node_count=max(
+                1, hotkey_active_counts.get(node.owner_hotkey, 1)
+            ),
         )
-        node.shadow_score = score
-        scores[node.node_id] = score
+        node.score_breakdown_json = breakdown.model_dump(mode="json")
+        node.shadow_score = breakdown.composite_score
+        scores[node.node_id] = breakdown.composite_score
 
     pool_bps = 0 if settings.mode == "off" else settings.shadow_emission_share_bps
     bps_by_node = allocate_bps_largest_remainder(scores, pool_bps)
@@ -629,6 +1006,14 @@ async def recompute_fleet_shadow_weights(
 # ---------------------------------------------------------------------------
 
 
+def _parse_scoring_params(raw: Any) -> MacComputeScoringParams:
+    if isinstance(raw, MacComputeScoringParams):
+        return raw
+    if isinstance(raw, Mapping) and raw:
+        return MacComputeScoringParams.model_validate(dict(raw))
+    return MacComputeScoringParams()
+
+
 def _row_to_settings(row: MacComputeImSettings | None) -> MacComputeSettingsValues:
     if row is None:
         return DEFAULT_SETTINGS
@@ -639,11 +1024,27 @@ def _row_to_settings(row: MacComputeImSettings | None) -> MacComputeSettingsValu
         allowed_binary_sha256s=list(row.allowed_binary_sha256s or []),
         require_strict_mdm=bool(row.require_strict_mdm),
         min_tier=row.min_tier,  # type: ignore[arg-type]
+        scoring_params=_parse_scoring_params(row.scoring_params),
+    )
+
+
+def _revision_to_row(
+    rev: MacComputeImSettingsRevision,
+) -> MacComputeSettingsRevisionRow:
+    return MacComputeSettingsRevisionRow(
+        version=int(rev.version),
+        settings=MacComputeSettingsValues.model_validate(rev.settings_json or {}),
+        reason=rev.reason,
+        actor=rev.actor,
+        created_at=rev.created_at,
     )
 
 
 def settings_view(
-    values: MacComputeSettingsValues, row: MacComputeImSettings | None
+    values: MacComputeSettingsValues,
+    row: MacComputeImSettings | None,
+    *,
+    history: Sequence[MacComputeImSettingsRevision] = (),
 ) -> MacComputeSettingsView:
     return MacComputeSettingsView(
         version=row.version if row is not None else 0,
@@ -652,6 +1053,7 @@ def settings_view(
         updated_by=row.updated_by if row is not None else None,
         updated_at=row.updated_at if row is not None else None,
         confirmation_hint=mac_compute_settings_confirmation(values.mode),
+        history=[_revision_to_row(rev) for rev in history],
     )
 
 
@@ -662,20 +1064,38 @@ async def load_settings(
     return _row_to_settings(row), row
 
 
+async def load_settings_history(
+    session: AsyncSession,
+    *,
+    limit: int = 20,
+) -> list[MacComputeImSettingsRevision]:
+    if limit <= 0:
+        return []
+    return list(
+        (
+            await session.scalars(
+                select(MacComputeImSettingsRevision)
+                .order_by(MacComputeImSettingsRevision.version.desc())
+                .limit(limit)
+            )
+        ).all()
+    )
+
+
 async def apply_settings(
     session: AsyncSession,
     payload: MacComputeSettingsUpdate,
     *,
     now: datetime | None = None,
 ) -> MacComputeSettingsView:
-    """CAS-guarded update to ``mac_compute_im_settings`` with confirmation phrase."""
+    """CAS-guarded update to ``mac_compute_im_settings`` with audit revision log."""
     expected_phrase = mac_compute_settings_confirmation(payload.settings.mode)
     if payload.confirmation != expected_phrase:
         raise HTTPException(
             status_code=400,
             detail=f"confirmation must match exact phrase: {expected_phrase!r}",
         )
-    ts = now or datetime.now(UTC)
+    ts = _as_utc(now or datetime.now(UTC))
     row = await session.get(MacComputeImSettings, SETTINGS_ID, with_for_update=True)
     if row is None:
         row = MacComputeImSettings(id=SETTINGS_ID, version=0)
@@ -698,13 +1118,36 @@ async def apply_settings(
     row.allowed_binary_sha256s = list(s.allowed_binary_sha256s)
     row.require_strict_mdm = s.require_strict_mdm
     row.min_tier = s.min_tier
+    row.scoring_params = s.scoring_params.model_dump(mode="json")
     row.version = row.version + 1
     row.updated_by = payload.actor
     row.updated_at = ts
 
+    revision = MacComputeImSettingsRevision(
+        version=row.version,
+        settings_json=s.model_dump(mode="json"),
+        reason=payload.reason,
+        actor=payload.actor,
+        created_at=ts,
+    )
+    session.add(revision)
+
     await session.flush()
-    await recompute_fleet_shadow_weights(session, settings=s)
-    return settings_view(s, row)
+    await recompute_fleet_shadow_weights(session, settings=s, now=ts)
+    history = await load_settings_history(session, limit=20)
+    return settings_view(s, row, history=history)
+
+
+def _node_score_breakdown(
+    node: MacComputeNode, *, settings: MacComputeSettingsValues
+) -> MacComputeScoreBreakdown:
+    raw = node.score_breakdown_json
+    if isinstance(raw, Mapping) and raw.get("formula_version") == "v2":
+        try:
+            return MacComputeScoreBreakdown.model_validate(dict(raw))
+        except Exception:
+            pass
+    return compute_node_score_breakdown(node, settings=settings)
 
 
 def node_to_row(
@@ -734,7 +1177,22 @@ def node_to_row(
         last_attestation_at=node.last_attestation_at,
         last_heartbeat_at=node.last_heartbeat_at,
         uptime_seconds_24h=int(node.uptime_seconds_24h),
+        uptime_seconds_7d=int(node.uptime_seconds_7d),
+        consecutive_uptime_seconds=int(node.consecutive_uptime_seconds),
+        unscheduled_restarts_7d=int(node.unscheduled_restarts_7d),
+        network_latency_ewma_ms=node.network_latency_ewma_ms,
+        network_latency_p95_ms=node.network_latency_p95_ms,
+        network_jitter_ms=node.network_jitter_ms,
+        network_upload_mbps=node.network_upload_mbps,
+        network_download_mbps=node.network_download_mbps,
+        last_network_probe_at=node.last_network_probe_at,
+        lease_completed_count=int(node.lease_completed_count),
+        lease_failed_start_count=int(node.lease_failed_start_count),
+        lease_node_lost_count=int(node.lease_node_lost_count),
+        lease_graceful_drain_count=int(node.lease_graceful_drain_count),
+        last_node_lost_at=node.last_node_lost_at,
         verified_probe_passes=int(node.verified_probe_passes),
+        score_breakdown=_node_score_breakdown(node, settings=settings),
         shadow_score=float(node.shadow_score),
         shadow_weight_bps=int(node.shadow_weight_bps),
         # Strictly 0 while mode in ("off", "shadow")
@@ -743,7 +1201,7 @@ def node_to_row(
 
 
 # ---------------------------------------------------------------------------
-# Challenge, Registration, Heartbeat & Probe Operations
+# Challenge, Registration, Heartbeat, Probe & Lease Outcome Operations
 # ---------------------------------------------------------------------------
 
 
@@ -754,7 +1212,7 @@ async def mint_challenge(
     now: datetime | None = None,
     ttl_seconds: int = DEFAULT_CHALLENGE_TTL_SECONDS,
 ) -> MacComputeChallengeResponse:
-    ts = now or datetime.now(UTC)
+    ts = _as_utc(now or datetime.now(UTC))
     expires_at = ts + timedelta(seconds=ttl_seconds)
     challenge_hex = secrets.token_hex(32)
     row = MacComputeChallenge(
@@ -788,11 +1246,7 @@ async def _consume_challenge(
         raise HTTPException(
             status_code=409, detail="attestation challenge already consumed (replay)"
         )
-    expires = (
-        row.expires_at.astimezone(UTC)
-        if row.expires_at.tzinfo
-        else row.expires_at.replace(tzinfo=UTC)
-    )
+    expires = _as_utc(row.expires_at)
     if expires < now:
         raise HTTPException(status_code=400, detail="attestation challenge expired")
     if row.miner_hotkey != miner_hotkey:
@@ -812,7 +1266,7 @@ async def register_node(
     now: datetime | None = None,
 ) -> MacComputeNodeRow:
     """Consume single-use challenge, verify attestation report, and register node."""
-    ts = now or datetime.now(UTC)
+    ts = _as_utc(now or datetime.now(UTC))
     settings, _ = await load_settings(session)
 
     await _consume_challenge(
@@ -843,7 +1297,6 @@ async def register_node(
 
     existing = await session.get(MacComputeNode, verdict.node_id, with_for_update=True)
     if existing is None:
-        # Also check uniqueness by hardware fingerprint
         by_fp = await session.scalar(
             select(MacComputeNode)
             .where(MacComputeNode.node_fingerprint == verdict.node_fingerprint)
@@ -883,7 +1336,15 @@ async def register_node(
             last_attestation_at=ts,
             last_heartbeat_at=ts,
             uptime_seconds_24h=0,
+            uptime_seconds_7d=0,
+            consecutive_uptime_seconds=0,
+            unscheduled_restarts_7d=0,
+            lease_completed_count=0,
+            lease_failed_start_count=0,
+            lease_node_lost_count=0,
+            lease_graceful_drain_count=0,
             verified_probe_passes=0,
+            score_breakdown_json={},
             shadow_score=0.0,
             shadow_weight_bps=0,
             created_at=ts,
@@ -921,7 +1382,7 @@ async def register_node(
         node = existing
 
     await session.flush()
-    await recompute_fleet_shadow_weights(session, settings=settings)
+    await recompute_fleet_shadow_weights(session, settings=settings, now=ts)
     return node_to_row(node, settings=settings)
 
 
@@ -931,8 +1392,8 @@ async def heartbeat_node(
     *,
     now: datetime | None = None,
 ) -> MacComputeNodeRow:
-    """Update slot availability, pause state, uptime, and optional fresh attestation."""
-    ts = now or datetime.now(UTC)
+    """Update slots, continuity, drain/pause state, and optional attestation."""
+    ts = _as_utc(now or datetime.now(UTC))
     settings, _ = await load_settings(session)
     node = await session.get(MacComputeNode, payload.node_id, with_for_update=True)
     if node is None:
@@ -986,24 +1447,61 @@ async def heartbeat_node(
     )
     if payload.metal_gflops is not None:
         node.metal_gflops = float(payload.metal_gflops)
+
+    # Multi-window uptime & continuity accrual
+    delta = 0
+    if node.last_heartbeat_at is not None:
+        prev = _as_utc(node.last_heartbeat_at)
+        delta = max(0, int((ts - prev).total_seconds()))
+
+    unscheduled_gap = (
+        node.status == "active"
+        and node.last_heartbeat_at is not None
+        and delta > HEARTBEAT_UNSCHEDULED_GAP_SECONDS
+        and not payload.draining
+    )
+    restart_triggered = bool(payload.unscheduled_restart or unscheduled_gap)
+
+    if payload.unscheduled_restarts_7d is not None:
+        node.unscheduled_restarts_7d = int(payload.unscheduled_restarts_7d)
+    elif restart_triggered:
+        node.unscheduled_restarts_7d = int(node.unscheduled_restarts_7d) + 1
+
+    # Cap per-heartbeat accrual at 300s so stale nodes cannot jump to 24h/7d in one hop
+    step = min(delta, 300) if not restart_triggered else 0
+
     if payload.uptime_seconds_24h is not None:
         node.uptime_seconds_24h = int(payload.uptime_seconds_24h)
-    elif node.last_heartbeat_at is not None:
-        prev = (
-            node.last_heartbeat_at.astimezone(UTC)
-            if node.last_heartbeat_at.tzinfo
-            else node.last_heartbeat_at.replace(tzinfo=UTC)
-        )
-        delta = max(0, int((ts - prev).total_seconds()))
-        # Cap per-heartbeat accrual at 300s so stale nodes cannot jump to 24h in one hop
-        node.uptime_seconds_24h = min(86_400, node.uptime_seconds_24h + min(delta, 300))
+    elif not payload.paused and not payload.draining:
+        node.uptime_seconds_24h = min(86_400, int(node.uptime_seconds_24h) + step)
 
-    node.status = "paused" if payload.paused else "active"
+    if payload.uptime_seconds_7d is not None:
+        node.uptime_seconds_7d = int(payload.uptime_seconds_7d)
+    elif payload.uptime_seconds_24h is not None:
+        node.uptime_seconds_7d = min(
+            604_800, max(int(node.uptime_seconds_7d), int(payload.uptime_seconds_24h))
+        )
+    elif not payload.paused and not payload.draining:
+        node.uptime_seconds_7d = min(604_800, int(node.uptime_seconds_7d) + step)
+
+    if payload.consecutive_uptime_seconds is not None:
+        node.consecutive_uptime_seconds = int(payload.consecutive_uptime_seconds)
+    elif restart_triggered:
+        node.consecutive_uptime_seconds = 0
+    elif not payload.paused and not payload.draining:
+        node.consecutive_uptime_seconds = int(node.consecutive_uptime_seconds) + step
+
+    if payload.draining:
+        node.status = "drained"
+    elif payload.paused:
+        node.status = "paused"
+    else:
+        node.status = "active"
     node.last_heartbeat_at = ts
     node.updated_at = ts
 
     await session.flush()
-    await recompute_fleet_shadow_weights(session, settings=settings)
+    await recompute_fleet_shadow_weights(session, settings=settings, now=ts)
     return node_to_row(node, settings=settings)
 
 
@@ -1013,8 +1511,8 @@ async def record_probe_receipt(
     *,
     now: datetime | None = None,
 ) -> MacComputeProbeReceiptRow:
-    """Record a verified synthetic probe receipt and update shadow scoring."""
-    ts = now or datetime.now(UTC)
+    """Record a verified synthetic/network probe receipt and update IM v2 scoring."""
+    ts = _as_utc(now or datetime.now(UTC))
     settings, _ = await load_settings(session)
     node = await session.get(MacComputeNode, payload.node_id, with_for_update=True)
     if node is None:
@@ -1028,20 +1526,75 @@ async def record_probe_receipt(
         challenge=payload.challenge,
         metal_gflops=payload.metal_gflops,
         latency_ms=payload.latency_ms,
+        jitter_ms=payload.jitter_ms,
+        upload_mbps=payload.upload_mbps,
+        download_mbps=payload.download_mbps,
         details_json=dict(payload.details),
         recorded_by=payload.actor,
         recorded_at=ts,
     )
     session.add(receipt)
+    await session.flush()
 
     if payload.passed:
         node.verified_probe_passes = int(node.verified_probe_passes) + 1
         if payload.metal_gflops is not None and payload.metal_gflops > 0:
             node.metal_gflops = float(payload.metal_gflops)
+
+    # Update verified network quality telemetry (EWMA/p95 RTT, jitter, throughput)
+    alpha = settings.scoring_params.network_ewma_alpha
+    network_updated = False
+
+    if payload.latency_ms is not None:
+        node.network_latency_ewma_ms = _compute_ewma(
+            node.network_latency_ewma_ms, float(payload.latency_ms), alpha
+        )
+        recent_latencies = list(
+            (
+                await session.scalars(
+                    select(MacComputeProbeReceipt.latency_ms)
+                    .where(
+                        MacComputeProbeReceipt.node_id == node.node_id,
+                        MacComputeProbeReceipt.latency_ms.is_not(None),
+                    )
+                    .order_by(MacComputeProbeReceipt.recorded_at.desc())
+                    .limit(NETWORK_P95_SAMPLE_WINDOW)
+                )
+            ).all()
+        )
+        numeric_lats = [float(v) for v in recent_latencies if v is not None]
+        node.network_latency_p95_ms = _compute_p95(numeric_lats)
+        if payload.jitter_ms is None:
+            est_jitter = _estimate_jitter_from_latencies(list(reversed(numeric_lats)))
+            if est_jitter is not None:
+                node.network_jitter_ms = est_jitter
+        network_updated = True
+
+    if payload.jitter_ms is not None:
+        node.network_jitter_ms = _compute_ewma(
+            node.network_jitter_ms, float(payload.jitter_ms), alpha
+        )
+        network_updated = True
+
+    if payload.upload_mbps is not None:
+        node.network_upload_mbps = _compute_ewma(
+            node.network_upload_mbps, float(payload.upload_mbps), alpha
+        )
+        network_updated = True
+
+    if payload.download_mbps is not None:
+        node.network_download_mbps = _compute_ewma(
+            node.network_download_mbps, float(payload.download_mbps), alpha
+        )
+        network_updated = True
+
+    if network_updated:
+        node.last_network_probe_at = ts
+
     node.updated_at = ts
 
     await session.flush()
-    await recompute_fleet_shadow_weights(session, settings=settings)
+    await recompute_fleet_shadow_weights(session, settings=settings, now=ts)
     return MacComputeProbeReceiptRow(
         receipt_id=receipt.receipt_id,
         node_id=receipt.node_id,
@@ -1050,9 +1603,155 @@ async def record_probe_receipt(
         challenge=receipt.challenge,
         metal_gflops=receipt.metal_gflops,
         latency_ms=receipt.latency_ms,
+        jitter_ms=receipt.jitter_ms,
+        upload_mbps=receipt.upload_mbps,
+        download_mbps=receipt.download_mbps,
         details=dict(receipt.details_json or {}),
         recorded_by=receipt.recorded_by,
         recorded_at=receipt.recorded_at,
+    )
+
+
+def _lease_outcome_to_row(
+    evt: MacComputeLeaseOutcome,
+    *,
+    idempotent_replay: bool = False,
+    node: MacComputeNode | None = None,
+    settings: MacComputeSettingsValues | None = None,
+) -> MacComputeLeaseOutcomeRow:
+    breakdown = (
+        _node_score_breakdown(node, settings=settings)
+        if node is not None and settings is not None
+        else None
+    )
+    return MacComputeLeaseOutcomeRow(
+        event_id=evt.event_id,
+        node_id=evt.node_id,
+        lease_id=evt.lease_id,
+        outcome=evt.outcome,  # type: ignore[arg-type]
+        duration_seconds=evt.duration_seconds,
+        details=dict(evt.details_json or {}),
+        recorded_by=evt.recorded_by,
+        occurred_at=evt.occurred_at,
+        recorded_at=evt.recorded_at,
+        idempotent_replay=idempotent_replay,
+        node_shadow_score=float(node.shadow_score) if node is not None else None,
+        node_shadow_weight_bps=(
+            int(node.shadow_weight_bps) if node is not None else None
+        ),
+        node_score_breakdown=breakdown,
+    )
+
+
+async def record_lease_outcome(
+    session: AsyncSession,
+    payload: MacComputeLeaseOutcomeRequest,
+    *,
+    now: datetime | None = None,
+) -> MacComputeLeaseOutcomeRow:
+    """Idempotently record a Compute Router lease outcome and recompute weights."""
+    ts = _as_utc(now or datetime.now(UTC))
+    occurred_at = _as_utc(payload.occurred_at) if payload.occurred_at else ts
+    settings, _ = await load_settings(session)
+
+    existing = await session.get(
+        MacComputeLeaseOutcome, payload.event_id, with_for_update=True
+    )
+    if existing is not None:
+        if (
+            existing.node_id != payload.node_id
+            or existing.lease_id != payload.lease_id
+            or existing.outcome != payload.outcome
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"event_id {payload.event_id!r} already exists with different "
+                    f"node_id/lease_id/outcome"
+                ),
+            )
+        node = await session.get(MacComputeNode, existing.node_id)
+        return _lease_outcome_to_row(
+            existing,
+            idempotent_replay=True,
+            node=node,
+            settings=settings,
+        )
+
+    node = await session.get(MacComputeNode, payload.node_id, with_for_update=True)
+    if node is None:
+        raise HTTPException(status_code=404, detail="Mac Compute node not found")
+
+    evt = MacComputeLeaseOutcome(
+        event_id=payload.event_id,
+        node_id=node.node_id,
+        lease_id=payload.lease_id,
+        outcome=payload.outcome,
+        duration_seconds=payload.duration_seconds,
+        details_json=dict(payload.details),
+        recorded_by=payload.actor,
+        occurred_at=occurred_at,
+        recorded_at=ts,
+    )
+    session.add(evt)
+
+    if payload.outcome == "lease_completed":
+        node.lease_completed_count = int(node.lease_completed_count) + 1
+    elif payload.outcome == "lease_failed_start":
+        node.lease_failed_start_count = int(node.lease_failed_start_count) + 1
+    elif payload.outcome == "lease_node_lost":
+        node.lease_node_lost_count = int(node.lease_node_lost_count) + 1
+        if node.last_node_lost_at is None or occurred_at > _as_utc(
+            node.last_node_lost_at
+        ):
+            node.last_node_lost_at = occurred_at
+    elif payload.outcome == "lease_graceful_drain":
+        node.lease_graceful_drain_count = int(node.lease_graceful_drain_count) + 1
+
+    node.updated_at = ts
+    await session.flush()
+    await recompute_fleet_shadow_weights(session, settings=settings, now=ts)
+    return _lease_outcome_to_row(
+        evt,
+        idempotent_replay=False,
+        node=node,
+        settings=settings,
+    )
+
+
+async def list_lease_outcomes(
+    session: AsyncSession,
+    *,
+    node_id: str | None = None,
+    outcome: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> MacComputeLeaseOutcomePage:
+    stmt = select(MacComputeLeaseOutcome)
+    count_stmt = select(func.count()).select_from(MacComputeLeaseOutcome)
+    if node_id is not None:
+        stmt = stmt.where(MacComputeLeaseOutcome.node_id == node_id)
+        count_stmt = count_stmt.where(MacComputeLeaseOutcome.node_id == node_id)
+    if outcome is not None:
+        stmt = stmt.where(MacComputeLeaseOutcome.outcome == outcome)
+        count_stmt = count_stmt.where(MacComputeLeaseOutcome.outcome == outcome)
+
+    rows = (
+        await session.scalars(
+            stmt.order_by(
+                MacComputeLeaseOutcome.occurred_at.desc(),
+                MacComputeLeaseOutcome.event_id.asc(),
+            )
+            .limit(limit)
+            .offset(offset)
+        )
+    ).all()
+    count = int(await session.scalar(count_stmt) or 0)
+    return MacComputeLeaseOutcomePage(
+        items=[_lease_outcome_to_row(r) for r in rows],
+        count=count,
+        limit=limit,
+        offset=offset,
     )
 
 
@@ -1105,7 +1804,7 @@ async def build_leaderboard(
     limit: int = 100,
     as_of: datetime | None = None,
 ) -> MacComputeLeaderboardResponse:
-    ts = as_of or datetime.now(UTC)
+    ts = _as_utc(as_of or datetime.now(UTC))
     settings, _ = await load_settings(session)
     all_nodes = (
         await session.scalars(
@@ -1134,6 +1833,7 @@ async def build_leaderboard(
         ),
         require_strict_mdm=settings.require_strict_mdm,
         min_tier=settings.min_tier,
+        scoring_params=settings.scoring_params,
         as_of=ts,
         total_nodes=len(rows),
         active_tier2_nodes=len(active_tier2),
@@ -1150,7 +1850,7 @@ async def build_status(
     *,
     as_of: datetime | None = None,
 ) -> MacComputeStatusResponse:
-    ts = as_of or datetime.now(UTC)
+    ts = _as_utc(as_of or datetime.now(UTC))
     settings, settings_row = await load_settings(session)
     all_nodes = (await session.scalars(select(MacComputeNode))).all()
     rows = [node_to_row(n, settings=settings) for n in all_nodes]
@@ -1164,6 +1864,18 @@ async def build_status(
             select(func.count())
             .select_from(MacComputeProbeReceipt)
             .where(MacComputeProbeReceipt.passed.is_(True))
+        )
+        or 0
+    )
+    total_lease_outcomes = int(
+        await session.scalar(select(func.count()).select_from(MacComputeLeaseOutcome))
+        or 0
+    )
+    total_lease_node_lost = int(
+        await session.scalar(
+            select(func.count())
+            .select_from(MacComputeLeaseOutcome)
+            .where(MacComputeLeaseOutcome.outcome == "lease_node_lost")
         )
         or 0
     )
@@ -1184,6 +1896,7 @@ async def build_status(
         allowed_binary_sha256s=list(settings.allowed_binary_sha256s),
         require_strict_mdm=settings.require_strict_mdm,
         min_tier=settings.min_tier,
+        scoring_params=settings.scoring_params,
         settings_version=settings_row.version if settings_row is not None else 0,
         as_of=ts,
         total_nodes=len(rows),
@@ -1199,9 +1912,22 @@ async def build_status(
         total_metal_gflops=round(sum(n.metal_gflops for n in active_nodes), 2),
         total_probe_receipts=total_probes,
         passed_probe_receipts=passed_probes,
+        total_lease_outcomes=total_lease_outcomes,
+        total_lease_node_lost=total_lease_node_lost,
         total_shadow_weight_bps=sum(n.shadow_weight_bps for n in rows),
         total_live_weight_bps=sum(n.live_weight_bps for n in rows),
     )
+
+
+async def get_node(
+    session: AsyncSession,
+    node_id: str,
+) -> MacComputeNodeRow:
+    settings, _ = await load_settings(session)
+    node = await session.get(MacComputeNode, node_id)
+    if node is None:
+        raise HTTPException(status_code=404, detail="Mac Compute node not found")
+    return node_to_row(node, settings=settings)
 
 
 async def list_nodes(

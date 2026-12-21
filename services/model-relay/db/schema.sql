@@ -6258,6 +6258,7 @@ CREATE TABLE public.mac_compute_im_settings (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_by text,
     version integer DEFAULT 0 NOT NULL,
+    scoring_params jsonb DEFAULT '{}'::jsonb NOT NULL,
     CONSTRAINT ck_mac_compute_im_settings_mac_compute_im_settings_min__4ed7 CHECK ((min_tier = ANY (ARRAY['tier1'::text, 'tier2'::text, 'tier2-mdm'::text]))),
     CONSTRAINT ck_mac_compute_im_settings_mac_compute_im_settings_mode_check CHECK ((mode = ANY (ARRAY['off'::text, 'shadow'::text, 'hybrid'::text, 'enforce'::text]))),
     CONSTRAINT ck_mac_compute_im_settings_mac_compute_im_settings_shad_0ae7 CHECK (((shadow_emission_share_bps >= 0) AND (shadow_emission_share_bps <= 10000))),
@@ -6286,6 +6287,64 @@ CREATE SEQUENCE public.mac_compute_im_settings_id_seq
 --
 
 ALTER SEQUENCE public.mac_compute_im_settings_id_seq OWNED BY public.mac_compute_im_settings.id;
+
+
+--
+-- Name: mac_compute_im_settings_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mac_compute_im_settings_revisions (
+    version integer NOT NULL,
+    settings_json jsonb NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_mac_compute_im_settings_revisions_mac_compute_im_set_0328 CHECK ((length(reason) >= 1)),
+    CONSTRAINT ck_mac_compute_im_settings_revisions_mac_compute_im_set_6162 CHECK (((length(actor) >= 1) AND (length(actor) <= 320))),
+    CONSTRAINT ck_mac_compute_im_settings_revisions_mac_compute_im_set_dd27 CHECK ((version >= 0))
+);
+
+
+--
+-- Name: mac_compute_im_settings_revisions_version_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.mac_compute_im_settings_revisions_version_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: mac_compute_im_settings_revisions_version_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.mac_compute_im_settings_revisions_version_seq OWNED BY public.mac_compute_im_settings_revisions.version;
+
+
+--
+-- Name: mac_compute_lease_outcomes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mac_compute_lease_outcomes (
+    event_id text NOT NULL,
+    node_id text NOT NULL,
+    lease_id text NOT NULL,
+    outcome text NOT NULL,
+    duration_seconds double precision,
+    details_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    recorded_by text NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_mac_compute_lease_outcomes_mac_compute_lease_outcome_209d CHECK (((length(event_id) >= 1) AND (length(event_id) <= 128))),
+    CONSTRAINT ck_mac_compute_lease_outcomes_mac_compute_lease_outcome_450a CHECK (((length(recorded_by) >= 1) AND (length(recorded_by) <= 320))),
+    CONSTRAINT ck_mac_compute_lease_outcomes_mac_compute_lease_outcome_5a2e CHECK (((duration_seconds IS NULL) OR (duration_seconds >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_lease_outcomes_mac_compute_lease_outcome_6a66 CHECK (((length(lease_id) >= 1) AND (length(lease_id) <= 128))),
+    CONSTRAINT ck_mac_compute_lease_outcomes_mac_compute_lease_outcome_96fc CHECK ((outcome = ANY (ARRAY['lease_completed'::text, 'lease_failed_start'::text, 'lease_node_lost'::text, 'lease_graceful_drain'::text])))
+);
 
 
 --
@@ -6322,17 +6381,40 @@ CREATE TABLE public.mac_compute_nodes (
     shadow_weight_bps integer DEFAULT 0 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    uptime_seconds_7d integer DEFAULT 0 NOT NULL,
+    consecutive_uptime_seconds integer DEFAULT 0 NOT NULL,
+    unscheduled_restarts_7d integer DEFAULT 0 NOT NULL,
+    network_latency_ewma_ms double precision,
+    network_latency_p95_ms double precision,
+    network_jitter_ms double precision,
+    network_upload_mbps double precision,
+    network_download_mbps double precision,
+    last_network_probe_at timestamp with time zone,
+    lease_completed_count integer DEFAULT 0 NOT NULL,
+    lease_failed_start_count integer DEFAULT 0 NOT NULL,
+    lease_node_lost_count integer DEFAULT 0 NOT NULL,
+    lease_graceful_drain_count integer DEFAULT 0 NOT NULL,
+    last_node_lost_at timestamp with time zone,
+    score_breakdown_json jsonb DEFAULT '{}'::jsonb NOT NULL,
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_binary_sha_check CHECK (((runner_binary_sha256 IS NULL) OR (runner_binary_sha256 ~ '^[0-9a-f]{64}$'::text))),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_chip_model_check CHECK (((length(chip_model) >= 1) AND (length(chip_model) <= 200))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_consec_uptime_ck CHECK ((consecutive_uptime_seconds >= 0)),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_cores_check CHECK ((total_physical_cores >= 0)),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_fingerprint_check CHECK (((length(node_fingerprint) >= 1) AND (length(node_fingerprint) <= 256))),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_hardware_model_check CHECK (((length(hardware_model) >= 1) AND (length(hardware_model) <= 128))),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_key_backing_check CHECK ((key_backing = ANY (ARRAY['secure-enclave'::text, 'software-fallback'::text]))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_lease_counts_ck CHECK (((lease_completed_count >= 0) AND (lease_failed_start_count >= 0) AND (lease_node_lost_count >= 0) AND (lease_graceful_drain_count >= 0))),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_memory_check CHECK ((unified_memory_bytes >= 0)),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_metal_gflops_check CHECK ((metal_gflops >= (0)::double precision)),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_net_download_ck CHECK (((network_download_mbps IS NULL) OR (network_download_mbps >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_net_jitter_ck CHECK (((network_jitter_ms IS NULL) OR (network_jitter_ms >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_net_lat_ewma_ck CHECK (((network_latency_ewma_ms IS NULL) OR (network_latency_ewma_ms >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_net_lat_p95_ck CHECK (((network_latency_p95_ms IS NULL) OR (network_latency_p95_ms >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_net_upload_ck CHECK (((network_upload_mbps IS NULL) OR (network_upload_mbps >= (0)::double precision))),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_node_id_check CHECK (((length(node_id) >= 1) AND (length(node_id) <= 128))),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_owner_hotkey_check CHECK (((length(owner_hotkey) >= 1) AND (length(owner_hotkey) <= 128))),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_probe_passes_check CHECK ((verified_probe_passes >= 0)),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_restarts_7d_ck CHECK ((unscheduled_restarts_7d >= 0)),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_security_tier_check CHECK ((security_tier = ANY (ARRAY['tier1'::text, 'tier2'::text, 'tier2-mdm'::text]))),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_shadow_score_check CHECK ((shadow_score >= (0)::double precision)),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_shadow_weight_bps_check CHECK (((shadow_weight_bps >= 0) AND (shadow_weight_bps <= 10000))),
@@ -6340,6 +6422,7 @@ CREATE TABLE public.mac_compute_nodes (
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_source_check CHECK ((source = ANY (ARRAY['ditto_desktop_sidecar'::text, 'standalone_miner'::text]))),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_status_check CHECK ((status = ANY (ARRAY['active'::text, 'paused'::text, 'drained'::text, 'revoked'::text]))),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_team_id_check CHECK (((team_identifier IS NULL) OR ((length(team_identifier) >= 1) AND (length(team_identifier) <= 64)))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_uptime_7d_ck CHECK (((uptime_seconds_7d >= 0) AND (uptime_seconds_7d <= 604800))),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_uptime_check CHECK (((uptime_seconds_24h >= 0) AND (uptime_seconds_24h <= 86400)))
 );
 
@@ -6359,9 +6442,15 @@ CREATE TABLE public.mac_compute_probe_receipts (
     details_json jsonb DEFAULT '{}'::jsonb NOT NULL,
     recorded_by text NOT NULL,
     recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    jitter_ms double precision,
+    upload_mbps double precision,
+    download_mbps double precision,
     CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_3b13 CHECK (((latency_ms IS NULL) OR (latency_ms >= (0)::double precision))),
     CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_635d CHECK (((length(recorded_by) >= 1) AND (length(recorded_by) <= 320))),
-    CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_88cb CHECK ((probe_type = ANY (ARRAY['liveness'::text, 'attestation'::text, 'benchmark'::text]))),
+    CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_6364 CHECK (((download_mbps IS NULL) OR (download_mbps >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_7b2e CHECK (((upload_mbps IS NULL) OR (upload_mbps >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_88cb CHECK ((probe_type = ANY (ARRAY['liveness'::text, 'attestation'::text, 'benchmark'::text, 'network'::text]))),
+    CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_b762 CHECK (((jitter_ms IS NULL) OR (jitter_ms >= (0)::double precision))),
     CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_c159 CHECK (((metal_gflops IS NULL) OR (metal_gflops >= (0)::double precision)))
 );
 
@@ -10453,6 +10542,13 @@ ALTER TABLE ONLY public.mac_compute_im_settings ALTER COLUMN id SET DEFAULT next
 
 
 --
+-- Name: mac_compute_im_settings_revisions version; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_im_settings_revisions ALTER COLUMN version SET DEFAULT nextval('public.mac_compute_im_settings_revisions_version_seq'::regclass);
+
+
+--
 -- Name: model_context_operator_actions id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -12976,6 +13072,22 @@ ALTER TABLE ONLY public.mac_compute_challenges
 
 ALTER TABLE ONLY public.mac_compute_im_settings
     ADD CONSTRAINT pk_mac_compute_im_settings PRIMARY KEY (id);
+
+
+--
+-- Name: mac_compute_im_settings_revisions pk_mac_compute_im_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_im_settings_revisions
+    ADD CONSTRAINT pk_mac_compute_im_settings_revisions PRIMARY KEY (version);
+
+
+--
+-- Name: mac_compute_lease_outcomes pk_mac_compute_lease_outcomes; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_lease_outcomes
+    ADD CONSTRAINT pk_mac_compute_lease_outcomes PRIMARY KEY (event_id);
 
 
 --
@@ -15961,6 +16073,27 @@ CREATE INDEX ledger_epoch_snapshots_recent_idx ON public.ledger_epoch_snapshots 
 --
 
 CREATE INDEX mac_compute_challenges_hotkey_expires_idx ON public.mac_compute_challenges USING btree (miner_hotkey, expires_at);
+
+
+--
+-- Name: mac_compute_im_settings_revisions_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mac_compute_im_settings_revisions_created_idx ON public.mac_compute_im_settings_revisions USING btree (created_at);
+
+
+--
+-- Name: mac_compute_lease_outcomes_node_occurred_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mac_compute_lease_outcomes_node_occurred_idx ON public.mac_compute_lease_outcomes USING btree (node_id, occurred_at);
+
+
+--
+-- Name: mac_compute_lease_outcomes_node_outcome_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mac_compute_lease_outcomes_node_outcome_idx ON public.mac_compute_lease_outcomes USING btree (node_id, outcome, occurred_at);
 
 
 --
@@ -19858,6 +19991,14 @@ ALTER TABLE ONLY public.generator_unreleased_copy_signals
 
 ALTER TABLE ONLY public.harness_memory_observations
     ADD CONSTRAINT harness_memory_observations_agent_fkey FOREIGN KEY (agent_id) REFERENCES public.agents(agent_id) ON DELETE CASCADE;
+
+
+--
+-- Name: mac_compute_lease_outcomes mac_compute_lease_outcomes_node_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_lease_outcomes
+    ADD CONSTRAINT mac_compute_lease_outcomes_node_fk FOREIGN KEY (node_id) REFERENCES public.mac_compute_nodes(node_id) ON DELETE CASCADE;
 
 
 --

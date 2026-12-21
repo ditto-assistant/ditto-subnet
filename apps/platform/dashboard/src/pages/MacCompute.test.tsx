@@ -48,7 +48,30 @@ const SAMPLE_LEADERBOARD: MacComputeLeaderboardResponse = {
       last_attestation_at: "2026-12-21T14:55:00Z",
       last_heartbeat_at: "2026-12-21T14:59:00Z",
       uptime_seconds_24h: 43200,
+      uptime_seconds_7d: 518400,
+      consecutive_uptime_seconds: 259200,
+      unscheduled_restarts_7d: 0,
+      network_latency_ewma_ms: 14.2,
+      network_upload_mbps: 850,
       verified_probe_passes: 5,
+      score_breakdown: {
+        formula_version: "v2",
+        policy_eligible: true,
+        capacity_factor: 1.92,
+        uptime_factor: 0.94,
+        network_factor: 1.0,
+        reliability_factor: 1.05,
+        probe_factor: 1.0,
+        sybil_factor: 1.0,
+        composite_score: 1.89,
+        uptime_24h_ratio: 0.5,
+        uptime_7d_ratio: 0.857,
+        uptime_streak_multiplier: 1.0,
+        uptime_restart_multiplier: 1.0,
+        network_probed: true,
+        decayed_node_lost_faults: 0,
+        decayed_failed_start_faults: 0,
+      },
       shadow_score: 1.85,
       shadow_weight_bps: 650,
       live_weight_bps: 0,
@@ -142,6 +165,8 @@ describe("MacComputePage", () => {
     expect(screen.getByText("Apple M4 Pro")).toBeInTheDocument();
     expect(screen.getAllByText("Tier 2 Ready")).toHaveLength(2);
     expect(screen.getAllByText(/650 bps/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/14ms · 850 Mbps↑/)).toBeInTheDocument();
+    expect(screen.getByText(/cap 1\.92 · up 0\.94 · net 1\.00 · rel 1\.05/)).toBeInTheDocument();
 
     // Filter to Ditto Desktop only
     fireEvent.click(screen.getByRole("button", { name: "Ditto Desktop" }));

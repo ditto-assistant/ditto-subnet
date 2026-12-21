@@ -675,3 +675,727 @@ async def test_mac_compute_shadow_mode_e2e_flow(
     )
     assert res_expired.is_valid is False
     assert "attestation-expired" in res_expired.failure_reasons
+
+
+# ---------------------------------------------------------------------------
+# IM v2 Multi-Factor Scoring Unit Tests
+# ---------------------------------------------------------------------------
+
+
+def _make_node(**overrides: Any) -> Any:
+    """Build an in-memory ``MacComputeNode`` fixture for deterministic IM v2 tests."""
+    from ditto.db.models import MacComputeNode
+
+    now = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+    defaults: dict[str, Any] = {
+        "node_id": "node-00000000000000000000000000000001",
+        "node_fingerprint": "fp-m4-pro-001",
+        "owner_hotkey": "hk_operator_1",
+        "source": "standalone_miner",
+        "public_key_pem": "pem",
+        "public_key_base64": "b64",
+        "key_backing": "secure-enclave",
+        "chip_model": "Apple M4 Pro",
+        "hardware_model": "Mac16,11",
+        "unified_memory_bytes": 64 * 1024**3,
+        "total_physical_cores": 14,
+        "metal_gflops": 9100.0,
+        "max_vm_slots": 2,
+        "available_vm_slots": 2,
+        "security_tier": "tier2",
+        "tier2_eligible": True,
+        "tier2_strict_mdm_eligible": False,
+        "runner_binary_sha256": DEFAULT_V1261_BINARY_SHA256,
+        "team_identifier": DEFAULT_EXPECTED_TEAM_ID,
+        "blocking_reasons": [],
+        "status": "active",
+        "last_attestation_at": now,
+        "last_heartbeat_at": now,
+        "uptime_seconds_24h": 86_400,
+        "uptime_seconds_7d": 604_800,
+        "consecutive_uptime_seconds": 604_800,
+        "unscheduled_restarts_7d": 0,
+        "network_latency_ewma_ms": 12.0,
+        "network_latency_p95_ms": 18.0,
+        "network_jitter_ms": 2.0,
+        "network_upload_mbps": 900.0,
+        "network_download_mbps": 950.0,
+        "last_network_probe_at": now,
+        "lease_completed_count": 20,
+        "lease_failed_start_count": 0,
+        "lease_node_lost_count": 0,
+        "lease_graceful_drain_count": 0,
+        "last_node_lost_at": None,
+        "verified_probe_passes": 10,
+        "score_breakdown_json": {},
+        "shadow_score": 0.0,
+        "shadow_weight_bps": 0,
+        "created_at": now,
+        "updated_at": now,
+    }
+    defaults.update(overrides)
+    return MacComputeNode(**defaults)
+
+
+def test_im_v2_fiber_m4_pro_strongly_beats_flaky_wifi_m4_pro() -> None:
+    """Identical Apple M4 Pro hardware: rock-solid fiber vs flaky Wi-Fi."""
+    settings = MacComputeSettingsValues()
+    now = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+
+    fiber_node = _make_node(
+        node_id="node-fiber-m4-pro",
+        uptime_seconds_24h=86_400,
+        uptime_seconds_7d=604_800,
+        consecutive_uptime_seconds=604_800,
+        unscheduled_restarts_7d=0,
+        network_latency_ewma_ms=12.0,
+        network_latency_p95_ms=18.0,
+        network_jitter_ms=2.0,
+        network_upload_mbps=900.0,
+        network_download_mbps=950.0,
+        lease_completed_count=20,
+        lease_node_lost_count=0,
+    )
+    wifi_flaky_node = _make_node(
+        node_id="node-wifi-flaky-m4-pro",
+        uptime_seconds_24h=50_000,
+        uptime_seconds_7d=240_000,
+        consecutive_uptime_seconds=3 * 3600,
+        unscheduled_restarts_7d=4,
+        network_latency_ewma_ms=180.0,
+        network_latency_p95_ms=310.0,
+        network_jitter_ms=55.0,
+        network_upload_mbps=20.0,
+        network_download_mbps=60.0,
+        lease_completed_count=5,
+        lease_failed_start_count=1,
+        lease_node_lost_count=1,
+        last_node_lost_at=now - timedelta(hours=2),
+    )
+
+    bd_fiber = mac_lane.compute_node_score_breakdown(
+        fiber_node, settings=settings, probe_total=10, probe_passed=10, now=now
+    )
+    bd_wifi = mac_lane.compute_node_score_breakdown(
+        wifi_flaky_node, settings=settings, probe_total=10, probe_passed=7, now=now
+    )
+
+    assert bd_fiber.capacity_factor == pytest.approx(bd_wifi.capacity_factor)
+    assert bd_fiber.uptime_factor == 1.0
+    assert bd_fiber.network_factor == 1.0
+    assert bd_fiber.reliability_factor == pytest.approx(1.10)
+    assert bd_wifi.uptime_factor < 0.25
+    assert bd_wifi.network_factor < 0.35
+    assert bd_wifi.reliability_factor < 0.60
+    # Clear >20x separation on identical hardware
+    assert bd_fiber.composite_score > bd_wifi.composite_score * 20.0
+
+    # Largest-remainder allocation in shadow mode gives fiber >95% of shadow pool
+    weights = mac_lane.allocate_bps_largest_remainder(
+        {
+            fiber_node.node_id: bd_fiber.composite_score,
+            wifi_flaky_node.node_id: bd_wifi.composite_score,
+        },
+        settings.shadow_emission_share_bps,
+    )
+    assert sum(weights.values()) == settings.shadow_emission_share_bps
+    assert weights[fiber_node.node_id] > 950
+    assert weights[wifi_flaky_node.node_id] < 50
+
+
+def test_im_v2_node_lost_slash_vs_graceful_drain_and_time_decay_recovery() -> None:
+    """Abrupt node_lost slashes & decays over time; graceful drain does not."""
+    from ditto.db.models import MacComputeLeaseOutcome
+
+    settings = MacComputeSettingsValues()
+    t0 = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+
+    clean_node = _make_node(lease_completed_count=10, lease_graceful_drain_count=0)
+    drained_node = _make_node(lease_completed_count=10, lease_graceful_drain_count=8)
+
+    bd_clean = mac_lane.compute_node_score_breakdown(
+        clean_node, settings=settings, now=t0, lease_outcomes=[]
+    )
+    drain_events = [
+        MacComputeLeaseOutcome(
+            event_id=f"drain-{i}",
+            node_id=drained_node.node_id,
+            lease_id=f"lease-{i}",
+            outcome="lease_graceful_drain",
+            recorded_by="compute_router",
+            occurred_at=t0 - timedelta(minutes=i),
+            recorded_at=t0,
+        )
+        for i in range(8)
+    ]
+    bd_drained = mac_lane.compute_node_score_breakdown(
+        drained_node, settings=settings, now=t0, lease_outcomes=drain_events
+    )
+    # Graceful drain must suffer ZERO reliability slash
+    assert bd_drained.reliability_factor == bd_clean.reliability_factor
+    assert bd_drained.composite_score == bd_clean.composite_score
+    assert bd_drained.decayed_node_lost_faults == 0.0
+
+    # 1 abrupt mid-lease node_lost event slashes ~45% immediately
+    lost_event = MacComputeLeaseOutcome(
+        event_id="lost-1",
+        node_id=clean_node.node_id,
+        lease_id="lease-lost-1",
+        outcome="lease_node_lost",
+        recorded_by="compute_router",
+        occurred_at=t0,
+        recorded_at=t0,
+    )
+    bd_t0 = mac_lane.compute_node_score_breakdown(
+        clean_node, settings=settings, now=t0, lease_outcomes=[lost_event]
+    )
+    assert bd_t0.decayed_node_lost_faults == pytest.approx(1.0)
+    assert bd_t0.reliability_factor == pytest.approx(1.05 * 0.55, rel=1e-4)
+
+    # Time-decay recovery over 72h (1 half-life), 144h (2 half-lives), 336h (2 weeks)
+    bd_72h = mac_lane.compute_node_score_breakdown(
+        clean_node,
+        settings=settings,
+        now=t0 + timedelta(hours=72),
+        lease_outcomes=[lost_event],
+    )
+    bd_144h = mac_lane.compute_node_score_breakdown(
+        clean_node,
+        settings=settings,
+        now=t0 + timedelta(hours=144),
+        lease_outcomes=[lost_event],
+    )
+    bd_336h = mac_lane.compute_node_score_breakdown(
+        clean_node,
+        settings=settings,
+        now=t0 + timedelta(hours=336),
+        lease_outcomes=[lost_event],
+    )
+
+    assert bd_72h.decayed_node_lost_faults == pytest.approx(0.5, rel=1e-4)
+    assert bd_144h.decayed_node_lost_faults == pytest.approx(0.25, rel=1e-4)
+    assert (
+        bd_t0.reliability_factor
+        < bd_72h.reliability_factor
+        < bd_144h.reliability_factor
+        < bd_336h.reliability_factor
+        < bd_clean.reliability_factor
+    )
+    assert bd_336h.reliability_factor > 1.0
+
+    # Repeated abrupt drops hit reliability floor cleanly
+    many_lost = [
+        MacComputeLeaseOutcome(
+            event_id=f"lost-many-{i}",
+            node_id=clean_node.node_id,
+            lease_id=f"lease-many-{i}",
+            outcome="lease_node_lost",
+            recorded_by="compute_router",
+            occurred_at=t0,
+            recorded_at=t0,
+        )
+        for i in range(10)
+    ]
+    bd_floor = mac_lane.compute_node_score_breakdown(
+        clean_node, settings=settings, now=t0, lease_outcomes=many_lost
+    )
+    assert bd_floor.reliability_factor == settings.scoring_params.reliability_floor
+
+
+def test_im_v2_multi_day_uptime_ramp_and_restart_penalty() -> None:
+    """Freshly rebooted node cannot match a 7-day rock-solid node."""
+    settings = MacComputeSettingsValues()
+    now = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+
+    rock_solid = _make_node(
+        uptime_seconds_24h=86_400,
+        uptime_seconds_7d=604_800,
+        consecutive_uptime_seconds=168 * 3600,
+        unscheduled_restarts_7d=0,
+    )
+    ramping_24h = _make_node(
+        uptime_seconds_24h=86_400,
+        uptime_seconds_7d=86_400,
+        consecutive_uptime_seconds=24 * 3600,
+        unscheduled_restarts_7d=0,
+    )
+    freshly_rebooted = _make_node(
+        uptime_seconds_24h=86_400,
+        uptime_seconds_7d=86_400,
+        consecutive_uptime_seconds=1800,
+        unscheduled_restarts_7d=3,
+    )
+    chronic_crasher = _make_node(
+        uptime_seconds_24h=86_400,
+        uptime_seconds_7d=86_400,
+        consecutive_uptime_seconds=600,
+        unscheduled_restarts_7d=12,
+    )
+
+    bd_solid = mac_lane.compute_node_score_breakdown(
+        rock_solid, settings=settings, now=now
+    )
+    bd_24h = mac_lane.compute_node_score_breakdown(
+        ramping_24h, settings=settings, now=now
+    )
+    bd_reboot = mac_lane.compute_node_score_breakdown(
+        freshly_rebooted, settings=settings, now=now
+    )
+    bd_crash = mac_lane.compute_node_score_breakdown(
+        chronic_crasher, settings=settings, now=now
+    )
+
+    assert bd_solid.uptime_factor == 1.0
+    assert bd_solid.uptime_streak_multiplier == 1.0
+    assert bd_solid.uptime_restart_multiplier == 1.0
+    assert (
+        bd_solid.uptime_factor
+        > bd_24h.uptime_factor
+        > bd_reboot.uptime_factor
+        > bd_crash.uptime_factor
+    )
+    assert bd_solid.uptime_factor > bd_reboot.uptime_factor * 4.0
+
+
+def test_im_v2_network_edge_cases_and_anti_gaming_bounds() -> None:
+    """Handle 0, missing, extreme outliers, NaN/Inf, hardware caps, and anti-Sybil."""
+    import math
+
+    settings = MacComputeSettingsValues()
+    now = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+
+    # 1. Missing telemetry -> network_unprobed_factor (0.65)
+    unprobed = _make_node(
+        network_latency_ewma_ms=None,
+        network_latency_p95_ms=None,
+        network_jitter_ms=None,
+        network_upload_mbps=None,
+        network_download_mbps=None,
+    )
+    bd_unprobed = mac_lane.compute_node_score_breakdown(
+        unprobed, settings=settings, now=now
+    )
+    assert bd_unprobed.network_probed is False
+    assert bd_unprobed.network_factor == settings.scoring_params.network_unprobed_factor
+
+    # 2. Zero bandwidth + extreme latency/jitter -> clamped at network_floor
+    awful_net = _make_node(
+        network_latency_ewma_ms=10_000.0,
+        network_latency_p95_ms=50_000.0,
+        network_jitter_ms=5_000.0,
+        network_upload_mbps=0.0,
+        network_download_mbps=0.0,
+    )
+    bd_awful = mac_lane.compute_node_score_breakdown(
+        awful_net, settings=settings, now=now
+    )
+    assert bd_awful.network_probed is True
+    assert bd_awful.network_factor == settings.scoring_params.network_floor
+
+    # 3. Zero latency/jitter + gigabit fiber -> clamped at 1.0
+    perfect_net = _make_node(
+        network_latency_ewma_ms=0.0,
+        network_latency_p95_ms=0.0,
+        network_jitter_ms=0.0,
+        network_upload_mbps=10_000.0,
+        network_download_mbps=10_000.0,
+    )
+    bd_perfect = mac_lane.compute_node_score_breakdown(
+        perfect_net, settings=settings, now=now
+    )
+    assert bd_perfect.network_factor == 1.0
+
+    # 4. NaN, +Inf, -Inf, negative values NEVER yield NaN/Inf or boost scores
+    poisoned = _make_node(
+        metal_gflops=float("nan"),
+        network_latency_ewma_ms=float("nan"),
+        network_latency_p95_ms=float("-inf"),
+        network_jitter_ms=-50.0,
+        network_upload_mbps=float("inf"),
+        network_download_mbps=float("nan"),
+    )
+    bd_poison = mac_lane.compute_node_score_breakdown(
+        poisoned, settings=settings, now=now
+    )
+    assert math.isfinite(bd_poison.composite_score)
+    assert bd_poison.composite_score >= 0.0
+    assert bd_poison.network_probed is False
+    assert bd_poison.network_factor == settings.scoring_params.network_unprobed_factor
+
+    # 5. Anti-gaming hardware caps: inflated 1e9 GFLOPS / 64 VM slots are capped
+    huge_cap = _make_node(
+        metal_gflops=1e9,
+        unified_memory_bytes=100 * 1024**4,
+        max_vm_slots=64,
+        available_vm_slots=64,
+    )
+    capped_ref = _make_node(
+        metal_gflops=60_000.0,
+        unified_memory_bytes=256 * 1024**3,
+        max_vm_slots=2,
+        available_vm_slots=2,
+    )
+    bd_huge = mac_lane.compute_node_score_breakdown(
+        huge_cap, settings=settings, now=now
+    )
+    bd_ref = mac_lane.compute_node_score_breakdown(
+        capped_ref, settings=settings, now=now
+    )
+    assert bd_huge.capacity_factor == pytest.approx(bd_ref.capacity_factor)
+
+    # 6. Anti-Sybil per-hotkey normalization above diminishing_returns_start
+    bd_hk_8 = mac_lane.compute_node_score_breakdown(
+        perfect_net, settings=settings, now=now, hotkey_active_node_count=8
+    )
+    bd_hk_20 = mac_lane.compute_node_score_breakdown(
+        perfect_net, settings=settings, now=now, hotkey_active_node_count=20
+    )
+    assert bd_hk_8.sybil_factor == 1.0
+    assert 0.0 < bd_hk_20.sybil_factor < 1.0
+    assert bd_hk_20.composite_score < bd_hk_8.composite_score
+
+
+def test_largest_remainder_bps_conservation_and_non_finite_safety() -> None:
+    """BPS allocation always sums exactly to target_bps and ignores NaN/Inf/<=0."""
+    for n in (1, 3, 7, 13):
+        scores = {f"node-{i}": 1.0 + (i * 0.137) for i in range(n)}
+        for target in (0, 1000, 10_000):
+            alloc = mac_lane.allocate_bps_largest_remainder(scores, target)
+            assert sum(alloc.values()) == target
+            assert all(v >= 0 for v in alloc.values())
+
+    dirty = {
+        "good-a": 2.0,
+        "good-b": 1.0,
+        "nan-node": float("nan"),
+        "inf-node": float("inf"),
+        "neg-node": -5.0,
+        "zero-node": 0.0,
+    }
+    alloc_dirty = mac_lane.allocate_bps_largest_remainder(dirty, 1000)
+    assert sum(alloc_dirty.values()) == 1000
+    assert alloc_dirty["good-a"] == 667
+    assert alloc_dirty["good-b"] == 333
+    assert alloc_dirty["nan-node"] == 0
+    assert alloc_dirty["inf-node"] == 0
+    assert alloc_dirty["neg-node"] == 0
+    assert alloc_dirty["zero-node"] == 0
+
+
+# ---------------------------------------------------------------------------
+# IM v2 End-to-End API Integration Tests (Network, Leases, Audit Settings)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_im_v2_e2e_network_probes_lease_outcomes_and_audit_settings(
+    mac_compute_client: AsyncClient,
+) -> None:
+    client = mac_compute_client
+
+    # Register two identical Apple M4 Pro nodes: fiber_node vs flaky_node
+    async def _register(hotkey: str, fp: str) -> str:
+        ch = (
+            await client.post(
+                "/api/v1/mac-compute/challenge", json={"miner_hotkey": hotkey}
+            )
+        ).json()["challenge"]
+        report, _, nid = _make_signed_v126_report(
+            challenge=ch,
+            hardware_fingerprint=fp,
+            binary_sha256=DEFAULT_V1261_BINARY_SHA256,
+        )
+        resp = await client.post(
+            "/api/v1/mac-compute/register",
+            json={
+                "miner_hotkey": hotkey,
+                "challenge": ch,
+                "source": "standalone_miner",
+                "attestation_report": report,
+                "capabilities": {
+                    "chip_model": "Apple M4 Pro",
+                    "hardware_model": "Mac16,11",
+                    "unified_memory_bytes": 64 * 1024**3,
+                    "total_physical_cores": 14,
+                    "metal_gflops": 9100.0,
+                    "max_vm_slots": 2,
+                    "available_vm_slots": 2,
+                },
+            },
+        )
+        assert resp.status_code == 201
+        return nid
+
+    fiber_id = await _register("hk_fiber_operator", "fp-e2e-fiber-m4")
+    flaky_id = await _register("hk_flaky_operator", "fp-e2e-flaky-m4")
+
+    # 1. Multi-window uptime heartbeats
+    hb_fiber = await client.post(
+        "/api/v1/mac-compute/heartbeat",
+        json={
+            "node_id": fiber_id,
+            "miner_hotkey": "hk_fiber_operator",
+            "available_vm_slots": 2,
+            "uptime_seconds_24h": 86_400,
+            "uptime_seconds_7d": 604_800,
+            "consecutive_uptime_seconds": 604_800,
+            "unscheduled_restarts_7d": 0,
+        },
+    )
+    assert hb_fiber.status_code == 200
+
+    hb_flaky = await client.post(
+        "/api/v1/mac-compute/heartbeat",
+        json={
+            "node_id": flaky_id,
+            "miner_hotkey": "hk_flaky_operator",
+            "available_vm_slots": 2,
+            "uptime_seconds_24h": 43_200,
+            "uptime_seconds_7d": 200_000,
+            "consecutive_uptime_seconds": 7200,
+            "unscheduled_restarts_7d": 4,
+        },
+    )
+    assert hb_flaky.status_code == 200
+
+    # 2. Active network probes: fiber vs high-latency low-bandwidth Wi-Fi
+    for lat, jit in ((10.0, 1.5), (14.0, 2.0), (12.0, 1.8)):
+        r = await client.post(
+            "/api/v1/admin/mac-compute/probe-receipt",
+            headers=ADMIN_HEADERS,
+            json={
+                "node_id": fiber_id,
+                "probe_type": "network",
+                "passed": True,
+                "latency_ms": lat,
+                "jitter_ms": jit,
+                "upload_mbps": 900.0,
+                "download_mbps": 950.0,
+                "actor": "network-prober",
+            },
+        )
+        assert r.status_code == 201
+        assert r.json()["upload_mbps"] == 900.0
+
+    for lat, jit in ((190.0, 48.0), (260.0, 58.0), (220.0, 52.0)):
+        r = await client.post(
+            "/api/v1/admin/mac-compute/probe-receipt",
+            headers=ADMIN_HEADERS,
+            json={
+                "node_id": flaky_id,
+                "probe_type": "network",
+                "passed": True,
+                "latency_ms": lat,
+                "jitter_ms": jit,
+                "upload_mbps": 25.0,
+                "download_mbps": 60.0,
+                "actor": "network-prober",
+            },
+        )
+        assert r.status_code == 201
+
+    # 3. Lease outcomes: completed + graceful drain on fiber vs node_lost on flaky
+    comp = await client.post(
+        "/api/v1/admin/mac-compute/lease-outcome",
+        headers=ADMIN_HEADERS,
+        json={
+            "event_id": "evt-fiber-complete-1",
+            "node_id": fiber_id,
+            "lease_id": "lease-f-1",
+            "outcome": "lease_completed",
+            "duration_seconds": 1800.0,
+            "actor": "compute_router",
+        },
+    )
+    assert comp.status_code == 201
+    assert comp.json()["idempotent_replay"] is False
+
+    # Replay exact event_id -> idempotent_replay=True, no double counting
+    comp_replay = await client.post(
+        "/api/v1/admin/mac-compute/lease-outcome",
+        headers=ADMIN_HEADERS,
+        json={
+            "event_id": "evt-fiber-complete-1",
+            "node_id": fiber_id,
+            "lease_id": "lease-f-1",
+            "outcome": "lease_completed",
+            "duration_seconds": 1800.0,
+            "actor": "compute_router",
+        },
+    )
+    assert comp_replay.status_code == 201
+    assert comp_replay.json()["idempotent_replay"] is True
+
+    # Conflicting payload for same event_id -> 409 Conflict
+    comp_conflict = await client.post(
+        "/api/v1/admin/mac-compute/lease-outcome",
+        headers=ADMIN_HEADERS,
+        json={
+            "event_id": "evt-fiber-complete-1",
+            "node_id": fiber_id,
+            "lease_id": "lease-f-1",
+            "outcome": "lease_node_lost",
+            "actor": "compute_router",
+        },
+    )
+    assert comp_conflict.status_code == 409
+
+    # Graceful drain on fiber -> no slash
+    before_drain = (await client.get(f"/api/v1/mac-compute/nodes/{fiber_id}")).json()
+    drain_resp = await client.post(
+        "/api/v1/admin/mac-compute/lease-outcome",
+        headers=ADMIN_HEADERS,
+        json={
+            "event_id": "evt-fiber-drain-1",
+            "node_id": fiber_id,
+            "lease_id": "lease-f-2",
+            "outcome": "lease_graceful_drain",
+            "actor": "compute_router",
+        },
+    )
+    assert drain_resp.status_code == 201
+    after_drain = (await client.get(f"/api/v1/mac-compute/nodes/{fiber_id}")).json()
+    assert after_drain["lease_completed_count"] == 1  # replay did not double-count
+    assert after_drain["lease_graceful_drain_count"] == 1
+    assert (
+        after_drain["score_breakdown"]["reliability_factor"]
+        == before_drain["score_breakdown"]["reliability_factor"]
+    )
+
+    # Abrupt mid-lease drop on flaky -> steep reliability slash
+    lost_resp = await client.post(
+        "/api/v1/admin/mac-compute/lease-outcome",
+        headers=ADMIN_HEADERS,
+        json={
+            "event_id": "evt-flaky-lost-1",
+            "node_id": flaky_id,
+            "lease_id": "lease-k-1",
+            "outcome": "lease_node_lost",
+            "actor": "compute_router",
+        },
+    )
+    assert lost_resp.status_code == 201
+    assert lost_resp.json()["node_score_breakdown"]["reliability_factor"] < 0.60
+
+    # Verify leaderboard separation, score_breakdown exposure & strict shadow safety
+    lb = (await client.get("/api/v1/mac-compute/leaderboard")).json()
+    assert lb["mode"] == "shadow"
+    assert lb["live_emissions_active"] is False
+    assert lb["live_emission_share_bps"] == 0
+    nodes_by_id = {n["node_id"]: n for n in lb["nodes"]}
+    fiber_row = nodes_by_id[fiber_id]
+    flaky_row = nodes_by_id[flaky_id]
+
+    assert fiber_row["score_breakdown"]["formula_version"] == "v2"
+    assert fiber_row["score_breakdown"]["network_probed"] is True
+    assert fiber_row["score_breakdown"]["network_factor"] == pytest.approx(1.0)
+    assert flaky_row["score_breakdown"]["network_factor"] < 0.40
+    assert fiber_row["shadow_score"] > flaky_row["shadow_score"] * 15.0
+    assert fiber_row["shadow_weight_bps"] + flaky_row["shadow_weight_bps"] == 1000
+    assert fiber_row["shadow_weight_bps"] > 900
+    assert fiber_row["live_weight_bps"] == 0
+    assert flaky_row["live_weight_bps"] == 0
+
+    # Lease outcomes listing & status totals
+    outcomes_page = (
+        await client.get(
+            "/api/v1/admin/mac-compute/lease-outcomes",
+            headers=ADMIN_HEADERS,
+            params={"outcome": "lease_node_lost"},
+        )
+    ).json()
+    assert outcomes_page["count"] == 1
+    assert outcomes_page["items"][0]["node_id"] == flaky_id
+
+    st = (await client.get("/api/v1/mac-compute/status")).json()
+    assert st["total_lease_outcomes"] == 3
+    assert st["total_lease_node_lost"] == 1
+    assert st["total_live_weight_bps"] == 0
+
+    # 4. Audit-logged configurable IM v2 weights via settings update
+    cur_cfg = (
+        await client.get("/api/v1/admin/mac-compute/settings", headers=ADMIN_HEADERS)
+    ).json()
+    ver0 = cur_cfg["version"]
+    new_settings = dict(cur_cfg["settings"])
+    new_params = dict(new_settings["scoring_params"])
+    new_params["reliability_node_lost_slash"] = 0.70
+    new_settings["scoring_params"] = new_params
+
+    upd = await client.post(
+        "/api/v1/admin/mac-compute/settings",
+        headers=ADMIN_HEADERS,
+        json={
+            "expected_version": ver0,
+            "settings": new_settings,
+            "reason": "Increase node_lost slash to 70% in IM v2 shadow calibration",
+            "actor": "peyton@omniaura.ai",
+            "confirmation": mac_compute_settings_confirmation("shadow"),
+        },
+    )
+    assert upd.status_code == 200
+    upd_body = upd.json()
+    assert upd_body["version"] == ver0 + 1
+    assert upd_body["live_emissions_active"] is False
+    assert upd_body["settings"]["mode"] == "shadow"
+    assert upd_body["settings"]["scoring_params"]["reliability_node_lost_slash"] == 0.70
+    assert len(upd_body["history"]) == 1
+    assert upd_body["history"][0]["version"] == ver0 + 1
+    assert upd_body["history"][0]["actor"] == "peyton@omniaura.ai"
+
+    # Fleet weights were immediately recomputed with the stricter 70% slash
+    flaky_after = (await client.get(f"/api/v1/mac-compute/nodes/{flaky_id}")).json()
+    assert flaky_after["score_breakdown"]["reliability_factor"] == pytest.approx(
+        0.30, rel=1e-3
+    )
+    assert flaky_after["live_weight_bps"] == 0
+
+    # 5. Wire API rejects negative & non-finite telemetry on network probe
+    bad_neg = await client.post(
+        "/api/v1/admin/mac-compute/probe-receipt",
+        headers=ADMIN_HEADERS,
+        json={
+            "node_id": fiber_id,
+            "probe_type": "network",
+            "passed": True,
+            "latency_ms": -5.0,
+        },
+    )
+    assert bad_neg.status_code == 422
+
+    bad_inf = await client.post(
+        "/api/v1/admin/mac-compute/probe-receipt",
+        headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
+        content=(
+            f'{{"node_id": "{fiber_id}", "probe_type": "network", '
+            f'"passed": true, "upload_mbps": Infinity}}'
+        ),
+    )
+    assert bad_inf.status_code == 422
+
+    # 6. Heartbeat graceful drain vs unscheduled restart tracking
+    drain_hb = await client.post(
+        "/api/v1/mac-compute/heartbeat",
+        json={
+            "node_id": fiber_id,
+            "miner_hotkey": "hk_fiber_operator",
+            "available_vm_slots": 0,
+            "draining": True,
+        },
+    )
+    assert drain_hb.status_code == 200
+    assert drain_hb.json()["status"] == "drained"
+    assert drain_hb.json()["unscheduled_restarts_7d"] == 0
+
+    crash_hb = await client.post(
+        "/api/v1/mac-compute/heartbeat",
+        json={
+            "node_id": flaky_id,
+            "miner_hotkey": "hk_flaky_operator",
+            "available_vm_slots": 2,
+            "unscheduled_restart": True,
+        },
+    )
+    assert crash_hb.status_code == 200
+    assert crash_hb.json()["unscheduled_restarts_7d"] == 5
+    assert crash_hb.json()["consecutive_uptime_seconds"] == 0
