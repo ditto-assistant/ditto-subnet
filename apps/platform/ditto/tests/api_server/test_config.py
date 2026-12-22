@@ -85,20 +85,45 @@ class TestParseApiServerConfigFromEnv:
             parse_api_server_config_from_env(commit_hash="abc")
 
     @pytest.mark.parametrize(
-        "raw",
+        ("name", "raw"),
         [
-            "-1",
-            "lots",
+            ("DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE", "-1"),
+            ("DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE", "lots"),
+            ("DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE", "-1"),
+            ("DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE", "lots"),
         ],
     )
     def test_public_rate_limit_rejects_invalid_values(
-        self, monkeypatch: pytest.MonkeyPatch, raw: str
+        self, monkeypatch: pytest.MonkeyPatch, name: str, raw: str
     ) -> None:
         _set_minimum_env(monkeypatch)
-        monkeypatch.setenv("DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE", raw)
+        monkeypatch.setenv(name, raw)
 
         with pytest.raises(ApiServerConfigError):
             parse_api_server_config_from_env(commit_hash="abc")
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            (None, 0),
+            ("0", 0),
+            ("30", 30),
+        ],
+    )
+    def test_expensive_write_rate_limit_parses_non_negative_values(
+        self, monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: int
+    ) -> None:
+        _set_minimum_env(monkeypatch)
+        if raw is None:
+            monkeypatch.delenv(
+                "DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE", raising=False
+            )
+        else:
+            monkeypatch.setenv("DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE", raw)
+
+        config = parse_api_server_config_from_env(commit_hash="abc")
+
+        assert config.expensive_write_rate_limit_per_minute == expected
 
     def test_public_read_admission_defaults_on(
         self, monkeypatch: pytest.MonkeyPatch
@@ -187,6 +212,17 @@ class TestCheckConfig:
         config = replace(make_api_server_config(), port=0)
         with pytest.raises(ApiServerConfigError, match="port out of range"):
             check_config(config)
+
+    def test_negative_rate_limits_fail_check_config(self) -> None:
+        base = make_api_server_config()
+        with pytest.raises(
+            ApiServerConfigError, match="DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE"
+        ):
+            check_config(replace(base, public_rate_limit_per_minute=-1))
+        with pytest.raises(
+            ApiServerConfigError, match="DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE"
+        ):
+            check_config(replace(base, expensive_write_rate_limit_per_minute=-1))
 
     @pytest.mark.parametrize(
         "version",

@@ -665,10 +665,19 @@ class ApiServerConfig:
     """Record one public Gamma collector reading per epoch (read-only chain state)."""
 
     public_rate_limit_per_minute: int = 0
-    """Per-client-IP requests per minute on the unauthenticated upload,
-    retrieval, and public read routes (``DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE``).
-    ``0``, the default, installs no limiter. See
-    :mod:`ditto.api_server.middleware.public_rate_limit`."""
+    """Per-client-IP read-tier requests per minute on unauthenticated /
+    wallet-signed routes (``DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE``).
+    ``0``, the default, disables the read tier (and leaves the middleware
+    uninstalled when ``expensive_write_rate_limit_per_minute`` is also ``0``).
+    See :mod:`ditto.api_server.middleware.public_rate_limit`."""
+
+    expensive_write_rate_limit_per_minute: int = 0
+    """Per-client-IP write-tier (``POST``/``PUT``/``PATCH``/``DELETE``)
+    requests per minute on unauthenticated / wallet-signed expensive routes
+    (``DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE``). ``0``, the default,
+    derives a tighter write cap from ``public_rate_limit_per_minute`` when that
+    read cap is positive, or leaves the limiter disabled when both are ``0``.
+    See :mod:`ditto.api_server.middleware.public_rate_limit`."""
 
     public_read_max_in_flight: int = DEFAULT_PUBLIC_READ_MAX_IN_FLIGHT
     """Concurrent uncached anonymous ``GET`` reads under ``/api/v1/public/`` and
@@ -1026,6 +1035,20 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         )
 
     try:
+        expensive_write_rate_limit_per_minute = int(
+            os.environ.get("DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE", "0")
+        )
+    except ValueError as error:
+        raise ApiServerConfigError(
+            "DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE must be an integer"
+        ) from error
+    if expensive_write_rate_limit_per_minute < 0:
+        raise ApiServerConfigError(
+            "DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE must be non-negative "
+            "(0 uses read-derived default or disables)"
+        )
+
+    try:
         public_read_max_in_flight = int(
             os.environ.get(
                 "DITTO_PUBLIC_READ_MAX_IN_FLIGHT",
@@ -1170,6 +1193,7 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         source_review_queue_slo=parse_source_review_queue_slo_config_from_env(),
         ath_review_queue_slo=parse_ath_review_queue_slo_config_from_env(),
         public_rate_limit_per_minute=public_rate_limit_per_minute,
+        expensive_write_rate_limit_per_minute=expensive_write_rate_limit_per_minute,
         public_read_max_in_flight=public_read_max_in_flight,
         public_read_queue_seconds=public_read_queue_seconds,
         request_body_max_bytes=request_body_max_bytes,
@@ -1385,6 +1409,15 @@ def check_config(config: ApiServerConfig) -> None:
         raise ApiServerConfigError(
             f"log_level must be one of {sorted(_VALID_LOG_LEVELS)}; "
             f"got {config.log_level!r}"
+        )
+    if config.public_rate_limit_per_minute < 0:
+        raise ApiServerConfigError(
+            "DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE must be non-negative (0 disables)"
+        )
+    if config.expensive_write_rate_limit_per_minute < 0:
+        raise ApiServerConfigError(
+            "DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE must be non-negative "
+            "(0 uses read-derived default or disables)"
         )
     auth = config.screener_auth
     # The hotkey alone still attests Platform-finalized screens, so it may stand

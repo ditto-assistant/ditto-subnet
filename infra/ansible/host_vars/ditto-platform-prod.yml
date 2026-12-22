@@ -117,3 +117,15 @@ secret_github_link_client_secret: "platform-github-link-client-secret"
 # failed attempt still settles its full ~$14 reservation. Only a rejection that
 # proves no endpoint was selected and no receipt was issued is re-dispatched.
 platform_confirmation_backpressure_retry: true
+
+# Defense-in-depth app-level per-IP rate limiting (ditto-subnet#447):
+# - read tier (300/min): uncached GET/HEAD on public/list/retrieval routes
+#   (PublicCacheMiddleware sits outside this limiter, so cache hits are free).
+# - write tier (30/min): POST/PUT/PATCH/DELETE on unauthenticated / wallet-signed
+#   expensive routes (uploads, readmission, CLA, bounties, coldkey, competition
+#   submissions, miner-auth, avatars, name-claims, attestations, MCP OAuth).
+# Authenticated validator, screener, admin, inference, and trusted-scorer paths
+# are never limited, and Backroom server-side calls carrying DITTO_ADMIN_API_TOKEN
+# bypass both tiers in constant time.
+platform_public_rate_limit_per_minute: 300
+platform_expensive_write_rate_limit_per_minute: 30

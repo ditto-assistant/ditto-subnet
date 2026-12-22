@@ -938,12 +938,22 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
                 header, app.state.config
             ),
         )
-    # Opt-in per-client-IP limit on the unauthenticated expensive routes. Inside
-    # the public cache so cache hits never spend a client's budget; absent
-    # entirely at the default of 0.
-    if config.public_rate_limit_per_minute > 0:
+    # Per-client-IP tiered rate limit on unauthenticated / wallet-signed
+    # expensive routes (ditto-subnet#447). Inside the public cache so cache
+    # hits never spend a client's read budget; absent entirely when both knobs
+    # are 0. Passing write_per_minute=None when only the read knob is positive
+    # derives a tighter default write cap automatically; setting only the write
+    # knob limits mutating requests without capping reads. Backroom's admin
+    # bearer bypasses both tiers in constant time.
+    if (
+        config.public_rate_limit_per_minute > 0
+        or config.expensive_write_rate_limit_per_minute > 0
+    ):
         app.add_middleware(
-            PublicRateLimitMiddleware, per_minute=config.public_rate_limit_per_minute
+            PublicRateLimitMiddleware,
+            per_minute=config.public_rate_limit_per_minute,
+            write_per_minute=config.expensive_write_rate_limit_per_minute or None,
+            admin_token=config.admin_api_token,
         )
     # PublicCacheMiddleware wraps gzip. Cache hits skip both endpoint/DB work
     # and compression while request-id logging still records every request.
