@@ -20,9 +20,19 @@ function fmtRamGb(bytes: number): string {
   return `${gb >= 10 ? Math.round(gb) : gb.toFixed(1)} GB`;
 }
 
-function fmtUptimeHours(seconds: number): string {
+function fmtUptimeHours(seconds: number | undefined): string {
   if (!seconds || seconds <= 0) return "0.0h";
   return `${(seconds / 3600).toFixed(1)}h`;
+}
+
+function fmtNetworkSummary(
+  rttMs: number | null | undefined,
+  uploadMbps: number | null | undefined,
+): string {
+  if (rttMs == null && uploadMbps == null) return "Unprobed";
+  const rtt = rttMs != null ? `${Math.round(rttMs)}ms` : "–";
+  const up = uploadMbps != null ? `${Math.round(uploadMbps)} Mbps↑` : "–";
+  return `${rtt} · ${up}`;
 }
 
 function shortId(value: string | null | undefined, head = 10, tail = 6): string {
@@ -241,7 +251,7 @@ export function MacComputePage(): JSX.Element {
                   <th>Attestation</th>
                   <th class="num">VM Slots</th>
                   <th class="num">Metal GFLOPS</th>
-                  <th class="num">24h Uptime</th>
+                  <th class="num">Uptime / Net</th>
                   <th class="num">Shadow Weight</th>
                 </tr>
               </thead>
@@ -302,8 +312,15 @@ export function MacComputePage(): JSX.Element {
                       </td>
                       <td class="num">{num(node.metal_gflops)}</td>
                       <td class="num">
-                        {fmtUptimeHours(node.uptime_seconds_24h)}
-                        <span class="popi-subtext">{node.verified_probe_passes} probes</span>
+                        {fmtUptimeHours(node.uptime_seconds_24h)} /{" "}
+                        {fmtUptimeHours(node.uptime_seconds_7d ?? node.uptime_seconds_24h)}
+                        <span class="popi-subtext">
+                          {fmtNetworkSummary(
+                            node.network_latency_ewma_ms,
+                            node.network_upload_mbps,
+                          )}{" "}
+                          · {node.verified_probe_passes} probes
+                        </span>
                       </td>
                       <td class="num">
                         <strong>{fmtBpsPct(node.shadow_weight_bps)}</strong>
@@ -311,6 +328,15 @@ export function MacComputePage(): JSX.Element {
                           {node.shadow_weight_bps} bps · score {num(node.shadow_score)} · live{" "}
                           {node.live_weight_bps} bps
                         </span>
+                        <Show when={node.score_breakdown}>
+                          {(bd) => (
+                            <span class="popi-subtext">
+                              cap {bd().capacity_factor.toFixed(2)} · up{" "}
+                              {bd().uptime_factor.toFixed(2)} · net {bd().network_factor.toFixed(2)}{" "}
+                              · rel {bd().reliability_factor.toFixed(2)}
+                            </span>
+                          )}
+                        </Show>
                       </td>
                     </tr>
                   )}

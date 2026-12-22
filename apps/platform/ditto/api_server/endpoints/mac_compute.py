@@ -76,3 +76,11 @@ async def get_mac_compute_status(
     session: SessionDep,
 ) -> MacComputeStatusResponse:
     return await lane.build_status(session)
+
+
+@router.get("/nodes/{node_id}", response_model=MacComputeNodeRow)
+async def get_mac_compute_node(
+    node_id: str,
+    session: SessionDep,
+) -> MacComputeNodeRow:
+    return await lane.get_node(session, node_id)

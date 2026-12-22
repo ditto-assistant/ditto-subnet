@@ -93,6 +93,7 @@ import {
   setPopiSettings,
 } from './popi.service'
 import {
+  fetchMacComputeSettings,
   fetchMacComputeStatus,
   listMacComputeNodes,
   setMacComputeSettings,
@@ -114,6 +115,7 @@ import {
   setPopiSettingsInputSchema,
 } from '../lib/popi.schemas'
 import {
+  getMacComputeSettingsInputSchema,
   listMacComputeNodesInputSchema,
   macComputeStatusInputSchema,
   setMacComputeSettingsInputSchema,
@@ -1018,8 +1020,9 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   record_popi_evaluation: 'Record Stage-1 gate, council votes, or rejection. Write.',
   mint_popi_receipt: 'Mint signed PoPI/security receipt + update catalog. Write.',
   get_mac_compute_status: 'Mac Compute Sub-IM mode, Tier 2 nodes, VM slots, shadow weights.',
+  get_mac_compute_settings: 'Mac Compute IM v2 settings, scoring_params & audit history.',
   list_mac_compute_nodes: 'List attested Apple Silicon Mac Compute nodes (filters/paging).',
-  set_mac_compute_settings: 'Set Mac Compute mode, Team ID, binary hashes, MDM (CAS). Write.',
+  set_mac_compute_settings: 'Set Mac Compute mode, IM v2 weights, hashes, MDM (CAS). Write.',
   get_track_share_settings: 'Per-track emission split, fleet fold, v33 gate, generator mode.',
   get_emission_allocation: 'Burn/track/Gamma split (% of emission): live, pinned, history.',
   set_emission_allocation: 'Set burn/tracks/Gamma in bps (sum 10000). MOVES TAO. Write.',
@@ -4071,7 +4074,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Get Mac Compute Sub-IM status',
       description:
-        'Read SN118 Shadow-Mode Mac Compute Sub-IM status: mode (off|shadow|hybrid|enforce; 0% live emissions in off/shadow), active Tier 2 & Strict MDM node counts, Ditto Desktop vs standalone counts, VM slot capacity, total Metal GFLOPS, probe pass counts, and simulated vs live weight bps. Requires backroom:read.',
+        'Read SN118 Mac Compute Sub-IM status: mode (0% live in off/shadow), Tier 2 & MDM counts, VM slots, Metal GFLOPS, probes, lease outcomes, and shadow vs live bps. Requires backroom:read.',
       inputSchema: macComputeStatusInputSchema,
       annotations: toolAnnotations('read'),
     },
@@ -4079,11 +4082,23 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   )
 
   registerTool(
+    'get_mac_compute_settings',
+    {
+      title: 'Get Mac Compute Sub-IM settings',
+      description:
+        'Read Mac Compute Sub-IM policy, IM v2 scoring_params, CAS version, confirmation_hint, live_emissions_active, and audit history. Requires backroom:read.',
+      inputSchema: getMacComputeSettingsInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) => result(await fetchMacComputeSettings(input)),
+  )
+
+  registerTool(
     'list_mac_compute_nodes',
     {
       title: 'List Mac Compute nodes',
       description:
-        'List registered Apple Silicon Mac Compute nodes ordered by shadow weight/score, filtered by ownerHotkey, source (ditto_desktop_sidecar|standalone_miner), status, and tier2Only. Returns chip, RAM, VM slots, Metal GFLOPS, Tier 2 status, blocking_reasons, and shadow_weight_bps. Requires backroom:read.',
+        'List attested Apple Silicon Mac Compute nodes by shadow weight/score with filters. Returns hardware, Tier 2 status, uptime, network, leases, score_breakdown, and shadow_weight_bps. Requires backroom:read.',
       inputSchema: listMacComputeNodesInputSchema,
       annotations: toolAnnotations('read'),
     },
@@ -4096,7 +4111,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Set Mac Compute Sub-IM settings',
       description:
-        'Mutate SN118 Mac Compute Sub-IM policy with CAS (expectedVersion from get_mac_compute_status), partial settings patch (mode off|shadow|hybrid|enforce, shadow_emission_share_bps, expected_team_id, allowed_binary_sha256s, require_strict_mdm, min_tier), reason (>=8 chars), and exact confirmation "APPLY MAC COMPUTE <MODE>". Audited under signed-in operator actor. Requires backroom:write.',
+        'Mutate Mac Compute policy & IM v2 scoring_params with CAS (expectedVersion), partial settings/scoring_params patch, reason (>=8 chars), and confirmation "APPLY MAC COMPUTE <MODE>". Requires backroom:write.',
       inputSchema: setMacComputeSettingsInputSchema,
       annotations: toolAnnotations('write', true),
     },

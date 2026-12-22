@@ -1,7 +1,8 @@
 import {
+  getMacComputeSettingsInputSchema,
   listMacComputeNodesInputSchema,
   macComputeNodePageSchema,
-  macComputeSettingsValuesSchema,
+  macComputeSettingsPatchSchema,
   macComputeSettingsViewSchema,
   macComputeStatusResponseSchema,
   setMacComputeSettingsInputSchema,
@@ -12,6 +13,14 @@ const BASE = '/api/v1/admin/mac-compute'
 
 export async function fetchMacComputeStatus() {
   return macComputeStatusResponseSchema.parse(await platformAdminRequest(`${BASE}/status`))
+}
+
+export async function fetchMacComputeSettings(rawInput: unknown = {}) {
+  const input = getMacComputeSettingsInputSchema.parse(rawInput)
+  const params = new URLSearchParams({ history_limit: String(input.historyLimit) })
+  return macComputeSettingsViewSchema.parse(
+    await platformAdminRequest(`${BASE}/settings?${params}`),
+  )
 }
 
 export async function listMacComputeNodes(rawInput: unknown = {}) {
@@ -29,14 +38,27 @@ export async function listMacComputeNodes(rawInput: unknown = {}) {
 
 export async function setMacComputeSettings(rawInput: unknown, actor: string) {
   const input = setMacComputeSettingsInputSchema.parse(rawInput)
-  const patch = macComputeSettingsValuesSchema.partial().parse(input.settings)
+  const patch = macComputeSettingsPatchSchema.parse(input.settings)
   const current = macComputeSettingsViewSchema.parse(await platformAdminRequest(`${BASE}/settings`))
+  const { scoring_params: scoringPatch, ...restPatch } = patch
+  const mergedScoringParams =
+    current.settings.scoring_params || scoringPatch
+      ? {
+          ...(current.settings.scoring_params ?? {}),
+          ...(scoringPatch ?? {}),
+        }
+      : undefined
+  const mergedSettings = {
+    ...current.settings,
+    ...restPatch,
+    ...(mergedScoringParams !== undefined ? { scoring_params: mergedScoringParams } : {}),
+  }
   const payload = await platformAdminRequest(`${BASE}/settings`, {
     method: 'POST',
     actor,
     body: {
       expected_version: input.expectedVersion,
-      settings: { ...current.settings, ...patch },
+      settings: mergedSettings,
       reason: input.reason,
       actor,
       confirmation: input.confirmation,

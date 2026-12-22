@@ -961,6 +961,7 @@ describe('Backroom MCP tools', () => {
         'record_popi_evaluation',
         'mint_popi_receipt',
         'get_mac_compute_status',
+        'get_mac_compute_settings',
         'list_mac_compute_nodes',
         'set_mac_compute_settings',
       ].sort(),
@@ -1238,7 +1239,10 @@ describe('Backroom MCP tools', () => {
     // and bench-v2 migration) plus tightening catalog descriptions and parameter
     // .describe() strings brought the catalog from 304,037 bytes (35,909 desc
     // chars) down to ~279.7 KB (~20.6 KB desc chars). Lock in tighter ceilings.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(253_000)
+    // The Mac Compute IM v2 settings read (get_mac_compute_settings; one
+    // bounded historyLimit input, one-line summary, detail in tool help)
+    // brings the measured catalog to 253,264 bytes; keep ~0.7 KB headroom.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(254_000)
     const retiredTools = [
       'get_l2_report_canary',
       'get_l2_report_canary_preflight',

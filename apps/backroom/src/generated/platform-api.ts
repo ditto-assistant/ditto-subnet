@@ -3661,6 +3661,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/mac-compute/lease-outcome": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Admin Mac Compute Lease Outcome */
+        post: operations["post_admin_mac_compute_lease_outcome_api_v1_admin_mac_compute_lease_outcome_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/mac-compute/lease-outcomes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Admin Mac Compute Lease Outcomes */
+        get: operations["list_admin_mac_compute_lease_outcomes_api_v1_admin_mac_compute_lease_outcomes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/mac-compute/nodes": {
         parameters: {
             query?: never;
@@ -3670,6 +3704,23 @@ export interface paths {
         };
         /** List Admin Mac Compute Nodes */
         get: operations["list_admin_mac_compute_nodes_api_v1_admin_mac_compute_nodes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/mac-compute/nodes/{node_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Admin Mac Compute Node */
+        get: operations["get_admin_mac_compute_node_api_v1_admin_mac_compute_nodes__node_id__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -8498,6 +8549,23 @@ export interface paths {
         };
         /** Get Mac Compute Leaderboard */
         get: operations["get_mac_compute_leaderboard_api_v1_mac_compute_leaderboard_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mac-compute/nodes/{node_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Mac Compute Node */
+        get: operations["get_mac_compute_node_api_v1_mac_compute_nodes__node_id__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -37060,7 +37128,7 @@ export interface components {
         };
         /**
          * MacComputeHeartbeatRequest
-         * @description Periodic liveness/slot heartbeat with optional fresh attestation.
+         * @description Periodic liveness/slot heartbeat with continuity & optional fresh attestation.
          */
         MacComputeHeartbeatRequest: {
             attestation_report?: components["schemas"]["MacComputeAttestationReportWire"] | null;
@@ -37068,6 +37136,13 @@ export interface components {
             available_vm_slots: number;
             /** Challenge */
             challenge?: string | null;
+            /** Consecutive Uptime Seconds */
+            consecutive_uptime_seconds?: number | null;
+            /**
+             * Draining
+             * @default false
+             */
+            draining: boolean;
             /** Max Vm Slots */
             max_vm_slots?: number | null;
             /** Metal Gflops */
@@ -37081,8 +37156,17 @@ export interface components {
              * @default false
              */
             paused: boolean;
+            /**
+             * Unscheduled Restart
+             * @default false
+             */
+            unscheduled_restart: boolean;
+            /** Unscheduled Restarts 7D */
+            unscheduled_restarts_7d?: number | null;
             /** Uptime Seconds 24H */
             uptime_seconds_24h?: number | null;
+            /** Uptime Seconds 7D */
+            uptime_seconds_7d?: number | null;
         };
         /**
          * MacComputeHostCapabilities
@@ -37186,6 +37270,7 @@ export interface components {
             nodes: components["schemas"]["MacComputeNodeRow"][];
             /** Require Strict Mdm */
             require_strict_mdm: boolean;
+            scoring_params?: components["schemas"]["MacComputeScoringParams"];
             /** Shadow Emission Share Bps */
             shadow_emission_share_bps: number;
             /** Total Metal Gflops */
@@ -37194,6 +37279,89 @@ export interface components {
             total_nodes: number;
             /** Total Vm Slots */
             total_vm_slots: number;
+        };
+        /** MacComputeLeaseOutcomePage */
+        MacComputeLeaseOutcomePage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["MacComputeLeaseOutcomeRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /**
+         * MacComputeLeaseOutcomeRequest
+         * @description Idempotent lease execution outcome reported by Ditto's Compute Router.
+         */
+        MacComputeLeaseOutcomeRequest: {
+            /**
+             * Actor
+             * @default compute_router
+             */
+            actor: string;
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            /** Duration Seconds */
+            duration_seconds?: number | null;
+            /** Event Id */
+            event_id: string;
+            /** Lease Id */
+            lease_id: string;
+            /** Node Id */
+            node_id: string;
+            /** Occurred At */
+            occurred_at?: string | null;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "lease_completed" | "lease_failed_start" | "lease_node_lost" | "lease_graceful_drain";
+        };
+        /** MacComputeLeaseOutcomeRow */
+        MacComputeLeaseOutcomeRow: {
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            /** Duration Seconds */
+            duration_seconds?: number | null;
+            /** Event Id */
+            event_id: string;
+            /**
+             * Idempotent Replay
+             * @default false
+             */
+            idempotent_replay: boolean;
+            /** Lease Id */
+            lease_id: string;
+            /** Node Id */
+            node_id: string;
+            node_score_breakdown?: components["schemas"]["MacComputeScoreBreakdown"] | null;
+            /** Node Shadow Score */
+            node_shadow_score?: number | null;
+            /** Node Shadow Weight Bps */
+            node_shadow_weight_bps?: number | null;
+            /**
+             * Occurred At
+             * Format: date-time
+             */
+            occurred_at: string;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "lease_completed" | "lease_failed_start" | "lease_node_lost" | "lease_graceful_drain";
+            /**
+             * Recorded At
+             * Format: date-time
+             */
+            recorded_at: string;
+            /** Recorded By */
+            recorded_by: string;
         };
         /** MacComputeNodePage */
         MacComputeNodePage: {
@@ -37208,7 +37376,7 @@ export interface components {
         };
         /**
          * MacComputeNodeRow
-         * @description Public / admin view of a registered Mac Compute node.
+         * @description Public / admin view of a registered Mac Compute node with IM v2 breakdown.
          */
         MacComputeNodeRow: {
             /** Available Vm Slots */
@@ -37217,6 +37385,11 @@ export interface components {
             blocking_reasons?: string[];
             /** Chip Model */
             chip_model: string;
+            /**
+             * Consecutive Uptime Seconds
+             * @default 0
+             */
+            consecutive_uptime_seconds: number;
             /** Hardware Model */
             hardware_model: string;
             /**
@@ -37228,6 +37401,30 @@ export interface components {
             last_attestation_at?: string | null;
             /** Last Heartbeat At */
             last_heartbeat_at?: string | null;
+            /** Last Network Probe At */
+            last_network_probe_at?: string | null;
+            /** Last Node Lost At */
+            last_node_lost_at?: string | null;
+            /**
+             * Lease Completed Count
+             * @default 0
+             */
+            lease_completed_count: number;
+            /**
+             * Lease Failed Start Count
+             * @default 0
+             */
+            lease_failed_start_count: number;
+            /**
+             * Lease Graceful Drain Count
+             * @default 0
+             */
+            lease_graceful_drain_count: number;
+            /**
+             * Lease Node Lost Count
+             * @default 0
+             */
+            lease_node_lost_count: number;
             /**
              * Live Weight Bps
              * @default 0
@@ -37237,6 +37434,16 @@ export interface components {
             max_vm_slots: number;
             /** Metal Gflops */
             metal_gflops: number;
+            /** Network Download Mbps */
+            network_download_mbps?: number | null;
+            /** Network Jitter Ms */
+            network_jitter_ms?: number | null;
+            /** Network Latency Ewma Ms */
+            network_latency_ewma_ms?: number | null;
+            /** Network Latency P95 Ms */
+            network_latency_p95_ms?: number | null;
+            /** Network Upload Mbps */
+            network_upload_mbps?: number | null;
             /** Node Fingerprint */
             node_fingerprint: string;
             /** Node Id */
@@ -37245,6 +37452,7 @@ export interface components {
             owner_hotkey: string;
             /** Runner Binary Sha256 */
             runner_binary_sha256?: string | null;
+            score_breakdown?: components["schemas"]["MacComputeScoreBreakdown"];
             /**
              * Security Tier
              * @enum {string}
@@ -37274,14 +37482,24 @@ export interface components {
             total_physical_cores: number;
             /** Unified Memory Bytes */
             unified_memory_bytes: number;
+            /**
+             * Unscheduled Restarts 7D
+             * @default 0
+             */
+            unscheduled_restarts_7d: number;
             /** Uptime Seconds 24H */
             uptime_seconds_24h: number;
+            /**
+             * Uptime Seconds 7D
+             * @default 0
+             */
+            uptime_seconds_7d: number;
             /** Verified Probe Passes */
             verified_probe_passes: number;
         };
         /**
          * MacComputeProbeReceiptRequest
-         * @description Record a synthetic liveness/attestation/benchmark probe receipt.
+         * @description Record a verified synthetic liveness/attestation/benchmark/network probe.
          */
         MacComputeProbeReceiptRequest: {
             /**
@@ -37295,6 +37513,10 @@ export interface components {
             details?: {
                 [key: string]: unknown;
             };
+            /** Download Mbps */
+            download_mbps?: number | null;
+            /** Jitter Ms */
+            jitter_ms?: number | null;
             /** Latency Ms */
             latency_ms?: number | null;
             /** Metal Gflops */
@@ -37307,7 +37529,9 @@ export interface components {
              * Probe Type
              * @enum {string}
              */
-            probe_type: "liveness" | "attestation" | "benchmark";
+            probe_type: "liveness" | "attestation" | "benchmark" | "network";
+            /** Upload Mbps */
+            upload_mbps?: number | null;
         };
         /** MacComputeProbeReceiptRow */
         MacComputeProbeReceiptRow: {
@@ -37317,6 +37541,10 @@ export interface components {
             details?: {
                 [key: string]: unknown;
             };
+            /** Download Mbps */
+            download_mbps?: number | null;
+            /** Jitter Ms */
+            jitter_ms?: number | null;
             /** Latency Ms */
             latency_ms?: number | null;
             /** Metal Gflops */
@@ -37329,7 +37557,7 @@ export interface components {
              * Probe Type
              * @enum {string}
              */
-            probe_type: "liveness" | "attestation" | "benchmark";
+            probe_type: "liveness" | "attestation" | "benchmark" | "network";
             /**
              * Receipt Id
              * Format: uuid
@@ -37342,6 +37570,8 @@ export interface components {
             recorded_at: string;
             /** Recorded By */
             recorded_by: string;
+            /** Upload Mbps */
+            upload_mbps?: number | null;
         };
         /**
          * MacComputeRegisterRequest
@@ -37360,6 +37590,315 @@ export interface components {
              * @enum {string}
              */
             source: "ditto_desktop_sidecar" | "standalone_miner";
+        };
+        /**
+         * MacComputeScoreBreakdown
+         * @description Per-component IM v2 score decomposition for node observability.
+         */
+        MacComputeScoreBreakdown: {
+            /**
+             * Capacity Factor
+             * @default 0
+             */
+            capacity_factor: number;
+            /**
+             * Composite Score
+             * @default 0
+             */
+            composite_score: number;
+            /**
+             * Decayed Failed Start Faults
+             * @default 0
+             */
+            decayed_failed_start_faults: number;
+            /**
+             * Decayed Node Lost Faults
+             * @default 0
+             */
+            decayed_node_lost_faults: number;
+            /**
+             * Formula Version
+             * @default v2
+             * @constant
+             */
+            formula_version: "v2";
+            /**
+             * Network Factor
+             * @default 0
+             */
+            network_factor: number;
+            /**
+             * Network Probed
+             * @default false
+             */
+            network_probed: boolean;
+            /**
+             * Policy Eligible
+             * @default false
+             */
+            policy_eligible: boolean;
+            /**
+             * Probe Factor
+             * @default 0
+             */
+            probe_factor: number;
+            /**
+             * Reliability Factor
+             * @default 0
+             */
+            reliability_factor: number;
+            /**
+             * Sybil Factor
+             * @default 1
+             */
+            sybil_factor: number;
+            /**
+             * Uptime 24H Ratio
+             * @default 0
+             */
+            uptime_24h_ratio: number;
+            /**
+             * Uptime 7D Ratio
+             * @default 0
+             */
+            uptime_7d_ratio: number;
+            /**
+             * Uptime Factor
+             * @default 0
+             */
+            uptime_factor: number;
+            /**
+             * Uptime Restart Multiplier
+             * @default 1
+             */
+            uptime_restart_multiplier: number;
+            /**
+             * Uptime Streak Multiplier
+             * @default 0
+             */
+            uptime_streak_multiplier: number;
+        };
+        /**
+         * MacComputeScoringParams
+         * @description Audit-logged, operator-configurable parameters for Mac Compute IM v2.
+         *
+         *     All floats are strictly finite and bounded so operators can tune weights
+         *     via Backroom without redeploys while preserving monotonic anti-gaming caps.
+         */
+        MacComputeScoringParams: {
+            /**
+             * Capacity Gflops Weight
+             * @default 0.45
+             */
+            capacity_gflops_weight: number;
+            /**
+             * Capacity Max Gflops Norm
+             * @default 6
+             */
+            capacity_max_gflops_norm: number;
+            /**
+             * Capacity Max Ram Norm
+             * @default 8
+             */
+            capacity_max_ram_norm: number;
+            /**
+             * Capacity Max Slot Norm
+             * @default 1
+             */
+            capacity_max_slot_norm: number;
+            /**
+             * Capacity Ram Weight
+             * @default 0.3
+             */
+            capacity_ram_weight: number;
+            /**
+             * Capacity Slot Avail Floor
+             * @default 0.5
+             */
+            capacity_slot_avail_floor: number;
+            /**
+             * Capacity Slot Weight
+             * @default 0.25
+             */
+            capacity_slot_weight: number;
+            /**
+             * Hotkey Diminishing Returns Exponent
+             * @default 0.85
+             */
+            hotkey_diminishing_returns_exponent: number;
+            /**
+             * Hotkey Diminishing Returns Start
+             * @default 8
+             */
+            hotkey_diminishing_returns_start: number;
+            /**
+             * Network Download Target Mbps
+             * @default 500
+             */
+            network_download_target_mbps: number;
+            /**
+             * Network Download Weight
+             * @default 0.2
+             */
+            network_download_weight: number;
+            /**
+             * Network Ewma Alpha
+             * @default 0.3
+             */
+            network_ewma_alpha: number;
+            /**
+             * Network Floor
+             * @default 0.2
+             */
+            network_floor: number;
+            /**
+             * Network Jitter Bad Ms
+             * @default 60
+             */
+            network_jitter_bad_ms: number;
+            /**
+             * Network Jitter Good Ms
+             * @default 5
+             */
+            network_jitter_good_ms: number;
+            /**
+             * Network Jitter Weight
+             * @default 0.15
+             */
+            network_jitter_weight: number;
+            /**
+             * Network Latency Bad Ms
+             * @default 250
+             */
+            network_latency_bad_ms: number;
+            /**
+             * Network Latency Good Ms
+             * @default 25
+             */
+            network_latency_good_ms: number;
+            /**
+             * Network Latency Weight
+             * @default 0.35
+             */
+            network_latency_weight: number;
+            /**
+             * Network Unprobed Factor
+             * @default 0.65
+             */
+            network_unprobed_factor: number;
+            /**
+             * Network Upload Target Mbps
+             * @default 500
+             */
+            network_upload_target_mbps: number;
+            /**
+             * Network Upload Weight
+             * @default 0.3
+             */
+            network_upload_weight: number;
+            /**
+             * Probe Floor
+             * @default 0.25
+             */
+            probe_floor: number;
+            /**
+             * Probe Unprobed Base
+             * @default 0.75
+             */
+            probe_unprobed_base: number;
+            /**
+             * Reliability Completion Bonus Cap
+             * @default 0.1
+             */
+            reliability_completion_bonus_cap: number;
+            /**
+             * Reliability Completion Bonus Step
+             * @default 0.005
+             */
+            reliability_completion_bonus_step: number;
+            /**
+             * Reliability Failed Start Halflife Hours
+             * @default 24
+             */
+            reliability_failed_start_halflife_hours: number;
+            /**
+             * Reliability Failed Start Penalty
+             * @default 0.08
+             */
+            reliability_failed_start_penalty: number;
+            /**
+             * Reliability Floor
+             * @default 0.05
+             */
+            reliability_floor: number;
+            /**
+             * Reliability Node Lost Halflife Hours
+             * @default 72
+             */
+            reliability_node_lost_halflife_hours: number;
+            /**
+             * Reliability Node Lost Slash
+             * @default 0.45
+             */
+            reliability_node_lost_slash: number;
+            /**
+             * Tier2 Mdm Bonus
+             * @default 1.05
+             */
+            tier2_mdm_bonus: number;
+            /**
+             * Uptime 24H Weight
+             * @default 0.35
+             */
+            uptime_24h_weight: number;
+            /**
+             * Uptime 7D Weight
+             * @default 0.65
+             */
+            uptime_7d_weight: number;
+            /**
+             * Uptime Floor
+             * @default 0.15
+             */
+            uptime_floor: number;
+            /**
+             * Uptime Restart Floor
+             * @default 0.25
+             */
+            uptime_restart_floor: number;
+            /**
+             * Uptime Restart Penalty Rate
+             * @default 0.12
+             */
+            uptime_restart_penalty_rate: number;
+            /**
+             * Uptime Streak Floor
+             * @default 0.45
+             */
+            uptime_streak_floor: number;
+            /**
+             * Uptime Streak Ramp Hours
+             * @default 72
+             */
+            uptime_streak_ramp_hours: number;
+        };
+        /**
+         * MacComputeSettingsRevisionRow
+         * @description Single audit-logged revision of ``mac_compute_im_settings``.
+         */
+        MacComputeSettingsRevisionRow: {
+            /** Actor */
+            actor: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Reason */
+            reason: string;
+            settings: components["schemas"]["MacComputeSettingsValues"];
+            /** Version */
+            version: number;
         };
         /**
          * MacComputeSettingsUpdate
@@ -37408,6 +37947,7 @@ export interface components {
              * @default false
              */
             require_strict_mdm: boolean;
+            scoring_params?: components["schemas"]["MacComputeScoringParams"];
             /**
              * Shadow Emission Share Bps
              * @default 1000
@@ -37416,11 +37956,13 @@ export interface components {
         };
         /**
          * MacComputeSettingsView
-         * @description Read view of ``mac_compute_im_settings`` singleton.
+         * @description Read view of ``mac_compute_im_settings`` singleton plus audit history.
          */
         MacComputeSettingsView: {
             /** Confirmation Hint */
             confirmation_hint: string;
+            /** History */
+            history?: components["schemas"]["MacComputeSettingsRevisionRow"][];
             /** Live Emissions Active */
             live_emissions_active: boolean;
             settings: components["schemas"]["MacComputeSettingsValues"];
@@ -37473,12 +38015,23 @@ export interface components {
             passed_probe_receipts: number;
             /** Require Strict Mdm */
             require_strict_mdm: boolean;
+            scoring_params?: components["schemas"]["MacComputeScoringParams"];
             /** Settings Version */
             settings_version: number;
             /** Shadow Emission Share Bps */
             shadow_emission_share_bps: number;
             /** Standalone Miner Nodes */
             standalone_miner_nodes: number;
+            /**
+             * Total Lease Node Lost
+             * @default 0
+             */
+            total_lease_node_lost: number;
+            /**
+             * Total Lease Outcomes
+             * @default 0
+             */
+            total_lease_outcomes: number;
             /** Total Live Weight Bps */
             total_live_weight_bps: number;
             /** Total Metal Gflops */
@@ -67664,6 +68217,77 @@ export interface operations {
             };
         };
     };
+    post_admin_mac_compute_lease_outcome_api_v1_admin_mac_compute_lease_outcome_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MacComputeLeaseOutcomeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeLeaseOutcomeRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_admin_mac_compute_lease_outcomes_api_v1_admin_mac_compute_lease_outcomes_get: {
+        parameters: {
+            query?: {
+                node_id?: string | null;
+                outcome?: ("lease_completed" | "lease_failed_start" | "lease_node_lost" | "lease_graceful_drain") | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeLeaseOutcomePage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_admin_mac_compute_nodes_api_v1_admin_mac_compute_nodes_get: {
         parameters: {
             query?: {
@@ -67689,6 +68313,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MacComputeNodePage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_mac_compute_node_api_v1_admin_mac_compute_nodes__node_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                node_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeNodeRow"];
                 };
             };
             /** @description Validation Error */
@@ -67739,7 +68396,9 @@ export interface operations {
     };
     get_admin_mac_compute_settings_api_v1_admin_mac_compute_settings_get: {
         parameters: {
-            query?: never;
+            query?: {
+                history_limit?: number;
+            };
             header?: {
                 authorization?: string | null;
             };
@@ -77215,6 +77874,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MacComputeLeaderboardResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_mac_compute_node_api_v1_mac_compute_nodes__node_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                node_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeNodeRow"];
                 };
             };
             /** @description Validation Error */
