@@ -172,19 +172,17 @@ func generateRound(ctx context.Context, sb genrun.Sandbox, cache *buildCache, w 
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	sem := make(chan struct{}, columnConcurrency(len(prepared)))
 	var wg sync.WaitGroup
 	for i, item := range prepared {
 		wg.Add(1)
 		go func(idx int, item preparedCol) {
 			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-runCtx.Done():
-				errs[idx] = runCtx.Err()
+			releaseSlot, err := cache.acquireRunSlot(runCtx)
+			if err != nil {
+				errs[idx] = err
 				return
 			}
+			defer releaseSlot()
 			b, release, err := cache.acquire(runCtx, item.raw)
 			if err != nil {
 				errs[idx] = fmt.Errorf("column %s: %w", item.col.ColumnID, err)

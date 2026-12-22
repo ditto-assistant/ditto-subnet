@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -289,5 +290,98 @@ func TestServeRunsSlicesConcurrentlyWhileRoundBlocks(t *testing.T) {
 	close(releaseRound)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Default serve runs 2 dedicated dueling-slice workers concurrently so two
+// slice builds overlap network-bound realization I/O instead of serializing
+// behind a single in-flight slice request.
+func TestServeDefaultRunsTwoSliceWorkersConcurrently(t *testing.T) {
+	t.Setenv(tokenEnv, "test-token")
+	twoInFlight := make(chan struct{})
+	releaseSlices := make(chan struct{})
+	var mu sync.Mutex
+	inFlight := 0
+	maxInFlight := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == duelingWorkPath && r.URL.Query().Get("work_kind") == "slice" {
+			mu.Lock()
+			inFlight++
+			if inFlight > maxInFlight {
+				maxInFlight = inFlight
+			}
+			firstTwo := inFlight == 2
+			mu.Unlock()
+			if firstTwo {
+				select {
+				case <-twoInFlight:
+				default:
+					close(twoInFlight)
+				}
+			}
+			select {
+			case <-releaseSlices:
+			case <-r.Context().Done():
+			}
+			mu.Lock()
+			inFlight--
+			mu.Unlock()
+		}
+		fmt.Fprint(w, `{"work":null}`)
+	}))
+	defer srv.Close()
+	drain, stopDrain := context.WithCancel(context.Background())
+	defer stopDrain()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- serveWithDrain(ctx, drain, []string{
+			"-platform", srv.URL, "-insecure-platform",
+			"-slice-interval", "10ms", "-interval", "10ms",
+		})
+	}()
+	select {
+	case <-twoInFlight:
+	case <-time.After(2 * time.Second):
+		stopDrain()
+		close(releaseSlices)
+		t.Fatalf("expected 2 concurrent slice workers by default, max in-flight=%d", maxInFlight)
+	}
+	stopDrain()
+	close(releaseSlices)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBuildCacheAcquireRunSlotEnforcesSharedCeiling(t *testing.T) {
+	cache := newBuildCache(genrun.Local{}, 4)
+	defer cache.Close()
+	capSlots := cap(cache.runSem)
+	if capSlots < 1 || capSlots > maxColumnWorkers {
+		t.Fatalf("runSem cap = %d, want 1..%d", capSlots, maxColumnWorkers)
+	}
+	releases := make([]func(), 0, capSlots)
+	for i := 0; i < capSlots; i++ {
+		rel, err := cache.acquireRunSlot(context.Background())
+		if err != nil {
+			t.Fatalf("acquire slot %d: %v", i, err)
+		}
+		releases = append(releases, rel)
+	}
+	shortCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := cache.acquireRunSlot(shortCtx); err == nil {
+		t.Fatal("expected acquireRunSlot to block once host-wide semaphore is full")
+	}
+	releases[0]()
+	rel, err := cache.acquireRunSlot(context.Background())
+	if err != nil {
+		t.Fatalf("acquire after release: %v", err)
+	}
+	rel()
+	for _, r := range releases[1:] {
+		r()
 	}
 }

@@ -103,6 +103,7 @@ type inflightBuild struct {
 type buildCache struct {
 	sb       genrun.Sandbox
 	max      int
+	runSem   chan struct{}
 	mu       sync.Mutex
 	closed   bool
 	byID     map[string]*cacheEntry
@@ -117,8 +118,25 @@ func newBuildCache(sb genrun.Sandbox, max int) *buildCache {
 	return &buildCache{
 		sb:       sb,
 		max:      max,
+		runSem:   make(chan struct{}, columnConcurrency(maxColumnWorkers)),
 		byID:     map[string]*cacheEntry{},
 		inflight: map[string]*inflightBuild{},
+	}
+}
+
+// acquireRunSlot bounds host-wide concurrent sandbox builds and generations
+// across overlapping dueling slice workers, batteries, and rounds so multiple
+// slice workers can overlap network-bound realization I/O without multiplying
+// concurrent Docker containers or host CPU/memory pressure.
+func (c *buildCache) acquireRunSlot(ctx context.Context) (func(), error) {
+	if c == nil || c.runSem == nil {
+		return func() {}, nil
+	}
+	select {
+	case c.runSem <- struct{}{}:
+		return func() { <-c.runSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 

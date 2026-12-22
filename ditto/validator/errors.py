@@ -166,13 +166,27 @@ class PlatformRetryLaterError(PlatformError):
 
     Raised only for a 503 that carries a delta-seconds ``Retry-After`` (for
     example while Platform prepares a bench v16+ seed's dueling slice).
-    ``retry_after_seconds`` is already bounded by the client; a 503 without a
-    usable ``Retry-After`` stays a plain :class:`PlatformError`.
+    ``retry_after_seconds`` is already bounded by the client, while
+    ``raw_retry_after_seconds`` preserves Platform's unclamped delta so the
+    worker can distinguish short transient preparation waits (e.g. 15s) from
+    long operator-review refusals (e.g. 300s). A 503 without a usable
+    ``Retry-After`` stays a plain :class:`PlatformError`.
     """
 
-    def __init__(self, message: str, *, retry_after_seconds: float) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_seconds: float,
+        raw_retry_after_seconds: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.retry_after_seconds = retry_after_seconds
+        self.raw_retry_after_seconds = (
+            retry_after_seconds
+            if raw_retry_after_seconds is None
+            else raw_retry_after_seconds
+        )
 
 
 class WeightReceiptConflictError(PlatformError):

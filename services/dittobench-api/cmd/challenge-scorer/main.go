@@ -545,7 +545,7 @@ func serveWithDrain(ctx, drain context.Context, args []string) error {
 	platform := fs.String("platform", "", "Platform base URL (required)")
 	interval := fs.Duration("interval", 30*time.Second, "idle poll interval")
 	sliceInterval := fs.Duration("slice-interval", 5*time.Second, "idle poll interval for dedicated dueling-slice workers")
-	sliceWorkers := fs.Int("slice-workers", 1, "dedicated concurrent dueling-slice workers (0 disables dedicated slice lane)")
+	sliceWorkers := fs.Int("slice-workers", 2, "dedicated concurrent dueling-slice workers (0 disables dedicated slice lane)")
 	once := fs.Bool("once", false, "process at most one work item of each kind and exit")
 	unsandboxed := fs.Bool("unsafe-local-sandbox", false, "build and run generators on the host with no isolation (local stacks only)")
 	scorerID := fs.String("scorer-id", defaultScorerID(), "name this scorer advertises to Platform (default: hostname)")

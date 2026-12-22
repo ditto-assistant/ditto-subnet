@@ -302,19 +302,17 @@ func runBattery(ctx context.Context, cache *buildCache, w *duelingWork) (battery
 	errs := make([]error, len(w.Candidates))
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	sem := make(chan struct{}, columnConcurrency(len(w.Candidates)))
 	var wg sync.WaitGroup
 	for i, c := range w.Candidates {
 		wg.Add(1)
 		go func(idx int, c duelingCandidate) {
 			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-runCtx.Done():
-				errs[idx] = runCtx.Err()
+			releaseSlot, err := cache.acquireRunSlot(runCtx)
+			if err != nil {
+				errs[idx] = err
 				return
 			}
+			defer releaseSlot()
 			res, err := batteryCandidate(runCtx, cache, w, window, c)
 			if err != nil {
 				errs[idx] = err
@@ -508,19 +506,17 @@ func buildSlice(ctx context.Context, cache *buildCache, spec sliceSpec) ([]slice
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	sem := make(chan struct{}, columnConcurrency(n))
 	var wg sync.WaitGroup
 	for i, pin := range spec.Columns {
 		wg.Add(1)
 		go func(idx int, pin duelingSliceColumn) {
 			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-runCtx.Done():
-				errs[idx] = runCtx.Err()
+			releaseSlot, err := cache.acquireRunSlot(runCtx)
+			if err != nil {
+				errs[idx] = err
 				return
 			}
+			defer releaseSlot()
 			res := sliceColumnResult{ColumnID: pin.ColumnID}
 			col := sliceDatasetColumn(pin)
 			failure, err := generateColumn(runCtx, cache, pin.duelingSource, &col)

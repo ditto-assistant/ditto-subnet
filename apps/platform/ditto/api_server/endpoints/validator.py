@@ -183,6 +183,7 @@ from ditto.api_server.dueling_seasons import (
     DuelingSliceUnavailable,
     agent_owner_key,
     dueling_score_evidence,
+    ensure_dueling_slice_queued,
     resolve_dueling_slice,
 )
 from ditto.api_server.efficiency import (
@@ -350,6 +351,7 @@ from ditto.db.queries.copy_hold_reference import (
 )
 from ditto.db.queries.copy_hold_reference import derive_reference_public_release
 from ditto.db.queries.desired_era_backlog import desired_era_work_outstanding
+from ditto.db.queries.dueling_season_window import DeferredDuelingSlice
 from ditto.db.queries.harness_memory import record_harness_memory
 from ditto.db.queries.heartbeats import (
     HeartbeatProgressRegressionError,
@@ -1237,6 +1239,7 @@ async def _issue_source_backfill_ticket(
     ),
     resume_only: bool = False,
     ticket_ttl: timedelta = DEFAULT_SCORING_TICKET_TTL,
+    deferred_dueling_slices: list[DeferredDuelingSlice] | None = None,
 ) -> ValidatorTicket | None:
     """Use otherwise-idle capacity after the desired era has nothing to give.
 
@@ -1332,6 +1335,7 @@ async def _issue_source_backfill_ticket(
             similarity_concurrent_submission_limit=(
                 similarity_concurrent_submission_limit
             ),
+            deferred_dueling_slices=deferred_dueling_slices,
         )
     if resume_only:
         return None
@@ -1443,6 +1447,7 @@ async def _issue_source_backfill_ticket(
         owner_concurrent_submission_limit=owner_concurrent_submission_limit,
         similarity_policy=similarity_policy,
         similarity_concurrent_submission_limit=(similarity_concurrent_submission_limit),
+        deferred_dueling_slices=deferred_dueling_slices,
     )
 
 
@@ -1464,6 +1469,7 @@ async def _issue_prev_gen_carryover_ticket(
         SIMILARITY_CONCURRENT_SUBMISSION_LIMIT_DEFAULT
     ),
     ticket_ttl: timedelta = DEFAULT_SCORING_TICKET_TTL,
+    deferred_dueling_slices: list[DeferredDuelingSlice] | None = None,
 ) -> ValidatorTicket | None:
     """Lease an adopted previous-generation submission in the new era.
 
@@ -1523,6 +1529,7 @@ async def _issue_prev_gen_carryover_ticket(
         owner_concurrent_submission_limit=owner_concurrent_submission_limit,
         similarity_policy=similarity_policy,
         similarity_concurrent_submission_limit=(similarity_concurrent_submission_limit),
+        deferred_dueling_slices=deferred_dueling_slices,
     )
 
 
@@ -3592,6 +3599,7 @@ async def request_job(
     fence = DISPATCH_FENCE.attempt(
         payload.validator_hotkey, payload.slot_id or "slot-0"
     )
+    deferred_dueling_slices: list[DeferredDuelingSlice] = []
     async with fence, session.begin():
         # The allocator has several independently-correct lanes whose row-lock
         # orders are not interchangeable (ordinary tickets, rollout members,
@@ -4063,6 +4071,7 @@ async def request_job(
                     artifact_mode=artifact_mode,
                     validator_running_benchmark=slot_running_benchmark,
                     slot_id=slot_id,
+                    deferred_dueling_slices=deferred_dueling_slices,
                 )
             fresh_lane_due = (
                 ticket is None
@@ -4102,6 +4111,7 @@ async def request_job(
                         queue_policy.similarity_budget.concurrent_submission_limit
                     ),
                     ticket_ttl=ticket_ttl,
+                    deferred_dueling_slices=deferred_dueling_slices,
                 )
                 if relaxed_carryover_due
                 else None
@@ -4130,6 +4140,7 @@ async def request_job(
                         similarity_concurrent_submission_limit=(
                             queue_policy.similarity_budget.concurrent_submission_limit
                         ),
+                        deferred_dueling_slices=deferred_dueling_slices,
                     )
                     if fresh_lane_due
                     else None
@@ -4157,6 +4168,7 @@ async def request_job(
                     similarity_concurrent_submission_limit=(
                         queue_policy.similarity_budget.concurrent_submission_limit
                     ),
+                    deferred_dueling_slices=deferred_dueling_slices,
                 )
             if ticket is None and not fresh_lane_due and not relaxed_carryover_due:
                 ticket = await _issue_prev_gen_carryover_ticket(
@@ -4180,6 +4192,7 @@ async def request_job(
                         queue_policy.similarity_budget.concurrent_submission_limit
                     ),
                     ticket_ttl=ticket_ttl,
+                    deferred_dueling_slices=deferred_dueling_slices,
                 )
         else:
             ticket = None
@@ -4306,6 +4319,7 @@ async def request_job(
                         ttl=ticket_ttl,
                         validator_running_benchmark=slot_running_benchmark,
                         slot_id=slot_id,
+                        deferred_dueling_slices=deferred_dueling_slices,
                     )
                 deferred_rotation_503: HTTPException | None = None
                 if (
@@ -4519,6 +4533,7 @@ async def request_job(
                             queue_policy.similarity_budget.concurrent_submission_limit
                         ),
                         only_ready_dueling_slices=deferred_rotation_503 is not None,
+                        deferred_dueling_slices=deferred_dueling_slices,
                     )
                 )
                 if ticket is None and deferred_rotation_503 is not None:
@@ -4578,6 +4593,7 @@ async def request_job(
                         queue_policy.similarity_budget.concurrent_submission_limit
                     ),
                     ticket_ttl=ticket_ttl,
+                    deferred_dueling_slices=deferred_dueling_slices,
                 )
             if ticket is None and rollout is not None:
                 # Every issuing lane an open rollout offers has been walked and
@@ -4832,6 +4848,26 @@ async def request_job(
             inference_config=request.app.state.config.inference_proxy,
         )
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
+    if deferred_dueling_slices:
+        sessions = getattr(request.app.state, "session_maker", None)
+        if sessions is not None:
+            for deferred_slice in dict.fromkeys(deferred_dueling_slices):
+                try:
+                    await ensure_dueling_slice_queued(
+                        sessions,
+                        bench_version=deferred_slice.bench_version,
+                        run_seed=deferred_slice.run_seed,
+                        now=now,
+                        priority=deferred_slice.priority,
+                    )
+                except Exception:
+                    logger.warning(
+                        "failed to enqueue/promote deferred dueling slice "
+                        "bench_version=%d run_seed=%d",
+                        deferred_slice.bench_version,
+                        deferred_slice.run_seed,
+                        exc_info=True,
+                    )
     response.headers["Cache-Control"] = "no-store"
     logger.info(
         "issued job agent=%s validator=%s deadline=%s",

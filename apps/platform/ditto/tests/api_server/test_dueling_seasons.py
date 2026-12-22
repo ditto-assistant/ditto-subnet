@@ -4570,6 +4570,163 @@ class TestDuelingWorkKindFilterAndSlicePrewarm:
             queued_capped = await prewarm_dueling_slices(session, now=now)
         assert queued_capped == 0
 
+    async def test_prewarm_skips_already_leased_pairs_and_ensure_queues_and_promotes(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        from ditto.api_models.agent_status import AgentStatus
+        from ditto.api_models.screener import SCREENING_POLICY_VERSION
+        from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+        from ditto.api_server.dueling_seasons import (
+            ensure_dueling_slice_queued,
+            prewarm_dueling_slices,
+        )
+        from ditto.api_server.onchain_seed import derive_validator_seed
+        from ditto.db.models import Agent, BenchmarkDataset, ValidatorTicket
+        from ditto.tests.api_server.endpoints.test_validator import (
+            _ACCEPTING_CAPACITY,
+            _KEYPAIRS,
+            _V7_STACK,
+            _seed_validator_heartbeat,
+        )
+        from ditto.tests.api_server.endpoints.test_validator_dueling_fast_fail import (
+            _v16_capabilities,
+        )
+
+        now = datetime.now(UTC)
+        season_id = uuid4()
+        agent_id = uuid4()
+        caps = _v16_capabilities(now=now)
+        for kp in _KEYPAIRS[:2]:
+            await _seed_validator_heartbeat(
+                session_maker,
+                keypair=kp,
+                protocol_version=30,
+                capabilities=caps,
+                stack=_V7_STACK,
+                benchmark_capacity=_ACCEPTING_CAPACITY,
+            )
+        leased_hotkey = _KEYPAIRS[0].ss58_address
+        free_hotkey = _KEYPAIRS[1].ss58_address
+        async with session_maker() as session, session.begin():
+            session.add(
+                DuelingSeason(
+                    id=season_id,
+                    bench_version=16,
+                    season_index=41,
+                    shadow=False,
+                    status="open",
+                    commitment="a" * 64,
+                    secret=b"\x01" * 32,
+                    anchor_block=200,
+                    anchor_block_hash=_BLOCK,
+                    season_seed="b" * 64,
+                    columns=[{"column_id": "c0"}],
+                    committed_at=now,
+                    opened_at=now,
+                    rounds_per_season=1,
+                    closes_at_round=42,
+                    settings_revision=1,
+                    commitment_publication="disabled",
+                )
+            )
+            session.add(
+                Agent(
+                    agent_id=agent_id,
+                    miner_hotkey=_MINER_KEY,
+                    name="prewarm-partial-lease",
+                    sha256="c" * 64,
+                    status=AgentStatus.EVALUATING,
+                    created_at=now - timedelta(minutes=5),
+                    screening_policy_version=SCREENING_POLICY_VERSION,
+                    screened_image_sha256="1" * 64,
+                    screened_image_size_bytes=1024,
+                    screened_image_id="sha256:" + "1" * 64,
+                    screened_image_ref="registry.example/ditto:v16",
+                    screened_image_upload_id=uuid4(),
+                    screened_image_verified_at=now - timedelta(minutes=4),
+                    dataset_seed=42,
+                    dataset_sha256="2" * 64,
+                    dataset_run_size="full",
+                    dataset_seed_block=1000,
+                    dataset_seed_block_hash=_BLOCK,
+                )
+            )
+            await session.flush()
+            session.add(
+                BenchmarkDataset(
+                    agent_id=agent_id,
+                    bench_version=16,
+                    seed=42,
+                    sha256="2" * 64,
+                    run_size="full",
+                    seed_block=1000,
+                    seed_block_hash=_BLOCK,
+                )
+            )
+            session.add(
+                ValidatorTicket(
+                    agent_id=agent_id,
+                    validator_hotkey=leased_hotkey,
+                    slot_id="slot-0",
+                    status=TicketStatus.ISSUED,
+                    purpose=TicketPurpose.CANONICAL_QUORUM,
+                    purpose_revision=1,
+                    issued_at=now - timedelta(minutes=2),
+                    deadline=now + timedelta(hours=2),
+                    bench_version=16,
+                    attempt_count=1,
+                )
+            )
+
+        # Prewarm queues only the free validator's seed, skipping the leased pair.
+        async with session_maker() as session, session.begin():
+            queued = await prewarm_dueling_slices(session, now=now)
+        assert queued == 1
+        free_seed = derive_validator_seed(_BLOCK, agent_id, free_hotkey)
+        async with session_maker() as session:
+            rows = list(
+                await session.scalars(
+                    select(DuelingSlicePreparation).where(
+                        DuelingSlicePreparation.season_id == season_id
+                    )
+                )
+            )
+        assert len(rows) == 1
+        assert int(rows[0].run_seed) == free_seed
+        assert rows[0].requested_by == "prewarm"
+
+        # ensure_dueling_slice_queued promotes the pending prewarm row to lease,
+        # and queues an unreserved seed directly at lease_priority.
+        promoted_status = await ensure_dueling_slice_queued(
+            session_maker, bench_version=16, run_seed=free_seed, now=now
+        )
+        assert promoted_status == "promoted"
+        new_seed = 777_888_999
+        queued_status = await ensure_dueling_slice_queued(
+            session_maker,
+            bench_version=16,
+            run_seed=new_seed,
+            now=now,
+            priority=True,
+        )
+        assert queued_status == "queued"
+        async with session_maker() as session:
+            promoted_row = await session.scalar(
+                select(DuelingSlicePreparation).where(
+                    DuelingSlicePreparation.season_id == season_id,
+                    DuelingSlicePreparation.run_seed == free_seed,
+                )
+            )
+            queued_row = await session.scalar(
+                select(DuelingSlicePreparation).where(
+                    DuelingSlicePreparation.season_id == season_id,
+                    DuelingSlicePreparation.run_seed == new_seed,
+                )
+            )
+        assert promoted_row is not None and promoted_row.requested_by == "lease"
+        assert queued_row is not None and queued_row.requested_by == "lease_priority"
+
     async def test_closed_season_pending_slices_are_pruned_and_never_leased(
         self,
         session_maker: async_sessionmaker[AsyncSession],

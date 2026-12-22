@@ -419,12 +419,8 @@ def _decline_reason(resp: httpx.Response) -> str | None:
     return raw if _DECLINE_REASON_PATTERN.fullmatch(raw) else None
 
 
-def _job_retry_after_seconds(response: httpx.Response) -> float | None:
-    """A 503's delta-seconds ``Retry-After``, clamped; ``None`` if unusable.
-
-    HTTP-date values and anything non-numeric, negative, or non-finite are
-    ignored so the caller keeps treating the refusal as a plain failure.
-    """
+def _raw_job_retry_after_seconds(response: httpx.Response) -> float | None:
+    """Parse a 503's unclamped delta-seconds ``Retry-After``, or ``None``."""
     raw = response.headers.get("Retry-After", "").strip()
     if not raw:
         return None
@@ -434,7 +430,23 @@ def _job_retry_after_seconds(response: httpx.Response) -> float | None:
         return None
     if not math.isfinite(seconds) or seconds < 0:
         return None
+    return seconds
+
+
+def _clamp_job_retry_after_seconds(seconds: float) -> float:
     return min(max(seconds, JOB_RETRY_AFTER_MIN_SECONDS), JOB_RETRY_AFTER_MAX_SECONDS)
+
+
+def _job_retry_after_seconds(response: httpx.Response) -> float | None:
+    """A 503's delta-seconds ``Retry-After``, clamped; ``None`` if unusable.
+
+    HTTP-date values and anything non-numeric, negative, or non-finite are
+    ignored so the caller keeps treating the refusal as a plain failure.
+    """
+    seconds = _raw_job_retry_after_seconds(response)
+    if seconds is None:
+        return None
+    return _clamp_job_retry_after_seconds(seconds)
 
 
 def _is_transient_platform_status(status_code: int) -> bool:
@@ -590,12 +602,14 @@ class PlatformClient:
             # Platform is preparing something this claim needs (a v16+ dueling
             # slice) and said when to ask again. Typed so the slot waits and
             # re-polls instead of isolating itself for the rest of the sweep.
-            retry_after = _job_retry_after_seconds(resp)
-            if retry_after is not None:
+            raw_retry_after = _raw_job_retry_after_seconds(resp)
+            if raw_retry_after is not None:
+                retry_after = _clamp_job_retry_after_seconds(raw_retry_after)
                 raise PlatformRetryLaterError(
                     f"job request deferred (503, retry after {retry_after:g}s): "
                     f"{resp.text[:200]}",
                     retry_after_seconds=retry_after,
+                    raw_retry_after_seconds=raw_retry_after,
                 )
         if resp.status_code != 200:
             raise PlatformError(
@@ -2154,12 +2168,14 @@ class PlatformClient:
         if resp.status_code == 503:
             # Same deferral as ``request_job``: a v16+ confirmation lease also
             # waits on the season's dueling slice for its seed.
-            retry_after = _job_retry_after_seconds(resp)
-            if retry_after is not None:
+            raw_retry_after = _raw_job_retry_after_seconds(resp)
+            if raw_retry_after is not None:
+                retry_after = _clamp_job_retry_after_seconds(raw_retry_after)
                 raise PlatformRetryLaterError(
                     f"top-5 confirmation job deferred (503, retry after "
                     f"{retry_after:g}s): {resp.text[:200]}",
                     retry_after_seconds=retry_after,
+                    raw_retry_after_seconds=raw_retry_after,
                 )
         if resp.status_code != 200:
             raise PlatformError(
