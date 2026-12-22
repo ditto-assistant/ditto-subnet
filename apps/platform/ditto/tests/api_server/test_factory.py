@@ -70,6 +70,38 @@ class TestCreateApiServer:
             PublicCacheMiddleware
         )
 
+    def test_expensive_write_rate_limit_alone_installs_middleware(self):
+        app = create_api_server(
+            make_api_server_config(expensive_write_rate_limit_per_minute=10)
+        )
+        classes = [m.cls for m in app.user_middleware]
+        index = classes.index(PublicRateLimitMiddleware)
+        assert index > classes.index(PublicCacheMiddleware)
+        options = app.user_middleware[index].kwargs
+        assert options["per_minute"] == 0
+        assert options["write_per_minute"] == 10
+
+    async def test_public_rate_limit_passes_admin_bearer_bypass(self):
+        token = "test-admin-token-for-factory-bypass-32-chars"
+        app = create_api_server(
+            make_api_server_config(
+                public_rate_limit_per_minute=1,
+                expensive_write_rate_limit_per_minute=1,
+                admin_api_token=token,
+            )
+        )
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+            headers = {"Authorization": f"Bearer {token}"}
+            for _ in range(3):
+                assert (
+                    await c.post("/api/v1/upload/check", json={}, headers=headers)
+                ).status_code != 429
+            await c.post("/api/v1/upload/check", json={})
+            refused = await c.post("/api/v1/upload/check", json={})
+        assert refused.status_code == 429
+        assert refused.json()["error_code"] == ERROR_CODE_RATE_LIMITED
+
     def test_public_read_admission_is_on_by_default_inside_both_guards(self):
         """SN-531: anonymous reads are gated by default. Cache hits and reads the
         per-client limit refuses must never take a slot, so the gate is inner to

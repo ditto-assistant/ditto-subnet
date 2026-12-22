@@ -83,6 +83,17 @@ def test_custom_cap_is_applied_to_every_proxy() -> None:
     assert "32MiB" not in rendered
 
 
+def test_expensive_write_rate_limit_keeps_upload_admission_on_python() -> None:
+    rendered = _render(
+        platform_inference_relay_ports=[9001, 9002],
+        platform_upload_admission_relay_enabled=True,
+        platform_public_rate_limit_per_minute=0,
+        platform_expensive_write_rate_limit_per_minute=30,
+    )
+    assert "@goUploadAdmission" not in rendered
+    assert rendered.count("request_body {") == 2
+
+
 @pytest.fixture
 def upstream():
     received = []

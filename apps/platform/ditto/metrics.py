@@ -152,11 +152,12 @@ INFERENCE_COST_CEILING_WOULD_DECLINE = Counter(
     ("lane",),
 )
 
-# Fires on every 429 from the opt-in per-client-IP limit on unauthenticated
-# routes (``DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE``). ``route`` is the limited
-# router -- ``upload``, ``retrieval``, ``public``, or ``cla`` -- a closed set.
-# The client address stays off the label so a flood cannot inflate cardinality. A steady
-# non-zero rate on ``upload`` is worth a look: miners share that path.
+# Fires on every 429 from the per-client-IP rate limit on unauthenticated /
+# wallet-signed routes (``DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE`` and
+# ``DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE``). ``route`` is the closed
+# router label set from ``middleware/public_rate_limit.py``. The client address
+# stays off the label so a flood cannot inflate cardinality. A steady non-zero
+# rate on ``upload`` is worth a look: miners share that path.
 PUBLIC_RATE_LIMITED = Counter(
     "ditto_public_rate_limited_total",
     "Unauthenticated requests refused by the per-client-IP rate limit, by router.",

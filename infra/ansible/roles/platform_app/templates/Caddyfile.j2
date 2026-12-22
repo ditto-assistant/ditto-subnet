@@ -69,7 +69,7 @@
     # skipped for fail_duration rather than 502'ing the caller. Caddy only
     # retries a different upstream on a DIAL failure -- never once bytes have
     # gone downstream -- so streaming completions are never replayed.
-{% if platform_upload_admission_relay_enabled | bool and platform_public_rate_limit_per_minute | int == 0 %}
+{% if platform_upload_admission_relay_enabled | bool and platform_public_rate_limit_per_minute | int == 0 and platform_expensive_write_rate_limit_per_minute | default(0) | int == 0 %}
     @goUploadAdmission path /api/v1/upload/eval-pricing /api/v1/upload/check
     handle @goUploadAdmission {
         request_body {
