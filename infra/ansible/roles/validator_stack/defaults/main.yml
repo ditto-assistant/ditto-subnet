@@ -35,10 +35,10 @@ validator_stack_subtensor_rpc_secret: platform-subtensor-archive-rpc-api-key
 validator_stack_disk_percent_ceiling: 90
 validator_stack_memory_percent_ceiling: 90
 validator_stack_cpu_percent_ceiling: 0
-# Scorer control-plane auth posture (shadow | enforce). This role always renders
-# a per-host broker token, so enforce is safe here once the shadow
-# would-reject logs are quiet; shadow keeps today's behavior.
-validator_stack_control_auth_mode: shadow
+# Scorer control-plane auth posture (shadow | enforce). This role always
+# generates a 64-hex-char (32-byte random) host-local broker-control-token, so
+# managed validators enforce bearer auth with no loopback bypass.
+validator_stack_control_auth_mode: enforce
 # Cathedral eval attestation verifier mode (off | shadow | enforce). Shadow
 # verifies bundles locally and reports verdicts in protocol-38 heartbeats
 # without affecting weight folding; enforce gates folding before cutover.

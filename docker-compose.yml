@@ -222,13 +222,20 @@ services:
       DITTOBENCH_CODING_RUNTIME_IMAGE_REPOSITORY: ${DITTOBENCH_CODING_RUNTIME_IMAGE_REPOSITORY:-}
       # Authorizes the validator's control-plane calls (everything but
       # /health). Same anchor as VALIDATOR_DITTOBENCH_CONTROL_TOKEN on the
-      # validator.
+      # validator. Under enforce, must be a per-host secret >= 32 bytes.
       DITTOBENCH_BROKER_CONTROL_TOKEN: *broker-control-token
+      # Optional retiring control token (>= 32 bytes) accepted alongside the
+      # primary token during zero-downtime secret rotation.
+      DITTOBENCH_CONTROL_TOKEN_PREVIOUS: ${DITTOBENCH_CONTROL_TOKEN_PREVIOUS:-}
+      # Optional bind IP (empty binds all interfaces inside sandbox-docker's
+      # private network namespace; host-systemd deployments use 127.0.0.1).
+      DITTOBENCH_BIND_ADDR: ${DITTOBENCH_BIND_ADDR:-}
       # Control-plane auth posture: `shadow` (default) logs what enforcement
-      # would reject and serves the call; `enforce` returns 401 instead. Under
-      # enforce the published default token above counts as unset, so set a
-      # per-host DITTOBENCH_BROKER_CONTROL_TOKEN first or the scorer refuses to
-      # start.
+      # would reject and serves the call; `enforce` returns 401 instead (with
+      # no loopback bypass on either control or inference-broker routes). Under
+      # enforce the published default token and tokens < 32 bytes count as
+      # unset, so set a per-host DITTOBENCH_BROKER_CONTROL_TOKEN (>= 32 bytes)
+      # first or the scorer refuses to start.
       DITTOBENCH_CONTROL_AUTH_MODE: ${DITTOBENCH_CONTROL_AUTH_MODE:-shadow}
       # The broker refuses an activation whose proxy_url does not byte-match
       # this value, and treats an unset/malformed value as "refuse everything"

@@ -50,8 +50,9 @@ dittobench_relay_port: 11435
 dittobench_relay_enabled: "{{ not (validator_platform_inference_enforced | default(false) | bool) }}"
 dittobench_openrouter_secret: validator-openrouter-key
 
-# The port the worker reaches over localhost. The VM firewall exposes only
-# IAP-SSH (22), so this port is never reachable off-box; binding is incidental.
+# The address and port the worker reaches over localhost. Bind strictly to
+# loopback so the control plane is never exposed on non-loopback interfaces.
+dittobench_bind_addr: "127.0.0.1"
 dittobench_port: 8080
 dittobench_max_concurrent_runs: "{{ validator_benchmark_capacity | default(1) }}"
 dittobench_ticket_inference_enforced: "{{ validator_platform_inference_enforced | default(false) }}"
