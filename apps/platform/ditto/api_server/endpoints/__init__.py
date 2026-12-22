@@ -134,6 +134,9 @@ from ditto.api_server.endpoints.admin_quarantine import (
 from ditto.api_server.endpoints.admin_queue_policy_settings import (
     router as admin_queue_policy_settings_router,
 )
+from ditto.api_server.endpoints.admin_quorum_integrity import (
+    router as admin_quorum_integrity_router,
+)
 from ditto.api_server.endpoints.admin_registration_freshness import (
     router as admin_registration_freshness_router,
 )
@@ -349,6 +352,7 @@ __all__ = [
     "admin_transform_audit_router",
     "admin_owner_router",
     "admin_quarantine_router",
+    "admin_quorum_integrity_router",
     "admin_retirement_router",
     "admin_scoring_readiness_router",
     "admin_screener_review_settings_router",

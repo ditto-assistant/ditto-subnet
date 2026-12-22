@@ -4461,6 +4461,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/quorum-integrity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Quorum Integrity
+         * @description Inspect within-quorum spread, tight-pair agreement, and transcript coverage.
+         */
+        get: operations["get_quorum_integrity_api_v1_admin_quorum_integrity_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/readmissions": {
         parameters: {
             query?: never;
@@ -12453,14 +12473,14 @@ export interface paths {
          *     graded per-case inputs whose digest the validator declared under
          *     ``details["transcript_sha256"]`` and bound into its score signature. The
          *     platform accepts the bytes only when their SHA-256 equals that declared
-         *     digest, then stores them content-addressed in authoritative storage.
-         *     The anonymous public mirror is a separate audited setting and, when
-         *     enabled, runs at quorum or on a later upload after quorum. Because the
-         *     binding is *content* equality against an already-signed digest, a
-         *     caller spoofing another validator's hotkey can only ever upload the exact
-         *     bytes that validator attested — so the header + permit check is sufficient
-         *     auth here. A retry does not rewrite the primary object and can complete a
-         *     missing public mirror once quorum and the operator setting allow it.
+         *     digest and the JSON payload matches the score's binding metadata, then
+         *     stores them content-addressed in authoritative storage.
+         *
+         *     Whenever any ``X-Validator-Transcript-*`` proof header is sent, all four
+         *     headers are required and verified (SHA-256 match, timezone-aware freshness
+         *     window, sr25519 signature over ``validator-transcript:v1:...``, and
+         *     one-time nonce consumption). Legacy callers omitting all four headers
+         *     remain accepted during fleet rollout.
          */
         put: operations["submit_transcript_api_v1_validator_agent__agent_id__transcript__run_id__put"];
         post?: never;
@@ -18179,6 +18199,34 @@ export interface components {
             effective: components["schemas"]["EffectiveQueuePolicySettings"];
             /** History */
             history: components["schemas"]["QueuePolicySettingsRevision"][];
+        };
+        /** AdminQuorumIntegrityResponse */
+        AdminQuorumIntegrityResponse: {
+            /** Bench Version */
+            bench_version: number;
+            /** Broad Spread Count */
+            broad_spread_count: number;
+            /** Min Shared Quorums */
+            min_shared_quorums: number;
+            /** Min Spread */
+            min_spread: number;
+            /** Quorum Size */
+            quorum_size: number;
+            /** Quorums Analyzed */
+            quorums_analyzed: number;
+            /** Single Outlier Count */
+            single_outlier_count: number;
+            /** Suspicious Pairs */
+            suspicious_pairs: components["schemas"]["QuorumIntegritySuspiciousPair"][];
+            /** Tight Pair Gap */
+            tight_pair_gap: number;
+            transcript_coverage: components["schemas"]["QuorumIntegrityTranscriptCoverage"];
+            /** Validator Summaries */
+            validator_summaries: components["schemas"]["QuorumIntegrityValidatorSummary"][];
+            /** Wide Spread Quorum Count */
+            wide_spread_quorum_count: number;
+            /** Wide Spread Quorums */
+            wide_spread_quorums: components["schemas"]["QuorumIntegrityWideSpread"][];
         };
         /** AdminReadmissionsResponse */
         AdminReadmissionsResponse: {
@@ -50064,6 +50112,93 @@ export interface components {
             scope: string;
             settings: components["schemas"]["QueuePolicySettings"];
         };
+        /** QuorumIntegrityScore */
+        QuorumIntegrityScore: {
+            /** Composite */
+            composite: number;
+            /** Run Id */
+            run_id: string;
+            /** Transcript Declared */
+            transcript_declared: boolean;
+            /** Validator Hotkey */
+            validator_hotkey: string;
+        };
+        /** QuorumIntegritySuspiciousPair */
+        QuorumIntegritySuspiciousPair: {
+            /** Mean Pair Gap */
+            mean_pair_gap: number;
+            /** Pair Higher Count */
+            pair_higher_count: number;
+            /** Pair Lower Count */
+            pair_lower_count: number;
+            /** Shared Quorums */
+            shared_quorums: number;
+            /** Tight Pair Distant Third Count */
+            tight_pair_distant_third_count: number;
+            /** Validator A */
+            validator_a: string;
+            /** Validator B */
+            validator_b: string;
+        };
+        /** QuorumIntegrityTranscriptCoverage */
+        QuorumIntegrityTranscriptCoverage: {
+            /** Coverage Ratio */
+            coverage_ratio: number;
+            /** Declared Count */
+            declared_count: number;
+            /** Missing Count */
+            missing_count: number;
+            /** Total Scores */
+            total_scores: number;
+        };
+        /** QuorumIntegrityValidatorSummary */
+        QuorumIntegrityValidatorSummary: {
+            /** Mean Signed Deviation */
+            mean_signed_deviation: number;
+            /** Outlier High Count */
+            outlier_high_count: number;
+            /** Outlier Low Count */
+            outlier_low_count: number;
+            /** Quorum Count */
+            quorum_count: number;
+            /** Transcript Declared Count */
+            transcript_declared_count: number;
+            /** Validator Hotkey */
+            validator_hotkey: string;
+        };
+        /** QuorumIntegrityWideSpread */
+        QuorumIntegrityWideSpread: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Agent Name */
+            agent_name: string;
+            /** Agent Status */
+            agent_status: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "single_outlier" | "broad_spread";
+            /** Max Composite */
+            max_composite: number;
+            /** Median Composite */
+            median_composite: number;
+            /** Min Composite */
+            min_composite: number;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Outlier Direction */
+            outlier_direction?: ("high" | "low") | null;
+            /** Outlier Validator Hotkey */
+            outlier_validator_hotkey?: string | null;
+            /** Scores */
+            scores: components["schemas"]["QuorumIntegrityScore"][];
+            /** Spread */
+            spread: number;
+        };
         /**
          * ReadmissionActivationState
          * @description Whether the readmission fee and self-serve readmission are live.
@@ -70084,6 +70219,43 @@ export interface operations {
             };
         };
     };
+    get_quorum_integrity_api_v1_admin_quorum_integrity_get: {
+        parameters: {
+            query?: {
+                bench_version?: number | null;
+                min_spread?: number;
+                tight_pair_gap?: number;
+                min_shared_quorums?: number;
+                limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminQuorumIntegrityResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_readmissions_api_v1_admin_readmissions_get: {
         parameters: {
             query?: {
@@ -84874,6 +85046,10 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                "x-validator-transcript-sha256"?: string | null;
+                "x-validator-transcript-nonce"?: string | null;
+                "x-validator-transcript-requested-at"?: string | null;
+                "x-validator-transcript-signature"?: string | null;
                 "x-validator-hotkey"?: string | null;
             };
             path: {

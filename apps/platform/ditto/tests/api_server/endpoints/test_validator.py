@@ -128,6 +128,7 @@ from ditto.db.models import (
 )
 from ditto.db.queries.audit import (
     EVENT_COPY_NO_OPPORTUNITY,
+    EVENT_FINALIZED,
 )
 from ditto.db.queries.benchmark_rollout import MIN_SCOREABLE_BENCH_VERSION
 from ditto.db.queries.confirmation_scores import (
@@ -151,6 +152,11 @@ from ditto.db.queries.scoring_lease_settings import (
 )
 from ditto.db.queries.tickets import (
     issue_confirmation_ticket,
+)
+from ditto.metrics import (
+    VALIDATOR_QUORUM_EXTREME_SPREAD,
+    VALIDATOR_QUORUM_SPREAD,
+    VALIDATOR_TRANSCRIPT_UPLOADS,
 )
 from ditto.tests.legacy_era import retired_era_writes_allowed
 
@@ -5870,6 +5876,351 @@ class TestTranscriptPublication:
             body=self._TRANSCRIPT,
             content_type="application/json",
         )
+
+    @staticmethod
+    def _signed_transcript_headers(
+        *,
+        agent_id: UUID,
+        run_id: str,
+        body: bytes,
+        keypair: bittensor.Keypair = _KEYPAIR,
+        nonce: UUID | None = None,
+        requested_at: datetime | None = None,
+        sha256_override: str | None = None,
+        signature_override: str | None = None,
+    ) -> dict[str, str]:
+        actual_nonce = nonce or uuid4()
+        actual_requested = requested_at or datetime.now(UTC)
+        digest = hashlib.sha256(body).hexdigest()
+        signed_bytes = validator_endpoint._transcript_signing_message(
+            validator_hotkey=keypair.ss58_address,
+            agent_id=agent_id,
+            run_id=run_id,
+            transcript_sha256=digest,
+            nonce=actual_nonce,
+            requested_at=actual_requested,
+        )
+        signature = (
+            signature_override
+            if signature_override is not None
+            else keypair.sign(signed_bytes).hex()
+        )
+        return {
+            "X-Validator-Hotkey": keypair.ss58_address,
+            "X-Validator-Transcript-Sha256": (
+                sha256_override if sha256_override is not None else digest
+            ),
+            "X-Validator-Transcript-Nonce": str(actual_nonce),
+            "X-Validator-Transcript-Requested-At": actual_requested.isoformat(),
+            "X-Validator-Transcript-Signature": signature,
+        }
+
+    async def test_submit_transcript_verifies_signed_headers_and_rejects_replay(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install_db(app, session_maker)
+        _install_chain(app)
+        storage = _install_storage(app)
+        storage.public_bucket = None
+        objects = self._record_objects(storage)
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await self._record_score_with_transcript(client, session_maker, agent_id)
+
+        stored_before = VALIDATOR_TRANSCRIPT_UPLOADS.labels(
+            outcome="stored"
+        )._value.get()
+        replay_before = VALIDATOR_TRANSCRIPT_UPLOADS.labels(
+            outcome="replay_nonce"
+        )._value.get()
+        already_before = VALIDATOR_TRANSCRIPT_UPLOADS.labels(
+            outcome="already_stored"
+        )._value.get()
+
+        headers = self._signed_transcript_headers(
+            agent_id=agent_id, run_id="run_t_0", body=self._TRANSCRIPT
+        )
+        first = await client.put(
+            f"/api/v1/validator/agent/{agent_id}/transcript/run_t_0",
+            content=self._TRANSCRIPT,
+            headers=headers,
+        )
+        assert first.status_code == 200, first.text
+        assert objects[None, f"transcripts/{self._digest}.json"] == self._TRANSCRIPT
+        assert (
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="stored")._value.get()
+            == stored_before + 1
+        )
+
+        # Exact replay with the same nonce is rejected with 409.
+        replay = await client.put(
+            f"/api/v1/validator/agent/{agent_id}/transcript/run_t_0",
+            content=self._TRANSCRIPT,
+            headers=headers,
+        )
+        assert replay.status_code == 409, replay.text
+        assert (
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="replay_nonce")._value.get()
+            == replay_before + 1
+        )
+
+        # Fresh nonce on the same transcript succeeds and counts already_stored.
+        fresh_headers = self._signed_transcript_headers(
+            agent_id=agent_id, run_id="run_t_0", body=self._TRANSCRIPT
+        )
+        second = await client.put(
+            f"/api/v1/validator/agent/{agent_id}/transcript/run_t_0",
+            content=self._TRANSCRIPT,
+            headers=fresh_headers,
+        )
+        assert second.status_code == 200, second.text
+        assert (
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="already_stored")._value.get()
+            == already_before + 1
+        )
+
+    async def test_submit_transcript_rejects_partial_or_invalid_proof_headers(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install_db(app, session_maker)
+        _install_chain(app)
+        storage = _install_storage(app)
+        storage.public_bucket = None
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await self._record_score_with_transcript(client, session_maker, agent_id)
+
+        # Partial headers fail closed with 401.
+        partial = await client.put(
+            f"/api/v1/validator/agent/{agent_id}/transcript/run_t_0",
+            content=self._TRANSCRIPT,
+            headers={
+                "X-Validator-Hotkey": _VALIDATOR_HOTKEY,
+                "X-Validator-Transcript-Sha256": self._digest,
+            },
+        )
+        assert partial.status_code == 401, partial.text
+
+        # Mismatched Sha256 header fails with 401.
+        wrong_sha = await client.put(
+            f"/api/v1/validator/agent/{agent_id}/transcript/run_t_0",
+            content=self._TRANSCRIPT,
+            headers=self._signed_transcript_headers(
+                agent_id=agent_id,
+                run_id="run_t_0",
+                body=self._TRANSCRIPT,
+                sha256_override="0" * 64,
+            ),
+        )
+        assert wrong_sha.status_code == 401, wrong_sha.text
+
+        # Bad sr25519 signature fails with 401.
+        bad_sig = await client.put(
+            f"/api/v1/validator/agent/{agent_id}/transcript/run_t_0",
+            content=self._TRANSCRIPT,
+            headers=self._signed_transcript_headers(
+                agent_id=agent_id,
+                run_id="run_t_0",
+                body=self._TRANSCRIPT,
+                signature_override="00" * 64,
+            ),
+        )
+        assert bad_sig.status_code == 401, bad_sig.text
+
+        # Naive (timezone-less) timestamp fails with 401.
+        naive_headers = self._signed_transcript_headers(
+            agent_id=agent_id, run_id="run_t_0", body=self._TRANSCRIPT
+        )
+        naive_headers["X-Validator-Transcript-Requested-At"] = (
+            datetime.now(UTC).replace(tzinfo=None).isoformat()
+        )
+        naive_resp = await client.put(
+            f"/api/v1/validator/agent/{agent_id}/transcript/run_t_0",
+            content=self._TRANSCRIPT,
+            headers=naive_headers,
+        )
+        assert naive_resp.status_code == 401, naive_resp.text
+
+        # Stale timestamp (older than freshness window) fails with 409.
+        stale_resp = await client.put(
+            f"/api/v1/validator/agent/{agent_id}/transcript/run_t_0",
+            content=self._TRANSCRIPT,
+            headers=self._signed_transcript_headers(
+                agent_id=agent_id,
+                run_id="run_t_0",
+                body=self._TRANSCRIPT,
+                requested_at=datetime.now(UTC) - timedelta(minutes=10),
+            ),
+        )
+        assert stale_resp.status_code == 409, stale_resp.text
+
+    @pytest.mark.parametrize(
+        ("payload_bytes", "score_dataset_sha", "expected_status"),
+        [
+            (b"not-valid-json{", None, 400),
+            (b'["not", "an", "object"]', None, 400),
+            (b'{"run_id":"wrong_run","cases":[]}', None, 400),
+            (b'{"run_id":"run_t_0","seed":999999,"cases":[]}', None, 400),
+            (b'{"run_id":"run_t_0","bench_version":999,"cases":[]}', None, 400),
+            (
+                b'{"run_id":"run_t_0","dataset_sha256":"'
+                + b"ff" * 32
+                + b'","cases":[]}',
+                "aa" * 32,
+                400,
+            ),
+            (b'{"run_id":"run_t_0","cases":"not-a-list"}', None, 400),
+            (
+                b'{"run_id":"run_t_0","seed":8675309,"bench_version":7,'
+                b'"dataset_sha256":"' + b"AA" * 32 + b'","cases":[]}',
+                "aa" * 32,
+                200,
+            ),
+        ],
+    )
+    async def test_submit_transcript_validates_json_and_score_binding(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        payload_bytes: bytes,
+        score_dataset_sha: str | None,
+        expected_status: int,
+    ) -> None:
+        _install_db(app, session_maker)
+        _install_chain(app)
+        storage = _install_storage(app)
+        storage.public_bucket = None
+        storage.put_object = AsyncMock()
+        storage.object_exists = AsyncMock(return_value=False)
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        digest = hashlib.sha256(payload_bytes).hexdigest()
+        details: dict[str, object] = {"transcript_sha256": digest}
+        if score_dataset_sha is not None:
+            details["dataset_sha256"] = score_dataset_sha
+        await _seed_ticket(session_maker, agent_id)
+        score_resp = await client.post(
+            f"/api/v1/validator/agent/{agent_id}/score",
+            json=_score_payload(agent_id, run_id="run_t_0", details=details),
+        )
+        assert score_resp.status_code == 200, score_resp.text
+
+        response = await client.put(
+            f"/api/v1/validator/agent/{agent_id}/transcript/run_t_0",
+            content=payload_bytes,
+            headers=self._signed_transcript_headers(
+                agent_id=agent_id, run_id="run_t_0", body=payload_bytes
+            ),
+        )
+        assert response.status_code == expected_status, response.text
+        if expected_status == 200:
+            storage.put_object.assert_awaited_once()
+        else:
+            storage.put_object.assert_not_awaited()
+
+
+class TestQuorumSpreadTelemetry:
+    """Within-quorum spread telemetry at finalization is strictly observational."""
+
+    def test_record_quorum_spread_telemetry_tight_vs_extreme(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        agent_id = uuid4()
+        extreme_before = VALIDATOR_QUORUM_EXTREME_SPREAD._value.get()
+        hist_count_before = VALIDATOR_QUORUM_SPREAD._sum.get()
+
+        tight_scores = [
+            Score(validator_hotkey=f"v{i}", composite=comp)
+            for i, comp in enumerate((0.80, 0.82, 0.84))
+        ]
+        with caplog.at_level(
+            logging.WARNING, logger="ditto.api_server.endpoints.validator"
+        ):
+            tight_spread = validator_endpoint._record_quorum_spread_telemetry(
+                agent_id, 13, tight_scores
+            )
+        assert tight_spread == pytest.approx(0.04)
+        assert VALIDATOR_QUORUM_EXTREME_SPREAD._value.get() == extreme_before
+        assert VALIDATOR_QUORUM_SPREAD._sum.get() == pytest.approx(
+            hist_count_before + 0.04
+        )
+        assert not caplog.records
+
+        wide_scores = [
+            Score(validator_hotkey="v_high", composite=0.90),
+            Score(validator_hotkey="v_mid", composite=0.55),
+            Score(validator_hotkey="v_low", composite=0.20),
+        ]
+        with caplog.at_level(
+            logging.WARNING, logger="ditto.api_server.endpoints.validator"
+        ):
+            wide_spread = validator_endpoint._record_quorum_spread_telemetry(
+                agent_id, 13, wide_scores
+            )
+        assert wide_spread == pytest.approx(0.70)
+        assert VALIDATOR_QUORUM_EXTREME_SPREAD._value.get() == extreme_before + 1
+        assert any(
+            "quorum extreme composite spread" in rec.message
+            and str(agent_id) in rec.message
+            and "bench_version=13" in rec.message
+            for rec in caplog.records
+        )
+
+    async def test_finalization_emits_spread_telemetry_without_altering_median(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _install_db(app, session_maker)
+        _install_chain(app)
+        _install_storage(app)
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        extreme_before = VALIDATOR_QUORUM_EXTREME_SPREAD._value.get()
+
+        composites = (0.20, 0.55, 0.90)
+        with caplog.at_level(
+            logging.WARNING, logger="ditto.api_server.endpoints.validator"
+        ):
+            for index, (kp, composite) in enumerate(
+                zip(_KEYPAIRS, composites, strict=True)
+            ):
+                await _seed_ticket(session_maker, agent_id, keypair=kp)
+                resp = await client.post(
+                    f"/api/v1/validator/agent/{agent_id}/score",
+                    json=_score_payload(
+                        agent_id,
+                        run_id=f"run_spread_{index}",
+                        keypair=kp,
+                        composite=composite,
+                    ),
+                )
+                assert resp.status_code == 200, resp.text
+
+        assert VALIDATOR_QUORUM_EXTREME_SPREAD._value.get() == extreme_before + 1
+        assert any(str(agent_id) in rec.message for rec in caplog.records)
+
+        # Outcome is strictly unchanged: agent finalized as SCORED with median 0.55.
+        async with session_maker() as session:
+            agent = await session.get(Agent, agent_id)
+            assert agent is not None
+            assert agent.status == AgentStatus.SCORED
+            audit_rows = (
+                await session.scalars(
+                    select(ScoreAuditEntry).where(
+                        ScoreAuditEntry.agent_id == agent_id,
+                        ScoreAuditEntry.event == EVENT_FINALIZED,
+                    )
+                )
+            ).all()
+            assert len(audit_rows) == 1
+            assert audit_rows[0].payload["median_composite"] == pytest.approx(0.55)
+            assert audit_rows[0].payload["status"] == AgentStatus.SCORED.value
 
 
 class TestMultiValidatorConsensus:

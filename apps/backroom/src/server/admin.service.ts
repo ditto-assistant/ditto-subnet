@@ -501,6 +501,9 @@ import {
   outlierEscalationSchema,
   transformAuditInputSchema,
   transformAuditSchema,
+  quorumIntegrityInputSchema,
+  quorumIntegritySchema,
+  transcriptMirrorSettingsSchema,
   claimProvenanceCasesInputSchema,
   claimProvenanceCasesSchema,
   queuePolicySettingsControlSchema,
@@ -2349,6 +2352,32 @@ export async function fetchOutlierEscalationDryRun(rawInput: unknown = {}) {
     { retries: 1 },
   )
   return outlierEscalationDryRunSchema.parse(payload)
+}
+
+export async function fetchQuorumIntegrity(rawInput: unknown = {}) {
+  const input = quorumIntegrityInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    min_spread: String(input.minSpread),
+    tight_pair_gap: String(input.tightPairGap),
+    min_shared_quorums: String(input.minSharedQuorums),
+    limit: String(input.limit),
+  })
+  if (input.benchVersion !== undefined) {
+    params.set('bench_version', String(input.benchVersion))
+  }
+  const payload = await platformAdminRequest(
+    `/api/v1/admin/quorum-integrity?${params.toString()}`,
+    { retries: 1 },
+  )
+  return quorumIntegritySchema.parse(payload)
+}
+
+export async function fetchTranscriptMirrorSettings() {
+  const payload = await platformAdminRequest(
+    '/api/v1/admin/transcript-mirror-settings',
+    { retries: 1 },
+  )
+  return transcriptMirrorSettingsSchema.parse(payload)
 }
 
 export async function fetchInferenceFailureTaxonomy() {

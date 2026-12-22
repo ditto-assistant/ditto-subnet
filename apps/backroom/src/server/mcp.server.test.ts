@@ -768,6 +768,9 @@ describe('Backroom MCP tools', () => {
         'get_outlier_escalation',
         'get_outlier_escalation_dry_run',
         'get_transform_audit',
+        'get_quorum_integrity',
+        'list_score_outliers',
+        'get_transcript_mirror_settings',
         'get_inference_failure_taxonomy',
         'list_inference_traces',
         'download_inference_trace',
@@ -1240,12 +1243,12 @@ describe('Backroom MCP tools', () => {
     // and bench-v2 migration) plus tightening catalog descriptions and parameter
     // .describe() strings brought the catalog from 304,037 bytes (35,909 desc
     // chars) down to ~279.7 KB (~20.6 KB desc chars). Lock in tighter ceilings.
-    // The Mac Compute IM v2 settings read (get_mac_compute_settings; one
-    // bounded historyLimit input, one-line summary, detail in tool help) and
-    // the transform-audit telemetry read (#453, get_transform_audit: limit,
-    // failedOnly, benchVersion; one-line summary, detail in tool help) bring
-    // the catalog to ~254.0 KB; keep ~0.7 KB headroom.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(254_700)
+    // The Mac Compute IM v2 settings read (get_mac_compute_settings), the
+    // transform-audit telemetry read (#453, get_transform_audit), and the three
+    // read-only quorum-integrity / outlier / transcript-mirror tools (#446;
+    // one-line summaries, detail in tool help) bring the catalog to ~256 KB;
+    // keep ~0.5-1 KB headroom.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(257_000)
     const retiredTools = [
       'get_l2_report_canary',
       'get_l2_report_canary_preflight',
@@ -5888,6 +5891,138 @@ describe('Backroom MCP tools', () => {
       expect(guidance).toContain('writes nothing')
       expect(guidance).toContain('perAxisEnforce')
       expect(fetchMock).toHaveBeenCalledTimes(3)
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
+  it('exposes quorum integrity, score outliers, and transcript mirror settings as read-only tools', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
+    const quorumPayload = {
+      bench_version: 13,
+      quorum_size: 3,
+      min_spread: 0.15,
+      tight_pair_gap: 0.03,
+      min_shared_quorums: 3,
+      quorums_analyzed: 4,
+      wide_spread_quorum_count: 1,
+      single_outlier_count: 0,
+      broad_spread_count: 1,
+      wide_spread_quorums: [
+        {
+          agent_id: '11111111-2222-4333-8444-555555555555',
+          agent_name: 'broad-agent',
+          miner_hotkey: '5MinerHotkey',
+          agent_status: 'scored',
+          kind: 'broad_spread',
+          spread: 0.7,
+          median_composite: 0.55,
+          min_composite: 0.2,
+          max_composite: 0.9,
+          outlier_validator_hotkey: null,
+          outlier_direction: null,
+          scores: [
+            { validator_hotkey: 'v1', run_id: 'r1', composite: 0.2, transcript_declared: true },
+            { validator_hotkey: 'v2', run_id: 'r2', composite: 0.55, transcript_declared: true },
+            { validator_hotkey: 'v3', run_id: 'r3', composite: 0.9, transcript_declared: false },
+          ],
+        },
+      ],
+      validator_summaries: [
+        {
+          validator_hotkey: 'v1',
+          quorum_count: 4,
+          outlier_high_count: 0,
+          outlier_low_count: 0,
+          mean_signed_deviation: -0.05,
+          transcript_declared_count: 4,
+        },
+      ],
+      suspicious_pairs: [
+        {
+          validator_a: 'v1',
+          validator_b: 'v2',
+          shared_quorums: 3,
+          tight_pair_distant_third_count: 2,
+          pair_higher_count: 2,
+          pair_lower_count: 0,
+          mean_pair_gap: 0.01,
+        },
+      ],
+      transcript_coverage: {
+        total_scores: 12,
+        declared_count: 11,
+        missing_count: 1,
+        coverage_ratio: 11 / 12,
+      },
+    }
+    const outliersPayload = {
+      items: [],
+      count: 0,
+      limit: 25,
+      offset: 5,
+      bench_version: 13,
+    }
+    const mirrorPayload = {
+      current: {
+        revision: 1,
+        parent_revision: 0,
+        enabled: false,
+        reason: 'default off',
+        actor: 'migration',
+        created_at: '2026-10-01T00:00:00Z',
+      },
+      history: [
+        {
+          revision: 1,
+          parent_revision: 0,
+          enabled: false,
+          reason: 'default off',
+          actor: 'migration',
+          created_at: '2026-10-01T00:00:00Z',
+        },
+      ],
+    }
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(quorumPayload))
+      .mockResolvedValueOnce(Response.json(outliersPayload))
+      .mockResolvedValueOnce(Response.json(mirrorPayload))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+    try {
+      const qi = await client.callTool({
+        name: 'get_quorum_integrity',
+        arguments: { benchVersion: 13, minSpread: 0.2, tightPairGap: 0.02, minSharedQuorums: 4, limit: 20 },
+      })
+      expect(qi.isError).not.toBe(true)
+      expect(readJsonResult(qi)).toEqual(quorumPayload)
+      expect(String(fetchMock.mock.calls[0][0])).toBe(
+        'https://platform-api.heyditto.ai/api/v1/admin/quorum-integrity?min_spread=0.2&tight_pair_gap=0.02&min_shared_quorums=4&limit=20&bench_version=13',
+      )
+
+      const outliers = await client.callTool({
+        name: 'list_score_outliers',
+        arguments: { limit: 25, offset: 5 },
+      })
+      expect(outliers.isError).not.toBe(true)
+      expect(readJsonResult(outliers)).toEqual(outliersPayload)
+      expect(String(fetchMock.mock.calls[1][0])).toBe(
+        'https://platform-api.heyditto.ai/api/v1/admin/score-outliers?limit=25&offset=5',
+      )
+
+      const mirror = await client.callTool({
+        name: 'get_transcript_mirror_settings',
+        arguments: {},
+      })
+      expect(mirror.isError).not.toBe(true)
+      expect(readJsonResult(mirror)).toEqual(mirrorPayload)
+      expect(String(fetchMock.mock.calls[2][0])).toBe(
+        'https://platform-api.heyditto.ai/api/v1/admin/transcript-mirror-settings',
+      )
     } finally {
       await client.close()
       await server.close()
