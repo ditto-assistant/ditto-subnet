@@ -855,6 +855,12 @@ async def revoke_screener_node(
     actor = (x_admin_actor or "").strip() or payload.actor.strip()
     if not 1 <= len(actor) <= 120:
         raise HTTPException(status_code=400, detail="actor must be 1..120 characters")
+    stripped_reason = payload.reason.strip()
+    if len(stripped_reason) < 8:
+        raise HTTPException(
+            status_code=422,
+            detail="reason must contain at least 8 non-whitespace characters",
+        )
     now = datetime.now(UTC)
     async with session.begin():
         node = await session.scalar(
@@ -867,7 +873,7 @@ async def revoke_screener_node(
         already_revoked = node.status == "revoked"
         node.status = "revoked"
         node.revoked_at = node.revoked_at or now
-        node.status_reason = payload.reason.strip()
+        node.status_reason = stripped_reason
         node.previous_token_hash = None
         node.previous_token_expires_at = None
         node.verification_replay_capacity = 0
@@ -879,7 +885,7 @@ async def revoke_screener_node(
                     event_type="node_revoked",
                     provider=cast(ScreenerProvider, node.provider),
                     node_id=node.node_id,
-                    detail=(f"actor={actor} reason={payload.reason.strip()}")[:500],
+                    detail=(f"actor={actor} reason={stripped_reason}")[:500],
                     controller_epoch="backroom-node-control",
                     created_at=now,
                 )

@@ -826,16 +826,20 @@ def require_screener_capability(
             if len(parts) != 2 or not parts[0] or not parts[1]:
                 raise ScreenerAuthError("invalid screener capability token")
             payload_b64, mac_b64 = parts
-            signing_input = f"{SCREENER_CAPABILITY_TOKEN_PREFIX}{payload_b64}".encode(
-                "ascii"
-            )
+            try:
+                signing_input = (
+                    f"{SCREENER_CAPABILITY_TOKEN_PREFIX}{payload_b64}".encode("ascii")
+                )
+                mac_bytes = mac_b64.encode("ascii")
+            except UnicodeEncodeError as error:
+                raise ScreenerAuthError("invalid screener capability token") from error
             expected_mac = hmac.new(
                 signing_key.encode("utf-8"), signing_input, hashlib.sha256
             ).digest()
             expected_mac_b64 = (
                 base64.urlsafe_b64encode(expected_mac).rstrip(b"=").decode("ascii")
             )
-            if not secrets.compare_digest(mac_b64, expected_mac_b64):
+            if not secrets.compare_digest(mac_bytes, expected_mac_b64.encode("ascii")):
                 raise ScreenerAuthError("invalid screener capability token")
             try:
                 padded = payload_b64 + "=" * (-len(payload_b64) % 4)
@@ -865,7 +869,9 @@ def require_screener_capability(
                 or type(exp) is not int
             ):
                 raise ScreenerAuthError("invalid screener capability token")
-            if not secrets.compare_digest(hk, x_screener_hotkey):
+            if not secrets.compare_digest(
+                hk.encode("utf-8"), x_screener_hotkey.encode("utf-8")
+            ):
                 raise ScreenerAuthError("X-Screener-Hotkey is not authorized")
             now = datetime.now(UTC)
             if now.timestamp() >= exp:

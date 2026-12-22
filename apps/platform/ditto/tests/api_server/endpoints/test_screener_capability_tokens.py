@@ -584,8 +584,25 @@ async def test_capability_token_tampering_expiry_and_hotkey_mismatch_rejected(
         )
     ).status_code == 401
 
-    # Tampered payload claiming a different scope with original signature.
+    # Non-ASCII MAC or payload header bytes return 401 (never 500 TypeError).
     prefix, payload_b64, sig_b64 = queue_tok.split(".")
+    for raw_auth in (
+        f"Bearer {prefix}.{payload_b64}.".encode("ascii") + b"\xe9badmac",
+        f"Bearer {prefix}.".encode("ascii")
+        + b"\xe9badpayload."
+        + sig_b64.encode("ascii"),
+    ):
+        non_ascii_resp = await client.get(
+            "/api/v1/screener/queue",
+            headers=[
+                (b"authorization", raw_auth),
+                (b"x-screener-hotkey", keypair.ss58_address.encode("ascii")),
+            ],
+        )
+        assert non_ascii_resp.status_code == 401
+        assert non_ascii_resp.json()["error_code"] == ERROR_CODE_SCREENER_AUTH
+
+    # Tampered payload claiming a different scope with original signature.
     padded = payload_b64 + "=" * (-len(payload_b64) % 4)
     decoded = json.loads(base64.urlsafe_b64decode(padded))
     decoded["cap"] = "verdict"
@@ -694,6 +711,19 @@ async def test_admin_revoke_immediately_invalidates_bearer_and_all_capability_to
         json={"reason": "Compromised worker host"},
     )
     assert missing.status_code == 404
+
+    # Whitespace-only or too-short-after-strip reasons return 422 without revoking.
+    for blank_reason in ("        ", "   abc   "):
+        blank_resp = await client.post(
+            f"/api/v1/admin/screener-nodes/{node_id}/revoke",
+            headers=admin_headers,
+            json={"reason": blank_reason},
+        )
+        assert blank_resp.status_code == 422
+    async with session_maker() as session:
+        still_active = await session.get(ScreenerNode, node_id)
+        assert still_active is not None
+        assert still_active.status == "active"
 
     # Revoke the enrolled node.
     revoked = await client.post(
