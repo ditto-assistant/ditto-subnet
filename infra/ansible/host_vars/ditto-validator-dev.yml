@@ -38,10 +38,14 @@ dittobench_sandbox_egress_enabled: true
 # until this is set (see docs/validator-deploy.md).
 validator_hotkey: "5EexQS8UxChmkZ6vGeacAkwcf3TARR1Go5rd684Mf69dwgTY"
 
-# Publish opt-in aggregate telemetry to wandb (heyditto/ditto-sn118). The API key
-# is the `validator-wandb-key` Secret Manager value; the dashboard's "full
-# telemetry" link resolves once DITTO_DASHBOARD_WANDB_URL is set on the platform.
+# Publish opt-in aggregate telemetry to wandb (heyditto/ditto-sn118). Uses the
+# dedicated `validator-dev-wandb-key` Secret Manager container (with temporary
+# rolling fallback to `validator-wandb-key` until cutover completes and the
+# fallback is cleared). The dashboard's "full telemetry" link resolves once
+# DITTO_DASHBOARD_WANDB_URL is set on the platform.
 validator_wandb_enabled: true
+validator_wandb_secret: validator-dev-wandb-key
+validator_wandb_legacy_secret: validator-wandb-key
 
 # Screener moved to its own dedicated VM (ditto-screener-dev, role=screener; see
 # host_vars/ditto-screener-dev.yml + playbooks/gcp-screener.yml). Left empty here

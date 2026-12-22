@@ -6,6 +6,11 @@ validator_stack_revision: "{{ lookup('env', 'VALIDATOR_STACK_REVISION') | defaul
 validator_stack_hotkey: "{{ lookup('env', 'VALIDATOR_PROD_HOTKEY') | default('', true) }}"
 validator_stack_hotkey_secret: validator-prod-hotkey-mnemonic
 validator_stack_hotkey_secret_version: "{{ lookup('env', 'VALIDATOR_PROD_HOTKEY_SECRET_VERSION') | default('', true) }}"
+# Dedicated per-validator W&B telemetry secret. Legacy fallback stays set until
+# validator-prod-wandb-key is populated and converged, then set legacy to "".
+validator_stack_wandb_enabled: true
+validator_stack_wandb_secret: validator-prod-wandb-key
+validator_stack_wandb_legacy_secret: validator-wandb-key
 validator_stack_benchmark_capacity: 8
 # Paid Finney provider (same as Platform's SUBTENSOR_ARCHIVE_RPC_URL); its key is
 # platform-subtensor-archive-rpc-api-key. The public entrypoint 429s under load.
