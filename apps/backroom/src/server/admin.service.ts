@@ -618,6 +618,7 @@ import {
 } from './confirmation-lane-diagnosis'
 import {
   PlatformAdminError,
+  hasPlatformAdminAuth,
   isPlatformPublicNotFound,
   operatorProofConfigured,
   platformAdminBinaryRequest,
@@ -680,7 +681,7 @@ export function benchmarkRolloutStatusError(error: unknown) {
   if (error.failure === 'auth') {
     return new Error(
       `The platform API rejected Backroom's admin token (${error.status}): ` +
-        `${error.message} Check DITTO_ADMIN_API_TOKEN in the Worker secrets.`,
+        `${error.message} Check DITTO_ADMIN_SIGNING_KEY or DITTO_ADMIN_API_TOKEN in the Worker secrets.`,
     )
   }
   if (error.failure === 'server') {
@@ -4255,9 +4256,7 @@ export async function fetchLineageSourceDiffFile(rawInput: unknown, actor: strin
 
 async function fetchLeaderboardSnapshot(benchVersion?: number) {
   const suffix = benchVersion === undefined ? '' : `?bench_version=${benchVersion}`
-  const hasAdminToken = Boolean(
-    process.env.DITTO_ADMIN_API_TOKEN ?? process.env.DITTO_PLATFORM_ADMIN_TOKEN,
-  )
+  const hasAdminToken = hasPlatformAdminAuth()
   const payload = hasAdminToken
     ? await platformAdminRequest(`/api/v1/admin/leaderboard${suffix}`)
     : await platformPublicRequest(`/api/v1/public/leaderboard${suffix}`)

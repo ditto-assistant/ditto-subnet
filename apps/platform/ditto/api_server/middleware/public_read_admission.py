@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -189,6 +190,7 @@ class PublicReadAdmissionMiddleware:
         admission: PublicReadAdmission,
         control_plane: PublicReadAdmission,
         admin_token: str | None = None,
+        admin_authorizer: Callable[[str | None], bool] | None = None,
     ) -> None:
         self.app = app
         self.admission = admission
@@ -196,12 +198,20 @@ class PublicReadAdmissionMiddleware:
         self._admin_authorization = (
             f"Bearer {admin_token}".encode() if admin_token else None
         )
+        self._admin_authorizer = admin_authorizer
 
     def _is_admin(self, scope: Scope) -> bool:
-        if self._admin_authorization is None:
+        if self._admin_authorizer is None and self._admin_authorization is None:
             return False
         for name, value in scope.get("headers") or ():
             if name == b"authorization":
+                if self._admin_authorizer is not None:
+                    try:
+                        header_str = value.decode("ascii")
+                    except UnicodeDecodeError:
+                        return False
+                    return self._admin_authorizer(header_str)
+                assert self._admin_authorization is not None
                 return secrets.compare_digest(value, self._admin_authorization)
         return False
 

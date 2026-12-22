@@ -61,7 +61,9 @@ export function previewSessionFromEnv(now = Date.now()): BackroomSession | null 
   if (process.env.DITTO_PLATFORM_API_BASE_URL !== 'http://platform:8000') {
     throw new Error('BACKROOM_PREVIEW_MODE requires the isolated preview Platform URL')
   }
-  if (!process.env.DITTO_ADMIN_API_TOKEN || process.env.DITTO_ADMIN_API_TOKEN.length < 32) {
+  const hasSigningKey = (process.env.DITTO_ADMIN_SIGNING_KEY?.length ?? 0) >= 32
+  const hasLegacyToken = (process.env.DITTO_ADMIN_API_TOKEN?.length ?? 0) >= 32
+  if (!hasSigningKey && !hasLegacyToken) {
     throw new Error('BACKROOM_PREVIEW_MODE requires an isolated admin token')
   }
   return {
