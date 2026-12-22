@@ -289,6 +289,11 @@ def check_admin_auth_config(config: ApiServerConfig) -> None:
             "DITTO_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS must be between 1 and "
             f"{MAX_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS}"
         )
+    if config.admin_signing_keys and config.admin_signed_token_max_ttl_seconds < 60:
+        raise ApiServerConfigError(
+            "DITTO_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS must be at least 60 "
+            "when signed admin credentials are configured"
+        )
     seen_tokens: list[str] = []
     for index, entry in enumerate(config.admin_operator_tokens):
         if not is_valid_admin_actor(entry.actor):
@@ -518,6 +523,8 @@ def authenticate_admin_token(
     request_method: str | None = None,
 ) -> AuthenticatedAdmin:
     """Authenticate a presented admin bearer token against configured modes."""
+    if not token.isascii():
+        raise HTTPException(status_code=401, detail="invalid admin bearer token")
     now_dt = datetime.now(UTC) if now is None else now
     signing_keys = getattr(config, "admin_signing_keys", None) or {}
     max_ttl_seconds = getattr(

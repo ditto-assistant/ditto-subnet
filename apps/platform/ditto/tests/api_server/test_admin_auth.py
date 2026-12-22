@@ -421,6 +421,37 @@ async def test_operator_tokens_valid_expired_and_actor_spoof_rejected(
 
 
 @pytest.mark.asyncio
+async def test_non_ascii_bearer_token_returns_401_not_500(
+    app: FastAPI, client: httpx.AsyncClient
+):
+    app.state.config = replace(
+        app.state.config,
+        admin_api_token=LEGACY_TOKEN,
+        admin_legacy_bearer_enabled=True,
+        admin_signing_keys={},
+        admin_operator_tokens=(
+            AdminOperatorToken(
+                actor="alice@heyditto.ai",
+                token=OPERATOR_TOKEN_ALICE,
+            ),
+        ),
+    )
+    _install_test_routes(app)
+
+    # Raw Latin-1 header bytes decode in Starlette to a non-ASCII str.
+    resp = await client.get(
+        "/api/v1/admin/auth-probe",
+        headers=[(b"authorization", b"Bearer \xe9non-ascii-token")],
+    )
+    assert resp.status_code == 401
+    assert resp.json()["message"] == "invalid admin bearer token"
+    assert (
+        is_valid_admin_authorization("Bearer \xe9non-ascii-token", app.state.config)
+        is False
+    )
+
+
+@pytest.mark.asyncio
 async def test_legacy_bearer_coexistence_and_kill_switch(
     app: FastAPI, client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
 ):

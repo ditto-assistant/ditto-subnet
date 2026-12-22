@@ -598,3 +598,20 @@ def test_admin_auth_env_parsing_and_validation(
         ApiServerConfigError, match="DITTO_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS"
     ):
         check_config(parse_api_server_config_from_env("c"))
+
+    # Below 60s fails check_config when signing keys are configured (Backroom uses 60s)
+    monkeypatch.setenv("DITTO_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS", "59")
+    with pytest.raises(
+        ApiServerConfigError, match="at least 60 when signed admin credentials"
+    ):
+        check_config(parse_api_server_config_from_env("c"))
+
+    # Exactly 60s is accepted when signing keys are configured
+    monkeypatch.setenv("DITTO_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS", "60")
+    check_config(parse_api_server_config_from_env("c"))
+
+    # Below 60s remains valid when no signing keys are configured
+    monkeypatch.delenv("DITTO_ADMIN_SIGNING_KEYS")
+    monkeypatch.delenv("DITTO_ADMIN_SIGNING_KEY")
+    monkeypatch.setenv("DITTO_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS", "30")
+    check_config(parse_api_server_config_from_env("c"))
