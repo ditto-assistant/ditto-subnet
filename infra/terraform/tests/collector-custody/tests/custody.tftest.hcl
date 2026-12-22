@@ -61,6 +61,10 @@ run "bootstrap_has_two_private_hosts_and_no_secret_authority" {
     error_message = "Private shielded hosts must use OS Login and preserve their disks."
   }
   assert {
+    condition     = alltrue([for role, host in google_compute_instance.collector_delegate : host.labels["role"] == "collector-${role}" && host.labels["managed"] == "terraform" && host.labels["environment"] == "prod" && host.labels["owner"] == "peyton" && host.labels["project"] == (var.project == "sn118-gamma-custody" ? "sn118-gamma-custody" : "ditto-subnet") && host.labels["dataclassification"] == "restricted" && host.labels["application"] == "sn118-collector-custody"])
+    error_message = "Custody hosts must carry existing role/managed labels plus the five Vanta-required labels."
+  }
+  assert {
     condition     = length(google_service_account_iam_member.collector_operator) == 2 && alltrue([for role, binding in google_service_account_iam_member.collector_operator : binding.role == "roles/iam.serviceAccountUser" && binding.member == "user:operator@example.com" && binding.service_account_id == google_service_account.collector_delegate[role].name])
     error_message = "OS Login actAs must apply only to the operator on each exact attached identity, never a project token-creator grant."
   }
