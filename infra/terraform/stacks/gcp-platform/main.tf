@@ -116,7 +116,16 @@ module "pg_vm" {
   # Use the policy's known name so the optional attachment count is plan-time
   # known on the first apply (the newly-created policy's id is still unknown).
   boot_disk_snapshot_policy = google_compute_resource_policy.platform_postgres_daily.name
-  labels                    = { env = local.env_label, role = "platform-postgres", managed = "terraform" }
+  labels = {
+    env                = local.env_label
+    role               = "platform-postgres"
+    managed            = "terraform"
+    environment        = "prod"
+    owner              = "peyton"
+    project            = "ditto-subnet"
+    dataclassification = "confidential"
+    application        = "sn118-platform-postgres"
+  }
 }
 
 resource "google_compute_resource_policy" "platform_postgres_daily" {
@@ -159,8 +168,17 @@ module "app" {
   assign_public_ip      = true
   boot_disk_gb          = var.app_boot_disk_gb
   service_account_email = var.platform_dedicated_identity_attached ? local.platform_api_sa_email : local.run_sa_email
-  labels                = { env = each.key, role = "platform-app", managed = "terraform" }
-  desired_status        = each.value.running ? "RUNNING" : "TERMINATED"
+  labels = {
+    env                = each.key
+    role               = "platform-app"
+    managed            = "terraform"
+    environment        = each.key
+    owner              = "peyton"
+    project            = "ditto-subnet"
+    dataclassification = "internal"
+    application        = "sn118-platform-api"
+  }
+  desired_status = each.value.running ? "RUNNING" : "TERMINATED"
 }
 
 # --- Agent-tarball object storage: one GCS bucket per env (S3 interop). ---

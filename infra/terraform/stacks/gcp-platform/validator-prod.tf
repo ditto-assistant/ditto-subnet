@@ -124,9 +124,14 @@ module "validator_prod_vm" {
   enable_vtpm                 = true
   enable_integrity_monitoring = true
   labels = {
-    env     = "prod"
-    role    = "validator_prod"
-    managed = "terraform"
+    env                = "prod"
+    role               = "validator_prod"
+    managed            = "terraform"
+    environment        = "prod"
+    owner              = "peyton"
+    project            = "ditto-subnet"
+    dataclassification = "confidential"
+    application        = "sn118-validator"
   }
 }
 
