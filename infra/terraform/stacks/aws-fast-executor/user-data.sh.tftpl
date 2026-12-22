@@ -182,6 +182,7 @@ cat >"$lib_dir/run-executor.sh" <<'DITTO_EXECUTOR_EOF'
 #!/bin/bash
 exec /usr/local/lib/ditto-fast-executor/run-vllm.sh ditto-fast-executor-executor vllm executor \
   --served-model-name '${served_model_name}' --max-model-len '${max_model_len}' \
+  --max-num-seqs '${executor_max_num_seqs}' \
   --enable-auto-tool-choice --tool-call-parser qwen3_coder --enable-prompt-tokens-details \
   --default-chat-template-kwargs '{"enable_thinking": false}' \
   --kv-cache-memory-bytes '${executor_kv_cache_bytes}' --gpu-memory-utilization '${executor_gpu_memory_utilization}'

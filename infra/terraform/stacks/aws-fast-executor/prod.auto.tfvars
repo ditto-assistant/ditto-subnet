@@ -3,13 +3,14 @@
 # session; CI roles can never read or write them.
 enable_fast_executor_secrets = true
 
-# Phase 2: one g6.xlarge (NVIDIA L4 24 GB / 16 GiB RAM, ~$0.80/hr) serving only
-# the latest models behind Caddy: Code Mode Executor v5.1 (2B), DocPointer v2
-# (4B) + Tools Head v2 (0.6B), and shadow CPM packer v2 (0.8B). Retired v1
-# models (DocPointer v1 0.6B base/query and Tools Head v1 t08) are off so all
-# latest models fit on the existing L4 (21.0 / 22.0 GiB VRAM) without upgrading
-# to g6e.xlarge. gcp-platform's fast_executor_hostname must match and point a
-# DNS-only record at output fast_executor_public_ip.
+# Phase 2: one g6.xlarge (NVIDIA L4 24 GB / 16 GiB RAM, ~$0.80/hr) serving the
+# latest models behind Caddy: Code Mode Executor v6.2 (9B 128x128 blockwise FP8,
+# 10.29 GiB weights + 3 GiB KV at max_num_seqs=64 -> 14.5 GiB), DocPointer v2
+# (0.6B KL+MSE distilled) + Tools Head v2 (0.6B) sharing one embed_tokens table
+# (1.93 GiB loaded / 2.40 GiB peak under 2.5 GiB cap), and shadow CPM packer v2
+# (0.8B, 3 GiB cap). Total peak 21.0 / 22.0 GiB on the existing L4 without
+# upgrading to g6e.xlarge. gcp-platform's fast_executor_hostname must match and
+# point a DNS-only record at output fast_executor_public_ip.
 enable_fast_executor            = true
 size                            = "gpu-l4"
 executor_hostname               = "fast-executor.heyditto.ai"
@@ -17,8 +18,9 @@ enable_executor                 = true
 enable_docpointer_v1            = false
 enable_tools_head_v1            = false
 enable_docpointer_v2            = true
-executor_kv_cache_gib           = 2
-executor_gpu_memory_utilization = 0.35
-docpointer_gpu_memory_gib       = 10
-docpointer_host_memory_gib      = 3
+executor_kv_cache_gib           = 3
+executor_gpu_memory_utilization = 0.65
+executor_max_num_seqs           = 64
+docpointer_gpu_memory_gib       = 2.5
+docpointer_host_memory_gib      = 2.5
 cpm_gpu_memory_gib              = 3

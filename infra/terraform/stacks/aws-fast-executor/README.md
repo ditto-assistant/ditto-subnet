@@ -7,10 +7,9 @@ backend#5375).
 
 | Server | Model (public Hippius Hub `ditto` project, or Hugging Face) | Endpoint |
 |---|---|---|
-| Code Mode executor | `ditto/qwen35-2b-codemode-executor:v3` (Qwen3.5-2B, merged) | `POST /v1/chat/completions` (vLLM, tools, `qwen3_coder` parser, thinking off) |
-| Tools head | `ditto/qwen35-tools-head:t08-merged` (Qwen3.5-0.8B bi-encoder, merged) | `POST /v1/embeddings` (vLLM pooling runner) |
-| CPM span packer, **shadow only** | `ditto/qwen35-cpm-span:recall-r48-m4-t6` (the `r48` LoRA plus slots/count span head on public `Qwen/Qwen3.5-0.8B` at a pinned commit, recall decoding) | `POST /v1/cpm/pack` (`files/cpm_server.py`) |
-| Doc pointer (two encoders, one process) | base `Qwen/Qwen3-Embedding-0.6B` at commit `97b0c614…` (served as `ditto/qwen3-emb-0.6b`) and query encoder `ditto/qwen3-emb-docpointer:q1-merged` (the same model with a query-side LoRA merged, served as `ditto/qwen3-emb-docpointer-q1`) | `POST /v1/embeddings` by `"model"` (`files/docpointer_server.py`) |
+| Code Mode executor | `ditto/qwen35-9b-codemode-executor:v6.2-fp8` (Qwen3.5-9B / Affine-I-9B merged SFT, 128×128 blockwise FP8, served as `ditto/qwen35-2b-codemode-executor-v1`) | `POST /v1/chat/completions` (vLLM, tools, `qwen3_coder` parser, thinking off, `--max-num-seqs 64`) |
+| Doc pointer + Tools head v2 (two 0.6B encoders, one process) | DocPointer v2 `ditto/qwen3-emb-docpointer:v2-0.6b-distill` (served as `ditto/qwen3-emb-docpointer-v2`) and Tools Head v2 `ditto/qwen3-emb-toolshead:v2-0.6b-merged` (served as `ditto/qwen3-emb-toolshead-v2`), sharing one 0.3 GiB embedding table and tokenizer | `POST /v1/embeddings` by `"model"` (`files/docpointer_server.py`) |
+| CPM span packer, **shadow only** | `ditto/qwen35-cpm-span:v2-r16-warm` (the LoRA plus slots/count span head on public `Qwen/Qwen3.5-0.8B` at a pinned commit, recall decoding) | `POST /v1/cpm/pack` (`files/cpm_server.py`) |
 
 **Inert by default.** Merging and applying this root creates nothing. Two
 switches, both `false`, turn it on in two reviewed applies:
@@ -126,26 +125,26 @@ for the executor and the tools head, and its own Python (torch 2.13,
 transformers 5.19, accelerate) for the CPM packer and the doc pointer. Both
 vLLM servers run `--language-model-only` (no vision tower).
 
-| Server | Flags | Budget | Smoke-test peak |
+| Server | Flags | Budget | Measured peak |
 |---|---|---|---|
-| executor | `--max-model-len 16384`, `--kv-cache-memory-bytes` 4 GiB (`executor_kv_cache_gib`), guard `--gpu-memory-utilization 0.5` | weights 3.6 GiB + 4 GiB KV (≈ 284k tokens, 17× a full 16k context) + activations | 9.1 GiB |
-| tools head | `--runner pooling --convert embed`, LAST pooling, normalised, `--max-model-len 512`, 0.5 GiB KV (`embed_kv_cache_gib`), guard 0.2 | weights 1.4 GiB + KV + activations | 3.1 GiB |
-| CPM packer | bfloat16, `torch.cuda.set_per_process_memory_fraction` cap 4 GiB (`cpm_gpu_memory_gib`) | 2.45 GiB for one 8k-token document | 4.0 GiB (at the cap) |
-| doc pointer | bfloat16, PyTorch cap 2.5 GiB (`docpointer_gpu_memory_gib`), plus 0.5 GiB budgeted for its CUDA context | weights 1.9 GiB (two encoders, one shared 0.3 GiB embedding table) + one batch of at most 64 inputs and 8,192 padded tokens | not yet measured on an L4 |
+| executor (`v6.2-9B-FP8`) | `--max-model-len 16384`, `--max-num-seqs 64`, `--kv-cache-memory-bytes` 3 GiB (`executor_kv_cache_gib`), guard `--gpu-memory-utilization 0.65` | weights 10.29 GiB + 3 GiB KV (80,195 tokens, 4.89× full 16k concurrency) + ~1.18 GiB CUDA graphs/activations (11.6 GiB fixed budgeted) | 14.47 GiB |
+| doc pointer + tools head v2 | bfloat16, PyTorch cap 2.5 GiB (`docpointer_gpu_memory_gib`), plus 0.5 GiB budgeted for its CUDA context | weights 1.93 GiB (two 0.6B encoders sharing one 0.3 GiB embedding table) + one 8,192-token batch | 2.40 GiB |
+| CPM packer | bfloat16, `torch.cuda.set_per_process_memory_fraction` cap 3 GiB (`cpm_gpu_memory_gib`) | 2.45 GiB for one 8k-token document | 3.0 GiB (at the cap) |
 
-The KV caches are fixed sizes, not fractions, so the split does not depend on
+The KV cache is a fixed size, not a fraction, so the split does not depend on
 start order. vLLM still refuses to start unless its `--gpu-memory-utilization`
-fraction of the device is free; 0.5 and 0.2 of an L4 are free whichever server
-starts last. Measured peak for the whole device under a mixed burst (8
-executor turns, two 1,500-tool embedding requests and four 8k-token packs at
-once): **16.6 GiB**, against about 22 GiB usable on an L4.
+fraction of the device is free; 0.65 of an L4 is free even when the executor
+starts last (6.4 GiB <= 0.35 × 22 GiB = 7.7 GiB). Total budgeted peak for the
+three active servers plus 0.4 GiB device overhead is **21.0 GiB** against about
+22 GiB usable on an L4 (`g6.xlarge`, $0.80/hr), keeping the entire stack off a
+larger `g6e.xlarge` (L40S).
 
-Every plan checks the four settings together (`variables.tf`
-`cpm_gpu_memory_gib`), using these peaks less their KV caches (executor
-5.1 GiB, tools head 2.6 GiB, 0.4 GiB for the device) and the doc pointer's
-cap plus 0.5 GiB: all four at peak fit 22 GiB (19.6 GiB with the defaults),
-and each vLLM's start guard still holds with the other three servers at peak.
-The executor's KV cache can no longer grow to 8 GiB beside the doc pointer.
+Every plan checks the active servers together (`variables.tf`
+`cpm_gpu_memory_gib`), using measured peaks less KV caches (executor 11.6 GiB,
+retired tools head v1 2.6 GiB, 0.4 GiB for the device) and the doc pointer's
+cap plus 0.5 GiB: all active servers at peak fit 22 GiB (21.0 GiB with the
+defaults), and each enabled vLLM's start guard still holds with the other
+servers at peak.
 
 **Host memory is the tighter limit.** The g6.xlarge has 15 GiB and no swap;
 each vLLM server holds about 3.3–3.6 GiB and the CPM packer about 2.5 GiB,

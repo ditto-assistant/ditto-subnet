@@ -364,6 +364,7 @@ locals {
     caddy_image                      = var.caddy_image
     served_model_name                = var.served_model_name
     max_model_len                    = var.max_model_len
+    executor_max_num_seqs            = var.executor_max_num_seqs
     tools_head_served_name           = var.tools_head_served_name
     cpm_served_name                  = var.cpm_served_name
     executor_kv_cache_bytes          = floor(var.executor_kv_cache_gib * 1073741824)

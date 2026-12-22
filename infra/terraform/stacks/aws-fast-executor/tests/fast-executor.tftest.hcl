@@ -37,14 +37,15 @@ variables {
   size                            = "gpu-l4"
   executor_hostname               = "executor.test.heyditto.ai"
   enable_executor                 = true
-  enable_docpointer_v1            = true
-  enable_tools_head_v1            = true
-  enable_docpointer_v2            = false
-  executor_kv_cache_gib           = 4
-  executor_gpu_memory_utilization = 0.5
+  enable_docpointer_v1            = false
+  enable_tools_head_v1            = false
+  enable_docpointer_v2            = true
+  executor_kv_cache_gib           = 3
+  executor_gpu_memory_utilization = 0.65
+  executor_max_num_seqs           = 64
   docpointer_gpu_memory_gib       = 2.5
   docpointer_host_memory_gib      = 2.5
-  cpm_gpu_memory_gib              = 4
+  cpm_gpu_memory_gib              = 3
 }
 
 run "merging_creates_nothing" {
@@ -167,12 +168,12 @@ run "enabled_executor_shape" {
     error_message = "DITTO_EXECUTOR_MODEL stays the served name the backend already uses."
   }
   assert {
-    condition     = output.fast_executor_tools_head_model == "ditto/qwen35-tools-head-t08" && output.fast_executor_cpm_model == "ditto/qwen35-cpm-span-v2-r16-warm"
+    condition     = output.fast_executor_tools_head_model == "ditto/qwen3-emb-toolshead-v2" && output.fast_executor_cpm_model == "ditto/qwen35-cpm-span-v2-r16-warm"
     error_message = "The embeddings and CPM model ids are published."
   }
   assert {
-    condition     = jsonencode(output.fast_executor_docpointer_models) == jsonencode(["ditto/qwen3-emb-0.6b", "ditto/qwen3-emb-docpointer-q1"]) && jsonencode(local.executor_config.docpointer_models) == jsonencode(output.fast_executor_docpointer_models)
-    error_message = "The doc pointer's served names (backend DocPointerBaseModel, DocPointerQueryModel) are published and routed."
+    condition     = jsonencode(output.fast_executor_docpointer_models) == jsonencode(["ditto/qwen3-emb-docpointer-v2", "ditto/qwen3-emb-toolshead-v2"]) && jsonencode(local.executor_config.docpointer_models) == jsonencode(output.fast_executor_docpointer_models)
+    error_message = "The v2 doc pointer and tools head served names are published and routed."
   }
   assert {
     condition     = !contains(keys(local.executor_config), "hippius_secret_id") && local.executor_config.api_key_secret_id == "ditto-fast-executor/api-key"
@@ -180,17 +181,18 @@ run "enabled_executor_shape" {
   }
   assert {
     condition = (
-      local.executor_config.models.executor.revision == "v5.1" &&
-      local.executor_config.models.tools_head.revision == "t08-merged" &&
+      local.executor_config.models.executor.repository == "ditto/qwen35-9b-codemode-executor" &&
+      local.executor_config.models.executor.revision == "v6.2-fp8" &&
+      local.executor_config.models.executor.sha256["model.safetensors.index.json"] == "8793f2af7f0fcea6cd497fbe9711f6429a4f6c3f86b98350a170176db731def0" &&
       local.executor_config.models.cpm.revision == "v2-r16-warm" &&
       local.executor_config.models.cpm.sha256["span_head.safetensors"] == "2a472fd876af360437ad6319a2b6fb0620624b61938eed2923c448496f2658d7" &&
       local.executor_config.models.cpm_base.revision == "2fc06364715b967f1860aea9cf38778875588b17" &&
-      local.executor_config.models.docpointer_base.revision == "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3" &&
-      local.executor_config.models.docpointer_base.sha256["model.safetensors"] == "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd" &&
-      local.executor_config.models.docpointer_query.revision == "q1-merged" &&
-      local.executor_config.models.docpointer_query.sha256["model.safetensors"] == "45222fbf2236acfb9e86c02886882a94a05b512a8f1bcd6337f236b156eca0b3"
+      local.executor_config.models.docpointer_v2.revision == "v2-0.6b-distill" &&
+      local.executor_config.models.docpointer_v2.sha256["model.safetensors"] == "66b909f43432e23177f3762ccd9a3878d0108c6bb3b0a4a1b5d91984ab4a1a48" &&
+      local.executor_config.models.tools_head_v2.revision == "v2-0.6b-merged" &&
+      local.executor_config.models.tools_head_v2.sha256["model.safetensors"] == "e7ff538e5e57f705320473aa908ab6355a2dec09c8708f9caad83ce6ec4cb777"
     )
-    error_message = "The boot pulls executor v5.1, tools head t08-merged, CPM v2-r16-warm on its pinned base, and both doc pointer encoders, files pinned."
+    error_message = "The boot pulls executor v6.2-fp8, CPM v2-r16-warm on its pinned base, DocPointer v2 0.6B distilled, and Tools Head v2 0.6B, all files pinned."
   }
   assert {
     condition     = alltrue([for m in values(local.executor_config.models) : length(m.sha256) > 0 && contains(["hippius", "huggingface"], m.source)])
@@ -213,17 +215,16 @@ run "user_data_serves_the_contract" {
   assert {
     condition = alltrue([for flag in [
       "--served-model-name 'ditto/qwen35-2b-codemode-executor-v1'", "--max-model-len '16384'",
+      "--max-num-seqs '64'",
       "--enable-auto-tool-choice --tool-call-parser qwen3_coder --enable-prompt-tokens-details",
       "--default-chat-template-kwargs '{\"enable_thinking\": false}'",
-      "--kv-cache-memory-bytes '4294967296'", "--kv-cache-memory-bytes '536870912'",
-      "--served-model-name 'ditto/qwen35-tools-head-t08'", "--runner pooling --convert embed",
-      "--pooler-config '{\"pooling_type\": \"LAST\", \"use_activation\": true}'",
-      "--model-name 'ditto/qwen35-cpm-span-v2-r16-warm'", "--gpu-memory-gib '4'",
-      "--model 'ditto/qwen3-emb-0.6b=/models/base'", "--model 'ditto/qwen3-emb-docpointer-q1=/models/query'",
+      "--kv-cache-memory-bytes '3221225472'", "--gpu-memory-utilization '0.65'",
+      "--model-name 'ditto/qwen35-cpm-span-v2-r16-warm'", "--gpu-memory-gib '3'",
+      "--model 'ditto/qwen3-emb-docpointer-v2=/models/v2'", "--model 'ditto/qwen3-emb-toolshead-v2=/models/toolshead_v2'",
       "--gpu-memory-gib '2.5'", "--memory '2560m' --memory-swap '2560m'",
       "export VLLM_API_KEY=\"$(cat /run/secrets/executor-api-key)\"",
     ] : strcontains(local.user_data, flag)])
-    error_message = "The four servers get their contract flags, the memory split, and a file-sourced key."
+    error_message = "The active servers get their contract flags, the memory split, and a file-sourced key."
   }
   assert {
     condition     = !strcontains(local.user_data, "--api-key ") && !strcontains(local.user_data, "--api-key=")
@@ -299,36 +300,34 @@ run "rejects_a_cpm_cap_out_of_range" {
   expect_failures = [var.cpm_gpu_memory_gib]
 }
 
-# The defaults, stated: 19.6 of 22 GiB at peak, and both start guards hold.
+# The defaults, stated: 21.0 of 22 GiB at peak, and the executor start guard holds.
 run "accepts_the_default_memory_split" {
   command = plan
   variables {
-    enable_fast_executor_secrets = true
-    enable_fast_executor         = true
-    executor_kv_cache_gib        = 4
-    embed_kv_cache_gib           = 0.5
-    cpm_gpu_memory_gib           = 4
-    docpointer_gpu_memory_gib    = 2.5
+    enable_fast_executor_secrets    = true
+    enable_fast_executor            = true
+    executor_kv_cache_gib           = 3
+    executor_gpu_memory_utilization = 0.65
+    cpm_gpu_memory_gib              = 3
+    docpointer_gpu_memory_gib       = 2.5
   }
 
   assert {
-    condition     = strcontains(local.user_data, "--kv-cache-memory-bytes '4294967296'") && strcontains(local.user_data, "--gpu-memory-gib '4'") && strcontains(local.user_data, "--gpu-memory-gib '2.5'")
+    condition     = strcontains(local.user_data, "--kv-cache-memory-bytes '3221225472'") && strcontains(local.user_data, "--max-num-seqs '64'") && strcontains(local.user_data, "--gpu-memory-gib '3'") && strcontains(local.user_data, "--gpu-memory-gib '2.5'")
     error_message = "The default split reaches the servers."
   }
 }
 
-# A larger executor cache still fits: 20.6 of 22 GiB, starts 10.5 and 17.5.
+# A slightly larger executor cache still fits: 22.0 of 22 GiB, executor start 6.4 <= 7.7.
 run "accepts_a_larger_split_that_fits" {
   command = plan
   variables {
-    executor_kv_cache_gib = 5
-    embed_kv_cache_gib    = 0.5
-    cpm_gpu_memory_gib    = 4
+    executor_kv_cache_gib = 4
+    cpm_gpu_memory_gib    = 3
   }
 }
 
-# The executor's old 8 GiB cache no longer fits beside the doc pointer:
-# with the other three at peak the tools head could not start (19.5 > 17.6).
+# An 8 GiB executor cache exceeds the L4 beside DocPointer v2 0.6B and CPM.
 run "rejects_the_old_executor_cache_beside_the_doc_pointer" {
   command = plan
   variables {
@@ -337,13 +336,21 @@ run "rejects_the_old_executor_cache_beside_the_doc_pointer" {
   expect_failures = [var.cpm_gpu_memory_gib]
 }
 
-# A doc pointer cap that leaves the executor no room to start: 14 > 11 GiB.
+# A doc pointer cap that leaves the executor no room to start: 9.9 > 7.7 GiB.
 run "rejects_a_doc_pointer_cap_that_starves_the_executor_start" {
   command = plan
   variables {
     docpointer_gpu_memory_gib = 6
   }
   expect_failures = [var.cpm_gpu_memory_gib]
+}
+
+run "rejects_executor_max_num_seqs_out_of_range" {
+  command = plan
+  variables {
+    executor_max_num_seqs = 2048
+  }
+  expect_failures = [var.executor_max_num_seqs]
 }
 
 run "rejects_a_doc_pointer_host_memory_cap_out_of_range" {
@@ -364,6 +371,16 @@ run "rejects_a_doc_pointer_revision_without_its_weights_pinned" {
   expect_failures = [var.docpointer_query_sha256]
 }
 
+run "rejects_docpointer_v2_without_weights_pinned" {
+  command = plan
+  variables {
+    docpointer_v2_sha256 = {
+      "config.json" = "71cefc44ad3bb309147caf795e2e12eb5b27724e740a7376322b34d6d0f056a5"
+    }
+  }
+  expect_failures = [var.docpointer_v2_sha256]
+}
+
 # The doc pointer's names must not shadow the tools head's: Caddy would route
 # every tools-head request to the doc pointer.
 run "rejects_a_doc_pointer_name_that_shadows_the_tools_head" {
@@ -374,36 +391,33 @@ run "rejects_a_doc_pointer_name_that_shadows_the_tools_head" {
   expect_failures = [var.docpointer_query_served_name]
 }
 
-# Each value is in its own range, but together they need 24 + 8.1 GiB.
+# Each value is in its own range, but together they need 11.6 + 12 + 8 + 2.5 + 0.9 = 35 GiB.
 run "rejects_a_split_over_the_l4" {
   command = plan
   variables {
     executor_kv_cache_gib = 12
-    embed_kv_cache_gib    = 4
     cpm_gpu_memory_gib    = 8
   }
   expect_failures = [var.cpm_gpu_memory_gib]
 }
 
-# 12 + 4 + 3 GiB: the two caches alone leave too little for weights.
+# 12 + 3 GiB: the KV cache alone leaves too little for weights.
 run "rejects_caches_that_crowd_out_the_weights" {
   command = plan
   variables {
     executor_kv_cache_gib = 12
-    embed_kv_cache_gib    = 4
     cpm_gpu_memory_gib    = 3
   }
   expect_failures = [var.cpm_gpu_memory_gib]
 }
 
-# Fits at peak (21.1 of 22 GiB), but with the tools head and CPM at peak the
-# executor's vLLM could not find 0.5 of the device free to start.
+# Fits at peak (21.0 of 22 GiB), but with CPM at 5 GiB and DocPointer at 2.5 GiB
+# the executor's vLLM could not find 0.65 of the device free to start (8.4 > 7.7).
 run "rejects_a_split_the_executor_cannot_start_into" {
   command = plan
   variables {
     executor_kv_cache_gib = 1
-    embed_kv_cache_gib    = 4
-    cpm_gpu_memory_gib    = 8
+    cpm_gpu_memory_gib    = 5
   }
   expect_failures = [var.cpm_gpu_memory_gib]
 }
@@ -451,9 +465,12 @@ run "docpointer_v2_prod_shape" {
     enable_fast_executor_secrets = true
     enable_fast_executor         = true
     enable_executor              = false
+    enable_docpointer_v1         = true
+    enable_tools_head_v1         = true
     enable_docpointer_v2         = true
     docpointer_gpu_memory_gib    = 12.5
     docpointer_host_memory_gib   = 4
+    cpm_gpu_memory_gib           = 4
   }
 
   assert {
@@ -463,13 +480,13 @@ run "docpointer_v2_prod_shape" {
       "ditto/qwen3-emb-docpointer-v2",
       "ditto/qwen3-emb-toolshead-v2",
     ])
-    error_message = "DocPointer v2 publishes and routes all four embedding models."
+    error_message = "DocPointer v2 with v1 enabled publishes and routes all four embedding models."
   }
   assert {
     condition = (
       !contains(keys(local.executor_config.models), "executor") &&
-      local.executor_config.models.docpointer_v2.revision == "v2-4b-merged" &&
-      local.executor_config.models.docpointer_v2.sha256["model.safetensors.index.json"] == "dc1f9b1f04f580c196828b455251ec7f8f5d6521a90c9efeb03377ebc9945cee" &&
+      local.executor_config.models.docpointer_v2.revision == "v2-0.6b-distill" &&
+      local.executor_config.models.docpointer_v2.sha256["model.safetensors"] == "66b909f43432e23177f3762ccd9a3878d0108c6bb3b0a4a1b5d91984ab4a1a48" &&
       local.executor_config.models.tools_head_v2.revision == "v2-0.6b-merged" &&
       local.executor_config.models.tools_head_v2.sha256["model.safetensors"] == "e7ff538e5e57f705320473aa908ab6355a2dec09c8708f9caad83ce6ec4cb777"
     )
@@ -491,6 +508,8 @@ run "rejects_docpointer_v2_with_executor" {
   variables {
     size                 = "gpu-l4"
     enable_executor      = true
+    enable_docpointer_v1 = true
+    enable_tools_head_v1 = false
     enable_docpointer_v2 = true
   }
   expect_failures = [var.enable_docpointer_v2]
@@ -499,18 +518,22 @@ run "rejects_docpointer_v2_with_executor" {
 run "allows_docpointer_v2_with_executor_on_l40s" {
   command = plan
   variables {
-    enable_fast_executor_secrets = true
-    enable_fast_executor         = true
-    size                         = "gpu-l40s"
-    enable_executor              = true
-    enable_docpointer_v2         = true
-    docpointer_gpu_memory_gib    = 12.5
-    docpointer_host_memory_gib   = 4
+    enable_fast_executor_secrets    = true
+    enable_fast_executor            = true
+    size                            = "gpu-l40s"
+    enable_executor                 = true
+    enable_docpointer_v1            = true
+    enable_tools_head_v1            = true
+    enable_docpointer_v2            = true
+    executor_gpu_memory_utilization = 0.5
+    docpointer_gpu_memory_gib       = 12.5
+    docpointer_host_memory_gib      = 4
+    cpm_gpu_memory_gib              = 4
   }
 
   assert {
-    condition     = contains(keys(local.executor_config.models), "executor") && local.executor_config.models.executor.revision == "v5.1" && contains(keys(local.executor_config.models), "docpointer_v2") && strcontains(local.user_data, "NVIDIA L40S")
-    error_message = "On gpu-l40s (48 GB L40S), executor v5.1 and DocPointer v2 run together with the NVIDIA L40S GPU check."
+    condition     = contains(keys(local.executor_config.models), "executor") && local.executor_config.models.executor.revision == "v6.2-fp8" && contains(keys(local.executor_config.models), "docpointer_v2") && strcontains(local.user_data, "NVIDIA L40S")
+    error_message = "On gpu-l40s (48 GB L40S), executor v6.2-fp8 and DocPointer v2 + retired v1 models run together with the NVIDIA L40S GPU check."
   }
 }
 
@@ -524,24 +547,27 @@ run "latest_only_models_fit_on_l4" {
     enable_docpointer_v1            = false
     enable_tools_head_v1            = false
     enable_docpointer_v2            = true
-    executor_kv_cache_gib           = 2
-    executor_gpu_memory_utilization = 0.35
-    docpointer_gpu_memory_gib       = 10
-    docpointer_host_memory_gib      = 3
+    executor_kv_cache_gib           = 3
+    executor_gpu_memory_utilization = 0.65
+    executor_max_num_seqs           = 64
+    docpointer_gpu_memory_gib       = 2.5
+    docpointer_host_memory_gib      = 2.5
     cpm_gpu_memory_gib              = 3
   }
 
   assert {
     condition = (
       contains(keys(local.executor_config.models), "executor") &&
+      local.executor_config.models.executor.revision == "v6.2-fp8" &&
       contains(keys(local.executor_config.models), "docpointer_v2") &&
+      local.executor_config.models.docpointer_v2.revision == "v2-0.6b-distill" &&
       contains(keys(local.executor_config.models), "tools_head_v2") &&
       contains(keys(local.executor_config.models), "cpm") &&
       !contains(keys(local.executor_config.models), "tools_head") &&
       !contains(keys(local.executor_config.models), "docpointer_base") &&
       !contains(keys(local.executor_config.models), "docpointer_query")
     )
-    error_message = "Latest-only L4 config pulls only Executor v5.1, DocPointer v2, Tools Head v2, and CPM v2, omitting retired v1 checkpoints."
+    error_message = "Latest-only L4 config pulls only Executor v6.2-fp8, DocPointer v2 0.6B distilled, Tools Head v2, and CPM v2, omitting retired v1 checkpoints."
   }
   assert {
     condition = (
@@ -558,13 +584,14 @@ run "latest_only_models_fit_on_l4" {
     condition = (
       strcontains(local.user_data, "NVIDIA L4") &&
       !strcontains(local.user_data, "NVIDIA L40S") &&
-      strcontains(local.user_data, "--gpu-memory-utilization '0.35'") &&
-      strcontains(local.user_data, "--kv-cache-memory-bytes '2147483648'") &&
+      strcontains(local.user_data, "--gpu-memory-utilization '0.65'") &&
+      strcontains(local.user_data, "--kv-cache-memory-bytes '3221225472'") &&
+      strcontains(local.user_data, "--max-num-seqs '64'") &&
       !strcontains(local.user_data, "--model 'ditto/qwen3-emb-0.6b=/models/base'") &&
       strcontains(local.user_data, "--model 'ditto/qwen3-emb-docpointer-v2=/models/v2'") &&
       strcontains(local.user_data, "--model 'ditto/qwen3-emb-toolshead-v2=/models/toolshead_v2'")
     )
-    error_message = "Latest-only L4 user data checks for NVIDIA L4, sets executor 2 GiB KV / 0.35 guard, and serves only v2 docpointer/tools-head models."
+    error_message = "Latest-only L4 user data checks for NVIDIA L4, sets executor 3 GiB KV / 0.65 guard / max-num-seqs 64, and serves only v2 docpointer/tools-head models."
   }
 }
 
