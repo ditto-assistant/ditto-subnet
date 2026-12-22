@@ -79,6 +79,9 @@ from ditto.api_server.generator_identity import (
     generator_identities,
 )
 from ditto.api_server.generator_rounds import (
+    CHAIN_BLOCK_SECONDS,
+    DEFAULT_SUBNET_TEMPO,
+    MAX_COLUMNS,
     column_views,
     get_round,
     hotkey_round_points,
@@ -769,8 +772,43 @@ async def public_challenger_queue(
             epochs_per_round=settings.epochs_per_round,
         )
     )
+    tempo = (
+        schedule.tempo
+        if schedule.tempo is not None and schedule.tempo > 0
+        else DEFAULT_SUBNET_TEMPO
+    )
+    round_duration_seconds = (
+        max(1, schedule.epochs_per_round) * tempo * CHAIN_BLOCK_SECONDS
+    )
+    round_duration_hours = round_duration_seconds / 3600.0
+    estimated_rounds_per_day = (
+        round(86400.0 / round_duration_seconds, 2)
+        if round_duration_seconds > 0
+        else 0.0
+    )
+    seated_challengers = sum(
+        1
+        for entry in selection.queue
+        if (column := by_submission.get(str(entry.row.submission_id))) is not None
+        and not column["counted"]
+    )
+    effective_slots_per_round = (
+        seated_challengers
+        if seated_challengers > 0
+        else (
+            max(
+                0,
+                min(
+                    settings.challenger_columns, MAX_COLUMNS - settings.counted_columns
+                ),
+            )
+            if settings.challenger_columns > 0
+            else 0
+        )
+    )
     entries: list[PublicGeneratorChallengerQueueEntry] = []
     position = 0
+    waiting_ahead = 0
     in_flight_count = 0
     for entry in selection.queue:
         row = entry.row
@@ -785,8 +823,19 @@ async def public_challenger_queue(
         else:
             status = "waiting"
         pickable = entry.in_flight_round is None and status != "owner_has_column"
+        estimated_wait_rounds: int | None = None
+        estimated_wait_hours: float | None = None
         if pickable:
             position += 1
+            if status in ("counted", "challenger"):
+                estimated_wait_rounds = 0
+                estimated_wait_hours = 0.0
+            elif effective_slots_per_round > 0:
+                estimated_wait_rounds = 1 + (waiting_ahead // effective_slots_per_round)
+                estimated_wait_hours = round(
+                    estimated_wait_rounds * round_duration_hours, 2
+                )
+                waiting_ahead += 1
         elif entry.in_flight_round is not None:
             in_flight_count += 1
         identity = identities.get(row.submission_id)
@@ -809,6 +858,8 @@ async def public_challenger_queue(
                 ),
                 status=status,
                 in_flight_round=entry.in_flight_round,
+                estimated_wait_rounds=estimated_wait_rounds,
+                estimated_wait_hours=estimated_wait_hours,
             )
         )
     return PublicGeneratorChallengerQueueResponse(
@@ -820,6 +871,8 @@ async def public_challenger_queue(
         waiting_count=position,
         in_flight_count=in_flight_count,
         awaiting_qualification=awaiting,
+        incumbent_upgrade_count=len(selection.incumbent_upgrade_ids),
+        estimated_rounds_per_day=estimated_rounds_per_day,
         entries=entries,
         generated_at=now,
     )

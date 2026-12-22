@@ -46325,6 +46325,10 @@ export interface components {
             avatar_url?: string | null;
             /** Effective Position */
             effective_position?: number | null;
+            /** Estimated Wait Hours */
+            estimated_wait_hours?: number | null;
+            /** Estimated Wait Rounds */
+            estimated_wait_rounds?: number | null;
             /** Family Position */
             family_position: number;
             /** In Flight Round */
@@ -46365,12 +46369,22 @@ export interface components {
             /** Entries */
             entries?: components["schemas"]["PublicGeneratorChallengerQueueEntry"][];
             /**
+             * Estimated Rounds Per Day
+             * @default 0
+             */
+            estimated_rounds_per_day: number;
+            /**
              * Generated At
              * Format: date-time
              */
             generated_at: string;
             /** In Flight Count */
             in_flight_count: number;
+            /**
+             * Incumbent Upgrade Count
+             * @default 0
+             */
+            incumbent_upgrade_count: number;
             schedule: components["schemas"]["GeneratorRoundSchedule"];
             /** Waiting Count */
             waiting_count: number;

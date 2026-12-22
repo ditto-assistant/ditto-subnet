@@ -292,6 +292,14 @@ class PublicGeneratorChallengerQueueEntry(RoundModel):
     """What a round opened now would do with it: ``challenger`` or ``counted``,
     ``in_flight`` (see ``in_flight_round``), ``owner_has_column``, or ``waiting``."""
     in_flight_round: int | None = None
+    estimated_wait_rounds: int | None = None
+    """Estimated rounds after the next opening before this submission is seated
+    (``0`` when already seated as ``counted`` or ``challenger`` in the next
+    round; ``None`` when ``in_flight``, ``owner_has_column``, or no challenger
+    slots are available)."""
+    estimated_wait_hours: float | None = None
+    """Estimated wall-clock hours corresponding to ``estimated_wait_rounds``
+    under the current round cadence."""
 
 
 class PublicGeneratorChallengerQueueResponse(RoundModel):
@@ -308,6 +316,12 @@ class PublicGeneratorChallengerQueueResponse(RoundModel):
     """Total never-scored qualified generators currently being measured in a round."""
     awaiting_qualification: int
     """Active generator submissions still waiting to qualify."""
+    incumbent_upgrade_count: int = 0
+    """Pending direct single-hop replacements of recently scored top-N
+    incumbents competing for challenger slots."""
+    estimated_rounds_per_day: float = 0.0
+    """Expected rounds per 24 hours from ``epochs_per_round``, subnet tempo,
+    and 12-second block time."""
     entries: list[PublicGeneratorChallengerQueueEntry] = Field(default_factory=list)
     generated_at: datetime
 
