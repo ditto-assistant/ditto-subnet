@@ -2,6 +2,36 @@
 
 <!-- version list -->
 
+## v0.561.0 (2026-12-22)
+
+### Bug Fixes
+
+- **platform,backroom**: Harden transcript verification and add quorum-integrity collusion telemetry
+  ([#3903](https://github.com/ditto-assistant/ditto-subnet/pull/3903),
+  [`35e6900`](https://github.com/ditto-assistant/ditto-subnet/commit/35e69007eebe4b1db81855bd358d8a6f9895787a))
+
+- **validator**: Support per-validator W&B credentials and secret files
+  ([#3889](https://github.com/ditto-assistant/ditto-subnet/pull/3889),
+  [`24e6c82`](https://github.com/ditto-assistant/ditto-subnet/commit/24e6c823d8f3f7231bb8604dd9fbf4ac5460a3cb))
+
+- **validator,platform,backroom**: Align transform-audit rate, expose audit telemetry, and wire
+  advisory code-embedding signal
+  ([#3902](https://github.com/ditto-assistant/ditto-subnet/pull/3902),
+  [`cb3d39f`](https://github.com/ditto-assistant/ditto-subnet/commit/cb3d39ff2b23a699c6b54582722c1b13900dec7f))
+
+### Chores
+
+- **security**: Digest-pin remaining Dockerfile bases and enforce no-latest policy
+  ([#3896](https://github.com/ditto-assistant/ditto-subnet/pull/3896),
+  [`960f5c2`](https://github.com/ditto-assistant/ditto-subnet/commit/960f5c2fe70462b6d20086150cd4b8d1640ca65f))
+
+### Features
+
+- **validator**: Add compatibility-gated rootless host executor boundary
+  ([#3905](https://github.com/ditto-assistant/ditto-subnet/pull/3905),
+  [`57c2989`](https://github.com/ditto-assistant/ditto-subnet/commit/57c2989dae267974948994d98d88613d7103d334))
+
+
 ## v0.560.0 (2026-12-22)
 
 ### Bug Fixes
