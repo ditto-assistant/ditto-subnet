@@ -2,6 +2,67 @@
 
 <!-- version list -->
 
+## v0.560.0 (2026-12-22)
+
+### Bug Fixes
+
+- **dittobench**: Add deterministic LongMemEval judge injection pre-flagging and align judge docs
+  ([#3895](https://github.com/ditto-assistant/ditto-subnet/pull/3895),
+  [`187015e`](https://github.com/ditto-assistant/ditto-subnet/commit/187015ea565f5fe76d790a9848d77ead43e6710e))
+
+- **docker**: Bake numeric non-root USER and pin remaining base images by digest
+  ([#3888](https://github.com/ditto-assistant/ditto-subnet/pull/3888),
+  [`da9e279`](https://github.com/ditto-assistant/ditto-subnet/commit/da9e279593dcbc43cfb08888b94320c836228725))
+
+- **platform**: Add tiered app-level rate limiting on expensive paths
+  ([#3899](https://github.com/ditto-assistant/ditto-subnet/pull/3899),
+  [`7a844c9`](https://github.com/ditto-assistant/ditto-subnet/commit/7a844c9f7a8affaa32f20e8714e91875d60db0a0))
+
+- **platform**: Pin compose images, embedder revision, and enforce non-local Pylon tokens
+  ([#3886](https://github.com/ditto-assistant/ditto-subnet/pull/3886),
+  [`6cd8c6c`](https://github.com/ditto-assistant/ditto-subnet/commit/6cd8c6c1e25f258b80f859891bf54679c2afbe7f))
+
+- **sandbox**: Ship default seccomp profile and AppArmor auto-detection
+  ([#3904](https://github.com/ditto-assistant/ditto-subnet/pull/3904),
+  [`931ef96`](https://github.com/ditto-assistant/ditto-subnet/commit/931ef96b4ede819c751e14bec95f2708791a25a2))
+
+- **scorer**: Enforce high-entropy control auth, bind address, and no loopback bypass
+  ([#3892](https://github.com/ditto-assistant/ditto-subnet/pull/3892),
+  [`78c0f8e`](https://github.com/ditto-assistant/ditto-subnet/commit/78c0f8eb01446c52e72d8a9b87090c123f738835))
+
+- **screener**: Remove rootful host Docker dependencies from screener unit and deploy scripts
+  ([#3900](https://github.com/ditto-assistant/ditto-subnet/pull/3900),
+  [`7a762e8`](https://github.com/ditto-assistant/ditto-subnet/commit/7a762e8e738a45217651c701ec1368ba865bb0c6))
+
+- **screener**: Use capability-scoped tokens and file-backed signing key
+  ([#3890](https://github.com/ditto-assistant/ditto-subnet/pull/3890),
+  [`eb9186a`](https://github.com/ditto-assistant/ditto-subnet/commit/eb9186a2ca0ee57ee7e746264931c8eba6ff5e14))
+
+### Chores
+
+- **infra**: Add Vanta-required labels to GCP Compute Engine VMs (DITTO-3429)
+  ([#3885](https://github.com/ditto-assistant/ditto-subnet/pull/3885),
+  [`52a2683`](https://github.com/ditto-assistant/ditto-subnet/commit/52a2683877cf23fb8b906ddb974e4984858a6823))
+
+- **platform**: Add hardened mac-runner v1.26.1 binary SHA-256 to Mac Compute allowlist
+  ([#3882](https://github.com/ditto-assistant/ditto-subnet/pull/3882),
+  [`a259c77`](https://github.com/ditto-assistant/ditto-subnet/commit/a259c77941c33cff104e7c2a09769f7ac894a9be))
+
+### Features
+
+- **platform**: Add capability-scoped screener tokens and node revocation
+  ([#3901](https://github.com/ditto-assistant/ditto-subnet/pull/3901),
+  [`c416a6d`](https://github.com/ditto-assistant/ditto-subnet/commit/c416a6d7ea69f2fbe9b036561326f0b17ccbf3fe))
+
+- **platform**: Add signed actor-bound admin tokens and IP allowlist
+  ([#3891](https://github.com/ditto-assistant/ditto-subnet/pull/3891),
+  [`a472fb0`](https://github.com/ditto-assistant/ditto-subnet/commit/a472fb0314517b4a1a66f0e2b267084cae4dae1d))
+
+- **platform**: Implement shadow-mode Mac Compute Incentive Mechanism v2
+  ([#3884](https://github.com/ditto-assistant/ditto-subnet/pull/3884),
+  [`64064dd`](https://github.com/ditto-assistant/ditto-subnet/commit/64064dd065696441f08a0590a48d656b59231c0f))
+
+
 ## v0.559.0 (2026-12-21)
 
 ### Chores
