@@ -117,7 +117,7 @@ class ScreenerNodeRevokeRequest(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     environment: Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]{0,31}$")] = "prod"
-    reason: Annotated[str, Field(min_length=8, max_length=300)]
+    reason: Annotated[str, Field(min_length=8)]
     actor: Annotated[str, Field(min_length=1, max_length=120)] = "admin_api"
 
 
