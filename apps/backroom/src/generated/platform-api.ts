@@ -6442,6 +6442,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/transform-audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Transform Audit
+         * @description Transform-audit posture, summary counts, and bounded recent events.
+         */
+        get: operations["get_transform_audit_api_v1_admin_transform_audit_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/treasury-funding": {
         parameters: {
             query?: never;
@@ -14655,6 +14675,34 @@ export interface components {
             /** History */
             history: components["schemas"]["ContinualRetestSettingsRevision"][];
         };
+        /**
+         * AdminCopyCodeEmbeddingEvidence
+         * @description Advisory code-embedding cosine similarity for one pair.
+         *
+         *     Computed only when both sides carry non-empty vectors produced by the same
+         *     non-empty ``code_embed_model`` with matching dimensions. Advisory only;
+         *     never triggers a hold or changes ``bulk_eligible``.
+         */
+        AdminCopyCodeEmbeddingEvidence: {
+            /** Applicable */
+            applicable: boolean;
+            /** Candidate Model */
+            candidate_model?: string | null;
+            /** Cosine */
+            cosine?: number | null;
+            /**
+             * Decision Role
+             * @default advisory
+             */
+            decision_role: string;
+            /** Reference Model */
+            reference_model?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "available" | "missing" | "model_mismatch" | "dimension_mismatch";
+        };
         /** AdminCopyCourtRecommendation */
         AdminCopyCourtRecommendation: {
             /** Agent Id */
@@ -14896,6 +14944,7 @@ export interface components {
             chronology_direction: string;
             /** Chronology Eligible */
             chronology_eligible: boolean;
+            code_embedding?: components["schemas"]["AdminCopyCodeEmbeddingEvidence"] | null;
             /** Current Decision */
             current_decision: string;
             /** Exact Byte Match */
@@ -20107,6 +20156,51 @@ export interface components {
             current: components["schemas"]["TranscriptMirrorSettingsRevision"];
             /** History */
             history: components["schemas"]["TranscriptMirrorSettingsRevision"][];
+        };
+        /**
+         * AdminTransformAuditResponse
+         * @description Read-only summary counts, posture metadata, and bounded audit events.
+         */
+        AdminTransformAuditResponse: {
+            /** Bench Version */
+            bench_version?: number | null;
+            /**
+             * Enforced Count
+             * @description Transform-audit entries with enforced=true matching bench_version.
+             */
+            enforced_count: number;
+            /** Events */
+            events: components["schemas"]["TransformAuditEntryView"][];
+            /**
+             * Failed Count
+             * @description Transform-audit entries with failed=true matching bench_version.
+             */
+            failed_count: number;
+            /**
+             * Failed Only
+             * @default false
+             */
+            failed_only: boolean;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** Latest Created At */
+            latest_created_at?: string | null;
+            /** Limit */
+            limit: number;
+            posture: components["schemas"]["TransformAuditPostureView"];
+            /**
+             * Total Events
+             * @description Total transform_audit entries matching bench_version.
+             */
+            total_events: number;
+            /**
+             * Truncated
+             * @description More matching events exist beyond limit.
+             */
+            truncated: boolean;
         };
         /** AdminTreasuryRuntimeRequest */
         AdminTreasuryRuntimeRequest: {
@@ -56350,6 +56444,106 @@ export interface components {
             /** Revision */
             revision: number;
         };
+        /**
+         * TransformAuditEntryView
+         * @description One transform-audit event from the append-only score audit log.
+         */
+        TransformAuditEntryView: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /**
+             * Base Only
+             * @default 0
+             */
+            base_only: number;
+            /** Bench Version */
+            bench_version?: number | null;
+            /**
+             * Both Correct
+             * @default 0
+             */
+            both_correct: number;
+            /**
+             * Both Wrong
+             * @default 0
+             */
+            both_wrong: number;
+            /**
+             * Created At
+             * Format: date-time
+             * @description When Platform appended the entry to score_audit_log (UTC).
+             */
+            created_at: string;
+            /**
+             * Discordant
+             * @description Discordant audit pairs (base_only + transform_only).
+             */
+            discordant: number;
+            /**
+             * Enforced
+             * @description Whether Platform finalization acted on this verdict to hold the agent (false for observational entries).
+             */
+            enforced: boolean;
+            /**
+             * Failed
+             * @description True when discordant >= min_discordant and pvalue <= alpha.
+             */
+            failed: boolean;
+            /**
+             * Pvalue
+             * @description One-sided exact binomial p-value for base_only vs discordant; null when discordant < min_discordant.
+             */
+            pvalue?: number | null;
+            /**
+             * Seq
+             * @description score_audit_log append order.
+             */
+            seq: number;
+            /**
+             * Transform Only
+             * @default 0
+             */
+            transform_only: number;
+        };
+        /**
+         * TransformAuditPostureView
+         * @description Effective transform-audit posture across Platform and the Go scorer.
+         */
+        TransformAuditPostureView: {
+            /**
+             * Audit Alpha
+             * @description One-sided exact binomial significance threshold used by Platform's observational brittleness verdict.
+             */
+            audit_alpha: number;
+            /**
+             * Audit Bps
+             * @description Per-case transform-audit selection rate in basis points, matching datagen persona.AuditBps and validator AUDIT_BPS.
+             */
+            audit_bps: number;
+            /**
+             * Min Discordant
+             * @description Minimum discordant audit pairs (base_only + transform_only) required before Platform computes a p-value.
+             */
+            min_discordant: number;
+            /**
+             * Platform Hold Enforced
+             * @description Whether Platform finalization opens an automatic ATH hold on a failed transform audit. Always false (observational only).
+             */
+            platform_hold_enforced: boolean;
+            /**
+             * Scorer Enforced Min Bench Version
+             * @description Minimum bench_version where the Go scorer unconditionally enforces the transform-audit penalty inside compositeGateV7.
+             */
+            scorer_enforced_min_bench_version: number;
+            /**
+             * Scorer Max Penalty
+             * @description Maximum multiplicative composite penalty applied by the Go scorer for v7+ runs (0.40 = up to 40% reduction).
+             */
+            scorer_max_penalty: number;
+        };
         /** TreasuryActivationPreflight */
         TreasuryActivationPreflight: {
             /** Blocking Reasons */
@@ -73695,6 +73889,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TranscriptMirrorSettingsRevision"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_transform_audit_api_v1_admin_transform_audit_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                failed_only?: boolean;
+                bench_version?: number | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminTransformAuditResponse"];
                 };
             };
             /** @description Validation Error */

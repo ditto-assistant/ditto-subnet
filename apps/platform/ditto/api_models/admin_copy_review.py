@@ -146,6 +146,24 @@ class AdminCopyLanguageInventory(BaseModel):
     excluded_bytes: int | None = None
 
 
+class AdminCopyCodeEmbeddingEvidence(BaseModel):
+    """Advisory code-embedding cosine similarity for one pair.
+
+    Computed only when both sides carry non-empty vectors produced by the same
+    non-empty ``code_embed_model`` with matching dimensions. Advisory only;
+    never triggers a hold or changes ``bulk_eligible``.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    status: Literal["available", "missing", "model_mismatch", "dimension_mismatch"]
+    candidate_model: str | None = None
+    reference_model: str | None = None
+    applicable: bool
+    cosine: float | None = None
+    decision_role: str = "advisory"
+
+
 class AdminCopyReviewCurrentComparison(BaseModel):
     availability: Literal["available"]
     bulk_eligible: bool
@@ -175,6 +193,8 @@ class AdminCopyReviewCurrentComparison(BaseModel):
     """Held agent's language inventory; null when not recorded for the row."""
     reference_languages: AdminCopyLanguageInventory | None = None
     """Matched agent's language inventory; null when not recorded for the row."""
+    code_embedding: AdminCopyCodeEmbeddingEvidence | None = None
+    """Advisory code-embedding cosine comparison; null for older comparisons."""
 
 
 class AdminCopyReviewComparisonUnavailable(BaseModel):

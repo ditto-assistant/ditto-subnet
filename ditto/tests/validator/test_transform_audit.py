@@ -13,6 +13,7 @@ import pytest
 
 from ditto.validator.transform_audit import (
     ALPHA,
+    AUDIT_BPS,
     audit_selected,
     audit_transform_id,
     binomial_tail,
@@ -20,7 +21,8 @@ from ditto.validator.transform_audit import (
     brittleness_signature,
 )
 
-# (seed, case_id, selected, transform_id) straight from the Go implementation.
+# (seed, case_id, selected, transform_id) straight from the Go implementation
+# (research/dittobench-datagen/persona/transform.go, AuditBps = 2500).
 GO_VECTORS = [
     (0, "q-rec-city", False, 2785),
     (0, "q-ku-occupation", False, 3664),
@@ -42,7 +44,19 @@ GO_VECTORS = [
     (9223372036854775807, "q-ku-occupation", False, 3101),
     (9223372036854775807, "q-pit-employer", False, 1141),
     (9223372036854775807, "q-inv-a-partner", False, 1662),
+    # Boundary-band vectors in [1500, 2500) and [2500, 2600) emitted by Go
+    # persona.AuditSelected / persona.AuditTransformID so AUDIT_BPS=2500
+    # stays pinned against regression to the legacy 1500 rate.
+    (3, "q-inv-a-partner", True, 1685),
+    (8, "q-rec-city", True, 2959),
+    (10, "q-pit-employer", True, 4095),
+    (16, "q-rec-city", True, 1008),
+    (10, "q-rec-city", False, 987),
 ]
+
+
+def test_audit_bps_matches_datagen_contract() -> None:
+    assert AUDIT_BPS == 2500
 
 
 @pytest.mark.parametrize("seed,case_id,selected,transform_id", GO_VECTORS)

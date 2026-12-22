@@ -125,6 +125,7 @@ from ditto.api_server.endpoints import (
     admin_traces_router,
     admin_track_share_settings_router,
     admin_transcript_mirror_settings_router,
+    admin_transform_audit_router,
     admin_treasury_quote_router,
     admin_treasury_receipts_router,
     admin_treasury_settings_router,
@@ -1100,6 +1101,7 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(admin_source_review_queue_slo_router, prefix="/api/v1")
     app.include_router(admin_ath_review_queue_slo_router, prefix="/api/v1")
     app.include_router(admin_outlier_escalation_router, prefix="/api/v1")
+    app.include_router(admin_transform_audit_router, prefix="/api/v1")
     app.include_router(admin_submission_settings_router, prefix="/api/v1")
     app.include_router(admin_submission_deposit_address_router, prefix="/api/v1")
     app.include_router(admin_submission_fee_buyback_router, prefix="/api/v1")

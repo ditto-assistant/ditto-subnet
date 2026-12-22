@@ -182,6 +182,20 @@ composite, modified z-score and evidence. Held agents are not replayed. Each
 row is judged against today's ledger, not the ledger at its own finalization.
 The tool opens no hold and changes no setting.
 
+`get_transform_audit` reads reproduce-under-transform audit posture and
+append-only `score_audit_log` telemetry through
+`GET /api/v1/admin/transform-audit` with `backroom:read`. It reports the public
+derivation rate (`audit_bps = 2500`), Platform's binomial-test thresholds
+(`audit_alpha = 0.01`, `min_discordant = 6`), `platform_hold_enforced = false`
+(observational only; automatic score holds are retired), and the Go scorer's
+unconditional v7+ enforcement metadata (`scorer_enforced_min_bench_version = 7`,
+`scorer_max_penalty = 0.40`). It returns exact `total_events`, `failed_count`,
+and `enforced_count` for the optional `benchVersion` scope, plus up to `limit`
+(default 20, max 100) newest-first events (optionally filtered with
+`failedOnly = true`) carrying `agent_id`, `bench_version`, `created_at`,
+`base_only`, `transform_only`, `discordant`, `pvalue`, `failed`, and
+`enforced`. Read-only; changes no setting, score, or hold.
+
 `get_continual_retest_diagnostic` explains, for one exact agent UUID, what
 `get_leaderboard` and `get_agent_scores` cannot: why a scored generation is or
 is not its owner's emission representative, and why it is or is not earning

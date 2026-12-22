@@ -499,6 +499,8 @@ import {
   outlierEscalationDryRunSchema,
   outlierEscalationInputSchema,
   outlierEscalationSchema,
+  transformAuditInputSchema,
+  transformAuditSchema,
   claimProvenanceCasesInputSchema,
   claimProvenanceCasesSchema,
   queuePolicySettingsControlSchema,
@@ -2289,6 +2291,22 @@ export async function fetchOutlierEscalation(rawInput: unknown = {}) {
     { retries: 1 },
   )
   return outlierEscalationSchema.parse(payload)
+}
+
+export async function getTransformAudit(rawInput: unknown = {}) {
+  const input = transformAuditInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    limit: String(input.limit),
+    failed_only: String(input.failedOnly),
+  })
+  if (input.benchVersion !== undefined) {
+    params.set('bench_version', String(input.benchVersion))
+  }
+  const payload = await platformAdminRequest(
+    `/api/v1/admin/transform-audit?${params.toString()}`,
+    { retries: 1 },
+  )
+  return transformAuditSchema.parse(payload)
 }
 
 export async function fetchClaimProvenanceCases(rawInput: unknown) {
