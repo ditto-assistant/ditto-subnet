@@ -1,6 +1,7 @@
 """Regression checks for production Compose invariants."""
 
 import hashlib
+import json
 import re
 import shlex
 from pathlib import Path
@@ -909,3 +910,48 @@ def test_gamma_ansible_template_normalizes_false_and_keeps_public_pins() -> None
     )
     assert enabled["DITTO_TREASURY_APPROVED_POLICY_DIGEST"] == "a" * 64
     assert enabled["DITTO_TREASURY_COLLECTOR_POLICY_DIGEST"] == "b" * 64
+
+
+def test_validator_compose_ships_default_seccomp_and_apparmor_auto() -> None:
+    compose = yaml.safe_load(COMPOSE_PATH.read_text())
+    env = compose["services"]["dittobench-api"]["environment"]
+
+    seccomp = _compose_default(env["DITTOBENCH_SANDBOX_SECCOMP_PROFILE"])
+    apparmor = _compose_default(env["DITTOBENCH_SANDBOX_APPARMOR_PROFILE"])
+
+    assert seccomp == "/opt/ditto/sandbox/seccomp-miner.json"
+    assert apparmor == "auto"
+    assert seccomp.lower() != "unconfined"
+    assert apparmor.lower() != "unconfined"
+
+    dockerfile = SCORER_DOCKERFILE_PATH.read_text()
+    assert "services/dittobench-api/internal/sandbox/seccomp_miner.json" in dockerfile
+    assert "/opt/ditto/sandbox/seccomp-miner.json" in dockerfile
+
+    profile_path = (
+        COMPOSE_PATH.parent
+        / "services/dittobench-api/internal/sandbox/seccomp_miner.json"
+    )
+    profile = json.loads(profile_path.read_text())
+    assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
+    allowed = {
+        name
+        for rule in profile["syscalls"]
+        if rule.get("action") == "SCMP_ACT_ALLOW"
+        for name in rule.get("names", [])
+    }
+    for forbidden in (
+        "io_uring_setup",
+        "io_uring_enter",
+        "io_uring_register",
+        "ptrace",
+        "userfaultfd",
+        "bpf",
+        "perf_event_open",
+        "keyctl",
+        "unshare",
+        "setns",
+        "mount",
+        "pivot_root",
+    ):
+        assert forbidden not in allowed, forbidden

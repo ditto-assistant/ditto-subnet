@@ -162,8 +162,8 @@ services:
       # build arguments above, so they can never disagree with the pin.
       DITTOBENCH_SOFTWARE_VERSION: *dittobench-software-version
       DITTOBENCH_SOURCE_SHA: *dittobench-revision
-      DITTOBENCH_SANDBOX_SECCOMP_PROFILE: ${DITTOBENCH_SANDBOX_SECCOMP_PROFILE:-}
-      DITTOBENCH_SANDBOX_APPARMOR_PROFILE: ${DITTOBENCH_SANDBOX_APPARMOR_PROFILE:-}
+      DITTOBENCH_SANDBOX_SECCOMP_PROFILE: ${DITTOBENCH_SANDBOX_SECCOMP_PROFILE:-/opt/ditto/sandbox/seccomp-miner.json}
+      DITTOBENCH_SANDBOX_APPARMOR_PROFILE: ${DITTOBENCH_SANDBOX_APPARMOR_PROFILE:-auto}
       # Scorer-side run capacity. Rides the same variable as the validator's
       # advertised slot count so the two agree once the stack is recreated
       # together. If the scorer advertises fewer full-run slots than the worker

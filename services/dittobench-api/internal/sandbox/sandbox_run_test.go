@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +13,16 @@ import (
 	"time"
 )
 
+func writeTestSeccompProfile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "seccomp.json")
+	content := `{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[{"names":["read","write","exit_group"],"action":"SCMP_ACT_ALLOW"}]}`
+	if err := os.WriteFile(path, []byte(content), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestStartTimeoutDefaultsToTwoMinutes(t *testing.T) {
 	if got := (&LocalDocker{}).startTimeout(); got != 2*time.Minute {
 		t.Fatalf("zero-value start timeout = %s", got)
@@ -21,6 +32,7 @@ func TestStartTimeoutDefaultsToTwoMinutes(t *testing.T) {
 func TestAvailableRequiresRootlessWhenConfigured(t *testing.T) {
 	d := NewLocalDocker()
 	d.RequireRootless = true
+	d.SeccompProfile = writeTestSeccompProfile(t)
 	d.HostGatewayIP = "192.0.2.10"
 	d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
 		if !reflect.DeepEqual(args, []string{"info", "--format", "{{json .SecurityOptions}}"}) {
@@ -42,6 +54,7 @@ func TestAvailableRequiresRootlessWhenConfigured(t *testing.T) {
 func TestAvailableRequiresIsolatedDaemonLabelWhenConfigured(t *testing.T) {
 	d := NewLocalDocker()
 	d.RequireIsolatedDaemon = true
+	d.SeccompProfile = writeTestSeccompProfile(t)
 	d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
 		switch args[len(args)-1] {
 		case "{{json .SecurityOptions}}":
@@ -76,6 +89,7 @@ func TestV8IsolationReadyEnforcesConfiguredRootlessPolicy(t *testing.T) {
 	d := NewLocalDocker()
 	d.HostGatewayIP = "192.0.2.10"
 	d.RequireRootless = true
+	d.SeccompProfile = writeTestSeccompProfile(t)
 	d.dockerCommand = func(context.Context, ...string) ([]byte, error) {
 		return []byte(`["name=seccomp,profile=builtin","name=rootless"]`), nil
 	}
@@ -446,4 +460,223 @@ func TestCredentialEnvValuesIgnoresShortPlaceholdersAndNonCredentialKeys(t *test
 	if !slices.Equal(got, want) {
 		t.Fatalf("credential values = %v, want %v (longest first)", got, want)
 	}
+}
+
+func TestShippedSeccompProfileIsRestrictiveAndPortable(t *testing.T) {
+	profilePath := filepath.Join("seccomp_miner.json")
+	if err := validateSeccompProfileFile(profilePath); err != nil {
+		t.Fatalf("shipped seccomp profile failed validation: %v", err)
+	}
+	raw, err := os.ReadFile(profilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		DefaultAction string `json:"defaultAction"`
+		ArchMap       []struct {
+			Architecture string `json:"architecture"`
+		} `json:"archMap"`
+		Syscalls []struct {
+			Names    []string `json:"names"`
+			Action   string   `json:"action"`
+			ErrnoRet *int     `json:"errnoRet"`
+			Args     []struct {
+				Index uint   `json:"index"`
+				Value uint64 `json:"value"`
+				Op    string `json:"op"`
+			} `json:"args"`
+		} `json:"syscalls"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.DefaultAction != "SCMP_ACT_ERRNO" {
+		t.Fatalf("defaultAction = %q, want SCMP_ACT_ERRNO", doc.DefaultAction)
+	}
+	arches := make(map[string]bool)
+	for _, entry := range doc.ArchMap {
+		arches[entry.Architecture] = true
+	}
+	for _, wantArch := range []string{"SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"} {
+		if !arches[wantArch] {
+			t.Fatalf("missing architecture %q in seccomp_miner.json", wantArch)
+		}
+	}
+	forbidden := map[string]bool{
+		"io_uring_setup": true, "io_uring_enter": true, "io_uring_register": true,
+		"ptrace": true, "process_vm_readv": true, "process_vm_writev": true,
+		"userfaultfd": true, "bpf": true, "perf_event_open": true,
+		"keyctl": true, "add_key": true, "request_key": true,
+		"unshare": true, "setns": true, "mount": true, "umount2": true,
+		"pivot_root": true, "chroot": true, "kexec_load": true, "kexec_file_load": true,
+		"init_module": true, "finit_module": true, "delete_module": true,
+		"reboot": true, "swapon": true, "swapoff": true, "syslog": true,
+		"personality": true, "open_by_handle_at": true, "seccomp": true,
+	}
+	sawCloneFilter := false
+	sawClone3Enosys := false
+	for _, rule := range doc.Syscalls {
+		if rule.Action == "SCMP_ACT_ALLOW" {
+			for _, name := range rule.Names {
+				if forbidden[name] {
+					t.Fatalf("high-risk syscall %q must not be allowed in seccomp_miner.json", name)
+				}
+				if name == "clone" {
+					if len(rule.Args) == 0 || rule.Args[0].Op != "SCMP_CMP_MASKED_EQ" || rule.Args[0].Value != 2114060288 {
+						t.Fatalf("clone rule must mask namespace creation flags: %+v", rule)
+					}
+					sawCloneFilter = true
+				}
+			}
+		}
+		if rule.Action == "SCMP_ACT_ERRNO" && slices.Contains(rule.Names, "clone3") {
+			if rule.ErrnoRet == nil || *rule.ErrnoRet != 38 {
+				t.Fatalf("clone3 must return ENOSYS (38), got %+v", rule)
+			}
+			sawClone3Enosys = true
+		}
+	}
+	if !sawCloneFilter || !sawClone3Enosys {
+		t.Fatalf("missing required clone/clone3 portability rules: clone=%t clone3=%t", sawCloneFilter, sawClone3Enosys)
+	}
+}
+
+func TestSecurityPolicyFailsClosedOnMissingUnconfinedOrInvalidSeccomp(t *testing.T) {
+	dir := t.TempDir()
+	allowDefault := filepath.Join(dir, "allow.json")
+	if err := os.WriteFile(allowDefault, []byte(`{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["read"],"action":"SCMP_ACT_ALLOW"}]}`), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	emptySyscalls := filepath.Join(dir, "empty.json")
+	if err := os.WriteFile(emptySyscalls, []byte(`{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}`), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name            string
+		isolated        bool
+		rootless        bool
+		seccompProfile  string
+		appArmorProfile string
+		wantErr         string
+	}{
+		{"empty seccomp on isolated daemon", true, false, "", "", "seccomp profile is required"},
+		{"empty seccomp on rootless daemon", false, true, "", "", "seccomp profile is required"},
+		{"unconfined seccomp", true, false, "Unconfined", "", "unconfined"},
+		{"missing seccomp file", true, false, filepath.Join(dir, "missing.json"), "", "unavailable"},
+		{"directory as seccomp file", true, false, dir, "", "regular file"},
+		{"permissive defaultAction", true, false, allowDefault, "", "restrictive defaultAction"},
+		{"empty syscalls list", true, false, emptySyscalls, "", "explicit syscall rules"},
+		{"unconfined apparmor", false, false, "", "UNCONFINED", "unconfined"},
+		{"invalid apparmor name", false, false, "", "bad,profile", "invalid"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := NewLocalDocker()
+			d.RequireIsolatedDaemon = tc.isolated
+			d.RequireRootless = tc.rootless
+			d.HostGatewayIP = "192.0.2.10"
+			d.SeccompProfile = tc.seccompProfile
+			d.AppArmorProfile = tc.appArmorProfile
+			d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
+				if len(args) > 0 && args[0] == "info" {
+					return []byte(`["name=seccomp,profile=builtin","name=rootless","name=apparmor"]`), nil
+				}
+				t.Fatalf("unexpected docker command on rejected policy: %v", args)
+				return nil, nil
+			}
+			if err := d.Available(context.Background()); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Available() err = %v, want substring %q", err, tc.wantErr)
+			}
+			if _, err := d.Run(context.Background(), "img:latest", nil); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Run() err = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestAppArmorAutoAndExplicitPolicyResolution(t *testing.T) {
+	seccompPath := writeTestSeccompProfile(t)
+	t.Run("auto applies docker-default when supported", func(t *testing.T) {
+		d := NewLocalDocker()
+		d.SeccompProfile = seccompPath
+		d.AppArmorProfile = AppArmorProfileAuto
+		var runArgs []string
+		d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
+			switch args[0] {
+			case "info":
+				return []byte(`["name=apparmor","name=seccomp,profile=builtin"]`), nil
+			case "run":
+				runArgs = append([]string(nil), args...)
+				return nil, errors.New("stop after capture")
+			case "rm":
+				return nil, nil
+			default:
+				t.Fatalf("unexpected docker command: %v", args)
+				return nil, nil
+			}
+		}
+		if _, err := d.Run(context.Background(), "img:latest", nil); err == nil {
+			t.Fatal("expected capture error")
+		}
+		if !hasFlagPair(runArgs, "--security-opt", "seccomp="+seccompPath) {
+			t.Fatalf("missing seccomp flag: %v", runArgs)
+		}
+		if !hasFlagPair(runArgs, "--security-opt", "apparmor=docker-default") {
+			t.Fatalf("expected apparmor=docker-default: %v", runArgs)
+		}
+		if hasFlagPair(runArgs, "--security-opt", "apparmor=auto") {
+			t.Fatalf("literal apparmor=auto must never be passed: %v", runArgs)
+		}
+	})
+
+	t.Run("auto falls back cleanly when daemon lacks AppArmor", func(t *testing.T) {
+		d := NewLocalDocker()
+		d.SeccompProfile = seccompPath
+		d.AppArmorProfile = AppArmorProfileAuto
+		var runArgs []string
+		d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
+			switch args[0] {
+			case "info":
+				return []byte(`["name=seccomp,profile=builtin","name=cgroupns"]`), nil
+			case "run":
+				runArgs = append([]string(nil), args...)
+				return nil, errors.New("stop after capture")
+			case "rm":
+				return nil, nil
+			default:
+				t.Fatalf("unexpected docker command: %v", args)
+				return nil, nil
+			}
+		}
+		if err := d.Available(context.Background()); err != nil {
+			t.Fatalf("auto AppArmor fallback must succeed in Available(): %v", err)
+		}
+		if _, err := d.Run(context.Background(), "img:latest", nil); err == nil {
+			t.Fatal("expected capture error")
+		}
+		for _, arg := range runArgs {
+			if strings.HasPrefix(arg, "apparmor=") {
+				t.Fatalf("unexpected apparmor flag when unsupported: %v", runArgs)
+			}
+		}
+	})
+
+	t.Run("explicit profile fails closed when daemon lacks AppArmor", func(t *testing.T) {
+		d := NewLocalDocker()
+		d.SeccompProfile = seccompPath
+		d.AppArmorProfile = "ditto-untrusted"
+		d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
+			if args[0] == "info" {
+				return []byte(`["name=seccomp,profile=builtin","name=cgroupns"]`), nil
+			}
+			t.Fatalf("run must not execute when explicit AppArmor is unsupported: %v", args)
+			return nil, nil
+		}
+		if err := d.Available(context.Background()); err == nil || !strings.Contains(err.Error(), "AppArmor support") {
+			t.Fatalf("Available() accepted unsupported explicit AppArmor: %v", err)
+		}
+		if _, err := d.Run(context.Background(), "img:latest", nil); err == nil || !strings.Contains(err.Error(), "AppArmor support") {
+			t.Fatalf("Run() accepted unsupported explicit AppArmor: %v", err)
+		}
+	})
 }
