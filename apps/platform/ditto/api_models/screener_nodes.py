@@ -108,6 +108,17 @@ class ScreenerNodeCredentialResponse(BaseModel):
     screener_hotkey: Annotated[str, Field(pattern=_SS58)]
     api_token: Annotated[str, Field(min_length=43, max_length=128)]
     expires_at: datetime
+    capability_tokens: dict[str, str] = Field(default_factory=dict)
+
+
+class ScreenerNodeRevokeRequest(BaseModel):
+    """Audited operator request to permanently revoke an enrolled screener node."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    environment: Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]{0,31}$")] = "prod"
+    reason: Annotated[str, Field(min_length=8, max_length=300)]
+    actor: Annotated[str, Field(min_length=1, max_length=120)] = "admin_api"
 
 
 class ScreenerNodeRefreshRequest(BaseModel):
@@ -679,6 +690,8 @@ class ScreenerCapacityView(BaseModel):
     """Capacity events older than this are pruned; ``None`` keeps them all."""
     legacy_bearer_accepted: bool
     """Whether screener endpoints still accept the fleet-wide shared bearer."""
+    capability_auth_mode: Literal["compat", "enforce"] = "compat"
+    """Whether capability-protected screener endpoints still accept unscoped bearers."""
     builds: list[TrustedImageBuildView] = Field(default_factory=list)
     provider_jobs: list[ScreenerProviderJobView] = Field(default_factory=list)
     provider_control: ScreenerProviderSettingsControl

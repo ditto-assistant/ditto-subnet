@@ -13,7 +13,7 @@ from fastapi import Request
 from sqlalchemy import func, select
 
 from ditto.api_server.dependencies import get_session
-from ditto.api_server.endpoints.screener import require_screener
+from ditto.api_server.endpoints.screener import require_screener_capability
 from ditto.db.models import Agent, AgentStatus, ConversationAssessment, Score
 from ditto_screening_protocol.conversation import (
     DIMENSIONS,
@@ -161,7 +161,8 @@ async def test_worker_claim_is_image_bound_and_result_requires_its_owner(
         request.state.screener_node_status = "active"
         return request.headers.get("x-test-worker", "worker-one")
 
-    app.dependency_overrides[require_screener] = worker
+    app.dependency_overrides[require_screener_capability("queue")] = worker
+    app.dependency_overrides[require_screener_capability("verdict")] = worker
     storage = SimpleNamespace(
         presigned_get_url=AsyncMock(return_value="https://artifacts.example/image.tar")
     )

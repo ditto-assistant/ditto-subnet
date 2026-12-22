@@ -32,6 +32,7 @@ from ditto.api_models.screener_nodes import (
     ScreenerCapacityEventView,
     ScreenerCapacitySnapshotResponse,
     ScreenerCapacityView,
+    ScreenerNodeRevokeRequest,
     ScreenerNodeStatus,
     ScreenerNodeView,
     ScreenerNodeWorkerView,
@@ -739,6 +740,53 @@ async def set_screener_node_replay_capacity(
         )
 
 
+def _screener_node_view(
+    node: ScreenerNode,
+    node_heartbeats: list[ScreenerHeartbeat],
+) -> ScreenerNodeView:
+    heartbeat = node_heartbeats[0] if node_heartbeats else None
+    phase = _heartbeat_phase(heartbeat) if heartbeat is not None else None
+    host_specs = (
+        host_specs_from_heartbeat_envelope(heartbeat.system_metrics)
+        if heartbeat is not None
+        else None
+    )
+    return ScreenerNodeView(
+        environment=node.environment,
+        node_id=node.node_id,
+        provider=cast(ScreenerProvider, node.provider),
+        provider_resource_id=node.provider_resource_id,
+        screener_hotkey=node.screener_hotkey,
+        status=cast(ScreenerNodeStatus, node.status),
+        capacity=node.capacity,
+        verification_replay_capacity=node.verification_replay_capacity,
+        image_reference=node.image_reference,
+        token_expires_at=_required_aware(node.token_expires_at),
+        registered_at=_required_aware(node.registered_at),
+        rotated_at=_required_aware(node.rotated_at),
+        revoked_at=_aware(node.revoked_at),
+        status_reason=node.status_reason,
+        heartbeat_seen_at=(
+            _aware(heartbeat.seen_at) if heartbeat is not None else None
+        ),
+        software_version=(
+            heartbeat.software_version if heartbeat is not None else None
+        ),
+        protocol_version=(
+            heartbeat.protocol_version if heartbeat is not None else None
+        ),
+        policy_version=(heartbeat.policy_version if heartbeat is not None else None),
+        current_phase=phase,
+        host_specs=host_specs,
+        release=(
+            fleet_release_from_heartbeat_envelope(heartbeat.system_metrics)
+            if heartbeat is not None
+            else None
+        ),
+        workers=[_worker_view(row) for row in node_heartbeats],
+    )
+
+
 @router.post(
     "/screener-nodes/{node_id}/status",
     response_model=None,
@@ -790,6 +838,70 @@ async def set_screener_node_status(
                 created_at=now,
             )
         )
+
+
+@router.post(
+    "/screener-nodes/{node_id}/revoke",
+    response_model=ScreenerNodeView,
+)
+async def revoke_screener_node(
+    node_id: str,
+    payload: ScreenerNodeRevokeRequest,
+    _admin: AdminDep,
+    session: SessionDep,
+    x_admin_actor: Annotated[str | None, Header()] = None,
+) -> ScreenerNodeView:
+    """Permanently revoke an enrolled screener node and invalidate its tokens."""
+    actor = (x_admin_actor or "").strip() or payload.actor.strip()
+    if not 1 <= len(actor) <= 120:
+        raise HTTPException(status_code=400, detail="actor must be 1..120 characters")
+    now = datetime.now(UTC)
+    async with session.begin():
+        node = await session.scalar(
+            select(ScreenerNode)
+            .where(ScreenerNode.node_id == node_id)
+            .with_for_update()
+        )
+        if node is None or node.environment != payload.environment:
+            raise HTTPException(status_code=404, detail="screener node not found")
+        already_revoked = node.status == "revoked"
+        node.status = "revoked"
+        node.revoked_at = node.revoked_at or now
+        node.status_reason = payload.reason.strip()
+        node.previous_token_hash = None
+        node.previous_token_expires_at = None
+        node.verification_replay_capacity = 0
+        if not already_revoked:
+            session.add(
+                ScreenerCapacityEvent(
+                    event_id=uuid4(),
+                    environment=payload.environment,
+                    event_type="node_revoked",
+                    provider=cast(ScreenerProvider, node.provider),
+                    node_id=node.node_id,
+                    detail=(f"actor={actor} reason={payload.reason.strip()}")[:500],
+                    controller_epoch="backroom-node-control",
+                    created_at=now,
+                )
+            )
+        heartbeat_rows = list(
+            await session.scalars(
+                select(ScreenerHeartbeat)
+                .where(ScreenerHeartbeat.screener_hotkey == node.screener_hotkey)
+                .order_by(desc(ScreenerHeartbeat.seen_at))
+            )
+        )
+        seen_instances: set[str] = set()
+        node_heartbeats: list[ScreenerHeartbeat] = []
+        for row in heartbeat_rows:
+            if row.instance_id in seen_instances:
+                continue
+            if is_enrolled_node_heartbeat_instance(
+                node_id=node.node_id, instance_id=row.instance_id
+            ):
+                seen_instances.add(row.instance_id)
+                node_heartbeats.append(row)
+        return _screener_node_view(node, node_heartbeats)
 
 
 @router.post("/trusted-image-builds", response_model=TrustedImageBuildView)
@@ -992,51 +1104,7 @@ async def screener_capacity(
             key=lambda row: row.seen_at,
             reverse=True,
         )
-        heartbeat = node_heartbeats[0] if node_heartbeats else None
-        phase = _heartbeat_phase(heartbeat) if heartbeat is not None else None
-        host_specs = (
-            host_specs_from_heartbeat_envelope(heartbeat.system_metrics)
-            if heartbeat is not None
-            else None
-        )
-        nodes.append(
-            ScreenerNodeView(
-                environment=node.environment,
-                node_id=node.node_id,
-                provider=cast(ScreenerProvider, node.provider),
-                provider_resource_id=node.provider_resource_id,
-                screener_hotkey=node.screener_hotkey,
-                status=cast(ScreenerNodeStatus, node.status),
-                capacity=node.capacity,
-                verification_replay_capacity=node.verification_replay_capacity,
-                image_reference=node.image_reference,
-                token_expires_at=_required_aware(node.token_expires_at),
-                registered_at=_required_aware(node.registered_at),
-                rotated_at=_required_aware(node.rotated_at),
-                revoked_at=_aware(node.revoked_at),
-                status_reason=node.status_reason,
-                heartbeat_seen_at=(
-                    _aware(heartbeat.seen_at) if heartbeat is not None else None
-                ),
-                software_version=(
-                    heartbeat.software_version if heartbeat is not None else None
-                ),
-                protocol_version=(
-                    heartbeat.protocol_version if heartbeat is not None else None
-                ),
-                policy_version=(
-                    heartbeat.policy_version if heartbeat is not None else None
-                ),
-                current_phase=phase,
-                host_specs=host_specs,
-                release=(
-                    fleet_release_from_heartbeat_envelope(heartbeat.system_metrics)
-                    if heartbeat is not None
-                    else None
-                ),
-                workers=[_worker_view(row) for row in node_heartbeats],
-            )
-        )
+        nodes.append(_screener_node_view(node, node_heartbeats))
     events = [
         ScreenerCapacityEventView(
             event_id=row.event_id,
@@ -1058,6 +1126,9 @@ async def screener_capacity(
         ),
         legacy_bearer_accepted=(
             request.app.state.config.screener_auth.legacy_bearer_accepted
+        ),
+        capability_auth_mode=(
+            request.app.state.config.screener_auth.capability_auth_mode
         ),
         builds=[_build_view(row) for row in build_rows],
         provider_jobs=sorted(

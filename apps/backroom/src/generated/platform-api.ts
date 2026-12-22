@@ -4927,6 +4927,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/screener-nodes/{node_id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke Screener Node
+         * @description Permanently revoke an enrolled screener node and invalidate its tokens.
+         */
+        post: operations["revoke_screener_node_api_v1_admin_screener_nodes__node_id__revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/screener-nodes/{node_id}/status": {
         parameters: {
             query?: never;
@@ -52212,6 +52232,12 @@ export interface components {
         ScreenerCapacityView: {
             /** Builds */
             builds?: components["schemas"]["TrustedImageBuildView"][];
+            /**
+             * Capability Auth Mode
+             * @default compat
+             * @enum {string}
+             */
+            capability_auth_mode: "compat" | "enforce";
             /** Event Retention Days */
             event_retention_days?: number | null;
             /** Events */
@@ -52523,6 +52549,10 @@ export interface components {
         ScreenerNodeCredentialResponse: {
             /** Api Token */
             api_token: string;
+            /** Capability Tokens */
+            capability_tokens?: {
+                [key: string]: string;
+            };
             /** Environment */
             environment: string;
             /**
@@ -52620,6 +52650,24 @@ export interface components {
              * @enum {string}
              */
             expected_status: "active" | "draining" | "quarantined" | "revoked";
+            /** Reason */
+            reason: string;
+        };
+        /**
+         * ScreenerNodeRevokeRequest
+         * @description Audited operator request to permanently revoke an enrolled screener node.
+         */
+        ScreenerNodeRevokeRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /**
+             * Environment
+             * @default prod
+             */
+            environment: string;
             /** Reason */
             reason: string;
         };
@@ -70077,6 +70125,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ScreenerNodeChannelSettingsRevision"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_screener_node_api_v1_admin_screener_nodes__node_id__revoke_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-admin-actor"?: string | null;
+                authorization?: string | null;
+            };
+            path: {
+                node_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScreenerNodeRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScreenerNodeView"];
                 };
             };
             /** @description Validation Error */

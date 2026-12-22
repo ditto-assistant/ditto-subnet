@@ -143,6 +143,10 @@ def _config_to_log_dict(config: ApiServerConfig) -> dict[str, object]:
             "hotkey": config.screener_auth.hotkey or "<unset>",
             "api_token": _redact(config.screener_auth.api_token),
             "legacy_bearer_accepted": config.screener_auth.legacy_bearer_accepted,
+            "capability_auth_mode": config.screener_auth.capability_auth_mode,
+            "capability_signing_key": _redact(
+                config.screener_auth.capability_signing_key
+            ),
         },
         "pricing": {
             "fee_usd": str(config.pricing.fee_usd),
