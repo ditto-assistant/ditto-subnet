@@ -6073,6 +6073,13 @@ class TestTranscriptPublication:
                 "aa" * 32,
                 400,
             ),
+            (
+                b'{"run_id":"run_t_0","dataset_sha256":"'
+                + b"aa" * 32
+                + b'","cases":[]}',
+                None,
+                400,
+            ),
             (b'{"run_id":"run_t_0","cases":"not-a-list"}', None, 400),
             (
                 b'{"run_id":"run_t_0","seed":8675309,"bench_version":7,'

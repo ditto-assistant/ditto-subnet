@@ -9708,14 +9708,12 @@ def _validate_transcript_payload(body: bytes, *, score: Score) -> None:
     score_dataset_sha = (
         score.details.get("dataset_sha256") if isinstance(score.details, dict) else None
     )
-    if (
-        "dataset_sha256" in parsed
-        and isinstance(score_dataset_sha, str)
-        and score_dataset_sha.strip()
-    ):
+    if "dataset_sha256" in parsed:
         transcript_dataset_sha = parsed["dataset_sha256"]
         if (
-            not isinstance(transcript_dataset_sha, str)
+            not isinstance(score_dataset_sha, str)
+            or not score_dataset_sha.strip()
+            or not isinstance(transcript_dataset_sha, str)
             or transcript_dataset_sha.strip().lower()
             != score_dataset_sha.strip().lower()
         ):
