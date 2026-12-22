@@ -44,6 +44,11 @@ def test_updater_defaults_rootless_required_and_uses_user_systemd() -> None:
     assert "systemctl disable --now docker.service docker.socket" in content
     assert 'gpasswd -d "$SCREENER_USER" docker' in content
     assert 'systemctl --user restart "$daemon_unit"' in content
+    assert 'if [[ "$had_previous" == true ]]; then' in content
+    assert (
+        'install -o "$owner" -g "$group" -m 0640 "$previous_config" "$target"'
+        in content
+    )
 
 
 def test_screener_deploy_scripts_have_valid_bash_syntax() -> None:
