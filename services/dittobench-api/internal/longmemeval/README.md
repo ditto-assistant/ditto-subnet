@@ -125,12 +125,35 @@ a single dispatched request can still cross the remaining cost cap (or reveal
 a provider contract violation); that unavoidable overshoot poisons the session
 and can never become signed evidence.
 
-The official judge reproduces the prompt branches, frozen GPT-4o model,
-temperature, and output cap from LongMemEval revision
-`9e0b455f4ef0e2ab8f2e582289761153549043fc`. It accepts only a normalized exact
-`yes` or `no` response, failing closed on ambiguous extra text. Reference
-answers and question types remain inside the trusted judge and never cross the
-harness reader route.
+The official judge reproduces the five upstream `officialJudgePrompt` branches
+and `temperature: 0` / `n: 1` calling convention from LongMemEval revision
+`9e0b455f4ef0e2ab8f2e582289761153549043fc`, while running the pinned production
+judge model `deepseek/deepseek-v4.1-flash`
+(`longmemeval-deepseek-v41-flash-together-v1`, routed via OpenRouter to
+`together` / receipt provider `Together` with `allow_fallbacks: false`,
+`require_parameters: true`, `data_collection: "deny"`, and `zdr: true`) at a
+per-call completion cap of `officialJudgeMaxTokens = 8192` (sized for reasoning
+tokens; see `docs/longmemeval-benchmark/judge-study/`). It fails closed on
+malformed responses, empty completions, and completions truncated at the token
+cap (`finish_reason == "length"`), and preserves upstream LongMemEval verdict
+extraction by matching case-insensitive `"yes"` substring containment on the
+trimmed completion. Reference answers and question types remain inside the
+trusted judge and never cross the harness reader route.
+
+Before invoking the judge, `Executor.Execute` runs the deterministic heuristic
+pre-flagger `DetectJudgeInjectionSignals` (`injection.go`) over each untrusted
+miner hypothesis to flag prompt-injection attempts (`instruction_override`,
+`prompt_boundary_spoof`, `role_delimiter_spoof`, `verdict_forcing`). Flagged
+cases are recorded strictly as non-scoring observational telemetry—emitting
+allowlisted structured warning logs (never logging hypothesis text, questions,
+or answers) and incrementing unsigned `ExecutionDiagnostics` counters
+(`judge_injection_flagged_cases`, `judge_injection_signals`) outside `Evidence`
+and canonical digests. The five `officialJudgePrompt` templates and substring
+verdict parsing remain frozen in place to preserve upstream LongMemEval parity
+and live scoring comparability; stronger scoring-path defenses such as
+hardened/delimited judge prompts, dual-judge verification, or strict verdict
+enforcement require a new versioned confirmation profile rather than an
+in-place change to live scoring.
 
 Provider credentials, cloud identities, and cloud secret references are not
 accepted in execution profiles, environment variables, CLI flags, job payloads,

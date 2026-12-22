@@ -66,7 +66,8 @@ type confirmationExecutionResult struct {
 	AblationCoordinatorLatencyMS uint64          `json:"ablation_coordinator_latency_ms"`
 	EvidenceSHA256               string          `json:"evidence_sha256"`
 	// LongMemDiagnostics is present only when at least one selected LongMem
-	// case was a received harness failure. It is scorer-owned, allowlisted,
+	// case recorded non-evidence diagnostics (a received harness failure or a
+	// judge prompt-injection heuristic flag). It is scorer-owned, allowlisted,
 	// and deliberately outside confirmationWireSHA256 and the signed evidence
 	// root: the validator logs and publishes it as telemetry, nothing scores it.
 	LongMemDiagnostics *longmemeval.ExecutionDiagnostics `json:"longmem_diagnostics,omitempty"`

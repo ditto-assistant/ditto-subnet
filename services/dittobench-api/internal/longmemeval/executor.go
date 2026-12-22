@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sort"
 	"time"
 )
@@ -89,6 +90,20 @@ type ExecutionDiagnostics struct {
 	// ReceivedFailureEmbeddingDispatches sums the embedding dispatches the
 	// broker admitted inside the failed cases.
 	ReceivedFailureEmbeddingDispatches uint64 `json:"received_failure_embedding_dispatches"`
+	// JudgeInjectionFlaggedCases counts judged cases whose untrusted
+	// hypothesis matched at least one deterministic judge prompt-injection
+	// heuristic. Strictly observational telemetry: it never alters judge
+	// prompts, verdicts, scores, or signed evidence.
+	JudgeInjectionFlaggedCases int `json:"judge_injection_flagged_cases,omitempty"`
+	// JudgeInjectionSignals histograms matched canonical signal names across
+	// flagged cases. Strictly allowlisted, low-cardinality telemetry.
+	JudgeInjectionSignals map[string]int `json:"judge_injection_signals,omitempty"`
+}
+
+// HasDiagnostics reports whether any non-evidence diagnostic counter was
+// recorded during execution.
+func (d ExecutionDiagnostics) HasDiagnostics() bool {
+	return d.ReceivedFailures > 0 || d.JudgeInjectionFlaggedCases > 0
 }
 
 // receivedFailureStatusBuckets are the exact HTTP statuses a diagnostics key
@@ -136,6 +151,19 @@ func (d *ExecutionDiagnostics) recordReceivedFailure(failure *HarnessCaseFailure
 		d.ReceivedFailureReaderAttempts += failure.activity.ReaderAttempts
 		d.ReceivedFailureReaderAgentRejections += failure.activity.ReaderAgentRejections
 		d.ReceivedFailureEmbeddingDispatches += failure.activity.EmbeddingDispatches
+	}
+}
+
+func (d *ExecutionDiagnostics) recordJudgeInjectionSignals(signals []string) {
+	if len(signals) == 0 {
+		return
+	}
+	d.JudgeInjectionFlaggedCases++
+	if d.JudgeInjectionSignals == nil {
+		d.JudgeInjectionSignals = make(map[string]int, len(signals))
+	}
+	for _, signal := range signals {
+		d.JudgeInjectionSignals[signal]++
 	}
 }
 
@@ -265,6 +293,14 @@ func (e Executor) Execute(
 		entry := dataset.selected[item.questionID]
 		if err := requireLaneHeadroom(profile, current, JudgeLane); err != nil {
 			return ExecutionResult{}, executionFailure("judge_budget", "", err)
+		}
+		if signals := DetectJudgeInjectionSignals(response.FinalText); len(signals) > 0 {
+			diagnostics.recordJudgeInjectionSignals(signals)
+			slog.Warn(
+				"longmemeval judge prompt-injection heuristic flagged hypothesis",
+				"signals", signals,
+				"signal_count", len(signals),
+			)
 		}
 		correct, operationErr := e.Judge.Judge(ctx, JudgeInput{
 			Reference:  cloneDatasetCase(entry),
