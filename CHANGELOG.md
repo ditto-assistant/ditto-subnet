@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.561.1 (2026-12-22)
+
+### Bug Fixes
+
+- **platform**: Prevent challenger queue starvation and expose queue ETA
+  ([#3906](https://github.com/ditto-assistant/ditto-subnet/pull/3906),
+  [`8128845`](https://github.com/ditto-assistant/ditto-subnet/commit/812884564e52db7576933a89970d0401c1ec7f4c))
+
+
 ## v0.561.0 (2026-12-22)
 
 ### Bug Fixes
