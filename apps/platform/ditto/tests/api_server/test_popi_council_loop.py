@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -698,5 +699,105 @@ async def test_admin_popi_status_exposes_council_loop_health(
     body = resp.json()
     assert body["council_loop"] is not None
     assert body["council_loop"]["api_key_configured"] is True
+    assert body["council_loop"]["enabled"] is False
     assert body["council_loop"]["last_skip_reason"] == "mode_off"
     assert body["council_loop"]["backoff_count"] == 0
+
+    # Flipping mode to shadow updates status immediately even before next tick.
+    await _set_popi_mode(session_maker, mode="shadow", expected_version=0)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        resp_after = await client.get(
+            "/api/v1/admin/popi/status", headers=ADMIN_HEADERS
+        )
+    assert resp_after.status_code == 200, resp_after.text
+    assert resp_after.json()["council_loop"]["enabled"] is True
+
+
+async def test_loop_runtime_tracks_observed_mode_even_when_tick_raises(
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """runtime().enabled stays conservative initially and updates if tick fails."""
+    loop = PopiCouncilLoop(
+        session_maker=session_maker,
+        council_config=CouncilConfig(api_key="test-key", actor=COUNCIL_LOOP_ACTOR),
+        now_fn=lambda: NOW,
+    )
+    # Conservative before first observation
+    assert loop.runtime().enabled is False
+
+    # First tick sees mode=off
+    await loop.tick()
+    assert loop.runtime().enabled is False
+    assert loop.runtime().last_skip_reason == "mode_off"
+
+    # Operator enables shadow mode, then candidate selection raises before _finish()
+    await _set_popi_mode(session_maker, mode="shadow", expected_version=0)
+
+    async def _boom(*_args: object, **_kwargs: object) -> list[object]:
+        raise RuntimeError("transient DB failure")
+
+    monkeypatch.setattr(loop, "_select_candidates", _boom)
+    with pytest.raises(RuntimeError, match="transient DB failure"):
+        await loop.tick()
+
+    assert loop.runtime().enabled is True
+
+
+async def test_loop_rechecks_mode_before_persisting_in_flight_evaluation(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Switching mode to 'off' mid-evaluation skips persistence cleanly."""
+    await _set_popi_mode(session_maker, mode="shadow", expected_version=0)
+    async with session_maker() as session:
+        bench_v = await active_bench_version(session)
+
+    tar_bytes, sha = _make_tar_gz({"src/agent.py": "def run(): return 42\n"})
+    agent_id = await _seed_scored_agent(
+        session_maker, sha256=sha, composites=(0.82, 0.85, 0.88), bench_version=bench_v
+    )
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingCouncilClient:
+        async def evaluate(
+            self,
+            *,
+            judge: CouncilJudgeSpec,
+            system_prompt: str,
+            user_prompt: str,
+        ) -> str:
+            _ = (judge, system_prompt, user_prompt)
+            entered.set()
+            await release.wait()
+            return _vote_json(decision="accept", impact_tier="T2")
+
+    storage = FakeStorage({f"{agent_id}/agent.tar.gz": tar_bytes})
+    loop = PopiCouncilLoop(
+        session_maker=session_maker,
+        storage=storage,
+        council_config=CouncilConfig(api_key="test-key", actor=COUNCIL_LOOP_ACTOR),
+        client=BlockingCouncilClient(),
+        now_fn=lambda: NOW,
+        starter_kit_loader=lambda: {},
+    )
+
+    tick_task = asyncio.create_task(loop.tick())
+    await asyncio.wait_for(entered.wait(), timeout=5.0)
+
+    # Operator switches PoPI mode back to off while judges are still running.
+    await _set_popi_mode(session_maker, mode="off", expected_version=1)
+    release.set()
+
+    counters = await asyncio.wait_for(tick_task, timeout=5.0)
+    assert counters["evaluated"] == 0
+    assert counters["skipped_existing"] == 0
+    assert counters["skipped_mode_off"] == 1
+    assert loop.runtime().enabled is False
+    assert loop.runtime().last_skip_reason == "mode_off"
+
+    async with session_maker() as session:
+        assert (
+            await session.scalar(select(func.count()).select_from(PopiEvaluation)) == 0
+        )

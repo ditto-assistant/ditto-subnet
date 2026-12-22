@@ -35,7 +35,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from time import monotonic
-from typing import Any, Final, Protocol
+from typing import Any, Final, Literal, Protocol
 from uuid import UUID
 
 from sqlalchemy import Text, cast, exists, func, select, text
@@ -45,6 +45,8 @@ from sqlalchemy.orm import defer
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.popi import (
     PopiCouncilLoopRuntime,
+    PopiEvaluationRow,
+    PopiMode,
     PopiSettingsValues,
     PopiTrack,
 )
@@ -105,6 +107,12 @@ class CouncilArtifactStore(Protocol):
 
 class ArtifactFetchError(Exception):
     """Transient or permanent failure loading/unpacking a submission artifact."""
+
+
+@dataclass(frozen=True)
+class _PersistOutcome:
+    status: Literal["persisted", "skipped_existing", "skipped_mode_off"]
+    row: PopiEvaluationRow | None = None
 
 
 @dataclass(frozen=True)
@@ -300,6 +308,7 @@ class PopiCouncilLoop:
         self._last_started: datetime | None = None
         self._last_finished: datetime | None = None
         self._last_skip_reason: str | None = None
+        self._observed_mode: PopiMode | None = None
         self._last_counters: dict[str, int] = {}
         self._last_error: str | None = None
         self._backoff: dict[tuple[str, str, str], float] = {}
@@ -325,16 +334,18 @@ class PopiCouncilLoop:
                 return False
         return True
 
-    def runtime(self) -> PopiCouncilLoopRuntime:
+    def runtime(self, *, mode: PopiMode | None = None) -> PopiCouncilLoopRuntime:
         """Health snapshot surfaced in ``GET /api/v1/admin/popi/status``."""
         config = self._active_config()
         key_ok = self._api_key_configured(config)
         running = self._task is not None and not self._task.done()
         now_mono = monotonic()
         active_backoffs = sum(1 for until in self._backoff.values() if until > now_mono)
+        effective_mode = mode if mode is not None else self._observed_mode
+        enabled = key_ok and effective_mode is not None and effective_mode != "off"
         return PopiCouncilLoopRuntime(
             running=running,
-            enabled=key_ok and self._last_skip_reason != "mode_off",
+            enabled=enabled,
             api_key_configured=key_ok,
             interval_seconds=self._interval_seconds,
             max_per_tick=self._max_per_tick,
@@ -402,6 +413,7 @@ class PopiCouncilLoop:
             "rejected": 0,
             "needs_human_review": 0,
             "skipped_existing": 0,
+            "skipped_mode_off": 0,
             "skipped_backoff": 0,
             "fetch_errors": 0,
             "errors": 0,
@@ -409,6 +421,7 @@ class PopiCouncilLoop:
 
         async with self._session_maker() as session:
             settings, _ = await popi_lane.load_settings(session)
+        self._observed_mode = settings.mode
 
         if settings.mode == "off":
             logger.debug("PoPI council loop skipped: popi_settings.mode == 'off'")
@@ -454,6 +467,7 @@ class PopiCouncilLoop:
                 break
 
         # Evaluate strictly 1 at a time (bounded concurrency = 1) outside DB txns.
+        tick_skip_reason: str | None = None
         for cand in selected:
             try:
                 artifact = await self._load_artifact(cand)
@@ -481,21 +495,31 @@ class PopiCouncilLoop:
 
             try:
                 result = await evaluator.evaluate(artifact, capabilities)
-                persisted = await self._persist_idempotent(
+                outcome = await self._persist_idempotent(
                     cand=cand,
                     artifact=artifact,
                     result=result,
                     actor=config.actor,
                 )
-                if persisted is None:
+                if outcome.status == "skipped_mode_off":
+                    counters["skipped_mode_off"] += 1
+                    tick_skip_reason = "mode_off"
+                    logger.info(
+                        "PoPI council loop: popi_settings.mode switched to 'off' "
+                        "during evaluation of track=%s submission_id=%s; skipping",
+                        cand.track,
+                        cand.submission_id,
+                    )
+                    break
+                if outcome.status == "skipped_existing" or outcome.row is None:
                     counters["skipped_existing"] += 1
                     continue
                 counters["evaluated"] += 1
-                if persisted.council_status == "accepted":
+                if outcome.row.council_status == "accepted":
                     counters["accepted"] += 1
-                elif persisted.council_status == "rejected":
+                elif outcome.row.council_status == "rejected":
                     counters["rejected"] += 1
-                elif persisted.council_status == "needs_human_review":
+                elif outcome.row.council_status == "needs_human_review":
                     counters["needs_human_review"] += 1
             except Exception as exc:  # noqa: BLE001 — never block remaining queue
                 counters["errors"] += 1
@@ -514,7 +538,7 @@ class PopiCouncilLoop:
             monotonic() - started_mono,
             counters,
         )
-        self._finish(counters, skip_reason=None)
+        self._finish(counters, skip_reason=tick_skip_reason)
         return counters
 
     async def _select_candidates(
@@ -797,7 +821,7 @@ class PopiCouncilLoop:
         artifact: SubmissionArtifact,
         result: Any,
         actor: str,
-    ) -> Any | None:
+    ) -> _PersistOutcome:
         """Persist evaluation once per ``(track, submission_id, source_sha256)``."""
         k1, k2 = _advisory_lock_keys(cand.track, cand.submission_id, cand.source_sha256)
         async with self._session_maker() as session, session.begin():
@@ -805,6 +829,11 @@ class PopiCouncilLoop:
                 text("SELECT pg_advisory_xact_lock(:k1, :k2)"),
                 {"k1": k1, "k2": k2},
             )
+            live_settings, _ = await popi_lane.load_settings(session)
+            self._observed_mode = live_settings.mode
+            if live_settings.mode == "off":
+                return _PersistOutcome(status="skipped_mode_off")
+
             existing = await session.scalar(
                 select(PopiEvaluation.evaluation_id)
                 .where(
@@ -815,7 +844,8 @@ class PopiCouncilLoop:
                 .limit(1)
             )
             if existing is not None:
-                return None
+                return _PersistOutcome(status="skipped_existing")
 
             req = result.to_record_request(artifact, actor=actor)
-            return await popi_lane.record_evaluation(session, req, now=self._now_fn())
+            row = await popi_lane.record_evaluation(session, req, now=self._now_fn())
+            return _PersistOutcome(status="persisted", row=row)

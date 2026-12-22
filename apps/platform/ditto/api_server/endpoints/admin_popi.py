@@ -53,7 +53,10 @@ async def get_popi_status(
     session: SessionDep,
 ) -> PopiStatusResponse:
     loop = getattr(request.app.state, "popi_council_loop", None)
-    council_runtime = loop.runtime() if loop is not None else None
+    council_runtime = None
+    if loop is not None:
+        values, _ = await lane.load_settings(session)
+        council_runtime = loop.runtime(mode=values.mode)
     return await lane.build_status(session, council_loop=council_runtime)
 
 
