@@ -122,68 +122,15 @@ if ! command -v docker >/dev/null; then
   apt-get install -y -qq docker-ce docker-ce-cli containerd.io
 fi
 apt-get install -y -qq \
-  docker-ce-rootless-extras uidmap slirp4netns fuse-overlayfs dbus-user-session
-systemctl enable --now docker
+  docker-ce-rootless-extras uidmap slirp4netns fuse-overlayfs dbus-user-session iptables
 
-# --- Metadata (IMDS) guard: block metadata API, preserve GCE DNS -------------
-# A submission-controlled Dockerfile builds and runs with network access. Left
-# open, a hostile RUN step reaches the GCE metadata server and mints the VM's
-# attached-SA token (the shared platform runtime SA), which can read platform /
-# validator secrets and administer agent objects. Docker container/build traffic
-# to the metadata IP traverses the FORWARD path (the DOCKER-USER chain), while
-# the host's own gcloud uses OUTPUT. GCE also advertises the same IP as the VM's
-# DNS resolver, so the guard must allow TCP/UDP 53 before dropping other traffic
-# or every clean Docker build loses DNS.
-# Installed as a oneshot that re-applies after docker/iptables restarts + reboot.
-apt-get install -y -qq iptables
-install -m 0755 /dev/stdin /usr/local/sbin/ditto-imds-guard <<'GUARD'
-#!/usr/bin/env bash
-set -euo pipefail
-# DOCKER-USER is created by dockerd; ensure it exists before inserting.
-iptables -N DOCKER-USER 2>/dev/null || true
-# Keep the policy in a dedicated chain so DNS exceptions precede the metadata
-# drop unambiguously. Build a unique replacement first so the active policy is
-# never flushed in place and metadata stays protected throughout the swap.
-guard_tmp="DITTO-IMDS-GUARD-$$"
-iptables -N "$guard_tmp"
-iptables -A "$guard_tmp" -p udp -d 169.254.169.254/32 --dport 53 -j ACCEPT
-iptables -A "$guard_tmp" -p tcp -d 169.254.169.254/32 --dport 53 -j ACCEPT
-iptables -A "$guard_tmp" -d 169.254.169.254/32 -j DROP
-iptables -I DOCKER-USER 1 -j "$guard_tmp"
-# RootlessKit/slirp traffic originates from an unprivileged host process and
-# traverses OUTPUT, not DOCKER-USER. Keep root-owned host administration able
-# to use metadata while applying the same DNS-only policy to non-root callers.
-iptables -I OUTPUT 1 -m owner ! --uid-owner 0 -d 169.254.169.254/32 -j "$guard_tmp"
-# The replacement now protects metadata. Remove the DNS-breaking legacy rule
-# and old jump before renaming the referenced replacement to the stable name.
-while iptables -D DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null; do :; done
-while iptables -D DOCKER-USER -j DITTO-IMDS-GUARD 2>/dev/null; do :; done
-while iptables -D OUTPUT -m owner ! --uid-owner 0 -d 169.254.169.254/32 -j DITTO-IMDS-GUARD 2>/dev/null; do :; done
-iptables -F DITTO-IMDS-GUARD 2>/dev/null || true
-iptables -X DITTO-IMDS-GUARD 2>/dev/null || true
-iptables -E "$guard_tmp" DITTO-IMDS-GUARD
-
-GUARD
-cat >/etc/systemd/system/ditto-imds-guard.service <<'UNIT'
-[Unit]
-Description=Block cloud metadata (IMDS) from Docker container/build networks
-After=docker.service
-Wants=docker.service
-PartOf=docker.service
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/local/sbin/ditto-imds-guard
-
-[Install]
-WantedBy=multi-user.target
-UNIT
+# Untrusted Dockerfile builds must never run on the rootful host Docker daemon.
+# Disable and stop the system daemon/socket installed by docker-ce so only the
+# dedicated unprivileged ditto-builder rootless daemon can serve builds.
+systemctl disable --now docker.service docker.socket >/dev/null 2>&1 || true
+systemctl disable --now ditto-imds-guard.service >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/ditto-imds-guard.service /usr/local/sbin/ditto-imds-guard
 systemctl daemon-reload
-systemctl enable ditto-imds-guard.service
-# Apply now only when docker is already running (a bake builder may lack the
-# DOCKER-USER chain until docker starts; the unit re-applies it on every boot).
-systemctl start ditto-imds-guard.service 2>/dev/null || true
 
 # gcloud ships on GCE Debian images; the updater needs it for Secret Manager.
 command -v gcloud >/dev/null || {
@@ -281,9 +228,9 @@ if [[ "$SCREENER_BAKE_ONLY" != "1" ]]; then
   runuser -u "$SCREENER_USER" -- git -C "$checkout" reset --hard "$resolved_sha"
 fi
 
-# Untrusted Dockerfiles are built only by a daemon running as the unprivileged
-# screener identity. The system daemon remains temporarily for additive service
-# dependency compatibility, but deploy is deliberately not in its docker group.
+# Untrusted Dockerfiles are built only by a dedicated rootless Docker daemon
+# running under the unprivileged ditto-builder identity, gated by
+# ditto-screener-egress-guard.service. Rootful docker.service stays disabled.
 rootless_host="$(
   SCREENER_USER="$SCREENER_USER" \
   SCREENER_GROUP="$SCREENER_GROUP" \
