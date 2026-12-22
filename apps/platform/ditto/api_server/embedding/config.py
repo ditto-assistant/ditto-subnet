@@ -37,7 +37,7 @@ class EmbeddingConfig:
     ``Qwen/Qwen3-Embedding-0.6B``. Required when enabled; recorded for provenance."""
 
     revision: str
-    """Model revision / commit pin (``CODE_EMBEDDER_REVISION``, default ``main``).
+    """Model revision / commit pin (``CODE_EMBEDDER_REVISION``, default pinned SHA).
     Part of the provenance tag so a revision bump can drive a re-embed sweep."""
 
     dim: int | None
@@ -68,6 +68,7 @@ class EmbeddingConfig:
 
 
 _VALID_AUTH = {"none", "gcp_id_token"}
+DEFAULT_EMBEDDER_REVISION = "516f4baf13dec4ddddda8631e019b5737c8bc250"
 
 
 def parse_embedding_config_from_env() -> EmbeddingConfig:
@@ -83,7 +84,10 @@ def parse_embedding_config_from_env() -> EmbeddingConfig:
     """
     url = os.environ.get("CODE_EMBEDDER_URL") or None
     model = os.environ.get("CODE_EMBEDDER_MODEL", "").strip()
-    revision = os.environ.get("CODE_EMBEDDER_REVISION", "main").strip() or "main"
+    revision = (
+        os.environ.get("CODE_EMBEDDER_REVISION", DEFAULT_EMBEDDER_REVISION).strip()
+        or DEFAULT_EMBEDDER_REVISION
+    )
 
     auth = os.environ.get("CODE_EMBEDDER_AUTH", "none").strip().lower() or "none"
     raw_dim = os.environ.get("CODE_EMBEDDER_DIM", "").strip()

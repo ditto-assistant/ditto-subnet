@@ -5,7 +5,7 @@ services:
   # `make stack-up` names these services explicitly, which starts them despite
   # the profile; a plain `docker compose up -d pylon` brings up Pylon alone.
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     profiles: ["local"]
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-ditto}
@@ -38,7 +38,7 @@ services:
     # restart so it comes back after a VM reboot without re-running start.sh.
     restart: unless-stopped
     environment:
-      PYLON_OPEN_ACCESS_TOKEN: ${PYLON_OPEN_ACCESS_TOKEN:-dev-open-access}
+      PYLON_OPEN_ACCESS_TOKEN: ${PYLON_OPEN_ACCESS_TOKEN:?set PYLON_OPEN_ACCESS_TOKEN in .env}
       # Ditto is SN118 consensus infrastructure; this is not operator-tunable.
       PYLON_RECENT_OBJECTS_NETUIDS: "[118]"
       # Pylon's neuron cache must read the same chain the API authorizes against.
@@ -74,15 +74,22 @@ services:
         - CMD-SHELL
         - >-
           curl -sf
-          -H "Authorization: Bearer ${PYLON_OPEN_ACCESS_TOKEN:-dev-open-access}"
+          -H "Authorization: Bearer ${PYLON_OPEN_ACCESS_TOKEN:?set PYLON_OPEN_ACCESS_TOKEN in .env}"
           http://localhost:8000/api/v1/block/latest >/dev/null
       interval: 10s
       timeout: 5s
       retries: 6
       start_period: 10s
 
+  # Built from preview/cloud/minio.Dockerfile (digest-pinned debian:bookworm-slim
+  # + SHA-256 verified official MinIO and mc release binaries) because upstream
+  # deprecated unauthenticated Docker Hub minio/minio:latest and minio/mc:latest tags.
   minio:
-    image: minio/minio:latest
+    image: ditto-platform-minio:2025-07-23
+    pull_policy: never
+    build:
+      context: ../../preview/cloud
+      dockerfile: minio.Dockerfile
     profiles: ["local"]
     command: server /data --console-address ":9001"
     environment:
@@ -112,7 +119,11 @@ services:
   # One-shot init container: creates the agents bucket on every up.
   # mc mb is idempotent so re-runs are harmless.
   minio-create-bucket:
-    image: minio/mc:latest
+    image: ditto-platform-minio:2025-07-23
+    pull_policy: never
+    build:
+      context: ../../preview/cloud
+      dockerfile: minio.Dockerfile
     profiles: ["local"]
     depends_on:
       minio:
@@ -151,6 +162,8 @@ services:
     command:
       - "--model-id"
       - "${CODE_EMBEDDER_MODEL_ID:-jinaai/jina-embeddings-v2-base-code}"
+      - "--revision"
+      - "${CODE_EMBEDDER_REVISION:-516f4baf13dec4ddddda8631e019b5737c8bc250}"
       - "--port"
       - "80"
     ports:

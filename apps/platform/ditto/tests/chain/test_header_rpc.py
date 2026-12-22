@@ -30,7 +30,11 @@ async def test_header_failure_closes_transport(
         async_substrate_interface, "AsyncSubstrateInterface", lambda **_kwargs: client
     )
     chain = ChainClient(
-        ChainConfig(pylon_url="http://pylon", netuid=118, open_access_token="test")
+        ChainConfig(
+            pylon_url="http://pylon",
+            netuid=118,
+            open_access_token="test-pylon-token-at-least-32-chars",
+        )
     )
     expected = (
         asyncio.CancelledError if failure_at == "cancel" else ChainConnectionError

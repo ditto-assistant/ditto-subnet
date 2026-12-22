@@ -56,8 +56,11 @@ CONTAINER_NAME = os.environ.get(
 )
 """Long-lived, named container. Never torn down by the test run."""
 
-CONTAINER_IMAGE = os.environ.get("DITTO_TEST_MINIO_IMAGE", "minio/minio:latest")
-"""Matches ``docker-compose.yml``'s ``minio`` service and CI's container."""
+CONTAINER_IMAGE = os.environ.get(
+    "DITTO_TEST_MINIO_IMAGE",
+    "docker.io/alpine/minio@sha256:cf23643a6cf9ce159c57643ceb88279e431262282428c9e0bf3a7ef1a97e84b4",
+)
+"""Digest-pinned MinIO image matching CI's ``platform-verify.yml`` container."""
 
 HOST_PORT = int(os.environ.get("DITTO_TEST_MINIO_PORT", "19000"))
 """Deliberately not 9000 (the compose dev store), so the suite cannot write
@@ -92,6 +95,12 @@ def _container_state() -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
+def _container_image() -> str:
+    """Configured image reference of ``CONTAINER_NAME``, or ``""`` if absent."""
+    proc = _docker("inspect", "--format", "{{.Config.Image}}", CONTAINER_NAME)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
 @contextlib.contextmanager
 def _startup_lock() -> Iterator[None]:
     """Serialise container startup across every worker on this machine."""
@@ -107,13 +116,15 @@ def _startup_lock() -> Iterator[None]:
 
 
 def _start_container() -> None:
-    """Bring the ambient container up, creating it only if it is absent."""
+    """Bring the ambient container up, replacing it if its image drifted."""
     state = _container_state()
-    if state == "running":
-        return
     if state:
-        _docker("start", CONTAINER_NAME)
-        return
+        if _container_image() == CONTAINER_IMAGE:
+            if state == "running":
+                return
+            _docker("start", CONTAINER_NAME)
+            return
+        _docker("rm", "-f", CONTAINER_NAME)
     proc = _docker(
         "run",
         "-d",
@@ -127,7 +138,7 @@ def _start_container() -> None:
         f"127.0.0.1:{HOST_PORT}:9000",
         CONTAINER_IMAGE,
         "server",
-        "/data",
+        "/home/minio/data",
     )
     if proc.returncode != 0:
         # A racing worker may have created it a moment ago. Existing in any

@@ -802,7 +802,11 @@ def _stale_metagraph_chain(
     already holds ``hotkey`` there unless ``chain_maps_hotkey`` is false.
     """
     chain = ChainClient(
-        ChainConfig(pylon_url="http://pylon", netuid=118, open_access_token="token")
+        ChainConfig(
+            pylon_url="http://pylon",
+            netuid=118,
+            open_access_token="test-pylon-token-at-least-32-chars",
+        )
     )
     chain._pylon_neuron_snapshot = AsyncMock(  # type: ignore[method-assign]
         return_value=NeuronSnapshot(

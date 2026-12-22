@@ -30,7 +30,7 @@ def make_chain_config(**overrides: Any) -> ChainConfig:
     defaults: dict[str, Any] = {
         "pylon_url": "http://pylon:8080",
         "identity_name": "validator",
-        "identity_token": "token",
+        "identity_token": "test-pylon-identity-token-at-least-32-chars",
         "netuid": 118,
     }
     defaults.update(overrides)

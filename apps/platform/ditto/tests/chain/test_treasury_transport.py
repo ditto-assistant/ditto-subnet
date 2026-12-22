@@ -15,7 +15,9 @@ from ditto.chain.models import ChainConfig
 
 def make_chain_config():
     return ChainConfig(
-        pylon_url="http://unused.invalid", netuid=118, open_access_token="test-only"
+        pylon_url="http://unused.invalid",
+        netuid=118,
+        open_access_token="test-pylon-token-at-least-32-chars",
     )
 
 

@@ -26,7 +26,7 @@
 FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS fetch
 
 ARG MODEL_ID=jinaai/jina-embeddings-v2-base-code
-ARG MODEL_REVISION=main
+ARG MODEL_REVISION=516f4baf13dec4ddddda8631e019b5737c8bc250
 
 RUN pip install --no-cache-dir "huggingface_hub[cli]==0.25.2"
 

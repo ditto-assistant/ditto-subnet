@@ -9,7 +9,10 @@ from ditto.api_server.embedding import (
     EmbeddingConfigError,
     parse_embedding_config_from_env,
 )
-from ditto.api_server.embedding.config import check_embedding_config
+from ditto.api_server.embedding.config import (
+    DEFAULT_EMBEDDER_REVISION,
+    check_embedding_config,
+)
 
 
 def _clear_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -32,8 +35,10 @@ class TestParse:
         config = parse_embedding_config_from_env()
         assert config.enabled is True
         assert config.dim == 256
-        assert config.revision == "main"  # default
-        assert config.model_tag == "Qwen/Qwen3-Embedding-0.6B@main"
+        assert config.revision == DEFAULT_EMBEDDER_REVISION  # default
+        assert config.model_tag == (
+            f"Qwen/Qwen3-Embedding-0.6B@{DEFAULT_EMBEDDER_REVISION}"
+        )
 
     def test_enabled_requires_model(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _clear_env(monkeypatch)
