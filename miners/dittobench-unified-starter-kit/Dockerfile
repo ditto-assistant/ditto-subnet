@@ -51,7 +51,7 @@ RUN chown 65532:65532 /app
 
 ENV DITTOBENCH_DB=/app/dittobench.db
 EXPOSE 8080
-USER dittobench:dittobench
+USER 65532:65532
 
 ENTRYPOINT ["dittobench-unified-miner"]
 CMD ["serve", "--port", "8080"]

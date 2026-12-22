@@ -7,6 +7,6 @@ ARG VITE_API_BASE_URL
 ENV VITE_API_BASE_URL=$VITE_API_BASE_URL
 RUN npm run build
 
-FROM nginx:1.29.1-alpine
+FROM nginx:1.29.1-alpine@sha256:42a516af16b852e33b7682d5ef8acbd5d13fe08fecadc7ed98605ba5e3b26ab8
 COPY --from=build /src/dist /usr/share/nginx/html
 COPY preview/cloud/nginx-spa.conf /etc/nginx/conf.d/default.conf

@@ -9,5 +9,5 @@ RUN CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o /dittobench
 FROM gcr.io/distroless/static:nonroot@sha256:d62067879de890a1def9da0e7766b7d20810a5e5555cef8506b752437d7a3e88
 COPY --from=build /dittobench-frontier-oracle /dittobench-frontier-oracle
 EXPOSE 8080
-USER nonroot:nonroot
+USER 65532:65532
 ENTRYPOINT ["/dittobench-frontier-oracle"]

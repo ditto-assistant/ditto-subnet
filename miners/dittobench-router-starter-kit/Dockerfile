@@ -27,7 +27,7 @@ RUN apt-get update \
     && printf 'dittobench:x:65532:\n' >> /etc/group
 WORKDIR /app
 COPY --from=builder /app/target/release/dittobench-router-miner /usr/local/bin/dittobench-router-miner
-USER dittobench:dittobench
+USER 65532:65532
 EXPOSE 8080
 # The scored router image runs with a read-only rootfs and no writable mounts
 # except a tmpfs; the binary keeps all state in memory and needs no scratch
