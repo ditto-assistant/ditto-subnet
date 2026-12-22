@@ -35,7 +35,11 @@ from ditto_screener.platform import (
     PlatformClient,
 )
 from ditto_screener.review_settings import bootstrap_review_settings
-from ditto_screening_protocol import SCREENING_POLICY_VERSION, ScreenResultOutcome
+from ditto_screening_protocol import (
+    SCREENING_POLICY_VERSION,
+    ScreenResultOutcome,
+    seal_review_lineage_packet,
+)
 
 _AGENT = UUID("550e8400-e29b-41d4-a716-446655440000")
 _MINER = "5DhaT8U7LVwnnJNUU8VL1XEipicatoaDVVq7cHo227gogVZm"
@@ -702,7 +706,7 @@ async def test_get_artifact_does_not_retry_missing_signing_key(
 
     client, http = _make_client(make_config(), handler)
 
-    async def missing_key() -> dict[str, str]:
+    async def missing_key(_capability: str | None = None) -> dict[str, str]:
         raise PlatformAuthUnavailable(
             "enrolled node cannot rotate without its signing key"
         )
@@ -860,7 +864,7 @@ async def test_submit_result_auth_exhaustion_tracks_any_previous_dispatch(
 
     client, http = _make_client(make_config(), handler)
 
-    async def auth_headers() -> dict[str, str]:
+    async def auth_headers(_capability: str | None = None) -> dict[str, str]:
         nonlocal auth_calls
         auth_calls += 1
         if previous_dispatch and auth_calls == 1:
@@ -1227,3 +1231,387 @@ async def test_multipart_failure_aborts_upload(
                 image_ref=f"ditto-screen/{_AGENT}:latest",
             )
     assert aborted
+
+
+async def test_platform_client_sends_exact_capability_tokens_per_route(
+    make_config: Callable[..., ScreenerConfig], tmp_path: Path
+) -> None:
+    credential_file = tmp_path / "node.json"
+    master_token = "master-node-token-at-least-43-characters-xxxxxxxx"
+    cap_tokens = {
+        "queue": "ditto-scr-cap-v1.queue-token-secret",
+        "download": "ditto-scr-cap-v1.download-token-secret",
+        "verdict": "ditto-scr-cap-v1.verdict-token-secret",
+        "image_upload": "ditto-scr-cap-v1.image-upload-token-secret",
+        "heartbeat": "ditto-scr-cap-v1.heartbeat-token-secret",
+    }
+    store_node_credential(
+        credential_file,
+        NodeCredential(
+            environment="test",
+            node_id="ditto-screener-test",
+            provider="test",
+            provider_resource_id="resource-test",
+            screener_hotkey=make_config().screener_hotkey,
+            mnemonic=(
+                "bottom drive obey lake curtain smoke basket hold race lonely fit walk"
+            ),
+            api_token=master_token,
+            capability_tokens=cap_tokens,
+            expires_at=datetime.now(UTC) + timedelta(hours=6),
+        ),
+    )
+    observed: list[tuple[str, str]] = []
+    attempt_id = uuid4()
+    canary_id = uuid4()
+    archive = tmp_path / "image.tar"
+    archive.write_bytes(b"image-bytes")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method != "PUT":
+            observed.append((path, request.headers["Authorization"]))
+        if path.endswith("/queue"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [],
+                    "count": 0,
+                    "required_policy_version": SCREENING_POLICY_VERSION,
+                },
+            )
+        if path.endswith("/review-settings"):
+            return httpx.Response(
+                200,
+                json=bootstrap_review_settings(make_config()).model_dump(mode="json"),
+            )
+        if path.endswith("/claim"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [],
+                    "count": 0,
+                    "required_policy_version": SCREENING_POLICY_VERSION,
+                },
+            )
+        if path.endswith("/artifact"):
+            return httpx.Response(
+                200,
+                json={
+                    "agent_id": str(_AGENT),
+                    "sha256": "de" * 32,
+                    "download_url": "https://storage.test/a.tar.gz",
+                    "expires_at": datetime.now(UTC).isoformat(),
+                },
+            )
+        if path.endswith("/review-lineage"):
+            now = datetime.now(UTC)
+            parent = {
+                "agent_id": UUID("11111111-2222-4333-8444-555555555555"),
+                "version": 1,
+                "artifact_sha256": "ab" * 32,
+                "status": "screening_failed",
+                "screening_policy_version": SCREENING_POLICY_VERSION,
+                "submitted_at": now,
+            }
+            packet = seal_review_lineage_packet(
+                {
+                    "agent_id": _AGENT,
+                    "attempt_id": attempt_id,
+                    "artifact_sha256": "de" * 32,
+                    "policy_version": SCREENING_POLICY_VERSION,
+                    "parent": parent,
+                    "history": [parent],
+                    "scope": "full",
+                    "full_review_reasons": ["build-surface-changed"],
+                    "changes": [],
+                    "changed_file_count": 0,
+                    "unchanged_file_count": 1,
+                    "changed_line_count": 0,
+                    "rulings": [],
+                    "prior_findings": [],
+                }
+            )
+            return httpx.Response(200, json=packet.model_dump(mode="json"))
+        if path.endswith("/verification-receipts"):
+            return httpx.Response(204)
+        if path.endswith("/result"):
+            return httpx.Response(
+                200,
+                json={
+                    "agent_id": str(_AGENT),
+                    "status": "screening_failed",
+                    "accepted": True,
+                },
+            )
+        if path.endswith("/l2-report-canaries/claim"):
+            return httpx.Response(200, content=b"null")
+        if path.endswith(f"/l2-report-canaries/{canary_id}/complete"):
+            return httpx.Response(200)
+        if path.endswith("/heartbeat"):
+            return httpx.Response(
+                200,
+                json={"accepted": True, "seen_at": datetime.now(UTC).isoformat()},
+            )
+        if path.endswith("/screened-image-upload"):
+            return httpx.Response(
+                200,
+                json={
+                    "image_upload_id": json.loads(request.content)["image_upload_id"],
+                    "storage_upload_id": "storage-upload",
+                    "part_size_bytes": 5 * 1024**2,
+                    "expires_at": datetime.now(UTC).isoformat(),
+                },
+            )
+        if path.endswith("/part"):
+            return httpx.Response(
+                200,
+                json={
+                    "upload_url": "https://storage.test/image.part",
+                    "expires_at": datetime.now(UTC).isoformat(),
+                    "required_headers": {},
+                },
+            )
+        if request.method == "PUT":
+            return httpx.Response(200, headers={"ETag": '"etag-1"'})
+        if path.endswith("/complete"):
+            return httpx.Response(200, json={"verified": True})
+        raise AssertionError(path)
+
+    cfg = make_config(node_credential_file=str(credential_file))
+    client, http = _make_client(cfg, handler)
+    async with http:
+        await client.get_required_policy_version()
+        settings = await client.get_review_settings("worker-1")
+        await client.claim_next(
+            policy_version=SCREENING_POLICY_VERSION,
+            review_settings=settings,
+            instance_id="worker-1",
+        )
+        await client.claim_l2_report_canary(
+            instance_id="worker-1",
+            settings_revision=settings.revision,
+            settings_checksum=settings.checksum,
+        )
+        await client.get_artifact(_AGENT, attempt_id=attempt_id)
+        await client.get_review_lineage(
+            _AGENT, attempt_id=attempt_id, artifact_sha256="de" * 32
+        )
+        await client.record_verification_receipt(
+            _AGENT,
+            attempt_id=attempt_id,
+            artifact_sha256="de" * 32,
+            policy_version=SCREENING_POLICY_VERSION,
+            check_code="archive_sha",
+            evidence_sha256="cd" * 32,
+        )
+        await client.complete_l2_report_canary(
+            canary_id,
+            lease_token="tok",
+            lease_expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            status="incomplete",
+            report={},
+            error_code=None,
+        )
+        await _submit_infra_verdict(client)
+        await _upload(client, archive)
+        await client.submit_heartbeat(
+            ScreenerHeartbeatRequest(
+                screener_hotkey=cfg.screener_hotkey,
+                software_version="0.21.2",
+                protocol_version=1,
+                policy_version=SCREENING_POLICY_VERSION,
+                state="polling",
+                timestamp=1,
+                signature="ab" * 64,
+            )
+        )
+
+    by_path = dict(observed)
+    assert by_path["/api/v1/screener/queue"] == f"Bearer {cap_tokens['queue']}"
+    assert (
+        by_path["/api/v1/screener/review-settings"] == f"Bearer {cap_tokens['queue']}"
+    )
+    assert by_path["/api/v1/screener/claim"] == f"Bearer {cap_tokens['queue']}"
+    assert (
+        by_path["/api/v1/screener/l2-report-canaries/claim"]
+        == f"Bearer {cap_tokens['queue']}"
+    )
+    assert (
+        by_path[f"/api/v1/screener/agent/{_AGENT}/artifact"]
+        == f"Bearer {cap_tokens['download']}"
+    )
+    assert (
+        by_path[f"/api/v1/screener/agent/{_AGENT}/review-lineage"]
+        == f"Bearer {cap_tokens['download']}"
+    )
+    assert (
+        by_path[f"/api/v1/screener/agent/{_AGENT}/verification-receipts"]
+        == f"Bearer {cap_tokens['verdict']}"
+    )
+    assert (
+        by_path[f"/api/v1/screener/l2-report-canaries/{canary_id}/complete"]
+        == f"Bearer {cap_tokens['verdict']}"
+    )
+    assert (
+        by_path[f"/api/v1/screener/agent/{_AGENT}/result"]
+        == f"Bearer {cap_tokens['verdict']}"
+    )
+    assert (
+        by_path[f"/api/v1/screener/agent/{_AGENT}/screened-image-upload"]
+        == f"Bearer {cap_tokens['image_upload']}"
+    )
+    assert by_path["/api/v1/screener/heartbeat"] == f"Bearer {cap_tokens['heartbeat']}"
+    for path, auth in observed:
+        if "screened-image-upload" in path and (
+            path.endswith("/part") or path.endswith("/complete")
+        ):
+            assert auth == f"Bearer {cap_tokens['image_upload']}"
+
+
+async def test_refresh_uses_master_token_and_rotates_capability_tokens_atomically(
+    make_config: Callable[..., ScreenerConfig], tmp_path: Path
+) -> None:
+    credential_file = tmp_path / "node.json"
+    old_master = "old-master-token-at-least-43-characters-xxxxxxxx"
+    new_master = "new-master-token-at-least-43-characters-xxxxxxxx"
+    old_caps = {
+        "queue": "ditto-scr-cap-v1.old-queue",
+        "download": "ditto-scr-cap-v1.old-download",
+    }
+    new_caps = {
+        "queue": "ditto-scr-cap-v1.new-queue",
+        "download": "ditto-scr-cap-v1.new-download",
+        "verdict": "ditto-scr-cap-v1.new-verdict",
+    }
+    store_node_credential(
+        credential_file,
+        NodeCredential(
+            environment="test",
+            node_id="ditto-screener-test",
+            provider="test",
+            provider_resource_id="resource-test",
+            screener_hotkey=make_config().screener_hotkey,
+            mnemonic=(
+                "bottom drive obey lake curtain smoke basket hold race lonely fit walk"
+            ),
+            api_token=old_master,
+            capability_tokens=old_caps,
+            expires_at=datetime.now(UTC) + timedelta(minutes=1),
+        ),
+    )
+    seen: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, request.headers["Authorization"]))
+        if request.url.path.endswith("/nodes/refresh"):
+            return httpx.Response(
+                200,
+                json={
+                    "api_token": new_master,
+                    "expires_at": (datetime.now(UTC) + timedelta(hours=6)).isoformat(),
+                    "capability_tokens": new_caps,
+                },
+            )
+        if request.url.path.endswith("/queue"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [],
+                    "count": 0,
+                    "required_policy_version": SCREENING_POLICY_VERSION,
+                },
+            )
+        if request.url.path.endswith("/heartbeat"):
+            return httpx.Response(
+                200,
+                json={"accepted": True, "seen_at": datetime.now(UTC).isoformat()},
+            )
+        raise AssertionError(request.url)
+
+    class Keypair:
+        def sign(self, _message: bytes) -> bytes:
+            return b"a" * 64
+
+    cfg = make_config(node_credential_file=str(credential_file))
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = PlatformClient(cfg, http, keypair=Keypair())
+    async with http:
+        await client.get_required_policy_version()
+        # heartbeat is absent from new_caps -> must fall back to rotated master token
+        await client.submit_heartbeat(
+            ScreenerHeartbeatRequest(
+                screener_hotkey=cfg.screener_hotkey,
+                software_version="0.21.2",
+                protocol_version=1,
+                policy_version=SCREENING_POLICY_VERSION,
+                state="polling",
+                timestamp=1,
+                signature="ab" * 64,
+            )
+        )
+
+    assert seen == [
+        ("/api/v1/screener/nodes/refresh", f"Bearer {old_master}"),
+        ("/api/v1/screener/queue", f"Bearer {new_caps['queue']}"),
+        ("/api/v1/screener/heartbeat", f"Bearer {new_master}"),
+    ]
+    stored = load_node_credential(credential_file)
+    assert stored.api_token == new_master
+    assert stored.capability_tokens == new_caps
+    assert stored.pending_refresh_id is None
+
+
+@pytest.mark.parametrize("revoked_status", [401, 403])
+async def test_revoked_node_refresh_fails_closed_without_retrying(
+    make_config: Callable[..., ScreenerConfig],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    revoked_status: int,
+) -> None:
+    credential_file = tmp_path / "node.json"
+    store_node_credential(
+        credential_file,
+        NodeCredential(
+            environment="test",
+            node_id="ditto-screener-test",
+            provider="test",
+            provider_resource_id="resource-test",
+            screener_hotkey=make_config().screener_hotkey,
+            mnemonic=(
+                "bottom drive obey lake curtain smoke basket hold race lonely fit walk"
+            ),
+            api_token="revoked-node-token-at-least-43-characters-xxxxxxxx",
+            expires_at=datetime.now(UTC) + timedelta(minutes=1),
+        ),
+    )
+    refresh_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal refresh_calls
+        assert request.url.path.endswith("/nodes/refresh")
+        refresh_calls += 1
+        return httpx.Response(revoked_status, text="node revoked")
+
+    class Keypair:
+        def sign(self, _message: bytes) -> bytes:
+            return b"a" * 64
+
+    slept: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", record_sleep)
+    cfg = make_config(node_credential_file=str(credential_file))
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = PlatformClient(cfg, http, keypair=Keypair())
+    async with http:
+        with pytest.raises(PlatformAuthUnavailable, match="revoked or unauthorized"):
+            await client.get_artifact(_AGENT, attempt_id=uuid4())
+        with pytest.raises(PlatformAuthOnlyFailure) as raised:
+            await _submit_infra_verdict(client)
+        assert isinstance(raised.value.__cause__, PlatformAuthUnavailable)
+
+    assert refresh_calls == 2
+    assert slept == []

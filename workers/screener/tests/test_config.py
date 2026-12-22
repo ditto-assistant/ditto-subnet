@@ -21,6 +21,8 @@ def _base_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for k in (
         "SCREENER_WALLET_NAME",
         "SCREENER_WALLET_HOTKEY",
+        "SCREENER_MNEMONIC_FILE",
+        "SCREENER_NODE_CREDENTIAL_FILE",
         "SCREENER_GH_TOKEN_FILE",
         "SCREENER_DOCKER_HOST",
         "SCREENER_REQUIRE_ROOTLESS_DOCKER",
@@ -268,3 +270,34 @@ def test_idle_exit_is_opt_in_and_bounded(monkeypatch: pytest.MonkeyPatch) -> Non
         monkeypatch.setenv("SCREENER_IDLE_EXIT_SECONDS", invalid)
         with pytest.raises(ScreenerConfigError, match="IDLE_EXIT_SECONDS"):
             parse_screener_config_from_env()
+
+
+def test_mnemonic_file_and_node_credential_file_satisfy_signing_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _base_env(monkeypatch)
+    monkeypatch.delenv("SCREENER_MNEMONIC")
+    monkeypatch.setenv("SCREENER_MNEMONIC_FILE", "/opt/ditto/secrets/screener.mnemonic")
+    cfg = parse_screener_config_from_env()
+    assert cfg.screener_mnemonic is None
+    assert cfg.screener_mnemonic_file == "/opt/ditto/secrets/screener.mnemonic"
+    assert cfg.signing_source_present()
+
+    monkeypatch.delenv("SCREENER_MNEMONIC_FILE")
+    monkeypatch.setenv(
+        "SCREENER_NODE_CREDENTIAL_FILE", "/opt/ditto/screener/state/node.json"
+    )
+    cfg = parse_screener_config_from_env()
+    assert cfg.node_credential_file == "/opt/ditto/screener/state/node.json"
+    assert cfg.signing_source_present()
+
+
+def test_legacy_mnemonic_env_logs_deprecation_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _base_env(monkeypatch)
+    with caplog.at_level("WARNING", logger="ditto_screener.config"):
+        cfg = parse_screener_config_from_env()
+    assert cfg.screener_mnemonic == _MNEMONIC
+    assert "SCREENER_MNEMONIC environment variable is deprecated" in caplog.text
+    assert _MNEMONIC not in caplog.text

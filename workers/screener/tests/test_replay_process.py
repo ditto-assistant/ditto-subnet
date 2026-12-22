@@ -101,7 +101,7 @@ async def test_replay_api_signs_exact_bytes_once(tmp_path: Path) -> None:
             return httpx.Response(200, json={"status": "failed"})
         return httpx.Response(503, json={"detail": "unavailable"})
 
-    async def auth_headers() -> dict[str, str]:
+    async def auth_headers(_capability: str | None = None) -> dict[str, str]:
         return {"Authorization": "Bearer node-token"}
 
     platform = cast(

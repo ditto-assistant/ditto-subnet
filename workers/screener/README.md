@@ -190,8 +190,10 @@ Required values are supplied through the production host's protected
 - `SCREENER_PLATFORM_API_URL`: platform API base URL.
 - `SCREENER_API_TOKEN`: dedicated bearer token, at least 32 characters.
 - `SCREENER_HOTKEY`: allowlisted public screener SS58 address.
-- `SCREENER_WALLET_NAME` and `SCREENER_WALLET_HOTKEY`, or
-  `SCREENER_MNEMONIC`: signing-key source. Prefer the host wallet.
+- `SCREENER_NODE_CREDENTIAL_FILE`, `SCREENER_MNEMONIC_FILE` (mode 0600),
+  `SCREENER_WALLET_NAME` and `SCREENER_WALLET_HOTKEY`, or legacy
+  `SCREENER_MNEMONIC` (deprecated): signing-key source. Prefer
+  `SCREENER_NODE_CREDENTIAL_FILE`, `SCREENER_MNEMONIC_FILE`, or the host wallet.
 - `SCREENER_GH_TOKEN_FILE`: optional path to a read-only token used only as a
   BuildKit secret for a private harness dependency.
 - `SCREENER_POLICY_MANIFEST_FILE`: optional protected private manifest. When

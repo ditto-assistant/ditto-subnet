@@ -313,6 +313,15 @@ read_secret() {
 mnemonic="$(read_secret "$SCREENER_MNEMONIC_SECRET")"
 api_token="$(read_secret "$SCREENER_API_TOKEN_SECRET")"
 
+# Store the signing mnemonic in a mode-0600 file owned by the service user
+# instead of exporting SCREENER_MNEMONIC into the process environment.
+mnemonic_file="$SECRETS_DIR/screener.mnemonic"
+mnemonic_tmp="$(mktemp)"
+chmod 0600 "$mnemonic_tmp"
+printf '%s\n' "$mnemonic" >"$mnemonic_tmp"
+install -o "$SCREENER_USER" -g "$SCREENER_GROUP" -m 0600 "$mnemonic_tmp" "$mnemonic_file"
+rm -f "$mnemonic_tmp"
+
 # SCREENER_SOURCE_REVIEW_API_KEY_FILE is intentionally absent: the updater
 # materializes the OpenRouter key and upserts that line on every run.
 tmp="$(mktemp)"
@@ -349,7 +358,7 @@ SCREENER_EXECUTOR_HOME=/var/lib/ditto-screener-docker
 # MUST stay >= the platform upload cap (DITTO_MAX_TARBALL_SIZE_BYTES, 20 MiB).
 SCREENER_MAX_TARBALL_BYTES=20971520
 SCREENER_READINESS_PORT=$SCREENER_READINESS_PORT
-SCREENER_MNEMONIC=$mnemonic
+SCREENER_MNEMONIC_FILE=$mnemonic_file
 SCREENER_API_TOKEN=$api_token
 EOF
 install -o root -g "$SCREENER_GROUP" -m 0640 "$tmp" "$env_file"

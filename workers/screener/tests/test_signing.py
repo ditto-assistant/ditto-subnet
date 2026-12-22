@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import logging
+import os
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from uuid import UUID
 
 import pytest
 
+from ditto_screener.config import ScreenerConfig
+from ditto_screener.enrollment import NodeCredential, store_node_credential
+from ditto_screener.errors import ScreenerConfigError
 from ditto_screener.heartbeat import (
     DockerHealth,
     HostSpecs,
@@ -15,11 +23,42 @@ from ditto_screener.heartbeat import (
 )
 from ditto_screener.signing import (
     heartbeat_signing_message,
+    load_screener_keypair,
 )
 
 _HOTKEY = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+_MNEMONIC = "bottom drive obey lake curtain smoke basket hold race lonely fit walk"
+_MNEMONIC_HOTKEY = "5DfhGyQdFobKM8NsWvEeAKk5EQQgYe9AydgJ7rMB6E1EqRzV"
 _AGENT = UUID("550e8400-e29b-41d4-a716-446655440000")
 _ATTEMPT = UUID("776a3bb8-5847-40db-b2af-42f93f20233c")
+
+
+@pytest.fixture(autouse=True)
+def _restore_screener_logger_state() -> Iterator[None]:
+    """Keep bittensor's import-time logger clamp from leaking across tests."""
+    prefix = "ditto_screener"
+    names = {
+        prefix,
+        *(
+            name
+            for name in logging.Logger.manager.loggerDict
+            if name.startswith(f"{prefix}.")
+        ),
+    }
+    before = {
+        name: (
+            logging.getLogger(name).level,
+            logging.getLogger(name).disabled,
+            logging.getLogger(name).propagate,
+        )
+        for name in names
+    }
+    yield
+    for name, (level, disabled, propagate) in before.items():
+        logger = logging.getLogger(name)
+        logger.setLevel(level)
+        logger.disabled = disabled
+        logger.propagate = propagate
 
 
 class _FakeKeypair:
@@ -178,3 +217,72 @@ def test_v7_refuses_to_sign_without_the_release_it_promises() -> None:
             release=None,
             timestamp=456,
         )
+
+
+def test_load_screener_keypair_from_mnemonic_file(
+    make_config: Callable[..., ScreenerConfig], tmp_path: Path
+) -> None:
+    mnemonic_file = tmp_path / "screener.mnemonic"
+    mnemonic_file.write_text(_MNEMONIC + "\n")
+    mnemonic_file.chmod(0o600)
+
+    cfg = make_config(
+        screener_hotkey=_MNEMONIC_HOTKEY,
+        screener_mnemonic=None,
+        screener_mnemonic_file=str(mnemonic_file),
+    )
+    kp = load_screener_keypair(cfg)
+    assert kp.ss58_address == _MNEMONIC_HOTKEY
+
+
+def test_load_screener_keypair_rejects_permissive_or_empty_mnemonic_file(
+    make_config: Callable[..., ScreenerConfig], tmp_path: Path
+) -> None:
+    mnemonic_file = tmp_path / "screener.mnemonic"
+    mnemonic_file.write_text(_MNEMONIC + "\n")
+    mnemonic_file.chmod(0o644)
+
+    cfg = make_config(
+        screener_hotkey=_MNEMONIC_HOTKEY,
+        screener_mnemonic=None,
+        screener_mnemonic_file=str(mnemonic_file),
+    )
+    with pytest.raises(ScreenerConfigError, match="group or others"):
+        load_screener_keypair(cfg)
+
+    mnemonic_file.chmod(0o600)
+    mnemonic_file.write_text("   \n")
+    with pytest.raises(ScreenerConfigError, match="empty"):
+        load_screener_keypair(cfg)
+
+
+def test_load_screener_keypair_from_node_credential_file(
+    make_config: Callable[..., ScreenerConfig],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SCREENER_MNEMONIC", raising=False)
+    cred_path = tmp_path / "node.json"
+    store_node_credential(
+        cred_path,
+        NodeCredential(
+            environment="test",
+            node_id="node-1",
+            provider="test",
+            provider_resource_id="res-1",
+            screener_hotkey=_MNEMONIC_HOTKEY,
+            mnemonic=_MNEMONIC,
+            api_token="node-token-at-least-43-characters-xxxxxxxxxxxx",
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        ),
+    )
+
+    cfg = make_config(
+        screener_hotkey=_MNEMONIC_HOTKEY,
+        screener_mnemonic=None,
+        screener_mnemonic_file=None,
+        node_credential_file=str(cred_path),
+    )
+    kp = load_screener_keypair(cfg)
+    assert kp.ss58_address == _MNEMONIC_HOTKEY
+    assert "SCREENER_MNEMONIC" not in os.environ
