@@ -1538,28 +1538,74 @@ async def test_refresh_uses_master_token_and_rotates_capability_tokens_atomicall
     client = PlatformClient(cfg, http, keypair=Keypair())
     async with http:
         await client.get_required_policy_version()
-        # heartbeat is absent from new_caps -> must fall back to rotated master token
-        await client.submit_heartbeat(
-            ScreenerHeartbeatRequest(
-                screener_hotkey=cfg.screener_hotkey,
-                software_version="0.21.2",
-                protocol_version=1,
-                policy_version=SCREENING_POLICY_VERSION,
-                state="polling",
-                timestamp=1,
-                signature="ab" * 64,
+        # heartbeat is absent from non-empty new_caps -> must fail closed rather
+        # than escalating back to the master api_token.
+        with pytest.raises(
+            PlatformAuthUnavailable, match="no capability token issued for 'heartbeat'"
+        ):
+            await client.submit_heartbeat(
+                ScreenerHeartbeatRequest(
+                    screener_hotkey=cfg.screener_hotkey,
+                    software_version="0.21.2",
+                    protocol_version=1,
+                    policy_version=SCREENING_POLICY_VERSION,
+                    state="polling",
+                    timestamp=1,
+                    signature="ab" * 64,
+                )
             )
-        )
 
     assert seen == [
         ("/api/v1/screener/nodes/refresh", f"Bearer {old_master}"),
         ("/api/v1/screener/queue", f"Bearer {new_caps['queue']}"),
-        ("/api/v1/screener/heartbeat", f"Bearer {new_master}"),
     ]
     stored = load_node_credential(credential_file)
     assert stored.api_token == new_master
     assert stored.capability_tokens == new_caps
     assert stored.pending_refresh_id is None
+
+
+async def test_empty_capability_map_falls_back_to_master_token_for_older_platform(
+    make_config: Callable[..., ScreenerConfig], tmp_path: Path
+) -> None:
+    credential_file = tmp_path / "node.json"
+    master = "legacy-node-token-at-least-43-characters-xxxxxxxx"
+    store_node_credential(
+        credential_file,
+        NodeCredential(
+            environment="test",
+            node_id="ditto-screener-test",
+            provider="test",
+            provider_resource_id="resource-test",
+            screener_hotkey=make_config().screener_hotkey,
+            mnemonic=(
+                "bottom drive obey lake curtain smoke basket hold race lonely fit walk"
+            ),
+            api_token=master,
+            capability_tokens={},
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        ),
+    )
+    seen: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, request.headers["Authorization"]))
+        return httpx.Response(
+            200,
+            json={
+                "items": [],
+                "count": 0,
+                "required_policy_version": SCREENING_POLICY_VERSION,
+            },
+        )
+
+    cfg = make_config(node_credential_file=str(credential_file))
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = PlatformClient(cfg, http)
+    async with http:
+        await client.get_required_policy_version()
+
+    assert seen == [("/api/v1/screener/queue", f"Bearer {master}")]
 
 
 @pytest.mark.parametrize("revoked_status", [401, 403])

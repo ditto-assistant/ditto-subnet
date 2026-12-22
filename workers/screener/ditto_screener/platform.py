@@ -234,7 +234,13 @@ class PlatformClient:
         """Build auth headers using the capability-scoped token when present."""
         token = (
             self._capability_tokens.get(capability) if capability is not None else None
-        ) or self._api_token
+        )
+        if capability is not None and self._capability_tokens and token is None:
+            raise PlatformAuthUnavailable(
+                f"no capability token issued for '{capability}'"
+            )
+        if token is None:
+            token = self._api_token
         return {
             "Authorization": f"Bearer {token}",
             "X-Screener-Hotkey": self._config.screener_hotkey,

@@ -251,6 +251,13 @@
     - (screener_node_credential_file | default('') | length) == 0
     - not (screener_legacy_mnemonic_env | default(false) | bool)
 
+- name: Remove legacy screener signing mnemonic when using node credentials
+  ansible.builtin.file:
+    path: "{{ screener_mnemonic_file }}"
+    state: absent
+  no_log: true
+  when: (screener_node_credential_file | default('') | length) > 0
+
 - name: Read screener API token from Secret Manager (when configured)
   ansible.builtin.command: "gcloud secrets versions access latest --secret={{ screener_api_token_secret }} --project={{ screener_gcp_project }}"
   register: screener_api_token_read
