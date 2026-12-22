@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from ipaddress import IPv4Network, IPv6Network
 from pathlib import Path
+from typing import Literal
 from urllib.parse import parse_qs, urlparse
 
 from ditto.api_models.inference_concurrency_settings import (
@@ -134,6 +135,14 @@ class ScreenerAuthConfig:
     capacity_event_retention_days: int = DEFAULT_CAPACITY_EVENT_RETENTION_DAYS
     """Age past which capacity audit events are pruned; ``0`` keeps them all."""
 
+    capability_auth_mode: Literal["compat", "enforce"] = "compat"
+    """Whether capability-protected screener endpoints still accept unscoped
+    bearers (``compat``) or require capability-scoped tokens (``enforce``)."""
+
+    capability_signing_key: str | None = None
+    """Optional dedicated HMAC-SHA256 signing key for screener capability tokens
+    (min 32 chars). Falls back to ``controller_api_token`` when unset."""
+
     @property
     def enabled(self) -> bool:
         return self.hotkey is not None and self.api_token is not None
@@ -141,6 +150,10 @@ class ScreenerAuthConfig:
     @property
     def legacy_bearer_accepted(self) -> bool:
         return self.legacy_bearer_enabled and self.enabled
+
+    @property
+    def effective_capability_signing_key(self) -> str | None:
+        return self.capability_signing_key or self.controller_api_token
 
 
 @dataclass(frozen=True)
@@ -750,6 +763,19 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
     screener_controller_api_token = (
         os.environ.get("SCREENER_CONTROLLER_API_TOKEN") or None
     )
+    screener_capability_auth_mode_raw = (
+        os.environ.get("SCREENER_CAPABILITY_AUTH_MODE", "compat").strip().lower()
+    )
+    if screener_capability_auth_mode_raw not in {"compat", "enforce"}:
+        raise ApiServerConfigError(
+            "SCREENER_CAPABILITY_AUTH_MODE must be 'compat' or 'enforce'"
+        )
+    screener_capability_auth_mode: Literal["compat", "enforce"] = (
+        "enforce" if screener_capability_auth_mode_raw == "enforce" else "compat"
+    )
+    screener_capability_signing_key = (
+        os.environ.get("SCREENER_CAPABILITY_SIGNING_KEY") or None
+    )
     try:
         screener_bootstrap_ttl_seconds = int(
             os.environ.get("SCREENER_BOOTSTRAP_TTL_SECONDS", "600")
@@ -1144,6 +1170,8 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
             node_reauth_max_dormancy_seconds=screener_node_reauth_max_dormancy_seconds,
             controller_lease_seconds=screener_controller_lease_seconds,
             capacity_event_retention_days=screener_capacity_event_retention_days,
+            capability_auth_mode=screener_capability_auth_mode,
+            capability_signing_key=screener_capability_signing_key,
         ),
         validator_names=parse_validator_names_config_from_env(),
         validator_compatibility=ValidatorCompatibilityConfig(
@@ -1442,6 +1470,25 @@ def check_config(config: ApiServerConfig) -> None:
     if auth.controller_api_token is not None and len(auth.controller_api_token) < 32:
         raise ApiServerConfigError(
             "SCREENER_CONTROLLER_API_TOKEN must be at least 32 characters"
+        )
+    if auth.capability_auth_mode not in {"compat", "enforce"}:
+        raise ApiServerConfigError(
+            "SCREENER_CAPABILITY_AUTH_MODE must be 'compat' or 'enforce'"
+        )
+    if (
+        auth.capability_signing_key is not None
+        and len(auth.capability_signing_key) < 32
+    ):
+        raise ApiServerConfigError(
+            "SCREENER_CAPABILITY_SIGNING_KEY must be at least 32 characters"
+        )
+    if (
+        auth.capability_auth_mode == "enforce"
+        and auth.effective_capability_signing_key is None
+    ):
+        raise ApiServerConfigError(
+            "SCREENER_CAPABILITY_AUTH_MODE=enforce requires "
+            "SCREENER_CAPABILITY_SIGNING_KEY or SCREENER_CONTROLLER_API_TOKEN"
         )
     if not 60 <= auth.bootstrap_ttl_seconds <= 3600:
         raise ApiServerConfigError(

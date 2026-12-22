@@ -16,7 +16,11 @@ from ditto.api_server.endpoints.admin_conversation import (
     claim_assessment,
     submit_result,
 )
-from ditto.api_server.endpoints.screener import ScreenerDep, _screened_image_key
+from ditto.api_server.endpoints.screener import (
+    ScreenerQueueDep,
+    ScreenerVerdictDep,
+    _screened_image_key,
+)
 from ditto.db.models import Agent, ConversationAssessment
 from ditto_screening_protocol.conversation import (
     INSTRUMENT,
@@ -30,7 +34,7 @@ router = APIRouter(prefix="/screener/conversation-assessments", tags=["screener"
 @router.post("/claim", response_model=ConversationLaunch | None)
 async def claim(
     request: Request,
-    worker: ScreenerDep,
+    worker: ScreenerQueueDep,
     session: SessionDep,
     capability: Annotated[ConversationClaimRequest | None, Body()] = None,
 ) -> ConversationLaunch | None:
@@ -67,7 +71,7 @@ async def result(
     request: Request,
     assessment_id: UUID,
     payload: ConversationResultRequest,
-    worker: ScreenerDep,
+    worker: ScreenerVerdictDep,
     session: SessionDep,
 ) -> ConversationObservation:
     row = await session.get(ConversationAssessment, assessment_id)

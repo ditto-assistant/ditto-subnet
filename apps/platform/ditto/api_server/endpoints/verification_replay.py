@@ -42,7 +42,10 @@ from ditto.api_server.endpoints.admin_screener_capacity import (
     _replay_workers_ready,
 )
 from ditto.api_server.endpoints.screener import (
-    ScreenerDep,
+    ScreenerDownloadDep,
+    ScreenerImageUploadDep,
+    ScreenerQueueDep,
+    ScreenerVerdictDep,
     _artifact_key,
     _screened_image_key,
 )
@@ -908,7 +911,7 @@ async def _require_lease_process(
 
 @screener_router.post("/claim", response_model=VerificationReplayState | None)
 async def claim_replay(
-    request: Request, worker: ScreenerDep, session: SessionDep
+    request: Request, worker: ScreenerQueueDep, session: SessionDep
 ) -> VerificationReplayState | None:
     node = await _require_enrolled_replay_worker(request, worker, session)
     process_key_sha256 = None
@@ -1024,7 +1027,7 @@ async def claim_replay(
 
 @screener_router.post("/{replay_id}/renew", response_model=VerificationReplayState)
 async def renew_replay(
-    replay_id: UUID, request: Request, worker: ScreenerDep, session: SessionDep
+    replay_id: UUID, request: Request, worker: ScreenerQueueDep, session: SessionDep
 ) -> VerificationReplayState:
     """Renew one exact active lease within an absolute four-hour worker budget.
 
@@ -1054,7 +1057,7 @@ async def renew_replay(
 
 @screener_router.get("/{replay_id}/inputs", response_model=VerificationReplayInputs)
 async def get_replay_inputs(
-    replay_id: UUID, request: Request, worker: ScreenerDep, session: SessionDep
+    replay_id: UUID, request: Request, worker: ScreenerDownloadDep, session: SessionDep
 ) -> VerificationReplayInputs:
     node = await _require_enrolled_replay_worker(request, worker, session)
     row = await _active_claim(session, replay_id, worker)
@@ -1097,7 +1100,7 @@ async def mint_replay_build_upload(
     replay_id: UUID,
     payload: VerificationReplayBuildUploadRequest,
     request: Request,
-    worker: ScreenerDep,
+    worker: ScreenerImageUploadDep,
     session: SessionDep,
 ) -> VerificationReplayBuildUpload:
     """Mint a short-lived PUT for a new isolated build, never the Agent image key."""
@@ -1153,7 +1156,7 @@ async def verify_replay_build(
     replay_id: UUID,
     payload: VerificationReplayBuildVerifyRequest,
     request: Request,
-    worker: ScreenerDep,
+    worker: ScreenerImageUploadDep,
     session: SessionDep,
 ) -> VerificationReplayState:
     """Verify tar bytes, copy to a worker-unwritable key, and verify again.
@@ -1248,7 +1251,7 @@ async def append_replay_receipt(
     replay_id: UUID,
     payload: VerificationReplayReceiptRequest,
     request: Request,
-    worker: ScreenerDep,
+    worker: ScreenerVerdictDep,
     session: SessionDep,
 ) -> VerificationReplayReceiptState:
     node = await _require_enrolled_replay_worker(request, worker, session)
@@ -1296,7 +1299,7 @@ async def append_signed_replay_observation(
     replay_id: UUID,
     payload: V13ReplayObservation,
     request: Request,
-    worker: ScreenerDep,
+    worker: ScreenerVerdictDep,
     session: SessionDep,
 ) -> VerificationReplaySignedObservationState:
     """Retain an authenticated independent claim without verifying check semantics.
@@ -1434,7 +1437,7 @@ async def finish_replay(
     replay_id: UUID,
     payload: VerificationReplayFinish,
     request: Request,
-    worker: ScreenerDep,
+    worker: ScreenerVerdictDep,
     session: SessionDep,
 ) -> VerificationReplayState:
     node = await _require_enrolled_replay_worker(request, worker, session)

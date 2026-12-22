@@ -287,6 +287,63 @@ class TestCheckConfig:
         with pytest.raises(ApiServerConfigError, match="at least 32"):
             check_config(config)
 
+    def test_screener_capability_auth_config_parsing_and_validation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ditto.api_server import ScreenerAuthConfig
+
+        _set_minimum_env(monkeypatch)
+        monkeypatch.delenv("SCREENER_CAPABILITY_AUTH_MODE", raising=False)
+        monkeypatch.delenv("SCREENER_CAPABILITY_SIGNING_KEY", raising=False)
+        default_auth = parse_api_server_config_from_env(commit_hash="abc").screener_auth
+        assert default_auth.capability_auth_mode == "compat"
+        assert default_auth.capability_signing_key is None
+
+        monkeypatch.setenv("SCREENER_CAPABILITY_AUTH_MODE", "invalid")
+        with pytest.raises(ApiServerConfigError, match="SCREENER_CAPABILITY_AUTH_MODE"):
+            parse_api_server_config_from_env(commit_hash="abc")
+
+        monkeypatch.setenv("SCREENER_CAPABILITY_AUTH_MODE", "enforce")
+        monkeypatch.setenv(
+            "SCREENER_CAPABILITY_SIGNING_KEY",
+            "capability-signing-key-at-least-32-chars",
+        )
+        enforced = parse_api_server_config_from_env(commit_hash="abc")
+        check_config(enforced)
+        assert enforced.screener_auth.capability_auth_mode == "enforce"
+        assert (
+            enforced.screener_auth.effective_capability_signing_key
+            == "capability-signing-key-at-least-32-chars"
+        )
+
+        short_key_config = replace(
+            make_api_server_config(),
+            screener_auth=ScreenerAuthConfig(
+                hotkey=None,
+                api_token=None,
+                capability_signing_key="too-short",
+            ),
+        )
+        with pytest.raises(
+            ApiServerConfigError, match="SCREENER_CAPABILITY_SIGNING_KEY"
+        ):
+            check_config(short_key_config)
+
+        enforce_without_key = replace(
+            make_api_server_config(),
+            screener_auth=ScreenerAuthConfig(
+                hotkey=None,
+                api_token=None,
+                capability_auth_mode="enforce",
+                capability_signing_key=None,
+                controller_api_token=None,
+            ),
+        )
+        with pytest.raises(
+            ApiServerConfigError, match="SCREENER_CAPABILITY_AUTH_MODE=enforce"
+        ):
+            check_config(enforce_without_key)
+
     def test_validator_names_accept_only_taostats_https(self):
         config = replace(
             make_api_server_config(),
