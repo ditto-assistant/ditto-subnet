@@ -163,7 +163,7 @@ services:
       - "--model-id"
       - "${CODE_EMBEDDER_MODEL_ID:-jinaai/jina-embeddings-v2-base-code}"
       - "--revision"
-      - "${CODE_EMBEDDER_MODEL_REVISION:-516f4baf13dec4ddddda8631e019b5737c8bc250}"
+      - "${CODE_EMBEDDER_REVISION:-516f4baf13dec4ddddda8631e019b5737c8bc250}"
       - "--port"
       - "80"
     ports:

@@ -95,6 +95,12 @@ def _container_state() -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
+def _container_image() -> str:
+    """Configured image reference of ``CONTAINER_NAME``, or ``""`` if absent."""
+    proc = _docker("inspect", "--format", "{{.Config.Image}}", CONTAINER_NAME)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
 @contextlib.contextmanager
 def _startup_lock() -> Iterator[None]:
     """Serialise container startup across every worker on this machine."""
@@ -110,13 +116,15 @@ def _startup_lock() -> Iterator[None]:
 
 
 def _start_container() -> None:
-    """Bring the ambient container up, creating it only if it is absent."""
+    """Bring the ambient container up, replacing it if its image drifted."""
     state = _container_state()
-    if state == "running":
-        return
     if state:
-        _docker("start", CONTAINER_NAME)
-        return
+        if _container_image() == CONTAINER_IMAGE:
+            if state == "running":
+                return
+            _docker("start", CONTAINER_NAME)
+            return
+        _docker("rm", "-f", CONTAINER_NAME)
     proc = _docker(
         "run",
         "-d",

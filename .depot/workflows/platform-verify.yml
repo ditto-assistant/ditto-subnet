@@ -275,7 +275,7 @@ jobs:
           DITTO_REQUIRE_BROWSER: "1"
           DITTO_UPLOAD_PAYMENT_ADDRESS: 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
           PYLON_URL: http://127.0.0.1:1
-          PYLON_OPEN_ACCESS_TOKEN: ci-no-chain
+          PYLON_OPEN_ACCESS_TOKEN: ci-fixture-no-chain-token-000000
           STORAGE_ENDPOINT_URL: http://localhost:9000
           STORAGE_ACCESS_KEY: minio
           STORAGE_SECRET_KEY: miniominio
