@@ -125,13 +125,17 @@ PY
   done
 }
 
+first_output_rule() {
+  "$@" -S OUTPUT 2>/dev/null | awk '/^-A OUTPUT / { if (!seen++) print }'
+}
+
 verify_rules() {
-  iptables -C OUTPUT -m owner --uid-owner "$sandbox_uid" -j "$chain" >/dev/null 2>&1 || return 1
+  [[ "$(first_output_rule iptables)" == "-A OUTPUT -m owner --uid-owner ${sandbox_uid} -j ${chain}" ]] || return 1
   iptables -C "$chain" -p tcp -j REJECT --reject-with tcp-reset >/dev/null 2>&1 || return 1
   iptables -C "$chain" -j REJECT --reject-with icmp-port-unreachable >/dev/null 2>&1 || return 1
-  iptables -t nat -C OUTPUT -m owner --uid-owner "$sandbox_uid" -j "$nat_chain" >/dev/null 2>&1 || return 1
+  [[ "$(first_output_rule iptables -t nat)" == "-A OUTPUT -m owner --uid-owner ${sandbox_uid} -j ${nat_chain}" ]] || return 1
   iptables -t nat -S "$nat_chain" 2>/dev/null | grep -Fq -- "-j REDIRECT" || return 1
-  ip6tables -C OUTPUT -m owner --uid-owner "$sandbox_uid" -j "$v6_chain" >/dev/null 2>&1 || return 1
+  [[ "$(first_output_rule ip6tables)" == "-A OUTPUT -m owner --uid-owner ${sandbox_uid} -j ${v6_chain}" ]] || return 1
   ip6tables -C "$v6_chain" -p tcp -j REJECT --reject-with tcp-reset >/dev/null 2>&1 || return 1
   ip6tables -C "$v6_chain" -j REJECT --reject-with icmp6-port-unreachable >/dev/null 2>&1 || return 1
   return 0

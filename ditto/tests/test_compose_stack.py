@@ -1069,6 +1069,7 @@ def test_rootless_host_overlay_eliminates_privileged_dind() -> None:
     assert 'ip6tables -N "$v6_replacement"' in guard
     assert "DVS-SANDBOX-EGRESS6" in guard
     assert "--reject-with icmp6-port-unreachable" in guard
+    assert "first_output_rule()" in guard
     assert "-j DROP" not in guard
     assert "--reject-with tcp-reset" in guard
     assert "--reject-with icmp-port-unreachable" in guard
@@ -1079,3 +1080,4 @@ def test_rootless_host_overlay_eliminates_privileged_dind() -> None:
     assert "DVS-SANDBOX-EGRESS" in preflight
     assert "DVS-SANDBOX-EGRESS6" in preflight
     assert "--check-freshness" in preflight
+    assert "egress guard verifier missing or not executable" in preflight

@@ -45,12 +45,13 @@ iptables -t nat -C OUTPUT -m owner --uid-owner "$sandbox_uid" -j DVS-OPENROUTER-
   die "iptables nat OUTPUT jump to DVS-OPENROUTER-SHIM is missing"
 ip6tables -C OUTPUT -m owner --uid-owner "$sandbox_uid" -j DVS-SANDBOX-EGRESS6 >/dev/null 2>&1 || \
   die "ip6tables OUTPUT jump to DVS-SANDBOX-EGRESS6 is missing"
-if [[ -x /usr/local/libexec/ditto-validator-sandbox/validator-rootless-egress-guard.sh ]]; then
-  /usr/local/libexec/ditto-validator-sandbox/validator-rootless-egress-guard.sh --verify || \
-    die "validator-rootless-egress-guard.sh --verify failed"
-  /usr/local/libexec/ditto-validator-sandbox/validator-rootless-egress-guard.sh --check-freshness || \
-    die "validator-rootless-egress-guard.sh --check-freshness failed"
-fi
+guard_bin="/usr/local/libexec/ditto-validator-sandbox/validator-rootless-egress-guard.sh"
+[[ -x "$guard_bin" ]] || \
+  die "egress guard verifier missing or not executable at $guard_bin"
+"$guard_bin" --verify || \
+  die "validator-rootless-egress-guard.sh --verify failed"
+"$guard_bin" --check-freshness || \
+  die "validator-rootless-egress-guard.sh --check-freshness failed"
 
 # 4. Verify socket exists, is owned by sandbox_user:client_group, mode 0660.
 [[ -S "$socket_path" ]] || die "rootless Docker socket missing at $socket_path"
