@@ -348,28 +348,47 @@ maintain_daemon_config() {
       echo "deferring rootless-daemon.json apply: a screening build is in flight" >&2
       return 0
     fi
-    local previous_config had_previous=false
+    owner_uid="$(id -u "$owner")"
+    user_runtime_dir="/run/user/$owner_uid"
+    local previous_config staged_config had_previous=false
     previous_config="$(mktemp)"
     if [[ -e "$target" ]]; then
       cp -p "$target" "$previous_config"
       had_previous=true
     fi
-    install -o "$owner" -g "$group" -m 0640 "$source" "$target"
+    if ! staged_config="$(mktemp "${target}.XXXXXX")"; then
+      rm -f "$previous_config"
+      return 1
+    fi
+    if ! install -o "$owner" -g "$group" -m 0640 "$source" "$staged_config" \
+      || ! mv -f -- "$staged_config" "$target"; then
+      rm -f "$staged_config" "$previous_config"
+      return 1
+    fi
     # ditto-screener-docker is a user systemd unit owned by $owner (see
     # install-rootless-docker.sh); restart it through that user manager.
-    owner_uid="$(id -u "$owner")"
-    user_runtime_dir="/run/user/$owner_uid"
     if ! runuser -u "$owner" -- env \
       "HOME=$executor_home" \
       "XDG_RUNTIME_DIR=$user_runtime_dir" \
       "DBUS_SESSION_BUS_ADDRESS=unix:path=$user_runtime_dir/bus" \
       systemctl --user restart "$daemon_unit"; then
       if [[ "$had_previous" == true ]]; then
-        install -o "$owner" -g "$group" -m 0640 "$previous_config" "$target"
+        if staged_config="$(mktemp "${target}.XXXXXX")" \
+          && install -o "$owner" -g "$group" -m 0640 "$previous_config" "$staged_config" \
+          && mv -f -- "$staged_config" "$target"; then
+          :
+        else
+          rm -f "${staged_config:-}"
+        fi
       else
         rm -f "$target"
       fi
       rm -f "$previous_config"
+      runuser -u "$owner" -- env \
+        "HOME=$executor_home" \
+        "XDG_RUNTIME_DIR=$user_runtime_dir" \
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=$user_runtime_dir/bus" \
+        systemctl --user start "$daemon_unit" >/dev/null 2>&1 || true
       return 1
     fi
     rm -f "$previous_config"
