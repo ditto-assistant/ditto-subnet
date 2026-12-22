@@ -342,6 +342,54 @@ async def test_configured_instance_id_distinguishes_local_worker_heartbeat(
     assert platform.heartbeats[-1].instance_id == "subnet-screener-1-worker-2"
 
 
+async def test_screener_heartbeats_emit_fresh_unique_signed_nonces(
+    make_config: Callable[..., ScreenerConfig],
+) -> None:
+    from uuid import UUID
+
+    from ditto_screener.signing import heartbeat_signing_message
+
+    signed_messages: list[bytes] = []
+
+    class _RecordingKeypair:
+        def sign(self, message: bytes) -> bytes:
+            signed_messages.append(message)
+            return b"\xab" * 64
+
+    platform = _FakePlatform([])
+    worker = _worker(
+        make_config(),
+        platform,
+        _FakeGate(_decision(ScreeningOutcome.PASS)),
+    )
+    worker._keypair = _RecordingKeypair()
+
+    await worker._report_heartbeat("polling", force=True)
+    await worker._report_heartbeat("polling", force=True)
+
+    first, second = platform.heartbeats[-2], platform.heartbeats[-1]
+    assert isinstance(first.nonce, UUID)
+    assert isinstance(second.nonce, UUID)
+    assert first.nonce != second.nonce
+    assert signed_messages[-2] == heartbeat_signing_message(
+        screener_hotkey=first.screener_hotkey,
+        software_version=first.software_version,
+        protocol_version=first.protocol_version,
+        policy_version=first.policy_version,
+        state=first.state,
+        active_agent_id=first.active_agent_id,
+        instance_id=first.instance_id,
+        progress=first.progress,
+        system_metrics=first.system_metrics,
+        review_settings=first.review_settings,
+        host_specs=first.host_specs,
+        release=first.release,
+        timestamp=first.timestamp,
+        nonce=first.nonce,
+    )
+    assert signed_messages[-2].endswith(f":nonce={first.nonce}".encode())
+
+
 async def test_heartbeat_metrics_collection_runs_off_event_loop(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:

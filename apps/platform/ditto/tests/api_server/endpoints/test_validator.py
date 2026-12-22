@@ -563,6 +563,7 @@ def _heartbeat_payload(
     updater_status: dict[str, object] | None = None,
     weights_fold: dict[str, object] | None = None,
     host_specs: dict[str, object] | None = None,
+    nonce: UUID | None = None,
 ) -> dict[str, object]:
     ts = timestamp if timestamp is not None else int(datetime.now(UTC).timestamp())
     hotkey = keypair.ss58_address
@@ -715,6 +716,8 @@ def _heartbeat_payload(
         message = (
             f"ditto-validator-heartbeat:v1:{hotkey}:0.1.0:1:{code_digest}:{state}:{ts}"
         )
+    if nonce is not None:
+        message = f"{message}:nonce={nonce}"
     payload: dict[str, object] = {
         "validator_hotkey": hotkey,
         "software_version": "0.1.0",
@@ -724,6 +727,8 @@ def _heartbeat_payload(
         "timestamp": ts,
         "signature": keypair.sign(message.encode()).hex(),
     }
+    if nonce is not None:
+        payload["nonce"] = str(nonce)
     if active_agent_id is not None:
         payload["active_agent_id"] = str(active_agent_id)
     if system_metrics is not None:
@@ -2811,6 +2816,90 @@ class TestHeartbeat:
         )
         assert response.status_code == 401
         assert response.json()["error_code"] == ERROR_CODE_VALIDATOR_AUTH
+
+    async def test_heartbeat_nonce_accepted_once_and_replay_rejected_with_409(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install_db(app, session_maker)
+        _install_chain(app)
+        nonce = uuid4()
+        payload = _heartbeat_payload(nonce=nonce)
+        first = await client.post(
+            "/api/v1/validator/heartbeat",
+            headers=_AUTH_HEADER,
+            json=payload,
+        )
+        assert first.status_code == 200, first.text
+        assert first.json()["accepted"] is True
+
+        replay = await client.post(
+            "/api/v1/validator/heartbeat",
+            headers=_AUTH_HEADER,
+            json=payload,
+        )
+        assert replay.status_code == 409, replay.text
+        assert "nonce" in replay.text.lower()
+
+        fresh = await client.post(
+            "/api/v1/validator/heartbeat",
+            headers=_AUTH_HEADER,
+            json=_heartbeat_payload(nonce=uuid4()),
+        )
+        assert fresh.status_code == 200, fresh.text
+
+    async def test_heartbeat_tampered_nonce_fails_signature_with_401(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install_db(app, session_maker)
+        _install_chain(app)
+        payload = _heartbeat_payload(nonce=uuid4())
+        payload["nonce"] = str(uuid4())
+        response = await client.post(
+            "/api/v1/validator/heartbeat",
+            headers=_AUTH_HEADER,
+            json=payload,
+        )
+        assert response.status_code == 401, response.text
+        assert response.json()["error_code"] == ERROR_CODE_VALIDATOR_AUTH
+
+    async def test_heartbeat_legacy_without_nonce_respects_require_nonce_setting(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install_db(app, session_maker)
+        _install_chain(app)
+
+        app.state.config = replace(app.state.config, heartbeat_require_nonce=False)
+        legacy_allowed = await client.post(
+            "/api/v1/validator/heartbeat",
+            headers=_AUTH_HEADER,
+            json=_heartbeat_payload(),
+        )
+        assert legacy_allowed.status_code == 200, legacy_allowed.text
+
+        app.state.config = replace(app.state.config, heartbeat_require_nonce=True)
+        legacy_rejected = await client.post(
+            "/api/v1/validator/heartbeat",
+            headers=_AUTH_HEADER,
+            json=_heartbeat_payload(),
+        )
+        assert legacy_rejected.status_code == 401, legacy_rejected.text
+        assert legacy_rejected.json()["error_code"] == ERROR_CODE_VALIDATOR_AUTH
+
+        with_nonce = await client.post(
+            "/api/v1/validator/heartbeat",
+            headers=_AUTH_HEADER,
+            json=_heartbeat_payload(nonce=uuid4()),
+        )
+        assert with_nonce.status_code == 200, with_nonce.text
 
 
 @contextlib.contextmanager

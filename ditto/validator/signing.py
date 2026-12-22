@@ -1735,8 +1735,53 @@ def heartbeat_signing_message(
     weights_fold: WeightsFold | None = None,
     host_specs: HostSpecs | None = None,
     timestamp: int,
+    nonce: UUID | None = None,
 ) -> bytes:
     """Build the canonical versioned software and runtime heartbeat payload."""
+    base = _heartbeat_signing_message_base(
+        validator_hotkey=validator_hotkey,
+        software_version=software_version,
+        protocol_version=protocol_version,
+        code_digest=code_digest,
+        state=state,
+        active_agent_id=active_agent_id,
+        system_metrics=system_metrics,
+        benchmark_progress=benchmark_progress,
+        capabilities=capabilities,
+        stack=stack,
+        stack_health=stack_health,
+        benchmark_capacity=benchmark_capacity,
+        confirmation_progress=confirmation_progress,
+        updater_status=updater_status,
+        weights_fold=weights_fold,
+        host_specs=host_specs,
+        timestamp=timestamp,
+    )
+    if nonce is not None:
+        return base + f":nonce={nonce}".encode()
+    return base
+
+
+def _heartbeat_signing_message_base(
+    *,
+    validator_hotkey: str,
+    software_version: str,
+    protocol_version: int,
+    code_digest: str,
+    state: str,
+    active_agent_id: UUID | None = None,
+    system_metrics: SystemMetrics | None = None,
+    benchmark_progress: BenchmarkProgress | None = None,
+    capabilities: ValidatorCapabilities | None = None,
+    stack: ValidatorStackIdentity | None = None,
+    stack_health: ValidatorStackHealth | None = None,
+    benchmark_capacity: BenchmarkCapacity | None = None,
+    confirmation_progress: list[ConfirmationProgress] | None = None,
+    updater_status: ValidatorUpdaterStatus | None = None,
+    weights_fold: WeightsFold | None = None,
+    host_specs: HostSpecs | None = None,
+    timestamp: int,
+) -> bytes:
     if weights_fold is not None and protocol_version < 27:
         raise ValueError("weights fold requires heartbeat protocol v27")
     if host_specs is not None and protocol_version < 32:
@@ -1930,6 +1975,7 @@ def sign_heartbeat(
     weights_fold: WeightsFold | None = None,
     host_specs: HostSpecs | None = None,
     timestamp: int,
+    nonce: UUID | None = None,
 ) -> str:
     """Return the hex sr25519 signature over a software heartbeat."""
     message = heartbeat_signing_message(
@@ -1950,6 +1996,7 @@ def sign_heartbeat(
         weights_fold=weights_fold,
         host_specs=host_specs,
         timestamp=timestamp,
+        nonce=nonce,
     )
     signature: bytes = keypair.sign(message)
     return signature.hex()

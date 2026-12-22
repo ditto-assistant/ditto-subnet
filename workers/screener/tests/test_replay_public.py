@@ -314,3 +314,4 @@ async def test_replay_heartbeat_attests_exact_process_and_release(
     assert heartbeats[0].policy_version == 13
     assert heartbeats[0].release is not None
     assert heartbeats[0].release.version == "0.999.0"
+    assert heartbeats[0].nonce is not None

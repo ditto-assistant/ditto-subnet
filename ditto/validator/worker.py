@@ -25,7 +25,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from ditto.api_models.benchmark_capacity import (
     ActiveBenchmarkSlot,
@@ -2678,6 +2678,7 @@ class ValidatorWorker:
                 stack_health = fallback_stack_health()
             updater_status = collect_updater_status(observed_at=timestamp)
             host_specs = self._collect_host_specs(build.protocol_version)
+            nonce = uuid4()
             signature = sign_heartbeat(
                 self._keypair,
                 validator_hotkey=self._config.validator_hotkey,
@@ -2697,6 +2698,7 @@ class ValidatorWorker:
                 weights_fold=self._last_weights_fold,
                 host_specs=host_specs,
                 timestamp=timestamp,
+                nonce=nonce,
             )
             request = ValidatorHeartbeatRequest(
                 validator_hotkey=self._config.validator_hotkey,
@@ -2717,6 +2719,7 @@ class ValidatorWorker:
                 host_specs=host_specs,
                 # Protocol 38, outside the signed bytes like the leases ack.
                 cathedral_verifier=self._cathedral.status(),
+                nonce=nonce,
                 timestamp=timestamp,
                 signature=signature,
             )

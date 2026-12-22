@@ -54919,6 +54919,8 @@ export interface components {
             host_specs?: components["schemas"]["HostSpecs"] | null;
             /** Instance Id */
             instance_id?: string | null;
+            /** Nonce */
+            nonce?: string | null;
             /** Policy Version */
             policy_version: number;
             progress?: components["schemas"]["ScreenerProgress"] | null;
@@ -62061,6 +62063,11 @@ export interface components {
             confirmation_progress?: components["schemas"]["ConfirmationProgress"][] | null;
             /** @description Fixed host hardware (CPUs, RAM, disk, architecture) sampled once per boot, under heartbeat protocol v32. Null when the probe failed or on older validators. */
             host_specs?: components["schemas"]["HostSpecs"] | null;
+            /**
+             * Nonce
+             * @description Optional one-time replay protection nonce.
+             */
+            nonce?: string | null;
             /**
              * Protocol Version
              * @description Heartbeat protocol version.
@@ -86344,6 +86351,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Heartbeat nonce has already been used. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Heartbeat payload exceeds the bounded contract. */
             413: {
                 headers: {
@@ -88041,6 +88055,13 @@ export interface operations {
             };
             /** @description Invalid permit, identity, signature, or timestamp. */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Heartbeat nonce has already been used. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

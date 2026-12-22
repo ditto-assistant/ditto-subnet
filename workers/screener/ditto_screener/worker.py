@@ -25,6 +25,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
+from uuid import uuid4
 
 from pydantic import ValidationError
 
@@ -537,6 +538,7 @@ class ScreenerWorker:
                 else None
             )
             policy_version = self._heartbeat_policy_version
+            nonce = uuid4()
             signature = sign_heartbeat(
                 self._keypair,
                 screener_hotkey=self._config.screener_hotkey,
@@ -552,6 +554,7 @@ class ScreenerWorker:
                 host_specs=host_specs,
                 release=release,
                 timestamp=timestamp,
+                nonce=nonce,
             )
             request = ScreenerHeartbeatRequest(
                 screener_hotkey=self._config.screener_hotkey,
@@ -566,6 +569,7 @@ class ScreenerWorker:
                 review_settings=self._review_settings_status,
                 host_specs=host_specs,
                 release=release,
+                nonce=nonce,
                 timestamp=timestamp,
                 signature=signature,
             )

@@ -718,6 +718,11 @@ class ApiServerConfig:
     toggle that allows completely unsigned legacy uploads while still strictly
     verifying any request that supplies any proof header."""
 
+    heartbeat_require_nonce: bool = False
+    """Reject validator and screener heartbeats missing a one-time nonce
+    (``DITTO_HEARTBEAT_REQUIRE_NONCE``). Default off for rolling coexistence;
+    flip true once the validator and screener fleets emit nonces."""
+
 
 _VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 
@@ -1246,6 +1251,10 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         request_body_max_bytes=request_body_max_bytes,
         first_seen_log=parse_first_seen_log_config_from_env(),
         transcript_auth_mode=transcript_auth_mode,
+        heartbeat_require_nonce=(
+            os.environ.get("DITTO_HEARTBEAT_REQUIRE_NONCE", "false").strip().lower()
+            in _TRUTHY
+        ),
     )
 
 

@@ -197,6 +197,7 @@ class ScreenerHeartbeatRequest(BaseModel):
     review_settings: ReviewSettingsStatus | None = None
     host_specs: HostSpecs | None = None
     release: FleetRelease | None = None
+    nonce: UUID | None = None
     timestamp: Annotated[int, Field(ge=0)]
     signature: Annotated[str, Field(pattern=_SIGNATURE_HEX_PATTERN)]
 
