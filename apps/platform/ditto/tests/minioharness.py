@@ -56,8 +56,11 @@ CONTAINER_NAME = os.environ.get(
 )
 """Long-lived, named container. Never torn down by the test run."""
 
-CONTAINER_IMAGE = os.environ.get("DITTO_TEST_MINIO_IMAGE", "minio/minio:latest")
-"""Matches ``docker-compose.yml``'s ``minio`` service and CI's container."""
+CONTAINER_IMAGE = os.environ.get(
+    "DITTO_TEST_MINIO_IMAGE",
+    "docker.io/alpine/minio@sha256:cf23643a6cf9ce159c57643ceb88279e431262282428c9e0bf3a7ef1a97e84b4",
+)
+"""Digest-pinned MinIO image matching CI's ``platform-verify.yml`` container."""
 
 HOST_PORT = int(os.environ.get("DITTO_TEST_MINIO_PORT", "19000"))
 """Deliberately not 9000 (the compose dev store), so the suite cannot write
@@ -127,7 +130,7 @@ def _start_container() -> None:
         f"127.0.0.1:{HOST_PORT}:9000",
         CONTAINER_IMAGE,
         "server",
-        "/data",
+        "/home/minio/data",
     )
     if proc.returncode != 0:
         # A racing worker may have created it a moment ago. Existing in any

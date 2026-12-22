@@ -75,7 +75,7 @@ TEST_ENV_DEFAULTS: dict[str, str] = {
     # a new test ever starts making real chain calls it should fail here
     # rather than silently depend on the developer's local stack.
     "PYLON_URL": "http://127.0.0.1:1",
-    "PYLON_OPEN_ACCESS_TOKEN": "test-fixture-no-chain",
+    "PYLON_OPEN_ACCESS_TOKEN": "test-fixture-no-chain-token-0000",
     # --- object storage --------------------------------------------------
     # Points at `minioharness`'s ambient test container, not at compose's
     # store on :9000, for the reason pgharness picks 15433 over 5432: a test

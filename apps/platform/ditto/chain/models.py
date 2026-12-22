@@ -14,6 +14,49 @@ _FINNEY_PUBLIC_ARCHIVE_RPC_URLS = (
     "wss://bittensor-finney.api.onfinality.io/public-ws",
 )
 
+_MIN_NON_LOCAL_PYLON_TOKEN_LENGTH = 32
+_WEAK_PYLON_TOKEN_VALUES = frozenset(
+    {
+        "changeme",
+        "change-me",
+        "default",
+        "dev-open-access",
+        "ditto",
+        "minio",
+        "miniominio",
+        "password",
+        "placeholder",
+        "secret",
+        "token",
+    }
+)
+_WEAK_PYLON_TOKEN_PREFIXES = ("replace-with-", "replace_with_")
+
+
+def _validate_pylon_token(field_name: str, token: str | None, network: str) -> None:
+    """Reject placeholder or short Pylon tokens on non-local networks."""
+    if token is None:
+        return
+    if network.strip().lower() == "local":
+        return
+    stripped = token.strip()
+    lowered = stripped.lower()
+    if (
+        not stripped
+        or lowered in _WEAK_PYLON_TOKEN_VALUES
+        or lowered.startswith(_WEAK_PYLON_TOKEN_PREFIXES)
+    ):
+        raise ValueError(
+            f"{field_name} must not use an example or placeholder value on "
+            f"non-local network {network!r} (generate with: openssl rand -base64 32)"
+        )
+    if len(stripped) < _MIN_NON_LOCAL_PYLON_TOKEN_LENGTH:
+        raise ValueError(
+            f"{field_name} must be at least {_MIN_NON_LOCAL_PYLON_TOKEN_LENGTH} "
+            f"characters on non-local network {network!r} "
+            "(generate with: openssl rand -base64 32)"
+        )
+
 
 @dataclass(frozen=True)
 class ChainConfig:
@@ -115,6 +158,12 @@ class ChainConfig:
                 "ChainConfig requires either open_access_token or "
                 "(identity_name + identity_token); none provided"
             )
+        _validate_pylon_token(
+            "open_access_token", self.open_access_token, self.subtensor_network
+        )
+        _validate_pylon_token(
+            "identity_token", self.identity_token, self.subtensor_network
+        )
         if self.archive_rpc_auth_mode not in {"none", "query", "path"}:
             raise ValueError("archive_rpc_auth_mode must be one of: none, query, path")
         if self.archive_rpc_timeout_seconds <= 0:

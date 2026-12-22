@@ -33,7 +33,9 @@ async def test_epoch_schedule_refuses_failed_finalized_head_without_best_fallbac
     monkeypatch.setattr(async_substrate_interface, "AsyncSubstrateInterface", SDK)
     client = ChainClient(
         ChainConfig(
-            pylon_url="http://unused.invalid", netuid=118, open_access_token="test-only"
+            pylon_url="http://unused.invalid",
+            netuid=118,
+            open_access_token="test-pylon-token-at-least-32-chars",
         )
     )
     with pytest.raises(

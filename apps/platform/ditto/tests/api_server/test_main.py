@@ -50,7 +50,9 @@ class TestConfigFromArgs:
         monkeypatch.setenv("POSTGRES_USER", "u")
         monkeypatch.setenv("POSTGRES_PASSWORD", "p")
         monkeypatch.setenv("POSTGRES_DB", "d")
-        monkeypatch.setenv("PYLON_OPEN_ACCESS_TOKEN", "tok")
+        monkeypatch.setenv(
+            "PYLON_OPEN_ACCESS_TOKEN", "test-pylon-token-at-least-32-chars"
+        )
         monkeypatch.setenv(
             "DITTO_UPLOAD_PAYMENT_ADDRESS",
             "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",

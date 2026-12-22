@@ -52,6 +52,58 @@ class TestChainConfigValidation:
                 identity_name="validator",
             )
 
+    @pytest.mark.parametrize(
+        "bad_token",
+        [
+            "dev-open-access",
+            "DEV-OPEN-ACCESS",
+            "changeme",
+            "placeholder",
+            "REPLACE_WITH_PYLON_OPEN_ACCESS_TOKEN",
+            "replace-with-a-real-secret-token-value-123456",
+            "short-token-under-32-chars",
+        ],
+    )
+    def test_non_local_network_rejects_weak_open_access_token(
+        self, bad_token: str
+    ) -> None:
+        with pytest.raises(ValueError, match="open_access_token"):
+            ChainConfig(
+                pylon_url="http://pylon:8000",
+                netuid=118,
+                open_access_token=bad_token,
+                subtensor_network="finney",
+            )
+
+    def test_non_local_network_rejects_weak_identity_token(self) -> None:
+        with pytest.raises(ValueError, match="identity_token"):
+            ChainConfig(
+                pylon_url="http://pylon:8000",
+                netuid=118,
+                identity_name="validator",
+                identity_token="dev-open-access",
+                subtensor_network="test",
+            )
+
+    def test_local_network_accepts_dev_token(self) -> None:
+        cfg = ChainConfig(
+            pylon_url="http://pylon:8000",
+            netuid=118,
+            open_access_token="dev-open-access",
+            subtensor_network="local",
+        )
+        assert cfg.open_access_token == "dev-open-access"
+
+    def test_non_local_network_accepts_32_char_token(self) -> None:
+        token = "a" * 32
+        cfg = ChainConfig(
+            pylon_url="http://pylon:8000",
+            netuid=118,
+            open_access_token=token,
+            subtensor_network="finney",
+        )
+        assert cfg.open_access_token == token
+
 
 # --- NeuronInfo.from_pylon ---
 
@@ -139,7 +191,9 @@ class TestParseChainConfigFromEnv:
     def test_explicit_taostats_archive_reuses_existing_key(
         self, monkeypatch: pytest.MonkeyPatch
     ):
-        monkeypatch.setenv("PYLON_OPEN_ACCESS_TOKEN", "tok")
+        monkeypatch.setenv(
+            "PYLON_OPEN_ACCESS_TOKEN", "test-pylon-token-at-least-32-chars"
+        )
         monkeypatch.setenv("SUBTENSOR_NETWORK", "finney")
         monkeypatch.setenv("DITTO_TAOSTATS_API_KEY", "existing-key")
         monkeypatch.setenv(
@@ -156,14 +210,18 @@ class TestParseChainConfigFromEnv:
         assert config.archive_rpc_api_key == "existing-key"
 
     def test_invalid_archive_auth_mode_raises(self, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.setenv("PYLON_OPEN_ACCESS_TOKEN", "tok")
+        monkeypatch.setenv(
+            "PYLON_OPEN_ACCESS_TOKEN", "test-pylon-token-at-least-32-chars"
+        )
         monkeypatch.setenv("SUBTENSOR_ARCHIVE_RPC_AUTH_MODE", "header")
 
         with pytest.raises(ValueError, match="archive_rpc_auth_mode"):
             parse_chain_config_from_env()
 
     def test_archive_timeout_must_be_positive(self, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.setenv("PYLON_OPEN_ACCESS_TOKEN", "tok")
+        monkeypatch.setenv(
+            "PYLON_OPEN_ACCESS_TOKEN", "test-pylon-token-at-least-32-chars"
+        )
         monkeypatch.setenv("SUBTENSOR_ARCHIVE_RPC_TIMEOUT_SECONDS", "0")
 
         with pytest.raises(ValueError, match="archive_rpc_timeout_seconds"):

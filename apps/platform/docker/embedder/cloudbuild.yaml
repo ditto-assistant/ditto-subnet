@@ -17,7 +17,7 @@
 substitutions:
   _IMAGE: "REPLACE_WITH_ARTIFACT_REGISTRY_IMAGE"
   _MODEL_ID: "jinaai/jina-embeddings-v2-base-code"
-  _MODEL_REVISION: "main"
+  _MODEL_REVISION: "516f4baf13dec4ddddda8631e019b5737c8bc250"
 
 steps:
   - name: gcr.io/cloud-builders/docker

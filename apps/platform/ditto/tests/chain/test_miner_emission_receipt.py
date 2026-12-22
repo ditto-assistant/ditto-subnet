@@ -73,7 +73,11 @@ def receipt_chain(install_substrate_module: AsyncMock) -> dict[str, Any]:
 
 def client() -> ChainClient:
     return ChainClient(
-        ChainConfig(pylon_url="http://unused", netuid=118, open_access_token="fake")
+        ChainConfig(
+            pylon_url="http://unused",
+            netuid=118,
+            open_access_token="test-pylon-token-at-least-32-chars",
+        )
     )
 
 
