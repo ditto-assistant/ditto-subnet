@@ -62,7 +62,7 @@ class SimilarityEvidence:
 class CodeEmbeddingEvidence:
     """Wire-safe advisory cosine similarity for one pair's code embeddings."""
 
-    status: Literal["available", "missing", "model_mismatch"]
+    status: Literal["available", "missing", "model_mismatch", "dimension_mismatch"]
     candidate_model: str | None
     reference_model: str | None
     applicable: bool
@@ -203,9 +203,18 @@ def _code_embedding_similarity(
             cosine=None,
             decision_role="advisory",
         )
-    if candidate_model != reference_model or len(candidate_vec) != len(reference_vec):
+    if candidate_model != reference_model:
         return CodeEmbeddingEvidence(
             status="model_mismatch",
+            candidate_model=candidate_model,
+            reference_model=reference_model,
+            applicable=False,
+            cosine=None,
+            decision_role="advisory",
+        )
+    if len(candidate_vec) != len(reference_vec):
+        return CodeEmbeddingEvidence(
+            status="dimension_mismatch",
             candidate_model=candidate_model,
             reference_model=reference_model,
             applicable=False,

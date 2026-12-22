@@ -235,7 +235,7 @@ def test_code_embedding_advisory_available_without_triggering_hold() -> None:
         ([float("nan"), 0.0], "m@1", [1.0, 0.0], "m@1", "missing"),
         ([True, 0.0], "m@1", [1.0, 0.0], "m@1", "missing"),
         ([1.0, 0.0], "m@1", [1.0, 0.0], "m@2", "model_mismatch"),
-        ([1.0, 0.0], "m@1", [1.0, 0.0, 0.0], "m@1", "model_mismatch"),
+        ([1.0, 0.0], "m@1", [1.0, 0.0, 0.0], "m@1", "dimension_mismatch"),
     ],
 )
 def test_code_embedding_missing_and_mismatch_degrade_cleanly(

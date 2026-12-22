@@ -156,7 +156,7 @@ class AdminCopyCodeEmbeddingEvidence(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    status: Literal["available", "missing", "model_mismatch"]
+    status: Literal["available", "missing", "model_mismatch", "dimension_mismatch"]
     candidate_model: str | None = None
     reference_model: str | None = None
     applicable: bool

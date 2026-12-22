@@ -14701,7 +14701,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "available" | "missing" | "model_mismatch";
+            status: "available" | "missing" | "model_mismatch" | "dimension_mismatch";
         };
         /** AdminCopyCourtRecommendation */
         AdminCopyCourtRecommendation: {

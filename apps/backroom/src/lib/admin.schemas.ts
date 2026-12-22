@@ -8740,7 +8740,7 @@ export const copyReviewLanguageInventorySchema = z.object({
 })
 
 export const copyReviewCodeEmbeddingSchema = z.object({
-  status: z.enum(['available', 'missing', 'model_mismatch']),
+  status: z.enum(['available', 'missing', 'model_mismatch', 'dimension_mismatch']),
   candidate_model: z.string().nullish().default(null),
   reference_model: z.string().nullish().default(null),
   applicable: z.boolean(),

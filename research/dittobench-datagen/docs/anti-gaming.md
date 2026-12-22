@@ -289,7 +289,7 @@ Differences from the spec above, all deliberate:
   slashes and never alters the composite. Quarantine-then-review matches the
   existing copy-review policy, and an auto-penalty on this signal would be
   unsafe for the reason in the next paragraph.
-- **15% of cases** (`AUDIT_BPS`), selected by
+- **25% of cases** (`AuditBps = 2500` / `AUDIT_BPS = 2500`), selected by
   `H(seed || case_id || "audit-v3") % 10000`, paid for out of the run budget so
   case count and miner cost are unchanged.
 - **Two transform classes.** Invariance (rephrasing; answer unchanged) is the
