@@ -1005,3 +1005,79 @@ def test_wandb_key_secret_file_is_scoped_to_validator_only() -> None:
             assert not any(
                 key.startswith("WANDB_") for key in service.get("environment", {})
             )
+
+
+def test_rootless_host_overlay_eliminates_privileged_dind() -> None:
+    root = COMPOSE_PATH.parent
+    overlay_path = root / "docker-compose.rootless-host.yml"
+    installer_path = root / "scripts/install-validator-rootless-docker.sh"
+    guard_path = root / "scripts/validator-rootless-egress-guard.sh"
+    preflight_path = root / "scripts/preflight-validator-rootless-host.sh"
+
+    class _ComposeOverlayLoader(yaml.SafeLoader):
+        pass
+
+    def _construct_compose_tag(loader: yaml.SafeLoader, node: yaml.Node) -> object:
+        if isinstance(node, yaml.MappingNode):
+            return loader.construct_mapping(node)
+        if isinstance(node, yaml.SequenceNode):
+            return loader.construct_sequence(node)
+        return loader.construct_scalar(node)
+
+    _ComposeOverlayLoader.add_constructor("!reset", _construct_compose_tag)
+    _ComposeOverlayLoader.add_constructor("!override", _construct_compose_tag)
+
+    overlay = yaml.load(overlay_path.read_text(), Loader=_ComposeOverlayLoader)
+    services = overlay["services"]
+
+    # sandbox-docker is gated behind an opt-in legacy profile, so default
+    # activation runs zero privileged services.
+    assert services["sandbox-docker"]["profiles"] == ["privileged-dind"]
+    for name, service in services.items():
+        assert service.get("privileged") is not True, name
+
+    scorer = services["dittobench-api"]
+    scorer_env = scorer["environment"]
+    assert scorer["network_mode"] == "host"
+    assert (
+        scorer_env["DOCKER_HOST"] == "unix:///run/ditto-validator-sandbox/docker.sock"
+    )
+    assert scorer_env["DITTOBENCH_REQUIRE_ROOTLESS_DOCKER"] == "true"
+    assert scorer_env["DITTOBENCH_REQUIRE_ISOLATED_DOCKER_DAEMON"] == "true"
+    assert scorer_env["DITTOBENCH_CONTROL_AUTH_MODE"] == "enforce"
+    assert "/var/run/docker.sock" not in overlay_path.read_text()
+
+    validator_env = services["ditto-subnet"]["environment"]
+    assert validator_env["VALIDATOR_EXECUTOR_ISOLATION"] == "rootless_host"
+    assert validator_env["VALIDATOR_DITTOBENCH_API_URL"] == (
+        "http://host.docker.internal:8000"
+    )
+
+    installer = installer_path.read_text()
+    assert "--feature containerd-snapshotter=false" in installer
+    assert "io.heyditto.dittobench.isolated=true" in installer
+    assert "gpasswd -d" in installer
+    assert "ip6tables" in installer
+    assert "RemainAfterExit=yes" not in installer
+    assert "validator-rootless-egress-guard.sh --watch" in installer
+    assert "validator-rootless-egress-guard.sh --check-freshness" in installer
+    assert "ExecStartPre=/usr/bin/systemctl is-active --quiet" in installer
+
+    guard = guard_path.read_text()
+    assert "169.254.0.0/16" in guard
+    assert '-d 127.0.0.1/32 --dport "$openrouter_shim_port" -j ACCEPT' in guard
+    assert 'ip6tables -N "$v6_replacement"' in guard
+    assert "DVS-SANDBOX-EGRESS6" in guard
+    assert "--reject-with icmp6-port-unreachable" in guard
+    assert "first_output_rule()" in guard
+    assert "-j DROP" not in guard
+    assert "--reject-with tcp-reset" in guard
+    assert "--reject-with icmp-port-unreachable" in guard
+
+    preflight = preflight_path.read_text()
+    assert "io.heyditto.dittobench.isolated=true" in preflight
+    assert "io.containerd.snapshotter.v1" in preflight
+    assert "DVS-SANDBOX-EGRESS" in preflight
+    assert "DVS-SANDBOX-EGRESS6" in preflight
+    assert "--check-freshness" in preflight
+    assert "egress guard verifier missing or not executable" in preflight
