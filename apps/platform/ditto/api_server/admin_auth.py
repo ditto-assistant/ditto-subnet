@@ -325,10 +325,12 @@ def check_admin_auth_config(config: ApiServerConfig) -> None:
 
 def admin_auth_configured(config: ApiServerConfig) -> bool:
     """Return True when at least one admin authentication mechanism is enabled."""
+    signing_keys = getattr(config, "admin_signing_keys", None) or {}
+    operator_tokens = getattr(config, "admin_operator_tokens", ()) or ()
+    legacy_enabled = getattr(config, "admin_legacy_bearer_enabled", True)
+    api_token = getattr(config, "admin_api_token", None)
     return bool(
-        config.admin_signing_keys
-        or config.admin_operator_tokens
-        or (config.admin_legacy_bearer_enabled and config.admin_api_token is not None)
+        signing_keys or operator_tokens or (legacy_enabled and api_token is not None)
     )
 
 
@@ -339,18 +341,22 @@ def admin_internal_signing_secret(config: ApiServerConfig) -> str:
     falling back to an enabled ``admin_api_token`` or the first per-operator token so
     batch previews keep working after ``DITTO_ADMIN_API_TOKEN`` is retired.
     """
+    signing_keys = getattr(config, "admin_signing_keys", None) or {}
+    operator_tokens = getattr(config, "admin_operator_tokens", ()) or ()
+    legacy_enabled = getattr(config, "admin_legacy_bearer_enabled", True)
+    api_token = getattr(config, "admin_api_token", None)
     raw: str | None = None
-    if config.admin_signing_keys:
-        if "primary" in config.admin_signing_keys:
-            raw = config.admin_signing_keys["primary"]
+    if signing_keys:
+        if "primary" in signing_keys:
+            raw = signing_keys["primary"]
         else:
-            raw = config.admin_signing_keys[sorted(config.admin_signing_keys)[0]]
-    elif config.admin_legacy_bearer_enabled and config.admin_api_token is not None:
-        raw = config.admin_api_token
-    elif config.admin_operator_tokens:
-        raw = config.admin_operator_tokens[0].token
-    elif config.admin_api_token is not None:
-        raw = config.admin_api_token
+            raw = signing_keys[sorted(signing_keys)[0]]
+    elif legacy_enabled and api_token is not None:
+        raw = api_token
+    elif operator_tokens:
+        raw = operator_tokens[0].token
+    elif api_token is not None:
+        raw = api_token
     if raw is None:
         raise HTTPException(status_code=503, detail="admin API is not configured")
     return hmac.new(
@@ -513,17 +519,26 @@ def authenticate_admin_token(
 ) -> AuthenticatedAdmin:
     """Authenticate a presented admin bearer token against configured modes."""
     now_dt = datetime.now(UTC) if now is None else now
+    signing_keys = getattr(config, "admin_signing_keys", None) or {}
+    max_ttl_seconds = getattr(
+        config,
+        "admin_signed_token_max_ttl_seconds",
+        DEFAULT_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS,
+    )
+    operator_tokens = getattr(config, "admin_operator_tokens", ()) or ()
+    legacy_enabled = getattr(config, "admin_legacy_bearer_enabled", True)
+    api_token = getattr(config, "admin_api_token", None)
 
     if token.startswith(f"{ADMIN_TOKEN_PREFIX}."):
         return verify_signed_admin_token(
             token,
-            signing_keys=config.admin_signing_keys,
-            max_ttl_seconds=config.admin_signed_token_max_ttl_seconds,
+            signing_keys=signing_keys,
+            max_ttl_seconds=max_ttl_seconds,
             now=now_dt.timestamp(),
         )
 
     matched_operator: AdminOperatorToken | None = None
-    for entry in config.admin_operator_tokens:
+    for entry in operator_tokens:
         if secrets.compare_digest(token, entry.token):
             matched_operator = entry
     if matched_operator is not None:
@@ -535,9 +550,9 @@ def authenticate_admin_token(
         return AuthenticatedAdmin(actor=matched_operator.actor, method="operator_token")
 
     if (
-        config.admin_legacy_bearer_enabled
-        and config.admin_api_token is not None
-        and secrets.compare_digest(token, config.admin_api_token)
+        legacy_enabled
+        and api_token is not None
+        and secrets.compare_digest(token, api_token)
     ):
         if log_legacy_warning:
             logger.warning(
@@ -581,9 +596,8 @@ def authenticate_admin_request(
     if not admin_auth_configured(config):
         raise HTTPException(status_code=503, detail="admin API is not configured")
 
-    if config.admin_allowed_cidrs and not is_client_ip_allowed(
-        request, config.admin_allowed_cidrs
-    ):
+    allowed_cidrs = getattr(config, "admin_allowed_cidrs", ()) or ()
+    if allowed_cidrs and not is_client_ip_allowed(request, allowed_cidrs):
         raise HTTPException(
             status_code=403, detail="admin API access denied from this IP"
         )
