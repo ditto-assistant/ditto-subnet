@@ -41,7 +41,7 @@ if [[ -z "$broker_gateway" ]]; then
   echo "DITTOBENCH_ROOTLESS_BROKER_GATEWAY_IP is required (non-loopback host gateway IPv4)" >&2
   exit 1
 fi
-for cmd in docker dockerd-rootless.sh newuidmap newgidmap iptables python3; do
+for cmd in docker dockerd-rootless.sh newuidmap newgidmap iptables ip6tables python3; do
   command -v "$cmd" >/dev/null || {
     echo "$cmd is required for the rootless validator executor" >&2
     exit 1
@@ -126,19 +126,33 @@ install -o root -g root -m 0755 \
   "$SCRIPT_DIR/validator-rootless-egress-guard.sh" \
   /usr/local/libexec/ditto-validator-sandbox/validator-rootless-egress-guard.sh
 
+install -d -o root -g root -m 0755 /etc/tmpfiles.d
+cat >/etc/tmpfiles.d/ditto-validator-sandbox.conf <<EOF
+d ${runtime_dir} 0750 ${sandbox_user} ${client_group} -
+d /run/ditto-validator-sandbox-guard 0755 root root -
+EOF
+chmod 0644 /etc/tmpfiles.d/ditto-validator-sandbox.conf
+systemd-tmpfiles --create /etc/tmpfiles.d/ditto-validator-sandbox.conf
+
 cat >"/etc/systemd/system/${guard_unit}.service" <<EOF
 [Unit]
 Description=Egress guard for Ditto rootless validator sandbox
 Before=network-online.target
+After=network-pre.target ufw.service firewalld.service netfilter-persistent.service
+ReloadPropagatedFrom=ufw.service firewalld.service netfilter-persistent.service
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
+Type=simple
 Environment=VALIDATOR_SANDBOX_USER=${sandbox_user}
 Environment=DITTOBENCH_ROOTLESS_BROKER_GATEWAY_IP=${broker_gateway}
 Environment=DITTOBENCH_BROKER_PORT=${broker_port}
 Environment=DITTOBENCH_OPENROUTER_SHIM_PORT=${openrouter_shim_port}
-ExecStart=/usr/local/libexec/ditto-validator-sandbox/validator-rootless-egress-guard.sh
+ExecStartPre=/usr/local/libexec/ditto-validator-sandbox/validator-rootless-egress-guard.sh
+ExecStart=/usr/local/libexec/ditto-validator-sandbox/validator-rootless-egress-guard.sh --watch
+ExecReload=/usr/local/libexec/ditto-validator-sandbox/validator-rootless-egress-guard.sh
+ExecStopPost=/bin/rm -f /run/ditto-validator-sandbox-guard/verified_at
+Restart=always
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
@@ -146,6 +160,7 @@ EOF
 chmod 0644 "/etc/systemd/system/${guard_unit}.service"
 systemctl daemon-reload
 systemctl enable --now "${guard_unit}.service"
+systemctl restart "${guard_unit}.service"
 
 user_unit_dir="$sandbox_home/.config/systemd/user"
 unit_file="$user_unit_dir/${unit}.service"
@@ -166,6 +181,7 @@ Environment=XDG_RUNTIME_DIR=${user_runtime_dir}
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=${user_runtime_dir}/bus
 Environment=DOCKER_HOST=${docker_host}
 ExecStartPre=/usr/bin/systemctl is-active --quiet ${guard_unit}.service
+ExecStartPre=/usr/local/libexec/ditto-validator-sandbox/validator-rootless-egress-guard.sh --check-freshness
 ExecStart=${rootless_dockerd} --host=${docker_host} --group=${client_group} --data-root=${daemon_root}/data --exec-root=${daemon_exec_root} --pidfile=${user_runtime_dir}/ditto-validator-sandbox.pid --config-file=${daemon_root}/daemon.json --feature containerd-snapshotter=false --label io.heyditto.dittobench.isolated=true
 ExecStartPost=/bin/chgrp ${client_group} ${runtime_dir}/docker.sock
 ExecStartPost=/bin/chmod 0660 ${runtime_dir}/docker.sock

@@ -1057,15 +1057,25 @@ def test_rootless_host_overlay_eliminates_privileged_dind() -> None:
     assert "--feature containerd-snapshotter=false" in installer
     assert "io.heyditto.dittobench.isolated=true" in installer
     assert "gpasswd -d" in installer
+    assert "ip6tables" in installer
+    assert "RemainAfterExit=yes" not in installer
+    assert "validator-rootless-egress-guard.sh --watch" in installer
+    assert "validator-rootless-egress-guard.sh --check-freshness" in installer
     assert "ExecStartPre=/usr/bin/systemctl is-active --quiet" in installer
 
     guard = guard_path.read_text()
     assert "169.254.0.0/16" in guard
+    assert '-d 127.0.0.1/32 --dport "$openrouter_shim_port" -j ACCEPT' in guard
+    assert 'ip6tables -N "$v6_replacement"' in guard
+    assert "DVS-SANDBOX-EGRESS6" in guard
+    assert "--reject-with icmp6-port-unreachable" in guard
     assert "-j DROP" not in guard
     assert "--reject-with tcp-reset" in guard
     assert "--reject-with icmp-port-unreachable" in guard
 
     preflight = preflight_path.read_text()
     assert "io.heyditto.dittobench.isolated=true" in preflight
-    assert "containerd-snapshotter" in preflight
+    assert "io.containerd.snapshotter.v1" in preflight
     assert "DVS-SANDBOX-EGRESS" in preflight
+    assert "DVS-SANDBOX-EGRESS6" in preflight
+    assert "--check-freshness" in preflight

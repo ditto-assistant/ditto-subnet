@@ -35,11 +35,22 @@ if id -nG "$sandbox_user" | tr ' ' '\n' | grep -qx 'docker'; then
   die "$sandbox_user must not belong to the rootful docker group"
 fi
 
-# 3. Verify egress guard systemd unit and iptables chain are installed.
+# 3. Verify egress guard systemd unit and live IPv4/IPv6 firewall rules.
 systemctl is-active --quiet "${guard_unit}.service" || \
   die "${guard_unit}.service is not active"
-iptables -L DVS-SANDBOX-EGRESS -n >/dev/null 2>&1 || \
-  die "iptables chain DVS-SANDBOX-EGRESS is missing"
+sandbox_uid="$(id -u "$sandbox_user")"
+iptables -C OUTPUT -m owner --uid-owner "$sandbox_uid" -j DVS-SANDBOX-EGRESS >/dev/null 2>&1 || \
+  die "iptables OUTPUT jump to DVS-SANDBOX-EGRESS is missing"
+iptables -t nat -C OUTPUT -m owner --uid-owner "$sandbox_uid" -j DVS-OPENROUTER-SHIM >/dev/null 2>&1 || \
+  die "iptables nat OUTPUT jump to DVS-OPENROUTER-SHIM is missing"
+ip6tables -C OUTPUT -m owner --uid-owner "$sandbox_uid" -j DVS-SANDBOX-EGRESS6 >/dev/null 2>&1 || \
+  die "ip6tables OUTPUT jump to DVS-SANDBOX-EGRESS6 is missing"
+if [[ -x /usr/local/libexec/ditto-validator-sandbox/validator-rootless-egress-guard.sh ]]; then
+  /usr/local/libexec/ditto-validator-sandbox/validator-rootless-egress-guard.sh --verify || \
+    die "validator-rootless-egress-guard.sh --verify failed"
+  /usr/local/libexec/ditto-validator-sandbox/validator-rootless-egress-guard.sh --check-freshness || \
+    die "validator-rootless-egress-guard.sh --check-freshness failed"
+fi
 
 # 4. Verify socket exists, is owned by sandbox_user:client_group, mode 0660.
 [[ -S "$socket_path" ]] || die "rootless Docker socket missing at $socket_path"
@@ -60,7 +71,7 @@ printf '%s\n' "$labels" | grep -q 'io.heyditto.dittobench.isolated=true' || \
 
 driver_status="$(runuser -u "$sandbox_user" -- env DOCKER_HOST="$docker_host" \
   docker info --format '{{json .DriverStatus}}')" || die "could not read driver status"
-if printf '%s\n' "$driver_status" | grep -qi 'containerd-snapshotter'; then
+if printf '%s\n' "$driver_status" | grep -Fqi 'io.containerd.snapshotter.v1'; then
   die "rootless daemon must use the classic image store (--feature containerd-snapshotter=false)"
 fi
 
