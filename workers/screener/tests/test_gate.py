@@ -646,6 +646,8 @@ def _ok_run(calls: list[list[str]] | None = None) -> Callable[..., Any]:
             _write_iidfile(args)
         if args[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
             return 0, "sha256:" + "34" * 32
+        if args[:4] == ["image", "inspect", "--format", "{{.Config.User}}"]:
+            return 0, "65532:65532"
         return 0, ""
 
     return run
@@ -994,6 +996,8 @@ async def test_publish_failure_demotes_pass_with_dedicated_reason(
             _write_iidfile(args)
         elif args[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
             return 0, "sha256:" + "34" * 32
+        elif args[:4] == ["image", "inspect", "--format", "{{.Config.User}}"]:
+            return 0, "65532:65532"
         elif args[:3] == ["image", "inspect", "--format"]:
             if "Config.Volumes" in args[3]:
                 return 0, ""
@@ -1035,6 +1039,8 @@ async def test_publish_platform_outage_is_fleet_infra(
             _write_iidfile(args)
         elif args[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
             return 0, "sha256:" + "34" * 32
+        elif args[:4] == ["image", "inspect", "--format", "{{.Config.User}}"]:
+            return 0, "65532:65532"
         elif args[:3] == ["image", "inspect", "--format"]:
             if "Config.Volumes" in args[3]:
                 return 0, ""
@@ -1072,6 +1078,8 @@ def _exportable_run(saved_archive: bytes) -> Callable[..., Any]:
             _write_iidfile(args)
         elif args[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
             return 0, "sha256:" + "34" * 32
+        elif args[:4] == ["image", "inspect", "--format", "{{.Config.User}}"]:
+            return 0, "65532:65532"
         elif args[:3] == ["image", "inspect", "--format"]:
             if "Config.Volumes" in args[3]:
                 return 0, ""
@@ -2078,6 +2086,9 @@ async def test_build_uses_daemon_image_id_resolved_from_unique_tag(
         if args[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
             assert args[-1].startswith(f"ditto-screen/{_AGENT}-")
             return 0, daemon_image_id
+        if args[:4] == ["image", "inspect", "--format", "{{.Config.User}}"]:
+            assert args[-1] == daemon_image_id
+            return 0, "65532:65532"
         if args[:3] == ["image", "inspect", "--format"]:
             assert args[-1] == daemon_image_id
             return 0, ""
@@ -2421,6 +2432,8 @@ async def test_build_and_health_failures_are_deterministic(
             _write_iidfile(args)
         if args[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
             return 0, "sha256:" + "34" * 32
+        if args[:4] == ["image", "inspect", "--format", "{{.Config.User}}"]:
+            return 0, "65532:65532"
         if args[0] == "exec" and any("http://harness:" in arg for arg in args):
             return 1, "HTTP 503"
         return 0, ""
@@ -2458,6 +2471,8 @@ async def test_exited_harness_fails_health_immediately_with_retained_logs(
             _write_iidfile(args)
         if args[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
             return 0, "sha256:" + "34" * 32
+        if args[:4] == ["image", "inspect", "--format", "{{.Config.User}}"]:
+            return 0, "65532:65532"
         if args[0] == "exec" and any("http://harness:" in arg for arg in args):
             return 1, "<urlopen error [Errno -3] Try again>"
         if args[:4] == ["container", "inspect", "--format", "{{.State.Status}}"]:
@@ -2508,6 +2523,100 @@ async def test_image_declared_volume_is_rejected_before_runtime(
     assert not any(call[0] == "run" for call in calls)
 
 
+@pytest.mark.parametrize(
+    "image_user",
+    [
+        "",
+        "   ",
+        "0",
+        "0:0",
+        "+0:65532",
+        "0:65532",
+        "65532:0",
+        "root",
+        "ROOT",
+        "root:65532",
+        "65532:root",
+        ":65532",
+        "65532:",
+        "65532:65532:1",
+        "user with spaces",
+    ],
+)
+async def test_image_missing_or_root_user_is_rejected_before_runtime(
+    make_config: Callable[..., ScreenerConfig],
+    image_user: str,
+) -> None:
+    tarball = _valid_tar()
+    calls: list[list[str]] = []
+
+    async def bad_user(
+        args: list[str], *, stdin: Any = None, **_: Any
+    ) -> tuple[int, str]:
+        calls.append(args)
+        if args[:2] == ["buildx", "build"] and stdin is not None:
+            stdin.read()
+            _write_iidfile(args)
+        if args[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
+            return 0, "sha256:" + "34" * 32
+        if args[:4] == ["image", "inspect", "--format", "{{.Config.User}}"]:
+            return 0, image_user
+        return 0, ""
+
+    gate = _gate_with(make_config(), bad_user, tarball=tarball)
+    async with gate._client:
+        result = await _screen(gate, hashlib.sha256(tarball).hexdigest())
+    assert result.outcome == ScreeningOutcome.DETERMINISTIC_REJECT
+    assert "non-root USER" in result.detail
+    assert "USER 65532:65532" in result.detail
+    assert not any(call[0] == "run" for call in calls)
+
+
+@pytest.mark.parametrize(
+    "image_user",
+    [
+        "65532:65532",
+        "65532",
+        "10001:10001",
+        "dittobench:dittobench",
+        "nonroot:nonroot",
+        "appuser",
+    ],
+)
+async def test_image_nonroot_user_passes_and_keeps_runtime_user_override(
+    make_config: Callable[..., ScreenerConfig],
+    image_user: str,
+) -> None:
+    tarball = _valid_tar()
+    calls: list[list[str]] = []
+
+    async def good_user(
+        args: list[str], *, stdin: Any = None, **_: Any
+    ) -> tuple[int, str]:
+        calls.append(args)
+        if args[:2] == ["buildx", "build"] and stdin is not None:
+            stdin.read()
+            _write_iidfile(args)
+        if args[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
+            return 0, "sha256:" + "34" * 32
+        if args[:4] == ["image", "inspect", "--format", "{{.Config.User}}"]:
+            return 0, image_user
+        return 0, ""
+
+    gate = _gate_with(make_config(), good_user, tarball=tarball)
+    async with gate._client:
+        result = await _screen(gate, hashlib.sha256(tarball).hexdigest())
+    assert result.outcome == ScreeningOutcome.PASS
+    harness_runs = [
+        call for call in calls if call[0] == "run" and call[-1] == "sha256:" + "34" * 32
+    ]
+    assert harness_runs
+    assert any(
+        "--user" in call and call[call.index("--user") + 1] == "65532:65532"
+        for call in harness_runs
+    )
+
+
 async def test_gateway_start_failure_is_retryable_infrastructure(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:
@@ -2521,6 +2630,8 @@ async def test_gateway_start_failure_is_retryable_infrastructure(
             _write_iidfile(args)
         if args[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
             return 0, "sha256:" + "34" * 32
+        if args[:4] == ["image", "inspect", "--format", "{{.Config.User}}"]:
+            return 0, "65532:65532"
         if args[:2] == ["network", "create"]:
             return 1, "Cannot connect to the Docker daemon"
         return 0, ""
