@@ -2934,28 +2934,41 @@ class ValidatorWorker:
         diagnostics: V9ConfirmationLongMemDiagnostics | None,
         case_total: int,
     ) -> None:
-        """Surface received harness failures behind a completed LongMem run.
+        """Surface allowlisted diagnostics behind a completed LongMem run.
 
-        The signed evidence for such a run is an official zero that Platform
-        cannot distinguish from an execution outage; the scorer's allowlisted
-        histogram is the only place that says which boundary the submitted
-        harness failed at. Observational only: it never changes the report.
+        Covers received harness failures (where signed evidence is an official
+        zero) and deterministic judge prompt-injection heuristic flags.
+        Observational only: it never changes the report.
         """
-        if diagnostics is None or diagnostics.received_failures <= 0:
+        if diagnostics is None or (
+            diagnostics.received_failures <= 0
+            and diagnostics.judge_injection_flagged_cases <= 0
+        ):
             return
         kinds = dict(sorted(diagnostics.received_failure_kinds.items()))
-        logger.warning(
-            "v9 confirmation bundle %s: %d/%d LongMem cases were received harness "
-            "failures kinds=%s reader_attempts=%d reader_agent_rejections=%d "
-            "embedding_dispatches=%d",
-            job.bundle_id,
-            diagnostics.received_failures,
-            case_total,
-            kinds,
-            diagnostics.received_failure_reader_attempts,
-            diagnostics.received_failure_reader_agent_rejections,
-            diagnostics.received_failure_embedding_dispatches,
-        )
+        injection_signals = dict(sorted(diagnostics.judge_injection_signals.items()))
+        if diagnostics.received_failures > 0:
+            logger.warning(
+                "v9 confirmation bundle %s: %d/%d LongMem cases were received harness "
+                "failures kinds=%s reader_attempts=%d reader_agent_rejections=%d "
+                "embedding_dispatches=%d",
+                job.bundle_id,
+                diagnostics.received_failures,
+                case_total,
+                kinds,
+                diagnostics.received_failure_reader_attempts,
+                diagnostics.received_failure_reader_agent_rejections,
+                diagnostics.received_failure_embedding_dispatches,
+            )
+        if diagnostics.judge_injection_flagged_cases > 0:
+            logger.warning(
+                "v9 confirmation bundle %s: %d/%d LongMem cases triggered judge "
+                "prompt-injection heuristic signals=%s",
+                job.bundle_id,
+                diagnostics.judge_injection_flagged_cases,
+                case_total,
+                injection_signals,
+            )
         try:
             self._telemetry.record_confirmation_longmem_diagnostics(
                 ConfirmationLongMemDiagnosticsStat(
@@ -2972,6 +2985,10 @@ class ValidatorWorker:
                     received_failure_embedding_dispatches=(
                         diagnostics.received_failure_embedding_dispatches
                     ),
+                    judge_injection_flagged_cases=(
+                        diagnostics.judge_injection_flagged_cases
+                    ),
+                    judge_injection_signals=injection_signals,
                 )
             )
         except Exception as telemetry_error:  # noqa: BLE001 - never break a slot

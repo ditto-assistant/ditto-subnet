@@ -117,23 +117,28 @@ class V9ConfirmationScorerRequest(BaseModel):
 
 
 class V9ConfirmationLongMemDiagnostics(BaseModel):
-    """Scorer-owned, allowlisted context about received LongMem case failures.
+    """Scorer-owned, allowlisted context about a completed LongMem run.
 
     Present only when at least one selected case's ``/run`` response was
-    received but unjudgeable. It is not evidence: it is outside the native wire
+    received but unjudgeable, or triggered a deterministic judge prompt-
+    injection heuristic flag. It is not evidence: it is outside the native wire
     digest and the signed root, carries no bodies, identities, or exception
     text, and only feeds validator logs and telemetry.
     """
 
     model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
 
-    received_failures: Annotated[int, Field(ge=0)]
+    received_failures: Annotated[int, Field(ge=0)] = 0
     received_failure_kinds: dict[str, Annotated[int, Field(ge=0)]] = Field(
         default_factory=dict
     )
     received_failure_reader_attempts: Annotated[int, Field(ge=0)] = 0
     received_failure_reader_agent_rejections: Annotated[int, Field(ge=0)] = 0
     received_failure_embedding_dispatches: Annotated[int, Field(ge=0)] = 0
+    judge_injection_flagged_cases: Annotated[int, Field(ge=0)] = 0
+    judge_injection_signals: dict[str, Annotated[int, Field(ge=0)]] = Field(
+        default_factory=dict
+    )
 
 
 class V9ConfirmationScorerResult(BaseModel):

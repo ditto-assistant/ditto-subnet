@@ -403,6 +403,47 @@ class TestV9ConfirmationExecution:
         assert report.longmemeval == _prepared(job).longmemeval
         _assert_score_lanes_untouched(platform)
 
+    async def test_injection_only_diagnostics_survive_parsing_and_publish(
+        self,
+    ) -> None:
+        worker, platform, dittobench, _ = _worker(capacity=1)
+        worker._telemetry = MagicMock()
+        job = _job("longmem-0")
+        platform.request_v9_confirmation_job.return_value = job
+        platform.get_v9_confirmation_artifact.return_value = _artifact(job)
+        # Validate directly from a wire-like payload with received_failures=0
+        # so schema parsing and worker publication are both exercised.
+        diagnostics = V9ConfirmationLongMemDiagnostics.model_validate(
+            {
+                "received_failures": 0,
+                "judge_injection_flagged_cases": 2,
+                "judge_injection_signals": {
+                    "instruction_override": 2,
+                    "verdict_forcing": 1,
+                },
+            }
+        )
+        dittobench.execute_v9_confirmation.return_value = _result().model_copy(
+            update={"longmem_diagnostics": diagnostics}
+        )
+
+        await worker._run_v9_confirmation_lane()
+
+        record = worker._telemetry.record_confirmation_longmem_diagnostics
+        record.assert_called_once()
+        (stat,) = record.call_args.args
+        assert isinstance(stat, ConfirmationLongMemDiagnosticsStat)
+        assert stat.received_failures == 0
+        assert stat.judge_injection_flagged_cases == 2
+        assert dict(stat.judge_injection_signals) == {
+            "instruction_override": 2,
+            "verdict_forcing": 1,
+        }
+        platform.submit_v9_confirmation_report.assert_awaited_once()
+        _, report = platform.submit_v9_confirmation_report.await_args.args
+        assert report.longmemeval == _prepared(job).longmemeval
+        _assert_score_lanes_untouched(platform)
+
     async def test_diagnostics_telemetry_failure_never_fails_the_completed_run(
         self,
     ) -> None:

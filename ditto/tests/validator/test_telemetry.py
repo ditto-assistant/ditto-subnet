@@ -377,6 +377,47 @@ class TestConfirmationLongMemDiagnosticsTelemetry:
         )
         assert not any("Bad Kind" in key for key in payload)
 
+    def test_publishes_judge_injection_only_diagnostics(self) -> None:
+        logged: list[dict[str, object]] = []
+        telemetry = ValidatorTelemetry(
+            TelemetryConfig(mode="disabled", project="p", entity=None, run_name=None),
+            validator_hotkey=_VALIDATOR,
+            netuid=118,
+        )
+        telemetry._run = SimpleNamespace()
+        telemetry._wandb = SimpleNamespace(
+            log=lambda payload, **_kwargs: logged.append(payload)
+        )
+
+        telemetry.record_confirmation_longmem_diagnostics(
+            self._stat(
+                received_failures=0,
+                received_failure_kinds={},
+                received_failure_reader_attempts=0,
+                received_failure_reader_agent_rejections=0,
+                received_failure_embedding_dispatches=0,
+                judge_injection_flagged_cases=2,
+                judge_injection_signals={
+                    "instruction_override": 2,
+                    "verdict_forcing": 1,
+                    "Bad Signal/Name": 1,
+                },
+            )
+        )
+
+        assert len(logged) == 1
+        payload = logged[0]
+        assert payload["confirmation/longmem_received_failures"] == 0
+        assert payload["confirmation/longmem_judge_injection_flagged_cases"] == 2
+        assert (
+            payload["confirmation/longmem_judge_injection_signals/instruction_override"]
+            == 2
+        )
+        assert (
+            payload["confirmation/longmem_judge_injection_signals/verdict_forcing"] == 1
+        )
+        assert not any("Bad Signal" in key for key in payload)
+
     def test_a_logging_failure_never_propagates(self) -> None:
         def boom(_payload: object, **_kwargs: object) -> None:
             raise RuntimeError("wandb down")

@@ -21,6 +21,7 @@ import time
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from ditto.api_models.validator_weights_fold import WeightsFold
@@ -94,7 +95,7 @@ _CONFIRMATION_DIAGNOSTIC_KIND = re.compile(r"[a-z0-9_]{1,40}")
 
 @dataclass(frozen=True)
 class ConfirmationLongMemDiagnosticsStat:
-    """One completed LongMem bundle's received-failure histogram.
+    """One completed LongMem bundle's allowlisted non-evidence diagnostics.
 
     Mirrors the scorer's allowlisted ``longmem_diagnostics``: counts only, no
     bodies, identities, or exception text. Purely observational.
@@ -107,6 +108,8 @@ class ConfirmationLongMemDiagnosticsStat:
     received_failure_reader_attempts: int
     received_failure_reader_agent_rejections: int
     received_failure_embedding_dispatches: int
+    judge_injection_flagged_cases: int = 0
+    judge_injection_signals: Mapping[str, int] = MappingProxyType({})
 
 
 @dataclass(frozen=True)
@@ -345,6 +348,9 @@ class ValidatorTelemetry:
             "confirmation/longmem_received_failure_embedding_dispatches": (
                 stat.received_failure_embedding_dispatches
             ),
+            "confirmation/longmem_judge_injection_flagged_cases": (
+                stat.judge_injection_flagged_cases
+            ),
         }
         for kind, count in sorted(stat.received_failure_kinds.items()):
             if _CONFIRMATION_DIAGNOSTIC_KIND.fullmatch(kind) is None:
@@ -352,6 +358,10 @@ class ValidatorTelemetry:
                 # anything that does not look like one.
                 continue
             payload[f"confirmation/longmem_received_failure_kinds/{kind}"] = count
+        for signal, count in sorted(stat.judge_injection_signals.items()):
+            if _CONFIRMATION_DIAGNOSTIC_KIND.fullmatch(signal) is None:
+                continue
+            payload[f"confirmation/longmem_judge_injection_signals/{signal}"] = count
         wandb.log(payload, step=self._step)
         self._step += 1
 
