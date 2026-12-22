@@ -1172,6 +1172,27 @@ func TestConfirmationDimensionWrapperAndWireDigestAreStrict(t *testing.T) {
 	if !strings.Contains(string(annotated), `"longmem_diagnostics":{"received_failures":48,"received_failure_kinds":{"http_status_503":48},"received_failure_reader_attempts":196,"received_failure_reader_agent_rejections":196,"received_failure_embedding_dispatches":48}`) {
 		t.Fatalf("diagnostics wire = %s", annotated)
 	}
+	// Judge prompt-injection telemetry is also an unsigned side channel and
+	// must not move the native wire digest.
+	result.LongMemDiagnostics.JudgeInjectionFlaggedCases = 2
+	result.LongMemDiagnostics.JudgeInjectionSignals = map[string]int{
+		longmemeval.SignalInstructionOverride: 2,
+		longmemeval.SignalVerdictForcing:      1,
+	}
+	withInjectionDiag, err := confirmationWireSHA256(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withInjectionDiag != want {
+		t.Fatalf("judge injection diagnostics changed the wire digest: %s", withInjectionDiag)
+	}
+	injectionAnnotated, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(injectionAnnotated), `"judge_injection_flagged_cases":2,"judge_injection_signals":{"instruction_override":2,"verdict_forcing":1}`) {
+		t.Fatalf("injection diagnostics wire = %s", injectionAnnotated)
+	}
 	for _, hostile := range []string{
 		`{"go_evidence_sha256":"` + digest + `","latency_ms":19,"evidence":{"value":7},"extra":true}`,
 		`{"go_evidence_sha256":"` + digest + `","latency_ms":19,"latency_ms":20,"evidence":{"value":7}}`,
