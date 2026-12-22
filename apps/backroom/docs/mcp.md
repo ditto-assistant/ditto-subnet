@@ -196,6 +196,29 @@ and `enforced_count` for the optional `benchVersion` scope, plus up to `limit`
 `base_only`, `transform_only`, `discordant`, `pvalue`, `failed`, and
 `enforced`. Read-only; changes no setting, score, or hold.
 
+`get_quorum_integrity` reads within-quorum spread, tight-pair agreement
+collusion signals, per-validator deviation summaries, and transcript-digest
+coverage for finalized (`scored`/`live`) quorums on one benchmark version
+(active by default) through `GET /api/v1/admin/quorum-integrity`. Unlike
+`list_score_outliers`, it captures both single-outlier quorums and three-way
+`broad_spread` splits (`max - min >= minSpread`, default `0.15`), and ranks
+validator pairs sharing at least `minSharedQuorums` (default `3`) quorums by
+how often they form a tight pair (`|a - b| <= tightPairGap`, default `0.03`)
+far from the third validator (`|third - median(a, b, third)| >= minSpread`),
+split into `pair_higher_count` and `pair_lower_count`. Read-only; requires
+`backroom:read`.
+
+`list_score_outliers` reads active-era three-score quorums with one unambiguous
+validator extreme (`deviation >= 0.15` and `>= 2x` peer spread) through
+`GET /api/v1/admin/score-outliers`, along with replacement/queue readiness
+flags and the exact snapshot needed for `replace_validator_score`. Read-only;
+requires `backroom:read`.
+
+`get_transcript_mirror_settings` reads the audited public transcript mirror
+toggle (current revision and history) through
+`GET /api/v1/admin/transcript-mirror-settings`. Read-only; requires
+`backroom:read`.
+
 `get_continual_retest_diagnostic` explains, for one exact agent UUID, what
 `get_leaderboard` and `get_agent_scores` cannot: why a scored generation is or
 is not its owner's emission representative, and why it is or is not earning

@@ -11993,3 +11993,89 @@ export const unreleasedCopySignalsInputSchema = z.object({
   limit: z.number().int().min(1).max(200).default(50),
   offset: z.number().int().min(0).default(0),
 })
+
+export const quorumIntegrityInputSchema = z.object({
+  benchVersion: z.number().int().positive().optional(),
+  minSpread: z.number().min(0).max(1).default(0.15),
+  tightPairGap: z.number().min(0).max(1).default(0.03),
+  minSharedQuorums: z.number().int().min(1).max(1000).default(3),
+  limit: z.number().int().min(1).max(200).default(50),
+})
+
+export const quorumIntegrityScoreSchema = z.object({
+  validator_hotkey: z.string(),
+  run_id: z.string(),
+  composite: z.number(),
+  transcript_declared: z.boolean(),
+})
+
+export const quorumIntegrityWideSpreadSchema = z.object({
+  agent_id: z.string().uuid(),
+  agent_name: z.string(),
+  miner_hotkey: z.string(),
+  agent_status: z.string(),
+  kind: z.enum(['single_outlier', 'broad_spread']),
+  spread: z.number().nonnegative(),
+  median_composite: z.number(),
+  min_composite: z.number(),
+  max_composite: z.number(),
+  outlier_validator_hotkey: z.string().nullable(),
+  outlier_direction: z.enum(['high', 'low']).nullable(),
+  scores: z.array(quorumIntegrityScoreSchema),
+})
+
+export const quorumIntegrityValidatorSummarySchema = z.object({
+  validator_hotkey: z.string(),
+  quorum_count: z.number().int().nonnegative(),
+  outlier_high_count: z.number().int().nonnegative(),
+  outlier_low_count: z.number().int().nonnegative(),
+  mean_signed_deviation: z.number(),
+  transcript_declared_count: z.number().int().nonnegative(),
+})
+
+export const quorumIntegritySuspiciousPairSchema = z.object({
+  validator_a: z.string(),
+  validator_b: z.string(),
+  shared_quorums: z.number().int().nonnegative(),
+  tight_pair_distant_third_count: z.number().int().nonnegative(),
+  pair_higher_count: z.number().int().nonnegative(),
+  pair_lower_count: z.number().int().nonnegative(),
+  mean_pair_gap: z.number().nonnegative(),
+})
+
+export const quorumIntegrityTranscriptCoverageSchema = z.object({
+  total_scores: z.number().int().nonnegative(),
+  declared_count: z.number().int().nonnegative(),
+  missing_count: z.number().int().nonnegative(),
+  coverage_ratio: z.number().min(0).max(1),
+})
+
+export const quorumIntegritySchema = z.object({
+  bench_version: z.number().int().positive(),
+  quorum_size: z.number().int().positive(),
+  min_spread: z.number().nonnegative(),
+  tight_pair_gap: z.number().nonnegative(),
+  min_shared_quorums: z.number().int().positive(),
+  quorums_analyzed: z.number().int().nonnegative(),
+  wide_spread_quorum_count: z.number().int().nonnegative(),
+  single_outlier_count: z.number().int().nonnegative(),
+  broad_spread_count: z.number().int().nonnegative(),
+  wide_spread_quorums: z.array(quorumIntegrityWideSpreadSchema),
+  validator_summaries: z.array(quorumIntegrityValidatorSummarySchema),
+  suspicious_pairs: z.array(quorumIntegritySuspiciousPairSchema),
+  transcript_coverage: quorumIntegrityTranscriptCoverageSchema,
+})
+
+export const transcriptMirrorSettingsRevisionSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  parent_revision: z.number().int().nonnegative(),
+  enabled: z.boolean(),
+  reason: z.string(),
+  actor: z.string(),
+  created_at: z.string().nullable(),
+})
+
+export const transcriptMirrorSettingsSchema = z.object({
+  current: transcriptMirrorSettingsRevisionSchema,
+  history: z.array(transcriptMirrorSettingsRevisionSchema),
+})

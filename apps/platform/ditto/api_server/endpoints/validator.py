@@ -442,6 +442,9 @@ from ditto.db.queries.weights_fold_history import record_verified_weights_fold
 from ditto.metrics import (
     VALIDATOR_DISPATCH_DECLINED,
     VALIDATOR_HEARTBEAT_PAYLOAD_DEGRADED,
+    VALIDATOR_QUORUM_EXTREME_SPREAD,
+    VALIDATOR_QUORUM_SPREAD,
+    VALIDATOR_TRANSCRIPT_UPLOADS,
     DispatchDeclineReason,
 )
 from ditto.score_order import rank_submissions
@@ -2463,6 +2466,26 @@ def _artifact_signing_message(
     requested = requested_at.astimezone(UTC).isoformat(timespec="microseconds")
     return (
         f"validator-artifact:v1:{validator_hotkey}:{agent_id}:{nonce}:{requested}"
+    ).encode()
+
+
+def _transcript_signing_message(
+    *,
+    validator_hotkey: str,
+    agent_id: UUID,
+    run_id: str,
+    transcript_sha256: str,
+    nonce: UUID,
+    requested_at: datetime,
+) -> bytes:
+    """Canonical proof-of-possession bytes for one transcript upload.
+
+    Mirrored byte-for-byte by ditto-subnet ``ditto/validator/signing.py``.
+    """
+    requested = requested_at.astimezone(UTC).isoformat(timespec="microseconds")
+    return (
+        f"validator-transcript:v1:{validator_hotkey}:{agent_id}:{run_id}:"
+        f"{transcript_sha256}:{nonce}:{requested}"
     ).encode()
 
 
@@ -8706,6 +8729,9 @@ async def submit_score(
                 },
                 recorded_at=audit_now,
             )
+            _record_quorum_spread_telemetry(
+                agent_id, ticket.bench_version, replacement_scores
+            )
             await _publish_finalized_run(
                 storage,
                 session=session,
@@ -9151,6 +9177,9 @@ async def submit_score(
                     },
                     recorded_at=audit_now,
                 )
+                _record_quorum_spread_telemetry(
+                    agent_id, ticket.bench_version, agent_scores
+                )
                 # Transparency mirror: publish the finalized run record to the
                 # public bucket so third parties can verify signatures and
                 # re-grade offline without touching the API. Additive and
@@ -9222,6 +9251,9 @@ async def submit_score(
                         "status": agent.status.value,
                     },
                     recorded_at=audit_now,
+                )
+                _record_quorum_spread_telemetry(
+                    agent_id, ticket.bench_version, migrated_scores
                 )
                 await _publish_finalized_run(
                     storage,
@@ -9582,6 +9614,124 @@ TRANSCRIPT_MAX_BYTES = 32 << 20
 
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 
+# Matches OUTLIER_MIN_DEVIATION in admin_validation_retry.py. Observational
+# threshold only — never modifies finalized composites, statuses, or weights.
+_QUORUM_EXTREME_SPREAD_THRESHOLD = 0.15
+
+
+def _record_quorum_spread_telemetry(
+    agent_id: UUID,
+    bench_version: int,
+    scores: Sequence[Score],
+) -> float | None:
+    """Record within-quorum composite spread at finalization (telemetry only).
+
+    Always observes :data:`VALIDATOR_QUORUM_SPREAD`. When the max-minus-min
+    spread meets or exceeds :data:`_QUORUM_EXTREME_SPREAD_THRESHOLD`, also
+    increments :data:`VALIDATOR_QUORUM_EXTREME_SPREAD` and emits a structured
+    warning. Never alters finalized scores, agent status, or weights.
+    """
+    if len(scores) < 2:
+        return None
+    ordered = sorted(scores, key=lambda s: (s.composite, s.validator_hotkey))
+    composites = [float(s.composite) for s in ordered]
+    spread = composites[-1] - composites[0]
+    VALIDATOR_QUORUM_SPREAD.observe(spread)
+    if spread >= _QUORUM_EXTREME_SPREAD_THRESHOLD:
+        VALIDATOR_QUORUM_EXTREME_SPREAD.inc()
+        median = float(statistics.median(composites))
+        sorted_scores = [
+            (s.validator_hotkey, round(float(s.composite), 6)) for s in ordered
+        ]
+        logger.warning(
+            "quorum extreme composite spread agent_id=%s bench_version=%d "
+            "spread=%.6f median=%.6f scores=%s",
+            agent_id,
+            bench_version,
+            spread,
+            median,
+            sorted_scores,
+        )
+    return spread
+
+
+def _validate_transcript_payload(body: bytes, *, score: Score) -> None:
+    """Validate transcript JSON structure and score-binding metadata.
+
+    Runs after SHA-256 verification and before storing to reject malformed or
+    cross-run/cross-dataset artifacts cleanly with HTTP 400.
+    """
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
+        raise HTTPException(
+            status_code=400, detail="transcript body must be valid UTF-8 JSON"
+        ) from exc
+    if not isinstance(parsed, dict):
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
+        raise HTTPException(
+            status_code=400, detail="transcript body must be a JSON object"
+        )
+    if "run_id" in parsed and parsed["run_id"] != score.run_id:
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"transcript run_id {parsed['run_id']!r} does not match "
+                f"recorded score run_id {score.run_id!r}"
+            ),
+        )
+    if "seed" in parsed and (
+        isinstance(parsed["seed"], bool) or parsed["seed"] != score.seed
+    ):
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"transcript seed {parsed['seed']!r} does not match "
+                f"recorded score seed {score.seed!r}"
+            ),
+        )
+    if "bench_version" in parsed and (
+        isinstance(parsed["bench_version"], bool)
+        or parsed["bench_version"] != score.bench_version
+    ):
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"transcript bench_version {parsed['bench_version']!r} does not "
+                f"match recorded score bench_version {score.bench_version!r}"
+            ),
+        )
+    score_dataset_sha = (
+        score.details.get("dataset_sha256") if isinstance(score.details, dict) else None
+    )
+    if "dataset_sha256" in parsed:
+        transcript_dataset_sha = parsed["dataset_sha256"]
+        if (
+            not isinstance(score_dataset_sha, str)
+            or not score_dataset_sha.strip()
+            or not isinstance(transcript_dataset_sha, str)
+            or transcript_dataset_sha.strip().lower()
+            != score_dataset_sha.strip().lower()
+        ):
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "transcript dataset_sha256 does not match recorded score "
+                    "dataset_sha256"
+                ),
+            )
+    if "cases" in parsed and not isinstance(parsed["cases"], list):
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
+        raise HTTPException(
+            status_code=400,
+            detail="transcript cases field must be a JSON list",
+        )
+
 
 def transcript_object_key(sha256_hex: str) -> str:
     """Public-bucket key for a transcript digest."""
@@ -9609,6 +9759,10 @@ async def submit_transcript(
     session: SessionDep,
     validator: ValidatorDep,
     storage: StorageDep,
+    x_validator_transcript_sha256: Annotated[str | None, Header()] = None,
+    x_validator_transcript_nonce: Annotated[str | None, Header()] = None,
+    x_validator_transcript_requested_at: Annotated[str | None, Header()] = None,
+    x_validator_transcript_signature: Annotated[str | None, Header()] = None,
 ) -> SubmitTranscriptResponse:
     """Publish the transcript artifact behind a signed score (finding 3).
 
@@ -9616,22 +9770,108 @@ async def submit_transcript(
     graded per-case inputs whose digest the validator declared under
     ``details["transcript_sha256"]`` and bound into its score signature. The
     platform accepts the bytes only when their SHA-256 equals that declared
-    digest, then stores them content-addressed in authoritative storage.
-    The anonymous public mirror is a separate audited setting and, when
-    enabled, runs at quorum or on a later upload after quorum. Because the
-    binding is *content* equality against an already-signed digest, a
-    caller spoofing another validator's hotkey can only ever upload the exact
-    bytes that validator attested — so the header + permit check is sufficient
-    auth here. A retry does not rewrite the primary object and can complete a
-    missing public mirror once quorum and the operator setting allow it.
+    digest and the JSON payload matches the score's binding metadata, then
+    stores them content-addressed in authoritative storage.
+
+    Whenever any ``X-Validator-Transcript-*`` proof header is sent, all four
+    headers are required and verified (SHA-256 match, timezone-aware freshness
+    window, sr25519 signature over ``validator-transcript:v1:...``, and
+    one-time nonce consumption). Legacy callers omitting all four headers
+    remain accepted during fleet rollout.
     """
     response.headers["Cache-Control"] = "no-store"
     body = await request.body()
     if len(body) > TRANSCRIPT_MAX_BYTES:
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="payload_too_large").inc()
         raise HTTPException(status_code=413, detail="transcript exceeds size cap")
     if not body:
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
         raise HTTPException(status_code=400, detail="empty transcript body")
     digest = hashlib.sha256(body).hexdigest()
+
+    proof_headers = (
+        x_validator_transcript_sha256,
+        x_validator_transcript_nonce,
+        x_validator_transcript_requested_at,
+        x_validator_transcript_signature,
+    )
+    if any(value is not None for value in proof_headers):
+        if any(value is None or not value.strip() for value in proof_headers):
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_signature").inc()
+            raise ValidatorAuthError(
+                "transcript request proof is incomplete; all four "
+                "X-Validator-Transcript-* headers are required"
+            )
+        assert x_validator_transcript_sha256 is not None
+        assert x_validator_transcript_nonce is not None
+        assert x_validator_transcript_requested_at is not None
+        assert x_validator_transcript_signature is not None
+
+        header_sha = x_validator_transcript_sha256.strip().lower()
+        if header_sha != digest:
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_signature").inc()
+            raise ValidatorAuthError(
+                "transcript request X-Validator-Transcript-Sha256 does not "
+                "match request body"
+            )
+        try:
+            parsed_nonce = UUID(x_validator_transcript_nonce.strip())
+        except ValueError as exc:
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_signature").inc()
+            raise ValidatorAuthError("transcript request nonce is malformed") from exc
+        try:
+            parsed_requested_at = datetime.fromisoformat(
+                x_validator_transcript_requested_at.strip()
+            )
+        except ValueError as exc:
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_signature").inc()
+            raise ValidatorAuthError(
+                "transcript request timestamp is malformed"
+            ) from exc
+        if parsed_requested_at.tzinfo is None:
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_signature").inc()
+            raise ValidatorAuthError(
+                "transcript request timestamp must include a timezone"
+            )
+        signed = _transcript_signing_message(
+            validator_hotkey=validator,
+            agent_id=agent_id,
+            run_id=run_id,
+            transcript_sha256=digest,
+            nonce=parsed_nonce,
+            requested_at=parsed_requested_at,
+        )
+        if not _verify_signature(
+            validator, signed, x_validator_transcript_signature.strip()
+        ):
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_signature").inc()
+            raise ValidatorAuthError("transcript request signature did not verify")
+        now = datetime.now(UTC)
+        if abs(now - parsed_requested_at.astimezone(UTC)) > _JOB_REQUEST_MAX_AGE:
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="stale_signature").inc()
+            raise HTTPException(
+                status_code=409,
+                detail="transcript request timestamp is stale",
+            )
+        async with session.begin():
+            try:
+                await consume_validator_nonce(
+                    session,
+                    nonce=parsed_nonce,
+                    validator_hotkey=validator,
+                    now=now,
+                    expires_at=nonce_expires_at(
+                        now=now,
+                        requested_at=parsed_requested_at,
+                        max_age=_JOB_REQUEST_MAX_AGE,
+                    ),
+                )
+            except ValidatorRequestReplayError as exc:
+                VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="replay_nonce").inc()
+                raise HTTPException(
+                    status_code=409,
+                    detail="transcript request nonce has already been used",
+                ) from exc
 
     score = await get_score_for_validator(
         session,
@@ -9640,6 +9880,7 @@ async def submit_transcript(
         run_id=run_id,
     )
     if score is None or score.run_id != run_id:
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="missing_score").inc()
         raise HTTPException(
             status_code=409,
             detail=(
@@ -9653,11 +9894,13 @@ async def submit_transcript(
         else None
     )
     if not isinstance(declared, str) or not _SHA256_HEX.fullmatch(declared):
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="undeclared_digest").inc()
         raise HTTPException(
             status_code=409,
             detail="the recorded score declares no transcript_sha256",
         )
     if digest != declared:
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="hash_mismatch").inc()
         raise HTTPException(
             status_code=409,
             detail=(
@@ -9665,6 +9908,8 @@ async def submit_transcript(
                 f"declared {declared}"
             ),
         )
+
+    _validate_transcript_payload(body, score=score)
 
     key = transcript_object_key(digest)
     # The primary bucket is authoritative so transcript-backed dashboard
@@ -9675,6 +9920,7 @@ async def submit_transcript(
             body=body,
             content_type="application/json",
         )
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="stored").inc()
         logger.info(
             "transcript published agent_id=%s run_id=%s sha256=%s bytes=%d",
             agent_id,
@@ -9682,6 +9928,8 @@ async def submit_transcript(
             digest,
             len(body),
         )
+    else:
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="already_stored").inc()
     await _mirror_late_transcript(storage, session, score, digest, body)
     return SubmitTranscriptResponse(
         agent_id=agent_id, run_id=run_id, transcript_sha256=digest, stored=True

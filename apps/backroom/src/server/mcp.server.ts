@@ -360,6 +360,8 @@ import {
   confirmationSeedAnchorsInputSchema,
   outlierEscalationDryRunInputSchema,
   transformAuditInputSchema,
+  quorumIntegrityInputSchema,
+  scoreOutlierFiltersSchema,
   setQueuePolicySettingsInputSchema,
   setValidatorSlotSettingsInputSchema,
   setValidatorIssuancePauseInputSchema,
@@ -482,6 +484,9 @@ import {
   fetchClaimProvenanceCases,
   fetchOutlierEscalationDryRun,
   getTransformAudit,
+  fetchQuorumIntegrity,
+  fetchScoreOutliers,
+  fetchTranscriptMirrorSettings,
   fetchInferenceFailureTaxonomy,
   fetchInferenceTraceObjects,
   createInferenceTraceDownloadUrl,
@@ -831,6 +836,9 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_outlier_escalation: 'Outlier escalation mode, env sources, audit-chain holds.',
   get_outlier_escalation_dry_run: 'Dry-run outlier escalation on scored ledger.',
   get_transform_audit: 'Transform-audit posture, counts, and recent audit events.',
+  get_quorum_integrity: 'Within-quorum spread, tight pairs, transcript coverage.',
+  list_score_outliers: 'Active-era 3-score quorums with one validator outlier.',
+  get_transcript_mirror_settings: 'Public transcript mirror switch and audit history.',
   get_inference_failure_taxonomy: 'Inference outcome groups, 429 bursts, confirmation failures, run walls.',
   start_runtime_profile: 'Capture private relay pprof. Write.',
   download_runtime_profile: 'Download relay pprof base64. Artifact.',
@@ -3688,6 +3696,44 @@ export function createBackroomMcpServer(props: McpGrantProps) {
       annotations: toolAnnotations('read'),
     },
     async (input) => result(await getTransformAudit(input)),
+  )
+
+  registerTool(
+    'get_quorum_integrity',
+    {
+      title: 'Get within-quorum spread and collusion diagnostics',
+      description:
+        'Read within-quorum spread, tight-pair collusion signals, per-validator deviation summaries, and transcript-digest coverage for finalized (scored/live) quorums on one benchmark version (default: active) via GET /api/v1/admin/quorum-integrity. ' +
+        'wide_spread_quorums lists quorums with max - min >= minSpread (default 0.15), tagged kind single_outlier or broad_spread (catching 3-way splits like [0.20, 0.55, 0.90] that list_score_outliers skips). ' +
+        'suspicious_pairs ranks unordered validator pairs sharing at least minSharedQuorums (default 3) quorums by tight_pair_distant_third_count (|a - b| <= tightPairGap and |third - median(a, b, third)| >= minSpread), split into pair_higher_count (inflation) and pair_lower_count (suppression). ' +
+        'validator_summaries reports each validator\'s quorum count, outlier high/low counts, mean signed deviation from quorum median, and transcript_declared_count; transcript_coverage reports overall valid 64-hex transcript_sha256 declaration coverage. Read-only; changes no scores, statuses, or weights. Requires backroom:read.',
+      inputSchema: quorumIntegrityInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) => result(await fetchQuorumIntegrity(input)),
+  )
+
+  registerTool(
+    'list_score_outliers',
+    {
+      title: 'List within-quorum validator score outliers',
+      description:
+        'Read active-era three-score quorums where one validator sits unambiguously outside a tight peer pair (deviation >= 0.15 and >= 2x peer spread) via GET /api/v1/admin/score-outliers. Each row carries the exact snapshot, outlier/peer scores, deviation, peer_spread, and replacement/queue readiness flags for operator triage. Distinct from get_outlier_escalation (cross-agent ATH escalation). Read-only. Requires backroom:read.',
+      inputSchema: scoreOutlierFiltersSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) => result(await fetchScoreOutliers(input)),
+  )
+
+  registerTool(
+    'get_transcript_mirror_settings',
+    {
+      title: 'Get public transcript mirror settings',
+      description:
+        'Read the audited public transcript mirror switch (current revision enabled/disabled state, actor, reason, and revision history) via GET /api/v1/admin/transcript-mirror-settings. Read-only; changes no setting. Requires backroom:read.',
+      annotations: toolAnnotations('read'),
+    },
+    async () => result(await fetchTranscriptMirrorSettings()),
   )
 
   registerTool(
