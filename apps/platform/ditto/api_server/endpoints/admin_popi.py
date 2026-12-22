@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,10 +48,13 @@ OffsetQuery = Annotated[int, Query(ge=0, le=100_000)]
 
 @router.get("/status", response_model=PopiStatusResponse)
 async def get_popi_status(
+    request: Request,
     _admin: AdminDep,
     session: SessionDep,
 ) -> PopiStatusResponse:
-    return await lane.build_status(session)
+    loop = getattr(request.app.state, "popi_council_loop", None)
+    council_runtime = loop.runtime() if loop is not None else None
+    return await lane.build_status(session, council_loop=council_runtime)
 
 
 @router.get("/settings", response_model=PopiSettingsView)

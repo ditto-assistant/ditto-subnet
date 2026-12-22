@@ -91,6 +91,7 @@ import {
   mintPopiReceipt,
   recordPopiEvaluation,
   setPopiSettings,
+  upsertPopiCapability,
 } from './popi.service'
 import {
   fetchMacComputeSettings,
@@ -113,6 +114,7 @@ import {
   popiStatusInputSchema,
   recordPopiEvaluationInputSchema,
   setPopiSettingsInputSchema,
+  upsertPopiCapabilityInputSchema,
 } from '../lib/popi.schemas'
 import {
   getMacComputeSettingsInputSchema,
@@ -1027,6 +1029,7 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_popi_status: 'PoPI status, burn/utilization, toggles, shadow diff.',
   list_popi_receipts: 'PoPI/PoBI/security receipts with live tapered credits.',
   list_popi_capabilities: 'Shipped Capabilities Catalog (agent/generator/mac_runner_security).',
+  upsert_popi_capability: 'Seed or update a Shipped Capabilities Catalog entry. Write.',
   set_popi_settings: 'Set PoPI mode, burn targets, taper, toggles (CAS). Write.',
   record_popi_evaluation: 'Record Stage-1 gate, council votes, or rejection. Write.',
   mint_popi_receipt: 'Mint signed PoPI/security receipt + update catalog. Write.',
@@ -4094,6 +4097,18 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     },
     async (input) =>
       result(compacted(await listPopiCapabilities(input), { items: { pin: ['slug'] } })),
+  )
+
+  registerTool(
+    'upsert_popi_capability',
+    {
+      title: 'Upsert PoPI shipped capability',
+      description:
+        'Seed or update an entry in the Public Shipped-Capabilities Catalog (slug, title, summary, blog_post_url, track agent|generator|mac_runner_security, optional shipped_at) used by miners and the Multi-Model Council to detect already-shipped capabilities. Audited under signed-in operator actor. Requires backroom:write.',
+      inputSchema: upsertPopiCapabilityInputSchema,
+      annotations: toolAnnotations('write', false),
+    },
+    async (input) => write(() => upsertPopiCapability(input, props.session.email)),
   )
 
   registerTool(

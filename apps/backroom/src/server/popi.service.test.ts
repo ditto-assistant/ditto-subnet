@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   mintPopiReceiptInputSchema,
   setPopiSettingsInputSchema,
+  upsertPopiCapabilityInputSchema,
 } from '../lib/popi.schemas'
 import {
   fetchPopiStatus,
@@ -10,6 +11,7 @@ import {
   mintPopiReceipt,
   recordPopiEvaluation,
   setPopiSettings,
+  upsertPopiCapability,
 } from './popi.service'
 
 const baseSettings = {
@@ -80,6 +82,16 @@ describe('popi.service', () => {
             shadow_vs_live_diff: [],
             shadow_l1_distance: 0.42,
             recent_audit: [],
+            council_loop: {
+              running: true,
+              enabled: true,
+              api_key_configured: true,
+              interval_seconds: 120,
+              max_per_tick: 3,
+              last_skip_reason: null,
+              last_tick_counters: { evaluated: 2, accepted: 1, rejected: 1 },
+              backoff_count: 0,
+            },
           }),
           { status: 200 },
         ),
@@ -97,6 +109,8 @@ describe('popi.service', () => {
     expect(status.burn_fraction).toBeCloseTo(0.648)
     expect(status.effective_burn_bps).toBe(6480)
     expect(status.bucket_utilization.agent_popi?.utilization).toBeCloseTo(0.3)
+    expect(status.council_loop?.running).toBe(true)
+    expect(status.council_loop?.api_key_configured).toBe(true)
 
     const receipts = await listPopiReceipts({ track: 'agent', limit: 25 })
     expect(receipts.count).toBe(0)
@@ -145,6 +159,17 @@ describe('popi.service', () => {
         new Response(JSON.stringify({ receipt_id: 'rcpt-1', feature_slug: 'graph-recall' }), {
           status: 201,
         }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            slug: 'tool-idempotency-ledger',
+            title: 'Tool Idempotency Ledger',
+            track: 'agent',
+            created_by: 'peyton@heyditto.ai',
+          }),
+          { status: 201 },
+        ),
       )
 
     const updated = await setPopiSettings(
@@ -216,6 +241,45 @@ describe('popi.service', () => {
       'peyton@heyditto.ai',
     )
     expect(rcpt.receipt_id).toBe('rcpt-1')
+
+    const cap = await upsertPopiCapability(
+      {
+        slug: 'tool-idempotency-ledger',
+        title: 'Tool Idempotency Ledger',
+        summary: 'Turn-scoped 5-state tool delivery ledger preventing duplicate writes.',
+        blog_post_url: 'https://heyditto.ai/blog/tool-idempotency-ledger',
+        track: 'agent',
+        shipped_at: '2026-12-20T00:00:00Z',
+      },
+      'peyton@heyditto.ai',
+    )
+    expect(cap.slug).toBe('tool-idempotency-ledger')
+    const capBody = JSON.parse(String(fetchMock.mock.calls[4]?.[1]?.body))
+    expect(capBody.actor).toBe('peyton@heyditto.ai')
+    expect(capBody.slug).toBe('tool-idempotency-ledger')
+    expect(String(fetchMock.mock.calls[4]?.[0])).toContain('/api/v1/admin/popi/capabilities')
+  })
+
+  it('rejects invalid upsertPopiCapability slugs and tracks', () => {
+    expect(
+      upsertPopiCapabilityInputSchema.safeParse({
+        slug: 'Invalid Slug!',
+        title: 'Bad Slug',
+        summary: 'Summary.',
+        blog_post_url: 'https://heyditto.ai/blog/bad',
+        track: 'agent',
+      }).success,
+    ).toBe(false)
+
+    expect(
+      upsertPopiCapabilityInputSchema.safeParse({
+        slug: 'valid-slug',
+        title: 'Valid Capability',
+        summary: 'Summary.',
+        blog_post_url: 'https://heyditto.ai/blog/valid',
+        track: 'mac_runner_security',
+      }).success,
+    ).toBe(true)
   })
 
   it('rejects partial/unknown tier_credits and invalid unanimous_accept verdicts', () => {

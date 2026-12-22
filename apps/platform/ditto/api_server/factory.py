@@ -729,6 +729,20 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             if run_background_tasks:
                 await app.state.gamma_route_loop.start()
 
+            from ditto.api_server.popi_council_loop import PopiCouncilLoop
+
+            # Automated blind Multi-Model Council runner for Stage-1
+            # gate-passing submissions. Inert when popi_settings.mode == "off"
+            # or POPI_COUNCIL_API_KEY is unset; never auto-mints receipts.
+            popi_council_loop = PopiCouncilLoop(
+                session_maker=app.state.session_maker,
+                storage=getattr(app.state, "storage", None),
+            )
+            app.state.popi_council_loop = popi_council_loop
+            stack.push_async_callback(popi_council_loop.aclose)
+            if run_background_tasks:
+                await popi_council_loop.start()
+
             validator_names = app.state.validator_names
             stack.push_async_callback(validator_names.aclose)
             # Built with the app (tests swap it); its pooled public lookup

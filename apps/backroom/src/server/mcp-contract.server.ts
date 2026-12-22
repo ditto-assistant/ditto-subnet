@@ -172,6 +172,7 @@ export const WRITE_TOOL_NAMES = new Set([
   'set_confirmation_bundle_settings',
   'set_cathedral_eval_settings',
   'set_popi_settings',
+  'upsert_popi_capability',
   'record_popi_evaluation',
   'mint_popi_receipt',
   'set_mac_compute_settings',

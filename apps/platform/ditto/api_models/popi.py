@@ -538,6 +538,24 @@ class PopiWeightDiffEntry(BaseModel):
     delta: float
 
 
+class PopiCouncilLoopRuntime(BaseModel):
+    """Health and last-tick observability for the automated PoPI council loop."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    running: bool = False
+    enabled: bool = False
+    api_key_configured: bool = False
+    interval_seconds: float = 120.0
+    max_per_tick: int = 3
+    last_tick_started_at: datetime | None = None
+    last_tick_finished_at: datetime | None = None
+    last_skip_reason: str | None = None
+    last_tick_counters: dict[str, int] = Field(default_factory=dict)
+    last_tick_error: str | None = None
+    backoff_count: int = 0
+
+
 class PopiStatusResponse(BaseModel):
     """Unified Backroom MCP observability view for the PoPI migration."""
 
@@ -565,6 +583,7 @@ class PopiStatusResponse(BaseModel):
     security_track_policy: PopiSecurityTrackPolicy = Field(
         default_factory=lambda: MAC_RUNNER_SECURITY_TRACK_POLICY
     )
+    council_loop: PopiCouncilLoopRuntime | None = None
 
 
 class PopiPublicLeaderboardResponse(BaseModel):

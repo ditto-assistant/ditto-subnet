@@ -2693,3 +2693,99 @@ class TestConfirmationSourceFreeFlag:
                 )
             ]
         assert audit_flags == [True, False]
+
+
+async def test_popi_disable_top5_confirmations_gates_fresh_bundle_issuance(
+    app: FastAPI, session_maker: async_sessionmaker[AsyncSession]
+) -> None:
+    """PoPI disable_top5_confirmations blocks fresh claims while resuming live work."""
+    from ditto.api_models.popi import (
+        PopiSettingsUpdate,
+        PopiSettingsValues,
+        popi_settings_confirmation,
+    )
+    from ditto.api_server import popi as popi_lane
+
+    _install_transport(app, session_maker)
+    seeded = await _seed_bundle(session_maker)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver"
+    ) as client:
+        # Turn disable_top5_confirmations=True via PoPI settings.
+        async with session_maker() as session, session.begin():
+            await popi_lane.apply_settings(
+                session,
+                PopiSettingsUpdate(
+                    expected_version=0,
+                    settings=PopiSettingsValues(
+                        mode="shadow",
+                        disable_top5_confirmations=True,
+                    ),
+                    reason="Phase-1 cost cut: disable top-5 confirmations",
+                    actor="operator@heyditto.ai",
+                    confirmation=popi_settings_confirmation("shadow"),
+                ),
+            )
+
+        # Fresh claim must return 204 and reserve zero budget/tickets.
+        blocked = await _claim(client)
+        assert blocked.status_code == 204
+        async with session_maker() as session:
+            assert (
+                await session.scalar(
+                    select(func.count()).select_from(ConfirmationBundleTicket)
+                )
+                == 0
+            )
+            assert (
+                await session.scalar(
+                    select(func.count()).select_from(ConfirmationBudgetReservation)
+                )
+                == 0
+            )
+
+        # Turn disable_top5_confirmations back to False: issuance resumes normally.
+        async with session_maker() as session, session.begin():
+            await popi_lane.apply_settings(
+                session,
+                PopiSettingsUpdate(
+                    expected_version=1,
+                    settings=PopiSettingsValues(
+                        mode="shadow",
+                        disable_top5_confirmations=False,
+                    ),
+                    reason="Re-enable top-5 confirmations to verify default",
+                    actor="operator@heyditto.ai",
+                    confirmation=popi_settings_confirmation("shadow"),
+                ),
+            )
+
+        claimed = await _claim(client)
+        assert claimed.status_code == 200, claimed.text
+        issued_ticket_id = claimed.json()["ticket_id"]
+
+        # Turning disable_top5_confirmations=True again leaves the already-issued
+        # live ticket resumable on the same slot while blocking new slots.
+        async with session_maker() as session, session.begin():
+            await popi_lane.apply_settings(
+                session,
+                PopiSettingsUpdate(
+                    expected_version=2,
+                    settings=PopiSettingsValues(
+                        mode="shadow",
+                        disable_top5_confirmations=True,
+                    ),
+                    reason="Re-disable top-5 confirmations mid-lease",
+                    actor="operator@heyditto.ai",
+                    confirmation=popi_settings_confirmation("shadow"),
+                ),
+            )
+
+        resumed = await _claim(client)
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["ticket_id"] == issued_ticket_id
+        assert resumed.json()["bundle_id"] == str(seeded.bundle_id)
+
+        other_slot = await _claim(client, payload=_claim_payload(slot_id="longmem-1"))
+        assert other_slot.status_code == 204
