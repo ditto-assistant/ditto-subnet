@@ -163,7 +163,7 @@ private catalog, Platform lease, deployment, or score activation.
 ## Control-plane authentication
 
 The API port serves the validator's operator control plane. Every route on it
-except `GET /health` requires a credential:
+except `GET /health` requires a high-entropy bearer credential:
 
 ```
 Authorization: Bearer $DITTOBENCH_BROKER_CONTROL_TOKEN
@@ -172,7 +172,28 @@ Authorization: Bearer $DITTOBENCH_BROKER_CONTROL_TOKEN
 The credential is the same bearer the validator already presents on the
 inference-session routes, so there is one secret per host rather than a second
 scheme. `DITTOBENCH_CONTROL_TOKEN` overrides it if a deployment wants the
-control-plane secret separated from the inference-broker one.
+control-plane secret separated from the inference-broker one. A valid token
+must be at least **32 bytes** (e.g. `openssl rand -hex 32`), valid UTF-8 with
+no whitespace or control characters, and must not be the published Compose
+default placeholder.
+
+### Zero-downtime secret rotation
+
+Set `DITTOBENCH_CONTROL_TOKEN_PREVIOUS` (or
+`DITTOBENCH_BROKER_CONTROL_TOKEN_PREVIOUS`) to the retiring 32+ byte secret
+while rolling validators to the new primary token. Both primary and previous
+tokens are compared in constant time; weak or default previous values are
+ignored. Remove the `_PREVIOUS` variable once all callers use the new primary
+token.
+
+### Private interface binding
+
+By default `dittobench-api` listens on `:<port>` (`0.0.0.0:<port>`) so Docker
+Compose and Cloud Run deployments keep working unchanged. Host-systemd and
+non-containerized deployments should bind strictly to loopback or a private
+interface IP via `-bind <ip>` or `DITTOBENCH_BIND_ADDR=<ip>` (for example,
+`-bind 127.0.0.1` or `DITTOBENCH_BIND_ADDR=127.0.0.1`; the `-bind` flag takes
+precedence over `DITTOBENCH_BIND_ADDR`).
 
 `GET /health` is the only route served without a credential. It returns a
 constant `{"status":"ok"}` and reads nothing off the server, which is what makes
@@ -186,19 +207,19 @@ fails the build if a new route lands outside it unclassified.
 
 | Mode | Behavior |
 |---|---|
-| `shadow` (default) | Checks the credential, logs what enforcement *would* reject, serves the request anyway. |
-| `enforce` | Rejects with `401` when the credential is absent, malformed, or unrecognized. |
+| `shadow` (default) | Checks the credential, logs what enforcement *would* reject (including weak/default tokens and unauthenticated loopback calls), serves the request anyway. |
+| `enforce` | Rejects with `401` when the credential is absent, malformed, or unrecognized on every protected route and inference-broker control route, with **no loopback bypass**. |
 
-Shadow is the default so upgrading this service alone changes no behavior.
-Before switching a deployment to `enforce`, watch for
-`control-plane auth (shadow, would reject)` lines and confirm they have stopped
-— those are the calls that will start failing. Under `enforce` the process
-refuses to start without a credential rather than 401ing every caller, and the
-published Compose default token is treated as unset, so enforcement requires a
-real per-host secret. The inference-session broker follows the same mode: it
-still admits the published default under `shadow` (logging one would-reject
-line), and refuses it under `enforce`. In ditto-subnet's Compose stack, set
-`DITTOBENCH_CONTROL_AUTH_MODE` in `.env` and recreate `dittobench-api`.
+Shadow is the default in `docker-compose.yml` so upgrading this service alone
+changes no behavior for self-hosted stacks. Managed Ansible validator stacks
+default to `enforce` using a generated 64-hex-char host-local secret. Before
+switching a self-hosted deployment to `enforce`, set a per-host 32+ byte
+`DITTOBENCH_BROKER_CONTROL_TOKEN` in `.env`, recreate both `dittobench-api` and
+`ditto-subnet`, watch for `(shadow, would reject)` lines and confirm they have
+stopped, then set `DITTOBENCH_CONTROL_AUTH_MODE=enforce` in `.env` and recreate
+`dittobench-api`. Under `enforce` the process refuses to start if the token is
+missing, shorter than 32 bytes, contains whitespace/control characters, or uses
+the published Compose default.
 
 ## Endpoints
 

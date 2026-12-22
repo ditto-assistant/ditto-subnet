@@ -228,14 +228,14 @@ class ValidatorConfig:
     """Hard timeout for scorer runtime-capability discovery."""
 
     dittobench_control_token: str
-    """Shared secret for the scorer's inference control plane.
+    """Shared secret for the scorer's control plane and inference broker.
 
-    The scorer authorizes ``/v1/inference/session*`` for a loopback peer or a
-    matching ``Authorization: Bearer``. It joins sandbox-docker's network
-    namespace while this worker stays on the Compose bridge, so the validator
-    is never a loopback peer and the bearer is the only path that works. Empty
-    only for mock/local runs against a scorer that has no token configured.
-    Sent to ``dittobench_api_url`` and nowhere else; never logged.
+    The scorer requires a matching ``Authorization: Bearer`` on every
+    non-``/health`` control-plane route and on ``/v1/inference/session*`` (under
+    ``DITTOBENCH_CONTROL_AUTH_MODE=enforce`` there is no loopback bypass and the
+    token must be at least 32 bytes). Empty only for mock/local runs against a
+    scorer running in shadow mode. Sent to ``dittobench_api_url`` and nowhere
+    else; never logged.
     """
 
     run_size: str

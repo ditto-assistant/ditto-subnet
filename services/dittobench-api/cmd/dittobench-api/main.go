@@ -243,6 +243,7 @@ type server struct {
 
 func main() {
 	port := flag.Int("port", 8000, "HTTP listen port (ditto-subnet API convention)")
+	bind := flag.String("bind", "", "HTTP listen bind IP (default all interfaces; also DITTOBENCH_BIND_ADDR)")
 	printVersion := flag.Bool("version", false, "print this binary's release identity and exit")
 	flag.Parse()
 
@@ -274,6 +275,10 @@ func main() {
 		if v, err := strconv.Atoi(p); err == nil {
 			*port = v
 		}
+	}
+	addr, err := listenAddress(resolveBindAddr(*bind), *port)
+	if err != nil {
+		log.Fatalf("invalid listen address: %v", err)
 	}
 	pprofserver.Start(context.Background(), "dittobench-api", *port)
 
@@ -399,7 +404,6 @@ func main() {
 		log.Printf("OpenRouter compatibility shim listening on :%d", openRouterShimPort)
 	}
 
-	addr := ":" + strconv.Itoa(*port)
 	// Everything on this mux except the allowlisted liveness route requires a
 	// validator credential. See control_auth.go for the route classification
 	// and the shadow/enforce rollout.
@@ -410,6 +414,32 @@ func main() {
 	if err := http.ListenAndServe(addr, logging(controlAuth.wrap(mux))); err != nil {
 		log.Fatalf("server error: %v", err)
 	}
+}
+
+func resolveBindAddr(flagVal string) string {
+	if trimmed := strings.TrimSpace(flagVal); trimmed != "" {
+		return trimmed
+	}
+	return strings.TrimSpace(os.Getenv("DITTOBENCH_BIND_ADDR"))
+}
+
+// listenAddress validates bindAddr (when non-empty) and port and formats the
+// listen address via net.JoinHostPort. An empty bindAddr preserves all-interface
+// binding (":<port>") for Compose and Cloud Run; a non-empty bindAddr must be a
+// valid IPv4 or IPv6 address (e.g. "127.0.0.1", "::1", or a private host IP).
+func listenAddress(bindAddr string, port int) (string, error) {
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("invalid port %d: must be in [1, 65535]", port)
+	}
+	trimmed := strings.TrimSpace(bindAddr)
+	if trimmed == "" {
+		return net.JoinHostPort("", strconv.Itoa(port)), nil
+	}
+	parsed, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid bind address %q: must be an IPv4 or IPv6 address (%w)", bindAddr, err)
+	}
+	return net.JoinHostPort(parsed.String(), strconv.Itoa(port)), nil
 }
 
 // ---- middleware & helpers ----

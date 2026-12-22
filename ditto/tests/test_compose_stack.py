@@ -186,9 +186,34 @@ def test_scorer_control_auth_mode_is_operator_settable_and_defaults_to_shadow() 
 
     assert mode.startswith("${DITTOBENCH_CONTROL_AUTH_MODE:-")
     assert _compose_default(mode) == "shadow"
+    assert scorer["DITTOBENCH_CONTROL_TOKEN_PREVIOUS"] == (
+        "${DITTOBENCH_CONTROL_TOKEN_PREVIOUS:-}"
+    )
+    assert scorer["DITTOBENCH_BIND_ADDR"] == "${DITTOBENCH_BIND_ADDR:-}"
     # The posture is a scorer knob; the validator only presents the token.
     assert "DITTOBENCH_CONTROL_AUTH_MODE" not in validator
     assert "# DITTOBENCH_CONTROL_AUTH_MODE=shadow\n" in ENV_EXAMPLE_PATH.read_text()
+
+    ansible_validator_defaults = yaml.safe_load(
+        (
+            Path(__file__).parents[2]
+            / "infra/ansible/roles/validator_stack/defaults/main.yml"
+        ).read_text()
+    )
+    assert ansible_validator_defaults["validator_stack_control_auth_mode"] == "enforce"
+
+    ansible_dittobench_defaults = yaml.safe_load(
+        (
+            Path(__file__).parents[2]
+            / "infra/ansible/roles/dittobench/defaults/main.yml"
+        ).read_text()
+    )
+    assert ansible_dittobench_defaults["dittobench_bind_addr"] == "127.0.0.1"
+    service_template = (
+        Path(__file__).parents[2]
+        / "infra/ansible/roles/dittobench/templates/dittobench-api.service.j2"
+    ).read_text()
+    assert "-bind {{ dittobench_bind_addr }}" in service_template
 
 
 def test_scorer_allows_only_verified_screened_image_downloads() -> None:

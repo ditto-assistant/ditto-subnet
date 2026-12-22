@@ -354,16 +354,27 @@ to be visible.
   from the installed immutable digest. Restarting only the validator does not
   repair a failed Pylon service.
 - **v7 tickets fail immediately with `reason=infrastructure`, scorer logs show
-  `inference control plane unavailable` (401):** the scorer and the validator
-  disagree about the inference control token. The scorer joins
-  `sandbox-docker`'s network namespace while the validator stays on the Compose
-  bridge, so the validator is never a loopback peer and must present
-  `DITTOBENCH_BROKER_CONTROL_TOKEN` as a bearer. Both values come from one
-  Compose anchor and have a working default, so this only appears when the two
-  services run from different Compose revisions — recreate `dittobench-api`
-  and `ditto-subnet` from the same checkout/release. If you set
-  `DITTOBENCH_BROKER_CONTROL_TOKEN` yourself, both services must be recreated
-  after changing it.
+  `inference control plane unavailable` (401), or scorer fails to start under
+  `enforce`:** the scorer and the validator disagree about the control-plane
+  bearer token, or the configured token does not meet the `enforce` policy.
+  Every control-plane route (except `GET /health`) and every inference-broker
+  control route requires `Authorization: Bearer <token>` with **no loopback
+  bypass** under `DITTOBENCH_CONTROL_AUTH_MODE=enforce`.
+  - Managed Ansible validator stacks generate a 64-hex-char host-local
+    `DITTOBENCH_BROKER_CONTROL_TOKEN` and default to
+    `DITTOBENCH_CONTROL_AUTH_MODE=enforce`.
+  - Self-hosted Compose operators should generate a per-host secret of at least
+    32 bytes (for example `openssl rand -hex 32`), set
+    `DITTOBENCH_BROKER_CONTROL_TOKEN` in `.env`, recreate BOTH
+    `dittobench-api` and `ditto-subnet`, confirm `(shadow, would reject)` logs
+    have stopped, and then set `DITTOBENCH_CONTROL_AUTH_MODE=enforce` and
+    recreate `dittobench-api`.
+  - For zero-downtime token rotation, set `DITTOBENCH_CONTROL_TOKEN_PREVIOUS`
+    to the retiring 32+ byte token while updating `DITTOBENCH_BROKER_CONTROL_TOKEN`
+    and recreating both services, then unset `DITTOBENCH_CONTROL_TOKEN_PREVIOUS`.
+  - Non-containerized / host-systemd scorer deployments should also set
+    `DITTOBENCH_BIND_ADDR=127.0.0.1` (or `-bind 127.0.0.1`) so the control
+    plane binds strictly to loopback or a private interface IP.
 - **Updater reports a transaction:** keep the timer disabled, verify the
   validator and all sidecars, then use `recover`.
 - **The validator is running but its heartbeat is stale or logs stopped:**
