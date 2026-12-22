@@ -12341,18 +12341,24 @@ export interface paths {
          * Submit Transcript
          * @description Publish the transcript artifact behind a signed score (finding 3).
          *
-         *     The body is the scoring engine's canonical transcript for ``run_id`` — the
-         *     graded per-case inputs whose digest the validator declared under
-         *     ``details["transcript_sha256"]`` and bound into its score signature. The
-         *     platform accepts the bytes only when their SHA-256 equals that declared
-         *     digest, then stores them content-addressed in authoritative storage.
-         *     The anonymous public mirror is a separate audited setting and, when
-         *     enabled, runs at quorum or on a later upload after quorum. Because the
-         *     binding is *content* equality against an already-signed digest, a
-         *     caller spoofing another validator's hotkey can only ever upload the exact
-         *     bytes that validator attested — so the header + permit check is sufficient
-         *     auth here. A retry does not rewrite the primary object and can complete a
-         *     missing public mirror once quorum and the operator setting allow it.
+         *     The caller must prove fresh possession of a permitted validator hotkey
+         *     before any request body bytes are read: ``X-Validator-Hotkey`` plus the
+         *     ``X-Validator-Transcript-{Sha256,Nonce,Requested-At,Signature}`` headers
+         *     bound to ``(validator_hotkey, agent_id, run_id, transcript_sha256, nonce,
+         *     requested_at)``, verified against the sr25519 key, bounded by
+         *     ``_JOB_REQUEST_MAX_AGE``, and guarded by a one-time nonce in
+         *     ``validator_request_nonces``. ``DITTO_TRANSCRIPT_AUTH_MODE=compat`` is an
+         *     emergency rollback toggle that permits completely unsigned legacy uploads
+         *     while still strictly verifying any request carrying proof headers.
+         *
+         *     Once authorized, the body is streamed under ``TRANSCRIPT_MAX_BYTES``, its
+         *     SHA-256 must match both the signed header digest and the recorded score's
+         *     ``details["transcript_sha256"]``, and the bytes are stored
+         *     content-addressed in authoritative storage. The anonymous public mirror is
+         *     a separate audited setting and, when enabled, runs at quorum or on a later
+         *     upload after quorum. A retry (with a fresh nonce) does not rewrite the
+         *     primary object and can complete a missing public mirror once quorum and the
+         *     operator setting allow it.
          */
         put: operations["submit_transcript_api_v1_validator_agent__agent_id__transcript__run_id__put"];
         post?: never;
@@ -83870,6 +83876,10 @@ export interface operations {
             query?: never;
             header?: {
                 "x-validator-hotkey"?: string | null;
+                "x-validator-transcript-sha256"?: string | null;
+                "x-validator-transcript-nonce"?: string | null;
+                "x-validator-transcript-requested-at"?: string | null;
+                "x-validator-transcript-signature"?: string | null;
             };
             path: {
                 agent_id: string;
@@ -83888,14 +83898,47 @@ export interface operations {
                     "application/json": components["schemas"]["SubmitTranscriptResponse"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Invalid Content-Length or empty transcript body. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing/invalid validator auth. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stale or replayed transcript proof, digest mismatch, or no matching recorded score. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Transcript exceeds size cap. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Malformed UUID path parameter. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                content?: never;
+            };
+            /** @description Chain unavailable for the permit check. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
                 };
+                content?: never;
             };
         };
     };

@@ -7,6 +7,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 from urllib.parse import parse_qs, urlparse
 
 from ditto.api_models.inference_concurrency_settings import (
@@ -657,6 +658,14 @@ class ApiServerConfig:
     first_seen_log: FirstSeenLogConfig = field(default_factory=FirstSeenLogConfig)
     """Signed append-only first-seen commitment log knobs (SN-521); default-off."""
 
+    transcript_auth_mode: Literal["enforce", "compat"] = "enforce"
+    """Authentication posture for validator transcript PUT uploads
+    (``DITTO_TRANSCRIPT_AUTH_MODE``). ``"enforce"`` (default) requires fresh
+    signed ``X-Validator-Transcript-*`` proof headers and one-time nonce
+    consumption before reading the body. ``"compat"`` is an emergency rollback
+    toggle that allows completely unsigned legacy uploads while still strictly
+    verifying any request that supplies any proof header."""
+
 
 _VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 
@@ -1037,6 +1046,17 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
             f"{MIN_REQUEST_BODY_MAX_BYTES}"
         )
 
+    raw_transcript_auth_mode = (
+        os.environ.get("DITTO_TRANSCRIPT_AUTH_MODE", "enforce").strip().lower()
+    )
+    if raw_transcript_auth_mode not in {"enforce", "compat"}:
+        raise ApiServerConfigError(
+            "DITTO_TRANSCRIPT_AUTH_MODE must be 'enforce' or 'compat'"
+        )
+    transcript_auth_mode: Literal["enforce", "compat"] = (
+        "enforce" if raw_transcript_auth_mode == "enforce" else "compat"
+    )
+
     treasury_policy = parse_treasury_shadow_policy()
     treasury_approval, treasury_approved_digest, collector_policy_digest = (
         parse_treasury_shadow_approval(treasury_policy)
@@ -1135,6 +1155,7 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         public_read_queue_seconds=public_read_queue_seconds,
         request_body_max_bytes=request_body_max_bytes,
         first_seen_log=parse_first_seen_log_config_from_env(),
+        transcript_auth_mode=transcript_auth_mode,
     )
 
 
@@ -1346,6 +1367,10 @@ def check_config(config: ApiServerConfig) -> None:
         raise ApiServerConfigError(
             f"log_level must be one of {sorted(_VALID_LOG_LEVELS)}; "
             f"got {config.log_level!r}"
+        )
+    if config.transcript_auth_mode not in {"enforce", "compat"}:
+        raise ApiServerConfigError(
+            "DITTO_TRANSCRIPT_AUTH_MODE must be 'enforce' or 'compat'"
         )
     auth = config.screener_auth
     # The hotkey alone still attests Platform-finalized screens, so it may stand

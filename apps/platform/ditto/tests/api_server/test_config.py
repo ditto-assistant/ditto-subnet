@@ -491,3 +491,27 @@ def test_bounty_live_funding_defaults_off_and_validates_award_coldkey(
     good = parse_api_server_config_from_env("c")
     check_config(good)
     assert good.bounty_award_funding_coldkey == valid_ck
+
+
+def test_transcript_auth_mode_defaults_to_enforce_and_validates_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_minimum_env(monkeypatch)
+    monkeypatch.delenv("DITTO_TRANSCRIPT_AUTH_MODE", raising=False)
+    default_cfg = parse_api_server_config_from_env("c")
+    assert default_cfg.transcript_auth_mode == "enforce"
+    check_config(default_cfg)
+
+    monkeypatch.setenv("DITTO_TRANSCRIPT_AUTH_MODE", "  COMPAT ")
+    compat_cfg = parse_api_server_config_from_env("c")
+    assert compat_cfg.transcript_auth_mode == "compat"
+    check_config(compat_cfg)
+
+    monkeypatch.setenv("DITTO_TRANSCRIPT_AUTH_MODE", "off")
+    with pytest.raises(ApiServerConfigError, match="DITTO_TRANSCRIPT_AUTH_MODE"):
+        parse_api_server_config_from_env("c")
+
+    with pytest.raises(ApiServerConfigError, match="DITTO_TRANSCRIPT_AUTH_MODE"):
+        check_config(
+            replace(make_api_server_config(), transcript_auth_mode="off")  # type: ignore[arg-type]
+        )

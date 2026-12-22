@@ -2467,6 +2467,26 @@ def _artifact_signing_message(
     ).encode()
 
 
+def _transcript_signing_message(
+    *,
+    validator_hotkey: str,
+    agent_id: UUID,
+    run_id: str,
+    transcript_sha256: str,
+    nonce: UUID,
+    requested_at: datetime,
+) -> bytes:
+    """Canonical proof-of-possession bytes for one transcript upload.
+
+    Mirrored byte-for-byte by ``ditto/validator/signing.py:transcript_signing_message``.
+    """
+    requested = requested_at.astimezone(UTC).isoformat(timespec="microseconds")
+    return (
+        f"validator-transcript:v1:{validator_hotkey}:{agent_id}:{run_id}:"
+        f"{transcript_sha256}:{nonce}:{requested}"
+    ).encode()
+
+
 def _job_fail_signing_message(
     validator_hotkey: str,
     agent_id: UUID,
@@ -9597,46 +9617,188 @@ def _score_transcript_sha256(score: Score) -> str | None:
     return None
 
 
+async def _read_bounded_transcript_body(request: Request) -> bytes:
+    """Stream the transcript body while enforcing ``TRANSCRIPT_MAX_BYTES``."""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > TRANSCRIPT_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="transcript exceeds size cap")
+        chunks.append(chunk)
+    if total == 0:
+        raise HTTPException(status_code=400, detail="empty transcript body")
+    return b"".join(chunks)
+
+
 @router.put(
     "/agent/{agent_id}/transcript/{run_id}",
     response_model=SubmitTranscriptResponse,
+    responses={
+        400: {"description": "Invalid Content-Length or empty transcript body."},
+        401: {"description": "Missing/invalid validator auth."},
+        409: {
+            "description": (
+                "Stale or replayed transcript proof, digest mismatch, or no "
+                "matching recorded score."
+            )
+        },
+        413: {"description": "Transcript exceeds size cap."},
+        422: {"description": "Malformed UUID path parameter."},
+        503: {"description": "Chain unavailable for the permit check."},
+    },
 )
 async def submit_transcript(
     agent_id: UUID,
     run_id: str,
     request: Request,
     response: Response,
+    chain: ChainDep,
     session: SessionDep,
-    validator: ValidatorDep,
     storage: StorageDep,
+    x_validator_hotkey: Annotated[str | None, Header()] = None,
+    x_validator_transcript_sha256: Annotated[str | None, Header()] = None,
+    x_validator_transcript_nonce: Annotated[str | None, Header()] = None,
+    x_validator_transcript_requested_at: Annotated[str | None, Header()] = None,
+    x_validator_transcript_signature: Annotated[str | None, Header()] = None,
 ) -> SubmitTranscriptResponse:
     """Publish the transcript artifact behind a signed score (finding 3).
 
-    The body is the scoring engine's canonical transcript for ``run_id`` — the
-    graded per-case inputs whose digest the validator declared under
-    ``details["transcript_sha256"]`` and bound into its score signature. The
-    platform accepts the bytes only when their SHA-256 equals that declared
-    digest, then stores them content-addressed in authoritative storage.
-    The anonymous public mirror is a separate audited setting and, when
-    enabled, runs at quorum or on a later upload after quorum. Because the
-    binding is *content* equality against an already-signed digest, a
-    caller spoofing another validator's hotkey can only ever upload the exact
-    bytes that validator attested — so the header + permit check is sufficient
-    auth here. A retry does not rewrite the primary object and can complete a
-    missing public mirror once quorum and the operator setting allow it.
+    The caller must prove fresh possession of a permitted validator hotkey
+    before any request body bytes are read: ``X-Validator-Hotkey`` plus the
+    ``X-Validator-Transcript-{Sha256,Nonce,Requested-At,Signature}`` headers
+    bound to ``(validator_hotkey, agent_id, run_id, transcript_sha256, nonce,
+    requested_at)``, verified against the sr25519 key, bounded by
+    ``_JOB_REQUEST_MAX_AGE``, and guarded by a one-time nonce in
+    ``validator_request_nonces``. ``DITTO_TRANSCRIPT_AUTH_MODE=compat`` is an
+    emergency rollback toggle that permits completely unsigned legacy uploads
+    while still strictly verifying any request carrying proof headers.
+
+    Once authorized, the body is streamed under ``TRANSCRIPT_MAX_BYTES``, its
+    SHA-256 must match both the signed header digest and the recorded score's
+    ``details["transcript_sha256"]``, and the bytes are stored
+    content-addressed in authoritative storage. The anonymous public mirror is
+    a separate audited setting and, when enabled, runs at quorum or on a later
+    upload after quorum. A retry (with a fresh nonce) does not rewrite the
+    primary object and can complete a missing public mirror once quorum and the
+    operator setting allow it.
     """
     response.headers["Cache-Control"] = "no-store"
-    body = await request.body()
-    if len(body) > TRANSCRIPT_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="transcript exceeds size cap")
-    if not body:
-        raise HTTPException(status_code=400, detail="empty transcript body")
+
+    if x_validator_hotkey is None or not re.fullmatch(
+        _SS58_PATTERN, x_validator_hotkey
+    ):
+        raise ValidatorAuthError("missing or malformed X-Validator-Hotkey header")
+
+    proof_headers = (
+        x_validator_transcript_sha256,
+        x_validator_transcript_nonce,
+        x_validator_transcript_requested_at,
+        x_validator_transcript_signature,
+    )
+    has_any_proof = any(value is not None for value in proof_headers)
+    auth_mode = request.app.state.config.transcript_auth_mode
+    require_proof = auth_mode != "compat" or has_any_proof
+
+    declared_header_sha256: str | None = None
+    nonce: UUID | None = None
+    requested_at: datetime | None = None
+    now: datetime | None = None
+
+    if require_proof:
+        if (
+            x_validator_transcript_sha256 is None
+            or _SHA256_HEX.fullmatch(x_validator_transcript_sha256) is None
+            or x_validator_transcript_nonce is None
+            or x_validator_transcript_requested_at is None
+            or x_validator_transcript_signature is None
+        ):
+            raise ValidatorAuthError("transcript request proof is missing or malformed")
+        try:
+            nonce = UUID(x_validator_transcript_nonce)
+            requested_at = datetime.fromisoformat(x_validator_transcript_requested_at)
+        except ValueError as error:
+            raise ValidatorAuthError(
+                "transcript request proof is missing or malformed"
+            ) from error
+        if requested_at.tzinfo is None:
+            raise ValidatorAuthError(
+                "transcript request timestamp must include a timezone"
+            )
+        declared_header_sha256 = x_validator_transcript_sha256
+        signed = _transcript_signing_message(
+            validator_hotkey=x_validator_hotkey,
+            agent_id=agent_id,
+            run_id=run_id,
+            transcript_sha256=declared_header_sha256,
+            nonce=nonce,
+            requested_at=requested_at,
+        )
+        if not _verify_signature(
+            x_validator_hotkey, signed, x_validator_transcript_signature
+        ):
+            raise ValidatorAuthError("transcript request signature did not verify")
+        now = datetime.now(UTC)
+        if abs(now - requested_at.astimezone(UTC)) > _JOB_REQUEST_MAX_AGE:
+            raise HTTPException(
+                status_code=409, detail="transcript request timestamp is stale"
+            )
+
+    await _assert_validator_permitted(
+        chain,
+        request.app.state.config.chain.netuid,
+        x_validator_hotkey,
+        network=request.app.state.config.chain.subtensor_network,
+    )
+
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared_bytes = int(content_length)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=400, detail="invalid Content-Length"
+            ) from error
+        if declared_bytes < 0:
+            raise HTTPException(status_code=400, detail="invalid Content-Length")
+        if declared_bytes > TRANSCRIPT_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="transcript exceeds size cap")
+
+    if require_proof:
+        assert nonce is not None and requested_at is not None and now is not None
+        async with session.begin():
+            try:
+                await consume_validator_nonce(
+                    session,
+                    nonce=nonce,
+                    validator_hotkey=x_validator_hotkey,
+                    now=now,
+                    expires_at=nonce_expires_at(
+                        now=now,
+                        requested_at=requested_at,
+                        max_age=_JOB_REQUEST_MAX_AGE,
+                    ),
+                )
+            except ValidatorRequestReplayError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail="transcript request nonce has already been used",
+                ) from exc
+
+    body = await _read_bounded_transcript_body(request)
     digest = hashlib.sha256(body).hexdigest()
+    if declared_header_sha256 is not None and digest != declared_header_sha256:
+        raise HTTPException(
+            status_code=409,
+            detail="transcript body digest does not match signed header",
+        )
 
     score = await get_score_for_validator(
         session,
         agent_id=agent_id,
-        validator_hotkey=validator,
+        validator_hotkey=x_validator_hotkey,
         run_id=run_id,
     )
     if score is None or score.run_id != run_id:
