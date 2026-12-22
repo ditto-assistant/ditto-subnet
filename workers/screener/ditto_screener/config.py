@@ -9,6 +9,7 @@ the DB.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from dataclasses import dataclass, field
@@ -18,6 +19,8 @@ from ditto_screener.review_provider import (
     REVIEW_INFERENCE_PROVIDERS,
     default_review_base_url,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -46,8 +49,9 @@ class ScreenerConfig:
     wallet_hotkey: str | None
     """bittensor wallet hotkey name (paired with ``wallet_name``)."""
 
-    screener_mnemonic: str | None
-    """Alternative signing source: a hotkey mnemonic (secret). Prefer a wallet."""
+    screener_mnemonic: str | None = field(repr=False)
+    """Legacy env-var signing source (deprecated). Prefer node_credential_file,
+    screener_mnemonic_file, or a host wallet."""
 
     node_id: str | None
     """Provider-neutral enrolled node identity, or null for legacy workers."""
@@ -280,11 +284,16 @@ class ScreenerConfig:
     production scoring/builds on reserved AMD SEV-SNP hotels)."""
     cathedral_dedicated_hotel: str | None = None
     """Assigned dedicated hotel ID when ``cathedral_tenancy == 'dedicated'``."""
+    screener_mnemonic_file: str | None = None
+    """Mode-0600 file containing the signing mnemonic (preferred over env)."""
 
     def signing_source_present(self) -> bool:
         """Whether a usable signing key source is configured."""
-        return bool(self.screener_mnemonic) or bool(
-            self.wallet_name and self.wallet_hotkey
+        return (
+            bool(self.node_credential_file)
+            or bool(self.screener_mnemonic_file)
+            or bool(self.wallet_name and self.wallet_hotkey)
+            or bool(self.screener_mnemonic)
         )
 
 
@@ -659,6 +668,9 @@ def parse_screener_config_from_env() -> ScreenerConfig:
         cathedral_dedicated_hotel=(
             os.environ.get("SCREENER_CATHEDRAL_DEDICATED_HOTEL", "").strip() or None
         ),
+        screener_mnemonic_file=(
+            os.environ.get("SCREENER_MNEMONIC_FILE", "").strip() or None
+        ),
     )
     if config.build_backend not in {"local", "cathedral"}:
         raise ScreenerConfigError("SCREENER_BUILD_BACKEND must be local or cathedral")
@@ -666,8 +678,15 @@ def parse_screener_config_from_env() -> ScreenerConfig:
         _validate_cathedral(config)
     if not config.signing_source_present():
         raise ScreenerConfigError(
-            "no signing key: set SCREENER_MNEMONIC or "
-            "SCREENER_WALLET_NAME + SCREENER_WALLET_HOTKEY"
+            "no signing key: set SCREENER_NODE_CREDENTIAL_FILE, "
+            "SCREENER_MNEMONIC_FILE, SCREENER_WALLET_NAME + "
+            "SCREENER_WALLET_HOTKEY, or SCREENER_MNEMONIC"
+        )
+    if config.screener_mnemonic:
+        logger.warning(
+            "SCREENER_MNEMONIC environment variable is deprecated; "
+            "prefer SCREENER_NODE_CREDENTIAL_FILE, SCREENER_MNEMONIC_FILE, "
+            "or a host bittensor wallet"
         )
     if len(config.api_token) < 32:
         raise ScreenerConfigError("SCREENER_API_TOKEN must be at least 32 characters")

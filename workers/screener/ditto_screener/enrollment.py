@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import os
+import stat
 import time
 from base64 import b64decode
 from binascii import Error as BinasciiError
@@ -19,6 +20,27 @@ from pydantic import BaseModel, ConfigDict, Field
 from ditto_screener.errors import ScreenerConfigError
 
 
+def parse_capability_tokens(raw: Any) -> dict[str, str]:
+    """Validate optional capability-scoped bearer tokens from Platform."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("capability_tokens must be a mapping")
+    tokens: dict[str, str] = {}
+    for capability, token in raw.items():
+        if (
+            not isinstance(capability, str)
+            or not capability.strip()
+            or not isinstance(token, str)
+            or not token.strip()
+        ):
+            raise ValueError(
+                "capability_tokens must map non-empty strings to non-empty strings"
+            )
+        tokens[capability] = token
+    return tokens
+
+
 class NodeCredential(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
@@ -29,6 +51,7 @@ class NodeCredential(BaseModel):
     screener_hotkey: str
     mnemonic: str = Field(repr=False)
     api_token: str = Field(repr=False)
+    capability_tokens: dict[str, str] = Field(default_factory=dict, repr=False)
     expires_at: datetime
     pending_refresh_id: UUID | None = Field(default=None, repr=False)
 
@@ -67,8 +90,14 @@ def refresh_signing_message(
 
 
 def load_node_credential(path: str | Path) -> NodeCredential:
+    target = Path(path)
     try:
-        return NodeCredential.model_validate_json(Path(path).read_text())
+        st = os.lstat(target)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("credential path must be a regular file")
+        if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            raise ValueError("credential file must not be group/world accessible")
+        return NodeCredential.model_validate_json(target.read_text())
     except (OSError, ValueError) as error:
         raise ScreenerConfigError(
             "federated node credential file is invalid"
@@ -126,13 +155,13 @@ def _load_or_create_enrollment_intent(path: Path) -> NodeEnrollmentIntent:
 
 
 def apply_node_credential(credential: NodeCredential) -> None:
-    """Populate the existing worker config contract without logging values."""
+    """Populate the worker config contract without exposing the signing mnemonic."""
     os.environ["SCREENER_NODE_ENVIRONMENT"] = credential.environment
     os.environ["SCREENER_NODE_ID"] = credential.node_id
     os.environ["SCREENER_NODE_PROVIDER"] = credential.provider
     os.environ["SCREENER_NODE_PROVIDER_RESOURCE_ID"] = credential.provider_resource_id
     os.environ["SCREENER_HOTKEY"] = credential.screener_hotkey
-    os.environ["SCREENER_MNEMONIC"] = credential.mnemonic
+    os.environ.pop("SCREENER_MNEMONIC", None)
     os.environ["SCREENER_API_TOKEN"] = credential.api_token
 
 
@@ -251,6 +280,7 @@ async def _ensure_node_credentials(target: Path) -> None:
         )
     try:
         body = response.json()
+        capability_tokens = parse_capability_tokens(body.get("capability_tokens"))
         credential = NodeCredential(
             environment=environment,
             node_id=node_id,
@@ -259,6 +289,7 @@ async def _ensure_node_credentials(target: Path) -> None:
             screener_hotkey=body["screener_hotkey"],
             mnemonic=mnemonic,
             api_token=body["api_token"],
+            capability_tokens=capability_tokens,
             expires_at=body["expires_at"],
         )
     except (KeyError, ValueError, TypeError) as error:

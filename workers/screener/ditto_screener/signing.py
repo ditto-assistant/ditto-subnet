@@ -8,8 +8,12 @@ verdict cannot be replayed against another lease. Never log the key.
 
 from __future__ import annotations
 
+import os
+import stat
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ditto_screener.enrollment import load_node_credential
 from ditto_screener.errors import ScreenerConfigError
 from ditto_screener.heartbeat import (
     FleetRelease,
@@ -64,22 +68,55 @@ def sign_completion_receipt(
     ).hex()
 
 
+def _read_private_mnemonic_file(path: str | Path) -> str:
+    """Read a signing mnemonic from a private regular file without logging it."""
+    target = Path(path)
+    try:
+        st = os.lstat(target)
+    except OSError as error:
+        raise ScreenerConfigError("screener mnemonic file could not be read") from error
+    if not stat.S_ISREG(st.st_mode):
+        raise ScreenerConfigError("screener mnemonic file must be a regular file")
+    if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+        raise ScreenerConfigError(
+            "screener mnemonic file must not be accessible by group or others "
+            "(expected mode 0600 or stricter)"
+        )
+    try:
+        mnemonic = target.read_text(encoding="utf-8").strip()
+    except OSError as error:
+        raise ScreenerConfigError("screener mnemonic file could not be read") from error
+    if not mnemonic:
+        raise ScreenerConfigError("screener mnemonic file is empty")
+    return mnemonic
+
+
 def load_screener_keypair(config: ScreenerConfig) -> Any:
     """Load the signing keypair and assert it matches ``config.screener_hotkey``.
 
-    Prefers an explicit mnemonic (``SCREENER_MNEMONIC``); otherwise loads the
-    named bittensor wallet hotkey. Raises if neither is usable or the loaded
-    ss58 does not match the configured hotkey (guards against signing verdicts
-    with the wrong key).
+    Resolution order (never copies secrets into ``os.environ`` or logs):
+    1. ``config.screener_mnemonic_file`` (mode-0600 file on POSIX)
+    2. ``config.node_credential_file`` (mode-0600 enrolled node credential JSON)
+    3. ``config.wallet_name`` + ``config.wallet_hotkey`` (bittensor host wallet)
+    4. ``config.screener_mnemonic`` (deprecated legacy env var)
+
+    Raises if no source is usable or the loaded ss58 does not match the
+    configured hotkey (guards against signing verdicts with the wrong key).
     """
     import bittensor
 
     keypair: Any
-    if config.screener_mnemonic:
-        keypair = bittensor.Keypair.create_from_mnemonic(config.screener_mnemonic)
+    if config.screener_mnemonic_file:
+        mnemonic = _read_private_mnemonic_file(config.screener_mnemonic_file)
+        keypair = bittensor.Keypair.create_from_mnemonic(mnemonic)
+    elif config.node_credential_file:
+        credential = load_node_credential(config.node_credential_file)
+        keypair = bittensor.Keypair.create_from_mnemonic(credential.mnemonic)
     elif config.wallet_name and config.wallet_hotkey:
         wallet = bittensor.Wallet(name=config.wallet_name, hotkey=config.wallet_hotkey)
         keypair = wallet.hotkey
+    elif config.screener_mnemonic:
+        keypair = bittensor.Keypair.create_from_mnemonic(config.screener_mnemonic)
     else:  # pragma: no cover - guarded earlier by config parsing
         raise ScreenerConfigError("no signing key source configured")
 

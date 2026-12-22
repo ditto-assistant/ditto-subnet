@@ -69,6 +69,16 @@ screener_max_tarball_bytes: "{{ 20 * 1024 * 1024 }}"
 # Reuse the validator's signing key: the same hotkey holds the permit, and the
 # screener only signs verdicts. One secret, two consumers.
 screener_mnemonic_secret: validator-hotkey-mnemonic
+# Mode-0600 file materialized by Ansible and referenced via SCREENER_MNEMONIC_FILE
+# so the signing mnemonic never enters the worker's environment variables.
+screener_mnemonic_file: "{{ screener_secrets_dir }}/screener.mnemonic"
+# Opt-in legacy fallback only: set true to render SCREENER_MNEMONIC directly in
+# screener.env (deprecated; incompatible with child-process env hygiene).
+screener_legacy_mnemonic_env: false
+# Optional per-node federated credential file (SCREENER_NODE_CREDENTIAL_FILE).
+# When set, the worker enrolls and loads its per-node hotkey/tokens from disk
+# instead of the shared mnemonic/token secrets.
+screener_node_credential_file: ""
 # Bearer token shared with the platform's /screener/* endpoints. This is the
 # dedicated, no-funds auth that replaced the validator-permit gate: the platform
 # allowlists screener_hotkey and requires this token on every request. Empty =
