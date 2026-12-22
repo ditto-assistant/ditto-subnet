@@ -487,12 +487,16 @@
         - validator_stack_wandb_legacy_secret != validator_stack_wandb_secret
         - (validator_stack_wandb_key_read.rc | default(1)) != 0
           or (validator_stack_wandb_key_read.stdout | default('') | trim | length == 0)
+          or ('\n' in (validator_stack_wandb_key_read.stdout | default('')))
+          or ('\r' in (validator_stack_wandb_key_read.stdout | default('')))
 
     - name: Select the resolved W&B API key candidate
       ansible.builtin.set_fact:
         validator_stack_wandb_key_raw: >-
           {%- if (validator_stack_wandb_key_read.rc | default(1)) == 0
-                 and (validator_stack_wandb_key_read.stdout | default('') | trim | length > 0) -%}
+                 and (validator_stack_wandb_key_read.stdout | default('') | trim | length > 0)
+                 and ('\n' not in (validator_stack_wandb_key_read.stdout | default('')))
+                 and ('\r' not in (validator_stack_wandb_key_read.stdout | default(''))) -%}
           {{ validator_stack_wandb_key_read.stdout }}
           {%- elif (validator_stack_wandb_legacy_key_read.rc | default(1)) == 0
                    and (validator_stack_wandb_legacy_key_read.stdout | default('') | trim | length > 0) -%}

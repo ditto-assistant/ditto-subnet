@@ -22,7 +22,6 @@ import time
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
@@ -70,12 +69,17 @@ def parse_telemetry_config_from_env() -> TelemetryConfig:
 def _read_api_key_file(path_str: str) -> str | None:
     """Read a trimmed single-line W&B API key from a restricted file.
 
+    Opens the path once, validates metadata via ``os.fstat`` on the opened file
+    descriptor, and performs a bounded read from that same descriptor so a
+    concurrent path swap (e.g., to a device file) cannot bypass validation or
+    exhaust memory.
+
     Returns ``None`` on any missing, unreadable, overly permissive, empty, or
     multiline file, logging only safe metadata (never the file contents).
     """
-    path = Path(path_str)
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
-        st = path.stat()
+        fd = os.open(path_str, open_flags)
     except OSError as e:
         logger.warning(
             "WANDB_API_KEY_FILE=%s could not be read (%s); falling back",
@@ -84,31 +88,41 @@ def _read_api_key_file(path_str: str) -> str | None:
         )
         return None
 
-    if not stat.S_ISREG(st.st_mode):
-        logger.warning(
-            "WANDB_API_KEY_FILE=%s is not a regular file; falling back",
-            path_str,
-        )
-        return None
-
-    if os.name == "posix" and (st.st_mode & (stat.S_IRWXG | stat.S_IRWXO)):
-        logger.warning(
-            "WANDB_API_KEY_FILE=%s has overly permissive mode %04o "
-            "(group/other permissions must be 0); falling back",
-            path_str,
-            stat.S_IMODE(st.st_mode),
-        )
-        return None
-
-    if st.st_size > _MAX_API_KEY_FILE_BYTES:
-        logger.warning(
-            "WANDB_API_KEY_FILE=%s exceeds maximum key file size; falling back",
-            path_str,
-        )
-        return None
-
     try:
-        raw = path.read_bytes().decode("utf-8")
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                logger.warning(
+                    "WANDB_API_KEY_FILE=%s is not a regular file; falling back",
+                    path_str,
+                )
+                return None
+
+            if os.name == "posix" and (st.st_mode & (stat.S_IRWXG | stat.S_IRWXO)):
+                logger.warning(
+                    "WANDB_API_KEY_FILE=%s has overly permissive mode %04o "
+                    "(group/other permissions must be 0); falling back",
+                    path_str,
+                    stat.S_IMODE(st.st_mode),
+                )
+                return None
+
+            if st.st_size > _MAX_API_KEY_FILE_BYTES:
+                logger.warning(
+                    "WANDB_API_KEY_FILE=%s exceeds maximum key file size; falling back",
+                    path_str,
+                )
+                return None
+
+            raw_bytes = fh.read(_MAX_API_KEY_FILE_BYTES + 1)
+            if len(raw_bytes) > _MAX_API_KEY_FILE_BYTES:
+                logger.warning(
+                    "WANDB_API_KEY_FILE=%s exceeds maximum key file size; falling back",
+                    path_str,
+                )
+                return None
+
+            raw = raw_bytes.decode("utf-8")
     except (OSError, UnicodeDecodeError) as e:
         logger.warning(
             "WANDB_API_KEY_FILE=%s could not be read (%s); falling back",
