@@ -17,10 +17,12 @@ from __future__ import annotations
 import logging
 import os
 import re
+import stat
 import time
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +34,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _VALID_MODES = {"online", "offline", "disabled"}
+_MAX_API_KEY_FILE_BYTES = 4096
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,7 @@ class TelemetryConfig:
     project: str
     entity: str | None
     run_name: str | None
+    api_key_file: str | None = None
 
     @property
     def enabled(self) -> bool:
@@ -53,12 +57,104 @@ def parse_telemetry_config_from_env() -> TelemetryConfig:
     mode = os.environ.get("WANDB_MODE", "disabled").strip().lower()
     if mode not in _VALID_MODES:
         mode = "disabled"
+    api_key_file = os.environ.get("WANDB_API_KEY_FILE", "").strip() or None
     return TelemetryConfig(
         mode=mode,
         project=os.environ.get("WANDB_PROJECT", "ditto-sn118"),
         entity=os.environ.get("WANDB_ENTITY") or None,
         run_name=os.environ.get("WANDB_RUN_NAME") or None,
+        api_key_file=api_key_file,
     )
+
+
+def _read_api_key_file(path_str: str) -> str | None:
+    """Read a trimmed single-line W&B API key from a restricted file.
+
+    Returns ``None`` on any missing, unreadable, overly permissive, empty, or
+    multiline file, logging only safe metadata (never the file contents).
+    """
+    path = Path(path_str)
+    try:
+        st = path.stat()
+    except OSError as e:
+        logger.warning(
+            "WANDB_API_KEY_FILE=%s could not be read (%s); falling back",
+            path_str,
+            type(e).__name__,
+        )
+        return None
+
+    if not stat.S_ISREG(st.st_mode):
+        logger.warning(
+            "WANDB_API_KEY_FILE=%s is not a regular file; falling back",
+            path_str,
+        )
+        return None
+
+    if os.name == "posix" and (st.st_mode & (stat.S_IRWXG | stat.S_IRWXO)):
+        logger.warning(
+            "WANDB_API_KEY_FILE=%s has overly permissive mode %04o "
+            "(group/other permissions must be 0); falling back",
+            path_str,
+            stat.S_IMODE(st.st_mode),
+        )
+        return None
+
+    if st.st_size > _MAX_API_KEY_FILE_BYTES:
+        logger.warning(
+            "WANDB_API_KEY_FILE=%s exceeds maximum key file size; falling back",
+            path_str,
+        )
+        return None
+
+    try:
+        raw = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        logger.warning(
+            "WANDB_API_KEY_FILE=%s could not be read (%s); falling back",
+            path_str,
+            type(e).__name__,
+        )
+        return None
+
+    single_line = raw.removesuffix("\n")
+    if "\r" in single_line or "\n" in single_line:
+        logger.warning(
+            "WANDB_API_KEY_FILE=%s must contain a single-line key; falling back",
+            path_str,
+        )
+        return None
+
+    key = single_line.strip()
+    if not key:
+        logger.warning(
+            "WANDB_API_KEY_FILE=%s is empty; falling back",
+            path_str,
+        )
+        return None
+    return key
+
+
+def _resolve_online_api_key(config: TelemetryConfig) -> str | None:
+    """Resolve the W&B API key for ``online`` mode.
+
+    Prefers ``WANDB_API_KEY_FILE`` when configured and valid, falling back to
+    ``WANDB_API_KEY`` in the environment for rolling coexistence. Never logs
+    key material.
+    """
+    if config.api_key_file:
+        file_key = _read_api_key_file(config.api_key_file)
+        if file_key is not None:
+            return file_key
+
+    raw_env_key = os.environ.get("WANDB_API_KEY", "")
+    if "\r" in raw_env_key or "\n" in raw_env_key:
+        logger.warning("WANDB_API_KEY must be a single-line key; ignoring env value")
+        return None
+    env_key = raw_env_key.strip()
+    if env_key:
+        return env_key
+    return None
 
 
 @dataclass(frozen=True)
@@ -232,6 +328,16 @@ class ValidatorTelemetry:
             self._init_run()
 
     def _init_run(self) -> None:
+        api_key: str | None = None
+        if self._config.mode == "online":
+            api_key = _resolve_online_api_key(self._config)
+            if api_key is None:
+                logger.warning(
+                    "WANDB_MODE=online but no valid W&B API key was configured via "
+                    "WANDB_API_KEY_FILE or WANDB_API_KEY; telemetry disabled"
+                )
+                return
+
         try:
             import wandb  # lazy: only needed when enabled
         except ImportError:
@@ -241,6 +347,22 @@ class ValidatorTelemetry:
                 self._config.mode,
             )
             return
+
+        if self._config.mode == "online" and api_key is not None:
+            try:
+                logged_in = wandb.login(key=api_key, relogin=True)
+            except Exception as e:  # noqa: BLE001 - never let telemetry kill the loop
+                logger.warning(
+                    "wandb login failed (%s); telemetry disabled",
+                    type(e).__name__,
+                )
+                self._run = None
+                return
+            if logged_in is False:
+                logger.warning("wandb login returned False; telemetry disabled")
+                self._run = None
+                return
+
         try:
             self._run = wandb.init(
                 project=self._config.project,
@@ -260,7 +382,9 @@ class ValidatorTelemetry:
                 self._config.mode,
             )
         except Exception as e:  # noqa: BLE001 - never let telemetry kill the loop
-            logger.warning("wandb init failed; telemetry disabled: %s", e)
+            logger.warning(
+                "wandb init failed (%s); telemetry disabled", type(e).__name__
+            )
             self._run = None
 
     @property

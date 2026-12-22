@@ -980,3 +980,28 @@ def test_validator_compose_ships_default_seccomp_and_apparmor_auto() -> None:
         "pivot_root",
     ):
         assert forbidden not in allowed, forbidden
+
+
+def test_wandb_key_secret_file_is_scoped_to_validator_only() -> None:
+    compose = yaml.safe_load(COMPOSE_PATH.read_text())
+    secret_name = "validator-wandb-key"
+    assert _compose_default(compose["secrets"][secret_name]["file"]) == "/dev/null"
+    for name, service in compose["services"].items():
+        mounted = [
+            item for item in service.get("secrets", []) if item["source"] == secret_name
+        ]
+        if name == "ditto-subnet":
+            assert mounted == [
+                {
+                    "source": secret_name,
+                    "target": "validator-wandb-key",
+                    "mode": 0o400,
+                }
+            ]
+            assert _compose_default(service["environment"]["WANDB_API_KEY_FILE"]) == ""
+            assert _compose_default(service["environment"]["WANDB_MODE"]) == "disabled"
+        else:
+            assert not mounted
+            assert not any(
+                key.startswith("WANDB_") for key in service.get("environment", {})
+            )

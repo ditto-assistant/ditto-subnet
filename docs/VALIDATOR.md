@@ -592,10 +592,33 @@ identical weights across asynchronous validator upgrades.
 
 W&B telemetry is optional and defaults to `WANDB_MODE=disabled`. Enable it only
 after obtaining a dedicated, independently revocable write credential for this
-validator. Set that validator's `WANDB_API_KEY` locally and switch
-`WANDB_MODE=online`; never commit the key or reuse a team-wide key. Operators
-must revoke or rotate the dedicated credential when a validator leaves the
-fleet. Scoring does not depend on W&B telemetry.
+validator (for example, a dedicated W&B service account or per-validator API
+key scoped to the target project). Never commit the key or reuse a team-wide
+key across validators.
+
+Preferred credential delivery uses a mode-`0600` host file mounted read-only
+into the validator container so key material stays out of process environments:
+
+1. Write the single-line W&B key to a host-local file owned by the validator
+   user with mode `0600` (group and world permissions must be `0`).
+2. In `.env`, set:
+   - `WANDB_MODE=online`
+   - `WANDB_API_KEY_HOST_PATH=/path/to/wandb-api-key`
+   - `WANDB_API_KEY_FILE=/run/secrets/validator-wandb-key`
+   - Leave `WANDB_API_KEY=` empty.
+3. For standalone (non-Compose) processes, point `WANDB_API_KEY_FILE` directly
+   at the mode-`0600` key file. `WANDB_API_KEY` remains supported as a rolling
+   fallback when `WANDB_API_KEY_FILE` is unset.
+
+The validator refuses overly permissive, empty, or multiline key files and
+fails open (keeping telemetry disabled with a warning, without logging key
+material). Scoring and weight setting never depend on W&B telemetry.
+
+To rotate a validator's key, issue a new per-validator key in W&B, update that
+validator's host file (or Secret Manager container) and restart the validator,
+then revoke the superseded key in W&B. When a validator leaves the fleet,
+revoke its dedicated W&B credential immediately and remove or disable its
+Secret Manager version without affecting other validators.
 
 The validator also sends a signed public heartbeat with its version, source
 digest, phase, and coarse health; the platform uses it to route compatible

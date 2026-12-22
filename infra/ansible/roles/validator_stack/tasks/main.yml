@@ -443,28 +443,101 @@
     validator_stack_broker_token: "{{ validator_stack_runtime_tokens.results[1].content | b64decode | trim }}"
   no_log: true
 
-- name: Read the W&B API key from Secret Manager
-  ansible.builtin.command:
-    argv:
-      - gcloud
-      - secrets
-      - versions
-      - access
-      - latest
-      - "--secret={{ validator_stack_wandb_secret }}"
-      - "--project={{ validator_stack_project }}"
-  register: validator_stack_wandb_key_read
-  changed_when: false
+- name: Initialize W&B telemetry key state (fail-open default)
+  ansible.builtin.set_fact:
+    validator_stack_wandb_api_key_resolved: ""
+    validator_stack_wandb_key_available: false
   no_log: true
 
-- name: Require a non-empty single-line W&B API key
-  ansible.builtin.assert:
-    that:
-      - validator_stack_wandb_key_read.stdout | trim | length > 0
-      - "'\\n' not in validator_stack_wandb_key_read.stdout"
-      - "'\\r' not in validator_stack_wandb_key_read.stdout"
-    fail_msg: The validator-wandb-key Secret Manager version is empty or malformed
+- name: Resolve the per-validator W&B API key (optional, fail-open)
+  when: validator_stack_wandb_enabled | bool
+  block:
+    - name: Read the dedicated per-validator W&B API key from Secret Manager
+      ansible.builtin.command:
+        argv:
+          - gcloud
+          - secrets
+          - versions
+          - access
+          - latest
+          - "--secret={{ validator_stack_wandb_secret }}"
+          - "--project={{ validator_stack_project }}"
+      register: validator_stack_wandb_key_read
+      changed_when: false
+      failed_when: false
+      no_log: true
+      when: validator_stack_wandb_secret | length > 0
+
+    - name: Fall back to legacy shared W&B secret during rolling migration
+      ansible.builtin.command:
+        argv:
+          - gcloud
+          - secrets
+          - versions
+          - access
+          - latest
+          - "--secret={{ validator_stack_wandb_legacy_secret }}"
+          - "--project={{ validator_stack_project }}"
+      register: validator_stack_wandb_legacy_key_read
+      changed_when: false
+      failed_when: false
+      no_log: true
+      when:
+        - validator_stack_wandb_legacy_secret | default('') | length > 0
+        - validator_stack_wandb_legacy_secret != validator_stack_wandb_secret
+        - (validator_stack_wandb_key_read.rc | default(1)) != 0
+          or (validator_stack_wandb_key_read.stdout | default('') | trim | length == 0)
+
+    - name: Select the resolved W&B API key candidate
+      ansible.builtin.set_fact:
+        validator_stack_wandb_key_raw: >-
+          {%- if (validator_stack_wandb_key_read.rc | default(1)) == 0
+                 and (validator_stack_wandb_key_read.stdout | default('') | trim | length > 0) -%}
+          {{ validator_stack_wandb_key_read.stdout }}
+          {%- elif (validator_stack_wandb_legacy_key_read.rc | default(1)) == 0
+                   and (validator_stack_wandb_legacy_key_read.stdout | default('') | trim | length > 0) -%}
+          {{ validator_stack_wandb_legacy_key_read.stdout }}
+          {%- else -%}
+          {%- endif -%}
+      no_log: true
+
+    - name: Accept only a non-empty single-line W&B API key
+      ansible.builtin.set_fact:
+        validator_stack_wandb_api_key_resolved: "{{ validator_stack_wandb_key_raw | trim }}"
+        validator_stack_wandb_key_available: true
+      when:
+        - validator_stack_wandb_key_raw | trim | length > 0
+        - "'\\n' not in validator_stack_wandb_key_raw"
+        - "'\\r' not in validator_stack_wandb_key_raw"
+      no_log: true
+
+    - name: Warn when W&B telemetry is enabled but no valid key version is available
+      ansible.builtin.debug:
+        msg: >-
+          No valid single-line W&B API key found in {{ validator_stack_wandb_secret }}
+          {%- if validator_stack_wandb_legacy_secret | default('') | length > 0 %}
+          (or fallback {{ validator_stack_wandb_legacy_secret }})
+          {%- endif %};
+          rendering WANDB_MODE=disabled so scoring remains unaffected.
+      when: not (validator_stack_wandb_key_available | bool)
+
+- name: Persist the per-validator W&B API key to a restricted host file
+  ansible.builtin.copy:
+    content: "{{ validator_stack_wandb_api_key_resolved }}\n"
+    dest: "{{ validator_stack_wandb_key_file }}"
+    owner: "{{ validator_stack_user }}"
+    group: "{{ validator_stack_group }}"
+    mode: "0600"
   no_log: true
+  when:
+    - validator_stack_wandb_enabled | bool
+    - validator_stack_wandb_key_available | bool
+
+- name: Remove any stale host W&B API key file when telemetry is disabled or unavailable
+  ansible.builtin.file:
+    path: "{{ validator_stack_wandb_key_file }}"
+    state: absent
+  when: not ((validator_stack_wandb_enabled | bool) and (validator_stack_wandb_key_available | bool))
 
 - name: Require a supported chain provider auth mode
   ansible.builtin.assert:
@@ -525,7 +598,7 @@
     group: "{{ validator_stack_group }}"
     mode: "0600"
   vars:
-    validator_stack_wandb_api_key: "{{ validator_stack_wandb_key_read.stdout | trim }}"
+    validator_stack_wandb_active: "{{ (validator_stack_wandb_enabled | bool) and (validator_stack_wandb_key_available | bool) }}"
   no_log: true
 
 - name: Validate the source Compose configuration without starting services

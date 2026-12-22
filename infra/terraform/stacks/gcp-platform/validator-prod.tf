@@ -160,11 +160,32 @@ resource "google_secret_manager_secret_iam_member" "validator_prod_hotkey_access
   member    = "serviceAccount:${google_service_account.validator_prod[0].email}"
 }
 
-# The production validator publishes aggregate telemetry to W&B. Grant only
-# payload access on the existing validator-wandb-key secret; its value and
-# versions remain outside Terraform state.
-resource "google_secret_manager_secret_iam_member" "validator_prod_wandb_access" {
+# Dedicated per-validator W&B API key container for production telemetry.
+# Accessible exclusively by google_service_account.validator_prod; Terraform
+# owns only metadata and IAM, never secret versions or values.
+resource "google_secret_manager_secret" "validator_prod_wandb_key" {
   count     = local.validator_prod_count
+  project   = var.project
+  secret_id = "validator-prod-wandb-key"
+
+  replication {
+    auto {}
+  }
+}
+
+resource "google_secret_manager_secret_iam_member" "validator_prod_wandb_dedicated_access" {
+  count     = local.validator_prod_count
+  project   = var.project
+  secret_id = google_secret_manager_secret.validator_prod_wandb_key[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.validator_prod[0].email}"
+}
+
+# Legacy shared W&B API key access retained only during rolling cutover to
+# validator-prod-wandb-key. Flip validator_wandb_legacy_shared_access_enabled
+# to false once the dedicated secret is populated and converged.
+resource "google_secret_manager_secret_iam_member" "validator_prod_wandb_access" {
+  count     = var.enable_validator_prod && var.validator_wandb_legacy_shared_access_enabled ? 1 : 0
   project   = var.project
   secret_id = google_secret_manager_secret.validator_wandb_key[0].secret_id
   role      = "roles/secretmanager.secretAccessor"
@@ -264,4 +285,9 @@ output "validator_prod_vm_internal_ip" {
 output "validator_prod_hotkey_secret_id" {
   description = "Secret Manager container for the production hotkey mnemonic. The value is never managed by Terraform."
   value       = var.enable_validator_prod ? google_secret_manager_secret.validator_prod_hotkey_mnemonic[0].secret_id : ""
+}
+
+output "validator_prod_wandb_secret_id" {
+  description = "Dedicated Secret Manager container for the production validator W&B API key. The value is never managed by Terraform."
+  value       = var.enable_validator_prod ? google_secret_manager_secret.validator_prod_wandb_key[0].secret_id : ""
 }

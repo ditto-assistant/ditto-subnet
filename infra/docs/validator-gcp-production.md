@@ -27,8 +27,11 @@ plan. It must create, not replace:
 - its dedicated `10.31.0.0/24` subnet and an egress deny to the Platform subnet;
 - `ditto-validator-prod@ditto-app-dev.iam.gserviceaccount.com`;
 - the empty `validator-prod-hotkey-mnemonic` secret;
-- secret-scoped read access for the validator runtime identity on the existing
-  `validator-wandb-key` secret, without managing its value or versions;
+- the empty dedicated `validator-prod-wandb-key` secret with secret-scoped read
+  access granted exclusively to `ditto-validator-prod`, without managing its
+  value or versions (plus temporary rolling access to the legacy shared
+  `validator-wandb-key` while `validator_wandb_legacy_shared_access_enabled` is
+  `true`);
 - the inert firewall/custom-role definition for a disposable hotkey generator,
   with no generator VM, disk, service account, or IAM binding while its phase
   remains `absent`;
@@ -151,10 +154,17 @@ ansible-playbook -i infra/ansible/inventory/gcp.yml \
 The play installs Docker and checksum-pinned Cosign, checks out exactly that
 SHA, materializes an unencrypted hotkey wallet, verifies that its public address
 equals `NEW_HOTKEY`, generates host-local Pylon/control tokens, and validates
-Compose. It also reads the latest enabled `validator-wandb-key` version under
-`no_log` and writes only `WANDB_MODE=online` plus `WANDB_API_KEY` to the
-mode-0600 validator environment; project, entity, and run naming retain their
-documented defaults. It does not start a validator.
+Compose. When `validator_stack_wandb_enabled` is `true`, it reads the latest
+enabled version of `validator-prod-wandb-key` under `no_log` (falling back to
+`validator-wandb-key` only while `validator_stack_wandb_legacy_secret` is
+non-empty during rolling cutover), writes the single-line key to the mode-0600
+host file `/opt/ditto/validator-hotkey/wandb-api-key`, and renders
+`WANDB_MODE=online`, `WANDB_API_KEY_HOST_PATH`, and
+`WANDB_API_KEY_FILE=/run/secrets/validator-wandb-key` into the mode-0600
+validator environment (leaving `WANDB_API_KEY=` empty). If no valid secret
+version is available, the play warns and renders `WANDB_MODE=disabled` so
+scoring and converges remain fail-open. Project, entity, and run naming retain
+their documented defaults. It does not start a validator.
 
 Disable the Secret Manager version, then run the same play again. The second
 converge must succeed from the existing wallet without accessing the disabled
@@ -325,3 +335,64 @@ It must target another newly generated clean hotkey—never the compromised old
 hotkey. Verify its live availability, scope, and recycle amount before treating
 it as a rollback. Never destroy the Secret Manager version or the old host
 until the GCP canary and an operator-agreed observation window are complete.
+
+## 8. Per-validator W&B telemetry cutover, rotation, and offboarding
+
+Each managed GCP validator receives its own Secret Manager container so a
+single compromised host cannot abuse or revoke another validator's telemetry
+credential:
+
+- Production (`ditto-validator-prod`): `validator-prod-wandb-key`, readable
+  only by `ditto-validator-prod@ditto-app-dev.iam.gserviceaccount.com`.
+- Dev/reference (`ditto-validator-dev`): `validator-dev-wandb-key`, readable
+  only by `ditto-validator@ditto-app-dev.iam.gserviceaccount.com`.
+
+Terraform owns only the secret containers and IAM bindings — never secret
+values or versions. Telemetry remains optional and fail-open: missing, empty,
+or revoked keys disable telemetry with a warning without affecting scoring.
+
+### Cutover from the legacy shared `validator-wandb-key`
+
+1. Apply the reviewed `gcp-platform` Terraform plan so
+   `validator-prod-wandb-key` and `validator-dev-wandb-key` exist alongside
+   their per-validator IAM bindings. Existing deployments stay green because
+   `validator_wandb_legacy_shared_access_enabled` defaults to `true`.
+2. Provision dedicated, independently revocable W&B credentials (one per
+   validator, scoped to the public telemetry project) and populate each Secret
+   Manager container out of band without echoing the key to logs or files:
+
+   ```sh
+   printf '%s' "$PROD_WANDB_KEY" | gcloud secrets versions add validator-prod-wandb-key \
+     --project ditto-app-dev --data-file=-
+   printf '%s' "$DEV_WANDB_KEY" | gcloud secrets versions add validator-dev-wandb-key \
+     --project ditto-app-dev --data-file=-
+   ```
+
+3. Converge `ditto-validator-prod` with `gcp-validator-prod.yml` (and
+   `ditto-validator-dev` if active), restart/reconcile the validator container
+   so it reads `/run/secrets/validator-wandb-key` via `WANDB_API_KEY_FILE`, and
+   verify fresh telemetry sweeps appear in W&B.
+4. Once both validators run on their dedicated secrets, set
+   `validator_stack_wandb_legacy_secret: ""` in
+   `infra/ansible/host_vars/ditto-validator-prod.yml` and
+   `validator_wandb_legacy_secret: ""` in
+   `infra/ansible/host_vars/ditto-validator-dev.yml`, and set
+   `validator_wandb_legacy_shared_access_enabled = false` in
+   `infra/terraform/stacks/gcp-platform/prod.auto.tfvars` and apply the
+   reviewed Terraform plan to remove shared IAM bindings on
+   `validator-wandb-key`.
+5. Revoke the old shared key in W&B and disable all versions of
+   `validator-wandb-key` in Secret Manager.
+
+### Routine rotation and offboarding
+
+- **Rotate one validator's key**: create a new W&B key for that validator, add
+  a new version to its dedicated Secret Manager container (`gcloud secrets
+  versions add validator-prod-wandb-key --project ditto-app-dev --data-file=-`),
+  re-converge and reconcile the validator so the mode-0600 host file updates,
+  confirm new W&B sweeps arrive, then disable the prior Secret Manager version
+  and revoke the old key in W&B.
+- **Offboard a validator**: revoke that validator's dedicated key in W&B,
+  disable all versions of its Secret Manager container, and remove or disable
+  its host key file (or converge with `validator_stack_wandb_enabled: false` /
+  `validator_wandb_enabled: false`). Other validators remain unaffected.

@@ -451,6 +451,7 @@ services:
       WANDB_ENTITY: ${WANDB_ENTITY:-}
       WANDB_RUN_NAME: ${WANDB_RUN_NAME:-}
       WANDB_API_KEY: ${WANDB_API_KEY:-}
+      WANDB_API_KEY_FILE: ${WANDB_API_KEY_FILE:-}
       WANDB_DIR: /tmp/wandb
       WANDB_DATA_DIR: /tmp/wandb-data
       WANDB_CACHE_DIR: /tmp/wandb-cache
@@ -478,6 +479,9 @@ services:
       - source: treasury-emission-approval
         target: treasury-emission-approval.json
         mode: 0444
+      - source: validator-wandb-key
+        target: validator-wandb-key
+        mode: 0400
       - source: coding-executor-validator-ca
         target: coding-executor-validator-ca.pem
         mode: 0400
@@ -514,6 +518,12 @@ secrets:
   # install only the public emission_approval object, never custody packets.
   treasury-emission-approval:
     file: ${DITTO_TREASURY_APPROVAL_HOST_PATH:-/dev/null}
+  # Optional dedicated per-validator W&B API key file (mode 0600 on host,
+  # mounted read-only mode 0400 at /run/secrets/validator-wandb-key). Set
+  # WANDB_API_KEY_HOST_PATH and WANDB_API_KEY_FILE=/run/secrets/validator-wandb-key
+  # to keep key material out of process environment variables.
+  validator-wandb-key:
+    file: ${WANDB_API_KEY_HOST_PATH:-/dev/null}
   coding-executor-validator-ca:
     file: ${VALIDATOR_CODING_EXECUTOR_CA_HOST_PATH:-/dev/null}
   coding-executor-validator-client-cert:

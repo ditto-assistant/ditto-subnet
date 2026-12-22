@@ -14,13 +14,20 @@ validator_stack_hotkey_file: "{{ validator_stack_wallets_dir }}/{{ validator_sta
 validator_stack_materializer: "{{ validator_stack_wallet_root }}/materialize_wallet.py"
 validator_stack_pylon_token_file: "{{ validator_stack_wallet_root }}/pylon-token"
 validator_stack_broker_token_file: "{{ validator_stack_wallet_root }}/broker-control-token"
+validator_stack_wandb_key_file: "{{ validator_stack_wallet_root }}/wandb-api-key"
 
 validator_stack_repo: https://github.com/ditto-assistant/ditto-subnet.git
 validator_stack_revision: ""
 validator_stack_hotkey: ""
 validator_stack_hotkey_secret: validator-prod-hotkey-mnemonic
 validator_stack_hotkey_secret_version: ""
-validator_stack_wandb_secret: validator-wandb-key
+# Optional public W&B telemetry. Keep telemetry fail-open so a missing or
+# revoked per-validator key never blocks scoring or host converges.
+validator_stack_wandb_enabled: true
+validator_stack_wandb_secret: validator-prod-wandb-key
+# Rolling-migration fallback used only when the dedicated per-validator secret
+# has no enabled version yet. Set empty ("") once cutover is complete.
+validator_stack_wandb_legacy_secret: validator-wandb-key
 validator_stack_benchmark_capacity: 8
 validator_stack_longmem_capacity: 4
 
