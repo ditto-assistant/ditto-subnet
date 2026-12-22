@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from ipaddress import IPv4Network, IPv6Network
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -22,6 +24,15 @@ from ditto.api_models.inference_concurrency_settings import (
     MAX_CHAT_REQUEST_BUDGET,
     MAX_CHAT_TOKEN_BUDGET,
     MAX_EMBEDDING_GLOBAL_CONCURRENCY,
+)
+from ditto.api_server.admin_auth import (
+    DEFAULT_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS,
+    AdminOperatorToken,
+    check_admin_auth_config,
+    parse_admin_allowed_cidrs_from_env,
+    parse_admin_operator_tokens_from_env,
+    parse_admin_signed_token_max_ttl_from_env,
+    parse_admin_signing_keys_from_env,
 )
 from ditto.api_server.ath_review_queue_slo_config import (
     AthReviewQueueSloConfig,
@@ -507,7 +518,27 @@ class ApiServerConfig:
     """Dark-launchable, platform-owned ticket inference proxy."""
 
     admin_api_token: str | None = None
-    """Bearer token for private Backroom/operator administration endpoints."""
+    """Legacy shared bearer token for private Backroom/operator admin endpoints."""
+
+    admin_legacy_bearer_enabled: bool = True
+    """Accept ``admin_api_token`` during rolling rollout; set false to retire it."""
+
+    admin_signing_keys: Mapping[str, str] = field(default_factory=dict)
+    """Active HMAC-SHA256 signing keys (``kid -> secret``) for short-lived
+    actor-bound ``ditto-admin-v1`` tokens (``DITTO_ADMIN_SIGNING_KEYS`` /
+    ``DITTO_ADMIN_SIGNING_KEY``)."""
+
+    admin_signed_token_max_ttl_seconds: int = DEFAULT_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS
+    """Maximum lifetime ``(exp - iat)`` accepted for signed admin tokens
+    (``DITTO_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS``)."""
+
+    admin_operator_tokens: tuple[AdminOperatorToken, ...] = ()
+    """Per-operator named bearer credentials with optional expiry
+    (``DITTO_ADMIN_OPERATOR_TOKENS``)."""
+
+    admin_allowed_cidrs: tuple[IPv4Network | IPv6Network, ...] = ()
+    """Optional IPv4/IPv6 CIDR allowlist enforced on ``/admin/*`` before token
+    validation (``DITTO_ADMIN_ALLOWED_CIDRS``)."""
 
     cathedral_eval_worker_token: str | None = None
     """Bearer token the Cathedral eval worker presents to lease, submit results
@@ -1100,6 +1131,14 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         ),
         inference_proxy=inference_proxy,
         admin_api_token=os.environ.get("DITTO_ADMIN_API_TOKEN") or None,
+        admin_legacy_bearer_enabled=(
+            os.environ.get("DITTO_ADMIN_LEGACY_BEARER_ENABLED", "true").strip().lower()
+            in _TRUTHY
+        ),
+        admin_signing_keys=parse_admin_signing_keys_from_env(),
+        admin_signed_token_max_ttl_seconds=parse_admin_signed_token_max_ttl_from_env(),
+        admin_operator_tokens=parse_admin_operator_tokens_from_env(),
+        admin_allowed_cidrs=parse_admin_allowed_cidrs_from_env(),
         generator_scorer_token=os.environ.get("DITTO_GENERATOR_SCORER_TOKEN") or None,
         cathedral_eval_worker_token=(
             os.environ.get("DITTO_CATHEDRAL_EVAL_WORKER_TOKEN") or None
@@ -1387,10 +1426,7 @@ def check_config(config: ApiServerConfig) -> None:
         raise ApiServerConfigError(
             "SCREENER_CONTROLLER_LEASE_SECONDS must be between 60 and 900"
         )
-    if config.admin_api_token is not None and len(config.admin_api_token) < 32:
-        raise ApiServerConfigError(
-            "DITTO_ADMIN_API_TOKEN must be at least 32 characters"
-        )
+    check_admin_auth_config(config)
     if (
         config.cathedral_eval_worker_token is not None
         and len(config.cathedral_eval_worker_token) < 32

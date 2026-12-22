@@ -20,6 +20,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 
 import ditto
+from ditto.api_server.admin_auth import is_valid_admin_authorization
 from ditto.api_server.bounty_claims import SimulatedBountyFeeVerifier
 from ditto.api_server.bounty_deadlines import BountyDeadlineSweeper
 from ditto.api_server.bounty_settlement import SimulatedTransferExecutor
@@ -933,6 +934,9 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
                 lane="control_plane",
             ),
             admin_token=config.admin_api_token,
+            admin_authorizer=lambda header: is_valid_admin_authorization(
+                header, app.state.config
+            ),
         )
     # Opt-in per-client-IP limit on the unauthenticated expensive routes. Inside
     # the public cache so cache hits never spend a client's budget; absent

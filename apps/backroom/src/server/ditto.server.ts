@@ -170,6 +170,117 @@ function connectionError(path: string, error: unknown) {
     : new PlatformAdminError('transport', `The platform API connection failed during ${path}: ${detail}`)
 }
 
+export const ADMIN_TOKEN_PREFIX = 'ditto-admin-v1'
+export const MIN_ADMIN_SIGNING_KEY_LENGTH = 32
+export const DEFAULT_SIGNED_ADMIN_TOKEN_TTL_SECONDS = 60
+export const DEFAULT_ADMIN_SERVICE_ACTOR = 'backroom-service'
+
+const ADMIN_KEY_ID_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/
+const ADMIN_ACTOR_PATTERN = /^[\x20-\x7e]{1,120}$/
+
+function toBase64Url(bytes: Uint8Array): string {
+  let binary = ''
+  for (let index = 0; index < bytes.length; index += 1) {
+    binary += String.fromCharCode(bytes[index]!)
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+}
+
+export function hasPlatformAdminAuth(): boolean {
+  return (
+    (process.env.DITTO_ADMIN_SIGNING_KEY?.length ?? 0) >= MIN_ADMIN_SIGNING_KEY_LENGTH ||
+    Boolean(process.env.DITTO_ADMIN_API_TOKEN ?? process.env.DITTO_PLATFORM_ADMIN_TOKEN)
+  )
+}
+
+export async function mintSignedAdminToken(options: {
+  secret: string
+  keyId?: string
+  actor: string
+  ttlSeconds?: number
+  nowSeconds?: number
+  jti?: string
+}): Promise<string> {
+  const { secret } = options
+  if (!secret || secret.length < MIN_ADMIN_SIGNING_KEY_LENGTH) {
+    throw new Error(
+      `DITTO_ADMIN_SIGNING_KEY must be at least ${MIN_ADMIN_SIGNING_KEY_LENGTH} characters`,
+    )
+  }
+  const keyId = (options.keyId ?? 'primary').trim() || 'primary'
+  if (!ADMIN_KEY_ID_PATTERN.test(keyId)) {
+    throw new Error('DITTO_ADMIN_SIGNING_KEY_ID must be 1..64 identifier characters')
+  }
+  const actor = options.actor.trim()
+  if (!ADMIN_ACTOR_PATTERN.test(actor)) {
+    throw new Error('Admin actor must be 1..120 printable ASCII characters')
+  }
+  const ttlSeconds = options.ttlSeconds ?? DEFAULT_SIGNED_ADMIN_TOKEN_TTL_SECONDS
+  if (!Number.isInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > 3600) {
+    throw new Error('Signed admin token TTL must be an integer between 1 and 3600 seconds')
+  }
+  const iat = options.nowSeconds ?? Math.floor(Date.now() / 1000)
+  if (!Number.isInteger(iat) || iat < 0) {
+    throw new Error('Signed admin token timestamp must be a non-negative integer')
+  }
+  const exp = iat + ttlSeconds
+  const jti = options.jti ?? crypto.randomUUID()
+
+  const encoder = new TextEncoder()
+  const payload = {
+    v: 1,
+    kid: keyId,
+    sub: actor,
+    iat,
+    exp,
+    jti,
+  }
+  const payloadB64 = toBase64Url(encoder.encode(JSON.stringify(payload)))
+  const signingInput = `${ADMIN_TOKEN_PREFIX}.${payloadB64}`
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  )
+  const signature = await crypto.subtle.sign('HMAC', key, encoder.encode(signingInput))
+  return `${signingInput}.${toBase64Url(new Uint8Array(signature))}`
+}
+
+function resolveLegacyAdminCredentials(
+  actor: string | undefined,
+  notConfiguredMessage: string,
+): { bearer: string; actorHeader: string | undefined } {
+  const legacyToken =
+    process.env.DITTO_ADMIN_API_TOKEN ??
+    process.env.DITTO_PLATFORM_ADMIN_TOKEN
+  if (!legacyToken) {
+    throw new Error(notConfiguredMessage)
+  }
+  return { bearer: legacyToken, actorHeader: actor }
+}
+
+async function resolveSignedAdminCredentials(
+  signingKey: string,
+  actor: string | undefined,
+): Promise<{ bearer: string; actorHeader: string }> {
+  if (signingKey.length < MIN_ADMIN_SIGNING_KEY_LENGTH) {
+    throw new Error(
+      `DITTO_ADMIN_SIGNING_KEY must be at least ${MIN_ADMIN_SIGNING_KEY_LENGTH} characters`,
+    )
+  }
+  const subActor = actor?.trim() || DEFAULT_ADMIN_SERVICE_ACTOR
+  const keyId = process.env.DITTO_ADMIN_SIGNING_KEY_ID?.trim() || 'primary'
+  const bearer = await mintSignedAdminToken({
+    secret: signingKey,
+    keyId,
+    actor: subActor,
+    ttlSeconds: DEFAULT_SIGNED_ADMIN_TOKEN_TTL_SECONDS,
+  })
+  return { bearer, actorHeader: subActor }
+}
+
 export function operatorProofConfigured(): boolean {
   return (process.env.BACKROOM_PLATFORM_OPERATOR_PROOF_SECRET?.length ?? 0) >= 32
 }
@@ -195,15 +306,15 @@ export async function platformAdminRequest(
   const baseUrl = (
     process.env.DITTO_PLATFORM_API_BASE_URL ?? 'https://platform-api.heyditto.ai'
   ).replace(/\/$/, '')
-  const token =
-    process.env.DITTO_ADMIN_API_TOKEN ??
-    process.env.DITTO_PLATFORM_ADMIN_TOKEN
-  if (!token) {
-    throw new Error('Screening quarantine administration is not configured in Backroom')
-  }
-
   const method = options.method ?? 'GET'
   const actor = options.operatorProof ? options.actor?.trim().toLowerCase() : options.actor
+  const signingKey = process.env.DITTO_ADMIN_SIGNING_KEY
+  const { bearer, actorHeader } = signingKey
+    ? await resolveSignedAdminCredentials(signingKey, actor)
+    : resolveLegacyAdminCredentials(
+        actor,
+        'Screening quarantine administration is not configured in Backroom',
+      )
   const body = options.body === undefined ? undefined : JSON.stringify(options.body)
   let operatorProof: string | undefined
   if (options.operatorProof) {
@@ -234,8 +345,8 @@ export async function platformAdminRequest(
   const url = new URL(`${baseUrl}${path}`).href
   const headers = {
     Accept: 'application/json',
-    Authorization: `Bearer ${token}`,
-    ...(actor ? { 'X-Admin-Actor': actor } : {}),
+    Authorization: `Bearer ${bearer}`,
+    ...(actorHeader ? { 'X-Admin-Actor': actorHeader } : {}),
     ...(operatorProof ? { 'X-Backroom-Operator-Proof': operatorProof } : {}),
     ...(options.body === undefined ? {} : { 'Content-Type': 'application/json' }),
   }
@@ -341,18 +452,19 @@ export async function platformAdminBinaryRequest(
   const baseUrl = (
     process.env.DITTO_PLATFORM_API_BASE_URL ?? 'https://platform-api.heyditto.ai'
   ).replace(/\/$/, '')
-  const token =
-    process.env.DITTO_ADMIN_API_TOKEN ??
-    process.env.DITTO_PLATFORM_ADMIN_TOKEN
-  if (!token) {
-    throw new Error('Platform administration is not configured in Backroom')
-  }
+  const signingKey = process.env.DITTO_ADMIN_SIGNING_KEY
+  const { bearer, actorHeader } = signingKey
+    ? await resolveSignedAdminCredentials(signingKey, options.actor)
+    : resolveLegacyAdminCredentials(
+        options.actor,
+        'Platform administration is not configured in Backroom',
+      )
   const response = await fetch(`${baseUrl}${path}`, {
     method: 'GET',
     headers: {
       Accept: 'application/octet-stream',
-      Authorization: `Bearer ${token}`,
-      ...(options.actor ? { 'X-Admin-Actor': options.actor } : {}),
+      Authorization: `Bearer ${bearer}`,
+      ...(actorHeader ? { 'X-Admin-Actor': actorHeader } : {}),
     },
     signal: AbortSignal.timeout(options.timeoutMs ?? 20_000),
   })

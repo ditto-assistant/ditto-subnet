@@ -123,6 +123,10 @@ from ditto.api_server.admin_artifact_download import (
     cut_chunk,
     verify_archive,
 )
+from ditto.api_server.admin_auth import (
+    admin_internal_signing_secret,
+    authenticate_admin_request,
+)
 from ditto.api_server.artifact_audit import client_ip, request_detail
 from ditto.api_server.benchmark_rollout import (
     PendingQualification,
@@ -320,14 +324,7 @@ async def require_admin(
 ) -> None:
     from ditto.api_server.admin_activity import begin_admin_activity
 
-    expected = request.app.state.config.admin_api_token
-    if expected is None:
-        raise HTTPException(status_code=503, detail="admin API is not configured")
-    prefix = "Bearer "
-    if authorization is None or not authorization.startswith(prefix):
-        raise HTTPException(status_code=401, detail="missing admin bearer token")
-    if not secrets.compare_digest(authorization[len(prefix) :], expected):
-        raise HTTPException(status_code=401, detail="invalid admin bearer token")
+    authenticate_admin_request(request, authorization)
     await begin_admin_activity(request)
 
 
@@ -1410,8 +1407,7 @@ async def preview_quarantine_batch(
         for decision in payload.decisions
     ]
     issued_at = int(datetime.now(UTC).timestamp())
-    secret = request.app.state.config.admin_api_token
-    assert secret is not None
+    secret = admin_internal_signing_secret(request.app.state.config)
     return AdminQuarantineBatchPreviewResponse(
         preview_token=_sign_batch_preview(
             secret,
@@ -1529,8 +1525,7 @@ async def execute_quarantine_batch(
         raise HTTPException(
             status_code=422, detail="quarantine decisions must be unique"
         )
-    secret = request.app.state.config.admin_api_token
-    assert secret is not None
+    secret = admin_internal_signing_secret(request.app.state.config)
     # The token signs each item's previewed terminal ruling. Re-derive them now
     # so a batch whose terminal state moved since the preview is refused whole.
     previewed_items = [

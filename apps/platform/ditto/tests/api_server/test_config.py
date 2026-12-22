@@ -491,3 +491,127 @@ def test_bounty_live_funding_defaults_off_and_validates_award_coldkey(
     good = parse_api_server_config_from_env("c")
     check_config(good)
     assert good.bounty_award_funding_coldkey == valid_ck
+
+
+def test_admin_auth_env_parsing_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_minimum_env(monkeypatch)
+    for name in (
+        "DITTO_ADMIN_API_TOKEN",
+        "DITTO_ADMIN_LEGACY_BEARER_ENABLED",
+        "DITTO_ADMIN_SIGNING_KEYS",
+        "DITTO_ADMIN_SIGNING_KEY",
+        "DITTO_ADMIN_SIGNING_KEY_ID",
+        "DITTO_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS",
+        "DITTO_ADMIN_OPERATOR_TOKENS",
+        "DITTO_ADMIN_ALLOWED_CIDRS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    defaults = parse_api_server_config_from_env("c")
+    check_config(defaults)
+    assert defaults.admin_legacy_bearer_enabled is True
+    assert defaults.admin_signing_keys == {}
+    assert defaults.admin_signed_token_max_ttl_seconds == 300
+    assert defaults.admin_operator_tokens == ()
+    assert defaults.admin_allowed_cidrs == ()
+
+    # Valid signing keys, single key merge, operator tokens, CIDRs, legacy switch
+    monkeypatch.setenv(
+        "DITTO_ADMIN_SIGNING_KEYS",
+        '{"v1":"' + "a" * 32 + '"}',
+    )
+    monkeypatch.setenv("DITTO_ADMIN_SIGNING_KEY", "b" * 32)
+    monkeypatch.setenv("DITTO_ADMIN_SIGNING_KEY_ID", "v2")
+    monkeypatch.setenv("DITTO_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS", "120")
+    monkeypatch.setenv(
+        "DITTO_ADMIN_OPERATOR_TOKENS",
+        '[{"actor":"alice@heyditto.ai","token":"'
+        + "c" * 32
+        + '","expires_at":"2027-01-01T00:00:00Z"}]',
+    )
+    monkeypatch.setenv("DITTO_ADMIN_LEGACY_BEARER_ENABLED", "false")
+    monkeypatch.setenv("DITTO_ADMIN_ALLOWED_CIDRS", "10.0.0.0/8, 2001:db8::/32")
+
+    configured = parse_api_server_config_from_env("c")
+    check_config(configured)
+    assert configured.admin_signing_keys == {"v1": "a" * 32, "v2": "b" * 32}
+    assert configured.admin_signed_token_max_ttl_seconds == 120
+    assert configured.admin_legacy_bearer_enabled is False
+    assert len(configured.admin_operator_tokens) == 1
+    assert configured.admin_operator_tokens[0].actor == "alice@heyditto.ai"
+    assert len(configured.admin_allowed_cidrs) == 2
+
+    # Invalid CIDR raises ApiServerConfigError
+    monkeypatch.setenv("DITTO_ADMIN_ALLOWED_CIDRS", "not-a-cidr")
+    with pytest.raises(ApiServerConfigError, match="DITTO_ADMIN_ALLOWED_CIDRS"):
+        parse_api_server_config_from_env("c")
+    monkeypatch.delenv("DITTO_ADMIN_ALLOWED_CIDRS")
+
+    # Short signing key raises ApiServerConfigError
+    monkeypatch.setenv("DITTO_ADMIN_SIGNING_KEY", "short")
+    with pytest.raises(ApiServerConfigError, match="DITTO_ADMIN_SIGNING_KEY"):
+        parse_api_server_config_from_env("c")
+    monkeypatch.setenv("DITTO_ADMIN_SIGNING_KEY", "b" * 32)
+
+    # Conflicting single key + map key raises ApiServerConfigError
+    monkeypatch.setenv("DITTO_ADMIN_SIGNING_KEY_ID", "v1")
+    with pytest.raises(ApiServerConfigError, match="conflicts"):
+        parse_api_server_config_from_env("c")
+    monkeypatch.setenv("DITTO_ADMIN_SIGNING_KEY_ID", "v2")
+
+    # Short operator token raises ApiServerConfigError
+    monkeypatch.setenv(
+        "DITTO_ADMIN_OPERATOR_TOKENS",
+        '[{"actor":"alice@heyditto.ai","token":"short"}]',
+    )
+    with pytest.raises(ApiServerConfigError, match="DITTO_ADMIN_OPERATOR_TOKENS"):
+        parse_api_server_config_from_env("c")
+
+    # Naive expires_at raises ApiServerConfigError
+    monkeypatch.setenv(
+        "DITTO_ADMIN_OPERATOR_TOKENS",
+        '[{"actor":"alice@heyditto.ai","token":"'
+        + "d" * 32
+        + '","expires_at":"2027-01-01T00:00:00"}]',
+    )
+    with pytest.raises(ApiServerConfigError, match="timezone"):
+        parse_api_server_config_from_env("c")
+
+    # Duplicate operator tokens fail check_config
+    monkeypatch.setenv(
+        "DITTO_ADMIN_OPERATOR_TOKENS",
+        '[{"actor":"alice@heyditto.ai","token":"'
+        + "e" * 32
+        + '"},{"actor":"bob@heyditto.ai","token":"'
+        + "e" * 32
+        + '"}]',
+    )
+    with pytest.raises(ApiServerConfigError, match="duplicate"):
+        check_config(parse_api_server_config_from_env("c"))
+    monkeypatch.delenv("DITTO_ADMIN_OPERATOR_TOKENS")
+
+    # Out-of-range signed token TTL fails check_config
+    monkeypatch.setenv("DITTO_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS", "0")
+    with pytest.raises(
+        ApiServerConfigError, match="DITTO_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS"
+    ):
+        check_config(parse_api_server_config_from_env("c"))
+
+    # Below 60s fails check_config when signing keys are configured (Backroom uses 60s)
+    monkeypatch.setenv("DITTO_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS", "59")
+    with pytest.raises(
+        ApiServerConfigError, match="at least 60 when signed admin credentials"
+    ):
+        check_config(parse_api_server_config_from_env("c"))
+
+    # Exactly 60s is accepted when signing keys are configured
+    monkeypatch.setenv("DITTO_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS", "60")
+    check_config(parse_api_server_config_from_env("c"))
+
+    # Below 60s remains valid when no signing keys are configured
+    monkeypatch.delenv("DITTO_ADMIN_SIGNING_KEYS")
+    monkeypatch.delenv("DITTO_ADMIN_SIGNING_KEY")
+    monkeypatch.setenv("DITTO_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS", "30")
+    check_config(parse_api_server_config_from_env("c"))

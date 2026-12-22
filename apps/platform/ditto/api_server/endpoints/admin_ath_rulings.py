@@ -74,6 +74,7 @@ from ditto.api_models.admin_copy_review import (
     AdminCopyReviewOpenRequest,
     AdminCopyReviewResolveRequest,
 )
+from ditto.api_server.admin_auth import admin_internal_signing_secret
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.endpoints.admin_copy_review import (
     attest_review,
@@ -999,8 +1000,7 @@ async def preview_ath_rulings_batch(
     # A read-only preview must not leave the implicit transaction open.
     await session.rollback()
     issued_at = int(datetime.now(UTC).timestamp())
-    secret = request.app.state.config.admin_api_token
-    assert secret is not None
+    secret = admin_internal_signing_secret(request.app.state.config)
     token = _sign_preview(
         secret,
         _preview_payload(
@@ -1342,8 +1342,7 @@ async def execute_ath_rulings_batch(
     actor = _require_actor(x_admin_actor)
     if payload.confirmation != ATH_RULINGS_CONFIRMATION:
         raise HTTPException(status_code=422, detail="confirmation phrase mismatch")
-    secret = request.app.state.config.admin_api_token
-    assert secret is not None
+    secret = admin_internal_signing_secret(request.app.state.config)
     token = _verify_preview(payload.preview_token, secret, actor)
     key = token.get("key")
     if key is None and payload.rulings is None:
