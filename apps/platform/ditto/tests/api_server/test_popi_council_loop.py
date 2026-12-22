@@ -226,8 +226,8 @@ async def _seed_generator(
     status: str = "active",
     public_default: bool = False,
     copy_held_at: datetime | None = None,
-    hotkey: str = "5HotkeyGenOwner",
-    owner_key: str = "coldkey:5ColdkeyGenOwner",
+    hotkey: str = "hk_gen_owner",
+    owner_key: str = "coldkey:ck_gen_owner",
 ) -> UUID:
     sub_id = uuid4()
     tree_sha = hashlib.sha256(f"tree:{source_sha256}".encode()).hexdigest()
@@ -492,8 +492,8 @@ async def test_loop_selects_gate_passing_generator_and_persists_rejection(
         tar_bytes=qual_tar,
         source_sha256=qual_sha,
         round_score=0.31,
-        hotkey="5GenHotkey",
-        owner_key="coldkey:5GenColdkey",
+        hotkey="hk_gen_qual",
+        owner_key="coldkey:ck_gen_qual",
     )
 
     # Disqualified generators: below floor, copy-held, stale
@@ -554,8 +554,8 @@ async def test_loop_selects_gate_passing_generator_and_persists_rejection(
         assert ev.track == "generator"
         assert ev.submission_id == str(qual_id)
         assert ev.source_sha256 == qual_sha
-        assert ev.miner_coldkey == "5GenColdkey"
-        assert ev.miner_hotkey == "5GenHotkey"
+        assert ev.miner_coldkey == "ck_gen_qual"
+        assert ev.miner_hotkey == "hk_gen_qual"
         assert ev.council_status == "rejected"
         assert ev.rejection_code == "ALREADY_SHIPPED_IN_PRODUCT"
         assert ev.cited_blog_url == "https://heyditto.ai/blog/temporal-distractor-pack"
