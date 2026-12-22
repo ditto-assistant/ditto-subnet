@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ditto.api_models.generator_rounds import GeneratorRoundSchedule
 from ditto.api_server.factory import create_api_server
 from ditto.api_server.middleware.public_cache import is_cacheable_path
 from ditto.db.models import GeneratorRound, GeneratorSubmission
@@ -70,6 +72,8 @@ async def test_public_generator_queue_empty(
     assert body["in_flight_count"] == 0
     assert body["awaiting_qualification"] == 0
     assert body["aging_interval_hours"] == 12
+    assert body["incumbent_upgrade_count"] == 0
+    assert body["estimated_rounds_per_day"] == 5.0
     assert body["entries"] == []
 
 
@@ -190,6 +194,8 @@ async def test_public_generator_queue_order_aging_in_flight_and_privacy(
     assert body["waiting_count"] == 1
     assert body["in_flight_count"] == 1
     assert body["awaiting_qualification"] == 1
+    assert body["incumbent_upgrade_count"] == 0
+    assert body["estimated_rounds_per_day"] == 5.0
 
     entries = body["entries"]
     assert [e["submission_id"] for e in entries] == [
@@ -206,17 +212,25 @@ async def test_public_generator_queue_order_aging_in_flight_and_privacy(
     assert entries[0]["age_steps"] == 3
     assert entries[0]["effective_position"] == -2
     assert entries[0]["name"] == "alpha-v2"
+    assert entries[0]["estimated_wait_rounds"] is None
+    assert entries[0]["estimated_wait_hours"] is None
 
-    # Pickable entry is #1 (not shifted to #2 by the blocked owner entry).
+    # Pickable entry is #1 (not shifted to #2 by the blocked owner entry)
+    # and is seated in the next round, so wait is 0 rounds / 0.0 hours.
     assert entries[1]["queue_position"] == 1
+    assert entries[1]["status"] == "challenger"
     assert entries[1]["family_position"] == 0
     assert entries[1]["age_steps"] == 0
     assert entries[1]["effective_position"] == 0
+    assert entries[1]["estimated_wait_rounds"] == 0
+    assert entries[1]["estimated_wait_hours"] == 0.0
 
     assert entries[2]["queue_position"] is None
     assert entries[2]["status"] == "in_flight"
     assert entries[2]["in_flight_round"] == 26300
     assert entries[2]["effective_position"] is None
+    assert entries[2]["estimated_wait_rounds"] is None
+    assert entries[2]["estimated_wait_hours"] is None
 
     # Sensitive operator-only fields must never leak in the public queue.
     forbidden = {
@@ -231,3 +245,188 @@ async def test_public_generator_queue_order_aging_in_flight_and_privacy(
     }
     for entry in entries:
         assert forbidden.isdisjoint(entry.keys())
+
+
+@pytest.mark.asyncio
+async def test_public_generator_queue_eta_and_incumbent_upgrade_count(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Queue reports pending incumbent_upgrade_count, cadence rounds/day, and
+    per-entry estimated_wait_rounds / estimated_wait_hours cleanly."""
+    app = create_api_server()
+    _install(app, session_maker)
+    now = datetime.now(UTC)
+
+    # 5 incumbents scored in Round 26309 (first two supersede directly) + 3
+    # extra scored generators so 5 counted + 1 exploration leave 2 challenger slots.
+    incumbents = [
+        _sub(
+            hotkey=f"5QInc{idx}" + "A" * 42,
+            owner_key=f"coldkey-qinc-{idx}",
+            name=f"inc-{idx}",
+            submitted_at=now - timedelta(hours=72),
+            qualified_at=now - timedelta(hours=70),
+            round_score=0.90 - idx * 0.04,
+            module=f"example.com/qinc-{idx}",
+            file_count=2 + idx,
+            size_bytes=2000 + idx * 300,
+        )
+        for idx in range(5)
+    ]
+    extras = [
+        _sub(
+            hotkey=f"5QExt{idx}" + "B" * 42,
+            owner_key=f"coldkey-qext-{idx}",
+            name=f"ext-{idx}",
+            submitted_at=now - timedelta(hours=72),
+            qualified_at=now - timedelta(hours=70),
+            round_score=0.50 - idx * 0.05,
+            module=f"example.com/qext-{idx}",
+            file_count=8 + idx,
+            size_bytes=5000 + idx * 300,
+        )
+        for idx in range(3)
+    ]
+    for row in [*incumbents, *extras]:
+        row.round_scored_index = 26309
+
+    up0 = _sub(
+        hotkey=incumbents[0].miner_hotkey,
+        owner_key=incumbents[0].owner_key,
+        name="inc-0-v2",
+        submitted_at=now - timedelta(hours=5),
+        qualified_at=now - timedelta(hours=4),
+        module="example.com/qup-0",
+        file_count=12,
+        size_bytes=8000,
+    )
+    up1 = _sub(
+        hotkey=incumbents[1].miner_hotkey,
+        owner_key=incumbents[1].owner_key,
+        name="inc-1-v2",
+        submitted_at=now - timedelta(hours=4),
+        qualified_at=now - timedelta(hours=3),
+        module="example.com/qup-1",
+        file_count=13,
+        size_bytes=8500,
+    )
+    incumbents[0].status = "superseded"
+    incumbents[0].status_reason = f"superseded by {up0.submission_id}"
+    incumbents[1].status = "superseded"
+    incumbents[1].status_reason = f"superseded by {up1.submission_id}"
+
+    newcomers = [
+        _sub(
+            hotkey=f"5QNew{idx}" + "C" * 42,
+            owner_key=f"coldkey-qnew-{idx}",
+            name=f"newcomer-{idx}",
+            submitted_at=now - timedelta(hours=3 - idx * 0.5),
+            qualified_at=now - timedelta(minutes=120 - idx * 20),
+            module=f"example.com/qnew-{idx}",
+            file_count=14 + idx,
+            size_bytes=9000 + idx * 400,
+        )
+        for idx in range(4)
+    ]
+
+    round_cols = []
+    score_cols = []
+    for idx, row in enumerate([*incumbents, *extras]):
+        cid = f"c{idx}"
+        round_cols.append(
+            {
+                "column_id": cid,
+                "submission_id": str(row.submission_id),
+                "miner_hotkey": row.miner_hotkey,
+                "owner_key": row.owner_key,
+                "source_sha256": row.source_sha256,
+                "counted": idx < 5,
+                "public_default": False,
+            }
+        )
+        score_cols.append(
+            {
+                "column_id": cid,
+                "pack": {
+                    "status": "scored",
+                    "score": row.round_score,
+                    "raw_credit": row.round_score,
+                    "discriminating": 1,
+                    "trivial": 0,
+                    "unsolved": 0,
+                    "duplicate": 0,
+                    "unsolved_rate": 0.0,
+                    "cases": [],
+                },
+            }
+        )
+
+    async with session_maker() as session, session.begin():
+        session.add_all([*incumbents, *extras, up0, up1, *newcomers])
+        session.add(
+            GeneratorRound(
+                round_index=26309,
+                first_epoch_index=26309,
+                committed_epoch_index=26308,
+                commitment_publication="disabled",
+                status="scored",
+                epochs_per_round=4,
+                commitment="d" * 64,
+                secret=b"\x04" * 32,
+                seed="e" * 64,
+                committed_at=now - timedelta(hours=10),
+                opened_at=now - timedelta(hours=9),
+                scored_at=now - timedelta(hours=6),
+                columns=round_cols,
+                panel=[],
+                score={"columns": score_cols, "agents": []},
+            )
+        )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver"
+    ) as client:
+        resp = await client.get("/api/v1/generator/queue")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["incumbent_upgrade_count"] == 2
+    assert body["estimated_rounds_per_day"] == 5.0
+    assert body["waiting_count"] == 6
+
+    by_id = {entry["submission_id"]: entry for entry in body["entries"]}
+    # up0 and newcomers[0] are seated as challengers in the next round.
+    assert by_id[str(up0.submission_id)]["status"] == "challenger"
+    assert by_id[str(up0.submission_id)]["estimated_wait_rounds"] == 0
+    assert by_id[str(up0.submission_id)]["estimated_wait_hours"] == 0.0
+
+    assert by_id[str(newcomers[0].submission_id)]["status"] == "challenger"
+    assert by_id[str(newcomers[0].submission_id)]["estimated_wait_rounds"] == 0
+    assert by_id[str(newcomers[0].submission_id)]["estimated_wait_hours"] == 0.0
+
+    # Remaining 4 waiting entries advance at 2 challenger slots / round (4.8h/round).
+    waiting_entries = [e for e in body["entries"] if e["status"] == "waiting"]
+    assert [e["estimated_wait_rounds"] for e in waiting_entries] == [1, 1, 2, 2]
+    assert [e["estimated_wait_hours"] for e in waiting_entries] == [4.8, 4.8, 9.6, 9.6]
+
+    # When the live loop schedule reports a faster cadence (epochs_per_round=2,
+    # tempo=360 -> 10 rounds/day, 2.4h/round), wait hours and rounds/day update.
+    app_fast = create_api_server()
+    _install(app_fast, session_maker)
+    app_fast.state.generator_round_loop = SimpleNamespace(
+        schedule=GeneratorRoundSchedule(
+            mode="shadow",
+            epochs_per_round=2,
+            tempo=360,
+        )
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_fast), base_url="http://testserver"
+    ) as client:
+        resp_fast = await client.get("/api/v1/generator/queue")
+    assert resp_fast.status_code == 200
+    fast_body = resp_fast.json()
+    assert fast_body["estimated_rounds_per_day"] == 10.0
+    fast_waiting = [e for e in fast_body["entries"] if e["status"] == "waiting"]
+    assert [e["estimated_wait_rounds"] for e in fast_waiting] == [1, 1, 2, 2]
+    assert [e["estimated_wait_hours"] for e in fast_waiting] == [2.4, 2.4, 4.8, 4.8]

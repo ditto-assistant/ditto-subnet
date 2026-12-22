@@ -1764,6 +1764,544 @@ class TestChallengerQueue:
         ]
         assert aged_challengers == [str(exploration_id), str(followup_new)]
 
+    async def test_two_incumbent_upgrades_do_not_starve_waiting_challenger_queue(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """When two top-5 incumbents upload direct replacements while newcomers
+        wait and 2 challenger slots remain, at most 1 incumbent upgrade is
+        seated so at least 1 waiting newcomer advances (even if the second
+        incumbent upgrade qualified earlier than the newcomer)."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            counted_columns=5,
+            challenger_columns=1,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=False,
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        now = datetime.now(UTC)
+
+        # 5 scored incumbents from Round 100 + 3 extra scored generators so
+        # that after 2 incumbents supersede, 5 active scored generators fill c0..c4
+        # and 1 active scored exploration generator fills c5, leaving c6..c7 (2 slots).
+        inc_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5StarveInc{i}",
+                owner=f"coldkey:starve-inc-{i}",
+                salt=f"starve-inc-{i}",
+            )
+            for i in range(5)
+        ]
+        extra_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5StarveExt{i}",
+                owner=f"coldkey:starve-ext-{i}",
+                salt=f"starve-ext-{i}",
+            )
+            for i in range(3)
+        ]
+        up0_id = await _seed_generator(
+            session_maker,
+            hotkey="5StarveInc0",
+            owner="coldkey:starve-inc-0",
+            salt="starve-up-0",
+        )
+        up1_id = await _seed_generator(
+            session_maker,
+            hotkey="5StarveInc1",
+            owner="coldkey:starve-inc-1",
+            salt="starve-up-1",
+        )
+        newcomer0_id = await _seed_generator(
+            session_maker,
+            hotkey="5StarveNew0",
+            owner="coldkey:starve-new-0",
+            salt="starve-new-0",
+        )
+        newcomer1_id = await _seed_generator(
+            session_maker,
+            hotkey="5StarveNew1",
+            owner="coldkey:starve-new-1",
+            salt="starve-new-1",
+        )
+
+        async with session_maker() as session, session.begin():
+            cols: list[dict[str, Any]] = []
+            score_cols: list[dict[str, Any]] = []
+            for idx, sid in enumerate(inc_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/starve-inc-{idx}"
+                row.submitted_at = now - timedelta(hours=72)
+                row.qualified_at = now - timedelta(hours=70)
+                row.round_score = 0.90 - idx * 0.04
+                row.round_scored_index = 100
+                if idx == 0:
+                    row.status = "superseded"
+                    row.status_reason = f"superseded by {up0_id}"
+                elif idx == 1:
+                    row.status = "superseded"
+                    row.status_reason = f"superseded by {up1_id}"
+                cols.append(
+                    {
+                        "column_id": f"c{idx}",
+                        "submission_id": str(sid),
+                        "miner_hotkey": row.miner_hotkey,
+                        "owner_key": row.owner_key,
+                        "source_sha256": row.source_sha256,
+                        "counted": True,
+                        "public_default": False,
+                    }
+                )
+                score_cols.append(
+                    {
+                        "column_id": f"c{idx}",
+                        "pack": {
+                            "status": "scored",
+                            "score": 0.90 - idx * 0.04,
+                            "raw_credit": 0.90 - idx * 0.04,
+                            "discriminating": 1,
+                            "trivial": 0,
+                            "unsolved": 0,
+                            "duplicate": 0,
+                            "unsolved_rate": 0.0,
+                            "cases": [],
+                        },
+                    }
+                )
+            for idx, sid in enumerate(extra_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/starve-ext-{idx}"
+                row.submitted_at = now - timedelta(hours=72)
+                row.qualified_at = now - timedelta(hours=70)
+                row.round_score = 0.50 - idx * 0.05
+                row.round_scored_index = 100
+                cols.append(
+                    {
+                        "column_id": f"c{5 + idx}",
+                        "submission_id": str(sid),
+                        "miner_hotkey": row.miner_hotkey,
+                        "owner_key": row.owner_key,
+                        "source_sha256": row.source_sha256,
+                        "counted": False,
+                        "public_default": False,
+                    }
+                )
+                score_cols.append(
+                    {
+                        "column_id": f"c{5 + idx}",
+                        "pack": {
+                            "status": "scored",
+                            "score": 0.50 - idx * 0.05,
+                            "raw_credit": 0.50 - idx * 0.05,
+                            "discriminating": 1,
+                            "trivial": 0,
+                            "unsolved": 0,
+                            "duplicate": 0,
+                            "unsolved_rate": 0.0,
+                            "cases": [],
+                        },
+                    }
+                )
+            # Qualify BOTH incumbent upgrades earlier than newcomers so that
+            # up1 would also outrank newcomer0 in normal waiting order if not
+            # prevented from reclaiming the reserved waiting-queue slot.
+            for sid, mod, hours_ago in (
+                (up0_id, "example.com/starve-up-0", 4),
+                (up1_id, "example.com/starve-up-1", 3),
+                (newcomer0_id, "example.com/starve-new-0", 2),
+                (newcomer1_id, "example.com/starve-new-1", 1),
+            ):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = mod
+                row.submitted_at = now - timedelta(hours=hours_ago, minutes=10)
+                row.qualified_at = now - timedelta(hours=hours_ago)
+            session.add(
+                GeneratorRound(
+                    round_index=100,
+                    first_epoch_index=100,
+                    committed_epoch_index=99,
+                    commitment_publication="disabled",
+                    status="scored",
+                    epochs_per_round=4,
+                    commitment="1" * 64,
+                    secret=b"\x01" * 32,
+                    seed="2" * 64,
+                    committed_at=now - timedelta(hours=10),
+                    opened_at=now - timedelta(hours=9),
+                    scored_at=now - timedelta(hours=6),
+                    columns=cols,
+                    panel=[],
+                    score={"columns": score_cols, "agents": []},
+                )
+            )
+
+        preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
+        challenger_cols = [
+            c["submission_id"] for c in preview["columns"] if not c["counted"]
+        ]
+        assert len(preview["columns"]) == 8
+        # c5 = exploration (extra_ids[2]), c6 = up0 (top incumbent upgrade),
+        # c7 = newcomer0 (guaranteed non-upgrade waiting challenger).
+        assert str(extra_ids[2]) in challenger_cols
+        assert str(up0_id) in challenger_cols
+        assert str(newcomer0_id) in challenger_cols
+        assert str(up1_id) not in challenger_cols
+
+    async def test_two_incumbent_upgrades_both_seat_when_waiting_queue_empty(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """When two top-5 incumbents upload direct replacements and no
+        non-upgrade challengers are waiting, both incumbent upgrades are seated."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            counted_columns=5,
+            challenger_columns=1,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=False,
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        now = datetime.now(UTC)
+
+        inc_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5EmptyInc{i}",
+                owner=f"coldkey:empty-inc-{i}",
+                salt=f"empty-inc-{i}",
+            )
+            for i in range(5)
+        ]
+        extra_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5EmptyExt{i}",
+                owner=f"coldkey:empty-ext-{i}",
+                salt=f"empty-ext-{i}",
+            )
+            for i in range(3)
+        ]
+        up0_id = await _seed_generator(
+            session_maker,
+            hotkey="5EmptyInc0",
+            owner="coldkey:empty-inc-0",
+            salt="empty-up-0",
+        )
+        up1_id = await _seed_generator(
+            session_maker,
+            hotkey="5EmptyInc1",
+            owner="coldkey:empty-inc-1",
+            salt="empty-up-1",
+        )
+
+        async with session_maker() as session, session.begin():
+            cols: list[dict[str, Any]] = []
+            score_cols: list[dict[str, Any]] = []
+            for idx, sid in enumerate(inc_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/empty-inc-{idx}"
+                row.submitted_at = now - timedelta(hours=72)
+                row.qualified_at = now - timedelta(hours=70)
+                row.round_score = 0.90 - idx * 0.04
+                row.round_scored_index = 100
+                if idx == 0:
+                    row.status = "superseded"
+                    row.status_reason = f"superseded by {up0_id}"
+                elif idx == 1:
+                    row.status = "superseded"
+                    row.status_reason = f"superseded by {up1_id}"
+                cols.append(
+                    {
+                        "column_id": f"c{idx}",
+                        "submission_id": str(sid),
+                        "miner_hotkey": row.miner_hotkey,
+                        "owner_key": row.owner_key,
+                        "source_sha256": row.source_sha256,
+                        "counted": True,
+                        "public_default": False,
+                    }
+                )
+                score_cols.append(
+                    {
+                        "column_id": f"c{idx}",
+                        "pack": {
+                            "status": "scored",
+                            "score": 0.90 - idx * 0.04,
+                            "raw_credit": 0.90 - idx * 0.04,
+                            "discriminating": 1,
+                            "trivial": 0,
+                            "unsolved": 0,
+                            "duplicate": 0,
+                            "unsolved_rate": 0.0,
+                            "cases": [],
+                        },
+                    }
+                )
+            for idx, sid in enumerate(extra_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/empty-ext-{idx}"
+                row.submitted_at = now - timedelta(hours=72)
+                row.qualified_at = now - timedelta(hours=70)
+                row.round_score = 0.50 - idx * 0.05
+                row.round_scored_index = 100
+                cols.append(
+                    {
+                        "column_id": f"c{5 + idx}",
+                        "submission_id": str(sid),
+                        "miner_hotkey": row.miner_hotkey,
+                        "owner_key": row.owner_key,
+                        "source_sha256": row.source_sha256,
+                        "counted": False,
+                        "public_default": False,
+                    }
+                )
+                score_cols.append(
+                    {
+                        "column_id": f"c{5 + idx}",
+                        "pack": {
+                            "status": "scored",
+                            "score": 0.50 - idx * 0.05,
+                            "raw_credit": 0.50 - idx * 0.05,
+                            "discriminating": 1,
+                            "trivial": 0,
+                            "unsolved": 0,
+                            "duplicate": 0,
+                            "unsolved_rate": 0.0,
+                            "cases": [],
+                        },
+                    }
+                )
+            for sid, mod, hours_ago in (
+                (up0_id, "example.com/empty-up-0", 2),
+                (up1_id, "example.com/empty-up-1", 1),
+            ):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = mod
+                row.submitted_at = now - timedelta(hours=hours_ago, minutes=10)
+                row.qualified_at = now - timedelta(hours=hours_ago)
+            session.add(
+                GeneratorRound(
+                    round_index=100,
+                    first_epoch_index=100,
+                    committed_epoch_index=99,
+                    commitment_publication="disabled",
+                    status="scored",
+                    epochs_per_round=4,
+                    commitment="3" * 64,
+                    secret=b"\x03" * 32,
+                    seed="4" * 64,
+                    committed_at=now - timedelta(hours=10),
+                    opened_at=now - timedelta(hours=9),
+                    scored_at=now - timedelta(hours=6),
+                    columns=cols,
+                    panel=[],
+                    score={"columns": score_cols, "agents": []},
+                )
+            )
+
+        preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
+        challenger_cols = [
+            c["submission_id"] for c in preview["columns"] if not c["counted"]
+        ]
+        assert len(preview["columns"]) == 8
+        assert str(extra_ids[2]) in challenger_cols
+        assert str(up0_id) in challenger_cols
+        assert str(up1_id) in challenger_cols
+
+    async def test_single_incumbent_upgrade_seats_alongside_waiting_challenger(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """When one top-5 incumbent uploads a direct replacement and newcomers
+        wait with 2 challenger slots remaining, both the incumbent upgrade and
+        the top waiting newcomer are seated."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            counted_columns=5,
+            challenger_columns=1,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=False,
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        now = datetime.now(UTC)
+
+        inc_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5OneInc{i}",
+                owner=f"coldkey:one-inc-{i}",
+                salt=f"one-inc-{i}",
+            )
+            for i in range(5)
+        ]
+        extra_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5OneExt{i}",
+                owner=f"coldkey:one-ext-{i}",
+                salt=f"one-ext-{i}",
+            )
+            for i in range(2)
+        ]
+        up0_id = await _seed_generator(
+            session_maker,
+            hotkey="5OneInc0",
+            owner="coldkey:one-inc-0",
+            salt="one-up-0",
+        )
+        newcomer0_id = await _seed_generator(
+            session_maker,
+            hotkey="5OneNew0",
+            owner="coldkey:one-new-0",
+            salt="one-new-0",
+        )
+        newcomer1_id = await _seed_generator(
+            session_maker,
+            hotkey="5OneNew1",
+            owner="coldkey:one-new-1",
+            salt="one-new-1",
+        )
+
+        async with session_maker() as session, session.begin():
+            cols: list[dict[str, Any]] = []
+            score_cols: list[dict[str, Any]] = []
+            for idx, sid in enumerate(inc_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/one-inc-{idx}"
+                row.submitted_at = now - timedelta(hours=72)
+                row.qualified_at = now - timedelta(hours=70)
+                row.round_score = 0.90 - idx * 0.04
+                row.round_scored_index = 100
+                if idx == 0:
+                    row.status = "superseded"
+                    row.status_reason = f"superseded by {up0_id}"
+                cols.append(
+                    {
+                        "column_id": f"c{idx}",
+                        "submission_id": str(sid),
+                        "miner_hotkey": row.miner_hotkey,
+                        "owner_key": row.owner_key,
+                        "source_sha256": row.source_sha256,
+                        "counted": True,
+                        "public_default": False,
+                    }
+                )
+                score_cols.append(
+                    {
+                        "column_id": f"c{idx}",
+                        "pack": {
+                            "status": "scored",
+                            "score": 0.90 - idx * 0.04,
+                            "raw_credit": 0.90 - idx * 0.04,
+                            "discriminating": 1,
+                            "trivial": 0,
+                            "unsolved": 0,
+                            "duplicate": 0,
+                            "unsolved_rate": 0.0,
+                            "cases": [],
+                        },
+                    }
+                )
+            for idx, sid in enumerate(extra_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/one-ext-{idx}"
+                row.submitted_at = now - timedelta(hours=72)
+                row.qualified_at = now - timedelta(hours=70)
+                row.round_score = 0.50 - idx * 0.05
+                row.round_scored_index = 100
+                cols.append(
+                    {
+                        "column_id": f"c{5 + idx}",
+                        "submission_id": str(sid),
+                        "miner_hotkey": row.miner_hotkey,
+                        "owner_key": row.owner_key,
+                        "source_sha256": row.source_sha256,
+                        "counted": False,
+                        "public_default": False,
+                    }
+                )
+                score_cols.append(
+                    {
+                        "column_id": f"c{5 + idx}",
+                        "pack": {
+                            "status": "scored",
+                            "score": 0.50 - idx * 0.05,
+                            "raw_credit": 0.50 - idx * 0.05,
+                            "discriminating": 1,
+                            "trivial": 0,
+                            "unsolved": 0,
+                            "duplicate": 0,
+                            "unsolved_rate": 0.0,
+                            "cases": [],
+                        },
+                    }
+                )
+            for sid, mod, hours_ago in (
+                (newcomer0_id, "example.com/one-new-0", 3),
+                (newcomer1_id, "example.com/one-new-1", 2),
+                (up0_id, "example.com/one-up-0", 1),
+            ):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = mod
+                row.submitted_at = now - timedelta(hours=hours_ago, minutes=10)
+                row.qualified_at = now - timedelta(hours=hours_ago)
+            session.add(
+                GeneratorRound(
+                    round_index=100,
+                    first_epoch_index=100,
+                    committed_epoch_index=99,
+                    commitment_publication="disabled",
+                    status="scored",
+                    epochs_per_round=4,
+                    commitment="5" * 64,
+                    secret=b"\x05" * 32,
+                    seed="6" * 64,
+                    committed_at=now - timedelta(hours=10),
+                    opened_at=now - timedelta(hours=9),
+                    scored_at=now - timedelta(hours=6),
+                    columns=cols,
+                    panel=[],
+                    score={"columns": score_cols, "agents": []},
+                )
+            )
+
+        preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
+        challenger_cols = [
+            c["submission_id"] for c in preview["columns"] if not c["counted"]
+        ]
+        assert len(preview["columns"]) == 8
+        assert str(extra_ids[1]) in challenger_cols
+        assert str(up0_id) in challenger_cols
+        assert str(newcomer0_id) in challenger_cols
+        assert str(newcomer1_id) not in challenger_cols
+
     async def test_unchanged_round_not_skipped_when_source_frontier_broken(
         self,
         app: FastAPI,

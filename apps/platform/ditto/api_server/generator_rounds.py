@@ -419,6 +419,7 @@ class ColumnSelection:
 
     columns: list[dict[str, Any]]
     queue: list[QueueEntry]
+    incumbent_upgrade_ids: frozenset[UUID] = frozenset()
 
 
 async def select_columns(
@@ -458,7 +459,13 @@ async def select_round_columns(
       superseded submission still holds ledger grace are seated ahead of other
       waiting challengers (ordered by the incumbent's score descending, still
       one column per owner) so a legitimate upgrade is measured before its
-      bounded grace expires.
+      bounded grace expires. When at least two challenger slots remain below
+      :data:`MAX_COLUMNS` and non-upgrade waiting challengers exist, incumbent
+      upgrades are capped at ``remaining_challenger_slots - 1`` so at least one
+      challenger slot per round is guaranteed for the waiting challenger queue
+      and incumbent upgrades cannot starve newcomers; when no non-upgrade
+      waiting challengers exist (or only one slot remains), incumbent upgrades
+      may claim up to all remaining slots.
     * Remaining challenger columns go to qualified generators that have never
       been scored, in challenger queue order (:mod:`generator_challenger_queue`:
       template families interleaved with deterministic wait-time aging so
@@ -562,6 +569,7 @@ async def select_round_columns(
     )
     if challengers >= 2 or (challengers >= 1 and MAX_COLUMNS - before >= 2):
         take(exploration_pool, 1, counted=False)
+    incumbent_upgrade_ids: frozenset[UUID] = frozenset()
     if challengers:
         incumbent_upgrades = await _incumbent_upgrade_challengers(
             session,
@@ -570,7 +578,40 @@ async def select_round_columns(
             in_flight_owners=in_flight_owners,
             counted_columns=settings.counted_columns,
         )
-        take(incumbent_upgrades, MAX_COLUMNS, counted=False)
+        incumbent_upgrade_ids = frozenset(
+            sub.submission_id for sub in incumbent_upgrades
+        )
+        incumbent_upgrade_owners = {sub.owner_key for sub in incumbent_upgrades}
+        remaining_challenger_slots = MAX_COLUMNS - len(columns)
+        non_upgrade_waiting = [
+            entry
+            for entry in waiting
+            if entry.row.owner_key not in used_owners
+            and entry.row.owner_key not in incumbent_upgrade_owners
+        ]
+        reserve_non_upgrade_slot = remaining_challenger_slots >= 2 and bool(
+            non_upgrade_waiting
+        )
+        incumbent_limit = (
+            remaining_challenger_slots - 1 if reserve_non_upgrade_slot else MAX_COLUMNS
+        )
+        take(incumbent_upgrades, incumbent_limit, counted=False)
+        # When incumbent upgrades hit their per-round cap while non-upgrade
+        # challengers wait, seat one non-upgrade waiting challenger immediately
+        # so an unseated incumbent upgrade (which also appears in ``waiting``)
+        # cannot claim the reserved slot via ``ordered_heads`` below.
+        if reserve_non_upgrade_slot and any(
+            sub.owner_key not in used_owners for sub in incumbent_upgrades
+        ):
+            non_upgrade_heads: dict[str, QueueEntry] = {}
+            for entry in non_upgrade_waiting:
+                if entry.row.owner_key not in used_owners:
+                    non_upgrade_heads.setdefault(entry.family, entry)
+            take(
+                [entry.row for entry in non_upgrade_heads.values()],
+                1,
+                counted=False,
+            )
         # The next-round guarantee: every template family with a generator
         # waiting for its first measurement gets one challenger column, past
         # challenger_columns if need be, up to MAX_COLUMNS. When at least two
@@ -603,7 +644,11 @@ async def select_round_columns(
         challengers - (len(columns) - before),
         counted=False,
     )
-    return ColumnSelection(columns=columns, queue=queue)
+    return ColumnSelection(
+        columns=columns,
+        queue=queue,
+        incumbent_upgrade_ids=incumbent_upgrade_ids,
+    )
 
 
 # A panel agent the round lane can lease: a finalized agent with a screened
@@ -2476,6 +2521,7 @@ ROUND_LEASE_CUTOFF = timedelta(minutes=20)
 ROUND_LEASE_OVERHEAD = timedelta(minutes=5)
 ROUND_LEASE_SECONDS_PER_CASE = 4.0
 CHAIN_BLOCK_SECONDS = 12
+DEFAULT_SUBNET_TEMPO = 360
 
 
 def round_lease_cutoff(case_count: int) -> timedelta:
