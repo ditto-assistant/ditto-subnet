@@ -359,6 +359,7 @@ import {
   unreleasedCopySignalsInputSchema,
   confirmationSeedAnchorsInputSchema,
   outlierEscalationDryRunInputSchema,
+  transformAuditInputSchema,
   setQueuePolicySettingsInputSchema,
   setValidatorSlotSettingsInputSchema,
   setValidatorIssuancePauseInputSchema,
@@ -480,6 +481,7 @@ import {
   fetchOutlierEscalation,
   fetchClaimProvenanceCases,
   fetchOutlierEscalationDryRun,
+  getTransformAudit,
   fetchInferenceFailureTaxonomy,
   fetchInferenceTraceObjects,
   createInferenceTraceDownloadUrl,
@@ -828,6 +830,7 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_claim_provenance_cases: 'Exact-artifact V13+ claim-provenance evidence.',
   get_outlier_escalation: 'Outlier escalation mode, env sources, audit-chain holds.',
   get_outlier_escalation_dry_run: 'Dry-run outlier escalation on scored ledger.',
+  get_transform_audit: 'Transform-audit posture, counts, and recent audit events.',
   get_inference_failure_taxonomy: 'Inference outcome groups, 429 bursts, confirmation failures, run walls.',
   start_runtime_profile: 'Capture private relay pprof. Write.',
   download_runtime_profile: 'Download relay pprof base64. Artifact.',
@@ -3671,6 +3674,20 @@ export function createBackroomMcpServer(props: McpGrantProps) {
       annotations: toolAnnotations('read'),
     },
     async (input) => result(await fetchOutlierEscalationDryRun(input)),
+  )
+
+  registerTool(
+    'get_transform_audit',
+    {
+      title: 'Get transform audit telemetry',
+      description:
+        'Read reproduce-under-transform audit posture and append-only audit-chain telemetry (issue #453) from GET /api/v1/admin/transform-audit. ' +
+        'posture reports the public derivation rate (audit_bps=2500, 25%), Platform binomial test parameters (audit_alpha=0.01, min_discordant=6), platform_hold_enforced=false (Platform records verdicts observationally and opens no automatic ATH hold), and the Go scorer contract (scorer_enforced_min_bench_version=7, scorer_max_penalty=0.40 unconditionally enforced inside compositeGateV7 for v7+). ' +
+        'Summary counts (total_events, failed_count, enforced_count, latest_created_at) cover all transform_audit entries matching the optional benchVersion filter, excluding outlier-escalation rows. events returns up to limit (default 20, max 100) newest-first entries (optionally narrowed by failedOnly=true) with agent_id, bench_version, created_at, base_only, transform_only, discordant, pvalue, failed, and enforced. truncated flags older matching entries beyond limit. Read-only; changes no setting, score, or hold. Requires backroom:read.',
+      inputSchema: transformAuditInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) => result(await getTransformAudit(input)),
   )
 
   registerTool(

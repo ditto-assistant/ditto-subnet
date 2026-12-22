@@ -767,6 +767,7 @@ describe('Backroom MCP tools', () => {
         'get_source_review_queue_slo',
         'get_outlier_escalation',
         'get_outlier_escalation_dry_run',
+        'get_transform_audit',
         'get_inference_failure_taxonomy',
         'list_inference_traces',
         'download_inference_trace',
@@ -1240,9 +1241,11 @@ describe('Backroom MCP tools', () => {
     // .describe() strings brought the catalog from 304,037 bytes (35,909 desc
     // chars) down to ~279.7 KB (~20.6 KB desc chars). Lock in tighter ceilings.
     // The Mac Compute IM v2 settings read (get_mac_compute_settings; one
-    // bounded historyLimit input, one-line summary, detail in tool help)
-    // brings the measured catalog to 253,264 bytes; keep ~0.7 KB headroom.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(254_000)
+    // bounded historyLimit input, one-line summary, detail in tool help) and
+    // the transform-audit telemetry read (#453, get_transform_audit: limit,
+    // failedOnly, benchVersion; one-line summary, detail in tool help) bring
+    // the catalog to ~254.0 KB; keep ~0.7 KB headroom.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(254_700)
     const retiredTools = [
       'get_l2_report_canary',
       'get_l2_report_canary_preflight',
@@ -5663,6 +5666,81 @@ describe('Backroom MCP tools', () => {
 
       const bad = await client.callTool({ name: 'get_outlier_escalation', arguments: {} })
       expect(bad.isError).toBe(true)
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
+  it('reads transform-audit posture, summary counts, and filtered events', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
+    const payload = {
+      generated_at: '2026-12-22T00:00:00Z',
+      posture: {
+        audit_bps: 2500,
+        audit_alpha: 0.01,
+        min_discordant: 6,
+        platform_hold_enforced: false,
+        scorer_enforced_min_bench_version: 7,
+        scorer_max_penalty: 0.4,
+      },
+      total_events: 12,
+      failed_count: 1,
+      enforced_count: 0,
+      latest_created_at: '2026-12-21T23:00:00Z',
+      bench_version: 13,
+      failed_only: true,
+      limit: 10,
+      events: [
+        {
+          seq: 501,
+          agent_id: '11111111-1111-4111-8111-111111111111',
+          bench_version: 13,
+          created_at: '2026-12-21T23:00:00Z',
+          both_correct: 2,
+          base_only: 7,
+          transform_only: 0,
+          both_wrong: 3,
+          discordant: 7,
+          pvalue: 0.0078125,
+          failed: true,
+          enforced: false,
+        },
+      ],
+      truncated: false,
+    }
+    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json(payload))
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+    try {
+      const response = await client.callTool({
+        name: 'get_transform_audit',
+        arguments: { limit: 10, failedOnly: true, benchVersion: 13 },
+      })
+      expect(response.isError).not.toBe(true)
+      const body = readJsonResult(response) as typeof payload
+      expect(body.posture).toMatchObject({
+        audit_bps: 2500,
+        platform_hold_enforced: false,
+        scorer_enforced_min_bench_version: 7,
+        scorer_max_penalty: 0.4,
+      })
+      expect(body.total_events).toBe(12)
+      expect(body.failed_count).toBe(1)
+      expect(body.events[0]).toMatchObject({
+        agent_id: '11111111-1111-4111-8111-111111111111',
+        bench_version: 13,
+        discordant: 7,
+        base_only: 7,
+        transform_only: 0,
+        failed: true,
+        enforced: false,
+      })
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+      expect(String(url)).toBe(
+        'https://platform-api.heyditto.ai/api/v1/admin/transform-audit?limit=10&failed_only=true&bench_version=13',
+      )
+      expect(init.method ?? 'GET').toBe('GET')
     } finally {
       await client.close()
       await server.close()

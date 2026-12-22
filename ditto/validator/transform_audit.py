@@ -33,8 +33,8 @@ from typing import Any
 # Public constants. These are part of the derivation contract, not tunables: a
 # validator that changed one would compute a different audit set from every
 # other validator and its verdict would not reproduce.
-AUDIT_BPS = 1500
-"""Per-case audit rate in basis points (15%). Mirrors persona.AuditBps."""
+AUDIT_BPS = 2500
+"""Per-case audit rate in basis points (25%). Mirrors persona.AuditBps."""
 
 TRANSFORM_SPACE = 4096
 """Size of the transform id space. Mirrors persona.TransformSpace."""

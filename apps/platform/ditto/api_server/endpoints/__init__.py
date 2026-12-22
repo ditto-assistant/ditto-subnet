@@ -188,6 +188,9 @@ from ditto.api_server.endpoints.admin_track_share_settings import (
 from ditto.api_server.endpoints.admin_transcript_mirror_settings import (
     router as admin_transcript_mirror_settings_router,
 )
+from ditto.api_server.endpoints.admin_transform_audit import (
+    router as admin_transform_audit_router,
+)
 from ditto.api_server.endpoints.admin_treasury_quote import (
     router as admin_treasury_quote_router,
 )
@@ -343,6 +346,7 @@ __all__ = [
     "admin_continual_retest_settings_router",
     "admin_miner_fees_router",
     "admin_outlier_escalation_router",
+    "admin_transform_audit_router",
     "admin_owner_router",
     "admin_quarantine_router",
     "admin_retirement_router",

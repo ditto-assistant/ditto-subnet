@@ -100,6 +100,7 @@ function item(overrides: Partial<CopyReviewConsoleItem> = {}): CopyReviewConsole
       current_decision: 'clear',
       candidate_languages: null,
       reference_languages: null,
+      code_embedding: null,
     },
     ...overrides,
   }

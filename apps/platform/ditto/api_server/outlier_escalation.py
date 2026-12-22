@@ -47,8 +47,7 @@ from typing import Literal
 
 # ---------------------------------------------------------------------------
 # Defaults. These ship as the shipped behaviour and are overridable from the
-# environment (see ``ditto.api_server.endpoints.validator``), mirroring the
-# transform-audit constants (``AUDIT_ALPHA`` / ``TRANSFORM_AUDIT_ENFORCE``).
+# environment (see ``ditto.api_server.endpoints.validator``).
 # ---------------------------------------------------------------------------
 
 # The benchmark generation this safety net is scoped to. v8-v11 keep their exact

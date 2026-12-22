@@ -602,7 +602,6 @@ AUDIT_ALPHA = 0.01
 # Fewest discordant pairs that can produce a verdict: below this the exact test
 # cannot reach ALPHA even on a perfect one-directional run.
 AUDIT_MIN_DISCORDANT = 6
-TRANSFORM_AUDIT_REVIEW_REASON = "transform_audit_brittleness"
 
 # Out-of-band composite escalation settings (issue #476). Score finalization no
 # longer opens an automatic hold from them (automatic score holds retired
@@ -9076,6 +9075,7 @@ async def submit_score(
                         event=EVENT_AUDIT,
                         payload={
                             "miner_hotkey": agent.miner_hotkey,
+                            "bench_version": ticket.bench_version,
                             "audit_pairs": audit_pairs,
                             "transform_audit_pvalue": audit_pvalue,
                             "audit_alpha": AUDIT_ALPHA,

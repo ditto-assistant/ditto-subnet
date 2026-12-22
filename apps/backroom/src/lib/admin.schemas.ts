@@ -8739,6 +8739,15 @@ export const copyReviewLanguageInventorySchema = z.object({
   excluded_bytes: z.number().int().nonnegative().nullish().default(null),
 })
 
+export const copyReviewCodeEmbeddingSchema = z.object({
+  status: z.enum(['available', 'missing', 'model_mismatch']),
+  candidate_model: z.string().nullish().default(null),
+  reference_model: z.string().nullish().default(null),
+  applicable: z.boolean(),
+  cosine: z.number().min(-1).max(1).nullish().default(null),
+  decision_role: z.string().default('advisory'),
+})
+
 export const availableCopyReviewComparisonSchema = z.object({
   availability: z.literal('available'),
   bulk_eligible: z.boolean(),
@@ -8765,6 +8774,7 @@ export const availableCopyReviewComparisonSchema = z.object({
   current_decision: z.string(),
   candidate_languages: copyReviewLanguageInventorySchema.nullish().default(null),
   reference_languages: copyReviewLanguageInventorySchema.nullish().default(null),
+  code_embedding: copyReviewCodeEmbeddingSchema.nullish().default(null),
 })
 
 export const unavailableCopyReviewComparisonSchema = z.object({
@@ -11390,6 +11400,59 @@ export const outlierEscalationInputSchema = z.object({
 })
 
 export type OutlierEscalation = z.infer<typeof outlierEscalationSchema>
+
+type GeneratedTransformAuditPosture =
+  PlatformComponents['schemas']['TransformAuditPostureView']
+type GeneratedTransformAuditEntry =
+  PlatformComponents['schemas']['TransformAuditEntryView']
+type GeneratedTransformAuditResponse =
+  PlatformComponents['schemas']['AdminTransformAuditResponse']
+
+const transformAuditPostureSchema = z.object({
+  audit_bps: z.number().int().min(0).max(10000),
+  audit_alpha: z.number().gt(0).lte(1),
+  min_discordant: z.number().int().positive(),
+  platform_hold_enforced: z.boolean(),
+  scorer_enforced_min_bench_version: z.number().int().positive(),
+  scorer_max_penalty: z.number().min(0).max(1),
+} satisfies PlatformResponseShape<GeneratedTransformAuditPosture>)
+
+const transformAuditEntrySchema = z.object({
+  seq: z.number().int().positive(),
+  agent_id: z.string().uuid(),
+  bench_version: z.number().int().positive().nullish(),
+  created_at: z.string(),
+  both_correct: z.number().int().nonnegative().default(0),
+  base_only: z.number().int().nonnegative().default(0),
+  transform_only: z.number().int().nonnegative().default(0),
+  both_wrong: z.number().int().nonnegative().default(0),
+  discordant: z.number().int().nonnegative(),
+  pvalue: z.number().nullish(),
+  failed: z.boolean(),
+  enforced: z.boolean(),
+} satisfies PlatformResponseShape<GeneratedTransformAuditEntry>)
+
+export const transformAuditSchema = z.object({
+  generated_at: z.string(),
+  posture: transformAuditPostureSchema,
+  total_events: z.number().int().nonnegative(),
+  failed_count: z.number().int().nonnegative(),
+  enforced_count: z.number().int().nonnegative(),
+  latest_created_at: z.string().nullish(),
+  bench_version: z.number().int().positive().nullish(),
+  failed_only: z.boolean().default(false),
+  limit: z.number().int().positive(),
+  events: z.array(transformAuditEntrySchema).max(100),
+  truncated: z.boolean(),
+} satisfies PlatformResponseShape<GeneratedTransformAuditResponse>)
+
+export const transformAuditInputSchema = z.object({
+  limit: z.number().int().min(1).max(100).default(20),
+  failedOnly: z.boolean().default(false),
+  benchVersion: z.number().int().positive().optional(),
+})
+
+export type TransformAudit = z.infer<typeof transformAuditSchema>
 
 // Operator-only per-case v13 claim provenance (issue #1852): the persisted
 // per-case record behind a run's shadow claim-provenance aggregate, keyed by

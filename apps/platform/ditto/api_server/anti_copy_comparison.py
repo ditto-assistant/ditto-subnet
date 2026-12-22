@@ -9,9 +9,11 @@ artifact locations, or credentials, and it has no database or storage dependency
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, replace
-from typing import Any
+from typing import Any, Literal
 
+from ditto.api_server.embedding import cosine as embedding_cosine
 from ditto.api_server.fingerprint import (
     _FP_VERSION,
     _LINE_VERSION,
@@ -57,6 +59,18 @@ class SimilarityEvidence:
 
 
 @dataclass(frozen=True)
+class CodeEmbeddingEvidence:
+    """Wire-safe advisory cosine similarity for one pair's code embeddings."""
+
+    status: Literal["available", "missing", "model_mismatch"]
+    candidate_model: str | None
+    reference_model: str | None
+    applicable: bool
+    cosine: float | None
+    decision_role: str
+
+
+@dataclass(frozen=True)
 class AntiCopyComparison:
     """Wire-ready, aggregate-only result of a pure pair comparison."""
 
@@ -89,6 +103,10 @@ class AntiCopyComparison:
     # feed ``triggered`` or ``current_decision``.
     candidate_languages: dict[str, Any] | None = None
     reference_languages: dict[str, Any] | None = None
+    # Advisory code-embedding similarity when both rows carry same-model,
+    # equal-length vectors. Never feeds ``triggered``, ``current_decision``, or
+    # ``bulk_eligible``.
+    code_embedding: CodeEmbeddingEvidence | None = None
 
     def to_wire(self) -> dict[str, Any]:
         """Return JSON-ready primitives without any submitted fingerprint data."""
@@ -139,6 +157,78 @@ def _similarity(
             and (jaccard >= jaccard_threshold or containment >= containment_threshold)
         ),
         decision_role=decision_role,
+    )
+
+
+def _clean_model_tag(model: str | None) -> str | None:
+    if not isinstance(model, str):
+        return None
+    stripped = model.strip()
+    return stripped or None
+
+
+def _clean_embedding_vector(vector: list[Any] | None) -> list[float] | None:
+    if not isinstance(vector, list) or not vector:
+        return None
+    cleaned: list[float] = []
+    for item in vector:
+        if isinstance(item, bool) or not isinstance(item, int | float):
+            return None
+        val = float(item)
+        if not math.isfinite(val):
+            return None
+        cleaned.append(val)
+    return cleaned
+
+
+def _code_embedding_similarity(
+    candidate: LedgerRow, reference: LedgerRow
+) -> CodeEmbeddingEvidence:
+    """Compute advisory code-embedding cosine without ever throwing or holding."""
+    candidate_model = _clean_model_tag(candidate.code_embed_model)
+    reference_model = _clean_model_tag(reference.code_embed_model)
+    candidate_vec = _clean_embedding_vector(candidate.code_embedding)
+    reference_vec = _clean_embedding_vector(reference.code_embedding)
+    if (
+        candidate_vec is None
+        or reference_vec is None
+        or candidate_model is None
+        or reference_model is None
+    ):
+        return CodeEmbeddingEvidence(
+            status="missing",
+            candidate_model=candidate_model,
+            reference_model=reference_model,
+            applicable=False,
+            cosine=None,
+            decision_role="advisory",
+        )
+    if candidate_model != reference_model or len(candidate_vec) != len(reference_vec):
+        return CodeEmbeddingEvidence(
+            status="model_mismatch",
+            candidate_model=candidate_model,
+            reference_model=reference_model,
+            applicable=False,
+            cosine=None,
+            decision_role="advisory",
+        )
+    score = embedding_cosine(candidate_vec, reference_vec)
+    if not math.isfinite(score):
+        return CodeEmbeddingEvidence(
+            status="missing",
+            candidate_model=candidate_model,
+            reference_model=reference_model,
+            applicable=False,
+            cosine=None,
+            decision_role="advisory",
+        )
+    return CodeEmbeddingEvidence(
+        status="available",
+        candidate_model=candidate_model,
+        reference_model=reference_model,
+        applicable=True,
+        cosine=round(max(-1.0, min(score, 1.0)), 6),
+        decision_role="advisory",
     )
 
 
@@ -272,6 +362,7 @@ def compare_anti_copy_pair(
         containment_threshold=_PROMPT_ADVISORY_TOL,
         decision_role="advisory",
     )
+    code_embedding = _code_embedding_similarity(candidate, reference)
     canonical_lexical_pair = bool(
         lexical.compatible
         and candidate.content_fingerprint
@@ -321,4 +412,5 @@ def compare_anti_copy_pair(
         current_decision=current_decision,
         candidate_languages=stored_language_inventory(candidate.content_fingerprint),
         reference_languages=stored_language_inventory(reference.content_fingerprint),
+        code_embedding=code_embedding,
     )
