@@ -282,6 +282,127 @@ def test_four_bucket_allocation_and_gate_window() -> None:
     assert "hk_overfit" not in comp.weights
 
 
+def _make_gate_eval(
+    *,
+    submission_id: str,
+    coldkey: str,
+    hotkey: str,
+    evaluated_at: datetime,
+    track: str = "agent",
+    rejection_code: str | None = None,
+) -> PopiEvaluation:
+    return PopiEvaluation(
+        evaluation_id=uuid4(),
+        track=track,
+        submission_id=submission_id,
+        miner_coldkey=coldkey,
+        miner_hotkey=hotkey,
+        source_sha256=SHA_B,
+        stage1_gate_passed=True,
+        stage1_score=0.82,
+        council_status="rejected" if rejection_code else "gate_only",
+        recommended_tier=None,
+        council_votes_json=[],
+        rejection_code=rejection_code,
+        public_rationale=None,
+        cited_blog_url=None,
+        cited_submission_id=None,
+        gate_slice_eligible=True,
+        recorded_by="admin",
+        evaluated_at=evaluated_at,
+    )
+
+
+def test_gate_slice_pays_one_slot_per_owner() -> None:
+    """More uploads, hotkeys, or tracks never buy an owner a second gate slot."""
+    now = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+    settings = PopiSettingsValues(gate_target_active_submissions=2)
+    farmer = [
+        _make_gate_eval(
+            submission_id=f"farm-{i}",
+            coldkey="ck_farmer",
+            hotkey=f"hk_farmer_{i % 2}",
+            track="generator" if i == 0 else "agent",
+            evaluated_at=now - timedelta(hours=10 - i),
+        )
+        for i in range(4)
+    ]
+    honest = _make_gate_eval(
+        submission_id="honest",
+        coldkey="ck_honest",
+        hotkey="hk_honest",
+        evaluated_at=now - timedelta(days=2),
+    )
+
+    comp = popi_lane.compute_popi_weights(
+        receipts=[], gate_evaluations=[*farmer, honest], settings=settings, as_of=now
+    )
+
+    # The slot follows the newest qualifying submission (farm-3 -> hk_farmer_1).
+    assert comp.weights == pytest.approx({"hk_farmer_1": 0.06, "hk_honest": 0.06})
+    assert comp.bucket_utilization["gate_slice"].active_load == pytest.approx(2.0)
+    rows = {r.miner_hotkey: r for r in comp.rows}
+    assert rows["hk_farmer_1"].gate_slice_submissions == 1
+
+    # Row order (including a timestamp tie) must not change who is paid.
+    tie = _make_gate_eval(
+        submission_id="farm-0-tie",
+        coldkey="ck_farmer",
+        hotkey="hk_farmer_0",
+        evaluated_at=farmer[-1].evaluated_at,
+    )
+    forward = popi_lane.compute_popi_weights(
+        receipts=[],
+        gate_evaluations=[*farmer, tie, honest],
+        settings=settings,
+        as_of=now,
+    )
+    backward = popi_lane.compute_popi_weights(
+        receipts=[],
+        gate_evaluations=[honest, tie, *reversed(farmer)],
+        settings=settings,
+        as_of=now,
+    )
+    assert forward.weights == backward.weights
+
+
+@pytest.mark.parametrize("code", ["ALREADY_SHIPPED_IN_PRODUCT", "NO_MATERIAL_NOVELTY"])
+def test_gate_slice_excludes_known_work(code: str) -> None:
+    """Rows stored as eligible before the rule changed also stop earning."""
+    now = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+    settings = PopiSettingsValues(gate_target_active_submissions=1)
+    novel = _make_gate_eval(
+        submission_id="novel",
+        coldkey="ck_owner",
+        hotkey="hk_novel",
+        evaluated_at=now - timedelta(days=1),
+    )
+    # A newer known-work rejection must not displace the owner's novel slot.
+    known_same_owner = _make_gate_eval(
+        submission_id="known-1",
+        coldkey="ck_owner",
+        hotkey="hk_known",
+        evaluated_at=now,
+        rejection_code=code,
+    )
+    known_other_owner = _make_gate_eval(
+        submission_id="known-2",
+        coldkey="ck_other",
+        hotkey="hk_other",
+        evaluated_at=now,
+        rejection_code=code,
+    )
+
+    comp = popi_lane.compute_popi_weights(
+        receipts=[],
+        gate_evaluations=[novel, known_same_owner, known_other_owner],
+        settings=settings,
+        as_of=now,
+    )
+
+    assert comp.weights == pytest.approx({"hk_novel": 0.12})
+
+
 def test_dynamic_innovation_scaled_burn_math() -> None:
     """Under-utilized innovation capacity burns automatically instead of overpaying."""
     now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
@@ -563,7 +684,7 @@ async def test_popi_end_to_end_lifecycle(
         assert ev_rej.status_code == 201
         assert ev_rej.json()["council_status"] == "rejected"
         assert ev_rej.json()["rejection_code"] == "ALREADY_SHIPPED_IN_PRODUCT"
-        assert ev_rej.json()["gate_slice_eligible"] is True
+        assert ev_rej.json()["gate_slice_eligible"] is False
 
         # 6. Mint a PoPI receipt -> auto-upserts popi_capabilities
         mint = await client.post(
@@ -624,18 +745,18 @@ async def test_popi_end_to_end_lifecycle(
         hotkeys = {e["miner_hotkey"]: e["total_weight"] for e in lb_data["entries"]}
         # Default capacity targets: agent=10.0 (T2=3.0 -> 30% util -> 0.64*0.3=0.192),
         # generator=4.0 (0 -> 0%), security=4.0 (0 -> 0%),
-        # gate=5 (1 -> 20% util -> 0.12*0.2=0.024).
-        # Unutilized capacity (78.4%) accrues to burn_fraction.
+        # gate=5 (0 -> 0%: the only gate pass was already shipped).
+        # Unutilized capacity (80.8%) accrues to burn_fraction.
         assert hotkeys["hk_winner"] == pytest.approx(0.192, rel=1e-3)
-        assert hotkeys["hk_m1"] == pytest.approx(0.024, rel=1e-3)
-        assert lb_data["burn_fraction"] == pytest.approx(0.784, rel=1e-3)
-        assert lb_data["effective_burn_bps"] == 7840
+        assert "hk_m1" not in hotkeys
+        assert lb_data["burn_fraction"] == pytest.approx(0.808, rel=1e-3)
+        assert lb_data["effective_burn_bps"] == 8080
         agent_util = lb_data["bucket_utilization"]["agent_popi"]["utilization"]
         sec_util = lb_data["bucket_utilization"]["security_popi"]["utilization"]
         gate_util = lb_data["bucket_utilization"]["gate_slice"]["utilization"]
         assert agent_util == pytest.approx(0.3, rel=1e-3)
         assert sec_util == pytest.approx(0.0, rel=1e-3)
-        assert gate_util == pytest.approx(0.2, rel=1e-3)
+        assert gate_util == pytest.approx(0.0, abs=1e-9)
 
         pub_ev = await client.get("/api/v1/public/popi/evaluations/sub-already-shipped")
         assert pub_ev.status_code == 200
@@ -650,8 +771,8 @@ async def test_popi_end_to_end_lifecycle(
             assert env.mode == "shadow"
             assert env.disable_continual_retests is True
             assert env.weights["hk_winner"] == pytest.approx(0.192, rel=1e-3)
-            assert env.burn_fraction == pytest.approx(0.784, rel=1e-3)
-            assert env.effective_burn_bps == 7840
+            assert env.burn_fraction == pytest.approx(0.808, rel=1e-3)
+            assert env.effective_burn_bps == 8080
             assert "agent_popi" in env.bucket_utilization
             assert "security_popi" in env.bucket_utilization
 
@@ -681,9 +802,9 @@ async def test_popi_end_to_end_lifecycle(
         st2 = await client.get("/api/v1/admin/popi/status", headers=ADMIN_HEADERS)
         assert st2.status_code == 200
         st2_body = st2.json()
-        # agent (6400*1.0*0.9=5760) + gate (1200*1.0*0.9=1080) = 6840 paid -> 3160 burn
-        assert st2_body["effective_burn_bps"] == 3160
-        assert st2_body["burn_fraction"] == pytest.approx(0.316, rel=1e-3)
+        # agent (6400*1.0*0.9=5760) + gate (no eligible slot) = 5760 paid -> 4240 burn
+        assert st2_body["effective_burn_bps"] == 4240
+        assert st2_body["burn_fraction"] == pytest.approx(0.424, rel=1e-3)
 
         # 9. Revoke receipt zeroes its weight
         rev = await client.post(
