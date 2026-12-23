@@ -6252,9 +6252,7 @@ class TestQuorumSpreadTelemetry:
                 session,
                 PopiSettingsUpdate(
                     expected_version=0,
-                    settings=PopiSettingsValues(
-                        mode="enforce", agent_stage1_quorum=1
-                    ),
+                    settings=PopiSettingsValues(mode="enforce", agent_stage1_quorum=1),
                     reason="Single-pass Stage-1 quorum under PoPI enforce",
                     actor="ops@test",
                     confirmation=popi_settings_confirmation("enforce"),

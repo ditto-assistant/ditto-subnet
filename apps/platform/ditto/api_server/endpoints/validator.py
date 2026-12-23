@@ -8801,9 +8801,7 @@ async def submit_score(
             from ditto.api_server import popi as popi_lane
 
             popi_settings, _ = await popi_lane.load_settings(session)
-            finalization_quorum = popi_lane.effective_agent_stage1_quorum(
-                popi_settings
-            )
+            finalization_quorum = popi_lane.effective_agent_stage1_quorum(popi_settings)
             agent_scores = await list_scores_for_agent(
                 session, agent_id=agent_id, bench_version=ticket.bench_version
             )

@@ -159,7 +159,7 @@ async def _seed_scored_agent(
     session_maker: async_sessionmaker[AsyncSession],
     *,
     sha256: str,
-    composites: tuple[float, float, float],
+    composites: tuple[float, ...],
     bench_version: int,
     scored_at: datetime = NOW - timedelta(hours=2),
     status: AgentStatus = AgentStatus.SCORED,

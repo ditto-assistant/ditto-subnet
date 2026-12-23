@@ -154,9 +154,7 @@ def _values(row: CathedralEvalSettings | None) -> CathedralEvalSettingsValues:
     )
 
 
-def effective_replicates(
-    values: CathedralEvalSettingsValues, popi_mode: str
-) -> int:
+def effective_replicates(values: CathedralEvalSettingsValues, popi_mode: str) -> int:
     """Effective weight-eligible replicates per agent.
 
     Legacy KOTH always uses ``REPLICATES`` (3). Under PoPI ``enforce`` mode,
@@ -982,9 +980,14 @@ async def ingest_result(
     await close_runner_ticket(session, lease, now)
     lease.updated_at = now
     lease.finished_at = now
-    if verdict is not None and lease.weight_eligible and lease.purpose in (
-        "canary",
-        "cutover",
+    if (
+        verdict is not None
+        and lease.weight_eligible
+        and lease.purpose
+        in (
+            "canary",
+            "cutover",
+        )
     ):
         await _record_verified_cathedral_score(
             session,
@@ -1034,9 +1037,7 @@ async def _record_verified_cathedral_score(
     n_cases = max(0, int(statement["n_cases"]))
     run_id = str(statement.get("run_id") or f"cathedral:{lease.lease_id}")
     dueling_season_id = (
-        UUID(lease.dueling_season_id)
-        if lease.dueling_season_id is not None
-        else None
+        UUID(lease.dueling_season_id) if lease.dueling_season_id is not None else None
     )
     score_details = {
         "source": "cathedral_eval",

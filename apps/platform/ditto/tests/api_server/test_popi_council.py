@@ -396,13 +396,15 @@ def test_parse_judge_response_handles_prose_fences_and_empty_nullable_fields() -
     assert vote2.impact_tier is None
 
     # 3. Multiple JSON objects fail closed (ambiguous).
-    ambiguous = _vote_json(decision="accept", impact_tier="T1") + "\n" + _vote_json(
-        decision="reject", impact_tier=None, rejection_code="NO_MATERIAL_NOVELTY"
+    ambiguous = (
+        _vote_json(decision="accept", impact_tier="T1")
+        + "\n"
+        + _vote_json(
+            decision="reject", impact_tier=None, rejection_code="NO_MATERIAL_NOVELTY"
+        )
     )
     with pytest.raises(CouncilParseError, match="ambiguous"):
-        parse_judge_response(
-            ambiguous, judge=judge, known_capability_slugs=frozenset()
-        )
+        parse_judge_response(ambiguous, judge=judge, known_capability_slugs=frozenset())
 
 
 async def test_openai_compatible_client_logs_sanitized_warning_on_failures(
