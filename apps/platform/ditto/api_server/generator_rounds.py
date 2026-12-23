@@ -115,6 +115,7 @@ from ditto.api_models.generator_rounds import (
 )
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
 from ditto.api_models.validator_capabilities import ValidatorCapabilities
+from ditto.api_server import popi as popi_lane
 from ditto.api_server.generator_challenger_queue import QueueEntry, challenger_queue
 from ditto.api_server.generator_competition import scorer_request_error
 from ditto.api_server.generator_frontier import (
@@ -203,6 +204,7 @@ PUBLISHER_ORDER_DOMAIN = b"dittobench-generator-round-publisher/v1"
 # exactly the seed its commitment promised.
 ROUND_OPEN_CAPACITY_GRACE = timedelta(minutes=10)
 OPEN_DEFERRED_KEY = "open_deferred"
+SINGLE_PASS_GENERATOR_GATE_SKIP_REASON = "single_pass_generator_gate_active"
 
 
 # --- derivations ------------------------------------------------------------
@@ -319,6 +321,7 @@ class ChainPosition:
 @dataclass
 class RoundActions:
     actions: list[str] = field(default_factory=list)
+    skip_reason: str | None = None
 
     def note(self, message: str) -> None:
         logger.info("generator rounds: %s", message)
@@ -1555,65 +1558,95 @@ async def advance_rounds(
         for note in await drop_ineligible_panel_agents(session, row, now=now):
             out.note(note)
 
-    # 2. Commit the next round ahead of time. It opens where the current
-    # round ends and spans the current setting's epochs.
-    if await get_round(session, current + 1) is None:
-        session.add(
-            _commit_row(
-                current + 1,
+    # Match validator_generator_round.request_generator_round_job: when PoPI's
+    # single-pass generator gate is active (regardless of popi_settings.mode),
+    # validators receive 204 for legacy multi-epoch panel leases. Keep closing
+    # in-flight rounds, dropping ineligible panel agents, settling commitment
+    # publications, revealing past rounds, and advancing dueling seasons, but
+    # skip committing or opening new doomed legacy rounds.
+    popi_settings, _ = await popi_lane.load_settings(session)
+    if popi_settings.single_pass_generator_gate:
+        out.skip_reason = SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
+        opening = await get_round(session, current, for_update=True)
+        if opening is not None and opening.status == "committed":
+            void_round(
+                opening,
+                f"{SINGLE_PASS_GENERATOR_GATE_SKIP_REASON}: legacy multi-epoch "
+                "generator rounds paused while single_pass_generator_gate is enabled",
+                now=now,
+            )
+            out.note(
+                f"round {current}: void ({SINGLE_PASS_GENERATOR_GATE_SKIP_REASON})"
+            )
+        else:
+            out.note(
+                f"round {current}: skipped commit/open "
+                f"({SINGLE_PASS_GENERATOR_GATE_SKIP_REASON}: legacy multi-epoch "
+                "rounds paused while single_pass_generator_gate is enabled)"
+            )
+    else:
+        # 2. Commit the next round ahead of time. It opens where the current
+        # round ends and spans the current setting's epochs.
+        if await get_round(session, current + 1) is None:
+            session.add(
+                _commit_row(
+                    current + 1,
+                    settings=settings,
+                    first_epoch=clock.next_round_epoch,
+                    epochs_per_round=per,
+                    epoch_index=position.subnet_epoch_index,
+                    now=now,
+                )
+            )
+            out.note(f"round {current + 1}: committed")
+
+        # 3. Open the current round.
+        opening = await get_round(session, current, for_update=True)
+        first_epoch = (
+            clock.first_epoch if opening is None else opening.first_epoch_index
+        )
+        if opening is None:
+            late = _commit_row(
+                current,
                 settings=settings,
-                first_epoch=clock.next_round_epoch,
-                epochs_per_round=per,
+                first_epoch=clock.first_epoch,
+                epochs_per_round=clock.epochs_per_round,
                 epoch_index=position.subnet_epoch_index,
                 now=now,
             )
-        )
-        out.note(f"round {current + 1}: committed")
-
-    # 3. Open the current round.
-    opening = await get_round(session, current, for_update=True)
-    first_epoch = clock.first_epoch if opening is None else opening.first_epoch_index
-    if opening is None:
-        late = _commit_row(
-            current,
-            settings=settings,
-            first_epoch=clock.first_epoch,
-            epochs_per_round=clock.epochs_per_round,
-            epoch_index=position.subnet_epoch_index,
-            now=now,
-        )
-        late.commitment_publication = "disabled"
-        void_round(late, "not committed before the round opened", now=now)
-        session.add(late)
-        out.note(f"round {current}: void (not committed in time)")
-    elif opening.status == "committed":
-        if position.subnet_epoch_index != first_epoch:
-            # The seed binds the boundary block of the round's first epoch, and
-            # only the latest boundary is observable: a round the loop reaches
-            # late cannot be opened on the block its commitment promised.
-            _void_unopened(opening, "round opening epoch was missed", now=now)
-            out.note(f"round {current}: void (opening epoch missed)")
-        elif opening.committed_epoch_index >= first_epoch:
-            void_round(opening, "not committed before the round opened", now=now)
-            out.note(f"round {current}: void (committed too late)")
-        else:
-            await open_round(
-                session, opening, resolved=resolved, position=position, now=now
-            )
-            deferral = open_deferral(opening)
-            if opening.status == "committed" and deferral is not None:
-                out.note(
-                    f"round {current}: opening deferred (attempt "
-                    f"{deferral.get('attempts')}, until {deferral.get('until')}): "
-                    f"{deferral.get('reason')}"
-                )
-            elif opening.status == "skipped":
-                out.note(
-                    f"round {current}: skipped ({SKIPPED_UNCHANGED}: same columns "
-                    f"and panel as round {skipped_round_source(opening.generation)})"
-                )
+            late.commitment_publication = "disabled"
+            void_round(late, "not committed before the round opened", now=now)
+            session.add(late)
+            out.note(f"round {current}: void (not committed in time)")
+        elif opening.status == "committed":
+            if position.subnet_epoch_index != first_epoch:
+                # The seed binds the boundary block of the round's first epoch, and
+                # only the latest boundary is observable: a round the loop reaches
+                # late cannot be opened on the block its commitment promised.
+                _void_unopened(opening, "round opening epoch was missed", now=now)
+                out.note(f"round {current}: void (opening epoch missed)")
+            elif opening.committed_epoch_index >= first_epoch:
+                void_round(opening, "not committed before the round opened", now=now)
+                out.note(f"round {current}: void (committed too late)")
             else:
-                out.note(f"round {current}: {opening.status}")
+                await open_round(
+                    session, opening, resolved=resolved, position=position, now=now
+                )
+                deferral = open_deferral(opening)
+                if opening.status == "committed" and deferral is not None:
+                    out.note(
+                        f"round {current}: opening deferred (attempt "
+                        f"{deferral.get('attempts')}, until {deferral.get('until')}): "
+                        f"{deferral.get('reason')}"
+                    )
+                elif opening.status == "skipped":
+                    source_round = skipped_round_source(opening.generation)
+                    out.note(
+                        f"round {current}: skipped ({SKIPPED_UNCHANGED}: same columns "
+                        f"and panel as round {source_round})"
+                    )
+                else:
+                    out.note(f"round {current}: {opening.status}")
 
     # 4. Settle the publication of every round that left ``committed``: no
     # validator is asked to publish a commitment once its round opened.
@@ -3707,6 +3740,7 @@ class GeneratorRoundLoop:
             last_error=None,
             last_actions=[],
             ticks=0,
+            last_skip_reason=None,
         )
 
     async def start(self) -> None:
@@ -3795,6 +3829,7 @@ class GeneratorRoundLoop:
         now = now or datetime.now(UTC)
         actions = RoundActions()
         error: str | None = None
+        skip_reason: str | None = None
         try:
             async with self._session_maker() as session:
                 resolved = await load_settings(session)
@@ -3810,6 +3845,8 @@ class GeneratorRoundLoop:
             for note in await self._advance_prescreens(now, None):
                 actions.note(note)
             if resolved.settings.mode == "off":
+                skip_reason = "mode_off"
+                actions.skip_reason = skip_reason
                 self.schedule = GeneratorRoundSchedule(
                     mode="off", epochs_per_round=per, observed_at=now
                 )
@@ -3834,6 +3871,8 @@ class GeneratorRoundLoop:
                 )
             # advance_rounds already logged its own actions.
             actions.actions.extend(advanced.actions)
+            skip_reason = advanced.skip_reason
+            actions.skip_reason = skip_reason
             # Pre-warm dueling slices for open seasons in an independent
             # transaction so validators do not stall on 503s after a season
             # opens or newly screened agents enter EVALUATING.
@@ -3861,6 +3900,9 @@ class GeneratorRoundLoop:
                 last_error=error,
                 last_actions=actions.actions[-20:],
                 ticks=self.status.ticks + 1,
+                last_skip_reason=(
+                    skip_reason if error is None else self.status.last_skip_reason
+                ),
             )
 
 

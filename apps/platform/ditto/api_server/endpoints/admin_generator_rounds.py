@@ -72,6 +72,7 @@ from ditto.api_models.generator_rounds import (
     void_round_confirmation,
 )
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_server import popi as popi_lane
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.endpoints.admin_ath_rulings import ActorDep, actor_slug
 from ditto.api_server.endpoints.admin_quarantine import require_admin
@@ -103,6 +104,7 @@ from ditto.api_server.generator_rounds import (
     FINAL_ROUND_STATUSES,
     ROUND_COMMITMENT_PUBLISHERS,
     ROUND_OPEN_CAPACITY_GRACE,
+    SINGLE_PASS_GENERATOR_GATE_SKIP_REASON,
     GeneratorRoundLoop,
     attempt_views,
     choose_round_bench_version,
@@ -174,6 +176,9 @@ class GeneratorRoundLoopResponse(BaseModel):
     """Rounds ever skipped as unchanged."""
     last_skipped_round: GeneratorRoundSkipView | None = None
     """The newest skipped round and the scored round it carried forward."""
+    single_pass_generator_gate: bool | None = None
+    """Whether ``popi_settings.single_pass_generator_gate`` is suppressing new
+    legacy multi-epoch round commitments and openings."""
 
 
 class GeneratorRoundTickResponse(BaseModel):
@@ -265,6 +270,7 @@ async def admin_round_loop(
     """The round driver's last tick: actions taken, errors, chain position,
     and whether (and when last) it skipped an unchanged round."""
     resolved = await load_settings(session)
+    popi_settings, _ = await popi_lane.load_settings(session)
     skipped = await skipped_round_views(session, limit=1)
     loop = _loop(request)
     return GeneratorRoundLoopResponse(
@@ -274,6 +280,7 @@ async def admin_round_loop(
         skip_unchanged_rounds=resolved.settings.skip_unchanged_rounds,
         skipped_rounds=(await round_counts_by_status(session)).get("skipped", 0),
         last_skipped_round=skipped[0] if skipped else None,
+        single_pass_generator_gate=popi_settings.single_pass_generator_gate,
     )
 
 
@@ -402,6 +409,14 @@ async def admin_round_preview(
         blockers.append(
             "validator_rounds_enabled is false: rounds generate but no validator "
             "runs the panel"
+        )
+    popi_settings, _ = await popi_lane.load_settings(session)
+    if popi_settings.single_pass_generator_gate:
+        blockers.append(
+            f"{SINGLE_PASS_GENERATOR_GATE_SKIP_REASON}: "
+            "popi_settings.single_pass_generator_gate is true; legacy "
+            "multi-epoch generator rounds are paused while single-pass "
+            "Stage-1 qualification and PoBI council run"
         )
     now = datetime.now(UTC)
     contract = await choose_round_bench_version(
