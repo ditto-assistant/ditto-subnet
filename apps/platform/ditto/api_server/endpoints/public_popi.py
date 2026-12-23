@@ -156,8 +156,12 @@ async def public_popi_receipts(
     count = int(await session.scalar(count_stmt) or 0)
     values, _ = await lane.load_settings(session)
     now = datetime.now(UTC)
+    impact = await lane.load_current_impact(session, rows)
     return PopiReceiptPage(
-        items=[lane.receipt_to_row(r, settings=values, as_of=now) for r in rows],
+        items=[
+            lane.receipt_to_row(r, settings=values, as_of=now, impact=impact)
+            for r in rows
+        ],
         count=count,
         limit=limit,
         offset=offset,
@@ -193,8 +197,11 @@ async def public_popi_submission_evaluations(
         )
     ).all()
     count = int(await session.scalar(count_stmt) or 0)
+    impact = (await lane.load_current_impact(session, rows)).values()
     return PopiEvaluationPage(
-        items=[lane.evaluation_to_row(e, public_view=True) for e in rows],
+        items=[
+            lane.evaluation_to_row(e, public_view=True, impact=impact) for e in rows
+        ],
         count=count,
         limit=limit,
         offset=offset,

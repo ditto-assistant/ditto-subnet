@@ -243,6 +243,40 @@ describe("PopiPage", () => {
     );
   });
 
+  it("labels agent receipts with their impact and shows overrides with the reason", async () => {
+    mockStandardEndpoints();
+    const base = vi.mocked(getJSON).getMockImplementation()!;
+    vi.mocked(getJSON).mockImplementation(async (path: string) => {
+      if (path.startsWith("/public/popi/receipts")) {
+        return {
+          ...SAMPLE_RECEIPTS,
+          items: [
+            {
+              ...SAMPLE_RECEIPTS.items[0]!,
+              impact: {
+                outcome: "not_measured",
+                label: "Impact not measured",
+                feature_slug: null,
+                metric: null,
+                sample_size: null,
+                eval_set_commitment: null,
+                measured_at: null,
+              },
+              impact_override: true,
+              impact_override_reason: "Owner approved early",
+            },
+          ],
+        };
+      }
+      return base(path);
+    });
+    render(() => <PopiPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Receipts (1)" }));
+    expect(await screen.findByTestId("popi-impact-label")).toHaveTextContent("Impact not measured");
+    expect(screen.getByText("Impact override")).toBeInTheDocument();
+    expect(screen.getByText(/Reason: Owner approved early/)).toBeInTheDocument();
+  });
+
   it("shows a clear preview/migration prep banner when mode is off", async () => {
     mockStandardEndpoints({ mode: "off", effective_burn_bps: 10000, burn_fraction: 1.0 });
     render(() => <PopiPage />);

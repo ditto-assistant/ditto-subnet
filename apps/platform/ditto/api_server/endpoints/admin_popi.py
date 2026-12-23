@@ -4,7 +4,8 @@ All routes require the Platform admin bearer token (called server-side by
 Backroom). Settings updates require optimistic concurrency (``expected_version``),
 an operator ``reason`` (>= 8 chars), ``actor``, and the exact confirmation phrase
 ``APPLY POPI <MODE>``. Receipt minting requires ``MINT POPI RECEIPT <slug>`` and
-automatically upserts the Public Shipped-Capabilities Catalog.
+automatically upserts the Public Shipped-Capabilities Catalog. Agent receipts also
+need a qualifying impact record (``popi_impact``) or a public override.
 """
 
 from __future__ import annotations
@@ -26,6 +27,9 @@ from ditto.api_models.popi import (
     PopiEvaluationRecordRequest,
     PopiEvaluationRetryRequest,
     PopiEvaluationRow,
+    PopiImpactRecordPage,
+    PopiImpactRecordRequest,
+    PopiImpactRecordRow,
     PopiPublicTracksResponse,
     PopiReceiptMintRequest,
     PopiReceiptPage,
@@ -37,6 +41,7 @@ from ditto.api_models.popi import (
     PopiTrack,
 )
 from ditto.api_server import popi as lane
+from ditto.api_server import popi_impact
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.db.models import PopiCapability, PopiEvaluation, PopiReceipt
@@ -121,8 +126,12 @@ async def list_popi_receipts(
     count = int(await session.scalar(count_stmt) or 0)
     values, _ = await lane.load_settings(session)
     now = datetime.now(UTC)
+    impact = await lane.load_current_impact(session, rows)
     return PopiReceiptPage(
-        items=[lane.receipt_to_row(r, settings=values, as_of=now) for r in rows],
+        items=[
+            lane.receipt_to_row(r, settings=values, as_of=now, impact=impact)
+            for r in rows
+        ],
         count=count,
         limit=limit,
         offset=offset,
@@ -148,6 +157,37 @@ async def revoke_popi_receipt(
 ) -> PopiReceiptRow:
     async with session.begin():
         return await lane.revoke_receipt(session, receipt_id, payload)
+
+
+@router.get("/impact", response_model=PopiImpactRecordPage)
+async def list_popi_impact_records(
+    _admin: AdminDep,
+    session: SessionDep,
+    submission_id: Annotated[str | None, Query(max_length=128)] = None,
+    feature_slug: Annotated[str | None, Query(max_length=96)] = None,
+    include_superseded: bool = True,
+    limit: LimitQuery = 50,
+    offset: OffsetQuery = 0,
+) -> PopiImpactRecordPage:
+    """Impact records newest first, including replaced ones by default."""
+    return await popi_impact.list_impact_records(
+        session,
+        submission_id=submission_id,
+        feature_slug=feature_slug,
+        include_superseded=include_superseded,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/impact", response_model=PopiImpactRecordRow, status_code=201)
+async def record_popi_impact(
+    payload: PopiImpactRecordRequest,
+    _admin: AdminDep,
+    session: SessionDep,
+) -> PopiImpactRecordRow:
+    async with session.begin():
+        return await lane.record_impact(session, payload)
 
 
 @router.get("/capabilities", response_model=PopiCapabilityPage)
@@ -230,8 +270,9 @@ async def list_popi_evaluations(
         )
     ).all()
     count = int(await session.scalar(count_stmt) or 0)
+    impact = (await lane.load_current_impact(session, rows)).values()
     return PopiEvaluationPage(
-        items=[lane.evaluation_to_row(e) for e in rows],
+        items=[lane.evaluation_to_row(e, impact=impact) for e in rows],
         count=count,
         limit=limit,
         offset=offset,

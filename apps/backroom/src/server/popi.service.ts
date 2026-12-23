@@ -1,18 +1,22 @@
 import {
   listPopiCapabilitiesInputSchema,
   listPopiEvaluationsInputSchema,
+  listPopiImpactInputSchema,
   listPopiReceiptsInputSchema,
   mintPopiReceiptInputSchema,
   popiCapabilityPageSchema,
   popiCapabilityRowSchema,
   popiEvaluationPageSchema,
   popiEvaluationRowSchema,
+  popiImpactPageSchema,
+  popiImpactRowSchema,
   popiReceiptPageSchema,
   popiReceiptRowSchema,
   popiSettingsViewSchema,
   popiStatusResponseSchema,
   popiTracksResponseSchema,
   recordPopiEvaluationInputSchema,
+  recordPopiImpactInputSchema,
   retryPopiEvaluationInputSchema,
   setPopiSettingsInputSchema,
   updatePopiTrackInstructionsInputSchema,
@@ -117,6 +121,14 @@ export async function setPopiSettings(rawInput: unknown, actor: string) {
   const nextSettings = {
     ...current.settings,
     ...input.settings,
+    ...(input.settings.impact_thresholds
+      ? {
+          impact_thresholds: {
+            ...current.settings.impact_thresholds,
+            ...input.settings.impact_thresholds,
+          },
+        }
+      : {}),
     ...(mergedTrackInstructions !== undefined
       ? { track_instructions: mergedTrackInstructions }
       : {}),
@@ -176,6 +188,28 @@ export async function recordPopiEvaluation(rawInput: unknown, actor: string) {
     body: { ...input, actor },
   })
   return popiEvaluationRowSchema.parse(payload)
+}
+
+export async function listPopiImpact(rawInput: unknown = {}) {
+  const input = listPopiImpactInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    limit: String(input.limit),
+    offset: String(input.offset),
+    include_superseded: String(input.includeSuperseded),
+  })
+  if (input.submissionId) params.set('submission_id', input.submissionId)
+  if (input.featureSlug) params.set('feature_slug', input.featureSlug)
+  return popiImpactPageSchema.parse(await platformAdminRequest(`${BASE}/impact?${params}`))
+}
+
+export async function recordPopiImpact(rawInput: unknown, actor: string) {
+  const input = recordPopiImpactInputSchema.parse(rawInput)
+  const payload = await platformAdminRequest(`${BASE}/impact`, {
+    method: 'POST',
+    actor,
+    body: { ...input, actor },
+  })
+  return popiImpactRowSchema.parse(payload)
 }
 
 export async function mintPopiReceipt(rawInput: unknown, actor: string) {

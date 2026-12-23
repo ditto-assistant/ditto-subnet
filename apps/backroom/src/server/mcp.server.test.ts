@@ -968,6 +968,8 @@ describe('Backroom MCP tools', () => {
         'update_popi_track_instructions',
         'record_popi_evaluation',
         'retry_popi_evaluation',
+        'list_popi_impact',
+        'record_popi_impact',
         'mint_popi_receipt',
         'get_mac_compute_status',
         'get_mac_compute_settings',
@@ -1258,7 +1260,10 @@ describe('Backroom MCP tools', () => {
     // Adding get_popi_tracks, update_popi_track_instructions, and
     // security_target_repos / track_instructions fields on set_popi_settings
     // brings the catalog to 261,520 bytes; keep ~1 KB headroom.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(262_500)
+    // The PoPI impact rule (list_popi_impact, record_popi_impact, impact_thresholds
+    // on set_popi_settings, and the override fields on mint_popi_receipt; one-line
+    // summaries, detail in tool help) measures 265,042 bytes; keep ~1 KB headroom.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(266_000)
     const retiredTools = [
       'get_l2_report_canary',
       'get_l2_report_canary_preflight',

@@ -17,6 +17,7 @@ Confirm both PoPI migrations are applied on production Platform Postgres:
 | `apps/platform/alembic/versions/2026_12_20_add_popi_mechanism.py` | `e92a4b7d3f10` | Creates `popi_settings`, `popi_settings_audit`, `popi_capabilities`, `popi_receipts`, `popi_evaluations` (default `mode = 'off'`, all cost-cut toggles `false`). |
 | `apps/platform/alembic/versions/2026_12_20_za_add_popi_dynamic_burn.py` | `f14c8d2a9b31` | Adds dynamic innovation-scaled burn capacity fields (`agent_target_active_credits`, `generator_target_active_credits`, `gate_target_active_submissions`, `min_burn_bps`). |
 | `apps/platform/alembic/versions/2026_12_23_add_popi_eval_retry_and_generator_semver.py` | `e61c3f9a8b52` | Adds evaluation retry superseding metadata (`superseded_at`, `superseded_by`, `superseded_reason`) and optional `generator_semver` tracking on `popi_receipts` and `popi_capabilities`. |
+| `apps/platform/alembic/versions/2026_12_23_zc_add_popi_impact_records.py` | `b94f6c2d1e85` | Adds append-only `popi_impact_records`, the impact columns on `popi_receipts`, and `popi_settings.impact_thresholds`. Existing receipts are not rewritten. |
 
 Check the live migration head (read-only):
 
@@ -179,7 +180,7 @@ uv run python -m ditto.api_server.popi_council \
   --stage1-score 0.86
 ```
 
-- `unanimous_accept` / `tiebreaker_accept` → persisted as `council_status = "accepted"` with conservative `recommended_tier` (`T1`/`T2`/`T3`); queue for private productization, then call Backroom MCP `mint_popi_receipt` (`confirmation: "MINT POPI RECEIPT <feature_slug>"`) once merged and blogged.
+- `unanimous_accept` / `tiebreaker_accept` → persisted as `council_status = "accepted"` with conservative `recommended_tier` (`T1`/`T2`/`T3`); queue for private productization. Once merged and blogged, mint the receipt. An agent receipt first needs a measured impact (section 3.3).
 - `unanimous_reject` / `tiebreaker_reject` → persisted as `council_status = "rejected"` with structured `rejection_code` and sanitized `public_rationale`.
 - Split without tiebreaker, or any model/JSON/schema error → fails closed to `council_status = "needs_human_review"`.
 
@@ -200,6 +201,56 @@ To requeue a stale or transient-error evaluation (for example a single-vote `nee
 | `PATCH` (`x.y.z`) | `20.0.1` | `T1` | Bug, verifier, or realism fixes within the current benchmark. No leaderboard reset. |
 | `MINOR` (`x.y.0`) | `20.1.0` | `T2` | Reusable new failure-mode or simulator family ported from a miner; additive/rolling minor within the active integer `bench_version`. |
 | `MAJOR` (`x.0.0`) | `21.0.0` | `T3` | Structural benchmark paradigm shift introducing a new integer `bench_version`. |
+
+## 3.3 Measured Impact Before an Agent Receipt
+
+A new agent receipt needs an on/off test of its feature. Platform checks this when the receipt is minted. A `human_override` council verdict does not get around it. Generator and security receipts keep their own rules.
+
+| Outcome | Rule | Can it be minted? |
+| --- | --- | --- |
+| `gain` | The metric improves by at least `min_gain`, and the interval is entirely above zero | Yes |
+| `neutral` | The interval rules out a drop of `max_neutral_drop` or more | Only if a blind side-by-side comparison clearly prefers the feature |
+| `harm` | The interval is entirely below zero | No. Fix the feature and measure again |
+| `not_measured` | No record, too few questions, or an interval too wide to rule out a meaningful drop | No |
+
+Platform decides the outcome from the numbers. The operator does not choose it.
+
+### Thresholds that need the owner's confirmation
+
+**These defaults are proposed, not approved.** `settings.impact_thresholds.owner_confirmed` stays `false` until Peyton approves them. Change them with `set_popi_settings`; every change is audited.
+
+| Setting | Proposed default | Meaning |
+| --- | --- | --- |
+| `min_sample_size` | `1000` | Fewest questions answered both on and off |
+| `min_confidence_level` | `0.95` | Lowest accepted interval level |
+| `min_gain` | `0.02` | Smallest improvement called a gain (2 points). A smaller real gain is `neutral` |
+| `max_neutral_drop` | `0.01` | Drop that a `neutral` result must rule out (1 point) |
+| `min_blind_comparisons` | `100` | Fewest blind comparisons, ties included |
+| `min_blind_preference` | `0.60` | Share that must prefer the feature, with a tie counted as half. The 95% interval must also exclude an even split |
+
+A `neutral` result usually needs more than the minimum sample: at least 1,900 questions if 5% of answers differ between on and off, and at least 3,800 if 10% differ.
+
+### Minting an agent receipt
+
+1. Find the accepted evaluation with `list_popi_evaluations` and note its `evaluation_id`.
+2. Run the on/off test on the build that will ship. Commit to the question set before the run.
+3. Call `record_popi_impact` with `evaluation_id`, `feature_slug`, `metric`, `sample_size`, `off_value`, `on_value`, the interval, `eval_set_commitment`, `code_revision`, and `confirmation: "RECORD POPI IMPACT <feature_slug>"`. Values are fractions, so 2 points is `0.02`. Add `blind_comparison` counts if a comparison was run.
+4. Read `outcome` and `mintable` in the response. `outcome_detail` says which rule decided it.
+5. If `mintable` is `true`, call `mint_popi_receipt` with the same `submission_id`, `source_sha256` and `feature_slug`. Platform finds the record itself.
+
+To correct a record or measure a fixed feature again, call `record_popi_impact` with `supersedes_id` set to the current record and a `correction_reason`. The old record stays, and the newest one decides. `list_popi_impact` shows the full history.
+
+A record must also meet the thresholds in force on the day of minting.
+
+### Overrides
+
+To mint without a qualifying result, add `impact_override_reason` and `impact_override_confirmation: "OVERRIDE POPI IMPACT <feature_slug>"` to `mint_popi_receipt`. The receipt is then marked as an override everywhere, and **the reason is public**, so leave out private details.
+
+### Existing receipts
+
+Agent receipts minted before this rule keep paying and are labelled "Impact not measured". To record a later test, pass `receipt_id` instead of `evaluation_id`. That changes the public label only. Lowering or revoking a receipt is a separate decision.
+
+Public endpoints, the dashboard and `ditto popi receipts` show the label, metric, sample size, set commitment and date. The measured values stay in Backroom.
 
 ---
 

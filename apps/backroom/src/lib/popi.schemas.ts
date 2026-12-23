@@ -66,6 +66,18 @@ export const popiTrackInstructionsMapSchema = z.object({
   mac_runner_security: popiTrackInstructionSchema.optional(),
 })
 
+// Impact rule for agent receipts. The numbers are proposed defaults until
+// owner_confirmed is true.
+const popiImpactThresholdsSchema = z.object({
+  owner_confirmed: z.boolean(),
+  min_sample_size: z.number().int().min(1).max(1000000),
+  min_confidence_level: z.number().min(0.8).lt(1),
+  min_gain: z.number().min(0).max(1),
+  max_neutral_drop: z.number().gt(0).max(1),
+  min_blind_comparisons: z.number().int().min(1).max(1000000),
+  min_blind_preference: z.number().gt(0.5).max(1),
+})
+
 export const popiSettingsValuesSchema = z.object({
   mode: popiMode,
   hybrid_popi_share_bps: z.number().int().min(0).max(10000),
@@ -99,6 +111,7 @@ export const popiSettingsValuesSchema = z.object({
   agent_stage1_quorum: z.number().int().min(1).max(3),
   security_target_repos: z.array(targetRepo).min(1).max(32).optional(),
   track_instructions: popiTrackInstructionsMapSchema.optional(),
+  impact_thresholds: popiImpactThresholdsSchema.optional(),
 })
 
 export const popiSettingsViewSchema = z.object({
@@ -138,6 +151,8 @@ export const popiStatusResponseSchema = z.object({
   active_agent_receipts: z.number().int(),
   active_generator_receipts: z.number().int(),
   active_security_receipts: z.number().int().default(0),
+  agent_receipts_impact_not_measured: z.number().int().optional(),
+  agent_receipts_impact_override: z.number().int().optional(),
   revoked_receipts: z.number().int(),
   capabilities_count: z.number().int(),
   gate_slice_active_submissions: z.number().int(),
@@ -183,6 +198,8 @@ export const popiReceiptPageSchema = z.object({
   offset: z.number().int(),
 })
 
+export const popiImpactPageSchema = popiReceiptPageSchema
+
 export const popiCapabilityPageSchema = z.object({
   items: z.array(z.record(z.string(), z.unknown())),
   count: z.number().int(),
@@ -199,6 +216,7 @@ export const popiEvaluationPageSchema = z.object({
 
 export const popiCapabilityRowSchema = z.record(z.string(), z.unknown())
 export const popiReceiptRowSchema = z.record(z.string(), z.unknown())
+export const popiImpactRowSchema = z.record(z.string(), z.unknown())
 export const popiEvaluationRowSchema = z.record(z.string(), z.unknown())
 
 // --- Compact MCP tool input schemas (keep catalog JSON tight) ---
@@ -260,8 +278,9 @@ export const setPopiSettingsInputSchema = z
   .object({
     expectedVersion: z.number().int().min(0),
     settings: popiSettingsValuesSchema
-      .omit({ track_instructions: true })
+      .omit({ track_instructions: true, impact_thresholds: true })
       .extend({
+        impact_thresholds: popiImpactThresholdsSchema.partial().strict(),
         track_instructions: z.partialRecord(
           popiTrack,
           popiTrackInstructionPatchSchema,
@@ -321,6 +340,44 @@ export const recordPopiEvaluationInputSchema = z
   })
   .strict()
 
+export const listPopiImpactInputSchema = z
+  .object({
+    submissionId: z.string().min(1).max(128).optional(),
+    featureSlug: slug.optional(),
+    includeSuperseded: z.boolean().default(true),
+    limit: z.number().int().min(1).max(200).default(50),
+    offset: z.number().int().min(0).max(100000).default(0),
+  })
+  .strict()
+
+export const recordPopiImpactInputSchema = z
+  .object({
+    evaluation_id: z.string().uuid().optional(),
+    receipt_id: z.string().uuid().optional(),
+    feature_slug: slug,
+    metric: slug,
+    sample_size: z.number().int().min(1),
+    off_value: z.number().min(0).max(1),
+    on_value: z.number().min(0).max(1),
+    interval_low: z.number().min(-1).max(1),
+    interval_high: z.number().min(-1).max(1),
+    confidence_level: z.number().gt(0).lt(1).default(0.95),
+    blind_comparison: z
+      .object({
+        on_preferred: z.number().int().min(0),
+        off_preferred: z.number().int().min(0),
+        ties: z.number().int().min(0),
+      })
+      .strict()
+      .optional(),
+    eval_set_commitment: sha256,
+    code_revision: z.string().regex(/^([0-9a-f]{40}|[0-9a-f]{64})$/),
+    supersedes_id: z.string().uuid().optional(),
+    correction_reason: z.string().min(8).max(2000).optional(),
+    confirmation: z.string().min(1).max(128),
+  })
+  .strict()
+
 export const mintPopiReceiptInputSchema = z
   .object({
     track: popiTrack,
@@ -352,6 +409,8 @@ export const mintPopiReceiptInputSchema = z
     disclosure_channel: popiDisclosureChannel.optional(),
     target_repo: z.string().min(1).max(200).optional(),
     generator_semver: semver.optional(),
+    impact_override_reason: z.string().min(8).max(2000).optional(),
+    impact_override_confirmation: z.string().max(128).optional(),
     confirmation: z.string().min(1).max(128),
   })
   .strict()

@@ -19,6 +19,7 @@ from sqlalchemy import (
     Date,
     Enum,
     Float,
+    ForeignKey,
     ForeignKeyConstraint,
     Identity,
     Index,
@@ -18347,6 +18348,9 @@ class PopiSettings(Base):
     track_instructions: Mapped[dict | None] = mapped_column(
         JSONB, nullable=True, default=None
     )
+    impact_thresholds: Mapped[dict | None] = mapped_column(
+        JSONB, nullable=True, default=None
+    )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     updated_by: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
@@ -18427,6 +18431,16 @@ class PopiReceipt(Base):
     disclosure_channel: Mapped[str | None] = mapped_column(Text, nullable=True)
     target_repo: Mapped[str | None] = mapped_column(Text, nullable=True)
     generator_semver: Mapped[str | None] = mapped_column(Text, nullable=True)
+    impact_record_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True),
+        ForeignKey(
+            "popi_impact_records.impact_record_id",
+            name="popi_receipts_impact_record_fkey",
+            use_alter=True,
+        ),
+        nullable=True,
+    )
+    impact_override_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     minted_by: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
@@ -18491,6 +18505,10 @@ class PopiReceipt(Base):
             "generator_semver IS NULL OR "
             "generator_semver ~ '^[0-9]+\\.[0-9]+\\.[0-9]+$'",
             name="popi_receipts_generator_semver_check",
+        ),
+        CheckConstraint(
+            "impact_override_reason IS NULL OR length(impact_override_reason) >= 8",
+            name="popi_receipts_impact_override_reason_check",
         ),
         CheckConstraint(
             "length(minted_by) BETWEEN 1 AND 320", name="popi_receipts_minted_by_check"
@@ -18561,6 +18579,112 @@ class PopiEvaluation(Base):
         Index("popi_evaluations_submission_idx", "submission_id"),
         Index("popi_evaluations_status_idx", "council_status", "evaluated_at"),
         Index("popi_evaluations_gate_slice_idx", "gate_slice_eligible", "evaluated_at"),
+    )
+
+
+class PopiImpactRecord(Base):
+    """Append-only on/off measurement of one agent PoPI feature."""
+
+    __tablename__ = "popi_impact_records"
+
+    impact_record_id: Mapped[UUID] = mapped_column(
+        SaUUID(as_uuid=True), primary_key=True
+    )
+    submission_id: Mapped[str] = mapped_column(Text, nullable=False)
+    source_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    feature_slug: Mapped[str] = mapped_column(Text, nullable=False)
+    evaluation_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True),
+        ForeignKey(
+            "popi_evaluations.evaluation_id",
+            name="popi_impact_records_evaluation_fkey",
+        ),
+        nullable=True,
+    )
+    receipt_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True),
+        ForeignKey("popi_receipts.receipt_id", name="popi_impact_records_receipt_fkey"),
+        nullable=True,
+    )
+    metric: Mapped[str] = mapped_column(Text, nullable=False)
+    sample_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    off_value: Mapped[float] = mapped_column(Float, nullable=False)
+    on_value: Mapped[float] = mapped_column(Float, nullable=False)
+    interval_low: Mapped[float] = mapped_column(Float, nullable=False)
+    interval_high: Mapped[float] = mapped_column(Float, nullable=False)
+    confidence_level: Mapped[float] = mapped_column(Float, nullable=False)
+    blind_on_preferred: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    blind_off_preferred: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    blind_ties: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    eval_set_commitment: Mapped[str] = mapped_column(Text, nullable=False)
+    code_revision: Mapped[str] = mapped_column(Text, nullable=False)
+    outcome: Mapped[str] = mapped_column(Text, nullable=False)
+    blind_result: Mapped[str] = mapped_column(Text, nullable=False)
+    thresholds_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    settings_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    supersedes_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True),
+        ForeignKey(
+            "popi_impact_records.impact_record_id",
+            name="popi_impact_records_supersedes_fkey",
+        ),
+        nullable=True,
+    )
+    correction_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    recorded_by: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("supersedes_id", name="popi_impact_records_supersedes_uq"),
+        CheckConstraint(
+            "num_nonnulls(evaluation_id, receipt_id) = 1",
+            name="popi_impact_records_subject_check",
+        ),
+        CheckConstraint(
+            "outcome IN ('gain', 'neutral', 'harm', 'not_measured')",
+            name="popi_impact_records_outcome_check",
+        ),
+        CheckConstraint(
+            "blind_result IN ('preferred', 'no_clear_preference', 'not_run')",
+            name="popi_impact_records_blind_result_check",
+        ),
+        CheckConstraint(
+            "num_nonnulls(blind_on_preferred, blind_off_preferred, blind_ties) "
+            "IN (0, 3)",
+            name="popi_impact_records_blind_counts_check",
+        ),
+        CheckConstraint("sample_size >= 1", name="popi_impact_records_sample_check"),
+        CheckConstraint(
+            "interval_low <= interval_high", name="popi_impact_records_interval_check"
+        ),
+        CheckConstraint(
+            "source_sha256 ~ '^[0-9a-f]{64}$'",
+            name="popi_impact_records_source_sha_check",
+        ),
+        CheckConstraint(
+            "eval_set_commitment ~ '^[0-9a-f]{64}$'",
+            name="popi_impact_records_commitment_check",
+        ),
+        CheckConstraint(
+            "(supersedes_id IS NULL AND correction_reason IS NULL) OR "
+            "(supersedes_id IS NOT NULL AND length(correction_reason) >= 8)",
+            name="popi_impact_records_correction_check",
+        ),
+        Index(
+            "popi_impact_records_root_uq",
+            "submission_id",
+            "feature_slug",
+            unique=True,
+            postgresql_where=text("supersedes_id IS NULL"),
+        ),
+        Index(
+            "popi_impact_records_feature_idx",
+            "submission_id",
+            "feature_slug",
+            "created_at",
+        ),
     )
 
 
