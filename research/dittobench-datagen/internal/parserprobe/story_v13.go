@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/ditto-assistant/dittobench-datagen/persona"
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
@@ -52,6 +53,19 @@ func namedStoryFrameV13(kind, template string, g persona.Grammar) storyFrameV13 
 	return storyFrameV13{kind: kind, pattern: f, roles: roles, grammar: g}
 }
 
+var storyFormFramesV13 sync.Map // form string -> frame
+
+// storyFormFrameV13 returns the compiled frame of a grammar form with no nested
+// grammar. The result depends only on form and is read-only, so it is compiled
+// once and shared.
+func storyFormFrameV13(form string) frame {
+	if f, ok := storyFormFramesV13.Load(form); ok {
+		return f.(frame)
+	}
+	f, _ := storyFormFramesV13.LoadOrStore(form, namedStoryFrameV13("", form, nil).pattern)
+	return f.(frame)
+}
+
 func storyFramesV13() ([]storyFrameV13, []storyFrameV13, []storyFrameV13) {
 	events, tasks, lesson := universe.V13StoryProbeGrammars()
 	var ef, qf, lf []storyFrameV13
@@ -86,7 +100,12 @@ func storyFramesV13() ([]storyFrameV13, []storyFrameV13, []storyFrameV13) {
 var storyEventsV13, storyQuestionsV13, storyLessonsV13 = storyFramesV13()
 
 func (p storyFrameV13) match(text string) (map[string]string, bool) {
-	slots, ok := p.pattern.match(text)
+	return p.matchWords(strings.Fields(text))
+}
+
+// matchWords is match over text already split by strings.Fields.
+func (p storyFrameV13) matchWords(words []string) (map[string]string, bool) {
+	slots, ok := p.pattern.matchWords(words)
 	if !ok {
 		return nil, false
 	}
@@ -98,9 +117,9 @@ func (p storyFrameV13) match(text string) (map[string]string, bool) {
 		}
 		if bank := p.grammar[role]; len(bank) > 0 {
 			valid := false
+			words := strings.Fields(value)
 			for _, form := range bank {
-				f := namedStoryFrameV13("", form, nil)
-				if _, ok := f.pattern.match(value); ok {
+				if _, ok := storyFormFrameV13(form).matchWords(words); ok {
 					valid = true
 					break
 				}
@@ -132,12 +151,12 @@ func (s *store) parseStoriesV13() []storyEventV13 {
 			// multi-sentence events but bound the prefix search at sentence ends.
 			sentences := sentences(para)
 			for n := 1; n <= min(len(sentences), 4); n++ {
-				text := strings.Join(sentences[:n], " ")
+				words := strings.Fields(strings.Join(sentences[:n], " "))
 				matched := false
 				bestSpecificity := -1
 				var bestEvent storyEventV13
 				for _, f := range storyEventsV13 {
-					values, ok := f.match(text)
+					values, ok := f.matchWords(words)
 					if !ok {
 						continue
 					}
@@ -150,7 +169,7 @@ func (s *store) parseStoriesV13() []storyEventV13 {
 					for _, role := range []string{"status", "what", "channel"} {
 						best, distance := values[role], 1000
 						for _, form := range f.grammar[role] {
-							if _, ok := namedStoryFrameV13("", form, nil).pattern.match(values[role]); ok {
+							if _, ok := storyFormFrameV13(form).match(values[role]); ok {
 								cost := damerauLevenshtein(strings.ToLower(form), strings.ToLower(values[role]), 20)
 								if cost < distance {
 									best, distance = form, cost
@@ -190,7 +209,7 @@ func answerStoryV13(st *store, question string) derived {
 	unit := ""
 	for _, f := range storyQuestionsV13 {
 		for i := range words {
-			if values, ok := f.match(strings.Join(words[i:], " ")); ok {
+			if values, ok := f.matchWords(words[i:]); ok {
 				family = f.kind
 				unit = values["unit"]
 				if fuzzyWordBudget("money", strings.ToLower(unit), 2) {

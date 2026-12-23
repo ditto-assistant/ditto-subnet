@@ -545,6 +545,10 @@ jobs:
         # and the heavy tests run in parallel, so the suite fits well inside
         # this bound. A timeout means a test-cost regression, not a reason to
         # raise the bound.
+        env:
+          # The seed sweeps allocate heavily in short-lived test binaries;
+          # collecting less often trades spare runner memory for CPU.
+          GOGC: "400"
         run: |
           go test -timeout 15m ./...
           echo "verified_sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"

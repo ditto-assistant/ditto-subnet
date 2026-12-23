@@ -86,18 +86,18 @@ type RealizeOptions struct {
 
 // RealizeReport records the exact audit outcome of RealizePack.
 type RealizeReport struct {
-	SourcePackSHA256  string   `json:"source_pack_sha256"`
-	BankSHA256        string   `json:"bank_sha256"`
-	RealizedSHA256    string   `json:"realized_sha256"`
-	TotalRecords      int      `json:"total_records"`
-	RealizedRecords   int      `json:"realized_records"`
-	FallbackRecords   int      `json:"fallback_records"`
-	TotalQuestions    int      `json:"total_questions"`
-	RealizedQuestions int      `json:"realized_questions"`
-	FallbackQuestions int      `json:"fallback_questions"`
-	DecoysInjected    int      `json:"decoys_injected"`
-	RenamedEntities   int      `json:"renamed_entities"`
-	NearTwinsKept     int      `json:"near_twins_kept"`
+	SourcePackSHA256  string         `json:"source_pack_sha256"`
+	BankSHA256        string         `json:"bank_sha256"`
+	RealizedSHA256    string         `json:"realized_sha256"`
+	TotalRecords      int            `json:"total_records"`
+	RealizedRecords   int            `json:"realized_records"`
+	FallbackRecords   int            `json:"fallback_records"`
+	TotalQuestions    int            `json:"total_questions"`
+	RealizedQuestions int            `json:"realized_questions"`
+	FallbackQuestions int            `json:"fallback_questions"`
+	DecoysInjected    int            `json:"decoys_injected"`
+	RenamedEntities   int            `json:"renamed_entities"`
+	NearTwinsKept     int            `json:"near_twins_kept"`
 	DroppedCaseIDs    []string       `json:"dropped_case_ids,omitempty"`
 	DropReasons       map[string]int `json:"drop_reasons,omitempty"`
 	UnrealizedCaseIDs []string       `json:"unrealized_case_ids,omitempty"`

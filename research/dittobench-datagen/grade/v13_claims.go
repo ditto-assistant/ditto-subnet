@@ -405,10 +405,10 @@ func analyzeV13(slot, finalText string, lex claimLexicon) analysis {
 	for si, sent := range sentences {
 		if si > 0 && startsWithPhraseIdx(sent.text, pm.correction) &&
 			!(lex.protectedCorrection && isClaimValueSentence(sent.text, lex.semanticValues)) {
-			for i := range an.segments {
-				if an.segments[i].sentence == si-1 {
-					an.segments[i].rejected = true
-				}
+			// Segments are appended in sentence order, so the previous
+			// sentence's segments are the tail of the slice.
+			for i := len(an.segments) - 1; i >= 0 && an.segments[i].sentence == si-1; i-- {
+				an.segments[i].rejected = true
 			}
 		}
 		for _, seg := range segmentSentenceV13(sent.text, lex, &pm) {
@@ -687,6 +687,18 @@ func (c candidateSet) has(key string) bool {
 	return false
 }
 
+// sentenceSegments returns sentence si's segments, scanning from index from,
+// and the index where the next sentence's segments start. analyzeV13 appends
+// segments in sentence order, so visiting sentences in order walks the slice
+// once; rescanning it per sentence is quadratic on a memory-dump response.
+func (an analysis) sentenceSegments(si, from int) ([]segment, int) {
+	end := from
+	for end < len(an.segments) && an.segments[end].sentence == si {
+		end++
+	}
+	return an.segments[from:end], end
+}
+
 // collect runs the scope rules. equivalent decides whether a prose mention key
 // matches a slot mention key (identity by default; money and dates widen it).
 // maxClaims is how many values one exposition sentence may assert without a
@@ -729,12 +741,15 @@ func (an analysis) collect(extract extractor, equivalent func(slotKey, proseKey 
 		// sentence is scoped (not just the matching clause) so "Lisbon and Oslo"
 		// cannot hide the second candidate behind a clause boundary, while a
 		// distractor in ANOTHER sentence stays protected reasoning (the v12 rule).
+		next := 0
 		for si := range an.sentences {
 			var segs []segment
 			var perSeg [][]mention
 			matched := false
-			for _, seg := range an.segments {
-				if seg.sentence != si || !seg.eligible() {
+			var sentenceSegs []segment
+			sentenceSegs, next = an.sentenceSegments(si, next)
+			for _, seg := range sentenceSegs {
+				if !seg.eligible() {
 					continue
 				}
 				ms := extract(seg.text)
@@ -776,11 +791,14 @@ func (an analysis) collect(extract extractor, equivalent func(slotKey, proseKey 
 		weakPast bool
 	}
 	var cands []cand
+	next := 0
 	for si := range an.sentences {
 		var segs []segment
 		var perSeg [][]mention
-		for _, seg := range an.segments {
-			if seg.sentence != si || !seg.eligible() {
+		var sentenceSegs []segment
+		sentenceSegs, next = an.sentenceSegments(si, next)
+		for _, seg := range sentenceSegs {
+			if !seg.eligible() {
 				continue
 			}
 			segs = append(segs, seg)

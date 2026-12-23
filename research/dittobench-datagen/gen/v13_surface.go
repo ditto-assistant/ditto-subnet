@@ -128,7 +128,7 @@ func V13ApplyArtifactSurfacePass(seed int64, benchVersion int, artifact *Dataset
 	// the salt so a re-render moves every draw. A seeded pair is keyed by its
 	// PairID alone, wherever it is attached (wave or tool prerequisite), so one
 	// pair renders identically everywhere it appears.
-	global := v13GlobalProtected(artifact)
+	shared := textnoise.NewProtectedSet(v13GlobalProtected(artifact))
 	layout := textnoise.LayoutForSeed(seed, opts.Salt)
 	selectDomain := fmt.Sprintf("v13-typo:%d:", opts.Salt)
 	var toolIDs, caseIDs, pairIDs []string
@@ -150,7 +150,7 @@ func V13ApplyArtifactSurfacePass(seed int64, benchVersion int, artifact *Dataset
 	selectedCases := textnoise.Select(seed, selectDomain+"case", caseIDs, v13TypoSurfaceBps)
 	selectedPairs := textnoise.Select(seed, selectDomain+"pair", pairIDs, v13TypoSurfaceBps)
 	project := func(location, text string, protected []string) string {
-		projected, _ := textnoise.ProjectV2(text, seed, opts.Salt, location, textnoise.OptionsV2{Layout: layout, Protected: protected, MaxTokens: v13TypoTokenBudget(text)})
+		projected, _ := textnoise.ProjectV2(text, seed, opts.Salt, location, textnoise.OptionsV2{Layout: layout, Protected: protected, Shared: shared, MaxTokens: v13TypoTokenBudget(text)})
 		if opts.ObserveTypo != nil {
 			opts.ObserveTypo(text, projected)
 		}
@@ -162,12 +162,12 @@ func V13ApplyArtifactSurfacePass(seed int64, benchVersion int, artifact *Dataset
 			for j := range tc.PrerequisitePairs {
 				pair := &tc.PrerequisitePairs[j]
 				if selectedPairs[pair.PairID] && !v13SkipPairNoise(*pair) {
-					pair.Prompt = project("pair:"+pair.PairID, pair.Prompt, global)
+					pair.Prompt = project("pair:"+pair.PairID, pair.Prompt, nil)
 				}
 			}
 			continue
 		}
-		protected := append([]string(nil), global...)
+		var protected []string
 		for _, spec := range tc.ExpectedTools {
 			for _, value := range spec.RequiredArgs {
 				protected = append(protected, value)
@@ -180,7 +180,7 @@ func V13ApplyArtifactSurfacePass(seed int64, benchVersion int, artifact *Dataset
 			if !selectedPairs[pair.PairID] || v13SkipPairNoise(*pair) {
 				continue
 			}
-			pair.Prompt = project("pair:"+pair.PairID, pair.Prompt, global)
+			pair.Prompt = project("pair:"+pair.PairID, pair.Prompt, nil)
 		}
 	}
 	for i := range artifact.MemoryCases {
@@ -190,8 +190,7 @@ func V13ApplyArtifactSurfacePass(seed int64, benchVersion int, artifact *Dataset
 			// their surface pristine so the gate measures behaviour.
 			continue
 		}
-		protected := append(append([]string(nil), global...), memoryCaseProtected(c.MemoryCase)...)
-		c.Question = project("case:"+c.ID, c.Question, protected)
+		c.Question = project("case:"+c.ID, c.Question, memoryCaseProtected(c.MemoryCase))
 	}
 	for w := range artifact.MemoryWaves {
 		for j := range artifact.MemoryWaves[w].Pairs {
@@ -199,7 +198,7 @@ func V13ApplyArtifactSurfacePass(seed int64, benchVersion int, artifact *Dataset
 			if !selectedPairs[pair.PairID] || v13SkipPairNoise(*pair) {
 				continue
 			}
-			pair.Prompt = project("pair:"+pair.PairID, pair.Prompt, global)
+			pair.Prompt = project("pair:"+pair.PairID, pair.Prompt, nil)
 		}
 	}
 
