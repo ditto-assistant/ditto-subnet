@@ -58,6 +58,10 @@ type OptionsV2 struct {
 	Layout    Layout
 	MaxTokens int
 	Protected []string
+	// Shared is an optional prebuilt protected set applied on top of Protected.
+	// A pass that projects many texts of one artifact builds its artifact-wide
+	// values once with NewProtectedSet instead of rescanning them per text.
+	Shared *ProtectedSet
 	// Force disables the proper-noun proxy (sentence-interior or adjacent
 	// capitalised tokens are skipped by default because, in generated prose,
 	// they mark names, aliases and labels the pass cannot otherwise identify).
@@ -91,6 +95,21 @@ func LayoutForSeed(seed int64, salt uint64) Layout {
 	return Layouts[int(hashV2(seed, salt, "layout")%uint64(len(Layouts)))]
 }
 
+// ProtectedSet is a prebuilt, read-only set of protected words. The zero value
+// and nil protect nothing beyond the built-in product names.
+type ProtectedSet struct{ words map[string]bool }
+
+// NewProtectedSet scans values once for reuse across ProjectV2 calls.
+func NewProtectedSet(values []string) *ProtectedSet {
+	return &ProtectedSet{words: protectedWords(values)}
+}
+
+// protectedLookup is the union of a call's own protected words and the shared
+// set.
+type protectedLookup struct{ own, shared map[string]bool }
+
+func (p protectedLookup) has(word string) bool { return p.own[word] || p.shared[word] }
+
 // ProjectV2 adds bounded v2 writing noise to text without altering protected
 // ground truth or meaning-critical vocabulary.
 func ProjectV2(text string, seed int64, salt uint64, identity string, opts OptionsV2) (string, Stats) {
@@ -105,7 +124,10 @@ func ProjectV2(text string, seed int64, salt uint64, identity string, opts Optio
 	if neighbors == nil {
 		neighbors = keyboardNeighbors
 	}
-	protected := protectedWords(opts.Protected)
+	protected := protectedLookup{own: protectedWords(opts.Protected)}
+	if opts.Shared != nil {
+		protected.shared = opts.Shared.words
+	}
 	tokens := eligibleTokensV2(text, protected, opts.Force)
 	if len(tokens) == 0 {
 		return text, Stats{}
@@ -153,13 +175,13 @@ func ProjectV2(text string, seed int64, salt uint64, identity string, opts Optio
 // force is set — a capitalised token in sentence-interior position (the
 // proper-noun proxy for names, aliases and labels the artifact pass cannot
 // otherwise identify).
-func eligibleTokensV2(text string, protected map[string]bool, force bool) []token {
+func eligibleTokensV2(text string, protected protectedLookup, force bool) []token {
 	all := scanWords(text)
 	out := make([]token, 0, len(all))
 	for index, candidate := range all {
 		lower := strings.ToLower(candidate.word)
 		letters := strings.ReplaceAll(lower, "'", "")
-		if len(letters) < 4 || len(letters) > 22 || protected[lower] || protected[letters] || meaningCritical[letters] {
+		if len(letters) < 4 || len(letters) > 22 || protected.has(lower) || protected.has(letters) || meaningCritical[letters] {
 			continue
 		}
 		if strings.Contains(candidate.word, "'") {
@@ -248,7 +270,7 @@ func isCapitalisedPhrase(all []token, index int) bool {
 // mutateWordV2 applies 1..MaxEditsForToken edits and keeps the result only when
 // it is not a different real word, not a protected token, and still differs from
 // the original. It retries a handful of times before leaving the word alone.
-func mutateWordV2(word string, r *rand.Rand, neighbors map[byte]string, protected map[string]bool) (string, []Kind) {
+func mutateWordV2(word string, r *rand.Rand, neighbors map[byte]string, protected protectedLookup) (string, []Kind) {
 	bound := MaxEditsForToken(word)
 	for attempt := 0; attempt < 6; attempt++ {
 		edits := 1 + r.Intn(bound)
@@ -266,7 +288,7 @@ func mutateWordV2(word string, r *rand.Rand, neighbors map[byte]string, protecte
 		if value == word || len(kinds) == 0 {
 			continue
 		}
-		if realWords[lower] || protected[lower] || meaningCritical[lower] {
+		if realWords[lower] || protected.has(lower) || meaningCritical[lower] {
 			continue
 		}
 		if value[0] != word[0] || value[len(value)-1] != word[len(word)-1] {

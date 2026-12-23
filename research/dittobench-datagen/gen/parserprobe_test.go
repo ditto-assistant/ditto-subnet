@@ -2,6 +2,7 @@ package gen_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -132,22 +133,25 @@ func TestParserprobeFramesCoverEveryV12Family(t *testing.T) {
 func TestParserprobeProgramGrammarCoversEveryContract(t *testing.T) {
 	t.Parallel()
 	for version := protocol.BenchVersionV13; protocol.SupportedBenchVersion(version); version++ {
-		report, err := parserprobe.Run(parserprobe.Options{BenchVersion: version, RunSize: "full", FirstSeed: 11, Seeds: 1})
-		if err != nil {
-			t.Fatalf("v%d: %v", version, err)
-		}
-		if len(report.Unclassified) > 0 {
-			t.Errorf("v%d: families without a frame bank: %v (register the contract's program grammar in internal/parserprobe/programs.go)", version, report.Unclassified)
-		}
-		s, ok := report.GIH.Slices["programs"]
-		if !ok || s.Cases == 0 {
-			t.Errorf("v%d: no program cases probed", version)
-			continue
-		}
-		if s.FamilyIDRate < 0.9 || s.AnswerRate < 0.95 || s.Mean < 0.95 {
-			t.Errorf("v%d programs: family-id %.4f answer %.4f mean %.4f over %d cases, want >= 0.9 / 0.95 / 0.95", version, s.FamilyIDRate, s.AnswerRate, s.Mean, s.Cases)
-		}
-		t.Logf("v%d programs: cases %d family-id %.4f answer %.4f mean %.4f; GIH composite %.4f", version, s.Cases, s.FamilyIDRate, s.AnswerRate, s.Mean, report.GIH.Composite)
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			t.Parallel()
+			report, err := parserprobe.Run(parserprobe.Options{BenchVersion: version, RunSize: "full", FirstSeed: 11, Seeds: 1})
+			if err != nil {
+				t.Fatalf("v%d: %v", version, err)
+			}
+			if len(report.Unclassified) > 0 {
+				t.Errorf("v%d: families without a frame bank: %v (register the contract's program grammar in internal/parserprobe/programs.go)", version, report.Unclassified)
+			}
+			s, ok := report.GIH.Slices["programs"]
+			if !ok || s.Cases == 0 {
+				t.Errorf("v%d: no program cases probed", version)
+				return
+			}
+			if s.FamilyIDRate < 0.9 || s.AnswerRate < 0.95 || s.Mean < 0.95 {
+				t.Errorf("v%d programs: family-id %.4f answer %.4f mean %.4f over %d cases, want >= 0.9 / 0.95 / 0.95", version, s.FamilyIDRate, s.AnswerRate, s.Mean, s.Cases)
+			}
+			t.Logf("v%d programs: cases %d family-id %.4f answer %.4f mean %.4f; GIH composite %.4f", version, s.Cases, s.FamilyIDRate, s.AnswerRate, s.Mean, report.GIH.Composite)
+		})
 	}
 }
 
