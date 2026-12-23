@@ -1224,7 +1224,7 @@ async def test_popi_evaluation_retry_rejects_ineligible_rows_without_superseding
             await client.get(
                 "/api/v1/admin/popi/evaluations",
                 headers=ADMIN_HEADERS,
-                params={"submission_id": payload["submission_id"]},
+                params={"submission_id": str(payload["submission_id"])},
             )
         ).json()
         assert listed["count"] == 1, label
