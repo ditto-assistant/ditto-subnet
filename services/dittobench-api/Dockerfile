@@ -74,7 +74,7 @@ RUN wget -q -O /longmemeval_s_cleaned.json \
 # This opt-in target runs the API beside a host Docker daemon. The binary shells
 # out to both git and docker when it materializes and runs miner submissions.
 # Keep the ordinary runtime below as the default target for hosted practice.
-FROM docker:29.10.1-cli@sha256:960ff7847fdf81be967b26b92fb38d89a2c887452d9c4e235e82b39737183967 AS sandbox
+FROM docker:29.10.2-cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439 AS sandbox
 RUN apk upgrade --no-cache ca-certificates ca-certificates-bundle
 ARG DITTOBENCH_SOFTWARE_VERSION
 ARG DITTOBENCH_SOURCE_SHA
@@ -127,7 +127,7 @@ ENTRYPOINT ["/dittobench-api", "-port", "8000"]
 # policy required by its candidate-capability router. A later reviewed service
 # profile must still supply the socket, token, private state, host network, and
 # narrowed firewall before it can receive work.
-FROM docker:29.10.1-cli@sha256:960ff7847fdf81be967b26b92fb38d89a2c887452d9c4e235e82b39737183967 AS coding-executor-scorer
+FROM docker:29.10.2-cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439 AS coding-executor-scorer
 RUN apk upgrade --no-cache ca-certificates ca-certificates-bundle
 ARG DITTOBENCH_SOFTWARE_VERSION
 ARG DITTOBENCH_SOURCE_SHA
