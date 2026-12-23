@@ -191,10 +191,6 @@ def impact_summary(
         outcome=record.outcome,  # type: ignore[arg-type]
         label=impact_label(record.outcome, record.blind_result),
         feature_slug=record.feature_slug if show_slug else None,
-        metric=record.metric,
-        sample_size=record.sample_size,
-        eval_set_commitment=record.eval_set_commitment,
-        measured_at=record.created_at,
     )
 
 

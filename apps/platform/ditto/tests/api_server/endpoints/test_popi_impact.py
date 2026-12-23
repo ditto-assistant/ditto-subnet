@@ -354,9 +354,9 @@ async def test_corrections_append_and_the_newest_record_decides(
     evaluations = (await api.get(f"{PUBLIC}/evaluations/{SUB}")).json()["items"]
     label = evaluations[0]["impact"][0]
     assert label["outcome"] == "harm"
-    # The feature may not be announced yet, and the numbers stay in Backroom.
+    # Only the label is public. The feature may not be announced yet.
     assert label["feature_slug"] is None
-    assert not {"off_value", "on_value", "interval_low", "code_revision"} & set(label)
+    assert set(label) == {"outcome", "label", "feature_slug"}
     assert (await api.get(f"{PUBLIC}/impact")).status_code == 404
 
     for statement in (
@@ -411,7 +411,11 @@ async def test_existing_receipt_is_labelled_without_being_rewritten(
     recorded = await _record(api, HARM, receipt_id=str(receipt_id))
     assert recorded.status_code == 201, recorded.text
     after = (await api.get(f"{PUBLIC}/receipts")).json()["items"][0]
-    assert after["impact"]["outcome"] == "harm"
+    assert after["impact"] == {
+        "outcome": "harm",
+        "label": "Measured drop",
+        "feature_slug": SLUG,
+    }
     assert after["impact_record_id"] is None
     assert after["revoked_at"] is None
     assert await weight() == pytest.approx(paid, rel=1e-4)

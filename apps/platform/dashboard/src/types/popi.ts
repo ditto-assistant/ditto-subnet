@@ -153,10 +153,6 @@ export interface PopiImpactSummary {
   outcome: PopiImpactOutcome;
   label: string;
   feature_slug: string | null;
-  metric: string | null;
-  sample_size: number | null;
-  eval_set_commitment: string | null;
-  measured_at: string | null;
 }
 
 export interface PopiReceiptRow {

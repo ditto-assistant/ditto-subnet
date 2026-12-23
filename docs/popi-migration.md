@@ -273,7 +273,7 @@ To mint without a qualifying result, add `impact_override_reason` and `impact_ov
 
 Agent receipts minted before this rule keep paying and are labelled "Impact not measured". To record a later test, pass `receipt_id` instead of `evaluation_id`. That changes the public label only. Lowering or revoking a receipt is a separate decision.
 
-Public endpoints, the dashboard and `ditto popi receipts` show the label, metric, sample size, set commitment and date. The measured values stay in Backroom.
+Public endpoints, the dashboard and `ditto popi receipts` show the label only. The numbers, metric, sample size, set commitment and date stay in Backroom (`list_popi_impact`).
 
 ---
 

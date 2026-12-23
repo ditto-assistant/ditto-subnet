@@ -42929,8 +42929,8 @@ export interface components {
          * @description Append one on/off result. The server decides the outcome from the numbers.
          *
          *     ``off_value``, ``on_value`` and the interval of ``on_value - off_value`` are
-         *     fractions where higher is better. Public endpoints show the label, metric,
-         *     sample size, eval set commitment and time. The rest stays in Backroom.
+         *     fractions where higher is better. Public endpoints show the outcome label
+         *     only. Everything else stays in Backroom.
          */
         PopiImpactRecordRequest: {
             /**
@@ -43054,11 +43054,9 @@ export interface components {
         };
         /**
          * PopiImpactSummary
-         * @description Public impact label for one agent feature.
+         * @description Public impact label for one agent feature. Details stay in Backroom.
          */
         PopiImpactSummary: {
-            /** Eval Set Commitment */
-            eval_set_commitment?: string | null;
             /** Feature Slug */
             feature_slug?: string | null;
             /**
@@ -43066,18 +43064,12 @@ export interface components {
              * @default Impact not measured
              */
             label: string;
-            /** Measured At */
-            measured_at?: string | null;
-            /** Metric */
-            metric?: string | null;
             /**
              * Outcome
              * @default not_measured
              * @enum {string}
              */
             outcome: "gain" | "neutral" | "harm" | "not_measured";
-            /** Sample Size */
-            sample_size?: number | null;
         };
         /**
          * PopiImpactThresholds
