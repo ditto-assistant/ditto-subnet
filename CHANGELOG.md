@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.566.0 (2026-12-23)
+
+### Features
+
+- **platform**: Finish Cathedral eval cutover and speed up PoPI Stage-1 queue
+  ([#3918](https://github.com/ditto-assistant/ditto-subnet/pull/3918),
+  [`67769ba`](https://github.com/ditto-assistant/ditto-subnet/commit/67769ba21d87889a01de33e1763916205cb940d5))
+
+
 ## v0.565.1 (2026-12-23)
 
 ### Bug Fixes
