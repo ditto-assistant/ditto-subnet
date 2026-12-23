@@ -46772,6 +46772,8 @@ export interface components {
              * @default 0
              */
             incumbent_upgrade_count: number;
+            /** Rounds Paused Reason */
+            rounds_paused_reason?: string | null;
             schedule: components["schemas"]["GeneratorRoundSchedule"];
             /** Waiting Count */
             waiting_count: number;

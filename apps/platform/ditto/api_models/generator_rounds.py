@@ -295,8 +295,8 @@ class PublicGeneratorChallengerQueueEntry(RoundModel):
     estimated_wait_rounds: int | None = None
     """Estimated rounds after the next opening before this submission is seated
     (``0`` when already seated as ``counted`` or ``challenger`` in the next
-    round; ``None`` when ``in_flight``, ``owner_has_column``, or no challenger
-    slots are available)."""
+    round; ``None`` when ``in_flight``, ``owner_has_column``, no challenger
+    slots are available, or rounds are paused, see ``rounds_paused_reason``)."""
     estimated_wait_hours: float | None = None
     """Estimated wall-clock hours corresponding to ``estimated_wait_rounds``
     under the current round cadence."""
@@ -321,7 +321,11 @@ class PublicGeneratorChallengerQueueResponse(RoundModel):
     incumbents competing for challenger slots."""
     estimated_rounds_per_day: float = 0.0
     """Expected rounds per 24 hours from ``epochs_per_round``, subnet tempo,
-    and 12-second block time."""
+    and 12-second block time. ``0`` while rounds are paused."""
+    rounds_paused_reason: str | None = None
+    """Set while no new round will open (e.g.
+    ``single_pass_generator_gate_active``). The queue order is kept, but there
+    is no next round to estimate a wait against."""
     entries: list[PublicGeneratorChallengerQueueEntry] = Field(default_factory=list)
     generated_at: datetime
 

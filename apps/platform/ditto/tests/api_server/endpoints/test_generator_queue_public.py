@@ -11,6 +11,12 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.generator_rounds import GeneratorRoundSchedule
+from ditto.api_models.popi import (
+    PopiSettingsUpdate,
+    PopiSettingsValues,
+    popi_settings_confirmation,
+)
+from ditto.api_server import popi as popi_lane
 from ditto.api_server.factory import create_api_server
 from ditto.api_server.middleware.public_cache import is_cacheable_path
 from ditto.db.models import GeneratorRound, GeneratorSubmission
@@ -74,6 +80,7 @@ async def test_public_generator_queue_empty(
     assert body["aging_interval_hours"] == 12
     assert body["incumbent_upgrade_count"] == 0
     assert body["estimated_rounds_per_day"] == 5.0
+    assert body["rounds_paused_reason"] is None
     assert body["entries"] == []
 
 
@@ -430,3 +437,35 @@ async def test_public_generator_queue_eta_and_incumbent_upgrade_count(
     fast_waiting = [e for e in fast_body["entries"] if e["status"] == "waiting"]
     assert [e["estimated_wait_rounds"] for e in fast_waiting] == [1, 1, 2, 2]
     assert [e["estimated_wait_hours"] for e in fast_waiting] == [2.4, 2.4, 4.8, 4.8]
+
+    # While single_pass_generator_gate pauses rounds, the order stays visible
+    # but no entry, seated or waiting, is promised a round.
+    async with session_maker() as session, session.begin():
+        await popi_lane.apply_settings(
+            session,
+            PopiSettingsUpdate(
+                expected_version=0,
+                settings=PopiSettingsValues(
+                    mode="enforce", single_pass_generator_gate=True
+                ),
+                reason="test queue estimates while rounds are paused",
+                actor="test@heyditto.ai",
+                confirmation=popi_settings_confirmation("enforce"),
+            ),
+        )
+    app_paused = create_api_server()  # a fresh app has no cached queue response
+    _install(app_paused, session_maker)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_paused), base_url="http://testserver"
+    ) as client:
+        resp_paused = await client.get("/api/v1/generator/queue")
+    assert resp_paused.status_code == 200
+    paused = resp_paused.json()
+    assert paused["rounds_paused_reason"] == "single_pass_generator_gate_active"
+    assert paused["estimated_rounds_per_day"] == 0.0
+    assert paused["waiting_count"] == 6
+    assert [e["queue_position"] for e in paused["entries"]] == [
+        e["queue_position"] for e in body["entries"]
+    ]
+    assert {e["estimated_wait_rounds"] for e in paused["entries"]} == {None}
+    assert {e["estimated_wait_hours"] for e in paused["entries"]} == {None}
