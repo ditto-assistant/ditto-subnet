@@ -3788,3 +3788,50 @@ class TestPopiSinglePassGeneratorGate:
             assert r2 is not None and r2.revealed_at is not None
             assert await get_round(session, 5) is None
             assert await get_round(session, 6) is None
+
+    async def test_deferred_committed_round_voids_as_gate_pause_not_infra(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A committed round with a prior capacity open_deferral voids with
+        the gate-pause reason (not an ``infra:`` validator-capacity prefix)
+        when ``single_pass_generator_gate`` is enabled."""
+        from ditto.api_server.generator_rounds import (
+            OPEN_DEFERRED_KEY,
+            SINGLE_PASS_GENERATOR_GATE_SKIP_REASON,
+        )
+
+        _install(app, session_maker)
+        await _apply_settings(client, validator_rounds_enabled=True)
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        _patch_lane(monkeypatch)
+        await _register_default(client)
+        await _qualify_all(session_maker)
+
+        await _advance(session_maker, 3)
+        async with session_maker() as session, session.begin():
+            r1 = await get_round(session, 1, for_update=True)
+            assert r1 is not None and r1.status == "committed"
+            r1.generation = {
+                **(r1.generation or {}),
+                OPEN_DEFERRED_KEY: {
+                    "since": "2026-12-23T00:00:00+00:00",
+                    "reason": "no serviceable validators",
+                },
+            }
+
+        await self._set_popi_gate(
+            session_maker, expected_version=0, enabled=True, mode="enforce"
+        )
+        actions = await _advance(session_maker, 4)
+        assert f"round 1: void ({SINGLE_PASS_GENERATOR_GATE_SKIP_REASON})" in actions
+        async with session_maker() as session:
+            r1 = await get_round(session, 1)
+            assert r1 is not None and r1.status == "void"
+            assert r1.void_reason is not None
+            assert r1.void_reason.startswith(SINGLE_PASS_GENERATOR_GATE_SKIP_REASON)
+            assert not r1.void_reason.startswith("infra:")

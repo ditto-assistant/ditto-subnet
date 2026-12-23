@@ -1569,7 +1569,7 @@ async def advance_rounds(
         out.skip_reason = SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
         opening = await get_round(session, current, for_update=True)
         if opening is not None and opening.status == "committed":
-            _void_unopened(
+            void_round(
                 opening,
                 f"{SINGLE_PASS_GENERATOR_GATE_SKIP_REASON}: legacy multi-epoch "
                 "generator rounds paused while single_pass_generator_gate is enabled",
