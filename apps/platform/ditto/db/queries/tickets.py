@@ -797,6 +797,9 @@ async def issue_ticket(
             now=now,
         )
     )
+    score_season_scope = await queue_score_season_scope(
+        session, bench_version=bench_version
+    )
     # Every lane, tiebreak, and floor comparison below is built by
     # :func:`ditto.db.queries.queue_order.queue_order_terms`, which the public
     # queue preview composes from the same call. Restating the order here is
@@ -810,9 +813,7 @@ async def issue_ticket(
         provisional_contender_floor=provisional_contender_floor,
         completion_first=completion_first,
         validator_hotkey=validator_hotkey,
-        score_season_scope=await queue_score_season_scope(
-            session, bench_version=bench_version
-        ),
+        score_season_scope=score_season_scope,
     )
     # Lock one candidate Agent row before counting its tickets. The recount is a
     # separate statement after the lock is acquired, so under Postgres READ
@@ -994,6 +995,8 @@ async def issue_ticket(
                     provisional_contender_floor=provisional_contender_floor,
                     rollout=activated_rollout,
                     capable_validator_hotkeys=capable_hotkeys,
+                    score_continuation_floor=score_continuation_floor,
+                    score_season_scope=score_season_scope,
                 ),
                 await owner_live_lease_agent_ids(session, linkage=linkage, now=now),
             )

@@ -482,6 +482,69 @@ def _occupied_quorum_slots(
     )
 
 
+def _recorded_score_count(
+    *,
+    bench_version: int,
+    season_scope: ColumnElement[bool],
+    agent: AgentEntity = Agent,
+) -> ColumnElement[int]:
+    """Comparable recorded scores for ``agent`` at ``bench_version``."""
+    return (
+        select(func.count(Score.validator_hotkey))
+        .where(
+            Score.agent_id == agent.agent_id,
+            Score.bench_version == bench_version,
+            season_scope,
+        )
+        .correlate(agent)
+        .scalar_subquery()
+    )
+
+
+def _highest_recorded_score(
+    *,
+    bench_version: int,
+    season_scope: ColumnElement[bool],
+    agent: AgentEntity = Agent,
+) -> ColumnElement[Any]:
+    """Maximum comparable recorded score for ``agent``, or ``0.0`` if none."""
+    return func.coalesce(
+        (
+            select(func.max(Score.composite))
+            .where(
+                Score.agent_id == agent.agent_id,
+                Score.bench_version == bench_version,
+                season_scope,
+            )
+            .correlate(agent)
+            .scalar_subquery()
+        ),
+        0.0,
+    )
+
+
+def _below_score_floor_predicate(
+    *,
+    recorded_score_count: ColumnElement[Any],
+    highest_recorded_score: ColumnElement[Any],
+    score_continuation_floor: float,
+) -> ColumnElement[bool]:
+    """Whether a submission's upper-bound median already sits below the floor.
+
+    A median-of-three cannot be bounded safely after one score. Once at least
+    ``SCORING_QUORUM - 1`` comparable scores exist, their maximum is the best
+    final median the remaining score can produce. Shared by
+    :func:`queue_order_terms` (``below_floor_lane``) and
+    :func:`selected_owner_agent_id` (unpinning demoted rows) so the two cannot
+    drift.
+    """
+    from ditto.db.queries.scores import SCORING_QUORUM
+
+    return (recorded_score_count >= SCORING_QUORUM - 1) & (
+        highest_recorded_score < score_continuation_floor
+    )
+
+
 async def queue_score_season_scope(
     session: AsyncSession, *, bench_version: int
 ) -> ColumnElement[bool] | None:
@@ -537,28 +600,15 @@ def queue_order_terms(
         # is the contract; UUID is only a stable tie.
         return (fifo_age.asc(), agent.agent_id.asc())
 
-    recorded_score_count = (
-        select(func.count(Score.validator_hotkey))
-        .where(
-            Score.agent_id == agent.agent_id,
-            Score.bench_version == bench_version,
-            season_scope,
-        )
-        .correlate(agent)
-        .scalar_subquery()
+    recorded_score_count = _recorded_score_count(
+        bench_version=bench_version,
+        season_scope=season_scope,
+        agent=agent,
     )
-    highest_recorded_score = func.coalesce(
-        (
-            select(func.max(Score.composite))
-            .where(
-                Score.agent_id == agent.agent_id,
-                Score.bench_version == bench_version,
-                season_scope,
-            )
-            .correlate(agent)
-            .scalar_subquery()
-        ),
-        0.0,
+    highest_recorded_score = _highest_recorded_score(
+        bench_version=bench_version,
+        season_scope=season_scope,
+        agent=agent,
     )
     provisional_composite = func.coalesce(
         (
@@ -588,8 +638,11 @@ def queue_order_terms(
     below_floor_lane = (
         case(
             (
-                (recorded_score_count == SCORING_QUORUM - 1)
-                & (highest_recorded_score < score_continuation_floor),
+                _below_score_floor_predicate(
+                    recorded_score_count=recorded_score_count,
+                    highest_recorded_score=highest_recorded_score,
+                    score_continuation_floor=score_continuation_floor,
+                ),
                 1,
             ),
             else_=0,
@@ -1031,6 +1084,8 @@ async def selected_owner_agent_id(
     provisional_contender_floor: float | None,
     rollout: BenchmarkRollout | None,
     capable_validator_hotkeys: Collection[str],
+    score_continuation_floor: float | None = None,
+    score_season_scope: ColumnElement[bool] | None = None,
 ) -> UUID | None:
     """This owner's pinned generation, or ``None`` when none has started.
 
@@ -1041,13 +1096,17 @@ async def selected_owner_agent_id(
     Historical overlaps converge deterministically on the generation whose
     accepted/live progress began first. Expired-only attempts do not pin an
     owner, so failed work can still drain -- and neither does a generation that
-    can no longer reach quorum, see ``owner_quorum_reachable`` below.
+    can no longer reach quorum (see ``owner_quorum_reachable`` below) or one
+    already demoted to ``below_score_floor`` (see ``owner_not_below_floor``
+    below), so a dead or back-of-queue row cannot trap healthy siblings behind
+    ``owner_serialized``.
     """
     from ditto.db.queries.retirement import retirement_admission_predicate
     from ditto.db.queries.scores import SCORING_QUORUM
 
     sibling_agent = _OWNER_SELECTED_AGENT
     sibling_payment = _OWNER_SELECTED_PAYMENT
+    season_scope = true() if score_season_scope is None else score_season_scope
     owner_progress_started_at = (
         select(func.min(ValidatorTicket.issued_at))
         .where(
@@ -1070,11 +1129,39 @@ async def selected_owner_agent_id(
         .where(
             Score.agent_id == sibling_agent.agent_id,
             Score.bench_version == bench_version,
+            season_scope,
         )
         .order_by(Score.created_at.asc(), Score.validator_hotkey.asc())
         .limit(1)
         .correlate(sibling_agent)
         .scalar_subquery()
+    )
+    owner_recorded_score_count = _recorded_score_count(
+        bench_version=bench_version,
+        season_scope=season_scope,
+        agent=sibling_agent,
+    )
+    owner_highest_recorded_score = _highest_recorded_score(
+        bench_version=bench_version,
+        season_scope=season_scope,
+        agent=sibling_agent,
+    )
+    # A 2-of-3 submission whose strict upper-bound median already sits below
+    # ``score_continuation_floor`` is demoted to ``below_floor_lane = 1`` at
+    # the back of the queue. Keeping it pinned here would trap the owner's
+    # healthy/contender siblings behind ``owner_serialized`` while this row
+    # waits for the rest of the queue to drain. Unpinning leaves the row
+    # leasable once the queue drains; it only releases the owner's slot. Uses
+    # the same season-scoped score definition as ``below_floor_lane`` in
+    # :func:`queue_order_terms`.
+    owner_not_below_floor = (
+        ~_below_score_floor_predicate(
+            recorded_score_count=owner_recorded_score_count,
+            highest_recorded_score=owner_highest_recorded_score,
+            score_continuation_floor=score_continuation_floor,
+        )
+        if score_continuation_floor is not None
+        else literal(True)
     )
     # Pinning asks "did this generation start progress?" -- but the slot it
     # holds is only worth holding if the generation can still *finish*. A
@@ -1152,6 +1239,7 @@ async def selected_owner_agent_id(
             linkage.same_owner_predicate(agent=sibling_agent, payment=sibling_payment),
             owner_progress_started_at.is_not(None),
             owner_quorum_reachable,
+            owner_not_below_floor,
             (
                 owner_first_score >= provisional_contender_floor
                 if provisional_contender_floor is not None
@@ -1413,6 +1501,9 @@ async def preview_queue_order(
     if not requested:
         return {}
     artifact_mode = preview_artifact_mode(bench_version)
+    score_season_scope = await queue_score_season_scope(
+        session, bench_version=bench_version
+    )
     ordered = list(
         await session.scalars(
             select(Agent.agent_id)
@@ -1428,9 +1519,7 @@ async def preview_queue_order(
                     score_continuation_floor=score_continuation_floor,
                     provisional_contender_floor=provisional_contender_floor,
                     validator_hotkey=None,
-                    score_season_scope=await queue_score_season_scope(
-                        session, bench_version=bench_version
-                    ),
+                    score_season_scope=score_season_scope,
                 )
             )
         )
@@ -1529,6 +1618,8 @@ async def preview_queue_order(
                 provisional_contender_floor=provisional_contender_floor,
                 rollout=rollout,
                 capable_validator_hotkeys=capable_hotkeys,
+                score_continuation_floor=score_continuation_floor,
+                score_season_scope=score_season_scope,
             )
             leased_by_owner[owner_key] = await owner_live_lease_agent_ids(
                 session, linkage=owner, now=now
