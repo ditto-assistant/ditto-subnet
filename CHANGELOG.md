@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.567.6 (2026-12-23)
+
+### Bug Fixes
+
+- **platform,backroom**: Keep released source public to copy checks and run seasons under disclosure
+  never ([#3937](https://github.com/ditto-assistant/ditto-subnet/pull/3937),
+  [`598b518`](https://github.com/ditto-assistant/ditto-subnet/commit/598b518d403ac6a48e114188421213a541e638e4))
+
+
 ## v0.567.5 (2026-12-23)
 
 ### Bug Fixes

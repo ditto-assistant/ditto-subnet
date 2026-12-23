@@ -13,6 +13,9 @@ import {
   generatorScorerStatusSchema,
   listGeneratorRoundsInputSchema,
   generatorPrescreenListSchema,
+  generatorSinglePassDetailSchema,
+  generatorSinglePassInputSchema,
+  generatorSinglePassStatusSchema,
   listGeneratorPrescreensInputSchema,
   registerDefaultGeneratorInputSchema,
   defaultGeneratorUploadResponseSchema,
@@ -387,6 +390,18 @@ export async function listGeneratorPrescreens(rawInput: unknown) {
   const { limit, offset } = listGeneratorPrescreensInputSchema.parse(rawInput)
   return generatorPrescreenListSchema.parse(
     await platformAdminRequest(`${BASE}/prescreens?limit=${limit}&offset=${offset}`),
+  )
+}
+
+export async function fetchGeneratorSinglePass(rawInput: unknown) {
+  const { batchIndex, limit, offset } = generatorSinglePassInputSchema.parse(rawInput)
+  if (batchIndex !== undefined) {
+    return generatorSinglePassDetailSchema.parse(
+      await platformAdminRequest(`${BASE}/single-pass/${batchIndex}`),
+    )
+  }
+  return generatorSinglePassStatusSchema.parse(
+    await platformAdminRequest(`${BASE}/single-pass?limit=${limit}&offset=${offset}`),
   )
 }
 

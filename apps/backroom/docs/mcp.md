@@ -374,6 +374,16 @@ opens, once it is scored or void.
     and never on the ledger: it only orders the challenger queue. The lane
     ships off (`prescreen_enabled`) because it spends inference; enable it only
     with explicit approval.
+  - `get_generator_single_pass` reads the single-pass scorer, which gives a
+    never-scored generator its first `round_score` while
+    `popi_settings.single_pass_generator_gate` pauses rounds: mode, blockers,
+    the queue in scoring order (paid first, then oldest), and its batches.
+    With `batchIndex` it returns one batch's evidence: panel, runs, seed once
+    closed, scores, the families each generator emitted, and metered cost. The
+    scorer ships off (`single_pass_mode`) because it spends inference, and it
+    does not read `mode`. Do not set `mode=off` for it: that also stops dueling
+    seasons, and with them agent scoring. `uploads_paused` closes uploads
+    without stopping it. See `docs/popi-migration.md`, Step 4.3.1.
   - `get_generator_scorer` returns what each generator scorer advertised on
     its last work poll (version, min/max cases, grading versions, build
     revision, last seen) and whether the live one accepts the governing
