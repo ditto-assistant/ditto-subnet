@@ -39,27 +39,27 @@ variable "enable_fast_executor" {
 }
 
 variable "enable_executor" {
-  description = "Run the vLLM Code Mode executor container (about 9.1 GiB on the L4). Disable when the L4 hosts DocPointer v2 (4B) alongside the tools head and CPM."
+  description = "Run the vLLM Code Mode executor container (about 14.5 GiB on the L4 for v6.2-9B-FP8 with 3 GiB KV cache). Disable when the L4 hosts only embedding/CPM models."
   type        = bool
   default     = true
 }
 
 variable "enable_docpointer_v1" {
-  description = "Serve the retired v1 doc pointer encoders (Qwen3-Embedding-0.6B base and q1-merged query). Disable when running DocPointer v2 + Tools Head v2 alongside Executor v5.1 on one L4 (gpu-l4)."
+  description = "Serve the retired v1 doc pointer encoders (Qwen3-Embedding-0.6B base and q1-merged query). Keep false when running DocPointer v2 + Tools Head v2 alongside Executor v6.2-9B-FP8 on one L4 (gpu-l4)."
   type        = bool
-  default     = true
+  default     = false
 }
 
 variable "enable_tools_head_v1" {
-  description = "Run the retired v1 tools-head vLLM pooling container (ditto/qwen35-tools-head:t08-merged, about 3.1 GiB VRAM). Disable on gpu-l4 when Tools Head v2 (0.6B inside docpointer_server) replaces it."
+  description = "Run the retired v1 tools-head vLLM pooling container (ditto/qwen35-tools-head:t08-merged, about 3.1 GiB VRAM). Keep false on gpu-l4 when Tools Head v2 (0.6B inside docpointer_server) replaces it."
   type        = bool
-  default     = true
+  default     = false
 }
 
 variable "enable_docpointer_v2" {
-  description = "Serve DocPointer v2 (symmetric 4B) and Tools Head v2 (0.6B) inside the docpointer server. On one L4 (gpu-l4) with enable_executor = true, disable the retired v1 models (enable_docpointer_v1 = false, enable_tools_head_v1 = false); otherwise set enable_executor = false or size = gpu-l40s."
+  description = "Serve DocPointer v2 (symmetric 0.6B distilled) and Tools Head v2 (0.6B) inside the docpointer server. On one L4 (gpu-l4) with enable_executor = true, keep the retired v1 models disabled (enable_docpointer_v1 = false, enable_tools_head_v1 = false); otherwise set enable_executor = false or size = gpu-l40s."
   type        = bool
-  default     = false
+  default     = true
 
   validation {
     condition     = var.enable_docpointer_v1 || var.enable_docpointer_v2
@@ -142,9 +142,9 @@ variable "executor_hostname" {
 # before promoting it: a re-pushed tag fails closed.
 
 variable "executor_model_repository" {
-  description = "Hippius Hub repository (public `ditto` project, hub.hippius.com) of the Code Mode executor: Qwen3.5-2B, merged fine-tune."
+  description = "Hippius Hub repository (public `ditto` project, hub.hippius.com) of the Code Mode executor: Qwen3.5-9B (Affine-I-9B), merged SFT quantized to 128x128 blockwise FP8."
   type        = string
-  default     = "ditto/qwen35-2b-codemode-executor"
+  default     = "ditto/qwen35-9b-codemode-executor"
 
   validation {
     condition     = can(regex("^[a-z0-9][a-z0-9-]{0,62}/[a-z0-9][a-z0-9._-]{0,127}$", var.executor_model_repository))
@@ -153,9 +153,9 @@ variable "executor_model_repository" {
 }
 
 variable "executor_model_revision" {
-  description = "Hippius Hub tag of the executor. v5.1: Qwen3.5-2B merged SFT on multi-user real & grounded Code Mode episodes with mcp.search_tools discovery and anti-loop discipline. A change on a running host needs a replacement (README)."
+  description = "Hippius Hub tag of the executor. v6.2-fp8: Qwen3.5-9B (Affine-I-9B) merged SFT on clean multi-user real & grounded Code Mode episodes (with anti-loop, forced-stop wrap-up, and mcp.search_tools discovery), quantized to 128x128 blockwise FP8. A change on a running host needs a replacement (README)."
   type        = string
-  default     = "v5.1"
+  default     = "v6.2-fp8"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", var.executor_model_revision))
@@ -167,16 +167,20 @@ variable "executor_model_sha256" {
   description = "SHA-256 of every file prepare.py pulls from executor_model_revision (HF_ALLOW_PATTERNS). Change with the revision."
   type        = map(string)
   default = {
-    "chat_template.jinja"                          = "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"
-    "config.json"                                  = "ed1c1723241f23f7f4e23430759cbd7dcfb4103cbdfe052bfe7626b57c2615b4"
-    "merges.txt"                                   = "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d"
-    "model.safetensors-00001-of-00001.safetensors" = "b5f2b91c8fa1d7c4c3c850f8d9bdb1004ef3b0c5c8d8bac77cd099e44df245a2"
-    "model.safetensors.index.json"                 = "aca8afed9da75b0f050b408d270766fd77627f1af401e240f61c3b47d0db02f9"
-    "preprocessor_config.json"                     = "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516"
-    "tokenizer.json"                               = "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
-    "tokenizer_config.json"                        = "49e2b6e395f959f077f1e992b338919c0d4a9732fc6e613995e06557f843500c"
-    "video_preprocessor_config.json"               = "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13"
-    "vocab.json"                                   = "ce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003"
+    "chat_template.jinja"              = "59a64ebb4df6d1489d09a91267cf3ceb106162d4a893c4f84833cfb8c897ff63"
+    "config.json"                      = "9e67229ff30f164d9bafc1b66f1dc00b6dcba7a52bd6188d1f61ab259e16af20"
+    "generation_config.json"           = "aaed5b26f1cae55c1ceb58fc483c3cd65ee8d386b61daec3d7a9df82432d9205"
+    "merges.txt"                       = "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d"
+    "model-00001-of-00003.safetensors" = "6da771f581d07605fc7ddad47c7488319511b57f83b8243e7887ec84c8fdadc4"
+    "model-00002-of-00003.safetensors" = "3446406e39c4c200531d8fa34c056f623663bbf4fb1e4bc69a41a8f499eb749e"
+    "model-00003-of-00003.safetensors" = "71eb0a45fd8fee7e7bc28bb9fdb5b4005172abc116b3a755cc4ea4cc83a6f831"
+    "model.safetensors.index.json"     = "8793f2af7f0fcea6cd497fbe9711f6429a4f6c3f86b98350a170176db731def0"
+    "preprocessor_config.json"         = "3a159dfec9978a186a72ba085e0ad6a050f3968d8b364218d7bd13f5c89381f2"
+    "processor_config.json"            = "d89ef49ce9cd37fbf510158e13c1ef063d9286411c1ec9049932dbe0487143b1"
+    "tokenizer.json"                   = "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523"
+    "tokenizer_config.json"            = "792fa3f0cb88b111e54ef3134c873531008c4df471d108da17903426e308aa7b"
+    "video_preprocessor_config.json"   = "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13"
+    "vocab.json"                       = "ce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003"
   }
 
   validation {
@@ -204,6 +208,17 @@ variable "max_model_len" {
   validation {
     condition     = var.max_model_len >= 1024 && var.max_model_len <= 262144 && floor(var.max_model_len) == var.max_model_len
     error_message = "max_model_len must be a whole number from 1024 to 262144."
+  }
+}
+
+variable "executor_max_num_seqs" {
+  description = "Executor --max-num-seqs: concurrent sequence cap. Required for hybrid GDN/Mamba models like Qwen3.5-9B under a fixed KV budget so vLLM's default 1024 does not exceed Mamba state cache blocks."
+  type        = number
+  default     = 64
+
+  validation {
+    condition     = var.executor_max_num_seqs >= 16 && var.executor_max_num_seqs <= 1024 && floor(var.executor_max_num_seqs) == var.executor_max_num_seqs
+    error_message = "executor_max_num_seqs must be a whole number from 16 to 1024."
   }
 }
 
@@ -392,7 +407,7 @@ variable "docpointer_query_served_name" {
 }
 
 variable "docpointer_v2_repository" {
-  description = "Hippius Hub repository of DocPointer v2: symmetric Qwen3-Embedding-4B LoRA merged (files/docpointer_server.py)."
+  description = "Hippius Hub repository of DocPointer v2: symmetric Qwen3-Embedding-0.6B KL+MSE distilled from the 4B teacher, merged onto the pinned 0.6B base so it shares embed_tokens and tokenizer with Tools Head v2 (files/docpointer_server.py)."
   type        = string
   default     = "ditto/qwen3-emb-docpointer"
 
@@ -403,9 +418,9 @@ variable "docpointer_v2_repository" {
 }
 
 variable "docpointer_v2_revision" {
-  description = "Hippius Hub tag of DocPointer v2 (symmetric 4B merged)."
+  description = "Hippius Hub tag of DocPointer v2 (symmetric 0.6B distilled merged)."
   type        = string
-  default     = "v2-4b-merged"
+  default     = "v2-0.6b-distill"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", var.docpointer_v2_revision))
@@ -414,27 +429,38 @@ variable "docpointer_v2_revision" {
 }
 
 variable "docpointer_v2_sha256" {
-  description = "SHA-256 of every file prepare.py pulls from docpointer_v2_revision (sharded 4B checkpoint)."
+  description = "SHA-256 of every file prepare.py pulls from docpointer_v2_revision (single-file 0.6B or sharded checkpoint)."
   type        = map(string)
   default = {
-    "1_Pooling/config.json"             = "0f0ed3380602b252fced3fab6d07c76752c32ffca818ccc61afaf17ae8edd96f"
-    "config.json"                       = "78bff8d091e6b148a02842744e879108b47e49cdcf63a5dff4199f0518c1075c"
+    "1_Pooling/config.json"             = "37bf193fa101f19101bfad9c31d3eb0f786e247b7b1e5cb7f007d730eed1ddbd"
+    "config.json"                       = "71cefc44ad3bb309147caf795e2e12eb5b27724e740a7376322b34d6d0f056a5"
     "config_sentence_transformers.json" = "10667c72ddb772627bf1780cb7f86af8e2ae0032b8c243c731172064105c6961"
     "generation_config.json"            = "28396d421a2108acce96383f6a7de78008f7f1b17f807958f3c14c51dbfb65fb"
     "merges.txt"                        = "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
-    "model-00001-of-00003.safetensors"  = "3b816dce4572136b75455b2936e9f5c207facd903023ffa2252a1d1611862cc3"
-    "model-00002-of-00003.safetensors"  = "1e6dc64f96ea89a0736c030bba8ece91b7cf9115f00787cdaea98ecb08ba6e08"
-    "model-00003-of-00003.safetensors"  = "0e8b0c1da8691ab753d1b2b6f75d18e1be3ad330e92a72aea46f7c4b1eca24d0"
-    "model.safetensors.index.json"      = "dc1f9b1f04f580c196828b455251ec7f8f5d6521a90c9efeb03377ebc9945cee"
+    "model.safetensors"                 = "66b909f43432e23177f3762ccd9a3878d0108c6bb3b0a4a1b5d91984ab4a1a48"
     "modules.json"                      = "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf"
-    "tokenizer.json"                    = "83cdf8c3a34f68862319cb1810ee7b1e2c0a44e0864ae930194ddb76bb7feb8d"
-    "tokenizer_config.json"             = "2f58f4bbd7bbce15d683f525954ef3a92cd82f5e06415a9c513859bf8ab72436"
+    "tokenizer.json"                    = "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a"
+    "tokenizer_config.json"             = "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0"
     "vocab.json"                        = "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
   }
 
   validation {
-    condition     = length(setsubtract(["config.json", "model.safetensors.index.json", "tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt"], keys(var.docpointer_v2_sha256))) == 0 && anytrue([for k in keys(var.docpointer_v2_sha256) : endswith(k, ".safetensors")]) && alltrue([for v in values(var.docpointer_v2_sha256) : can(regex("^[0-9a-f]{64}$", v))])
-    error_message = "docpointer_v2_sha256 must pin config.json, model.safetensors.index.json, the weight shards and the four tokenizer files to lowercase hex SHA-256."
+    condition = (
+      length(setsubtract(["config.json", "tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt"], keys(var.docpointer_v2_sha256))) == 0 &&
+      (
+        (
+          contains(keys(var.docpointer_v2_sha256), "model.safetensors") &&
+          !contains(keys(var.docpointer_v2_sha256), "model.safetensors.index.json")
+        ) ||
+        (
+          !contains(keys(var.docpointer_v2_sha256), "model.safetensors") &&
+          contains(keys(var.docpointer_v2_sha256), "model.safetensors.index.json") &&
+          anytrue([for k in keys(var.docpointer_v2_sha256) : endswith(k, ".safetensors")])
+        )
+      ) &&
+      alltrue([for v in values(var.docpointer_v2_sha256) : can(regex("^[0-9a-f]{64}$", v))])
+    )
+    error_message = "docpointer_v2_sha256 must pin config.json, either model.safetensors or model.safetensors.index.json plus weight shards (not both), and the four tokenizer files to lowercase hex SHA-256."
   }
 }
 
@@ -524,11 +550,14 @@ variable "docpointer_host_memory_gib" {
 locals {
   gpu_budget = {
     usable_gib = var.size == "gpu-l40s" ? 44 : 22
-    # Smoke-test peak minus its KV cache: weights, activations, CUDA graphs
-    # and the CUDA context. Executor 9.1 - 4, tools head 3.1 - 0.5.
-    executor_fixed_gib = 5.1
+    # Measured peak minus its KV cache: weights, activations, CUDA graphs and
+    # the CUDA context. Executor v6.2-9B-FP8 (vLLM v0.32.0, --max-num-seqs 64):
+    # 10.29 GiB weights + ~1.18 GiB graphs/activations (14.47 GiB total with
+    # 3 GiB KV -> 11.47 GiB fixed, budgeted at 11.6 GiB). Retired tools head v1:
+    # 3.1 - 0.5 = 2.6 GiB.
+    executor_fixed_gib = 11.6
     embed_fixed_gib    = 2.6
-    # Whole-device burst peak (16.6 GiB) minus the three per-server peaks.
+    # Whole-device burst peak overhead minus per-server peaks.
     device_gib = 0.4
     # The doc pointer's CUDA context and allocator slack, outside its PyTorch
     # cap (docpointer_gpu_memory_gib).
@@ -541,9 +570,9 @@ locals {
 }
 
 variable "executor_gpu_memory_utilization" {
-  description = "Executor vLLM --gpu-memory-utilization start guard (fraction of GPU memory that must be free when vLLM boots). KV cache size is pinned separately by executor_kv_cache_gib; lower to 0.35 on gpu-l4 when co-hosting DocPointer v2 (10 GiB) + CPM (3 GiB)."
+  description = "Executor vLLM --gpu-memory-utilization start guard (fraction of GPU memory that must be free when vLLM boots). KV cache size is pinned separately by executor_kv_cache_gib; 0.65 fits Executor v6.2-9B-FP8 (14.5 GiB) beside DocPointer v2 0.6B (2.5 GiB) + CPM (3 GiB) on gpu-l4."
   type        = number
-  default     = 0.5
+  default     = 0.65
 
   validation {
     condition     = var.executor_gpu_memory_utilization >= 0.3 && var.executor_gpu_memory_utilization <= 0.85
@@ -552,9 +581,9 @@ variable "executor_gpu_memory_utilization" {
 }
 
 variable "executor_kv_cache_gib" {
-  description = "Executor vLLM KV cache (GiB). 4 GiB holds well over the 16k context times the expected concurrency on this hybrid model."
+  description = "Executor vLLM KV cache (GiB). 3 GiB holds ~80,195 tokens (~4.89x full 16k concurrency) on Qwen3.5-9B hybrid GDN/Mamba."
   type        = number
-  default     = 4
+  default     = 3
 
   validation {
     condition     = var.executor_kv_cache_gib >= 1 && var.executor_kv_cache_gib <= 12
@@ -574,7 +603,7 @@ variable "embed_kv_cache_gib" {
 }
 
 variable "docpointer_gpu_memory_gib" {
-  description = "Hard PyTorch cap for the doc pointer server (GiB): bfloat16 weights (about 1.9 GiB for v1, 8.7 GiB for v2 4B + Tools Head v2 alone, or 10.5 GiB for v1 + v2 together) plus one batch of at most 8,192 tokens. Over the cap a request gets 503, never another server's memory."
+  description = "Hard PyTorch cap for the doc pointer server (GiB): bfloat16 weights (about 1.93 GiB loaded / 2.40 GiB peak for DocPointer v2 0.6B distilled + Tools Head v2 sharing one 0.3 GiB embedding table, or 8.7 GiB for the 4B checkpoint) plus one batch of at most 8,192 tokens. Over the cap a request gets 503, never another server's memory."
   type        = number
   default     = 2.5
 
@@ -591,7 +620,7 @@ variable "docpointer_gpu_memory_gib" {
 variable "cpm_gpu_memory_gib" {
   description = "Hard PyTorch cap for the CPM packer (GiB): bfloat16 weights plus one 8k-token forward pass. Over the cap a request gets 503, never another server's memory."
   type        = number
-  default     = 4
+  default     = 3
 
   validation {
     condition     = var.cpm_gpu_memory_gib >= 3 && var.cpm_gpu_memory_gib <= 8

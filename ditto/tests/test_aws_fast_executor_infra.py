@@ -819,10 +819,10 @@ def test_every_model_is_pinned_by_sha256_in_terraform() -> None:
         assert "sha256 = " in line, line
         assert 'kind = "qwen35"' not in line, line  # the unpinned kind is gone
     for variable, count in (
-        ("executor_model_sha256", 10),
+        ("executor_model_sha256", 14),
         ("tools_head_sha256", 10),
         ("docpointer_query_sha256", 10),
-        ("docpointer_v2_sha256", 13),
+        ("docpointer_v2_sha256", 10),
         ("tools_head_v2_sha256", 10),
     ):
         block = re.search(
