@@ -20,7 +20,10 @@ from ditto.api_server import popi as popi_lane
 from ditto.api_server.factory import create_api_server
 from ditto.api_server.middleware.public_cache import is_cacheable_path
 from ditto.db.models import GeneratorRound, GeneratorSubmission
-from ditto.tests.api_server.endpoints.test_generator_rounds import _install
+from ditto.tests.api_server.endpoints.test_generator_rounds import (
+    _apply_settings,
+    _install,
+)
 
 
 def _sub(
@@ -69,6 +72,16 @@ async def test_public_generator_queue_empty(
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
         transport=transport, base_url="http://testserver"
+    ) as client:
+        paused = (await client.get("/api/v1/generator/queue")).json()
+        await _apply_settings(client, mode="shadow")
+    assert paused["rounds_paused_reason"] == "mode_off"
+    assert paused["estimated_rounds_per_day"] == 0.0
+
+    app_open = create_api_server()  # a fresh app has no cached queue response
+    _install(app_open, session_maker)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_open), base_url="http://testserver"
     ) as client:
         resp = await client.get("/api/v1/generator/queue")
     assert resp.status_code == 200
@@ -192,6 +205,7 @@ async def test_public_generator_queue_order_aging_in_flight_and_privacy(
     async with httpx.AsyncClient(
         transport=transport, base_url="http://testserver"
     ) as client:
+        await _apply_settings(client, mode="shadow")
         resp = await client.get("/api/v1/generator/queue")
     assert resp.status_code == 200
     body = resp.json()
@@ -394,6 +408,7 @@ async def test_public_generator_queue_eta_and_incumbent_upgrade_count(
     async with httpx.AsyncClient(
         transport=transport, base_url="http://testserver"
     ) as client:
+        await _apply_settings(client, mode="shadow")
         resp = await client.get("/api/v1/generator/queue")
     assert resp.status_code == 200
     body = resp.json()

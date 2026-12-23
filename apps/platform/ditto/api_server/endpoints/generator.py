@@ -748,13 +748,13 @@ async def public_challenger_queue(
     resolved = await load_settings(session)
     settings = resolved.settings
     now = datetime.now(UTC)
-    # advance_rounds opens no round while this gate is on, so a wait estimate
-    # would promise a seat that never comes.
+    # No round opens while this gate is on or the competition is off, so a wait
+    # estimate would promise a seat that never comes.
     popi_settings, _ = await popi_lane.load_settings(session)
     rounds_paused_reason = (
         SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
         if popi_settings.single_pass_generator_gate
-        else None
+        else ("mode_off" if settings.mode == "off" else None)
     )
     selection = await select_round_columns(session, settings)
     columns = selection.columns

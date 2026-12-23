@@ -324,8 +324,8 @@ class PublicGeneratorChallengerQueueResponse(RoundModel):
     and 12-second block time. ``0`` while rounds are paused."""
     rounds_paused_reason: str | None = None
     """Set while no new round will open (e.g.
-    ``single_pass_generator_gate_active``). The queue order is kept, but there
-    is no next round to estimate a wait against."""
+    ``single_pass_generator_gate_active`` or ``mode_off``). The queue order is
+    kept, but there is no next round to estimate a wait against."""
     entries: list[PublicGeneratorChallengerQueueEntry] = Field(default_factory=list)
     generated_at: datetime
 
