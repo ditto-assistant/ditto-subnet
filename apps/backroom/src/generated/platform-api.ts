@@ -42341,6 +42341,54 @@ export interface components {
             track: "agent" | "generator" | "mac_runner_security";
         };
         /**
+         * PopiCouncilLoopRuntime
+         * @description Health and last-tick observability for the automated PoPI council loop.
+         */
+        PopiCouncilLoopRuntime: {
+            /**
+             * Api Key Configured
+             * @default false
+             */
+            api_key_configured: boolean;
+            /**
+             * Backoff Count
+             * @default 0
+             */
+            backoff_count: number;
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Interval Seconds
+             * @default 120
+             */
+            interval_seconds: number;
+            /** Last Skip Reason */
+            last_skip_reason?: string | null;
+            /** Last Tick Counters */
+            last_tick_counters?: {
+                [key: string]: number;
+            };
+            /** Last Tick Error */
+            last_tick_error?: string | null;
+            /** Last Tick Finished At */
+            last_tick_finished_at?: string | null;
+            /** Last Tick Started At */
+            last_tick_started_at?: string | null;
+            /**
+             * Max Per Tick
+             * @default 3
+             */
+            max_per_tick: number;
+            /**
+             * Running
+             * @default false
+             */
+            running: boolean;
+        };
+        /**
          * PopiCouncilVerdictSummary
          * @description Sanitized council verdict stored on a PoPI/PoBI receipt.
          */
@@ -42999,6 +43047,7 @@ export interface components {
             burn_fraction: number;
             /** Capabilities Count */
             capabilities_count: number;
+            council_loop?: components["schemas"]["PopiCouncilLoopRuntime"] | null;
             /** Effective Bucket Shares */
             effective_bucket_shares: {
                 [key: string]: number;

@@ -1,0 +1,803 @@
+"""Unit and Postgres integration tests for the automated PoPI Council loop."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import json
+import tarfile
+from collections.abc import AsyncIterator, Mapping
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ditto.api_models.agent_status import AgentStatus
+from ditto.api_models.popi import (
+    PopiCapabilityUpsertRequest,
+    PopiSettingsUpdate,
+    PopiSettingsValues,
+    popi_settings_confirmation,
+)
+from ditto.api_server import popi as popi_lane
+from ditto.api_server.dependencies import get_session
+from ditto.api_server.popi_council import (
+    CouncilConfig,
+    CouncilJudgeSpec,
+    CouncilModelError,
+)
+from ditto.api_server.popi_council_loop import (
+    COUNCIL_LOOP_ACTOR,
+    PopiCouncilLoop,
+)
+from ditto.api_server.storage import ObjectDownloadFailedError
+from ditto.db.models import (
+    Agent,
+    EvaluationPayment,
+    GeneratorSubmission,
+    PopiEvaluation,
+    PopiReceipt,
+    Score,
+)
+from ditto.db.queries.benchmark_rollout import active_bench_version
+
+pytestmark = pytest.mark.asyncio
+
+NOW = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+ADMIN_TOKEN = "test-popi-loop-admin-token-32-chars-min"
+ADMIN_HEADERS = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+
+
+def _make_tar_gz(files: Mapping[str, str]) -> tuple[bytes, str]:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, content in sorted(files.items()):
+            raw = content.encode("utf-8")
+            info = tarfile.TarInfo(name=name)
+            info.size = len(raw)
+            tar.addfile(info, io.BytesIO(raw))
+    data = buf.getvalue()
+    return data, hashlib.sha256(data).hexdigest()
+
+
+class FakeStorage:
+    def __init__(self, objects: Mapping[str, bytes | Exception]) -> None:
+        self._objects = dict(objects)
+        self.calls: list[str] = []
+
+    async def get_object(self, *, key: str, max_bytes: int) -> bytes:
+        self.calls.append(key)
+        item = self._objects.get(key)
+        if item is None:
+            raise ObjectDownloadFailedError(f"missing object {key}")
+        if isinstance(item, Exception):
+            raise item
+        assert len(item) <= max_bytes
+        return item
+
+
+class FakeCouncilClient:
+    def __init__(self, responses: Mapping[str, str | Exception]) -> None:
+        self._responses = dict(responses)
+        self.calls: list[tuple[CouncilJudgeSpec, str, str]] = []
+
+    async def evaluate(
+        self,
+        *,
+        judge: CouncilJudgeSpec,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> str:
+        self.calls.append((judge, system_prompt, user_prompt))
+        outcome = self._responses[judge.model_family]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def _vote_json(
+    *,
+    decision: str = "accept",
+    rejection_code: str | None = None,
+    novelty: int = 4,
+    generalizability: int = 4,
+    product_fit: int = 5,
+    impact_tier: str | None = "T2",
+    rationale: str = "Introduces a generalizable retrieval improvement.",
+    cited_capability_slug: str | None = None,
+) -> str:
+    return json.dumps(
+        {
+            "decision": decision,
+            "rejection_code": rejection_code,
+            "novelty_score": novelty,
+            "generalizability_score": generalizability,
+            "product_fit_score": product_fit,
+            "impact_tier": impact_tier if decision == "accept" else None,
+            "rationale": rationale,
+            "cited_capability_slug": cited_capability_slug,
+        }
+    )
+
+
+async def _set_popi_mode(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    mode: str,
+    expected_version: int = 0,
+    agent_floor: float = 0.70,
+    gen_floor: float = 0.15,
+    gate_window_days: int = 14,
+) -> None:
+    async with session_maker() as session, session.begin():
+        await popi_lane.apply_settings(
+            session,
+            PopiSettingsUpdate(
+                expected_version=expected_version,
+                settings=PopiSettingsValues(
+                    mode=mode,  # type: ignore[arg-type]
+                    agent_gate_quality_floor=agent_floor,
+                    generator_gate_discrimination_floor=gen_floor,
+                    gate_window_days=gate_window_days,
+                ),
+                reason=f"Configure PoPI mode={mode} for council loop test",
+                actor="operator@heyditto.ai",
+                confirmation=popi_settings_confirmation(mode),  # type: ignore[arg-type]
+            ),
+            now=NOW,
+        )
+
+
+async def _seed_scored_agent(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    sha256: str,
+    composites: tuple[float, float, float],
+    bench_version: int,
+    scored_at: datetime = NOW - timedelta(hours=2),
+    status: AgentStatus = AgentStatus.SCORED,
+    shadow: bool = False,
+    coldkey: str | None = "5ColdkeyAgentOwner",
+    hotkey: str = "5HotkeyAgentOwner",
+    name: str | None = None,
+) -> UUID:
+    agent_id = uuid4()
+    async with session_maker() as session, session.begin():
+        session.add(
+            Agent(
+                agent_id=agent_id,
+                miner_hotkey=hotkey,
+                name=name or f"agent-{agent_id.hex[:8]}",
+                version=1,
+                sha256=sha256,
+                size_bytes=512,
+                status=status,
+                shadow=shadow,
+                created_at=scored_at - timedelta(hours=1),
+            )
+        )
+        await session.flush()
+        if coldkey is not None:
+            session.add(
+                EvaluationPayment(
+                    block_hash=f"0x{agent_id.hex}{agent_id.hex}",
+                    extrinsic_index=0,
+                    agent_id=agent_id,
+                    miner_hotkey=hotkey,
+                    miner_coldkey=coldkey,
+                    amount_rao=1,
+                    dest_address="5Treasury",
+                    timestamp=scored_at - timedelta(hours=1),
+                )
+            )
+        for idx, comp in enumerate(composites):
+            session.add(
+                Score(
+                    agent_id=agent_id,
+                    validator_hotkey=f"5Validator{idx}",
+                    bench_version=bench_version,
+                    run_id=f"run-{agent_id.hex[:8]}-{idx}",
+                    seed=100 + idx,
+                    composite=comp,
+                    tool_mean=comp,
+                    memory_mean=comp,
+                    median_ms=250,
+                    n=114,
+                    generated_at=scored_at,
+                    created_at=scored_at,
+                    updated_at=scored_at,
+                )
+            )
+    return agent_id
+
+
+async def _seed_generator(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    tar_bytes: bytes,
+    source_sha256: str,
+    round_score: float | None,
+    updated_at: datetime = NOW - timedelta(hours=1),
+    status: str = "active",
+    public_default: bool = False,
+    copy_held_at: datetime | None = None,
+    hotkey: str = "hk_gen_owner",
+    owner_key: str = "coldkey:ck_gen_owner",
+) -> UUID:
+    sub_id = uuid4()
+    tree_sha = hashlib.sha256(f"tree:{source_sha256}".encode()).hexdigest()
+    async with session_maker() as session, session.begin():
+        session.add(
+            GeneratorSubmission(
+                submission_id=sub_id,
+                miner_hotkey=hotkey,
+                owner_key=owner_key,
+                source_sha256=source_sha256,
+                tree_sha256=tree_sha,
+                source_bytes=tar_bytes,
+                size_bytes=len(tar_bytes),
+                module="example.com/miner/gen",
+                go_version="1.23",
+                file_count=2,
+                status=status,
+                next_run_at=updated_at,
+                submitted_at=updated_at - timedelta(hours=1),
+                updated_at=updated_at,
+                public_default=public_default,
+                round_score=round_score,
+                round_scored_index=1 if round_score is not None else None,
+                copy_held_at=copy_held_at,
+            )
+        )
+    return sub_id
+
+
+async def test_loop_mode_off_is_noop(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """When popi_settings.mode == 'off', tick skips without calling storage or LLM."""
+    tar_bytes, sha = _make_tar_gz({"src/agent.py": "def run(): return 1\n"})
+    async with session_maker() as session:
+        bench_v = await active_bench_version(session)
+    agent_id = await _seed_scored_agent(
+        session_maker, sha256=sha, composites=(0.80, 0.85, 0.90), bench_version=bench_v
+    )
+
+    storage = FakeStorage({f"{agent_id}/agent.tar.gz": tar_bytes})
+    client = FakeCouncilClient(
+        {
+            "gemini": _vote_json(decision="accept"),
+            "openai": _vote_json(decision="accept"),
+        }
+    )
+    loop = PopiCouncilLoop(
+        session_maker=session_maker,
+        storage=storage,
+        council_config=CouncilConfig(api_key="test-key", actor=COUNCIL_LOOP_ACTOR),
+        client=client,
+        now_fn=lambda: NOW,
+        starter_kit_loader=lambda: {},
+    )
+
+    counters = await loop.tick()
+    assert counters["evaluated"] == 0
+    assert storage.calls == []
+    assert client.calls == []
+    rt = loop.runtime()
+    assert rt.last_skip_reason == "mode_off"
+    assert rt.enabled is False
+
+
+async def test_loop_missing_api_key_is_noop(
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even in shadow mode, missing POPI_COUNCIL_API_KEY skips cleanly."""
+    monkeypatch.delenv("POPI_COUNCIL_API_KEY", raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "proxy-only-key-must-not-auto-run")
+    await _set_popi_mode(session_maker, mode="shadow")
+
+    tar_bytes, sha = _make_tar_gz({"src/agent.py": "def run(): return 1\n"})
+    async with session_maker() as session:
+        bench_v = await active_bench_version(session)
+    agent_id = await _seed_scored_agent(
+        session_maker, sha256=sha, composites=(0.82, 0.84, 0.86), bench_version=bench_v
+    )
+
+    storage = FakeStorage({f"{agent_id}/agent.tar.gz": tar_bytes})
+    client = FakeCouncilClient(
+        {
+            "gemini": _vote_json(decision="accept"),
+            "openai": _vote_json(decision="accept"),
+        }
+    )
+    loop = PopiCouncilLoop(
+        session_maker=session_maker,
+        storage=storage,
+        client=client,
+        now_fn=lambda: NOW,
+        starter_kit_loader=lambda: {},
+    )
+
+    counters = await loop.tick()
+    assert counters["evaluated"] == 0
+    assert storage.calls == []
+    assert client.calls == []
+    rt = loop.runtime()
+    assert rt.api_key_configured is False
+    assert rt.last_skip_reason == "api_key_unconfigured"
+
+
+async def test_loop_selects_gate_passing_agent_accepts_and_is_idempotent(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Selects gate-passing active-bench agents, accepts, never auto-mints."""
+    await _set_popi_mode(
+        session_maker, mode="shadow", agent_floor=0.75, gate_window_days=14
+    )
+    async with session_maker() as session:
+        bench_v = await active_bench_version(session)
+
+    # Qualifying agent
+    good_tar, good_sha = _make_tar_gz(
+        {
+            "app/retriever.py": "def score(x): return x * 2\n",
+            "DECLARATION.md": "# Novel hub-damped retriever\n",
+        }
+    )
+    good_id = await _seed_scored_agent(
+        session_maker,
+        sha256=good_sha,
+        composites=(0.78, 0.81, 0.84),
+        bench_version=bench_v,
+        scored_at=NOW - timedelta(hours=3),
+        coldkey="5ColdkeyGood",
+        hotkey="5HotkeyGood",
+    )
+
+    # Disqualified agents: below floor, stale, shadow, wrong status
+    _, low_sha = _make_tar_gz({"app/a.py": "x = 1\n"})
+    await _seed_scored_agent(
+        session_maker,
+        sha256=low_sha,
+        composites=(0.60, 0.65, 0.70),
+        bench_version=bench_v,
+    )
+    _, stale_sha = _make_tar_gz({"app/b.py": "x = 2\n"})
+    await _seed_scored_agent(
+        session_maker,
+        sha256=stale_sha,
+        composites=(0.90, 0.91, 0.92),
+        bench_version=bench_v,
+        scored_at=NOW - timedelta(days=20),
+    )
+    _, shadow_sha = _make_tar_gz({"app/c.py": "x = 3\n"})
+    await _seed_scored_agent(
+        session_maker,
+        sha256=shadow_sha,
+        composites=(0.90, 0.91, 0.92),
+        bench_version=bench_v,
+        shadow=True,
+    )
+    _, held_sha = _make_tar_gz({"app/d.py": "x = 4\n"})
+    await _seed_scored_agent(
+        session_maker,
+        sha256=held_sha,
+        composites=(0.90, 0.91, 0.92),
+        bench_version=bench_v,
+        status=AgentStatus.ATH_PENDING_REVIEW,
+    )
+
+    storage = FakeStorage({f"{good_id}/agent.tar.gz": good_tar})
+    client = FakeCouncilClient(
+        {
+            "gemini": _vote_json(decision="accept", impact_tier="T2"),
+            "openai": _vote_json(decision="accept", impact_tier="T3"),
+        }
+    )
+    loop = PopiCouncilLoop(
+        session_maker=session_maker,
+        storage=storage,
+        council_config=CouncilConfig(api_key="test-key", actor=COUNCIL_LOOP_ACTOR),
+        client=client,
+        now_fn=lambda: NOW,
+        starter_kit_loader=lambda: {"app/retriever.py": "def score(x): return x\n"},
+    )
+
+    c1 = await loop.tick()
+    assert c1["candidates"] == 1
+    assert c1["evaluated"] == 1
+    assert c1["accepted"] == 1
+    assert c1["rejected"] == 0
+    assert c1["needs_human_review"] == 0
+    assert len(client.calls) == 2  # Blind 2-family primary council
+
+    # Verify DB persistence and zero auto-minted receipts.
+    async with session_maker() as session:
+        evals = (await session.scalars(select(PopiEvaluation))).all()
+        assert len(evals) == 1
+        ev = evals[0]
+        assert ev.track == "agent"
+        assert ev.submission_id == str(good_id)
+        assert ev.source_sha256 == good_sha
+        assert ev.miner_coldkey == "5ColdkeyGood"
+        assert ev.miner_hotkey == "5HotkeyGood"
+        assert ev.stage1_gate_passed is True
+        assert ev.stage1_score == pytest.approx(0.81)
+        assert ev.council_status == "accepted"
+        assert ev.recommended_tier == "T2"  # Conservative lower-median of T2, T3
+        assert ev.recorded_by == COUNCIL_LOOP_ACTOR
+        assert ev.gate_slice_eligible is True
+        assert await session.scalar(select(func.count()).select_from(PopiReceipt)) == 0
+
+    # Verify starter-kit diff was passed into the prompt.
+    assert "-def score(x): return x" in client.calls[0][2]
+    assert "+def score(x): return x * 2" in client.calls[0][2]
+
+    # Idempotency: second tick skips already-evaluated (track, submission_id, sha256).
+    c2 = await loop.tick()
+    assert c2["candidates"] == 0
+    assert c2["evaluated"] == 0
+    assert len(client.calls) == 2
+    assert len(storage.calls) == 1
+
+
+async def test_loop_selects_gate_passing_generator_and_persists_rejection(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Evaluates gate-passing generator against live catalog and persists reject."""
+    await _set_popi_mode(
+        session_maker, mode="shadow", gen_floor=0.20, gate_window_days=14
+    )
+    async with session_maker() as session, session.begin():
+        await popi_lane.upsert_capability(
+            session,
+            PopiCapabilityUpsertRequest(
+                slug="temporal-distractor-pack",
+                title="Temporal Distractor Pack",
+                summary="Already shipped temporal distractor generator.",
+                blog_post_url="https://heyditto.ai/blog/temporal-distractor-pack",
+                track="generator",
+                actor="operator@heyditto.ai",
+            ),
+            now=NOW - timedelta(days=5),
+        )
+
+    default_tar, default_sha = _make_tar_gz(
+        {"gen.go": "package gen\nfunc Build() int { return 1 }\n"}
+    )
+    await _seed_generator(
+        session_maker,
+        tar_bytes=default_tar,
+        source_sha256=default_sha,
+        round_score=0.50,
+        public_default=True,
+        hotkey="5Default",
+        owner_key="public-default",
+    )
+
+    qual_tar, qual_sha = _make_tar_gz(
+        {
+            "gen.go": "package gen\nfunc Build() int { return 2 }\n",
+            "DECLARATION.md": "# Temporal distractors\n",
+        }
+    )
+    qual_id = await _seed_generator(
+        session_maker,
+        tar_bytes=qual_tar,
+        source_sha256=qual_sha,
+        round_score=0.31,
+        hotkey="hk_gen_qual",
+        owner_key="coldkey:ck_gen_qual",
+    )
+
+    # Disqualified generators: below floor, copy-held, stale
+    low_tar, low_sha = _make_tar_gz({"gen.go": "package gen\n// low\n"})
+    await _seed_generator(
+        session_maker, tar_bytes=low_tar, source_sha256=low_sha, round_score=0.10
+    )
+    held_tar, held_sha = _make_tar_gz({"gen.go": "package gen\n// held\n"})
+    await _seed_generator(
+        session_maker,
+        tar_bytes=held_tar,
+        source_sha256=held_sha,
+        round_score=0.40,
+        copy_held_at=NOW,
+    )
+    stale_tar, stale_sha = _make_tar_gz({"gen.go": "package gen\n// stale\n"})
+    await _seed_generator(
+        session_maker,
+        tar_bytes=stale_tar,
+        source_sha256=stale_sha,
+        round_score=0.45,
+        updated_at=NOW - timedelta(days=30),
+    )
+
+    client = FakeCouncilClient(
+        {
+            "gemini": _vote_json(
+                decision="reject",
+                rejection_code="ALREADY_SHIPPED_IN_PRODUCT",
+                cited_capability_slug="temporal-distractor-pack",
+                rationale="Duplicates temporal-distractor-pack already in catalog.",
+            ),
+            "openai": _vote_json(
+                decision="reject",
+                rejection_code="ALREADY_SHIPPED_IN_PRODUCT",
+                cited_capability_slug="temporal-distractor-pack",
+                rationale="Already shipped as temporal-distractor-pack.",
+            ),
+        }
+    )
+    loop = PopiCouncilLoop(
+        session_maker=session_maker,
+        storage=None,
+        council_config=CouncilConfig(api_key="test-key", actor=COUNCIL_LOOP_ACTOR),
+        client=client,
+        now_fn=lambda: NOW,
+    )
+
+    counters = await loop.tick()
+    assert counters["candidates"] == 1
+    assert counters["evaluated"] == 1
+    assert counters["rejected"] == 1
+
+    async with session_maker() as session:
+        evals = (await session.scalars(select(PopiEvaluation))).all()
+        assert len(evals) == 1
+        ev = evals[0]
+        assert ev.track == "generator"
+        assert ev.submission_id == str(qual_id)
+        assert ev.source_sha256 == qual_sha
+        assert ev.miner_coldkey == "ck_gen_qual"
+        assert ev.miner_hotkey == "hk_gen_qual"
+        assert ev.council_status == "rejected"
+        assert ev.rejection_code == "ALREADY_SHIPPED_IN_PRODUCT"
+        assert ev.cited_blog_url == "https://heyditto.ai/blog/temporal-distractor-pack"
+
+    # Diff against public default generator should be present in prompt.
+    assert "-func Build() int { return 1 }" in client.calls[0][2]
+    assert "+func Build() int { return 2 }" in client.calls[0][2]
+
+
+async def test_loop_fails_closed_to_needs_human_review_on_judge_error(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Judge transport/provider error fails closed to needs_human_review."""
+    await _set_popi_mode(session_maker, mode="shadow")
+    async with session_maker() as session:
+        bench_v = await active_bench_version(session)
+
+    tar_bytes, sha = _make_tar_gz({"src/model.py": "def infer(x): return x + 1\n"})
+    agent_id = await _seed_scored_agent(
+        session_maker, sha256=sha, composites=(0.80, 0.85, 0.88), bench_version=bench_v
+    )
+
+    storage = FakeStorage({f"{agent_id}/agent.tar.gz": tar_bytes})
+    client = FakeCouncilClient(
+        {
+            "gemini": _vote_json(decision="accept", impact_tier="T2"),
+            "openai": CouncilModelError("HTTP 503 upstream timeout"),
+        }
+    )
+    loop = PopiCouncilLoop(
+        session_maker=session_maker,
+        storage=storage,
+        council_config=CouncilConfig(api_key="test-key", actor=COUNCIL_LOOP_ACTOR),
+        client=client,
+        now_fn=lambda: NOW,
+        starter_kit_loader=lambda: {},
+    )
+
+    counters = await loop.tick()
+    assert counters["evaluated"] == 1
+    assert counters["needs_human_review"] == 1
+    assert counters["accepted"] == 0
+
+    async with session_maker() as session:
+        ev = (await session.scalars(select(PopiEvaluation))).one()
+        assert ev.submission_id == str(agent_id)
+        assert ev.council_status == "needs_human_review"
+        assert ev.recommended_tier is None
+        assert "fail-closed" in (ev.public_rationale or "").lower()
+        assert await session.scalar(select(func.count()).select_from(PopiReceipt)) == 0
+
+
+async def test_loop_transient_fetch_error_applies_backoff_without_starving_queue(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A transient artifact fetch failure backs off only that submission."""
+    await _set_popi_mode(session_maker, mode="shadow")
+    async with session_maker() as session:
+        bench_v = await active_bench_version(session)
+
+    _, missing_sha = _make_tar_gz({"src/broken.py": "x = 0\n"})
+    missing_id = await _seed_scored_agent(
+        session_maker,
+        sha256=missing_sha,
+        composites=(0.82, 0.83, 0.84),
+        bench_version=bench_v,
+        scored_at=NOW - timedelta(hours=4),
+    )
+    ok_tar, ok_sha = _make_tar_gz({"src/ok.py": "x = 1\n"})
+    ok_id = await _seed_scored_agent(
+        session_maker,
+        sha256=ok_sha,
+        composites=(0.85, 0.86, 0.87),
+        bench_version=bench_v,
+        scored_at=NOW - timedelta(hours=2),
+    )
+
+    storage = FakeStorage(
+        {
+            f"{missing_id}/agent.tar.gz": ObjectDownloadFailedError("S3 timeout"),
+            f"{ok_id}/agent.tar.gz": ok_tar,
+        }
+    )
+    client = FakeCouncilClient(
+        {
+            "gemini": _vote_json(decision="accept", impact_tier="T1"),
+            "openai": _vote_json(decision="accept", impact_tier="T1"),
+        }
+    )
+    loop = PopiCouncilLoop(
+        session_maker=session_maker,
+        storage=storage,
+        council_config=CouncilConfig(api_key="test-key", actor=COUNCIL_LOOP_ACTOR),
+        client=client,
+        max_per_tick=2,
+        backoff_seconds=1800.0,
+        now_fn=lambda: NOW,
+        starter_kit_loader=lambda: {},
+    )
+
+    c1 = await loop.tick()
+    assert c1["fetch_errors"] == 1
+    assert c1["evaluated"] == 1
+    assert c1["accepted"] == 1
+    assert loop.runtime().backoff_count == 1
+
+    # Immediate second tick skips the backed-off submission without hitting storage.
+    c2 = await loop.tick()
+    assert c2["skipped_backoff"] == 1
+    assert c2["fetch_errors"] == 0
+    assert storage.calls.count(f"{missing_id}/agent.tar.gz") == 1
+
+
+async def test_admin_popi_status_exposes_council_loop_health(
+    app: FastAPI,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """GET /api/v1/admin/popi/status exposes council_loop runtime telemetry."""
+
+    async def _session() -> AsyncIterator[AsyncSession]:
+        async with session_maker() as session:
+            yield session
+
+    app.state.config = replace(app.state.config, admin_api_token=ADMIN_TOKEN)
+    app.dependency_overrides[get_session] = _session
+
+    loop = PopiCouncilLoop(
+        session_maker=session_maker,
+        council_config=CouncilConfig(api_key="test-key", actor=COUNCIL_LOOP_ACTOR),
+        now_fn=lambda: NOW,
+    )
+    await loop.tick()
+    app.state.popi_council_loop = loop
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        resp = await client.get("/api/v1/admin/popi/status", headers=ADMIN_HEADERS)
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["council_loop"] is not None
+    assert body["council_loop"]["api_key_configured"] is True
+    assert body["council_loop"]["enabled"] is False
+    assert body["council_loop"]["last_skip_reason"] == "mode_off"
+    assert body["council_loop"]["backoff_count"] == 0
+
+    # Flipping mode to shadow updates status immediately even before next tick.
+    await _set_popi_mode(session_maker, mode="shadow", expected_version=0)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        resp_after = await client.get(
+            "/api/v1/admin/popi/status", headers=ADMIN_HEADERS
+        )
+    assert resp_after.status_code == 200, resp_after.text
+    assert resp_after.json()["council_loop"]["enabled"] is True
+
+
+async def test_loop_runtime_tracks_observed_mode_even_when_tick_raises(
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """runtime().enabled stays conservative initially and updates if tick fails."""
+    loop = PopiCouncilLoop(
+        session_maker=session_maker,
+        council_config=CouncilConfig(api_key="test-key", actor=COUNCIL_LOOP_ACTOR),
+        now_fn=lambda: NOW,
+    )
+    # Conservative before first observation
+    assert loop.runtime().enabled is False
+
+    # First tick sees mode=off
+    await loop.tick()
+    assert loop.runtime().enabled is False
+    assert loop.runtime().last_skip_reason == "mode_off"
+
+    # Operator enables shadow mode, then candidate selection raises before _finish()
+    await _set_popi_mode(session_maker, mode="shadow", expected_version=0)
+
+    async def _boom(*_args: object, **_kwargs: object) -> list[object]:
+        raise RuntimeError("transient DB failure")
+
+    monkeypatch.setattr(loop, "_select_candidates", _boom)
+    with pytest.raises(RuntimeError, match="transient DB failure"):
+        await loop.tick()
+
+    assert loop.runtime().enabled is True
+
+
+async def test_loop_rechecks_mode_before_persisting_in_flight_evaluation(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Switching mode to 'off' mid-evaluation skips persistence cleanly."""
+    await _set_popi_mode(session_maker, mode="shadow", expected_version=0)
+    async with session_maker() as session:
+        bench_v = await active_bench_version(session)
+
+    tar_bytes, sha = _make_tar_gz({"src/agent.py": "def run(): return 42\n"})
+    agent_id = await _seed_scored_agent(
+        session_maker, sha256=sha, composites=(0.82, 0.85, 0.88), bench_version=bench_v
+    )
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingCouncilClient:
+        async def evaluate(
+            self,
+            *,
+            judge: CouncilJudgeSpec,
+            system_prompt: str,
+            user_prompt: str,
+        ) -> str:
+            _ = (judge, system_prompt, user_prompt)
+            entered.set()
+            await release.wait()
+            return _vote_json(decision="accept", impact_tier="T2")
+
+    storage = FakeStorage({f"{agent_id}/agent.tar.gz": tar_bytes})
+    loop = PopiCouncilLoop(
+        session_maker=session_maker,
+        storage=storage,
+        council_config=CouncilConfig(api_key="test-key", actor=COUNCIL_LOOP_ACTOR),
+        client=BlockingCouncilClient(),
+        now_fn=lambda: NOW,
+        starter_kit_loader=lambda: {},
+    )
+
+    tick_task = asyncio.create_task(loop.tick())
+    await asyncio.wait_for(entered.wait(), timeout=5.0)
+
+    # Operator switches PoPI mode back to off while judges are still running.
+    await _set_popi_mode(session_maker, mode="off", expected_version=1)
+    release.set()
+
+    counters = await asyncio.wait_for(tick_task, timeout=5.0)
+    assert counters["evaluated"] == 0
+    assert counters["skipped_existing"] == 0
+    assert counters["skipped_mode_off"] == 1
+    assert loop.runtime().enabled is False
+    assert loop.runtime().last_skip_reason == "mode_off"
+
+    async with session_maker() as session:
+        assert (
+            await session.scalar(select(func.count()).select_from(PopiEvaluation)) == 0
+        )

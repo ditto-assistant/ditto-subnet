@@ -744,3 +744,50 @@ async def test_shadow_evidence_reprojects_under_enforce_without_new_spend(
         )
         == 1
     )
+
+
+async def test_popi_disable_top5_confirmations_skips_bundle_creation(
+    session: AsyncSession,
+) -> None:
+    """disable_top5_confirmations keeps base proofs without issuing bundles."""
+    from ditto.api_models.popi import (
+        PopiSettingsUpdate,
+        PopiSettingsValues,
+        popi_settings_confirmation,
+    )
+    from ditto.api_server import popi as popi_lane
+
+    async with session.begin():
+        await _settings(session)
+        await popi_lane.apply_settings(
+            session,
+            PopiSettingsUpdate(
+                expected_version=0,
+                settings=PopiSettingsValues(
+                    mode="shadow",
+                    disable_top5_confirmations=True,
+                ),
+                reason="Disable top-5 confirmation bundle creation",
+                actor="operator@heyditto.ai",
+                confirmation=popi_settings_confirmation("shadow"),
+            ),
+        )
+        agent, scores = await _agent_with_quorum(
+            session, index=0, composites=(950_000, 960_000, 970_000)
+        )
+        result = await reconcile_confirmation_candidates(
+            session,
+            bench_version=9,
+            verification_profiles=_registry(),
+            finalized_agent=agent,
+            finalized_scores=scores,
+        )
+
+    assert result.base_subjects == 1
+    assert result.issuance_active is False
+    assert result.resolved_bundles == 0
+    subject = await session.get(ConfirmationBundleSubject, (agent.agent_id, 9))
+    assert subject is not None and subject.bundle_id is None
+    assert (
+        await session.scalar(select(func.count()).select_from(ConfirmationBundle)) == 0
+    )

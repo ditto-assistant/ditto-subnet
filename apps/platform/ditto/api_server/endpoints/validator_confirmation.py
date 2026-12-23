@@ -37,6 +37,7 @@ from ditto.api_models.validator_confirmation import (
     V9ConfirmationSubmitRequest,
     V9ConfirmationSubmitResponse,
 )
+from ditto.api_server import popi as popi_lane
 from ditto.api_server.artifact_audit import client_ip, request_detail
 from ditto.api_server.attestation import verify_signature
 from ditto.api_server.confirmation_candidate_reconciliation import (
@@ -563,6 +564,14 @@ async def request_v9_confirmation_job(
             if validator_issuance_paused(
                 slot_settings, validator_hotkey=payload.validator_hotkey
             ):
+                response.status_code = 204
+                return response
+
+            # PoPI Phase-1 cost-cut toggle: halt fresh top-5 confirmation bundle
+            # issuance while leaving already-issued live tickets above resumable
+            # and reportable so in-flight spend drains cleanly.
+            popi_settings, _ = await popi_lane.load_settings(session)
+            if popi_settings.disable_top5_confirmations:
                 response.status_code = 204
                 return response
 

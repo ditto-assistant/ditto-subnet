@@ -76,6 +76,20 @@ export const popiBucketUtilizationSchema = z.object({
   burned_bps: z.number().int().min(0).max(10000),
 })
 
+export const popiCouncilLoopRuntimeSchema = z.object({
+  running: z.boolean().default(false),
+  enabled: z.boolean().default(false),
+  api_key_configured: z.boolean().default(false),
+  interval_seconds: z.number().default(120),
+  max_per_tick: z.number().int().default(3),
+  last_tick_started_at: z.string().nullable().optional(),
+  last_tick_finished_at: z.string().nullable().optional(),
+  last_skip_reason: z.string().nullable().optional(),
+  last_tick_counters: z.record(z.string(), z.number().int()).default({}),
+  last_tick_error: z.string().nullable().optional(),
+  backoff_count: z.number().int().default(0),
+})
+
 export const popiStatusResponseSchema = z.object({
   settings_view: popiSettingsViewSchema,
   as_of: z.string(),
@@ -96,6 +110,7 @@ export const popiStatusResponseSchema = z.object({
   shadow_vs_live_diff: z.array(z.record(z.string(), z.unknown())),
   shadow_l1_distance: z.number(),
   recent_audit: z.array(z.record(z.string(), z.unknown())),
+  council_loop: popiCouncilLoopRuntimeSchema.nullable().optional(),
 })
 
 export const popiReceiptPageSchema = z.object({
@@ -112,6 +127,7 @@ export const popiCapabilityPageSchema = z.object({
   offset: z.number().int(),
 })
 
+export const popiCapabilityRowSchema = z.record(z.string(), z.unknown())
 export const popiReceiptRowSchema = z.record(z.string(), z.unknown())
 export const popiEvaluationRowSchema = z.record(z.string(), z.unknown())
 
@@ -134,6 +150,17 @@ export const listPopiCapabilitiesInputSchema = z
     track: popiTrack.optional(),
     limit: z.number().int().min(1).max(200).default(50),
     offset: z.number().int().min(0).max(100000).default(0),
+  })
+  .strict()
+
+export const upsertPopiCapabilityInputSchema = z
+  .object({
+    slug,
+    title: z.string().min(1).max(200),
+    summary: z.string().min(1).max(2000),
+    blog_post_url: z.string().min(1).max(512),
+    track: popiTrack,
+    shipped_at: z.string().optional(),
   })
   .strict()
 

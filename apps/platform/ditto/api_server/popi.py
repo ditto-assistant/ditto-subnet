@@ -32,6 +32,7 @@ from ditto.api_models.popi import (
     PopiBucketUtilization,
     PopiCapabilityRow,
     PopiCapabilityUpsertRequest,
+    PopiCouncilLoopRuntime,
     PopiCouncilStatus,
     PopiCouncilVote,
     PopiEvaluationRecordRequest,
@@ -863,6 +864,7 @@ async def build_status(
     *,
     live_weights: Mapping[str, float] | None = None,
     as_of: datetime | None = None,
+    council_loop: PopiCouncilLoopRuntime | None = None,
 ) -> PopiStatusResponse:
     ts = as_of or datetime.now(UTC)
     values, row = await load_settings(session)
@@ -963,4 +965,5 @@ async def build_status(
             )
             for a in audit_rows
         ],
+        council_loop=council_loop,
     )

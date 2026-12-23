@@ -961,6 +961,7 @@ describe('Backroom MCP tools', () => {
         'get_popi_status',
         'list_popi_receipts',
         'list_popi_capabilities',
+        'upsert_popi_capability',
         'set_popi_settings',
         'record_popi_evaluation',
         'mint_popi_receipt',

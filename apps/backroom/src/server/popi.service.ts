@@ -3,6 +3,7 @@ import {
   listPopiReceiptsInputSchema,
   mintPopiReceiptInputSchema,
   popiCapabilityPageSchema,
+  popiCapabilityRowSchema,
   popiEvaluationRowSchema,
   popiReceiptPageSchema,
   popiReceiptRowSchema,
@@ -10,6 +11,7 @@ import {
   popiStatusResponseSchema,
   recordPopiEvaluationInputSchema,
   setPopiSettingsInputSchema,
+  upsertPopiCapabilityInputSchema,
 } from '../lib/popi.schemas'
 import { platformAdminRequest } from './ditto.server'
 
@@ -41,6 +43,16 @@ export async function listPopiCapabilities(rawInput: unknown = {}) {
   return popiCapabilityPageSchema.parse(
     await platformAdminRequest(`${BASE}/capabilities?${params}`),
   )
+}
+
+export async function upsertPopiCapability(rawInput: unknown, actor: string) {
+  const input = upsertPopiCapabilityInputSchema.parse(rawInput)
+  const payload = await platformAdminRequest(`${BASE}/capabilities`, {
+    method: 'POST',
+    actor,
+    body: { ...input, actor },
+  })
+  return popiCapabilityRowSchema.parse(payload)
 }
 
 export async function setPopiSettings(rawInput: unknown, actor: string) {
