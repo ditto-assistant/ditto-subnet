@@ -94,6 +94,28 @@ def _worker(job: GeneratorRoundJobResponse | None, dittobench: MagicMock):
     return worker, platform
 
 
+async def test_refused_results_are_not_handed_back_as_a_failure() -> None:
+    """Platform refuses a run that answered too few cases with neither accepted
+    nor duplicate, and has already closed its lease: the worker backs off."""
+    job = _job()
+    dittobench = MagicMock()
+    dittobench.run_generator_round = AsyncMock(
+        return_value=(
+            "run-1",
+            [{"case_id": "c0/a", "category": "generator_round_fault"}],
+        )
+    )
+    worker, platform = _worker(job, dittobench)
+    platform.submit_generator_round_score.return_value = GeneratorRoundScoreResponse(
+        round_index=12, agent_id=job.agent_id, accepted=False, duplicate=False
+    )
+    assert await worker._run_generator_round_lane() is True
+    assert worker._last_generator_round_succeeded is False
+    platform.submit_generator_round_score.assert_awaited_once()
+    platform.fail_generator_round_job.assert_not_awaited()
+    platform.report_ticket_failed.assert_not_awaited()
+
+
 async def test_no_round_work_is_quiet() -> None:
     worker, platform = _worker(None, MagicMock())
     assert await worker._run_generator_round_lane() is False
