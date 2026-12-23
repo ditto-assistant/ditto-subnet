@@ -42,7 +42,9 @@ from ditto.db.models import (
     ValidatorTicket,
 )
 from ditto.db.queries.dueling_season_window import (
+    DeferredDuelingSlice,
     DuelingSeasonWindow,
+    dueling_head_slice_status,
     dueling_season_window,
     dueling_slice_states_for_agents,
     season_scope_predicate,
@@ -1887,6 +1889,7 @@ async def issue_rollout_ticket(
     artifact_mode: Literal["legacy", "prefer_screened", "screened_only"] = "legacy",
     validator_running_benchmark: bool = False,
     slot_id: str = "slot-0",
+    deferred_dueling_slices: list[DeferredDuelingSlice] | None = None,
 ) -> ValidatorTicket | None:
     """Issue one cohort lease, balanced one score per agent per coverage round."""
     # Retained as a keyword-compatible parameter for mixed platform callers;
@@ -1903,6 +1906,7 @@ async def issue_rollout_ticket(
         ttl=ttl,
         validator_running_benchmark=validator_running_benchmark,
         slot_id=slot_id,
+        deferred_dueling_slices=deferred_dueling_slices,
     )
 
 
@@ -2065,6 +2069,7 @@ async def issue_rollout_topup_ticket(
     ttl: timedelta,
     validator_running_benchmark: bool = False,
     slot_id: str = "slot-0",
+    deferred_dueling_slices: list[DeferredDuelingSlice] | None = None,
 ) -> ValidatorTicket | None:
     """Finish a frozen member the activated rollout left below quorum.
 
@@ -2163,6 +2168,7 @@ async def issue_rollout_topup_ticket(
         validator_running_benchmark=validator_running_benchmark,
         slot_id=slot_id,
         extra_predicates=extra_predicates,
+        deferred_dueling_slices=deferred_dueling_slices,
     )
 
 
@@ -2201,6 +2207,7 @@ async def _issue_rollout_member_ticket(
     validator_running_benchmark: bool,
     slot_id: str,
     extra_predicates: Sequence[ColumnElement[bool]] = (),
+    deferred_dueling_slices: list[DeferredDuelingSlice] | None = None,
 ) -> ValidatorTicket | None:
     """Lease one frozen ``rollout`` member to ``validator_hotkey``'s slot."""
     from ditto.db.queries.tickets import (
@@ -2274,7 +2281,7 @@ async def _issue_rollout_member_ticket(
         score_season_scope=await _desired_season_scope(session, rollout),
     )
 
-    ready_agent_ids, pending_agent_ids = await _rollout_dueling_slice_states(
+    ready_agent_ids, _pending_agent_ids = await _rollout_dueling_slice_states(
         session,
         rollout=rollout,
         validator_hotkey=validator_hotkey,
@@ -2326,26 +2333,41 @@ async def _issue_rollout_member_ticket(
                     )
                 )
             )
-        elif (
-            ready_agent_ids
-            and member.agent_id not in ready_agent_ids
-            and member.agent_id in pending_agent_ids
-        ):
-            # This validator's top priority candidate is already queued for
-            # dueling-slice preparation (returning it would only 503 without
-            # reserving new work). If a tail member already has a ready slice
-            # for this validator, dispatch that productive work now instead of
-            # idling behind the slice build queue.
-            ready_tail = await session.scalar(
-                ordered_candidate(
-                    member_statement.where(
-                        BenchmarkRolloutMember.position > priority_target,
-                        BenchmarkRolloutMember.agent_id.in_(ready_agent_ids),
+        elif ready_agent_ids and member.agent_id not in ready_agent_ids:
+            head_status = await dueling_head_slice_status(
+                session,
+                bench_version=rollout.desired_version,
+                validator_hotkey=validator_hotkey,
+                agent_id=member.agent_id,
+            )
+            if head_status.state in ("pending", "unreserved"):
+                # This validator's top priority candidate is unreserved or
+                # waiting for dueling-slice preparation. If a tail member
+                # already has a ready slice for this validator, dispatch that
+                # productive work now and enqueue/promote the priority head's
+                # slice after commit so it never starves behind ``prewarm``.
+                ready_tail = await session.scalar(
+                    ordered_candidate(
+                        member_statement.where(
+                            BenchmarkRolloutMember.position > priority_target,
+                            BenchmarkRolloutMember.agent_id.in_(ready_agent_ids),
+                        )
                     )
                 )
-            )
-            if ready_tail is not None:
-                member = ready_tail
+                if ready_tail is not None:
+                    if (
+                        deferred_dueling_slices is not None
+                        and head_status.needs_lease_promotion
+                        and head_status.run_seed is not None
+                    ):
+                        deferred_dueling_slices.append(
+                            DeferredDuelingSlice(
+                                bench_version=rollout.desired_version,
+                                run_seed=head_status.run_seed,
+                                priority=True,
+                            )
+                        )
+                    member = ready_tail
     if member is None:
         return None
     # Re-check under the agent row lock every other issuer takes, so a

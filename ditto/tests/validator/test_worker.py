@@ -4325,6 +4325,133 @@ class TestJobRetryLater:
         assert platform.fail_generator_round_job.await_count == cap + 1
         assert waits == []
 
+    async def test_transient_slice_wait_outlasts_old_90s_budget_and_claims_job(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A fresh v20 dueling slice build takes 93-262s; waiting through 10x15s
+        (150s) must succeed instead of isolating the slot at 90s."""
+        assert worker_mod._JOB_RETRY_LATER_MAX_CONSECUTIVE >= 12
+        job = _job("5MinerSliceWait" + "x" * 33, slot_id="slot-0")
+        calls = 0
+
+        async def request_job(*, slot_id: str) -> JobResponse | None:  # noqa: ARG001
+            nonlocal calls
+            calls += 1
+            if calls <= 10:
+                raise _retry_later(15.0)
+            if calls == 11:
+                return job
+            return None
+
+        platform = _platform_with_ledger(jobs=[], ledger=[])
+        platform.request_job = AsyncMock(side_effect=request_job)
+        worker = _heartbeat_worker(platform, slots=1)
+        monkeypatch.setattr(worker, "_report_heartbeat", AsyncMock())
+        score_mock = AsyncMock(return_value=_report("run-slice-wait", 0.75))
+        monkeypatch.setattr(worker, "_score_job", score_mock)
+        waits = self._recording_sleep(worker, monkeypatch)
+
+        await asyncio.wait_for(worker.run_once(set_weights=False), timeout=5)
+
+        assert score_mock.await_count == 1
+        assert waits == [15.0] * 10
+
+    async def test_transient_deferrals_cool_down_while_sibling_runs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """While a sibling slot is actively running a benchmark, exhausting
+        transient slice-preparation retries must cool down and re-poll instead
+        of permanently isolating the free slot for the rest of the sweep."""
+        cap = worker_mod._JOB_RETRY_LATER_MAX_CONSECUTIVE
+        job_a = _job("5MinerSibA" + "x" * 38, slot_id="slot-0")
+        job_b = _job("5MinerSibB" + "x" * 38, slot_id="slot-1")
+        sibling_started = asyncio.Event()
+        release_sibling = asyncio.Event()
+        slot1_polls = 0
+        slot1_claimed = asyncio.Event()
+
+        async def request_job(*, slot_id: str) -> JobResponse | None:
+            nonlocal slot1_polls
+            if slot_id == "slot-0":
+                if not sibling_started.is_set():
+                    return job_a
+                return None
+            slot1_polls += 1
+            if slot1_polls <= cap + 2:
+                raise _retry_later(15.0)
+            if slot1_polls == cap + 3:
+                slot1_claimed.set()
+                return job_b
+            return None
+
+        async def score_job(job: JobResponse) -> ScoreReport:
+            if job.agent_id == job_a.agent_id:
+                sibling_started.set()
+                await asyncio.wait_for(release_sibling.wait(), timeout=5)
+            else:
+                release_sibling.set()
+            return _report(f"run-{job.slot_id}", 0.7)
+
+        platform = _platform_with_ledger(jobs=[], ledger=[])
+        platform.request_job = AsyncMock(side_effect=request_job)
+        worker = _heartbeat_worker(platform, slots=2)
+        monkeypatch.setattr(worker, "_report_heartbeat", AsyncMock())
+        score_mock = AsyncMock(side_effect=score_job)
+        monkeypatch.setattr(worker, "_score_job", score_mock)
+        waits = self._recording_sleep(worker, monkeypatch)
+
+        await asyncio.wait_for(worker.run_once(set_weights=False), timeout=5)
+
+        assert slot1_claimed.is_set()
+        assert score_mock.await_count == 2
+        assert worker_mod._DEFERRED_SLOT_COOLDOWN_SECONDS in waits
+
+    async def test_operator_review_refusal_isolates_tightly_even_with_active_sibling(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A 503 failed/operator-review refusal (Retry-After: 300) must isolate
+        promptly at the tight operator-review cap even while a sibling runs."""
+        op_cap = worker_mod._JOB_OPERATOR_REVIEW_RETRY_LATER_MAX_CONSECUTIVE
+        job_a = _job("5MinerSibOp" + "x" * 37, slot_id="slot-0")
+        sibling_started = asyncio.Event()
+        release_sibling = asyncio.Event()
+        slot1_polls = 0
+
+        async def request_job(*, slot_id: str) -> JobResponse | None:
+            nonlocal slot1_polls
+            if slot_id == "slot-0":
+                if not sibling_started.is_set():
+                    return job_a
+                return None
+            slot1_polls += 1
+            if slot1_polls >= op_cap + 1:
+                release_sibling.set()
+            raise PlatformRetryLaterError(
+                "job request deferred (503, retry after 120s): "
+                "dueling slice preparation failed; operator review required",
+                retry_after_seconds=120.0,
+                raw_retry_after_seconds=300.0,
+            )
+
+        async def score_job(job: JobResponse) -> ScoreReport:
+            sibling_started.set()
+            await asyncio.wait_for(release_sibling.wait(), timeout=5)
+            return _report(f"run-{job.slot_id}", 0.7)
+
+        platform = _platform_with_ledger(jobs=[], ledger=[])
+        platform.request_job = AsyncMock(side_effect=request_job)
+        worker = _heartbeat_worker(platform, slots=2)
+        monkeypatch.setattr(worker, "_report_heartbeat", AsyncMock())
+        score_mock = AsyncMock(side_effect=score_job)
+        monkeypatch.setattr(worker, "_score_job", score_mock)
+        waits = self._recording_sleep(worker, monkeypatch)
+
+        await asyncio.wait_for(worker.run_once(set_weights=False), timeout=5)
+
+        assert slot1_polls == op_cap + 1
+        assert score_mock.await_count == 1
+        assert waits.count(120.0) == op_cap
+
 
 def _raise_retry_later() -> None:
     raise _retry_later(15.0)

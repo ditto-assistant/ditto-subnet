@@ -527,9 +527,10 @@ async def test_rollout_tail_ready_fallback_does_not_starve_unreserved_priority(
     client: httpx.AsyncClient,
     session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
-    """An unreserved priority member still claims the first poll so its slice
-    gets queued; once that priority slice is pending, a ready tail slice can
-    be leased instead of spinning on 503."""
+    """When a priority rollout member's slice is unreserved but a tail member
+    already has a ready slice, the first poll immediately dispatches the ready
+    tail slice (no head-of-line 503) AND enqueues the priority head at
+    ``requested_by="lease_priority"`` so it never starves."""
     now = datetime.now(UTC)
     _install_db(app, session_maker)
     app.state.session_maker = session_maker
@@ -599,14 +600,17 @@ async def test_rollout_tail_ready_fallback_does_not_starve_unreserved_priority(
             ]
         )
 
-    # First poll: priority member has no slice yet, so it reserves its slice (503).
+    # First poll: dispatches the ready tail slice immediately while queueing
+    # the unreserved priority member at lease_priority so it never starves.
     first = await client.post(
         "/api/v1/validator/job",
         headers=_AUTH_HEADER,
         json=_job_payload(slot_id=_SLOT_ID),
     )
-    assert first.status_code == 503, first.text
-    assert generator.generate.await_count == 0
+    assert first.status_code == 200, first.text
+    assert first.json()["agent_id"] == str(tail_agent)
+    assert first.json()["expected_slice_sha256"] == slice_sha
+    assert generator.generate.await_count == 1
     prio_seed = derive_validator_seed(_BLOCK_HASH, priority_agent, _VALIDATOR_HOTKEY)
     async with session_maker() as session:
         prio_slice = await session.scalar(
@@ -615,19 +619,9 @@ async def test_rollout_tail_ready_fallback_does_not_starve_unreserved_priority(
                 DuelingSlicePreparation.run_seed == prio_seed,
             )
         )
-    assert prio_slice is not None and prio_slice.status == "pending"
-
-    # Second poll: priority slice is already queued, so the validator leases the
-    # ready tail slice instead of spinning on 503.
-    second = await client.post(
-        "/api/v1/validator/job",
-        headers=_AUTH_HEADER,
-        json=_job_payload(slot_id=_SLOT_ID),
-    )
-    assert second.status_code == 200, second.text
-    assert second.json()["agent_id"] == str(tail_agent)
-    assert second.json()["expected_slice_sha256"] == slice_sha
-    assert generator.generate.await_count == 1
+    assert prio_slice is not None
+    assert prio_slice.status == "pending"
+    assert prio_slice.requested_by == "lease_priority"
 
 
 async def _seed_evaluating_v16_agent(
@@ -681,10 +675,10 @@ async def test_active_queue_dispatches_ready_slice_when_head_slice_already_pendi
     client: httpx.AsyncClient,
     session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
-    """In the active v16+ queue, an unreserved queue head still reserves its
-    slice on the first poll so it never starves; on the next poll, once that
-    head slice is pending, the validator leases an eligible ready-slice
-    submission instead of idling behind the slice build queue."""
+    """In the active v16+ queue, when the canonical head is unreserved but
+    another eligible candidate already has a ready slice, Poll 1 immediately
+    dispatches the ready candidate (zero HOL 503) AND enqueues the skipped head
+    at ``requested_by="lease"`` so it preempts speculative ``prewarm`` work."""
     now = datetime.now(UTC)
     _install_db(app, session_maker)
     app.state.session_maker = session_maker
@@ -739,14 +733,16 @@ async def test_active_queue_dispatches_ready_slice_when_head_slice_already_pendi
             )
         )
 
-    # Poll 1: unreserved head reserves its slice (503) without calling generate.
+    # Poll 1: dispatches ready_agent immediately AND enqueues head_agent at lease.
     first = await client.post(
         "/api/v1/validator/job",
         headers=_AUTH_HEADER,
         json=_job_payload(slot_id=_SLOT_ID),
     )
-    assert first.status_code == 503, first.text
-    assert generator.generate.await_count == 0
+    assert first.status_code == 200, first.text
+    assert first.json()["agent_id"] == str(ready_agent)
+    assert first.json()["expected_slice_sha256"] == slice_sha
+    assert generator.generate.await_count == 1
     head_seed = derive_validator_seed(_BLOCK_HASH, head_agent, _VALIDATOR_HOTKEY)
     async with session_maker() as session:
         head_slice = await session.scalar(
@@ -755,18 +751,263 @@ async def test_active_queue_dispatches_ready_slice_when_head_slice_already_pendi
                 DuelingSlicePreparation.run_seed == head_seed,
             )
         )
-    assert head_slice is not None and head_slice.status == "pending"
+    assert head_slice is not None
+    assert head_slice.status == "pending"
+    assert head_slice.requested_by == "lease"
 
-    # Poll 2: head slice is pending, so the validator leases ready_agent now.
-    second = await client.post(
+
+async def test_active_queue_promotes_prewarm_head_and_dispatches_ready_slice(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A pending ``prewarm`` head must be promoted to ``requested_by="lease"``
+    even when the poll immediately dispatches a downstream ready-slice agent."""
+    now = datetime.now(UTC)
+    _install_db(app, session_maker)
+    app.state.session_maker = session_maker
+    _install_chain(app)
+    _install_storage(app)
+    generator = _counting_generator(app)
+    await _install_v16_inference(app, session_maker)
+    await _seed_activated_era(
+        session_maker, version=_V16, activated_at=now - timedelta(hours=1)
+    )
+    caps = _v16_capabilities(now=now)
+    for kp in _KEYPAIRS:
+        await _seed_validator_heartbeat(
+            session_maker,
+            keypair=kp,
+            protocol_version=30,
+            capabilities=caps,
+            stack=_V7_STACK,
+            benchmark_capacity=_ACCEPTING_CAPACITY,
+        )
+    season_id = await _open_v16_season(session_maker, now=now)
+    raw_slice = b'{"slice":"ready-behind-prewarm"}'
+    slice_sha = hashlib.sha256(raw_slice).hexdigest()
+
+    async with session_maker() as session, session.begin():
+        head_agent = await _seed_evaluating_v16_agent(
+            session,
+            name="head-prewarm",
+            miner_hotkey="5PrewarmHead111111111111111111111111111111111111",
+            created_at=now - timedelta(minutes=20),
+        )
+        ready_agent = await _seed_evaluating_v16_agent(
+            session,
+            name="second-ready",
+            miner_hotkey="5ReadySecond222222222222222222222222222222222222",
+            created_at=now - timedelta(minutes=10),
+        )
+        head_seed = derive_validator_seed(_BLOCK_HASH, head_agent, _VALIDATOR_HOTKEY)
+        session.add_all(
+            [
+                DuelingSlicePreparation(
+                    id=uuid4(),
+                    season_id=season_id,
+                    run_seed=head_seed,
+                    status="pending",
+                    attempts=0,
+                    requested_by="prewarm",
+                    created_at=now - timedelta(minutes=15),
+                ),
+                DuelingSlicePreparation(
+                    id=uuid4(),
+                    season_id=season_id,
+                    run_seed=derive_validator_seed(
+                        _BLOCK_HASH, ready_agent, _VALIDATOR_HOTKEY
+                    ),
+                    status="ready",
+                    slice_bytes=raw_slice,
+                    slice_sha256=slice_sha,
+                    attempts=1,
+                    requested_by="prewarm",
+                    created_at=now - timedelta(minutes=5),
+                    ready_at=now - timedelta(minutes=1),
+                ),
+            ]
+        )
+
+    resp = await client.post(
         "/api/v1/validator/job",
         headers=_AUTH_HEADER,
         json=_job_payload(slot_id=_SLOT_ID),
     )
-    assert second.status_code == 200, second.text
-    assert second.json()["agent_id"] == str(ready_agent)
-    assert second.json()["expected_slice_sha256"] == slice_sha
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["agent_id"] == str(ready_agent)
     assert generator.generate.await_count == 1
+    async with session_maker() as session:
+        head_slice = await session.scalar(
+            select(DuelingSlicePreparation).where(
+                DuelingSlicePreparation.season_id == season_id,
+                DuelingSlicePreparation.run_seed == head_seed,
+            )
+        )
+    assert head_slice is not None
+    assert head_slice.status == "pending"
+    assert head_slice.requested_by == "lease"
+
+
+async def test_active_queue_failed_head_still_fails_fast_300s(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A ``failed`` head slice must keep its fail-fast 503 Retry-After: 300
+    operator-review refusal rather than silently skipping past a broken slice."""
+    now = datetime.now(UTC)
+    _install_db(app, session_maker)
+    app.state.session_maker = session_maker
+    _install_chain(app)
+    _install_storage(app)
+    generator = _counting_generator(app)
+    await _install_v16_inference(app, session_maker)
+    await _seed_activated_era(
+        session_maker, version=_V16, activated_at=now - timedelta(hours=1)
+    )
+    caps = _v16_capabilities(now=now)
+    for kp in _KEYPAIRS:
+        await _seed_validator_heartbeat(
+            session_maker,
+            keypair=kp,
+            protocol_version=30,
+            capabilities=caps,
+            stack=_V7_STACK,
+            benchmark_capacity=_ACCEPTING_CAPACITY,
+        )
+    season_id = await _open_v16_season(session_maker, now=now)
+    raw_slice = b'{"slice":"ready-behind-failed"}'
+    slice_sha = hashlib.sha256(raw_slice).hexdigest()
+
+    async with session_maker() as session, session.begin():
+        head_agent = await _seed_evaluating_v16_agent(
+            session,
+            name="head-failed",
+            miner_hotkey="5FailedHead1111111111111111111111111111111111111",
+            created_at=now - timedelta(minutes=20),
+        )
+        ready_agent = await _seed_evaluating_v16_agent(
+            session,
+            name="second-ready",
+            miner_hotkey="5ReadyAfterFail222222222222222222222222222222222",
+            created_at=now - timedelta(minutes=10),
+        )
+        session.add_all(
+            [
+                DuelingSlicePreparation(
+                    id=uuid4(),
+                    season_id=season_id,
+                    run_seed=derive_validator_seed(
+                        _BLOCK_HASH, head_agent, _VALIDATOR_HOTKEY
+                    ),
+                    status="failed",
+                    attempts=3,
+                    requested_by="lease",
+                    created_at=now - timedelta(minutes=15),
+                ),
+                DuelingSlicePreparation(
+                    id=uuid4(),
+                    season_id=season_id,
+                    run_seed=derive_validator_seed(
+                        _BLOCK_HASH, ready_agent, _VALIDATOR_HOTKEY
+                    ),
+                    status="ready",
+                    slice_bytes=raw_slice,
+                    slice_sha256=slice_sha,
+                    attempts=1,
+                    requested_by="lease",
+                    created_at=now - timedelta(minutes=5),
+                    ready_at=now - timedelta(minutes=1),
+                ),
+            ]
+        )
+
+    resp = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    assert resp.status_code == 503, resp.text
+    assert resp.headers.get("Retry-After") == "300"
+    assert "operator review required" in resp.text
+    assert generator.generate.await_count == 0
+
+
+async def test_active_queue_returns_503_and_promotes_head_when_no_ready_slice_exists(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """When no eligible candidate has a ready slice, /validator/job returns
+    503 Retry-After: 15 and promotes the canonical head from prewarm to lease."""
+    now = datetime.now(UTC)
+    _install_db(app, session_maker)
+    app.state.session_maker = session_maker
+    _install_chain(app)
+    _install_storage(app)
+    generator = _counting_generator(app)
+    await _install_v16_inference(app, session_maker)
+    await _seed_activated_era(
+        session_maker, version=_V16, activated_at=now - timedelta(hours=1)
+    )
+    caps = _v16_capabilities(now=now)
+    for kp in _KEYPAIRS:
+        await _seed_validator_heartbeat(
+            session_maker,
+            keypair=kp,
+            protocol_version=30,
+            capabilities=caps,
+            stack=_V7_STACK,
+            benchmark_capacity=_ACCEPTING_CAPACITY,
+        )
+    season_id = await _open_v16_season(session_maker, now=now)
+
+    async with session_maker() as session, session.begin():
+        head_agent = await _seed_evaluating_v16_agent(
+            session,
+            name="head-only-pending",
+            miner_hotkey="5OnlyPending111111111111111111111111111111111111",
+            created_at=now - timedelta(minutes=20),
+        )
+        await _seed_evaluating_v16_agent(
+            session,
+            name="second-unreserved",
+            miner_hotkey="5AlsoUnres22222222222222222222222222222222222222",
+            created_at=now - timedelta(minutes=10),
+        )
+        head_seed = derive_validator_seed(_BLOCK_HASH, head_agent, _VALIDATOR_HOTKEY)
+        session.add(
+            DuelingSlicePreparation(
+                id=uuid4(),
+                season_id=season_id,
+                run_seed=head_seed,
+                status="pending",
+                attempts=0,
+                requested_by="prewarm",
+                created_at=now - timedelta(minutes=15),
+            )
+        )
+
+    resp = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    assert resp.status_code == 503, resp.text
+    assert resp.headers.get("Retry-After") == "15"
+    assert "dueling slice preparation pending" in resp.text
+    assert generator.generate.await_count == 0
+    async with session_maker() as session:
+        head_slice = await session.scalar(
+            select(DuelingSlicePreparation).where(
+                DuelingSlicePreparation.season_id == season_id,
+                DuelingSlicePreparation.run_seed == head_seed,
+            )
+        )
+    assert head_slice is not None
+    assert head_slice.status == "pending"
+    assert head_slice.requested_by == "lease"
 
 
 @pytest.mark.asyncio

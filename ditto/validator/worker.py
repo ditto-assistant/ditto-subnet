@@ -755,12 +755,49 @@ _JOB_HEARTBEAT_REFRESH_SECONDS = 120.0
 # never re-dispatches its once-per-sweep retest lane. Until the heartbeat refresh
 # above, the stale-heartbeat 428 ended these sweeps at about this age.
 _IDLE_SWEEP_MAX_SECONDS = 300.0
-# How many consecutive 503 + ``Retry-After`` job refusals one slot rides out in
-# a sweep before isolating itself as for any other refusal. Platform answers a
-# bench v16+ seed's first lease this way while it prepares the dueling slice
-# (normally seconds, Retry-After 15s), so a few waits cover a fresh seed, while
-# a preparation stuck behind operator review cannot keep the slot spinning.
-_JOB_RETRY_LATER_MAX_CONSECUTIVE = 6
+# How many consecutive transient 503 + ``Retry-After`` job refusals one slot
+# rides out before either cooling down (while siblings hold the sweep open) or
+# ending an idle sweep. Measured v20 dueling slice builds take 93-262s
+# (Retry-After: 15s), so 24 waits (~6 minutes) comfortably outlast a fresh
+# slice build instead of stranding free slots at 90s.
+_JOB_RETRY_LATER_MAX_CONSECUTIVE = 24
+# Tight cap for terminal/operator-review 503 refusals (failed/pruned slices
+# that answer with ``Retry-After: 300`` or ``operator review required``) so a
+# broken season isolates quickly instead of spinning.
+_JOB_OPERATOR_REVIEW_RETRY_LATER_MAX_CONSECUTIVE = 3
+_JOB_RETRY_LATER_OPERATOR_REVIEW_THRESHOLD_SECONDS = 300.0
+_JOB_RETRY_LATER_OPERATOR_REVIEW_MARKERS = (
+    "operator review required",
+    "preparation failed",
+    "no longer servable",
+    "bytes were pruned",
+)
+# When a slot exhausts transient slice-preparation retries while sibling slots
+# are still executing benchmarks (which can keep ``run_once`` open for 35-90m),
+# drop into a bounded cooldown woken on sibling lease changes instead of
+# permanently isolating the free slot for the rest of the sweep.
+_DEFERRED_SLOT_COOLDOWN_SECONDS = 60.0
+
+
+def _is_operator_review_retry_later(error: PlatformRetryLaterError) -> bool:
+    """Whether a 503 Retry-After refusal requires operator intervention."""
+    if (
+        error.raw_retry_after_seconds
+        >= _JOB_RETRY_LATER_OPERATOR_REVIEW_THRESHOLD_SECONDS
+    ):
+        return True
+    detail = str(error).lower()
+    return any(marker in detail for marker in _JOB_RETRY_LATER_OPERATOR_REVIEW_MARKERS)
+
+
+def _retry_later_cap(error: PlatformRetryLaterError) -> int:
+    return (
+        _JOB_OPERATOR_REVIEW_RETRY_LATER_MAX_CONSECUTIVE
+        if _is_operator_review_retry_later(error)
+        else _JOB_RETRY_LATER_MAX_CONSECUTIVE
+    )
+
+
 # A 204 ``allocator_busy`` means another job transaction held Platform's
 # dispatch fence: the queue was never read, and the fence clears in
 # milliseconds. Retry the same slot soon, on its own jittered exponential
@@ -1744,6 +1781,8 @@ class ValidatorWorker:
                                     dispatch_retests=dispatch_retests,
                                     dispatch_round=dispatch_round,
                                 )
+                            operator_review = _is_operator_review_retry_later(error)
+                            retry_cap = _retry_later_cap(error)
                             if claimed_alt_work:
                                 # Maintenance work executed and settled; re-poll
                                 # canonical work immediately. Only reset the
@@ -1754,35 +1793,61 @@ class ValidatorWorker:
                                 if succeeded_alt_work:
                                     retry_laters = 0
                                     continue
-                                if self._new_work_blocked(
-                                    stop_requested, drain_requested
-                                ):
-                                    break
-                                retry_laters += 1
-                                if retry_laters > _JOB_RETRY_LATER_MAX_CONSECUTIVE:
+                            if self._new_work_blocked(stop_requested, drain_requested):
+                                break
+                            retry_laters += 1
+                            if retry_laters > retry_cap:
+                                async with budget_lock:
+                                    siblings_active = bool(
+                                        running
+                                        or retest_dispatching
+                                        or round_dispatching
+                                    )
+                                    if not operator_review and siblings_active:
+                                        lease_state_changed.clear()
+                                if operator_review or not siblings_active:
                                     logger.warning(
-                                        "job request for %s deferred %d times "
-                                        "in a row; slot is isolated: %s",
+                                        "job request for %s deferred %d times in a "
+                                        "row; slot is isolated: %s",
                                         slot_id,
                                         retry_laters,
                                         error,
                                     )
                                     slot_failed += 1
                                     break
-                                continue
-                            if self._new_work_blocked(stop_requested, drain_requested):
-                                break
-                            retry_laters += 1
-                            if retry_laters > _JOB_RETRY_LATER_MAX_CONSECUTIVE:
+                                cooldown = max(
+                                    error.retry_after_seconds,
+                                    _DEFERRED_SLOT_COOLDOWN_SECONDS,
+                                )
                                 logger.warning(
-                                    "job request for %s deferred %d times in a "
-                                    "row; slot is isolated: %s",
+                                    "job request for %s transiently deferred %d "
+                                    "times while siblings are running; cooling "
+                                    "down %gs instead of isolating: %s",
                                     slot_id,
                                     retry_laters,
+                                    cooldown,
                                     error,
                                 )
-                                slot_failed += 1
-                                break
+                                retry_laters = 0
+                                woken = await self._sleep_or_interrupt(
+                                    cooldown,
+                                    stop_requested,
+                                    drain_requested,
+                                    lease_state_changed,
+                                )
+                                if woken:
+                                    await self._sleep_or_interrupt(
+                                        random.uniform(
+                                            0,
+                                            _IDLE_SLOT_REPOLL_SECONDS
+                                            * _WAKE_STAGGER_FRACTION,
+                                        ),
+                                        stop_requested,
+                                        drain_requested,
+                                    )
+                                continue
+                            if claimed_alt_work:
+                                continue
                             # Not a failure: Platform is preparing what this
                             # claim needs and named when to ask again. Wait on
                             # the same slot (stop/drain cut the wait short and
@@ -1794,7 +1859,7 @@ class ValidatorWorker:
                                 slot_id,
                                 error.retry_after_seconds,
                                 retry_laters,
-                                _JOB_RETRY_LATER_MAX_CONSECUTIVE,
+                                retry_cap,
                                 error,
                             )
                             await self._sleep_or_interrupt(
@@ -4227,8 +4292,9 @@ class ValidatorWorker:
                     # lane runs once per sweep, so giving up here would defer
                     # the retest a whole sweep; wait it out, bounded like the
                     # canonical slot loop. Siblings' claims proceed meanwhile.
+                    retry_cap = _retry_later_cap(error)
                     retry_laters += 1
-                    if retry_laters > _JOB_RETRY_LATER_MAX_CONSECUTIVE:
+                    if retry_laters > retry_cap:
                         raise
                     if _claim_resolved is not None:
                         _claim_resolved.set()
@@ -4238,7 +4304,7 @@ class ValidatorWorker:
                         _slot_id,
                         error.retry_after_seconds,
                         retry_laters,
-                        _JOB_RETRY_LATER_MAX_CONSECUTIVE,
+                        retry_cap,
                         error,
                     )
                     await self._sleep_or_interrupt(

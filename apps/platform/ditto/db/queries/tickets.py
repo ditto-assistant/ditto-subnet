@@ -45,7 +45,11 @@ from ditto.db.queries.benchmark_admission import (
     benchmark_admission_predicate,
 )
 from ditto.db.queries.benchmark_rollout import MIN_SCOREABLE_BENCH_VERSION
-from ditto.db.queries.dueling_season_window import dueling_slice_states_for_agents
+from ditto.db.queries.dueling_season_window import (
+    DeferredDuelingSlice,
+    dueling_head_slice_status,
+    dueling_slice_states_for_agents,
+)
 from ditto.db.queries.lease_liveness import maybe_force_expire_lease
 from ditto.db.queries.queue_order import (
     EMISSION_CONTENDER_COUNT,
@@ -568,6 +572,7 @@ async def issue_ticket(
         SIMILARITY_CONCURRENT_SUBMISSION_LIMIT_DEFAULT
     ),
     only_ready_dueling_slices: bool = False,
+    deferred_dueling_slices: list[DeferredDuelingSlice] | None = None,
 ) -> ValidatorTicket | None:
     """Issue a ticket to ``validator_hotkey`` for the next eligible agent.
 
@@ -846,11 +851,11 @@ async def issue_ticket(
 
     # At dueling bench versions (v16+), probe the top of this validator's
     # eligible queue for already-prepared slices so a validator whose canonical
-    # head is already queued for slice preparation does not spin on 503 while
-    # another eligible submission's slice is ready to score now. Unreserved
-    # heads still claim the first poll so they never starve.
+    # head is unreserved or pending/prewarm does not spin on 503 while another
+    # eligible submission's slice is ready to score now. Any skipped head is
+    # returned via ``deferred_dueling_slices`` so the caller enqueues/promotes
+    # it to ``requested_by="lease"`` after committing the ready lease.
     ready_slice_agent_ids: set[UUID] = set()
-    pending_slice_agent_ids: set[UUID] = set()
     if is_dueling_bench_version(bench_version):
         probe_ids = list(
             await session.scalars(
@@ -863,7 +868,7 @@ async def issue_ticket(
         if probe_ids:
             (
                 ready_slice_agent_ids,
-                pending_slice_agent_ids,
+                _pending_slice_agent_ids,
             ) = await dueling_slice_states_for_agents(
                 session,
                 bench_version=bench_version,
@@ -871,6 +876,7 @@ async def issue_ticket(
                 agent_ids=probe_ids,
             )
     deferred_pending_agent_id: UUID | None = None
+    deferred_pending_slice: DeferredDuelingSlice | None = None
     ready_only_pass = False
     if only_ready_dueling_slices and is_dueling_bench_version(bench_version):
         if not ready_slice_agent_ids:
@@ -1127,18 +1133,44 @@ async def issue_ticket(
         if (
             not ready_only_pass
             and ready_slice_agent_ids
-            and agent_id in pending_slice_agent_ids
             and agent_id not in ready_slice_agent_ids
         ):
-            # Canonical head already has a pending/leased dueling slice for
-            # this validator (returning it now would 503 without reserving new
-            # work). Try to dispatch an eligible ready-slice candidate in
-            # canonical queue order instead; fall back here if none qualifies.
-            deferred_pending_agent_id = agent_id
-            ready_only_pass = True
-            skipped.append(agent_id)
-            continue
+            assert bench_version is not None
+            head_status = await dueling_head_slice_status(
+                session,
+                bench_version=bench_version,
+                validator_hotkey=validator_hotkey,
+                agent_id=agent_id,
+            )
+            if head_status.state in ("pending", "unreserved"):
+                # Canonical head's dueling slice is not ready yet (unreserved
+                # or pending/leased, including ``prewarm``). Record it for
+                # post-commit ``requested_by="lease"`` enqueue/promotion and
+                # dispatch an eligible ready-slice candidate in canonical queue
+                # order instead of returning 503 head-of-line; fall back here
+                # if no ready candidate qualifies. Failed/pruned slices are
+                # NOT skipped so they still fail fast with Retry-After: 300.
+                deferred_pending_agent_id = agent_id
+                if (
+                    head_status.needs_lease_promotion
+                    and head_status.run_seed is not None
+                ):
+                    deferred_pending_slice = DeferredDuelingSlice(
+                        bench_version=bench_version,
+                        run_seed=head_status.run_seed,
+                        priority=False,
+                    )
+                ready_only_pass = True
+                skipped.append(agent_id)
+                continue
         break
+
+    if (
+        deferred_dueling_slices is not None
+        and deferred_pending_slice is not None
+        and agent_id != deferred_pending_agent_id
+    ):
+        deferred_dueling_slices.append(deferred_pending_slice)
 
     ticket = await session.get(
         ValidatorTicket, (agent_id, bench_version, validator_hotkey)
