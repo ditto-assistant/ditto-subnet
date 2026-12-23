@@ -758,10 +758,7 @@ export function PopiPage(): JSX.Element {
                       <div class="popi-cap-badges">
                         <Show when={cap.generator_semver}>
                           {(semver) => (
-                            <span
-                              class="popi-badge semver"
-                              data-testid="popi-capability-semver"
-                            >
+                            <span class="popi-badge semver" data-testid="popi-capability-semver">
                               v{semver()}
                             </span>
                           )}
