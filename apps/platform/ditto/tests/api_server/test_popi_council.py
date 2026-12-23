@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
+import httpx
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -247,6 +249,140 @@ def test_default_council_judge_models_use_live_frontier_openrouter_ids() -> None
         DEFAULT_TIEBREAKER_JUDGE.model_family,
         DEFAULT_TIEBREAKER_JUDGE.model_id,
     ) == ("anthropic", "anthropic/claude-sonnet-5.6")
+
+
+def test_default_council_config_budgets_support_thinking_models() -> None:
+    cfg = CouncilConfig()
+    assert cfg.max_tokens == 8192
+    assert cfg.timeout_seconds == 120.0
+    with pytest.raises(CouncilConfigError, match="max_tokens must be positive"):
+        validate_council_config(CouncilConfig(max_tokens=0))
+
+
+async def test_openai_compatible_client_extracts_content_parts_list() -> None:
+    vote_payload = _vote_json(decision="accept", impact_tier="T2")
+    captured: dict[str, object] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured["json"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {"type": "reasoning", "text": "private scratchpad"},
+                                {"type": "text", "text": vote_payload},
+                            ],
+                        },
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_cli:
+        client = OpenAICompatibleCouncilClient(
+            CouncilConfig(api_key="test-key"),
+            http_client=http_cli,
+        )
+        raw = await client.evaluate(
+            judge=CouncilJudgeSpec("gemini", "google/gemini-4-neon"),
+            system_prompt="system prompt",
+            user_prompt="user prompt",
+        )
+
+    assert raw == vote_payload
+    req_json = captured["json"]
+    assert isinstance(req_json, dict)
+    assert req_json["max_tokens"] == 8192
+    assert req_json["response_format"] == {"type": "json_object"}
+
+
+async def test_openai_compatible_client_logs_sanitized_warning_on_failures(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret_key = "sk-or-v1-supersecretkeyvalue1234567890"
+    judge = CouncilJudgeSpec("gemini", "google/gemini-4-neon")
+
+    # 1. Empty completion with finish_reason="length" (thinking-model starvation)
+    def _empty_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "native_finish_reason": "MAX_TOKENS",
+                        "message": {"role": "assistant", "content": None},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 500,
+                    "completion_tokens": 1024,
+                    "completion_tokens_details": {"reasoning_tokens": 1024},
+                },
+            },
+        )
+
+    caplog.set_level(logging.WARNING, logger="ditto.api_server.popi_council")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_empty_handler)
+    ) as http_cli:
+        client = OpenAICompatibleCouncilClient(
+            CouncilConfig(api_key=secret_key),
+            http_client=http_cli,
+        )
+        with pytest.raises(CouncilModelError, match="empty completion"):
+            await client.evaluate(
+                judge=judge,
+                system_prompt="SECRET_SYSTEM_PROMPT",
+                user_prompt="SECRET_MINER_SUBMISSION_CODE",
+            )
+
+    empty_logs = "\n".join(r.getMessage() for r in caplog.records)
+    assert "finish_reason='length'" in empty_logs
+    assert "reasoning_tokens=1024" in empty_logs
+    assert secret_key not in empty_logs
+    assert "SECRET_MINER_SUBMISSION_CODE" not in empty_logs
+
+    # 2. Non-200 HTTP error logs sanitized truncated detail without leaking keys
+    caplog.clear()
+
+    def _http_err_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": 400,
+                    "message": f"Upstream rejected key {secret_key} " + ("x" * 500),
+                    "metadata": {"provider_name": "Google"},
+                }
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_http_err_handler)
+    ) as http_cli:
+        client = OpenAICompatibleCouncilClient(
+            CouncilConfig(api_key=secret_key),
+            http_client=http_cli,
+        )
+        with pytest.raises(CouncilModelError, match="HTTP 400"):
+            await client.evaluate(
+                judge=judge,
+                system_prompt="SECRET_SYSTEM_PROMPT",
+                user_prompt="SECRET_MINER_SUBMISSION_CODE",
+            )
+
+    err_logs = "\n".join(r.getMessage() for r in caplog.records)
+    assert "HTTP 400" in err_logs
+    assert "[redacted]" in err_logs
+    assert secret_key not in err_logs
+    assert "SECRET_MINER_SUBMISSION_CODE" not in err_logs
+    assert len(err_logs) < 400
 
 
 def test_dedicated_judge_api_key_env_fails_closed_without_shared_fallback(

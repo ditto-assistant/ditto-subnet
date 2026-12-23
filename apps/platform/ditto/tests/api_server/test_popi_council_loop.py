@@ -35,6 +35,7 @@ from ditto.api_server.popi_council import (
 from ditto.api_server.popi_council_loop import (
     COUNCIL_LOOP_ACTOR,
     PopiCouncilLoop,
+    council_config_from_env,
 )
 from ditto.api_server.storage import ObjectDownloadFailedError
 from ditto.db.models import (
@@ -256,6 +257,30 @@ async def _seed_generator(
             )
         )
     return sub_id
+
+
+async def test_council_config_from_env_defaults_and_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default 8192 max_tokens and 120s timeout, with safe env overrides."""
+    monkeypatch.delenv("POPI_COUNCIL_MAX_TOKENS", raising=False)
+    monkeypatch.delenv("POPI_COUNCIL_TIMEOUT_SECONDS", raising=False)
+    default_cfg = council_config_from_env()
+    assert default_cfg.max_tokens == 8192
+    assert default_cfg.timeout_seconds == 120.0
+
+    monkeypatch.setenv("POPI_COUNCIL_MAX_TOKENS", "16384")
+    monkeypatch.setenv("POPI_COUNCIL_TIMEOUT_SECONDS", "180.5")
+    overridden = council_config_from_env()
+    assert overridden.max_tokens == 16384
+    assert overridden.timeout_seconds == 180.5
+
+    # Invalid / non-positive overrides fall back cleanly to defaults.
+    monkeypatch.setenv("POPI_COUNCIL_MAX_TOKENS", "0")
+    monkeypatch.setenv("POPI_COUNCIL_TIMEOUT_SECONDS", "not-a-float")
+    fallback = council_config_from_env()
+    assert fallback.max_tokens == 8192
+    assert fallback.timeout_seconds == 120.0
 
 
 async def test_loop_mode_off_is_noop(
