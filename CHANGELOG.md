@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.567.0 (2026-12-23)
+
+### Features
+
+- **platform**: Add PoPI track guides, SKILL.md, and security repo list
+  ([#3921](https://github.com/ditto-assistant/ditto-subnet/pull/3921),
+  [`cbdb9d3`](https://github.com/ditto-assistant/ditto-subnet/commit/cbdb9d3e90d1956692e4ba10ba6f77ee659e82d9))
+
+### Performance Improvements
+
+- **datagen**: Halve the datagen release gate's test time
+  ([#3920](https://github.com/ditto-assistant/ditto-subnet/pull/3920),
+  [`7efd656`](https://github.com/ditto-assistant/ditto-subnet/commit/7efd6568649c85f368e565f2f97286b6da0f37c0))
+
+
 ## v0.566.1 (2026-12-23)
 
 ### Bug Fixes
