@@ -19,7 +19,8 @@ from decimal import Decimal
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.screener import SCREENING_POLICY_VERSION
@@ -38,6 +39,8 @@ from ditto.db.queries.attestation import record_attestation
 from ditto.db.queries.benchmark_admission import activated_rollout_for_version
 from ditto.db.queries.queue_order import (
     QueuePreviewEntry,
+    owner_capacity_gate,
+    owner_live_lease_agent_ids,
     preview_artifact_mode,
     preview_queue_order,
     queue_score_season_scope,
@@ -342,6 +345,82 @@ class TestHistoricalDivergences:
         # And it must not be presentable as imminent at any rank.
         assert entries[stranded].gate == "previous_generation"
         assert entries[fresh].gate is None
+
+
+class TestFleetWideOwnerReads:
+    """The preview asks both owner questions once, not once per miner."""
+
+    async def _seed_owners(self, session: AsyncSession, count: int) -> list[UUID]:
+        """Per owner: one started, one waiting, one leased, or only legacy rows."""
+        agent_ids: list[UUID] = []
+        for index in range(count):
+            shape = index % 4
+            for generation in range(2):
+                started = generation == 0
+                agent_ids.append(
+                    await _seed_agent(
+                        session,
+                        name=f"owner-{index}-{generation}",
+                        # A paid owner rotates hotkeys; a legacy one cannot.
+                        hotkey=f"5Hot{index}"
+                        + ("" if shape == 3 else f"x{generation}"),
+                        coldkey=None if shape == 3 else f"5Cold{index}",
+                        created_at=_NOW - timedelta(hours=count * 2 - index),
+                        scores=(0.6,) if started and shape in (0, 3) else (),
+                        live_lease_validator=(
+                            f"5Leaser{index}" if started and shape == 1 else None
+                        ),
+                    )
+                )
+        return agent_ids
+
+    @pytest.mark.integration
+    async def test_gates_match_the_allocators_per_owner_answers(
+        self, session: AsyncSession
+    ) -> None:
+        agent_ids = await self._seed_owners(session, 8)
+        entries = await _preview_entries(session, agent_ids=agent_ids)
+        gates = set()
+        for agent_id in agent_ids:
+            linkage = await resolve_owner_linkage(session, agent_id=agent_id)
+            expected = owner_capacity_gate(
+                agent_id=agent_id,
+                selected_agent_id=await selected_owner_agent_id(
+                    session,
+                    linkage=linkage,
+                    bench_version=_BENCH,
+                    now=_NOW,
+                    provisional_contender_floor=None,
+                    rollout=None,
+                    capable_validator_hotkeys=(),
+                ),
+                live_lease_agent_ids=await owner_live_lease_agent_ids(
+                    session, linkage=linkage, now=_NOW
+                ),
+            )
+            assert entries[agent_id].gate == expected
+            gates.add(expected)
+        assert gates == {None, "owner_serialized"}
+
+    @pytest.mark.integration
+    async def test_statement_count_does_not_grow_with_owners(
+        self, session: AsyncSession, engine: AsyncEngine
+    ) -> None:
+        agent_ids = await self._seed_owners(session, 12)
+        statements: list[str] = []
+
+        def _record(_conn, _cursor, statement, *_rest) -> None:
+            statements.append(statement)
+
+        event.listen(engine.sync_engine, "before_cursor_execute", _record)
+        try:
+            await _preview_entries(session, agent_ids=agent_ids[:2])
+            one_owner = len(statements)
+            statements.clear()
+            await _preview_entries(session, agent_ids=agent_ids)
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", _record)
+        assert len(statements) == one_owner
 
 
 class TestOwnerLinkage:
