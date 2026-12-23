@@ -59,10 +59,10 @@ built-in name on the visible surface.
 
 ## Reproducibility
 
-The lockfile pins OpenClaw `2026.7.33`, whose upstream tag resolves to:
+The lockfile pins OpenClaw `2026.8.1`, whose upstream tag resolves to:
 
 ```text
-b60a4e9fa97cddf1869a1866d879b3051783cf12
+ea806575e6450e4d1efdfc72c19f04be982a1b9b
 ```
 
 The runtime reads the validator's normal model-lock variables:
@@ -84,12 +84,13 @@ docker run --rm -p 8080:8080 \
   openclaw-dittobench
 ```
 
-Run adapter tests (lifecycle hooks stay off; nested OpenClaw shrinkwrap
-floors are applied by the explicit repair script, same as the Dockerfile):
+Run adapter tests with lifecycle hooks disabled. This release no longer ships
+the nested shrinkwrap. The lockfile and npm overrides pin transitive versions.
+The embedded runtime uses version-specific distribution files. Verify the
+native agent test whenever updating OpenClaw.
 
 ```sh
 npm ci --ignore-scripts
-node ./scripts/force-patched-transitives.mjs
 npm test
 ```
 
@@ -104,7 +105,7 @@ completed without a provider error or harness no-response.
 ## Claim boundary
 
 The recorded v6 results above are for “OpenClaw 2026.7.1 built-in `memory-core`,
-FTS-only, through the DittoBench adapter.” The current adapter uses 2026.7.33;
+FTS-only, through the DittoBench adapter.” The current adapter uses 2026.8.1;
 the earlier scores do not establish its performance. Neither result represents
 every optional OpenClaw memory plugin. Two paired runs on one seed are
 illustrative evidence, not a multi-seed confidence interval, and production

@@ -6,11 +6,10 @@
   "description": "A native-memory DittoBench adapter for OpenClaw",
   "scripts": {
     "start": "node src/server.js",
-    "test": "node --test",
-    "postinstall": "node ./scripts/force-patched-transitives.mjs"
+    "test": "node --test"
   },
   "dependencies": {
-    "openclaw": "2026.7.33"
+    "openclaw": "2026.8.1"
   },
   "overrides": {
     "@hono/node-server": "2.1.6",
@@ -29,7 +28,8 @@
     "tar": "8.0.2",
     "undici": "8.12.2",
     "ws": "8.23.0",
-    "zod": "4.6.6"
+    "zod": "4.6.6",
+    "domutils": "4.1.0"
   },
   "engines": {
     "node": "^22.23.4 || ^24.22.1 || ^26.12.1"

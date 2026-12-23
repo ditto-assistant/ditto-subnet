@@ -1,5 +1,4 @@
 import crypto from "node:crypto";
-import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -140,11 +139,11 @@ export class OpenClawRunner {
     await this.state.ensureUser(request.userId);
     const config = await this.configFor(request);
     const agentId = this.state.agentId(request.userId);
-    const sessionId = `dittobench-${crypto.createHash("sha256").update(request.caseId).digest("hex").slice(0, 32)}`;
+    // Keep each evaluation isolated, including concurrent retries of a case.
+    const sessionId = `dittobench-${crypto.randomUUID()}`;
     const sessionKey = `agent:${agentId}:dittobench:${sessionId}`;
-    const sessionFile = this.state.sessionFile(request.userId, request.caseId);
-    await fs.rm(sessionFile, { force: true });
-    await fs.mkdir(path.dirname(sessionFile), { recursive: true });
+    const storePath = path.join(this.state.sessionDir(request.userId), "sessions.json");
+    const { runEmbeddedAgent } = await this.loadAgentRuntime();
 
     const trace = [];
     setRunContext(sessionKey, {
@@ -154,7 +153,6 @@ export class OpenClawRunner {
       memoryToolNames: MEMORY_TOOL_NAMES,
     });
 
-    const { runEmbeddedAgent } = await this.loadAgentRuntime();
     const started = performance.now();
     try {
       const result = await runEmbeddedAgent({
@@ -162,7 +160,7 @@ export class OpenClawRunner {
         sessionKey,
         agentId,
         trigger: "user",
-        sessionFile,
+        sessionTarget: { agentId, sessionId, sessionKey, storePath },
         workspaceDir: this.state.workspace(request.userId),
         agentDir: this.state.agentDir(request.userId),
         config,

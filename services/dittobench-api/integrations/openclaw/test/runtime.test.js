@@ -98,14 +98,25 @@ test("run uses the native embedded agent entry point and locked catalog", async 
     if (previous === undefined) delete process.env.OPENAI_BASE_URL;
     else process.env.OPENAI_BASE_URL = previous;
   });
-  const result = await runner.run({
+  const request = {
     caseId: "case-1",
     userId: "alice",
     systemPrompt: "benchmark system",
     userInput: "what do you remember?",
     toolEndpoint: "http://validator/tool",
     tools: [{ name: "search_memories", description: "search", parameters: { type: "object" } }],
-  });
+  };
+  const result = await runner.run(request);
+  await runner.run(request);
+  await runner.run({ ...request, userId: "bob" });
+  const [first, retry, other] = calls.map(({ sessionTarget }) => sessionTarget);
+  assert.notEqual(first.sessionKey, retry.sessionKey);
+  assert.notEqual(first.sessionId, retry.sessionId);
+  assert.equal(first.storePath, retry.storePath);
+  assert.notEqual(first.storePath, other.storePath);
+  assert.equal(first.agentId, state.agentId("alice"));
+  assert.equal(first.storePath, path.join(state.userRoot("alice"), "eval", "agents",
+    first.agentId, "sessions", "sessions.json"));
   assert.equal(result.final_text, "native answer");
   assert.equal(result.prompt_tokens, 12);
   assert.deepEqual(calls[0].toolsAllow, ["search_memories"]);
