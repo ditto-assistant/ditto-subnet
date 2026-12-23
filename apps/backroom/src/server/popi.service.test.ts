@@ -4,10 +4,12 @@ import {
   mintPopiReceiptInputSchema,
   retryPopiEvaluationInputSchema,
   setPopiSettingsInputSchema,
+  updatePopiTrackInstructionsInputSchema,
   upsertPopiCapabilityInputSchema,
 } from '../lib/popi.schemas'
 import {
   fetchPopiStatus,
+  fetchPopiTracks,
   listPopiCapabilities,
   listPopiEvaluations,
   listPopiReceipts,
@@ -15,6 +17,7 @@ import {
   recordPopiEvaluation,
   retryPopiEvaluation,
   setPopiSettings,
+  updatePopiTrackInstructions,
   upsertPopiCapability,
 } from './popi.service'
 
@@ -43,6 +46,40 @@ const baseSettings = {
   disable_top5_confirmations: false,
   single_pass_generator_gate: false,
   agent_stage1_quorum: 3,
+  security_target_repos: ['ditto-assistant/mac-runner'],
+  track_instructions: {
+    agent: {
+      title: 'Agent PoPI',
+      summary: 'Generalizable agent improvements.',
+      submission_channel: 'dittobench_agent_upload',
+      submission_url: 'https://dittobench.ai/reviews',
+      skill_repo_url: null,
+      how_to_submit: ['Upload via ditto upload'],
+      focus_areas: ['Long-horizon memory'],
+      instructions_markdown: '## Agent guide',
+    },
+    generator: {
+      title: 'Generator PoBI',
+      summary: 'DittoBench benchmark improvements.',
+      submission_channel: 'dittobench_generator_upload',
+      submission_url: 'https://dittobench.ai/generators',
+      skill_repo_url: null,
+      how_to_submit: ['Upload via ditto generator upload'],
+      focus_areas: ['Un-regexable tasks'],
+      instructions_markdown: '## Generator guide',
+    },
+    mac_runner_security: {
+      title: 'Mac Runner Security',
+      summary: 'Responsible-disclosure security fixes.',
+      submission_channel: 'github_private_vulnerability_reporting',
+      submission_url: 'https://github.com/ditto-assistant/mac-runner/security/advisories/new',
+      skill_repo_url:
+        'https://github.com/ditto-assistant/mac-runner/blob/main/.agents/skills/sn118-security-popi/SKILL.md',
+      how_to_submit: ['Submit privately via GitHub PVR'],
+      focus_areas: ['Tier 2 VM isolation'],
+      instructions_markdown: '## Security guide',
+    },
+  },
 }
 
 describe('popi.service', () => {
@@ -548,6 +585,123 @@ describe('popi.service', () => {
         council_verdict: { consensus: 'human_override', votes: [] },
         generator_semver: '20.1',
         confirmation: 'MINT POPI RECEIPT gen-semver-check',
+      }).success,
+    ).toBe(false)
+  })
+
+  it('fetches PoPI tracks and updates one track guide & security_target_repos via CAS', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'test-token'
+    process.env.DITTO_PLATFORM_API_URL = 'https://platform.test'
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            mode: 'shadow',
+            as_of: '2026-12-23T00:00:00Z',
+            taper_curve: 'power_law',
+            taper_tau_days: 30,
+            taper_power_p: 1.5,
+            taper_half_life_days: 45,
+            burn_fraction: 0.5,
+            effective_burn_bps: 5000,
+            tier_credits: { T1: 1, T2: 3, T3: 8 },
+            already_shipped_capabilities_url: '/api/v1/public/popi/capabilities',
+            leaderboard_url: '/api/v1/public/popi/leaderboard',
+            receipts_url: '/api/v1/public/popi/receipts',
+            github_link_url: 'https://dittobench.ai/reviews',
+            tracks: [{ track: 'mac_runner_security', target_repos: ['ditto-assistant/mac-runner'] }],
+            tracks_by_id: {
+              mac_runner_security: {
+                track: 'mac_runner_security',
+                target_repos: ['ditto-assistant/mac-runner'],
+              },
+            },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            version: 2,
+            settings: { ...baseSettings, mode: 'shadow' },
+            confirmation_hint: 'APPLY POPI SHADOW',
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            version: 3,
+            settings: {
+              ...baseSettings,
+              mode: 'shadow',
+              security_target_repos: ['ditto-assistant/mac-runner', 'ditto-assistant/ditto-app'],
+              track_instructions: {
+                ...baseSettings.track_instructions,
+                mac_runner_security: {
+                  ...baseSettings.track_instructions.mac_runner_security,
+                  focus_areas: ['Electron IPC isolation', 'VM escape prevention'],
+                },
+              },
+            },
+            updated_by: 'peyton@heyditto.ai',
+            confirmation_hint: 'APPLY POPI SHADOW',
+          }),
+          { status: 200 },
+        ),
+      )
+
+    const tracks = await fetchPopiTracks()
+    expect(tracks.mode).toBe('shadow')
+    expect(tracks.tracks_by_id.mac_runner_security?.target_repos).toEqual([
+      'ditto-assistant/mac-runner',
+    ])
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/api/v1/admin/popi/tracks')
+
+    const updated = await updatePopiTrackInstructions(
+      {
+        expectedVersion: 2,
+        track: 'mac_runner_security',
+        instruction: {
+          focus_areas: ['Electron IPC isolation', 'VM escape prevention'],
+        },
+        security_target_repos: ['ditto-assistant/mac-runner', 'ditto-assistant/ditto-app'],
+        reason: 'Add ditto-app to security PoPI allowlist',
+        confirmation: 'APPLY POPI SHADOW',
+      },
+      'peyton@heyditto.ai',
+    )
+    expect(updated.version).toBe(3)
+    const putBody = JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))
+    expect(putBody.expected_version).toBe(2)
+    expect(putBody.actor).toBe('peyton@heyditto.ai')
+    expect(putBody.settings.security_target_repos).toEqual([
+      'ditto-assistant/mac-runner',
+      'ditto-assistant/ditto-app',
+    ])
+    // Existing track instructions on agent & generator remain intact, and untouched fields on security remain intact
+    expect(putBody.settings.track_instructions.agent.title).toBe('Agent PoPI')
+    expect(putBody.settings.track_instructions.mac_runner_security.title).toBe(
+      'Mac Runner Security',
+    )
+    expect(putBody.settings.track_instructions.mac_runner_security.focus_areas).toEqual([
+      'Electron IPC isolation',
+      'VM escape prevention',
+    ])
+
+    // Rejects invalid repo format
+    expect(
+      updatePopiTrackInstructionsInputSchema.safeParse({
+        expectedVersion: 2,
+        track: 'mac_runner_security',
+        instruction: { title: 'Updated' },
+        security_target_repos: ['not-a-valid-repo'],
+        reason: 'Invalid repo format should fail',
+        confirmation: 'APPLY POPI SHADOW',
       }).success,
     ).toBe(false)
   })

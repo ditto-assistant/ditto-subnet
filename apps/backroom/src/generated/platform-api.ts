@@ -4425,6 +4425,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/popi/tracks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Popi Tracks */
+        get: operations["get_popi_tracks_api_v1_admin_popi_tracks_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/provider-outages": {
         parameters: {
             query?: never;
@@ -10671,6 +10688,40 @@ export interface paths {
         };
         /** Public Popi Security Policy */
         get: operations["public_popi_security_policy_api_v1_public_popi_security_policy_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/popi/tracks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Public Popi Tracks */
+        get: operations["public_popi_tracks_api_v1_public_popi_tracks_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/popi/tracks/{track}/SKILL.md": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Public Popi Track Skill */
+        get: operations["public_popi_track_skill_api_v1_public_popi_tracks__track__SKILL_md_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -42706,6 +42757,174 @@ export interface components {
             total_active_receipts: number;
             /** Total Capabilities */
             total_capabilities: number;
+            /** Track Instructions */
+            track_instructions?: {
+                [key: string]: components["schemas"]["PopiTrackInstruction"];
+            };
+        };
+        /**
+         * PopiPublicTrackManifest
+         * @description Self-describing per-track competition manifest for agents and human miners.
+         */
+        PopiPublicTrackManifest: {
+            /**
+             * Active Load
+             * @default 0
+             */
+            active_load: number;
+            /**
+             * Active Receipts
+             * @default 0
+             */
+            active_receipts: number;
+            /** Bucket Key */
+            bucket_key: string;
+            /**
+             * Burned Bps
+             * @default 0
+             */
+            burned_bps: number;
+            /** Capabilities Url */
+            capabilities_url: string;
+            /**
+             * Disclosure Channel
+             * @default public
+             * @enum {string}
+             */
+            disclosure_channel: "public" | "private_advisory_or_encrypted_submission";
+            /** Focus Areas */
+            focus_areas?: string[];
+            /** How To Submit */
+            how_to_submit?: string[];
+            /**
+             * Instructions Markdown
+             * @default
+             */
+            instructions_markdown: string;
+            /**
+             * Paid Bps
+             * @default 0
+             */
+            paid_bps: number;
+            /** Receipts Url */
+            receipts_url: string;
+            /**
+             * Reproducible Poc Required
+             * @default false
+             */
+            reproducible_poc_required: boolean;
+            /** Share Bps */
+            share_bps: number;
+            /** Skill Repo Url */
+            skill_repo_url?: string | null;
+            /** Skill Url */
+            skill_url: string;
+            /** Submission Channel */
+            submission_channel: string;
+            /** Submission Url */
+            submission_url?: string | null;
+            /** Summary */
+            summary: string;
+            /**
+             * Target Credits
+             * @default 1
+             */
+            target_credits: number;
+            /** Target Repos */
+            target_repos?: string[];
+            /** Tier Credits */
+            tier_credits?: {
+                [key: string]: number;
+            };
+            /** Title */
+            title: string;
+            /**
+             * Track
+             * @enum {string}
+             */
+            track: "agent" | "generator" | "mac_runner_security";
+            /**
+             * Utilization
+             * @default 0
+             */
+            utilization: number;
+        };
+        /**
+         * PopiPublicTracksResponse
+         * @description Agent- and human-friendly discovery manifest across all SN118 PoPI tracks.
+         */
+        PopiPublicTracksResponse: {
+            /**
+             * Already Shipped Capabilities Url
+             * @default /api/v1/public/popi/capabilities
+             */
+            already_shipped_capabilities_url: string;
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
+            /**
+             * Burn Fraction
+             * @default 0
+             */
+            burn_fraction: number;
+            /**
+             * Effective Burn Bps
+             * @default 0
+             */
+            effective_burn_bps: number;
+            /**
+             * Evaluations Url Template
+             * @default /api/v1/public/popi/evaluations/{submission_id}
+             */
+            evaluations_url_template: string;
+            /**
+             * Github Link Url
+             * @default https://dittobench.ai/reviews
+             */
+            github_link_url: string;
+            /**
+             * Leaderboard Url
+             * @default /api/v1/public/popi/leaderboard
+             */
+            leaderboard_url: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
+            /**
+             * Receipts Url
+             * @default /api/v1/public/popi/receipts
+             */
+            receipts_url: string;
+            /**
+             * Security Policy Url
+             * @default /api/v1/public/popi/security-policy
+             */
+            security_policy_url: string;
+            /**
+             * Taper Curve
+             * @enum {string}
+             */
+            taper_curve: "power_law" | "exponential";
+            /** Taper Half Life Days */
+            taper_half_life_days: number;
+            /** Taper Power P */
+            taper_power_p: number;
+            /** Taper Tau Days */
+            taper_tau_days: number;
+            /** Tier Credits */
+            tier_credits?: {
+                [key: string]: number;
+            };
+            /** Tracks */
+            tracks: components["schemas"]["PopiPublicTrackManifest"][];
+            /** Tracks By Id */
+            tracks_by_id: {
+                [key: string]: components["schemas"]["PopiPublicTrackManifest"];
+            };
         };
         /**
          * PopiReceiptMintRequest
@@ -42870,7 +43089,7 @@ export interface components {
         };
         /**
          * PopiSecurityTrackPolicy
-         * @description Authoritative PoPI policy & responsible disclosure rules for mac-runner.
+         * @description Authoritative PoPI policy & responsible disclosure rules for security track.
          */
         PopiSecurityTrackPolicy: {
             /**
@@ -42894,6 +43113,8 @@ export interface components {
              * @default ditto-assistant/mac-runner
              */
             target_repo: string;
+            /** Target Repos */
+            target_repos?: string[];
             /** Tier Rubric */
             tier_rubric?: components["schemas"]["PopiSecurityRubricTier"][];
             /**
@@ -43046,6 +43267,8 @@ export interface components {
              * @default 4
              */
             security_target_active_credits: number;
+            /** Security Target Repos */
+            security_target_repos?: string[];
             /**
              * Single Pass Generator Gate
              * @default false
@@ -43075,6 +43298,10 @@ export interface components {
             /** Tier Credits */
             tier_credits?: {
                 [key: string]: number;
+            };
+            /** Track Instructions */
+            track_instructions?: {
+                [key: string]: components["schemas"]["PopiTrackInstruction"];
             };
         };
         /**
@@ -43152,6 +43379,31 @@ export interface components {
             shadow_vs_live_diff: components["schemas"]["PopiWeightDiffEntry"][];
             /** Top Miners */
             top_miners: components["schemas"]["PopiMinerWeightRow"][];
+        };
+        /**
+         * PopiTrackInstruction
+         * @description Operator-editable per-track competition guide for agents and human miners.
+         */
+        PopiTrackInstruction: {
+            /** Focus Areas */
+            focus_areas?: string[];
+            /** How To Submit */
+            how_to_submit?: string[];
+            /**
+             * Instructions Markdown
+             * @default
+             */
+            instructions_markdown: string;
+            /** Skill Repo Url */
+            skill_repo_url?: string | null;
+            /** Submission Channel */
+            submission_channel: string;
+            /** Submission Url */
+            submission_url?: string | null;
+            /** Summary */
+            summary: string;
+            /** Title */
+            title: string;
         };
         /**
          * PopiWeightDiffEntry
@@ -70301,6 +70553,37 @@ export interface operations {
             };
         };
     };
+    get_popi_tracks_api_v1_admin_popi_tracks_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiPublicTracksResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_provider_outages_api_v1_admin_provider_outages_get: {
         parameters: {
             query?: {
@@ -82062,6 +82345,58 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PopiSecurityTrackPolicy"];
+                };
+            };
+        };
+    };
+    public_popi_tracks_api_v1_public_popi_tracks_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiPublicTracksResponse"];
+                };
+            };
+        };
+    };
+    public_popi_track_skill_api_v1_public_popi_tracks__track__SKILL_md_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                track: "agent" | "generator" | "mac_runner_security";
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Live agent- and human-friendly SKILL.md for a PoPI track. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/markdown; charset=utf-8": unknown;
+                    "text/plain": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

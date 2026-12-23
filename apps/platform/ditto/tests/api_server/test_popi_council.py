@@ -982,3 +982,58 @@ async def test_council_mac_runner_security_rubric_and_disclosure_guard() -> None
     assert record_req.reproducible_poc_required is True
     assert record_req.target_repo == "ditto-assistant/mac-runner"
     assert record_req.fix_merged is False
+
+    # Configurable multi-repo allowlist: ditto-assistant/ditto-app passes when allowed,
+    # fails closed when excluded from allowed_target_repos.
+    app_artifact = SubmissionArtifact(
+        track="mac_runner_security",
+        submission_id="sub-sec-ditto-app",
+        miner_coldkey="ck_sec",
+        miner_hotkey="hk_sec",
+        source_sha256=SHA_A,
+        stage1_gate_passed=True,
+        submission_files={"src/main/ipc.ts": "assertValidOrigin(event.senderFrame);\n"},
+        base_files={"src/main/ipc.ts": "handle(event);\n"},
+        disclosure_channel="private_advisory_or_encrypted_submission",
+        reproducible_poc_required=True,
+        target_repo="ditto-assistant/ditto-app",
+    )
+    with pytest.raises(ValueError, match="not in allowed security_target_repos"):
+        await sec_evaluator.evaluate(
+            app_artifact,
+            capabilities=[],
+            allowed_target_repos=("ditto-assistant/mac-runner",),
+        )
+
+    app_client = FakeCouncilClient(
+        {
+            "gemini": _vote_json(
+                decision="accept",
+                impact_tier="T2",
+                rationale="Verified IPC origin bypass fix in ditto-app.",
+            ),
+            "openai": _vote_json(
+                decision="accept",
+                impact_tier="T2",
+                rationale="Verified IPC origin validation hardening.",
+            ),
+        }
+    )
+    app_evaluator = PopiCouncilEvaluator(CouncilConfig(), client=app_client)
+    app_res = await app_evaluator.evaluate(
+        app_artifact,
+        capabilities=[],
+        allowed_target_repos=(
+            "ditto-assistant/mac-runner",
+            "ditto-assistant/ditto-app",
+        ),
+    )
+    assert app_res.council_status == "accepted"
+    assert app_res.recommended_tier == "T2"
+    assert "ditto-assistant/ditto-app" in app_client.calls[0][1]
+    app_record_req = app_res.to_record_request(app_artifact, actor="council-bot")
+    assert app_record_req.target_repo == "ditto-assistant/ditto-app"
+    assert (
+        app_record_req.disclosure_channel == "private_advisory_or_encrypted_submission"
+    )
+    assert app_record_req.reproducible_poc_required is True

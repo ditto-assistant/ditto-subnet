@@ -14,6 +14,7 @@ Implements:
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 from collections.abc import Mapping, Sequence
@@ -30,7 +31,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.popi import (
     BASIS_POINT_SCALE,
+    DEFAULT_SECURITY_TARGET_REPOS,
     DEFAULT_TIER_CREDITS,
+    MAC_RUNNER_SECURITY_TARGET_REPO,
+    POPI_TRACKS,
+    PRIVATE_DISCLOSURE_CHANNEL,
     PopiBucketUtilization,
     PopiCapabilityRow,
     PopiCapabilityUpsertRequest,
@@ -42,6 +47,8 @@ from ditto.api_models.popi import (
     PopiEvaluationRow,
     PopiImpactTier,
     PopiMinerWeightRow,
+    PopiPublicTrackManifest,
+    PopiPublicTracksResponse,
     PopiReceiptMintRequest,
     PopiReceiptRevokeRequest,
     PopiReceiptRow,
@@ -50,8 +57,12 @@ from ditto.api_models.popi import (
     PopiSettingsValues,
     PopiSettingsView,
     PopiStatusResponse,
+    PopiTrack,
+    PopiTrackInstruction,
     PopiWeightDiffEntry,
     PopiWeightEnvelope,
+    build_security_track_policy,
+    default_track_instructions,
     popi_settings_confirmation,
 )
 from ditto.db.models import (
@@ -414,9 +425,28 @@ def compute_shadow_diff(
     return entries[:limit], l1
 
 
+def _parse_track_instructions_json(
+    raw: dict | None,
+) -> dict[PopiTrack, PopiTrackInstruction]:
+    merged = default_track_instructions()
+    if not isinstance(raw, dict):
+        return merged
+    for track in POPI_TRACKS:
+        entry = raw.get(track)
+        if isinstance(entry, dict):
+            merged[track] = PopiTrackInstruction.model_validate(entry)
+    return merged
+
+
 def _row_to_settings_values(row: PopiSettings | None) -> PopiSettingsValues:
     if row is None:
         return DEFAULT_SETTINGS
+    raw_repos = row.security_target_repos
+    repos = (
+        list(raw_repos)
+        if isinstance(raw_repos, list) and len(raw_repos) > 0
+        else list(DEFAULT_SECURITY_TARGET_REPOS)
+    )
     return PopiSettingsValues(
         mode=row.mode,  # type: ignore[arg-type]
         hybrid_popi_share_bps=row.hybrid_popi_share_bps,
@@ -442,6 +472,8 @@ def _row_to_settings_values(row: PopiSettings | None) -> PopiSettingsValues:
         disable_top5_confirmations=row.disable_top5_confirmations,
         single_pass_generator_gate=row.single_pass_generator_gate,
         agent_stage1_quorum=row.agent_stage1_quorum,
+        security_target_repos=repos,
+        track_instructions=_parse_track_instructions_json(row.track_instructions),
     )
 
 
@@ -548,6 +580,11 @@ async def apply_settings(
     row.disable_top5_confirmations = s.disable_top5_confirmations
     row.single_pass_generator_gate = s.single_pass_generator_gate
     row.agent_stage1_quorum = s.agent_stage1_quorum
+    row.security_target_repos = list(s.security_target_repos)
+    row.track_instructions = {
+        track: instruction.model_dump(mode="json")
+        for track, instruction in s.track_instructions.items()
+    }
     row.version = row.version + 1
     row.updated_by = payload.actor
     row.updated_at = ts
@@ -611,14 +648,21 @@ def receipt_to_row(
     )
 
 
-_REDACTED_DISCLOSURE_NOTICE = (
-    "Private security evaluation for ditto-assistant/mac-runner is under "
-    "responsible disclosure. Technical details remain withheld until a fix merges."
-)
-_REDACTED_VOTE_RATIONALE = (
-    "[Withheld under responsible disclosure until fix merges in "
-    "ditto-assistant/mac-runner]"
-)
+def validate_security_target_repo(
+    target_repo: str | None, settings: PopiSettingsValues
+) -> str:
+    """Validate a security track target_repo against the live allowlist."""
+    allowed = list(settings.security_target_repos)
+    repo = target_repo or MAC_RUNNER_SECURITY_TARGET_REPO
+    if repo not in allowed:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"mac_runner_security target_repo {repo!r} is not in live "
+                f"security_target_repos allowlist: {allowed}"
+            ),
+        )
+    return repo
 
 
 def evaluation_to_row(
@@ -629,10 +673,16 @@ def evaluation_to_row(
         public_view and ev.track == "mac_runner_security" and not bool(ev.fix_merged)
     )
     if redact:
-        votes = [
-            v.model_copy(update={"rationale": _REDACTED_VOTE_RATIONALE}) for v in votes
-        ]
-        public_rationale: str | None = _REDACTED_DISCLOSURE_NOTICE
+        repo_label = ev.target_repo or MAC_RUNNER_SECURITY_TARGET_REPO
+        redacted_vote = (
+            f"[Withheld under responsible disclosure until fix merges in {repo_label}]"
+        )
+        votes = [v.model_copy(update={"rationale": redacted_vote}) for v in votes]
+        public_rationale: str | None = (
+            f"Private security evaluation for {repo_label} is under "
+            "responsible disclosure. Technical details remain withheld until a "
+            "fix merges."
+        )
     else:
         public_rationale = ev.public_rationale
     return PopiEvaluationRow(
@@ -727,6 +777,10 @@ async def mint_receipt(
             status_code=400,
             detail=f"confirmation must match exact phrase: {expected_phrase!r}",
         )
+    values, _ = await load_settings(session)
+    target_repo = payload.target_repo
+    if payload.track == "mac_runner_security":
+        target_repo = validate_security_target_repo(payload.target_repo, values)
     ts = now or datetime.now(UTC)
     shipped_at = payload.shipped_at or ts
     receipt = PopiReceipt(
@@ -745,7 +799,7 @@ async def mint_receipt(
         council_verdict_json=payload.council_verdict.model_dump(mode="json"),
         shipped_at=shipped_at,
         disclosure_channel=payload.disclosure_channel,
-        target_repo=payload.target_repo,
+        target_repo=target_repo,
         generator_semver=payload.generator_semver,
         minted_by=payload.actor,
         created_at=ts,
@@ -780,7 +834,6 @@ async def mint_receipt(
         now=ts,
     )
 
-    values, _ = await load_settings(session)
     return receipt_to_row(receipt, settings=values, as_of=ts)
 
 
@@ -816,6 +869,10 @@ async def record_evaluation(
     *,
     now: datetime | None = None,
 ) -> PopiEvaluationRow:
+    target_repo = payload.target_repo
+    if payload.track == "mac_runner_security":
+        values, _ = await load_settings(session)
+        target_repo = validate_security_target_repo(payload.target_repo, values)
     ts = now or datetime.now(UTC)
     status, tier = resolve_council_consensus(
         stage1_gate_passed=payload.stage1_gate_passed,
@@ -854,7 +911,7 @@ async def record_evaluation(
         gate_slice_eligible=gate_eligible,
         disclosure_channel=payload.disclosure_channel,
         reproducible_poc_required=bool(payload.reproducible_poc_required),
-        target_repo=payload.target_repo,
+        target_repo=target_repo,
         fix_merged=bool(payload.fix_merged),
         recorded_by=payload.actor,
         evaluated_at=ts,
@@ -1214,5 +1271,280 @@ async def build_status(
             )
             for a in audit_rows
         ],
+        security_track_policy=build_security_track_policy(values),
         council_loop=council_loop,
     )
+
+
+_TRACK_BUCKET_META: Final[dict[PopiTrack, tuple[str, str]]] = {
+    "agent": ("agent_popi", "agent_popi_share_bps"),
+    "generator": ("generator_pobi", "generator_pobi_share_bps"),
+    "mac_runner_security": ("security_popi", "security_popi_share_bps"),
+}
+_DEFAULT_PUBLIC_API_ORIGIN: Final = "https://platform-api.heyditto.ai"
+
+
+async def build_public_tracks(
+    session: AsyncSession,
+    *,
+    as_of: datetime | None = None,
+) -> PopiPublicTracksResponse:
+    """Build the self-describing public per-track discovery manifest."""
+    ts = as_of or datetime.now(UTC)
+    values, _ = await load_settings(session)
+    active_receipts = (
+        await session.scalars(
+            select(PopiReceipt).where(PopiReceipt.revoked_at.is_(None))
+        )
+    ).all()
+    window_start = ts - timedelta(days=values.gate_window_days)
+    gate_evals = (
+        await session.scalars(
+            select(PopiEvaluation).where(
+                PopiEvaluation.gate_slice_eligible.is_(True),
+                PopiEvaluation.evaluated_at >= window_start,
+                PopiEvaluation.superseded_at.is_(None),
+            )
+        )
+    ).all()
+    computed = compute_popi_weights(
+        receipts=active_receipts,
+        gate_evaluations=gate_evals,
+        settings=values,
+        as_of=ts,
+    )
+
+    receipt_counts: dict[str, int] = dict.fromkeys(POPI_TRACKS, 0)
+    for r in active_receipts:
+        if r.track in receipt_counts:
+            receipt_counts[r.track] += 1
+
+    tracks_list: list[PopiPublicTrackManifest] = []
+    tracks_by_id: dict[PopiTrack, PopiPublicTrackManifest] = {}
+    for track in POPI_TRACKS:
+        bucket_key, share_attr = _TRACK_BUCKET_META[track]
+        share_bps = int(getattr(values, share_attr))
+        util = computed.bucket_utilization[bucket_key]
+        instr = values.track_instructions[track]
+        is_security = track == "mac_runner_security"
+        manifest = PopiPublicTrackManifest(
+            track=track,
+            bucket_key=bucket_key,
+            title=instr.title,
+            summary=instr.summary,
+            share_bps=share_bps,
+            active_load=util.active_load,
+            target_credits=util.target,
+            utilization=util.utilization,
+            paid_bps=util.paid_bps,
+            burned_bps=util.burned_bps,
+            active_receipts=receipt_counts[track],
+            target_repos=list(values.security_target_repos) if is_security else [],
+            tier_credits=dict(values.tier_credits),
+            disclosure_channel=(
+                PRIVATE_DISCLOSURE_CHANNEL if is_security else "public"
+            ),
+            reproducible_poc_required=is_security,
+            submission_channel=instr.submission_channel,
+            submission_url=instr.submission_url,
+            skill_url=f"/api/v1/public/popi/tracks/{track}/SKILL.md",
+            skill_repo_url=instr.skill_repo_url,
+            capabilities_url=f"/api/v1/public/popi/capabilities?track={track}",
+            receipts_url=f"/api/v1/public/popi/receipts?track={track}",
+            how_to_submit=list(instr.how_to_submit),
+            focus_areas=list(instr.focus_areas),
+            instructions_markdown=instr.instructions_markdown,
+        )
+        tracks_list.append(manifest)
+        tracks_by_id[track] = manifest
+
+    return PopiPublicTracksResponse(
+        mode=values.mode,
+        as_of=ts,
+        taper_curve=values.taper_curve,
+        taper_tau_days=values.taper_tau_days,
+        taper_power_p=values.taper_power_p,
+        taper_half_life_days=values.taper_half_life_days,
+        burn_fraction=computed.burn_fraction,
+        effective_burn_bps=computed.effective_burn_bps,
+        tier_credits=dict(values.tier_credits),
+        tracks=tracks_list,
+        tracks_by_id=tracks_by_id,
+    )
+
+
+def _yaml_scalar(value: str | None) -> str:
+    if value is None:
+        return "null"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def render_track_skill_markdown(
+    tracks_response: PopiPublicTracksResponse,
+    track: PopiTrack,
+    *,
+    settings: PopiSettingsValues,
+    api_origin: str = _DEFAULT_PUBLIC_API_ORIGIN,
+) -> str:
+    """Render a live, valid ``SKILL.md`` document with YAML frontmatter."""
+    origin = api_origin.rstrip("/")
+    manifest = tracks_response.tracks_by_id[track]
+    skill_name = f"sn118-popi-{track.replace('_', '-')}"
+
+    tracks_ep = f"{origin}/api/v1/public/popi/tracks"
+    skill_ep = f"{origin}{manifest.skill_url}"
+    caps_ep = f"{origin}{manifest.capabilities_url}"
+    receipts_ep = f"{origin}{manifest.receipts_url}"
+    lb_ep = f"{origin}{tracks_response.leaderboard_url}"
+    evals_ep = f"{origin}{tracks_response.evaluations_url_template}"
+    sec_pol_ep = f"{origin}{tracks_response.security_policy_url}"
+
+    frontmatter_lines = [
+        "---",
+        f"name: {_yaml_scalar(skill_name)}",
+        f"description: {_yaml_scalar(manifest.summary)}",
+        f"track: {_yaml_scalar(manifest.track)}",
+        f"mode: {_yaml_scalar(tracks_response.mode)}",
+        f"share_bps: {manifest.share_bps}",
+        f"submission_channel: {_yaml_scalar(manifest.submission_channel)}",
+        f"submission_url: {_yaml_scalar(manifest.submission_url)}",
+    ]
+    if manifest.target_repos:
+        frontmatter_lines.append("target_repos:")
+        for repo in manifest.target_repos:
+            frontmatter_lines.append(f"  - {_yaml_scalar(repo)}")
+    else:
+        frontmatter_lines.append("target_repos: []")
+    frontmatter_lines.extend(
+        [
+            "api_endpoints:",
+            f"  tracks: {_yaml_scalar(tracks_ep)}",
+            f"  skill: {_yaml_scalar(skill_ep)}",
+            f"  capabilities: {_yaml_scalar(caps_ep)}",
+            f"  receipts: {_yaml_scalar(receipts_ep)}",
+            f"  leaderboard: {_yaml_scalar(lb_ep)}",
+            f"  evaluations: {_yaml_scalar(evals_ep)}",
+            f"  security_policy: {_yaml_scalar(sec_pol_ep)}",
+            f"  github_link: {_yaml_scalar(tracks_response.github_link_url)}",
+            "---",
+        ]
+    )
+
+    taper_desc = (
+        f"exponential (half_life={tracks_response.taper_half_life_days:g}d)"
+        if tracks_response.taper_curve == "exponential"
+        else (
+            f"power_law (tau={tracks_response.taper_tau_days:g}d, "
+            f"p={tracks_response.taper_power_p:g})"
+        )
+    )
+    share_pct = manifest.share_bps / 100.0
+    paid_pct = manifest.paid_bps / 100.0
+    burned_pct = manifest.burned_bps / 100.0
+    util_pct = manifest.utilization * 100.0
+    as_of_iso = tracks_response.as_of.isoformat()
+    poc_str = str(manifest.reproducible_poc_required).lower()
+
+    body_lines: list[str] = [
+        f"# {manifest.title} (`{manifest.track}`)",
+        "",
+        manifest.summary,
+        "",
+        "## Live Competition Parameters",
+        "",
+        f"- **PoPI mode:** `{tracks_response.mode}` (as of `{as_of_iso}`)",
+        f"- **Pool share:** `{manifest.share_bps}` bps ({share_pct:.1f}%)",
+        (
+            f"- **Bucket utilization:** `{manifest.active_load:.2f}` / "
+            f"`{manifest.target_credits:g}` credits ({util_pct:.1f}%) "
+            f"— paid `{manifest.paid_bps}` bps ({paid_pct:.1f}%), "
+            f"burned `{manifest.burned_bps}` bps ({burned_pct:.1f}%)"
+        ),
+        f"- **Active receipts in track:** `{manifest.active_receipts}`",
+        f"- **Royalty taper:** {taper_desc}",
+        f"- **Submission channel:** `{manifest.submission_channel}`",
+    ]
+    if manifest.submission_url:
+        body_lines.append(f"- **Submission URL:** {manifest.submission_url}")
+    if manifest.skill_repo_url:
+        body_lines.append(f"- **Repository skill doc:** {manifest.skill_repo_url}")
+    if manifest.target_repos:
+        repos_md = ", ".join(f"`{r}`" for r in manifest.target_repos)
+        body_lines.append(f"- **Allowed target repos:** {repos_md}")
+    if manifest.track == "mac_runner_security":
+        body_lines.append(
+            f"- **Disclosure channel:** `{manifest.disclosure_channel}` "
+            f"(reproducible PoC required: `{poc_str}`)"
+        )
+
+    body_lines.extend(["", "## Live Tier Rubric", ""])
+    if manifest.track == "mac_runner_security":
+        sec_policy = build_security_track_policy(settings)
+        for item in sec_policy.tier_rubric:
+            body_lines.append(
+                f"- **{item.tier} ({item.credits:g} credits — {item.severity}):** "
+                f"{item.summary}"
+            )
+    else:
+        body_lines.append(
+            f"- **T1 ({manifest.tier_credits['T1']:g} credits):** "
+            "Incremental / targeted generalizable product improvement."
+        )
+        body_lines.append(
+            f"- **T2 ({manifest.tier_credits['T2']:g} credits):** "
+            "Substantial multi-component improvement."
+        )
+        body_lines.append(
+            f"- **T3 ({manifest.tier_credits['T3']:g} credits):** "
+            "Breakthrough architectural capability."
+        )
+
+    if manifest.focus_areas:
+        body_lines.extend(["", "## Active Focus Areas", ""])
+        for area in manifest.focus_areas:
+            body_lines.append(f"- {area}")
+
+    if manifest.how_to_submit:
+        body_lines.extend(["", "## How to Submit", ""])
+        for idx, step in enumerate(manifest.how_to_submit, start=1):
+            body_lines.append(f"{idx}. {step}")
+
+    if manifest.instructions_markdown.strip():
+        body_lines.extend(["", manifest.instructions_markdown.strip()])
+
+    eval_example_url = f"{origin}/api/v1/public/popi/evaluations/<submission_id>"
+    jq_track_filter = f".tracks_by_id.{manifest.track}"
+    body_lines.extend(
+        [
+            "",
+            "## Quick API Commands",
+            "",
+            "```bash",
+            "# Check already-shipped capabilities for this track before building",
+            f"curl -fsSL '{caps_ep}' | jq .",
+            "",
+            "# Inspect live track manifest (JSON)",
+            f"curl -fsSL '{tracks_ep}' | jq '{jq_track_filter}'",
+            "",
+            "# Inspect live PoPI leaderboard & burn utilization",
+            f"curl -fsSL '{lb_ep}' | jq .",
+            "",
+            "# Check active receipts for this track",
+            f"curl -fsSL '{receipts_ep}' | jq .",
+            "",
+            "# Inspect your submission evaluation & rejection code",
+            f"curl -fsSL '{eval_example_url}' | jq .",
+        ]
+    )
+    if manifest.track == "mac_runner_security":
+        body_lines.extend(
+            [
+                "",
+                "# Verify live allowed security target repos and disclosure policy",
+                f"curl -fsSL '{sec_pol_ep}' | jq .",
+            ]
+        )
+    body_lines.append("```")
+    body_lines.append("")
+
+    return "\n".join(frontmatter_lines) + "\n\n" + "\n".join(body_lines)

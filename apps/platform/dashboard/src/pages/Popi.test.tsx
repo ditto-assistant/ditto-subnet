@@ -600,4 +600,109 @@ describe("PopiPage", () => {
     expect(receiptBadges).toHaveLength(1);
     expect(receiptBadges[0]).toHaveTextContent("v20.1.0");
   });
+
+  it("renders expandable How to Submit & Agent Skill guides, copyable SKILL.md URLs, and multi-repo target badges", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    mockStandardEndpoints({
+      security_track_policy: {
+        track: "mac_runner_security",
+        title: "Mac Runner Security & Pentest",
+        target_repo: "ditto-assistant/mac-runner",
+        target_repos: ["ditto-assistant/mac-runner", "ditto-assistant/ditto-app"],
+        disclosure_channel: "private_advisory_or_encrypted_submission",
+        reproducible_poc_required: true,
+        private_until_fix_merged: true,
+        tier_rubric: [
+          { tier: "T1", credits: 1, severity: "Low / Medium", summary: "Hardening fix" },
+          { tier: "T2", credits: 3, severity: "High", summary: "High vuln + PoC" },
+          { tier: "T3", credits: 8, severity: "Critical", summary: "Critical VM escape" },
+        ],
+      },
+      track_instructions: {
+        agent: {
+          title: "Agent PoPI",
+          summary: "Live custom agent summary.",
+          submission_channel: "dittobench_agent_upload",
+          submission_url: "https://dittobench.ai/reviews",
+          skill_repo_url:
+            "https://github.com/ditto-assistant/ditto-subnet/blob/main/.agents/skills/mine/SKILL.md",
+          how_to_submit: ["Run local rehearsal", "Upload via ditto upload"],
+          focus_areas: ["Episodic temporal memory"],
+          instructions_markdown: "## Agent guide",
+        },
+        generator: {
+          title: "Generator PoBI",
+          summary: "Live custom generator summary.",
+          submission_channel: "dittobench_generator_upload",
+          submission_url: "https://dittobench.ai/generators",
+          skill_repo_url: null,
+          how_to_submit: ["Submit via ditto generator upload"],
+          focus_areas: ["Un-regexable task families"],
+          instructions_markdown: "## Generator guide",
+        },
+        mac_runner_security: {
+          title: "Mac Runner Security",
+          summary: "Live multi-repo security scope.",
+          submission_channel: "github_private_vulnerability_reporting",
+          submission_url: "https://github.com/ditto-assistant/mac-runner/security/advisories/new",
+          skill_repo_url:
+            "https://github.com/ditto-assistant/mac-runner/blob/main/.agents/skills/sn118-security-popi/SKILL.md",
+          how_to_submit: [
+            "Link GitHub to hotkey on dittobench.ai",
+            "File private advisory with PoC + CLA v1",
+          ],
+          focus_areas: ["Electron IPC escapes in ditto-app", "Tier 2 VM escapes"],
+          instructions_markdown: "## Security guide",
+        },
+      },
+    });
+
+    render(() => <PopiPage />);
+
+    // Multi-repo target badges render on the Security PoPI card
+    const repoBadges = await screen.findByTestId("popi-security-target-repos");
+    expect(repoBadges).toHaveTextContent("ditto-assistant/mac-runner");
+    expect(repoBadges).toHaveTextContent("ditto-assistant/ditto-app");
+
+    // Expandable How to Submit & Agent Skill blocks exist on all 3 tracks
+    const secGuide = screen.getByTestId("popi-track-guide-mac_runner_security");
+    expect(secGuide).toHaveTextContent("How to Submit & Agent Skill");
+    expect(secGuide).toHaveTextContent("Electron IPC escapes in ditto-app");
+    expect(secGuide).toHaveTextContent("Link GitHub to hotkey on dittobench.ai");
+    expect(secGuide).toHaveTextContent("File private advisory with PoC + CLA v1");
+
+    const secSkillCmd = screen.getByTestId("popi-skill-cmd-mac_runner_security");
+    expect(secSkillCmd).toHaveTextContent(
+      "curl -fsSL https://platform-api.heyditto.ai/api/v1/public/popi/tracks/mac_runner_security/SKILL.md",
+    );
+
+    const agentSkillCmd = screen.getByTestId("popi-skill-cmd-agent");
+    expect(agentSkillCmd).toHaveTextContent(
+      "curl -fsSL https://platform-api.heyditto.ai/api/v1/public/popi/tracks/agent/SKILL.md",
+    );
+
+    const genSkillCmd = screen.getByTestId("popi-skill-cmd-generator");
+    expect(genSkillCmd).toHaveTextContent(
+      "curl -fsSL https://platform-api.heyditto.ai/api/v1/public/popi/tracks/generator/SKILL.md",
+    );
+
+    // Direct GitHub PVR submission link on security track
+    expect(screen.getByRole("link", { name: /Report Privately on GitHub/ })).toHaveAttribute(
+      "href",
+      "https://github.com/ditto-assistant/mac-runner/security/advisories/new",
+    );
+
+    // Copy button writes the exact curl command to clipboard
+    fireEvent.click(
+      screen.getByRole("button", { name: "Copy Mac Runner Security SKILL.md command" }),
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      "curl -fsSL https://platform-api.heyditto.ai/api/v1/public/popi/tracks/mac_runner_security/SKILL.md",
+    );
+  });
 });

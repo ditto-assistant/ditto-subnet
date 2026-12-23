@@ -30,6 +30,41 @@ const popiRejectionCode = z.enum([
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/)
 const slug = z.string().regex(/^[a-z0-9][a-z0-9_-]{1,95}$/)
 const semver = z.string().regex(/^\d+\.\d+\.\d+$/)
+const targetRepo = z
+  .string()
+  .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)
+  .max(200)
+
+export const popiTrackInstructionSchema = z.object({
+  title: z.string().min(1).max(200),
+  summary: z.string().min(1).max(1000),
+  submission_channel: z.string().min(1).max(128),
+  submission_url: z.string().max(512).nullable().optional(),
+  skill_repo_url: z.string().max(512).nullable().optional(),
+  how_to_submit: z.array(z.string().min(1).max(500)).max(20).default([]),
+  focus_areas: z.array(z.string().min(1).max(500)).max(20).default([]),
+  instructions_markdown: z.string().max(16000).default(''),
+})
+
+const popiTrackInstructionPatchSchema = z
+  .object({
+    title: z.string().min(1).max(200),
+    summary: z.string().min(1).max(1000),
+    submission_channel: z.string().min(1).max(128),
+    submission_url: z.string().max(512).nullable(),
+    skill_repo_url: z.string().max(512).nullable(),
+    how_to_submit: z.array(z.string().min(1).max(500)).max(20),
+    focus_areas: z.array(z.string().min(1).max(500)).max(20),
+    instructions_markdown: z.string().max(16000),
+  })
+  .partial()
+  .strict()
+
+export const popiTrackInstructionsMapSchema = z.object({
+  agent: popiTrackInstructionSchema.optional(),
+  generator: popiTrackInstructionSchema.optional(),
+  mac_runner_security: popiTrackInstructionSchema.optional(),
+})
 
 export const popiSettingsValuesSchema = z.object({
   mode: popiMode,
@@ -62,6 +97,8 @@ export const popiSettingsValuesSchema = z.object({
   disable_top5_confirmations: z.boolean(),
   single_pass_generator_gate: z.boolean(),
   agent_stage1_quorum: z.number().int().min(1).max(3),
+  security_target_repos: z.array(targetRepo).min(1).max(32).optional(),
+  track_instructions: popiTrackInstructionsMapSchema.optional(),
 })
 
 export const popiSettingsViewSchema = z.object({
@@ -115,7 +152,28 @@ export const popiStatusResponseSchema = z.object({
   shadow_vs_live_diff: z.array(z.record(z.string(), z.unknown())),
   shadow_l1_distance: z.number(),
   recent_audit: z.array(z.record(z.string(), z.unknown())),
+  security_track_policy: z.record(z.string(), z.unknown()).optional(),
   council_loop: popiCouncilLoopRuntimeSchema.nullable().optional(),
+})
+
+export const popiTracksResponseSchema = z.object({
+  mode: popiMode,
+  as_of: z.string(),
+  taper_curve: popiTaperCurve,
+  taper_tau_days: z.number(),
+  taper_power_p: z.number(),
+  taper_half_life_days: z.number(),
+  burn_fraction: z.number().min(0).max(1).default(0),
+  effective_burn_bps: z.number().int().min(0).max(10000).default(0),
+  tier_credits: z.record(z.string(), z.number()),
+  already_shipped_capabilities_url: z.string(),
+  leaderboard_url: z.string(),
+  receipts_url: z.string(),
+  evaluations_url_template: z.string().optional(),
+  security_policy_url: z.string().optional(),
+  github_link_url: z.string(),
+  tracks: z.array(z.record(z.string(), z.unknown())),
+  tracks_by_id: z.record(z.string(), z.record(z.string(), z.unknown())),
 })
 
 export const popiReceiptPageSchema = z.object({
@@ -146,6 +204,7 @@ export const popiEvaluationRowSchema = z.record(z.string(), z.unknown())
 // --- Compact MCP tool input schemas (keep catalog JSON tight) ---
 
 export const popiStatusInputSchema = z.object({}).strict()
+export const popiTracksInputSchema = z.object({}).strict()
 
 export const listPopiReceiptsInputSchema = z
   .object({
@@ -200,7 +259,23 @@ export const upsertPopiCapabilityInputSchema = z
 export const setPopiSettingsInputSchema = z
   .object({
     expectedVersion: z.number().int().min(0),
-    settings: popiSettingsValuesSchema.partial(),
+    settings: popiSettingsValuesSchema
+      .omit({ track_instructions: true })
+      .extend({
+        track_instructions: z.record(popiTrack, popiTrackInstructionPatchSchema),
+      })
+      .partial(),
+    reason: z.string().min(8),
+    confirmation: z.string().min(1).max(128),
+  })
+  .strict()
+
+export const updatePopiTrackInstructionsInputSchema = z
+  .object({
+    expectedVersion: z.number().int().min(0),
+    track: popiTrack,
+    instruction: popiTrackInstructionPatchSchema,
+    security_target_repos: z.array(targetRepo).min(1).max(32).optional(),
     reason: z.string().min(8),
     confirmation: z.string().min(1).max(128),
   })

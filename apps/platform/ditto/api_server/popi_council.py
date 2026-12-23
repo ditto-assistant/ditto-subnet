@@ -52,6 +52,7 @@ from ditto.api_models.popi import (
     MAC_RUNNER_SECURITY_TARGET_REPO,
     PRIVATE_DISCLOSURE_CHANNEL,
     SLUG_PATTERN,
+    TARGET_REPO_RE,
     PopiCapabilityRow,
     PopiCouncilStatus,
     PopiCouncilVote,
@@ -401,7 +402,7 @@ class CouncilEvaluationResult:
                 else bool(artifact.reproducible_poc_required)
             ),
             target_repo=(
-                MAC_RUNNER_SECURITY_TARGET_REPO
+                (artifact.target_repo or MAC_RUNNER_SECURITY_TARGET_REPO)
                 if artifact.track == "mac_runner_security"
                 else artifact.target_repo
             ),
@@ -597,32 +598,42 @@ def quarantine_submission(
     )
 
 
-MAC_RUNNER_SECURITY_RUBRIC: Final[str] = (
-    "SECURITY & PENTEST RUBRIC (target_repo=ditto-assistant/mac-runner):\n"
-    "Responsible disclosure is MANDATORY: submissions arrive via "
-    "private_advisory_or_encrypted_submission with a reproducible PoC. "
-    "NEVER leak unpatched exploit payloads or 0-day reproduction steps in the "
-    "rationale.\n"
-    "- novelty_score (1-5): Does the submission uncover a previously unknown "
-    "vulnerability or add a genuinely new defense-in-depth control not already "
-    "in the Public Shipped-Capabilities Catalog?\n"
-    "- generalizability_score (1-5): Is the PoC/fix reproducible, root-cause "
-    "accurate, and backed by regression tests?\n"
-    "- product_fit_score (1-5): Does the patch cleanly harden "
-    "ditto-assistant/mac-runner without weakening Tier 2 security invariants?\n"
-    "- impact_tier (only when decision == 'accept'):\n"
-    "  - T1 (1 credit): Verified Low/Medium hardening PR or defense-in-depth "
-    "fix in ditto-assistant/mac-runner (with regression test).\n"
-    "  - T2 (3 credits): Verified High-severity vulnerability + PoC/fix (e.g., "
-    "sidecar auth/CSRF bypass, pf network leak, host-integrity spoofing, race "
-    "bypassing 2-VM cap).\n"
-    "  - T3 (8 credits): Verified Critical Tier 2 bypass / VM isolation escape "
-    "/ operator-reads-renter-memory or renter-escapes-to-host vulnerability + "
-    "reproducible PoC + fix.\n"
+def _security_rubric_for_repo(target_repo: str) -> str:
+    return (
+        f"SECURITY & PENTEST RUBRIC (target_repo={target_repo}):\n"
+        "Responsible disclosure is MANDATORY: submissions arrive via "
+        "private_advisory_or_encrypted_submission with a reproducible PoC. "
+        "NEVER leak unpatched exploit payloads or 0-day reproduction steps in the "
+        "rationale.\n"
+        "- novelty_score (1-5): Does the submission uncover a previously unknown "
+        "vulnerability or add a genuinely new defense-in-depth control not already "
+        "in the Public Shipped-Capabilities Catalog?\n"
+        "- generalizability_score (1-5): Is the PoC/fix reproducible, root-cause "
+        "accurate, and backed by regression tests?\n"
+        f"- product_fit_score (1-5): Does the patch cleanly harden {target_repo} "
+        "without weakening security invariants?\n"
+        "- impact_tier (only when decision == 'accept'):\n"
+        f"  - T1 (1 credit): Verified Low/Medium hardening PR or defense-in-depth "
+        f"fix in {target_repo} (with regression test).\n"
+        "  - T2 (3 credits): Verified High-severity vulnerability + PoC/fix (e.g., "
+        "sidecar auth/CSRF bypass, pf network leak, host-integrity spoofing, race "
+        "bypassing 2-VM cap).\n"
+        "  - T3 (8 credits): Verified Critical Tier 2 bypass / VM isolation escape "
+        "/ operator-reads-renter-memory or renter-escapes-to-host vulnerability + "
+        "reproducible PoC + fix.\n"
+    )
+
+
+MAC_RUNNER_SECURITY_RUBRIC: Final[str] = _security_rubric_for_repo(
+    MAC_RUNNER_SECURITY_TARGET_REPO
 )
 
 
-def validate_submission_disclosure(artifact: SubmissionArtifact) -> None:
+def validate_submission_disclosure(
+    artifact: SubmissionArtifact,
+    *,
+    allowed_target_repos: Sequence[str] | None = None,
+) -> None:
     """Enforce responsible disclosure guard for mac_runner_security submissions."""
     if artifact.track != "mac_runner_security":
         return
@@ -639,13 +650,15 @@ def validate_submission_disclosure(artifact: SubmissionArtifact) -> None:
         raise ValueError(
             "mac_runner_security submissions require reproducible_poc_required=True"
         )
-    if (
-        artifact.target_repo is not None
-        and artifact.target_repo != MAC_RUNNER_SECURITY_TARGET_REPO
-    ):
+    repo = artifact.target_repo or MAC_RUNNER_SECURITY_TARGET_REPO
+    if not TARGET_REPO_RE.match(repo):
         raise ValueError(
-            "mac_runner_security submissions must target "
-            f"{MAC_RUNNER_SECURITY_TARGET_REPO!r}"
+            f"mac_runner_security target_repo {repo!r} must match 'owner/repo'"
+        )
+    if allowed_target_repos is not None and repo not in allowed_target_repos:
+        raise ValueError(
+            f"mac_runner_security target_repo {repo!r} is not in allowed "
+            f"security_target_repos: {list(allowed_target_repos)}"
         )
 
 
@@ -654,13 +667,16 @@ def build_council_prompts(
     *,
     track: PopiTrack,
     capabilities: Sequence[PopiCapabilityRow],
+    target_repo: str | None = None,
 ) -> tuple[str, str]:
     """Build anti-injection system and user prompts for blind council judging."""
     diff_tag = f"UNTRUSTED_CODE_DIFF_{bundle.nonce}"
     decl_tag = f"UNTRUSTED_MINER_DECLARATION_{bundle.nonce}"
 
     if track == "mac_runner_security":
-        rubric_block = MAC_RUNNER_SECURITY_RUBRIC
+        rubric_block = _security_rubric_for_repo(
+            target_repo or MAC_RUNNER_SECURITY_TARGET_REPO
+        )
     else:
         rubric_block = (
             "RUBRIC:\n"
@@ -1374,9 +1390,12 @@ class PopiCouncilEvaluator:
         capabilities: Sequence[PopiCapabilityRow],
         *,
         nonce: str | None = None,
+        allowed_target_repos: Sequence[str] | None = None,
     ) -> CouncilEvaluationResult:
         """Run blind cross-family grading and deterministic consensus."""
-        validate_submission_disclosure(artifact)
+        validate_submission_disclosure(
+            artifact, allowed_target_repos=allowed_target_repos
+        )
         if not artifact.stage1_gate_passed:
             return CouncilEvaluationResult(
                 submission_id=artifact.submission_id,
@@ -1395,7 +1414,10 @@ class PopiCouncilEvaluator:
 
         bundle = quarantine_submission(artifact, config=self.config, nonce=nonce)
         system_prompt, user_prompt = build_council_prompts(
-            bundle, track=artifact.track, capabilities=capabilities
+            bundle,
+            track=artifact.track,
+            capabilities=capabilities,
+            target_repo=artifact.target_repo,
         )
         catalog_by_slug = {c.slug: c for c in capabilities}
         known_slugs = frozenset(catalog_by_slug)
@@ -1635,7 +1657,12 @@ class PopiCouncilEvaluator:
     ) -> tuple[CouncilEvaluationResult, PopiEvaluationRow | None]:
         """Load live capabilities from Postgres, run council, and optionally persist."""
         capabilities = await load_live_capabilities(session)
-        result = await self.evaluate(artifact, capabilities)
+        settings, _ = await popi_lane.load_settings(session)
+        result = await self.evaluate(
+            artifact,
+            capabilities,
+            allowed_target_repos=settings.security_target_repos,
+        )
         if dry_run:
             return result, None
 

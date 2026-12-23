@@ -959,11 +959,13 @@ describe('Backroom MCP tools', () => {
         'authorize_conversation_retry',
         'unban_hotkey',
         'get_popi_status',
+        'get_popi_tracks',
         'list_popi_receipts',
         'list_popi_capabilities',
         'list_popi_evaluations',
         'upsert_popi_capability',
         'set_popi_settings',
+        'update_popi_track_instructions',
         'record_popi_evaluation',
         'retry_popi_evaluation',
         'mint_popi_receipt',
@@ -1253,7 +1255,10 @@ describe('Backroom MCP tools', () => {
     // Adding list_popi_evaluations, retry_popi_evaluation, and optional
     // generator_semver fields brings the catalog to 258,387 bytes; keep ~0.6 KB
     // headroom.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(259_000)
+    // Adding get_popi_tracks, update_popi_track_instructions, and
+    // security_target_repos / track_instructions fields on set_popi_settings
+    // brings the catalog to 261,520 bytes; keep ~1 KB headroom.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(262_500)
     const retiredTools = [
       'get_l2_report_canary',
       'get_l2_report_canary_preflight',
@@ -12459,6 +12464,169 @@ describe('Backroom MCP tools', () => {
         actor: session.email,
         confirmation: `RETRY POPI EVALUATION ${evalId}`,
       })
+    } finally {
+      await writeConn.client.close()
+      await writeConn.server.close()
+    }
+  })
+
+  it('reads PoPI tracks with read scope and gates update_popi_track_instructions on write scope', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
+    const baseSettings = {
+      mode: 'shadow',
+      hybrid_popi_share_bps: 5000,
+      agent_popi_share_bps: 6400,
+      generator_pobi_share_bps: 1600,
+      security_popi_share_bps: 800,
+      gate_slice_share_bps: 1200,
+      agent_target_active_credits: 10,
+      generator_target_active_credits: 4,
+      security_target_active_credits: 4,
+      gate_target_active_submissions: 5,
+      min_burn_bps: 0,
+      taper_curve: 'power_law',
+      taper_tau_days: 30,
+      taper_power_p: 1.5,
+      taper_half_life_days: 45,
+      tier_credits: { T1: 1, T2: 3, T3: 8 },
+      gate_window_days: 14,
+      agent_gate_quality_floor: 0.7,
+      generator_gate_discrimination_floor: 0.15,
+      disable_continual_retests: false,
+      disable_dueling_seasons: false,
+      disable_top5_confirmations: false,
+      single_pass_generator_gate: false,
+      agent_stage1_quorum: 3,
+      security_target_repos: ['ditto-assistant/mac-runner'],
+      track_instructions: {
+        mac_runner_security: {
+          title: 'Mac Runner Security',
+          summary: 'Security pentest track.',
+          submission_channel: 'github_private_vulnerability_reporting',
+          submission_url:
+            'https://github.com/ditto-assistant/mac-runner/security/advisories/new',
+          skill_repo_url: null,
+          how_to_submit: ['Submit via GitHub PVR'],
+          focus_areas: ['Tier 2 VM isolation'],
+          instructions_markdown: '## Security',
+        },
+      },
+    }
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({
+          mode: 'shadow',
+          as_of: '2026-12-23T00:00:00Z',
+          taper_curve: 'power_law',
+          taper_tau_days: 30,
+          taper_power_p: 1.5,
+          taper_half_life_days: 45,
+          burn_fraction: 0.5,
+          effective_burn_bps: 5000,
+          tier_credits: { T1: 1, T2: 3, T3: 8 },
+          already_shipped_capabilities_url: '/api/v1/public/popi/capabilities',
+          leaderboard_url: '/api/v1/public/popi/leaderboard',
+          receipts_url: '/api/v1/public/popi/receipts',
+          github_link_url: 'https://dittobench.ai/reviews',
+          tracks: [
+            { track: 'mac_runner_security', target_repos: ['ditto-assistant/mac-runner'] },
+          ],
+          tracks_by_id: {
+            mac_runner_security: {
+              track: 'mac_runner_security',
+              target_repos: ['ditto-assistant/mac-runner'],
+            },
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          version: 1,
+          settings: baseSettings,
+          confirmation_hint: 'APPLY POPI SHADOW',
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          version: 2,
+          settings: {
+            ...baseSettings,
+            security_target_repos: [
+              'ditto-assistant/mac-runner',
+              'ditto-assistant/ditto-app',
+            ],
+          },
+          updated_by: session.email,
+          confirmation_hint: 'APPLY POPI SHADOW',
+        }),
+      )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const readConn = await connect([BACKROOM_READ_SCOPE])
+    try {
+      const tracks = await readConn.client.callTool({
+        name: 'get_popi_tracks',
+        arguments: {},
+      })
+      expect(tracks.isError).not.toBe(true)
+      expect(readJsonResult(tracks)).toMatchObject({ mode: 'shadow' })
+
+      const refused = await readConn.client.callTool({
+        name: 'update_popi_track_instructions',
+        arguments: {
+          expectedVersion: 1,
+          track: 'mac_runner_security',
+          instruction: { focus_areas: ['Electron IPC isolation'] },
+          security_target_repos: [
+            'ditto-assistant/mac-runner',
+            'ditto-assistant/ditto-app',
+          ],
+          reason: 'Expand security target allowlist to ditto-app',
+          confirmation: 'APPLY POPI SHADOW',
+        },
+      })
+      expect(refused.isError).toBe(true)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(TOOL_SCOPE_REQUIREMENTS.get('update_popi_track_instructions')).toBe(
+        BACKROOM_WRITE_SCOPE,
+      )
+    } finally {
+      await readConn.client.close()
+      await readConn.server.close()
+    }
+
+    const writeConn = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
+    try {
+      const tools = await writeConn.client.listTools()
+      expect(
+        tools.tools.find((tool) => tool.name === 'get_popi_tracks')?.annotations,
+      ).toMatchObject({ readOnlyHint: true, destructiveHint: false })
+      expect(
+        tools.tools.find((tool) => tool.name === 'update_popi_track_instructions')
+          ?.annotations,
+      ).toMatchObject({ readOnlyHint: false, destructiveHint: true })
+
+      const updated = await writeConn.client.callTool({
+        name: 'update_popi_track_instructions',
+        arguments: {
+          expectedVersion: 1,
+          track: 'mac_runner_security',
+          instruction: { focus_areas: ['Electron IPC isolation'] },
+          security_target_repos: [
+            'ditto-assistant/mac-runner',
+            'ditto-assistant/ditto-app',
+          ],
+          reason: 'Expand security target allowlist to ditto-app',
+          confirmation: 'APPLY POPI SHADOW',
+        },
+      })
+      expect(updated.isError).not.toBe(true)
+      expect(readJsonResult(updated)).toMatchObject({
+        version: 2,
+        updated_by: session.email,
+      })
+      expect(fetchMock.mock.calls[2]?.[1]?.headers?.['X-Admin-Actor']).toBe(session.email)
     } finally {
       await writeConn.client.close()
       await writeConn.server.close()

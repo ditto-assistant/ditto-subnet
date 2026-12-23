@@ -8,6 +8,7 @@ attestations alongside public blog post URLs and miner source SHA-256s.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
@@ -16,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 PopiMode = Literal["off", "shadow", "hybrid", "enforce"]
 PopiTrack = Literal["agent", "generator", "mac_runner_security"]
+POPI_TRACKS: tuple[PopiTrack, ...] = ("agent", "generator", "mac_runner_security")
 PopiDisclosureChannel = Literal["public", "private_advisory_or_encrypted_submission"]
 PopiTaperCurve = Literal["power_law", "exponential"]
 PopiImpactTier = Literal["T1", "T2", "T3"]
@@ -38,6 +40,8 @@ BASIS_POINT_SCALE = 10_000
 HEX64_PATTERN = r"^[0-9a-f]{64}$"
 SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]{1,95}$"
 SEMVER_PATTERN = r"^\d+\.\d+\.\d+$"
+TARGET_REPO_PATTERN = r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+TARGET_REPO_RE = re.compile(TARGET_REPO_PATTERN)
 
 DEFAULT_TIER_CREDITS: dict[PopiImpactTier, float] = {
     "T1": 1.0,
@@ -46,9 +50,276 @@ DEFAULT_TIER_CREDITS: dict[PopiImpactTier, float] = {
 }
 
 MAC_RUNNER_SECURITY_TARGET_REPO = "ditto-assistant/mac-runner"
+DEFAULT_SECURITY_TARGET_REPOS: tuple[str, ...] = (MAC_RUNNER_SECURITY_TARGET_REPO,)
 PRIVATE_DISCLOSURE_CHANNEL: PopiDisclosureChannel = (
     "private_advisory_or_encrypted_submission"
 )
+
+
+class PopiTrackInstruction(BaseModel):
+    """Operator-editable per-track competition guide for agents and human miners."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    title: Annotated[str, Field(min_length=1, max_length=200)]
+    summary: Annotated[str, Field(min_length=1, max_length=1000)]
+    submission_channel: Annotated[str, Field(min_length=1, max_length=128)]
+    submission_url: Annotated[str | None, Field(default=None, max_length=512)] = None
+    skill_repo_url: Annotated[str | None, Field(default=None, max_length=512)] = None
+    how_to_submit: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(
+        default_factory=list, max_length=20
+    )
+    focus_areas: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(
+        default_factory=list, max_length=20
+    )
+    instructions_markdown: Annotated[str, Field(default="", max_length=16_000)] = ""
+
+
+DEFAULT_TRACK_INSTRUCTIONS: dict[PopiTrack, PopiTrackInstruction] = {
+    "agent": PopiTrackInstruction(
+        title="Agent PoPI",
+        summary=(
+            "Generalizable HeyDitto agent product improvements (memory, retrieval, "
+            "tool routing, reasoning) that clear Stage-1 DittoBench quality and "
+            "ship to Ditto."
+        ),
+        submission_channel="dittobench_agent_upload",
+        submission_url="https://dittobench.ai/reviews",
+        skill_repo_url=(
+            "https://github.com/ditto-assistant/ditto-subnet/blob/main/"
+            ".agents/skills/mine/SKILL.md"
+        ),
+        how_to_submit=[
+            (
+                "Check already-shipped agent capabilities first via "
+                "GET /api/v1/public/popi/capabilities?track=agent to avoid "
+                "duplicating live HeyDitto features."
+            ),
+            (
+                "Implement a generalizable product-ready improvement on top of the "
+                "SN118 starter kit and validate it locally with DittoBench rehearsal."
+            ),
+            (
+                "Include a concise DECLARATION.md naming the concrete mechanism, "
+                "where it lives in the diff, and why it generalizes to real users."
+            ),
+            (
+                "Package and upload your tarball via the SN118 miner CLI "
+                "(`ditto upload`); Stage-1 qualification gates entry into the blind "
+                "Multi-Model Council."
+            ),
+            (
+                "Track Stage-1 gate results, council votes, and any structured "
+                "rejection code via "
+                "GET /api/v1/public/popi/evaluations/{submission_id}."
+            ),
+        ],
+        focus_areas=[
+            (
+                "Long-horizon episodic memory indexing, temporal reasoning, and "
+                "contradiction resolution"
+            ),
+            (
+                "Multi-tool planning, grounded parameter extraction, and error "
+                "recovery under noisy observations"
+            ),
+            (
+                "Token-efficient context compaction and recall that transfers "
+                "directly to HeyDitto production"
+            ),
+        ],
+        instructions_markdown=(
+            "## Agent PoPI — Proof of Product Improvement\n\n"
+            "Agent PoPI rewards **generalizable agent capabilities** that improve "
+            "real HeyDitto users rather than overfitting to benchmark templates or "
+            "harness boilerplate.\n\n"
+            "### Qualification & Review Pipeline\n"
+            "1. **Stage-1 Researchability Gate:** Your uploaded agent must clear "
+            "the live DittoBench quality floor (`agent_gate_quality_floor`). "
+            "Gate-passing submissions that avoid overfitting also share the rolling "
+            "Researchability Gate engagement slice.\n"
+            "2. **Blind Multi-Model Council:** Independent model families inspect "
+            "your bounded code diff (with comments stripped) and `DECLARATION.md` "
+            "against the Public Shipped-Capabilities Catalog, grading `novelty`, "
+            "`generalizability`, and `product_fit` (1-5).\n"
+            "3. **Receipt Minting & Time-Tapered Royalty:** Accepted improvements "
+            "receive a signed PoPI receipt (`T1`/`T2`/`T3`) backed by a public "
+            "writeup and opaque private-merge attestation SHA, earning lifetime "
+            "tapered royalties from the Agent PoPI bucket.\n\n"
+            "### Common Rejection Codes to Avoid\n"
+            "- `ALREADY_SHIPPED_IN_PRODUCT`: Duplicates an entry in "
+            "`/api/v1/public/popi/capabilities?track=agent`.\n"
+            "- `OVERFIT_OR_BENCH_SPECIFIC`: Relies on hardcoded app/entity tables "
+            "or benchmark-only regex heuristics.\n"
+            "- `HARNESS_ONLY_OPTIMIZATION`: Only tunes harness plumbing without "
+            "transferable product value.\n"
+            "- `NO_MATERIAL_NOVELTY`: Cosmetic refactor or claims unsupported by "
+            "the code diff."
+        ),
+    ),
+    "generator": PopiTrackInstruction(
+        title="Generator PoBI",
+        summary=(
+            "DittoBench benchmark and task-generator improvements that raise "
+            "real-world discrimination, eliminate shortcut regexes, and ship into "
+            "versioned DittoBench packs."
+        ),
+        submission_channel="dittobench_generator_upload",
+        submission_url="https://dittobench.ai/generators",
+        skill_repo_url=(
+            "https://github.com/ditto-assistant/ditto-subnet/blob/main/"
+            ".agents/skills/mine/SKILL.md"
+        ),
+        how_to_submit=[
+            (
+                "Check already-shipped generator capabilities via "
+                "GET /api/v1/public/popi/capabilities?track=generator before "
+                "designing new benchmark task families."
+            ),
+            (
+                "Build a deterministic, reproducible benchmark generator pack that "
+                "separates strong agents from shortcut heuristics without answer "
+                "leakage."
+            ),
+            (
+                "Include a DECLARATION.md documenting the targeted failure mode, "
+                "verifier invariants, and resistance to regex/template gaming."
+            ),
+            (
+                "Submit your generator via the SN118 generator upload workflow "
+                "(`ditto generator upload`) to clear the Stage-1 discrimination "
+                "floor and enter Multi-Model Council review."
+            ),
+            (
+                "Check Stage-1 discrimination metrics and council verdicts at "
+                "GET /api/v1/public/popi/evaluations/{submission_id}."
+            ),
+        ],
+        focus_areas=[
+            (
+                "Un-regexable real-world multi-step reasoning and cross-tool "
+                "state consistency tasks"
+            ),
+            (
+                "Temporal conflict, stale-fact correction, and long-horizon "
+                "memory stress tests"
+            ),
+            (
+                "Deterministic, leakage-free verifiers that increase frontier "
+                "discrimination"
+            ),
+        ],
+        instructions_markdown=(
+            "## Generator PoBI — Proof of Benchmark Improvement\n\n"
+            "Generator PoBI rewards **new, high-discrimination benchmark task "
+            "families and verifiers** that make DittoBench harder to game and "
+            "more predictive of real-world assistant quality.\n\n"
+            "### Qualification & Review Pipeline\n"
+            "1. **Stage-1 Discrimination Gate:** Generator submissions must clear "
+            "the live discrimination floor (`generator_gate_discrimination_floor`) "
+            "and pass determinism/validity checks.\n"
+            "2. **Blind Multi-Model Council:** Independent model families grade "
+            "novelty against `/api/v1/public/popi/capabilities?track=generator`, "
+            "anti-shortcut rigor, and DittoBench product fit.\n"
+            "3. **Versioned Ship & Receipt:** Accepted generators ship into "
+            "DittoBench with a recorded `generator_semver` and mint a tapered "
+            "PoBI receipt (`T1`/`T2`/`T3`)."
+        ),
+    ),
+    "mac_runner_security": PopiTrackInstruction(
+        title="Mac Runner Security",
+        summary=(
+            "Responsible-disclosure vulnerabilities, reproducible PoCs, and "
+            "defense-in-depth hardening PRs for allowlisted Ditto security target "
+            "repositories (starting with ditto-assistant/mac-runner)."
+        ),
+        submission_channel="github_private_vulnerability_reporting",
+        submission_url=(
+            "https://github.com/ditto-assistant/mac-runner/security/advisories/new"
+        ),
+        skill_repo_url=(
+            "https://github.com/ditto-assistant/mac-runner/blob/main/"
+            ".agents/skills/sn118-security-popi/SKILL.md"
+        ),
+        how_to_submit=[
+            (
+                "Link your GitHub account to your SN118 hotkey on "
+                "https://dittobench.ai (Miner sign-in -> GitHub link) so advisories "
+                "and fixes attribute cleanly to your hotkey."
+            ),
+            (
+                "Check already-shipped security fixes first via "
+                "GET /api/v1/public/popi/capabilities?track=mac_runner_security to "
+                "avoid duplicate reports."
+            ),
+            (
+                "Confirm the repository is on the live security_target_repos "
+                "allowlist via GET /api/v1/public/popi/security-policy."
+            ),
+            (
+                "Submit ALL findings privately via GitHub Private Vulnerability "
+                "Reporting (https://github.com/ditto-assistant/mac-runner/"
+                "security/advisories/new) — NEVER open public issues or public "
+                "PRs for unpatched vulnerabilities."
+            ),
+            (
+                "Include your miner_hotkey, miner_coldkey, target_repo, claimed "
+                "tier (T1/T2/T3), root-cause analysis, reproducible PoC, and "
+                "optional private-fork fix PR + CLA v1 acceptance."
+            ),
+        ],
+        focus_areas=[
+            (
+                "Tier 2 Apple Silicon VM isolation, renter-to-host escapes, and "
+                "operator-reads-renter-memory attacks"
+            ),
+            (
+                "Sidecar authentication, CSRF/origin validation, and pf firewall "
+                "/ egress network isolation"
+            ),
+            (
+                "Host-integrity attestation spoofing, Secure Enclave verification, "
+                "and 2-VM cap race conditions"
+            ),
+        ],
+        instructions_markdown=(
+            "## Mac Runner Security & Pentest PoPI\n\n"
+            "Security PoPI rewards **responsible-disclosure vulnerabilities, "
+            "reproducible PoCs, and defense-in-depth hardening fixes** across the "
+            "live `security_target_repos` allowlist (default: "
+            "`ditto-assistant/mac-runner`).\n\n"
+            "### Mandatory Pre-Submission Checklist\n"
+            "1. **Link GitHub to your SN118 Hotkey:** Sign in at "
+            "`https://dittobench.ai` (Miner sign-in) and complete GitHub linking "
+            "before filing your advisory.\n"
+            "2. **Check Prior Art:** Query "
+            "`GET /api/v1/public/popi/capabilities?track=mac_runner_security` "
+            "first so you do not resubmit an already-patched issue.\n"
+            "3. **Private Disclosure ONLY:** Submit ALL findings privately via "
+            "GitHub Private Vulnerability Reporting "
+            "(`https://github.com/ditto-assistant/mac-runner/security/advisories/new` "
+            "or the target repo's `/security/advisories/new` page). Public "
+            "disclosure before a fix merges disqualifies the submission.\n"
+            "4. **Required Advisory Payload:**\n"
+            "   - `miner_hotkey` (SS58) and `miner_coldkey` (SS58)\n"
+            "   - `target_repo` (must be in live `security_target_repos`)\n"
+            "   - Claimed impact tier (`T1` Low/Medium hardening, `T2` High, "
+            "`T3` Critical VM escape / Tier 2 bypass)\n"
+            "   - Clear root-cause analysis and **reproducible PoC**\n"
+            "   - Optional private-fork fix PR with regression test + **CLA v1** "
+            "acceptance\n\n"
+            "### Responsible Disclosure Protection\n"
+            "All technical evaluation rationales and council votes for "
+            "`mac_runner_security` remain redacted on public APIs until "
+            "`fix_merged=true`."
+        ),
+    ),
+}
+
+
+def default_track_instructions() -> dict[PopiTrack, PopiTrackInstruction]:
+    """Return a fresh copy of the default per-track PoPI instructions."""
+    return {track: DEFAULT_TRACK_INSTRUCTIONS[track] for track in POPI_TRACKS}
 
 
 class PopiSecurityRubricTier(BaseModel):
@@ -63,13 +334,16 @@ class PopiSecurityRubricTier(BaseModel):
 
 
 class PopiSecurityTrackPolicy(BaseModel):
-    """Authoritative PoPI policy & responsible disclosure rules for mac-runner."""
+    """Authoritative PoPI policy & responsible disclosure rules for security track."""
 
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     track: Literal["mac_runner_security"] = "mac_runner_security"
     title: str = "Mac Runner Security & Pentest"
     target_repo: str = MAC_RUNNER_SECURITY_TARGET_REPO
+    target_repos: list[str] = Field(
+        default_factory=lambda: [MAC_RUNNER_SECURITY_TARGET_REPO]
+    )
     disclosure_channel: PopiDisclosureChannel = PRIVATE_DISCLOSURE_CHANNEL
     reproducible_poc_required: bool = True
     private_until_fix_merged: bool = True
@@ -81,7 +355,7 @@ class PopiSecurityTrackPolicy(BaseModel):
                 severity="Low / Medium",
                 summary=(
                     "Verified Low/Medium hardening PR or defense-in-depth fix in "
-                    "ditto-assistant/mac-runner (with regression test)."
+                    "an allowlisted security target repo (with regression test)."
                 ),
             ),
             PopiSecurityRubricTier(
@@ -110,9 +384,35 @@ class PopiSecurityTrackPolicy(BaseModel):
 
 MAC_RUNNER_SECURITY_TRACK_POLICY = PopiSecurityTrackPolicy()
 
+
+def build_security_track_policy(
+    settings: PopiSettingsValues,
+) -> PopiSecurityTrackPolicy:
+    """Build a live security track policy reflecting operator-configured repos."""
+    repos = list(settings.security_target_repos) or [MAC_RUNNER_SECURITY_TARGET_REPO]
+    rubric = [
+        tier.model_copy(
+            update={
+                "credits": float(
+                    settings.tier_credits.get(
+                        tier.tier, DEFAULT_TIER_CREDITS[tier.tier]
+                    )
+                )
+            }
+        )
+        for tier in MAC_RUNNER_SECURITY_TRACK_POLICY.tier_rubric
+    ]
+    return PopiSecurityTrackPolicy(
+        target_repo=repos[0],
+        target_repos=repos,
+        tier_rubric=rubric,
+    )
+
+
 _Hex64 = Annotated[str, Field(pattern=HEX64_PATTERN)]
 _Slug = Annotated[str, Field(pattern=SLUG_PATTERN)]
 _Semver = Annotated[str, Field(pattern=SEMVER_PATTERN, max_length=64)]
+_TargetRepo = Annotated[str, Field(pattern=TARGET_REPO_PATTERN, max_length=200)]
 _Bps = Annotated[int, Field(ge=0, le=BASIS_POINT_SCALE)]
 
 
@@ -152,6 +452,43 @@ class PopiSettingsValues(BaseModel):
     disable_top5_confirmations: bool = False
     single_pass_generator_gate: bool = False
     agent_stage1_quorum: Annotated[int, Field(ge=1, le=3)] = 3
+    security_target_repos: list[_TargetRepo] = Field(
+        default_factory=lambda: [MAC_RUNNER_SECURITY_TARGET_REPO],
+        min_length=1,
+        max_length=32,
+    )
+    track_instructions: dict[PopiTrack, PopiTrackInstruction] = Field(
+        default_factory=default_track_instructions
+    )
+
+    @field_validator("security_target_repos")
+    @classmethod
+    def _validate_security_target_repos(cls, value: list[str]) -> list[str]:
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for repo in value:
+            cleaned = repo.strip()
+            if not TARGET_REPO_RE.match(cleaned):
+                raise ValueError(
+                    f"security_target_repos entry {repo!r} must match 'owner/repo'"
+                )
+            if cleaned not in seen:
+                seen.add(cleaned)
+                deduped.append(cleaned)
+        if not deduped:
+            raise ValueError("security_target_repos must contain at least one repo")
+        return deduped
+
+    @field_validator("track_instructions")
+    @classmethod
+    def _validate_track_instructions(
+        cls, value: dict[PopiTrack, PopiTrackInstruction]
+    ) -> dict[PopiTrack, PopiTrackInstruction]:
+        merged = default_track_instructions()
+        for track in POPI_TRACKS:
+            if track in value:
+                merged[track] = value[track]
+        return merged
 
     @field_validator("tier_credits")
     @classmethod
@@ -347,6 +684,10 @@ class PopiReceiptMintRequest(BaseModel):
 
     @model_validator(mode="after")
     def _enforce_security_disclosure(self) -> PopiReceiptMintRequest:
+        if self.target_repo is not None and not TARGET_REPO_RE.match(self.target_repo):
+            raise ValueError(
+                f"target_repo {self.target_repo!r} must match 'owner/repo'"
+            )
         if self.track == "mac_runner_security":
             if (
                 self.disclosure_channel is not None
@@ -357,15 +698,8 @@ class PopiReceiptMintRequest(BaseModel):
                     f"{PRIVATE_DISCLOSURE_CHANNEL!r}"
                 )
             self.disclosure_channel = PRIVATE_DISCLOSURE_CHANNEL
-            if (
-                self.target_repo is not None
-                and self.target_repo != MAC_RUNNER_SECURITY_TARGET_REPO
-            ):
-                raise ValueError(
-                    "mac_runner_security receipts must target "
-                    f"{MAC_RUNNER_SECURITY_TARGET_REPO!r}"
-                )
-            self.target_repo = MAC_RUNNER_SECURITY_TARGET_REPO
+            if self.target_repo is None:
+                self.target_repo = MAC_RUNNER_SECURITY_TARGET_REPO
         return self
 
 
@@ -418,6 +752,10 @@ class PopiEvaluationRecordRequest(BaseModel):
 
     @model_validator(mode="after")
     def _enforce_security_disclosure(self) -> PopiEvaluationRecordRequest:
+        if self.target_repo is not None and not TARGET_REPO_RE.match(self.target_repo):
+            raise ValueError(
+                f"target_repo {self.target_repo!r} must match 'owner/repo'"
+            )
         if self.track == "mac_runner_security":
             if (
                 self.disclosure_channel is not None
@@ -434,15 +772,8 @@ class PopiEvaluationRecordRequest(BaseModel):
                     "reproducible_poc_required=True"
                 )
             self.reproducible_poc_required = True
-            if (
-                self.target_repo is not None
-                and self.target_repo != MAC_RUNNER_SECURITY_TARGET_REPO
-            ):
-                raise ValueError(
-                    "mac_runner_security evaluations must target "
-                    f"{MAC_RUNNER_SECURITY_TARGET_REPO!r}"
-                )
-            self.target_repo = MAC_RUNNER_SECURITY_TARGET_REPO
+            if self.target_repo is None:
+                self.target_repo = MAC_RUNNER_SECURITY_TARGET_REPO
         else:
             if self.reproducible_poc_required is None:
                 self.reproducible_poc_required = False
@@ -635,3 +966,65 @@ class PopiPublicLeaderboardResponse(BaseModel):
     security_track_policy: PopiSecurityTrackPolicy = Field(
         default_factory=lambda: MAC_RUNNER_SECURITY_TRACK_POLICY
     )
+    track_instructions: dict[PopiTrack, PopiTrackInstruction] = Field(
+        default_factory=default_track_instructions
+    )
+
+
+class PopiPublicTrackManifest(BaseModel):
+    """Self-describing per-track competition manifest for agents and human miners."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    track: PopiTrack
+    bucket_key: str
+    title: str
+    summary: str
+    share_bps: _Bps
+    active_load: Annotated[float, Field(ge=0.0)] = 0.0
+    target_credits: Annotated[float, Field(gt=0.0)] = 1.0
+    utilization: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
+    paid_bps: _Bps = 0
+    burned_bps: _Bps = 0
+    active_receipts: Annotated[int, Field(ge=0)] = 0
+    target_repos: list[str] = Field(default_factory=list)
+    tier_credits: dict[PopiImpactTier, float] = Field(
+        default_factory=lambda: dict(DEFAULT_TIER_CREDITS)
+    )
+    disclosure_channel: PopiDisclosureChannel = "public"
+    reproducible_poc_required: bool = False
+    submission_channel: str
+    submission_url: str | None = None
+    skill_url: str
+    skill_repo_url: str | None = None
+    capabilities_url: str
+    receipts_url: str
+    how_to_submit: list[str] = Field(default_factory=list)
+    focus_areas: list[str] = Field(default_factory=list)
+    instructions_markdown: str = ""
+
+
+class PopiPublicTracksResponse(BaseModel):
+    """Agent- and human-friendly discovery manifest across all SN118 PoPI tracks."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    mode: PopiMode
+    as_of: datetime
+    taper_curve: PopiTaperCurve
+    taper_tau_days: float
+    taper_power_p: float
+    taper_half_life_days: float
+    burn_fraction: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
+    effective_burn_bps: _Bps = 0
+    tier_credits: dict[PopiImpactTier, float] = Field(
+        default_factory=lambda: dict(DEFAULT_TIER_CREDITS)
+    )
+    already_shipped_capabilities_url: str = "/api/v1/public/popi/capabilities"
+    leaderboard_url: str = "/api/v1/public/popi/leaderboard"
+    receipts_url: str = "/api/v1/public/popi/receipts"
+    evaluations_url_template: str = "/api/v1/public/popi/evaluations/{submission_id}"
+    security_policy_url: str = "/api/v1/public/popi/security-policy"
+    github_link_url: str = "https://dittobench.ai/reviews"
+    tracks: list[PopiPublicTrackManifest]
+    tracks_by_id: dict[PopiTrack, PopiPublicTrackManifest]
