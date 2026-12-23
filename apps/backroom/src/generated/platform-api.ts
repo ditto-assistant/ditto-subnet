@@ -32299,7 +32299,7 @@ export interface components {
             seeds_per_run: number;
             /**
              * Single Pass Columns
-             * @default 4
+             * @default 3
              */
             single_pass_columns: number;
             /**

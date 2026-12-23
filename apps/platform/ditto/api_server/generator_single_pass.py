@@ -40,8 +40,15 @@ there would let a program crash on seeds it does not like.
 **Modes.** ``single_pass_mode`` is ``off`` (shipped), ``shadow`` (scores are
 recorded on ``single_pass_score`` only) or ``enforce`` (they are also copied
 to ``round_score``, :func:`apply_scores`, including those shadow recorded, so
-no generator is run twice). The lane does not depend on the competition's
-``mode``: ``mode=off`` pauses uploads while the waiting generators are scored.
+no generator is run twice). It is the lane's only switch: the competition's
+``mode`` is not read. Leave that on, since ``mode=off`` also stops dueling
+seasons, and bench v16+ agent runs need a dueling slice.
+
+**Beside dueling.** Slices have their own scorer workers and leases, so a batch
+never holds one up beyond the scorer host's four shared build places
+(``single_pass_columns``). On validators a panel run takes the slot already
+reserved for rounds, one at a time per host, and canonical agent work keeps
+the rest.
 """
 
 from __future__ import annotations

@@ -382,7 +382,8 @@ opens, once it is scored or void.
     With `batchIndex` it returns one batch's evidence: panel, runs, seed once
     closed, scores, the families each generator emitted, and metered cost. The
     scorer ships off (`single_pass_mode`) because it spends inference, and it
-    runs under any `mode`, `off` included. See `docs/popi-migration.md`,
+    does not read `mode`. Do not set `mode=off` for it: that also stops dueling
+    seasons, and with them agent scoring. See `docs/popi-migration.md`,
     Step 4.3.1.
   - `get_generator_scorer` returns what each generator scorer advertised on
     its last work poll (version, min/max cases, grading versions, build

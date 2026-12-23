@@ -181,10 +181,10 @@ export const generatorCompetitionSettingsSchema = z.object({
   prescreen_columns: z.number().int().min(1).max(8).default(4),
   // Single-pass scorer (ships off: inference spend): each never-scored
   // generator's first round_score, from one round-sized panel run, while
-  // popi_settings.single_pass_generator_gate pauses rounds. Independent of
-  // mode. A Platform or revision that predates it reads as off.
+  // popi_settings.single_pass_generator_gate pauses rounds. Its only
+  // switch: mode is not read. A Platform or revision that predates it reads as off.
   single_pass_mode: z.enum(GENERATOR_MODES).default('off'),
-  single_pass_columns: z.number().int().min(1).max(8).default(4),
+  single_pass_columns: z.number().int().min(1).max(8).default(3),
   single_pass_max_attempts: z.number().int().min(1).max(10).default(3),
   // Generator unreleased-copy hold (SN-520 / SN-479): off skips evaluation,
   // shadow records signals only, enforce places an operator review hold (never

@@ -1000,8 +1000,8 @@ async def close_prescreen_if_reported(
         await refill_panel(session, row, settings)
         if len(seated_panel(row)) < full_panel_size(settings):
             # A short panel is on another scale. Another owner may become
-            # runnable before the batch expires.
-            return False
+            # runnable before the batch expires, while it may lease more runs.
+            return await _void_if_runs_exhausted(session, row, settings, now=now)
     seated = seated_panel(row)
     if len(seated) < int(prescreen_score_params(settings)["min_panel"]):
         await void_prescreen(
@@ -1017,14 +1017,9 @@ async def close_prescreen_if_reported(
     )
     # A panel slot stores its agent id as text; compare as UUIDs.
     if not all(UUID(slot["agent_id"]) in reported for slot in seated):
-        if row.kind == KIND_SINGLE_PASS and await _runs_exhausted(
+        return row.kind == KIND_SINGLE_PASS and await _void_if_runs_exhausted(
             session, row, settings, now=now
-        ):
-            await void_prescreen(
-                session, row, "infra: too many panel runs failed", now=now
-            )
-            return True
-        return False
+        )
     await expire_prescreen_tickets(
         session, row, now=now, detail="pre-screen closed: every panel agent reported"
     )
@@ -1035,14 +1030,15 @@ async def close_prescreen_if_reported(
     return True
 
 
-async def _runs_exhausted(
+async def _void_if_runs_exhausted(
     session: AsyncSession,
     row: GeneratorPrescreen,
     settings: GeneratorCompetitionSettings,
     *,
     now: datetime,
 ) -> bool:
-    """No run is live and the batch may lease no more."""
+    """Void a single pass that is not complete, may lease no more runs and has
+    none live: waiting for it to expire would only block the next batch."""
     if await runs_left(session, row, settings) > 0:
         return False
     live = await session.scalar(
@@ -1054,7 +1050,10 @@ async def _runs_exhausted(
             GeneratorPrescreenAttempt.ticket_deadline > now,
         )
     )
-    return not live
+    if live:
+        return False
+    await void_prescreen(session, row, "infra: too many panel runs failed", now=now)
+    return True
 
 
 async def drop_ineligible_prescreen_agents(

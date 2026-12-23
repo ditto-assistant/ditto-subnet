@@ -288,12 +288,19 @@ While `single_pass_generator_gate` is `true`, rounds are paused and no generator
 The council reads `round_score`. The single-pass scorer writes it for each never-scored generator from one panel run (`apps/platform/ditto/api_server/generator_single_pass.py`). It ships off (`single_pass_mode`, a generator competition setting) and spends inference, so turn it on only with explicit approval.
 
 1. Read `get_generator_single_pass` (`{}`). `waiting` is the queue, paid first, then oldest. The only blocker should be `single_pass_mode is off`.
-2. Read `get_generator_competition_settings` and send every effective field back with `set_generator_competition_settings`, changing only `single_pass_mode` to `"shadow"`. Keep `mode` as it is: the scorer also runs under `mode=off`, so uploads can stay paused. The confirmation names the unchanged `mode`, for example `APPLY GENERATOR COMPETITION OFF`.
+2. Read `get_generator_competition_settings` and send every effective field back with `set_generator_competition_settings`, changing only `single_pass_mode` to `"shadow"`. Keep `mode` as it is, normally `enforce`, so the confirmation is `APPLY GENERATOR COMPETITION ENFORCE`. **Do not use `mode=off` to pause uploads:** it also stops dueling seasons, and bench v16+ agent runs lease only with a ready dueling slice, so agent scoring stalls.
 3. A batch opens within a minute. Read `get_generator_single_pass` with its `batchIndex`: panel, runs, scores, live families, `frontier_ceiling`, and metered cost.
 4. When the evidence looks right, repeat step 2 with `"enforce"`. The next tick copies the shadow scores to `round_score` without running anyone again, and the council picks up each generator at or above `generator_gate_discrimination_floor`.
 5. To stop, set `single_pass_mode` to `"off"`. Recorded scores stay. An open batch leases nothing more and is void when it expires, which returns its generators to the queue.
 
 An infrastructure failure never scores a generator: it returns to the queue after `retry_backoff_seconds`, up to `single_pass_max_attempts`. Raise that setting to requeue one shown as `exhausted`.
+
+**Uploads.** While uploads are open, new generators join the queue and are scored too, at about $0.50 each. Paid ones always go first, and unpaid ones go last. A miner who uploads again replaces their waiting generator, so a paid place is lost if the replacement is unpaid.
+
+**Sharing with dueling and agent scoring.** A batch does not starve either:
+
+- Dueling slices have their own workers and leases on the challenge scorer. The scorer host runs four generators at a time across all its work, and a default batch uses at most three (`single_pass_columns`), so it always leaves one place for a slice. At 4 or more a slice can wait for one of the batch's generators to finish. Season batteries take turns with batches, as they did with rounds.
+- On validators, a panel run takes the slot `generator_round_reserved_slots` already holds back for rounds. Each validator runs one at a time, and canonical agent work keeps its other slots. Slots are reserved for as long as the scorer is on or `mode` is not `off`, whether or not a batch is running.
 
 **Scale.** A pass uses a round column's cases, panel and formula, so the 0.15 floor keeps its meaning. Replaying the 589 miner columns of the v19 and v20 rounds (76 rounds, 197 generators) reproduced every pre-frontier column score to within 0.00001, and showed what a cheaper pass would change:
 

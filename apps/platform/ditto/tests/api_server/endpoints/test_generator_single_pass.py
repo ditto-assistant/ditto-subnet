@@ -11,11 +11,13 @@ import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import UUID
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.popi import (
@@ -33,7 +35,9 @@ from ditto.api_server.generator_single_pass import (
     live_families,
 )
 from ditto.db.models import (
+    DuelingSlicePreparation,
     GeneratorPrescreen,
+    GeneratorRound,
     GeneratorSubmission,
     GeneratorSubmissionPayment,
 )
@@ -62,6 +66,16 @@ from ditto.tests.api_server.endpoints.test_generator_rounds import (  # noqa: F4
     _signed_score,
     round_capable_fleet,
 )
+from ditto.tests.api_server.test_dueling_seasons import (
+    _DEFAULT_KEY,
+    _POLL,
+    _WORK,
+    _active,
+    _generator,
+    _open_season,
+    _slice_bytes,
+    _slice_post,
+)
 
 _URL = "/api/v1/admin/generator-competition/single-pass"
 _CASES = 16
@@ -77,8 +91,10 @@ async def _setup(
     gate: bool = True,
     **overrides: Any,
 ) -> list[UUID]:
-    """A panel of three, spare ranked agents, and uploads paused."""
-    _install(app, maker)
+    """A panel of three, and spare ranked agents. ``mode`` is off unless a
+    test sets it: the lane must not depend on it."""
+    chain = _install(app, maker)
+    chain.get_finalized_block_hash = AsyncMock(return_value="0x" + "7c" * 32)
     _patch_lane(monkeypatch)
     settings = {
         "mode": "off",
@@ -455,6 +471,111 @@ async def test_a_short_panel_waits_and_a_run_that_mostly_faulted_reruns(
     )
     row = await _sub(session_maker, ids["a"])
     assert row.round_score is None and row.single_pass_attempts == 1
+
+
+async def test_a_short_panel_with_no_runs_left_is_void_at_once(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every agent used up its runs and nobody can take a seat. No run can
+    finish the batch, so it must not block the next one until it expires."""
+    await _setup(app, client, session_maker, monkeypatch, agents=3)
+    ids = await _generators(session_maker, "a", "b", "c")
+    await _tick(app, session_maker)
+    await _generate(client)
+    for _ in range(3 * MAX_RUNS_PER_AGENT):
+        [batch] = await _batches(session_maker)
+        assert batch.status == "running"
+        job = (await _job(client)).json()
+        failed = await client.post(
+            f"/api/v1/validator/agent/{job['agent_id']}/generator-round-fail",
+            json=_signed_fail(job),
+        )
+        assert failed.status_code == 200, failed.text
+
+    await _tick(app, session_maker)
+    first, second = await _batches(session_maker)
+    assert first.status == "void"
+    assert first.void_reason == "infra: too many panel runs failed"
+    assert [c["submission_id"] for c in second.columns] == [str(ids["c"])]
+    row = await _sub(session_maker, ids["a"])
+    assert row.round_score is None and row.single_pass_attempts == 1
+
+
+async def test_shadow_runs_beside_dueling_slices_with_the_competition_on(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under mode=enforce with rounds paused, slices lease and complete while a
+    batch is generating and while its panel runs, no round opens, and shadow
+    writes no round_score."""
+    await _setup(
+        app,
+        client,
+        session_maker,
+        monkeypatch,
+        mode="enforce",
+        single_pass_mode="shadow",
+        dueling_enabled=True,
+    )
+    _active(monkeypatch, 16)
+    default = await _generator(
+        session_maker,
+        hotkey=_DEFAULT_KEY,
+        owner="public-default",
+        salt="default",
+        public_default=True,
+    )
+    season_id = await _open_season(session_maker, default)
+    ids = await _generators(session_maker, "a", "b")
+    await _tick(app, session_maker)
+
+    async def slice_while(status: str, run_seed: int) -> None:
+        [batch] = await _batches(session_maker)
+        assert batch.status == status
+        async with session_maker() as session, session.begin():
+            session.add(
+                DuelingSlicePreparation(
+                    id=uuid4(),
+                    season_id=season_id,
+                    run_seed=run_seed,
+                    status="pending",
+                    attempts=0,
+                )
+            )
+        poll = {**_POLL, "work_kind": "slice"}
+        leased = await client.get(_WORK, headers=_SCORER, params=poll)
+        work = leased.json()["work"]
+        assert work["kind"] == "slice" and work["run_seed"] == run_seed
+        posted = await client.post(
+            "/api/v1/generator-scorer/dueling-slice",
+            headers=_SCORER,
+            json=_slice_post(work, _slice_bytes(work)),
+        )
+        assert posted.status_code == 200, posted.text
+        assert posted.json()["status"] == "ready"
+
+    await slice_while("generating", 11)
+    case_ids = await _generate(client)
+    await _run_next(client, case_ids)
+    await slice_while("running", 12)
+    for _ in range(2):
+        await _run_next(client, case_ids)
+    await _score(client)
+    await _tick(app, session_maker)
+
+    for name, score in (("a", 0.1), ("b", 0.2)):
+        row = await _sub(session_maker, ids[name])
+        assert row.single_pass_score == pytest.approx(score)
+        assert row.round_score is None and row.round_scored_index is None
+    async with session_maker() as session:
+        assert (
+            await session.scalar(select(func.count()).select_from(GeneratorRound)) == 0
+        )
 
 
 def test_families_come_from_the_emitted_cases() -> None:

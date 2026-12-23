@@ -370,13 +370,17 @@ class GeneratorCompetitionSettings(BaseModel):
     (:mod:`ditto.api_server.generator_single_pass`). ``shadow`` records the
     scores apart; ``enforce`` also writes them, and those shadow recorded, to
     ``round_score``, which the PoPI council gates on. It needs
-    ``validator_rounds_enabled`` but not ``mode``, so the waiting generators
-    can be scored while ``mode=off`` pauses uploads. Spends inference. Ships
-    off, and a revision written before this field existed reads as off."""
-    single_pass_columns: Annotated[int, Field(ge=1, le=8)] = 4
+    ``validator_rounds_enabled`` and does not read ``mode``: this field is its
+    only switch. Do not set ``mode=off`` for it, which also stops dueling
+    seasons and with them agent scoring. Spends inference. Ships off, and a
+    revision written before this field existed reads as off."""
+    single_pass_columns: Annotated[int, Field(ge=1, le=8)] = 3
     """Generators per single-pass batch, one per owner. A panel agent runs a
     whole batch on one lease, so more columns make each run longer and lose
-    more when it fails; the cost per generator is the same."""
+    more when it fails; the cost per generator is the same. The scorer host
+    builds and runs four generators at a time, dueling slices included, so
+    the default leaves one place free: a slice an agent run waits on never
+    queues behind a batch."""
     single_pass_max_attempts: Annotated[int, Field(ge=1, le=10)] = 3
     """Batches that may fail to measure a generator, through no fault of its
     own, before it waits for an operator. Raising it returns those generators

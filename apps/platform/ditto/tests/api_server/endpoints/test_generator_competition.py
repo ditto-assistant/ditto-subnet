@@ -115,7 +115,7 @@ def _settings(**overrides: Any) -> dict[str, Any]:
         "prescreen_panel_size": 3,
         "prescreen_columns": 4,
         "single_pass_mode": "off",
-        "single_pass_columns": 4,
+        "single_pass_columns": 3,
         "single_pass_max_attempts": 3,
         "unreleased_copy_mode": "off",
         "unreleased_copy_threshold": 40.0,
