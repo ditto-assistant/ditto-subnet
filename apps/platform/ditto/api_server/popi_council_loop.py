@@ -383,6 +383,10 @@ class PopiCouncilLoop:
             except TimeoutError:
                 continue
 
+    def clear_backoff(self, track: str, submission_id: str, source_sha256: str) -> None:
+        """Clear any in-memory failure backoff so a retried evaluation runs promptly."""
+        self._backoff.pop((track, submission_id, source_sha256), None)
+
     def _prune_backoff(self, now_mono: float) -> None:
         expired = [k for k, until in self._backoff.items() if until <= now_mono]
         for k in expired:
@@ -605,6 +609,7 @@ class PopiCouncilLoop:
             PopiEvaluation.track == "agent",
             PopiEvaluation.submission_id == cast(Agent.agent_id, Text),
             PopiEvaluation.source_sha256 == Agent.sha256,
+            PopiEvaluation.superseded_at.is_(None),
         )
 
         rows = (
@@ -659,6 +664,7 @@ class PopiCouncilLoop:
             PopiEvaluation.submission_id
             == cast(GeneratorSubmission.submission_id, Text),
             PopiEvaluation.source_sha256 == GeneratorSubmission.source_sha256,
+            PopiEvaluation.superseded_at.is_(None),
         )
 
         rows = (
@@ -840,6 +846,7 @@ class PopiCouncilLoop:
                     PopiEvaluation.track == cand.track,
                     PopiEvaluation.submission_id == cand.submission_id,
                     PopiEvaluation.source_sha256 == cand.source_sha256,
+                    PopiEvaluation.superseded_at.is_(None),
                 )
                 .limit(1)
             )

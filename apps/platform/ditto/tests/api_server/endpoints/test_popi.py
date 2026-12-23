@@ -930,3 +930,306 @@ async def test_baseline_capabilities_seeded_by_migration(
         by_track[item["track"]] = by_track.get(item["track"], 0) + 1
         assert item["created_by"] == "seed:popi-baseline"
     assert by_track == {"agent": 14, "generator": 1, "mac_runner_security": 1}
+
+
+@pytest.mark.asyncio
+async def test_popi_evaluation_retry_supersedes_preserves_audit_and_is_idempotent(
+    popi_client: AsyncClient,
+) -> None:
+    client = popi_client
+
+    # Record a stale single-vote needs_human_review evaluation
+    created = await client.post(
+        "/api/v1/admin/popi/evaluations",
+        headers=ADMIN_HEADERS,
+        json={
+            "track": "agent",
+            "submission_id": "sub-stale-timeout",
+            "miner_coldkey": "ck_stale",
+            "miner_hotkey": "hk_stale",
+            "source_sha256": SHA_A,
+            "stage1_gate_passed": True,
+            "stage1_score": 0.84,
+            "council_votes": [_make_vote("openai", "accept", "T2").model_dump()],
+            "override_status": "needs_human_review",
+            "public_rationale": "Council error: gemini timed out",
+            "actor": "platform:popi-council-loop",
+        },
+    )
+    assert created.status_code == 201
+    ev_id = created.json()["evaluation_id"]
+    assert created.json()["superseded_at"] is None
+
+    # Status reflects pending_human_review and gate_slice eligibility before retry
+    status_before = (
+        await client.get("/api/v1/admin/popi/status", headers=ADMIN_HEADERS)
+    ).json()
+    assert status_before["pending_human_review_count"] == 1
+    assert status_before["gate_slice_active_submissions"] == 1
+
+    # Validation guards: bad confirm -> 400, missing ID -> 404, short reason -> 422
+    bad_confirm = await client.post(
+        f"/api/v1/admin/popi/evaluations/{ev_id}/retry",
+        headers=ADMIN_HEADERS,
+        json={
+            "reason": "Requeue stale Gemini timeout evaluation",
+            "actor": "peyton@heyditto.ai",
+            "confirmation": "WRONG PHRASE",
+        },
+    )
+    assert bad_confirm.status_code == 400
+
+    missing_id = uuid4()
+    not_found = await client.post(
+        f"/api/v1/admin/popi/evaluations/{missing_id}/retry",
+        headers=ADMIN_HEADERS,
+        json={
+            "reason": "Requeue missing evaluation row",
+            "actor": "peyton@heyditto.ai",
+            "confirmation": f"RETRY POPI EVALUATION {missing_id}",
+        },
+    )
+    assert not_found.status_code == 404
+
+    short_reason = await client.post(
+        f"/api/v1/admin/popi/evaluations/{ev_id}/retry",
+        headers=ADMIN_HEADERS,
+        json={
+            "reason": "short",
+            "actor": "peyton@heyditto.ai",
+            "confirmation": f"RETRY POPI EVALUATION {ev_id}",
+        },
+    )
+    assert short_reason.status_code == 422
+
+    # Valid retry supersedes the row and preserves audit metadata
+    retried = await client.post(
+        f"/api/v1/admin/popi/evaluations/{ev_id}/retry",
+        headers=ADMIN_HEADERS,
+        json={
+            "reason": "Pre-#3913 Gemini timeout left single-vote needs_human_review",
+            "actor": "peyton@heyditto.ai",
+            "confirmation": f"RETRY POPI EVALUATION {ev_id}",
+        },
+    )
+    assert retried.status_code == 200
+    retried_body = retried.json()
+    assert retried_body["evaluation_id"] == ev_id
+    assert retried_body["superseded_at"] is not None
+    assert retried_body["superseded_by"] == "peyton@heyditto.ai"
+    assert (
+        retried_body["superseded_reason"]
+        == "Pre-#3913 Gemini timeout left single-vote needs_human_review"
+    )
+
+    # Idempotent repeat call returns the exact same superseding metadata
+    retried_again = await client.post(
+        f"/api/v1/admin/popi/evaluations/{ev_id}/retry",
+        headers=ADMIN_HEADERS,
+        json={
+            "reason": "Duplicate retry attempt should stay idempotent",
+            "actor": "other@heyditto.ai",
+            "confirmation": f"RETRY POPI EVALUATION {ev_id}",
+        },
+    )
+    assert retried_again.status_code == 200
+    assert retried_again.json()["superseded_at"] == retried_body["superseded_at"]
+    assert retried_again.json()["superseded_by"] == "peyton@heyditto.ai"
+    assert (
+        retried_again.json()["superseded_reason"] == retried_body["superseded_reason"]
+    )
+
+    # Admin list excludes superseded by default; include_superseded=true shows them
+    active_list = (
+        await client.get(
+            "/api/v1/admin/popi/evaluations",
+            headers=ADMIN_HEADERS,
+            params={"submission_id": "sub-stale-timeout"},
+        )
+    ).json()
+    assert active_list["count"] == 0
+
+    all_list = (
+        await client.get(
+            "/api/v1/admin/popi/evaluations",
+            headers=ADMIN_HEADERS,
+            params={
+                "submission_id": "sub-stale-timeout",
+                "include_superseded": "true",
+            },
+        )
+    ).json()
+    assert all_list["count"] == 1
+    assert all_list["items"][0]["superseded_by"] == "peyton@heyditto.ai"
+
+    # Public endpoint and status counts ignore superseded rows
+    pub_evals = (
+        await client.get("/api/v1/public/popi/evaluations/sub-stale-timeout")
+    ).json()
+    assert pub_evals["count"] == 0
+
+    status_after = (
+        await client.get("/api/v1/admin/popi/status", headers=ADMIN_HEADERS)
+    ).json()
+    assert status_after["pending_human_review_count"] == 0
+    assert status_after["gate_slice_active_submissions"] == 0
+
+
+@pytest.mark.asyncio
+async def test_popi_generator_semver_receipts_and_capabilities(
+    popi_client: AsyncClient,
+) -> None:
+    client = popi_client
+
+    # Invalid semver formats are rejected on both capabilities and receipts
+    for bad_ver in ("v20.1.0", "20.1", "20.1.0-alpha", "not-a-version"):
+        bad_cap = await client.post(
+            "/api/v1/admin/popi/capabilities",
+            headers=ADMIN_HEADERS,
+            json={
+                "slug": "gen-bad-semver",
+                "title": "Bad Semver",
+                "summary": "Should fail validation.",
+                "blog_post_url": "https://heyditto.ai/blog/gen-bad-semver",
+                "track": "generator",
+                "generator_semver": bad_ver,
+                "actor": "peyton@heyditto.ai",
+            },
+        )
+        assert bad_cap.status_code == 422, bad_ver
+
+        bad_rcpt = await client.post(
+            "/api/v1/admin/popi/receipts",
+            headers=ADMIN_HEADERS,
+            json={
+                "track": "generator",
+                "miner_coldkey": "ck_gen",
+                "miner_hotkey": "hk_gen",
+                "submission_id": "sub-gen-bad",
+                "source_sha256": SHA_A,
+                "feature_slug": "gen-bad-semver",
+                "feature_title": "Bad Semver Receipt",
+                "feature_summary": "Should fail validation.",
+                "impact_tier": "T2",
+                "blog_post_url": "https://heyditto.ai/blog/gen-bad-semver",
+                "private_merge_attestation_sha": ATT_A,
+                "council_verdict": {
+                    "consensus": "unanimous_accept",
+                    "votes": [
+                        _make_vote("gemini", "accept", "T2").model_dump(),
+                        _make_vote("openai", "accept", "T2").model_dump(),
+                    ],
+                },
+                "generator_semver": bad_ver,
+                "actor": "peyton@heyditto.ai",
+                "confirmation": "MINT POPI RECEIPT gen-bad-semver",
+            },
+        )
+        assert bad_rcpt.status_code == 422, bad_ver
+
+    # Mint a Generator PoBI MINOR receipt with generator_semver="20.1.0"
+    mint_gen = await client.post(
+        "/api/v1/admin/popi/receipts",
+        headers=ADMIN_HEADERS,
+        json={
+            "track": "generator",
+            "miner_coldkey": "ck_gen",
+            "miner_hotkey": "hk_gen",
+            "submission_id": "sub-gen-2010",
+            "source_sha256": SHA_A,
+            "feature_slug": "calendar-conflict-simulator",
+            "feature_title": "Calendar Conflict Failure-Mode Simulator",
+            "feature_summary": "Adds timezone & recurrence conflict generator family.",
+            "impact_tier": "T2",
+            "blog_post_url": "https://heyditto.ai/blog/dittobench-20-1-0",
+            "private_merge_attestation_sha": ATT_A,
+            "council_verdict": {
+                "consensus": "unanimous_accept",
+                "votes": [
+                    _make_vote("gemini", "accept", "T2").model_dump(),
+                    _make_vote("openai", "accept", "T2").model_dump(),
+                ],
+            },
+            "generator_semver": "20.1.0",
+            "actor": "peyton@heyditto.ai",
+            "confirmation": "MINT POPI RECEIPT calendar-conflict-simulator",
+        },
+    )
+    assert mint_gen.status_code == 201
+    assert mint_gen.json()["generator_semver"] == "20.1.0"
+
+    # Public receipts and auto-upserted capabilities both carry generator_semver
+    pub_rcpts = (
+        await client.get("/api/v1/public/popi/receipts", params={"track": "generator"})
+    ).json()
+    assert pub_rcpts["items"][0]["generator_semver"] == "20.1.0"
+
+    pub_caps = (
+        await client.get(
+            "/api/v1/public/popi/capabilities", params={"track": "generator"}
+        )
+    ).json()
+    by_slug = {c["slug"]: c for c in pub_caps["items"]}
+    assert by_slug["calendar-conflict-simulator"]["generator_semver"] == "20.1.0"
+
+    # Re-upserting without generator_semver preserves it; setting a new one updates it
+    kept = await client.post(
+        "/api/v1/admin/popi/capabilities",
+        headers=ADMIN_HEADERS,
+        json={
+            "slug": "calendar-conflict-simulator",
+            "title": "Calendar Conflict Failure-Mode Simulator (Updated)",
+            "summary": "Updated summary.",
+            "blog_post_url": "https://heyditto.ai/blog/dittobench-20-1-0",
+            "track": "generator",
+            "actor": "peyton@heyditto.ai",
+        },
+    )
+    assert kept.status_code == 201
+    assert kept.json()["generator_semver"] == "20.1.0"
+
+    bumped = await client.post(
+        "/api/v1/admin/popi/capabilities",
+        headers=ADMIN_HEADERS,
+        json={
+            "slug": "calendar-conflict-simulator",
+            "title": "Calendar Conflict Failure-Mode Simulator v21",
+            "summary": "Promoted into major release.",
+            "blog_post_url": "https://heyditto.ai/blog/dittobench-21-0-0",
+            "track": "generator",
+            "generator_semver": "21.0.0",
+            "actor": "peyton@heyditto.ai",
+        },
+    )
+    assert bumped.status_code == 201
+    assert bumped.json()["generator_semver"] == "21.0.0"
+
+    # Backward-compatible: minting without generator_semver leaves it None
+    mint_agent = await client.post(
+        "/api/v1/admin/popi/receipts",
+        headers=ADMIN_HEADERS,
+        json={
+            "track": "agent",
+            "miner_coldkey": "ck_agent",
+            "miner_hotkey": "hk_agent",
+            "submission_id": "sub-agent-nosemver",
+            "source_sha256": SHA_B,
+            "feature_slug": "agent-no-semver",
+            "feature_title": "Agent Improvement",
+            "feature_summary": "No generator_semver needed for agent track.",
+            "impact_tier": "T1",
+            "blog_post_url": "https://heyditto.ai/blog/agent-no-semver",
+            "private_merge_attestation_sha": ATT_B,
+            "council_verdict": {
+                "consensus": "unanimous_accept",
+                "votes": [
+                    _make_vote("gemini", "accept", "T1").model_dump(),
+                    _make_vote("openai", "accept", "T1").model_dump(),
+                ],
+            },
+            "actor": "peyton@heyditto.ai",
+            "confirmation": "MINT POPI RECEIPT agent-no-semver",
+        },
+    )
+    assert mint_agent.status_code == 201
+    assert mint_agent.json()["generator_semver"] is None

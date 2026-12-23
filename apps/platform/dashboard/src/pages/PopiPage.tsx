@@ -544,6 +544,16 @@ export function PopiPage(): JSX.Element {
                                             <span class="popi-badge status-neutral">
                                               {TRACK_LABELS[receipt.track] ?? receipt.track}
                                             </span>
+                                            <Show when={receipt.generator_semver}>
+                                              {(semver) => (
+                                                <span
+                                                  class="popi-badge semver"
+                                                  data-testid="popi-generator-semver"
+                                                >
+                                                  v{semver()}
+                                                </span>
+                                              )}
+                                            </Show>
                                             <strong>{receipt.feature_title}</strong>
                                             <code class="popi-mono">{receipt.feature_slug}</code>
                                           </div>
@@ -745,9 +755,21 @@ export function PopiPage(): JSX.Element {
                         <strong>{cap.title}</strong>
                         <span class="popi-subtext popi-mono">{cap.slug}</span>
                       </div>
-                      <span class="popi-badge status-neutral">
-                        {TRACK_LABELS[cap.track] ?? cap.track}
-                      </span>
+                      <div class="popi-cap-badges">
+                        <Show when={cap.generator_semver}>
+                          {(semver) => (
+                            <span
+                              class="popi-badge semver"
+                              data-testid="popi-capability-semver"
+                            >
+                              v{semver()}
+                            </span>
+                          )}
+                        </Show>
+                        <span class="popi-badge status-neutral">
+                          {TRACK_LABELS[cap.track] ?? cap.track}
+                        </span>
+                      </div>
                     </div>
                     <p class="popi-cap-summary">{cap.summary}</p>
                     <div class="popi-cap-foot">

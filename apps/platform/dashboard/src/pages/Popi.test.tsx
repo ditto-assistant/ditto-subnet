@@ -540,4 +540,64 @@ describe("PopiPage", () => {
     expect(tracksOverview).not.toHaveTextContent("withheld until patched");
     expect(tracksOverview).toHaveTextContent("public disclosure channel configured above");
   });
+
+  it("renders generator_semver badges on generator receipts and capabilities when present", async () => {
+    vi.mocked(getJSON).mockImplementation(async (path: string) => {
+      if (path.startsWith("/public/popi/leaderboard")) {
+        return {
+          ...SAMPLE_BOARD,
+          entries: [
+            {
+              ...SAMPLE_BOARD.entries[0]!,
+              active_generator_receipts: 1,
+            },
+          ],
+        };
+      }
+      if (path.startsWith("/public/popi/receipts")) {
+        return {
+          ...SAMPLE_RECEIPTS,
+          items: [
+            SAMPLE_RECEIPTS.items[0]!,
+            {
+              ...SAMPLE_RECEIPTS.items[0]!,
+              receipt_id: "44444444-4444-4444-4444-444444444444",
+              track: "generator" as const,
+              feature_slug: "multi-hop-calendar-pack",
+              feature_title: "Multi-Hop Calendar Challenge Pack",
+              impact_tier: "T2" as const,
+              generator_semver: "20.1.0",
+            },
+          ],
+          count: 2,
+        };
+      }
+      if (path.startsWith("/public/popi/capabilities")) {
+        return {
+          ...SAMPLE_CAPABILITIES,
+          items: [
+            SAMPLE_CAPABILITIES.items[0]!,
+            {
+              ...SAMPLE_CAPABILITIES.items[1]!,
+              generator_semver: "20.1.0",
+            },
+          ],
+        };
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    });
+
+    render(() => <PopiPage />);
+
+    // Capability card shows v20.1.0 badge only for the capability with generator_semver
+    const capBadges = await screen.findAllByTestId("popi-capability-semver");
+    expect(capBadges).toHaveLength(1);
+    expect(capBadges[0]).toHaveTextContent("v20.1.0");
+
+    // Expanded miner receipts show v20.1.0 badge only for the receipt with generator_semver
+    fireEvent.click(await screen.findByRole("button", { name: "Receipts (2)" }));
+    const receiptBadges = await screen.findAllByTestId("popi-generator-semver");
+    expect(receiptBadges).toHaveLength(1);
+    expect(receiptBadges[0]).toHaveTextContent("v20.1.0");
+  });
 });

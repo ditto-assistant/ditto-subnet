@@ -961,9 +961,11 @@ describe('Backroom MCP tools', () => {
         'get_popi_status',
         'list_popi_receipts',
         'list_popi_capabilities',
+        'list_popi_evaluations',
         'upsert_popi_capability',
         'set_popi_settings',
         'record_popi_evaluation',
+        'retry_popi_evaluation',
         'mint_popi_receipt',
         'get_mac_compute_status',
         'get_mac_compute_settings',
@@ -1247,9 +1249,11 @@ describe('Backroom MCP tools', () => {
     // The Mac Compute IM v2 settings read (get_mac_compute_settings), the
     // transform-audit telemetry read (#453, get_transform_audit), and the three
     // read-only quorum-integrity / outlier / transcript-mirror tools (#446;
-    // one-line summaries, detail in tool help) bring the catalog to ~256 KB;
-    // keep ~0.5-1 KB headroom.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(257_000)
+    // one-line summaries, detail in tool help) bring the catalog to ~256 KB.
+    // Adding list_popi_evaluations, retry_popi_evaluation, and optional
+    // generator_semver fields brings the catalog to 258,387 bytes; keep ~0.6 KB
+    // headroom.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(259_000)
     const retiredTools = [
       'get_l2_report_canary',
       'get_l2_report_canary_preflight',
@@ -12370,6 +12374,94 @@ describe('Backroom MCP tools', () => {
     } finally {
       await client.close()
       await server.close()
+    }
+  })
+
+  it('lists PoPI evaluations with read scope and gates retry_popi_evaluation on write scope', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
+    const evalId = '11111111-2222-4333-8444-555555555555'
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({
+          items: [{ evaluation_id: evalId, council_status: 'needs_human_review' }],
+          count: 1,
+          limit: 50,
+          offset: 0,
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          evaluation_id: evalId,
+          council_status: 'needs_human_review',
+          superseded_at: '2026-12-23T00:00:00Z',
+          superseded_by: session.email,
+          superseded_reason: 'Pre-#3913 Gemini timeout left single-vote row',
+        }),
+      )
+    vi.stubGlobal('fetch', fetchMock)
+
+    // Read-only grant can call list_popi_evaluations but cannot call retry_popi_evaluation
+    const readConn = await connect([BACKROOM_READ_SCOPE])
+    try {
+      const listed = await readConn.client.callTool({
+        name: 'list_popi_evaluations',
+        arguments: { track: 'agent', councilStatus: 'needs_human_review' },
+      })
+      expect(listed.isError).not.toBe(true)
+      expect(readJsonResult(listed)).toMatchObject({ count: 1 })
+      expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
+        '/api/v1/admin/popi/evaluations?limit=50&offset=0&include_superseded=false&track=agent&council_status=needs_human_review',
+      )
+
+      const refused = await readConn.client.callTool({
+        name: 'retry_popi_evaluation',
+        arguments: {
+          evaluationId: evalId,
+          reason: 'Pre-#3913 Gemini timeout left single-vote row',
+          confirmation: `RETRY POPI EVALUATION ${evalId}`,
+        },
+      })
+      expect(refused.isError).toBe(true)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(TOOL_SCOPE_REQUIREMENTS.get('retry_popi_evaluation')).toBe(BACKROOM_WRITE_SCOPE)
+    } finally {
+      await readConn.client.close()
+      await readConn.server.close()
+    }
+
+    // Write grant executes retry_popi_evaluation with signed-in operator actor
+    const writeConn = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
+    try {
+      const tools = await writeConn.client.listTools()
+      expect(
+        tools.tools.find((tool) => tool.name === 'list_popi_evaluations')?.annotations,
+      ).toMatchObject({ readOnlyHint: true, destructiveHint: false })
+      expect(
+        tools.tools.find((tool) => tool.name === 'retry_popi_evaluation')?.annotations,
+      ).toMatchObject({ readOnlyHint: false, destructiveHint: true })
+
+      const retried = await writeConn.client.callTool({
+        name: 'retry_popi_evaluation',
+        arguments: {
+          evaluationId: evalId,
+          reason: 'Pre-#3913 Gemini timeout left single-vote row',
+          confirmation: `RETRY POPI EVALUATION ${evalId}`,
+        },
+      })
+      expect(retried.isError).not.toBe(true)
+      expect(readJsonResult(retried)).toMatchObject({
+        evaluation_id: evalId,
+        superseded_by: session.email,
+      })
+      expect(fetchMock.mock.calls[1]?.[1]?.headers?.['X-Admin-Actor']).toBe(session.email)
+      expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toMatchObject({
+        actor: session.email,
+        confirmation: `RETRY POPI EVALUATION ${evalId}`,
+      })
+    } finally {
+      await writeConn.client.close()
+      await writeConn.server.close()
     }
   })
 

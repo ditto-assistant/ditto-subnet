@@ -880,3 +880,110 @@ async def test_loop_rechecks_mode_before_persisting_in_flight_evaluation(
         assert (
             await session.scalar(select(func.count()).select_from(PopiEvaluation)) == 0
         )
+
+
+async def test_retry_endpoint_supersedes_stale_eval_clears_backoff_and_requeues_loop(
+    app: FastAPI,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Retrying a stale single-vote needs_human_review row preserves it and requeues."""
+
+    async def _session() -> AsyncIterator[AsyncSession]:
+        async with session_maker() as session:
+            yield session
+
+    app.state.config = replace(app.state.config, admin_api_token=ADMIN_TOKEN)
+    app.dependency_overrides[get_session] = _session
+
+    await _set_popi_mode(session_maker, mode="shadow", expected_version=0)
+    async with session_maker() as session:
+        bench_v = await active_bench_version(session)
+
+    tar_bytes, sha = _make_tar_gz({"src/agent.py": "def run(): return 'v1'\n"})
+    agent_id = await _seed_scored_agent(
+        session_maker, sha256=sha, composites=(0.82, 0.85, 0.88), bench_version=bench_v
+    )
+    storage = FakeStorage({f"{agent_id}/agent.tar.gz": tar_bytes})
+
+    # Tick 1: Gemini times out, OpenAI accepts -> single-vote needs_human_review
+    flaky_client = FakeCouncilClient(
+        {
+            "gemini": CouncilModelError("HTTP timeout after 60s"),
+            "openai": _vote_json(decision="accept", impact_tier="T2"),
+        }
+    )
+    loop = PopiCouncilLoop(
+        session_maker=session_maker,
+        storage=storage,
+        council_config=CouncilConfig(api_key="test-key", actor=COUNCIL_LOOP_ACTOR),
+        client=flaky_client,
+        now_fn=lambda: NOW,
+        starter_kit_loader=lambda: {},
+    )
+    app.state.popi_council_loop = loop
+
+    c1 = await loop.tick()
+    assert c1["evaluated"] == 1
+    assert c1["needs_human_review"] == 1
+
+    # Tick 2: already evaluated, so loop sees zero candidates
+    c2 = await loop.tick()
+    assert c2["candidates"] == 0
+
+    async with session_maker() as session:
+        stale_row = await session.scalar(
+            select(PopiEvaluation).where(PopiEvaluation.submission_id == str(agent_id))
+        )
+    assert stale_row is not None
+    assert stale_row.council_status == "needs_human_review"
+    assert len(stale_row.council_votes_json) == 1
+
+    # Seed an artificial backoff entry to prove retry clears it too
+    loop._backoff[("agent", str(agent_id), sha)] = 1e18
+    assert loop.runtime().backoff_count == 1
+
+    # Operator retries via Admin API endpoint
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        retry_resp = await client.post(
+            f"/api/v1/admin/popi/evaluations/{stale_row.evaluation_id}/retry",
+            headers=ADMIN_HEADERS,
+            json={
+                "reason": "Requeue single-vote Gemini timeout after #3913",
+                "actor": "peyton@heyditto.ai",
+                "confirmation": f"RETRY POPI EVALUATION {stale_row.evaluation_id}",
+            },
+        )
+    assert retry_resp.status_code == 200, retry_resp.text
+    assert retry_resp.json()["superseded_by"] == "peyton@heyditto.ai"
+    assert loop.runtime().backoff_count == 0
+
+    # Tick 3: healthy judges pick up the submission and persist a fresh accept
+    loop._client = FakeCouncilClient(
+        {
+            "gemini": _vote_json(decision="accept", impact_tier="T2"),
+            "openai": _vote_json(decision="accept", impact_tier="T2"),
+        }
+    )
+    c3 = await loop.tick()
+    assert c3["candidates"] == 1
+    assert c3["evaluated"] == 1
+    assert c3["accepted"] == 1
+
+    # Both rows exist in DB: historical superseded row + fresh active accepted row
+    async with session_maker() as session:
+        rows = (
+            await session.scalars(
+                select(PopiEvaluation)
+                .where(PopiEvaluation.submission_id == str(agent_id))
+                .order_by(PopiEvaluation.evaluated_at.asc())
+            )
+        ).all()
+    assert len(rows) == 2
+    superseded_rows = [r for r in rows if r.superseded_at is not None]
+    active_rows = [r for r in rows if r.superseded_at is None]
+    assert len(superseded_rows) == 1
+    assert superseded_rows[0].evaluation_id == stale_row.evaluation_id
+    assert len(active_rows) == 1
+    assert active_rows[0].council_status == "accepted"
+    assert len(active_rows[0].council_votes_json) == 2

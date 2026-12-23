@@ -109,6 +109,7 @@ export interface PopiReceiptRow {
   revocation_reason: string | null;
   disclosure_channel?: PopiDisclosureChannel | null;
   target_repo?: string | null;
+  generator_semver?: string | null;
   minted_by: string;
   created_at: string;
 }
@@ -126,6 +127,7 @@ export interface PopiCapabilityRow {
   summary: string;
   blog_post_url: string;
   track: PopiTrack;
+  generator_semver?: string | null;
   shipped_at: string;
   created_by: string;
   created_at: string;
@@ -162,6 +164,9 @@ export interface PopiEvaluationRow {
   redacted_for_responsible_disclosure?: boolean;
   recorded_by: string;
   evaluated_at: string;
+  superseded_at?: string | null;
+  superseded_by?: string | null;
+  superseded_reason?: string | null;
 }
 
 export interface PopiEvaluationPage {

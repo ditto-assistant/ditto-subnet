@@ -37,6 +37,7 @@ from ditto.api_models.popi import (
     PopiCouncilStatus,
     PopiCouncilVote,
     PopiEvaluationRecordRequest,
+    PopiEvaluationRetryRequest,
     PopiEvaluationRow,
     PopiImpactTier,
     PopiMinerWeightRow,
@@ -240,6 +241,8 @@ def compute_popi_weights(
     # Deduplicate gate-eligible evaluations per (track, submission_id) in rolling window
     seen_gate_subs: set[tuple[str, str]] = set()
     for ev in gate_evaluations:
+        if ev.superseded_at is not None:
+            continue
         if not ev.gate_slice_eligible or not ev.stage1_gate_passed:
             continue
         if ev.rejection_code in (
@@ -567,6 +570,7 @@ def receipt_to_row(
         revocation_reason=receipt.revocation_reason,
         disclosure_channel=receipt.disclosure_channel,  # type: ignore[arg-type]
         target_repo=receipt.target_repo,
+        generator_semver=receipt.generator_semver,
         minted_by=receipt.minted_by,
         created_at=receipt.created_at,
     )
@@ -620,6 +624,9 @@ def evaluation_to_row(
         redacted_for_responsible_disclosure=redact,
         recorded_by=ev.recorded_by,
         evaluated_at=ev.evaluated_at,
+        superseded_at=ev.superseded_at,
+        superseded_by=ev.superseded_by,
+        superseded_reason=ev.superseded_reason,
     )
 
 
@@ -630,6 +637,7 @@ def capability_to_row(cap: PopiCapability) -> PopiCapabilityRow:
         summary=cap.summary,
         blog_post_url=cap.blog_post_url,
         track=cap.track,  # type: ignore[arg-type]
+        generator_semver=cap.generator_semver,
         shipped_at=cap.shipped_at,
         created_by=cap.created_by,
         created_at=cap.created_at,
@@ -651,6 +659,7 @@ async def upsert_capability(
             summary=payload.summary,
             blog_post_url=payload.blog_post_url,
             track=payload.track,
+            generator_semver=payload.generator_semver,
             shipped_at=payload.shipped_at or ts,
             created_by=payload.actor,
             created_at=ts,
@@ -661,6 +670,8 @@ async def upsert_capability(
         existing.summary = payload.summary
         existing.blog_post_url = payload.blog_post_url
         existing.track = payload.track
+        if payload.generator_semver is not None:
+            existing.generator_semver = payload.generator_semver
         if payload.shipped_at is not None:
             existing.shipped_at = payload.shipped_at
         cap = existing
@@ -700,6 +711,7 @@ async def mint_receipt(
         shipped_at=shipped_at,
         disclosure_channel=payload.disclosure_channel,
         target_repo=payload.target_repo,
+        generator_semver=payload.generator_semver,
         minted_by=payload.actor,
         created_at=ts,
     )
@@ -726,6 +738,7 @@ async def mint_receipt(
             summary=payload.feature_summary,
             blog_post_url=payload.blog_post_url,
             track=payload.track,
+            generator_semver=payload.generator_semver,
             shipped_at=shipped_at,
             actor=payload.actor,
         ),
@@ -816,6 +829,40 @@ async def record_evaluation(
     return evaluation_to_row(ev)
 
 
+async def retry_evaluation(
+    session: AsyncSession,
+    evaluation_id: UUID,
+    payload: PopiEvaluationRetryRequest,
+    *,
+    now: datetime | None = None,
+) -> PopiEvaluationRow:
+    """Supersede an existing evaluation row so ``popi_council_loop`` re-evaluates it.
+
+    Preserves the full audit trail on ``popi_evaluations`` by stamping
+    ``superseded_at``, ``superseded_by``, and ``superseded_reason`` instead of
+    deleting the historical row. Idempotent on already-superseded rows: returns
+    the already-superseded row unchanged.
+    """
+    expected_phrase = f"RETRY POPI EVALUATION {evaluation_id}"
+    if payload.confirmation != expected_phrase:
+        raise HTTPException(
+            status_code=400,
+            detail=f"confirmation must match exact phrase: {expected_phrase!r}",
+        )
+    ev = await session.get(PopiEvaluation, evaluation_id, with_for_update=True)
+    if ev is None:
+        raise HTTPException(status_code=404, detail="PoPI evaluation not found")
+    if ev.superseded_at is not None:
+        return evaluation_to_row(ev)
+
+    ts = now or datetime.now(UTC)
+    ev.superseded_at = ts
+    ev.superseded_by = payload.actor
+    ev.superseded_reason = payload.reason
+    await session.flush()
+    return evaluation_to_row(ev)
+
+
 async def build_weight_envelope(
     session: AsyncSession,
     *,
@@ -853,6 +900,7 @@ async def build_weight_envelope(
                 select(PopiEvaluation).where(
                     PopiEvaluation.gate_slice_eligible.is_(True),
                     PopiEvaluation.evaluated_at >= window_start,
+                    PopiEvaluation.superseded_at.is_(None),
                 )
             )
         ).all()
@@ -902,6 +950,7 @@ async def build_status(
             select(PopiEvaluation).where(
                 PopiEvaluation.gate_slice_eligible.is_(True),
                 PopiEvaluation.evaluated_at >= window_start,
+                PopiEvaluation.superseded_at.is_(None),
             )
         )
     ).all()
@@ -920,7 +969,10 @@ async def build_status(
         await session.scalar(
             select(func.count())
             .select_from(PopiEvaluation)
-            .where(PopiEvaluation.council_status == "needs_tiebreaker")
+            .where(
+                PopiEvaluation.council_status == "needs_tiebreaker",
+                PopiEvaluation.superseded_at.is_(None),
+            )
         )
         or 0
     )
@@ -928,7 +980,10 @@ async def build_status(
         await session.scalar(
             select(func.count())
             .select_from(PopiEvaluation)
-            .where(PopiEvaluation.council_status == "needs_human_review")
+            .where(
+                PopiEvaluation.council_status == "needs_human_review",
+                PopiEvaluation.superseded_at.is_(None),
+            )
         )
         or 0
     )
@@ -936,7 +991,8 @@ async def build_status(
         (
             await session.scalars(
                 select(PopiEvaluation.submission_id).where(
-                    PopiEvaluation.council_status == "accepted"
+                    PopiEvaluation.council_status == "accepted",
+                    PopiEvaluation.superseded_at.is_(None),
                 )
             )
         ).all()

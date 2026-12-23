@@ -394,6 +394,19 @@
   color: var(--text-dim);
 }
 
+.popi-badge.semver {
+  border-color: var(--split-generator);
+  color: var(--split-generator);
+}
+
+.popi-cap-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
 /* Catalog toolbar & grid */
 .popi-controls {
   display: flex;

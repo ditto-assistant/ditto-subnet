@@ -58,6 +58,7 @@ async def public_popi_leaderboard(
             select(PopiEvaluation).where(
                 PopiEvaluation.gate_slice_eligible.is_(True),
                 PopiEvaluation.evaluated_at >= window_start,
+                PopiEvaluation.superseded_at.is_(None),
             )
         )
     ).all()
@@ -166,11 +167,17 @@ async def public_popi_submission_evaluations(
     limit: LimitQuery = 50,
     offset: OffsetQuery = 0,
 ) -> PopiEvaluationPage:
-    stmt = select(PopiEvaluation).where(PopiEvaluation.submission_id == submission_id)
+    stmt = select(PopiEvaluation).where(
+        PopiEvaluation.submission_id == submission_id,
+        PopiEvaluation.superseded_at.is_(None),
+    )
     count_stmt = (
         select(func.count())
         .select_from(PopiEvaluation)
-        .where(PopiEvaluation.submission_id == submission_id)
+        .where(
+            PopiEvaluation.submission_id == submission_id,
+            PopiEvaluation.superseded_at.is_(None),
+        )
     )
     rows = (
         await session.scalars(

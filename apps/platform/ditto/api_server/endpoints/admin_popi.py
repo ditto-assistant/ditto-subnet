@@ -24,6 +24,7 @@ from ditto.api_models.popi import (
     PopiCouncilStatus,
     PopiEvaluationPage,
     PopiEvaluationRecordRequest,
+    PopiEvaluationRetryRequest,
     PopiEvaluationRow,
     PopiReceiptMintRequest,
     PopiReceiptPage,
@@ -188,6 +189,7 @@ async def list_popi_evaluations(
     council_status: PopiCouncilStatus | None = None,
     submission_id: Annotated[str | None, Query(max_length=128)] = None,
     miner_coldkey: Annotated[str | None, Query(max_length=128)] = None,
+    include_superseded: bool = False,
     limit: LimitQuery = 50,
     offset: OffsetQuery = 0,
 ) -> PopiEvaluationPage:
@@ -205,6 +207,9 @@ async def list_popi_evaluations(
     if miner_coldkey is not None:
         stmt = stmt.where(PopiEvaluation.miner_coldkey == miner_coldkey)
         count_stmt = count_stmt.where(PopiEvaluation.miner_coldkey == miner_coldkey)
+    if not include_superseded:
+        stmt = stmt.where(PopiEvaluation.superseded_at.is_(None))
+        count_stmt = count_stmt.where(PopiEvaluation.superseded_at.is_(None))
 
     rows = (
         await session.scalars(
@@ -232,3 +237,19 @@ async def record_popi_evaluation(
 ) -> PopiEvaluationRow:
     async with session.begin():
         return await lane.record_evaluation(session, payload)
+
+
+@router.post("/evaluations/{evaluation_id}/retry", response_model=PopiEvaluationRow)
+async def retry_popi_evaluation(
+    evaluation_id: UUID,
+    payload: PopiEvaluationRetryRequest,
+    request: Request,
+    _admin: AdminDep,
+    session: SessionDep,
+) -> PopiEvaluationRow:
+    async with session.begin():
+        row = await lane.retry_evaluation(session, evaluation_id, payload)
+    loop = getattr(request.app.state, "popi_council_loop", None)
+    if loop is not None:
+        loop.clear_backoff(row.track, row.submission_id, row.source_sha256)
+    return row

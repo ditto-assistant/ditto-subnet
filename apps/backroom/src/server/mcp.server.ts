@@ -87,9 +87,11 @@ import {
 import {
   fetchPopiStatus,
   listPopiCapabilities,
+  listPopiEvaluations,
   listPopiReceipts,
   mintPopiReceipt,
   recordPopiEvaluation,
+  retryPopiEvaluation,
   setPopiSettings,
   upsertPopiCapability,
 } from './popi.service'
@@ -109,10 +111,12 @@ import {
 } from '../lib/cathedral-eval.schemas'
 import {
   listPopiCapabilitiesInputSchema,
+  listPopiEvaluationsInputSchema,
   listPopiReceiptsInputSchema,
   mintPopiReceiptInputSchema,
   popiStatusInputSchema,
   recordPopiEvaluationInputSchema,
+  retryPopiEvaluationInputSchema,
   setPopiSettingsInputSchema,
   upsertPopiCapabilityInputSchema,
 } from '../lib/popi.schemas'
@@ -1027,12 +1031,14 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_cathedral_verifier_fleet: 'Validator Cathedral verdicts, disagreements, protocol-38.',
   list_cathedral_eval_leases: 'Cathedral eval leases: status, purpose, failure code.',
   get_popi_status: 'PoPI status, burn/utilization, toggles, shadow diff.',
-  list_popi_receipts: 'PoPI/PoBI/security receipts with live tapered credits.',
-  list_popi_capabilities: 'Shipped Capabilities Catalog (agent/generator/mac_runner_security).',
-  upsert_popi_capability: 'Seed or update a Shipped Capabilities Catalog entry. Write.',
+  list_popi_receipts: 'PoPI/PoBI/security receipts with tapered credits.',
+  list_popi_capabilities: 'Shipped Capabilities Catalog (agent/gen/security).',
+  list_popi_evaluations: 'PoPI/PoBI council evaluations by track/status.',
+  upsert_popi_capability: 'Seed/update Shipped Capabilities entry. Write.',
   set_popi_settings: 'Set PoPI mode, burn targets, taper, toggles (CAS). Write.',
-  record_popi_evaluation: 'Record Stage-1 gate, council votes, or rejection. Write.',
-  mint_popi_receipt: 'Mint signed PoPI/security receipt + update catalog. Write.',
+  record_popi_evaluation: 'Record Stage-1 gate, council votes, rejection. Write.',
+  retry_popi_evaluation: 'Supersede an evaluation row to requeue retry. Write.',
+  mint_popi_receipt: 'Mint PoPI/security receipt + update catalog. Write.',
   get_mac_compute_status: 'Mac Compute Sub-IM mode, Tier 2 nodes, VM slots, shadow weights.',
   get_mac_compute_settings: 'Mac Compute IM v2 settings, scoring_params & audit history.',
   list_mac_compute_nodes: 'List attested Apple Silicon Mac Compute nodes (filters/paging).',
@@ -4091,7 +4097,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'List PoPI shipped capabilities',
       description:
-        'List the Public Shipped-Capabilities Catalog (slug, title, summary, blog_post_url, track, shipped_at) used by miners and the Multi-Model Council to detect already-shipped features. Requires backroom:read.',
+        'List the Public Shipped-Capabilities Catalog (slug, title, summary, blog_post_url, track, generator_semver, shipped_at) used by miners and the Multi-Model Council to detect already-shipped features. Requires backroom:read.',
       inputSchema: listPopiCapabilitiesInputSchema,
       annotations: toolAnnotations('read'),
     },
@@ -4100,11 +4106,26 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   )
 
   registerTool(
+    'list_popi_evaluations',
+    {
+      title: 'List PoPI evaluations',
+      description:
+        'List PoPI/PoBI/security council evaluations newest first, filtered by track, councilStatus, submissionId, minerColdkey, and includeSuperseded (default false). Shows stage1 score, council_votes, rejection_code, and superseding metadata. Requires backroom:read.',
+      inputSchema: listPopiEvaluationsInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) =>
+      result(
+        compacted(await listPopiEvaluations(input), { items: { pin: ['evaluation_id'] } }),
+      ),
+  )
+
+  registerTool(
     'upsert_popi_capability',
     {
       title: 'Upsert PoPI shipped capability',
       description:
-        'Seed or update an entry in the Public Shipped-Capabilities Catalog (slug, title, summary, blog_post_url, track agent|generator|mac_runner_security, optional shipped_at) used by miners and the Multi-Model Council to detect already-shipped capabilities. Audited under signed-in operator actor. Requires backroom:write.',
+        'Seed or update an entry in the Public Shipped-Capabilities Catalog (slug, title, summary, blog_post_url, track agent|generator|mac_runner_security, optional generator_semver, optional shipped_at). Audited under signed-in operator actor. Requires backroom:write.',
       inputSchema: upsertPopiCapabilityInputSchema,
       annotations: toolAnnotations('write', false),
     },
@@ -4136,11 +4157,23 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   )
 
   registerTool(
+    'retry_popi_evaluation',
+    {
+      title: 'Retry / requeue PoPI evaluation',
+      description:
+        'Supersede a stale/failed popi_evaluations row (preserving audit history) and clear council loop backoff so popi_council_loop re-evaluates (track, submission_id, source_sha256) on its next tick. Requires reason (>=8 chars), exact confirmation "RETRY POPI EVALUATION <evaluationId>", and backroom:write.',
+      inputSchema: retryPopiEvaluationInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) => write(() => retryPopiEvaluation(input, props.session.email)),
+  )
+
+  registerTool(
     'mint_popi_receipt',
     {
       title: 'Mint PoPI / PoBI receipt',
       description:
-        'Mint a verifiable PoPI/PoBI/mac_runner_security receipt (blog_post_url + opaque private_merge_attestation_sha + sanitized council_verdict) and automatically upsert the Public Shipped-Capabilities Catalog. Requires exact confirmation "MINT POPI RECEIPT <feature_slug>" and backroom:write.',
+        'Mint a verifiable PoPI/PoBI/mac_runner_security receipt (blog_post_url + opaque private_merge_attestation_sha + sanitized council_verdict + optional generator_semver) and auto-upsert the Public Shipped-Capabilities Catalog. Requires exact confirmation "MINT POPI RECEIPT <feature_slug>" and backroom:write.',
       inputSchema: mintPopiReceiptInputSchema,
       annotations: toolAnnotations('write', true),
     },
