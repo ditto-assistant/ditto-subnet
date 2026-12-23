@@ -515,13 +515,13 @@ class TestBelowFloorOwnerUnpinning:
         self, session: AsyncSession
     ) -> None:
         await _seed_finalized_floors(session, composites=self._FLOOR_COMPOSITES)
-        owner_coldkey = "5IcdiColdkey"
+        payer = "5ColdIcdi"
         # Matches the live ICDI v14/v15/v16 shape.
         v14 = await _seed_agent(
             session,
             name="icdi-v14",
             hotkey="5IcdiHotkey14",
-            coldkey=owner_coldkey,
+            coldkey=payer,
             created_at=_NOW - timedelta(hours=6),
             scores=(0.57, 0.59),
         )
@@ -529,7 +529,7 @@ class TestBelowFloorOwnerUnpinning:
             session,
             name="icdi-v15",
             hotkey="5IcdiHotkey15",
-            coldkey=owner_coldkey,
+            coldkey=payer,
             created_at=_NOW - timedelta(hours=3),
             scores=(0.68,),
         )
@@ -537,7 +537,7 @@ class TestBelowFloorOwnerUnpinning:
             session,
             name="icdi-v16",
             hotkey="5IcdiHotkey16",
-            coldkey=owner_coldkey,
+            coldkey=payer,
             created_at=_NOW - timedelta(hours=1),
             scores=(0.67,),
         )
@@ -586,12 +586,12 @@ class TestBelowFloorOwnerUnpinning:
         self, session: AsyncSession
     ) -> None:
         await _seed_finalized_floors(session, composites=self._FLOOR_COMPOSITES)
-        owner_coldkey = "5FreshSiblingColdkey"
+        payer = "5ColdFresh"
         below = await _seed_agent(
             session,
             name="below-2of3",
             hotkey="5FreshSiblingHotkeyA",
-            coldkey=owner_coldkey,
+            coldkey=payer,
             created_at=_NOW - timedelta(hours=6),
             scores=(0.57, 0.59),
         )
@@ -599,7 +599,7 @@ class TestBelowFloorOwnerUnpinning:
             session,
             name="fresh-0of3",
             hotkey="5FreshSiblingHotkeyB",
-            coldkey=owner_coldkey,
+            coldkey=payer,
             created_at=_NOW - timedelta(hours=1),
             scores=(),
         )
@@ -645,13 +645,13 @@ class TestBelowFloorOwnerUnpinning:
         self, session: AsyncSession
     ) -> None:
         await _seed_finalized_floors(session, composites=self._FLOOR_COMPOSITES)
-        owner_coldkey = "5AboveFloorColdkey"
+        payer = "5ColdAbove"
         # Highest recorded score equals continuation floor (0.60): still viable.
         older = await _seed_agent(
             session,
             name="older-viable-2of3",
             hotkey="5AboveFloorHotkeyA",
-            coldkey=owner_coldkey,
+            coldkey=payer,
             created_at=_NOW - timedelta(hours=6),
             scores=(0.57, 0.60),
         )
@@ -659,7 +659,7 @@ class TestBelowFloorOwnerUnpinning:
             session,
             name="newer-1of3",
             hotkey="5AboveFloorHotkeyB",
-            coldkey=owner_coldkey,
+            coldkey=payer,
             created_at=_NOW - timedelta(hours=1),
             scores=(0.72,),
         )
@@ -704,12 +704,12 @@ class TestBelowFloorOwnerUnpinning:
     ) -> None:
         """Median-of-3 cannot be bounded after 1 score, so 1-of-3 stays pinned."""
         await _seed_finalized_floors(session, composites=self._FLOOR_COMPOSITES)
-        owner_coldkey = "5OneOfThreeColdkey"
+        payer = "5ColdMid"
         older = await _seed_agent(
             session,
             name="older-1of3-mid",
             hotkey="5OneOfThreeHotkeyA",
-            coldkey=owner_coldkey,
+            coldkey=payer,
             created_at=_NOW - timedelta(hours=6),
             scores=(0.55,),
         )
@@ -717,7 +717,7 @@ class TestBelowFloorOwnerUnpinning:
             session,
             name="newer-0of3",
             hotkey="5OneOfThreeHotkeyB",
-            coldkey=owner_coldkey,
+            coldkey=payer,
             created_at=_NOW - timedelta(hours=1),
             scores=(),
         )
@@ -760,12 +760,12 @@ class TestBelowFloorOwnerUnpinning:
     async def test_none_continuation_floor_leaves_pinning_unchanged(
         self, session: AsyncSession
     ) -> None:
-        owner_coldkey = "5NoFloorColdkey"
+        payer = "5ColdNone"
         older = await _seed_agent(
             session,
             name="older-2of3-no-floor",
             hotkey="5NoFloorHotkeyA",
-            coldkey=owner_coldkey,
+            coldkey=payer,
             created_at=_NOW - timedelta(hours=6),
             scores=(0.10, 0.20),
         )
@@ -773,7 +773,7 @@ class TestBelowFloorOwnerUnpinning:
             session,
             name="newer-0of3-no-floor",
             hotkey="5NoFloorHotkeyB",
-            coldkey=owner_coldkey,
+            coldkey=payer,
             created_at=_NOW - timedelta(hours=1),
             scores=(),
         )
