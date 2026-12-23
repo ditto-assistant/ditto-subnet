@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.565.0 (2026-12-23)
+
+### Features
+
+- **datagen**: Port Terry v8 temporalpack as Generator PoBI v20.1.0 MINOR
+  ([#3915](https://github.com/ditto-assistant/ditto-subnet/pull/3915),
+  [`e893423`](https://github.com/ditto-assistant/ditto-subnet/commit/e893423cea22e95bcb061f035f0d53c979d0ffe2))
+
+
 ## v0.564.0 (2026-12-23)
 
 ### Features
