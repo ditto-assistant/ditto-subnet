@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.565.1 (2026-12-23)
+
+### Bug Fixes
+
+- **cpm**: Patch transformers while preserving torch-only scoring
+  ([#3916](https://github.com/ditto-assistant/ditto-subnet/pull/3916),
+  [`219e20a`](https://github.com/ditto-assistant/ditto-subnet/commit/219e20a8c10caff6d3af90e273b75b59bd18ef0c))
+
+
 ## v0.565.0 (2026-12-23)
 
 ### Features
