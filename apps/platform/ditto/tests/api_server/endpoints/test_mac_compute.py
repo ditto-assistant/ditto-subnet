@@ -854,24 +854,22 @@ def test_im_v2_node_lost_slash_vs_graceful_drain_and_time_decay_recovery() -> No
     assert bd_t0.reliability_factor == pytest.approx(1.05 * 0.55, rel=1e-4)
 
     # Time-decay recovery over 72h (1 half-life), 144h (2 half-lives), 336h (2 weeks)
-    bd_72h = mac_lane.compute_node_score_breakdown(
-        clean_node,
-        settings=settings,
-        now=t0 + timedelta(hours=72),
-        lease_outcomes=[lost_event],
-    )
-    bd_144h = mac_lane.compute_node_score_breakdown(
-        clean_node,
-        settings=settings,
-        now=t0 + timedelta(hours=144),
-        lease_outcomes=[lost_event],
-    )
-    bd_336h = mac_lane.compute_node_score_breakdown(
-        clean_node,
-        settings=settings,
-        now=t0 + timedelta(hours=336),
-        lease_outcomes=[lost_event],
-    )
+    def still_reporting_after(hours: int) -> Any:
+        at = t0 + timedelta(hours=hours)
+        return mac_lane.compute_node_score_breakdown(
+            _make_node(
+                lease_completed_count=10,
+                lease_graceful_drain_count=0,
+                last_heartbeat_at=at,
+            ),
+            settings=settings,
+            now=at,
+            lease_outcomes=[lost_event],
+        )
+
+    bd_72h = still_reporting_after(72)
+    bd_144h = still_reporting_after(144)
+    bd_336h = still_reporting_after(336)
 
     assert bd_72h.decayed_node_lost_faults == pytest.approx(0.5, rel=1e-4)
     assert bd_144h.decayed_node_lost_faults == pytest.approx(0.25, rel=1e-4)
@@ -1422,6 +1420,81 @@ def test_im_v2_uptime_factor_respects_configured_floor() -> None:
     assert bd.uptime_factor == pytest.approx(0.22)
 
 
+def test_silent_node_goes_offline_and_scores_zero() -> None:
+    """A node that stops reporting loses its score with no write to its row."""
+    settings = MacComputeSettingsValues()
+    seen = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+    node = _make_node(last_heartbeat_at=seen)
+    limit = timedelta(seconds=mac_lane.NODE_OFFLINE_AFTER_SECONDS)
+
+    def score(at: datetime) -> float:
+        return mac_lane.compute_node_shadow_score(node, settings=settings, now=at)
+
+    assert mac_lane.effective_node_status(node, now=seen + limit) == "active"
+    assert score(seen + limit) > 0.0
+
+    late = seen + limit + timedelta(seconds=1)
+    assert mac_lane.effective_node_status(node, now=late) == "offline"
+    assert score(late) == 0.0
+    assert node.status == "active"
+
+    never_reported = _make_node(last_heartbeat_at=None)
+    assert mac_lane.effective_node_status(never_reported, now=seen) == "offline"
+    # A deliberate state is kept however long the node stays silent.
+    paused = _make_node(status="paused", last_heartbeat_at=seen)
+    assert mac_lane.effective_node_status(paused, now=late) == "paused"
+
+
+@pytest.mark.asyncio
+async def test_offline_node_yields_weight_and_capacity_on_reads(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Reads drop a silent node without waiting for another node to write."""
+    now = datetime.now(UTC)
+    settings = MacComputeSettingsValues()
+    async with session_maker() as session:
+        session.add_all(
+            [
+                _make_node(
+                    node_id="node-live",
+                    node_fingerprint="fp-live",
+                    owner_hotkey="hk_live",
+                    last_heartbeat_at=now,
+                ),
+                _make_node(
+                    node_id="node-silent",
+                    node_fingerprint="fp-silent",
+                    owner_hotkey="hk_silent",
+                    last_heartbeat_at=now - timedelta(days=2),
+                    # What the last write before the silence left behind.
+                    shadow_score=0.33,
+                    shadow_weight_bps=1000,
+                ),
+            ]
+        )
+        await session.commit()
+
+        board = await mac_lane.build_leaderboard(session)
+        rows = {n.node_id: n for n in board.nodes}
+        assert rows["node-silent"].status == "offline"
+        assert rows["node-silent"].shadow_weight_bps == 0
+        assert rows["node-silent"].shadow_score == 0.0
+        assert rows["node-live"].shadow_weight_bps == settings.shadow_emission_share_bps
+        assert board.active_tier2_nodes == 1
+        assert board.available_vm_slots == 2
+        assert board.nodes[0].node_id == "node-live"
+
+        status = await mac_lane.build_status(session)
+        assert (status.total_nodes, status.active_nodes) == (2, 1)
+        assert status.total_shadow_weight_bps == settings.shadow_emission_share_bps
+
+        for wanted, expected in (("active", "node-live"), ("offline", "node-silent")):
+            page = await mac_lane.list_nodes(session, status=wanted)
+            assert [n.node_id for n in page.items] == [expected]
+            assert page.count == 1
+        assert (await mac_lane.get_node(session, "node-silent")).status == "offline"
+
+
 @pytest.mark.asyncio
 async def test_im_v2_delayed_heartbeat_not_counted_as_unscheduled_restart(
     session_maker: async_sessionmaker[AsyncSession],
@@ -1508,6 +1581,7 @@ async def test_im_v2_future_dated_lease_outcome_capped_at_server_time(
     """Future occurred_at is capped at server ts; >30d old events stay excluded."""
     from ditto.api_models.mac_compute import (
         MacComputeChallengeRequest,
+        MacComputeHeartbeatRequest,
         MacComputeLeaseOutcomeRequest,
         MacComputeRegisterRequest,
     )
@@ -1577,11 +1651,16 @@ async def test_im_v2_future_dated_lease_outcome_capped_at_server_time(
 
         # 3. After one 72h half-life, the fault decays to 0.5 instead of staying at 1.0
         settings, _ = await mac_lane.load_settings(session)
-        nodes = await mac_lane.recompute_fleet_shadow_weights(
-            session, settings=settings, now=t0 + timedelta(hours=72)
+        later = t0 + timedelta(hours=72)
+        await mac_lane.heartbeat_node(
+            session,
+            MacComputeHeartbeatRequest(
+                node_id=node_id, miner_hotkey="hk_future_evt", available_vm_slots=2
+            ),
+            now=later,
         )
-        node_row = mac_lane.node_to_row(nodes[0], settings=settings)
-        assert node_row.score_breakdown.decayed_node_lost_faults == pytest.approx(
+        fleet = await mac_lane.score_fleet(session, settings=settings, now=later)
+        assert fleet.breakdowns[node_id].decayed_node_lost_faults == pytest.approx(
             0.5, rel=1e-3
         )
         await session.commit()

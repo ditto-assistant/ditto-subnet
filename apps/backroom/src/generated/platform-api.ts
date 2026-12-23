@@ -37711,7 +37711,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "active" | "paused" | "drained" | "revoked";
+            status: "active" | "offline" | "paused" | "drained" | "revoked";
             /** Team Identifier */
             team_identifier?: string | null;
             /** Tier2 Eligible */
@@ -69071,7 +69071,7 @@ export interface operations {
             query?: {
                 owner_hotkey?: string | null;
                 source?: ("ditto_desktop_sidecar" | "standalone_miner") | null;
-                status?: ("active" | "paused" | "drained" | "revoked") | null;
+                status?: ("active" | "offline" | "paused" | "drained" | "revoked") | null;
                 tier2_only?: boolean;
                 limit?: number;
                 offset?: number;

@@ -7,7 +7,7 @@ import { z } from 'zod'
 const macComputeMode = z.enum(['off', 'shadow', 'hybrid', 'enforce'])
 const macComputeTier = z.enum(['tier1', 'tier2', 'tier2-mdm'])
 const macComputeSource = z.enum(['ditto_desktop_sidecar', 'standalone_miner'])
-const macComputeStatus = z.enum(['active', 'paused', 'drained', 'revoked'])
+const macComputeStatus = z.enum(['active', 'offline', 'paused', 'drained', 'revoked'])
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/)
 
 export const macComputeScoringParamsSchema = z.object({
