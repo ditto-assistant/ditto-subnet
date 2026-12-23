@@ -15852,7 +15852,7 @@ class GeneratorSourceRelease(Base):
     is null while neither clock is known (the first pinning season is still
     open or unrevealed, and the generator was never paid or is held).
     ``released_at`` is set once, the first tick at or after ``release_at``
-    while the source release policy discloses; a released row never
+    while the source release policy is public; a released row never
     un-releases. The public default generator is already public and never
     gets a row.
     """

@@ -285,31 +285,27 @@ realization, timeline-placed semantic decoys, and red-team `rx` case weights
 Every starter kit is improved continuously. An improvement learned from a
 miner's submission ships here only after that submission's source has been
 made public under the subnet's source-disclosure policy (Backroom
-`get_source_release_policy`). For a generator that means it was paid or pinned
-and its embargo has run out (below).
+`get_source_release_policy`). While source stays private (below), nothing
+derived from a private submission ships here.
 
-### When your source becomes public
+### Your source stays private
 
-If your generator is **paid or pinned**, its exact uploaded archive is
-published after the source release embargo (48 hours by default). If it is
-neither, it stays private.
+The subnet owner decided on 2026-12-23 that miner source stays private for
+good. Being paid, or holding a column in a dueling season, no longer leads to
+your archive being published. This replaces the earlier rule that published a
+paid or pinned generator 48 hours later.
 
-- **Paid:** a ledger epoch paid it generator weight. The generator ledger pays
-  each owner for its most recently scored round column, so this includes a
-  version you have since superseded.
-- **Pinned:** it held a column in a dueling season.
-- `release_at` is the earlier of `first_paid_at + embargo_hours` and
-  `max(first pinning season's reveal, its close + embargo_hours)`, but never
-  less than `embargo_hours` after your countdown first appeared: every
-  release gets at least a 48-hour public notice (`release_basis` reads
-  `notice` when that is what sets `release_at`).
-
-See your countdown at `GET https://dittobench.ai/api/v1/public/dueling/generator-sources?miner_hotkey=<hotkey>`
-(`release_reason`, `first_paid_at`, `release_at`, `released_at`). A rejected or
-copy-held generator gets no paid clock while it stays so. Published source is
-never recalled. The full rule is in
-[dueling-bench.md](../../research/dittobench-datagen/docs/dueling-bench.md),
-"Delayed reproducibility (decided)".
+- Check your generator at `GET https://dittobench.ai/api/v1/public/dueling/generator-sources?miner_hotkey=<hotkey>`.
+  `withheld: true` means the subnet publishes no miner source; there is no
+  countdown.
+- An archive that was already released before this decision is no longer served
+  once the policy withholds source, but copies people downloaded cannot be
+  recalled. It keeps its `released_at`, and building on it is still allowed.
+- Validators, the scorer and copy review still read your source.
+- Because miner source is private, the public cannot regenerate your column's
+  cases. What stays checkable is in
+  [dueling-bench.md](../../research/dittobench-datagen/docs/dueling-bench.md),
+  "What the public can check when source stays private".
 
 ## Rehearse against agents locally
 

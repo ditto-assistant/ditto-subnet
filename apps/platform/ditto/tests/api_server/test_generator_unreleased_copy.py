@@ -928,9 +928,16 @@ async def test_qualification_shadow_mode_records_without_holding(
         assert sig is not None and sig.mode == "shadow" and sig.flagged is True
 
 
+@pytest.mark.parametrize(
+    ("later_disclosure", "later_embargo_hours"), [("public", 8760), ("never", 48)]
+)
 async def test_publicly_released_generator_in_db_does_not_hold(
     session_maker: async_sessionmaker[AsyncSession],
+    later_disclosure: str,
+    later_embargo_hours: int,
 ) -> None:
+    """``released_at`` is the fact: a later longer embargo or ``never``, which
+    the season tick writes onto the row, does not undo it."""
     enforce_settings = GeneratorCompetitionSettings(
         mode="enforce",
         unreleased_copy_mode="enforce",
@@ -982,8 +989,8 @@ async def test_publicly_released_generator_in_db_does_not_hold(
                 first_season_id=uuid4(),
                 last_season_id=uuid4(),
                 seasons=1,
-                embargo_hours=24,
-                disclosure="after_embargo",
+                embargo_hours=later_embargo_hours,
+                disclosure=later_disclosure,
                 release_at=_T0 + timedelta(minutes=30),
                 released_at=_T0 + timedelta(minutes=30),
                 updated_at=_T0 + timedelta(minutes=30),

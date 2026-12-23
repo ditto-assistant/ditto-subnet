@@ -192,7 +192,8 @@ export const duelingSlicesSchema = z.object({
 // paid_release_at = first_paid_at + embargo_hours, notice_release_at =
 // created_at + embargo_hours, release_at = max(the earlier of pinned and paid,
 // notice): no source goes public less than the embargo after its countdown
-// first appeared. Released once due while the policy publishes. Neither paid
+// first appeared. Released once due while the policy publishes; every
+// unreleased row is `withheld` while disclosure is never. Neither paid
 // nor pinned: no row.
 export const generatorSourceReleaseStatus = z.enum([
   'waiting_close', 'waiting_reveal', 'held', 'embargoed', 'due', 'withheld', 'released',

@@ -6,7 +6,8 @@ import { embargoHours } from "../../lib/scoring";
 import { relTime, relTimeUntil } from "../../lib/format";
 
 export interface ArtifactRelease {
-  /** "available" | "embargoed" | "under_review" | "awaiting_quorum" | other. */
+  /** "available" | "embargoed" | "under_review" | "awaiting_quorum" |
+   * "withheld" (subnet policy publishes no source) | other. */
   status?: string | null;
   bench_version?: number | null;
   embargo_hours?: number | null;
@@ -35,6 +36,13 @@ export function artifactReleaseCopy(
   const earned = Boolean(
     release.emission_confirmed_at && Number.isFinite(Date.parse(release.emission_confirmed_at)),
   );
+  if (release.status === "withheld") {
+    return {
+      state: "unavailable",
+      label: "Source private",
+      detail: "Submitted source stays private. The subnet does not publish miner source.",
+    };
+  }
   if (["available", "embargoed"].includes(release.status ?? "") && !earned) {
     const paused = release.pipeline_paused === true;
     return {

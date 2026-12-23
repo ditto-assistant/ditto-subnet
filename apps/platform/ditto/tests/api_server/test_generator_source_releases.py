@@ -31,6 +31,7 @@ from ditto.api_server.generator_source_releases import (
     first_paid_generators,
     notice_release_time,
     paid_release_time,
+    release_basis,
     sync_generator_source_releases,
 )
 from ditto.db.models import (
@@ -42,7 +43,9 @@ from ditto.db.models import (
     GeneratorSubmission,
     LedgerEpochSnapshot,
 )
-from ditto.db.queries.artifact_release_settings import ArtifactReleasePolicy
+from ditto.db.queries.artifact_release_settings import (
+    ArtifactReleasePolicy,
+)
 from ditto.db.queries.generator import restore_superseded, supersede_active
 from ditto.tests.api_server.endpoints.test_generator_competition import (
     _ADMIN,
@@ -59,6 +62,7 @@ from ditto.tests.api_server.test_dueling_seasons import (
 from ditto.tests.api_server.test_generator_owner_ledger import _round as _ledger_round
 from ditto.tests.api_server.test_generator_owner_ledger import _row as _ledger_row
 from ditto.tests.api_server.test_generator_owner_ledger import _Sub
+from ditto.tests.source_release_fixtures import set_release_policy_history
 
 _NOW = datetime.now(UTC).replace(microsecond=0)
 _T0 = _NOW - timedelta(days=10)
@@ -717,6 +721,81 @@ class TestPaidOrPinnedRelease:
         assert row is not None
         assert row.released_at == _NOW
         assert row.first_paid_at == _T0 + timedelta(hours=7)
+
+    async def test_never_shows_no_countdown_and_serves_nothing(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """Under ``never`` a pending release has no clock, and source released
+        before the change is no longer served but stays recorded as released.
+        Resuming gives every pending row a full notice again."""
+        _install(app, session_maker)
+        await _paid_lane(session_maker)
+        old = await _miner(session_maker, salt="old")
+        await _round(
+            session_maker, index=500, scored_at=_T0 + timedelta(hours=2), subs=[old]
+        )
+        # Its row predates the notice clock by enough to release at once.
+        await _sync(session_maker, _T0 + timedelta(hours=8))
+        await _sync(session_maker, _NOW - timedelta(days=2))
+        new = await _miner(
+            session_maker, hotkey=_WEAK_KEY, owner="coldkey:ferdie", salt="new"
+        )
+        await _round(
+            session_maker, index=501, scored_at=_NOW - timedelta(days=2), subs=[new]
+        )
+        await _pin(session_maker, epoch=2, at=_NOW - timedelta(days=1))
+        await _sync(session_maker, _NOW - timedelta(hours=20))
+
+        withheld = (_NOW - timedelta(hours=10), "never", 48)
+
+        async def _policy(*history: tuple[datetime, str, int]) -> None:
+            async with session_maker() as session, session.begin():
+                await set_release_policy_history(session, *history)
+
+        async def _view(gen: GeneratorSubmission) -> dict[str, Any]:
+            url = f"{_BASE}/generator-sources/{gen.submission_id}"
+            response = await client.get(url)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        pending = await _view(new)
+        assert pending["release_at"] is not None and pending["withheld"] is False
+        assert (await _view(old))["available"] is True
+
+        await _policy(withheld)
+        await _sync(session_maker, _NOW)
+        for gen in (old, new):
+            view = await _view(gen)
+            assert view["withheld"] is True and view["available"] is False
+            assert view["release_reason"] == "paid"
+            for clock in (
+                "release_basis",
+                "release_at",
+                "pinned_release_at",
+                "paid_release_at",
+                "notice_release_at",
+            ):
+                assert view[clock] is None, clock
+            archive = await client.get(
+                f"{_BASE}/generator-sources/{gen.submission_id}/archive"
+            )
+            assert archive.status_code == 403
+        assert (await _view(old))["released_at"] is not None
+        listed = (await client.get(f"{_BASE}/generator-sources")).json()
+        assert listed["total"] == 2
+        assert all(source["release_at"] is None for source in listed["sources"])
+        row = await _row(session_maker, new)
+        assert row is not None and release_status(row, now=_NOW) == "withheld"
+
+        await _policy(withheld, (_NOW + timedelta(days=30), "public", 48))
+        await _sync(session_maker, _NOW + timedelta(days=30))
+        row = await _row(session_maker, new)
+        assert row is not None and row.released_at is None
+        assert row.release_at == _NOW + timedelta(days=32)
+        assert release_basis(row) == "notice"
 
     async def test_paid_generator_held_after_payment_keeps_row_without_clock(
         self, session_maker: async_sessionmaker[AsyncSession]

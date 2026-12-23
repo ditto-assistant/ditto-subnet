@@ -27,7 +27,10 @@ SN118 publishes publicly and how. Implementation tracked per section below.
    a cleared finalized state remain prerequisites; neither a later score nor
    an operator clear resets the earnings-based clock. Quarantined, held, and
    rejected submissions remain private. The subnet-wide disclosure policy can
-   withhold all source even after these prerequisites have been met.
+   withhold all source even after these prerequisites have been met, and the
+   owner decided on 2026-12-23 that miner source stays private for good. Under
+   `disclosure = never` every submission reads `withheld` with no unlock time,
+   and source released earlier is no longer served.
 
    **Current rollout stage:** the weight-only release gate is disabled and no
    production observer writes completed-emission confirmations. Source remains
@@ -345,8 +348,9 @@ rate-limited, `Cache-Control: public, max-age=30`. Read-only, aggregate-only.
   KOTH crown**, the exact submission has earned winner emissions in a completed
   tempo, the configured embargo has elapsed since `emission_confirmed_at`, one benchmark
   version has three independently inserted score rows, and the agent is
-  currently in a cleared finalized state (`scored` or legacy `live`). Before the
-  deadline it fails with 425. An agent that has **never been king fails closed
+  currently in a cleared finalized state (`scored` or legacy `live`). Under
+  `disclosure = never` it always fails with 403, including for source released
+  before that policy. Before the deadline it fails with 425. An agent that has **never been king fails closed
   with 404** — `"only the king's source is released"` — as do unknown,
   held-for-review, quarantined, and rejected agents; an ever-king agent still
   awaiting completed winner-earnings confirmation is withheld with no unlock time. The response
