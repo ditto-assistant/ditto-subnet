@@ -4,10 +4,10 @@ version = "0.1.0"
 description = "Scorer for the SN118 model_context (CPM) track, cpm_score_version 1"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-  "huggingface-hub==2.3.0",
+  "huggingface-hub==2.4.0",
   "peft==0.21.2",
   "safetensors==0.8.0",
-  "transformers==5.22.2",
+  "transformers==5.25.0",
 ]
 
 [project.optional-dependencies]
@@ -27,6 +27,9 @@ dev = [
 ]
 
 [tool.uv]
+# Keep scoring on the deterministic torch fallback. Transformers 5.25 now
+# installs kernels by default, but the scorer and GPU image forbid it.
+exclude-dependencies = ["kernels"]
 conflicts = [[{ extra = "cpu" }, { extra = "gpu" }]]
 
 [tool.uv.sources]

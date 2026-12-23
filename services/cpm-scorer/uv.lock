@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12, <3.14"
 resolution-markers = [
     "extra != 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'",
@@ -12,6 +12,9 @@ conflicts = [[
     { package = "ditto-cpm-scorer", extra = "gpu" },
 ]]
 
+[manifest]
+excludes = ["kernels"]
+
 [[package]]
 name = "accelerate"
 version = "1.16.0"
@@ -23,7 +26,7 @@ dependencies = [
     { name = "psutil" },
     { name = "pyyaml" },
     { name = "safetensors" },
-    { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
     { name = "torch", version = "2.15.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/62/dd/14c28a3918ae4d3e40d87e2edcb8737731e52c57f28f0980bb780f50dad6/accelerate-1.16.0.tar.gz", hash = "sha256:43c446b9affb145220946a63fe32e14e968fcfca645d25b5f1f3fdbc375657ae", size = 424969, upload-time = "2026-11-16T21:00:38.494Z" }
@@ -85,7 +88,7 @@ name = "cuda-bindings"
 version = "13.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "cuda-pathfinder", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
+    { name = "cuda-pathfinder", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b9/a6/13d14600381bdbfe55dfc35564e4bf4a208f169ee9f6cbeb356564268aff/cuda_bindings-13.5.0-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:40eadfad6ae1554f8c1aa456620a85a49a275fc902f2c6dd93ee8c488b2c5e9f", size = 7354398, upload-time = "2026-11-05T12:06:03.542Z" },
@@ -116,40 +119,40 @@ wheels = [
 
 [package.optional-dependencies]
 cublas = [
-    { name = "nvidia-cublas", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "nvidia-cuda-nvrtc", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cublas", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu' or platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "nvidia-cuda-nvrtc", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu' or platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 cudart = [
-    { name = "nvidia-cuda-runtime", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cuda-runtime", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu' or platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 cufft = [
-    { name = "nvidia-cufft", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cufft", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu' or platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu' or platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 cufile = [
-    { name = "nvidia-cufile", marker = "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'aarch64' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (platform_machine == 'x86_64' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform != 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cufile", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 cupti = [
-    { name = "nvidia-cuda-cupti", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cuda-cupti", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu' or platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 cusolver = [
-    { name = "nvidia-cublas", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "nvidia-cusolver", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "nvidia-cusparse", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cublas", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu' or platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "nvidia-cusolver", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu' or platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "nvidia-cusparse", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu' or platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu' or platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 cusparse = [
-    { name = "nvidia-cusparse", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cusparse", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu' or platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu' or platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 nvjitlink = [
-    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu' or platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 nvrtc = [
-    { name = "nvidia-cuda-nvrtc", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cuda-nvrtc", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu' or platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 nvtx = [
-    { name = "nvidia-nvtx", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-nvtx", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu' or platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 
 [[package]]
@@ -180,13 +183,13 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "huggingface-hub", specifier = "==2.3.0" },
+    { name = "huggingface-hub", specifier = "==2.4.0" },
     { name = "peft", specifier = "==0.21.2" },
     { name = "safetensors", specifier = "==0.8.0" },
     { name = "torch", marker = "sys_platform == 'linux' and extra == 'cpu'", specifier = "==2.15.0", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "ditto-cpm-scorer", extra = "cpu" } },
     { name = "torch", marker = "sys_platform != 'linux' and extra == 'cpu'", specifier = "==2.15.0" },
     { name = "torch", marker = "extra == 'gpu'", specifier = "==2.15.0" },
-    { name = "transformers", specifier = "==5.22.2" },
+    { name = "transformers", specifier = "==5.25.0" },
 ]
 provides-extras = ["cpu", "gpu"]
 
@@ -257,12 +260,12 @@ name = "httpx2"
 version = "2.16.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", marker = "sys_platform != 'emscripten' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "httpcore2", marker = "sys_platform != 'emscripten' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "httpx2-jsfetch", marker = "sys_platform == 'emscripten' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "anyio", marker = "sys_platform != 'emscripten'" },
+    { name = "httpcore2", marker = "sys_platform != 'emscripten'" },
+    { name = "httpx2-jsfetch", marker = "sys_platform == 'emscripten'" },
     { name = "idna" },
-    { name = "truststore", marker = "sys_platform != 'emscripten' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "truststore", marker = "sys_platform != 'emscripten'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/1c/77/6515121dc5ac3c743ad1bff5afe635bcd1a3f23cc40db3c5c89f7d02917d/httpx2-2.16.2.tar.gz", hash = "sha256:748b615678f07d8e3b183efe81ad13b655ca88bfc56ce4589219b2d442860574", size = 103370, upload-time = "2026-11-16T10:12:20.49Z" }
 wheels = [
@@ -280,22 +283,22 @@ wheels = [
 
 [[package]]
 name = "huggingface-hub"
-version = "2.3.0"
+version = "2.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
     { name = "filelock" },
     { name = "fsspec" },
-    { name = "hf-xet", marker = "platform_machine == 'AMD64' or platform_machine == 'ARM64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "hf-xet", marker = "platform_machine == 'AMD64' or platform_machine == 'ARM64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64'" },
     { name = "httpx2" },
     { name = "packaging" },
     { name = "pyyaml" },
     { name = "tqdm" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/46/dd/585639d95f6a987c0bdfb9045f050f4ad67240775644ba7a4fdc5aca3a3b/huggingface_hub-2.3.0.tar.gz", hash = "sha256:0b783b37f200f1d25bef2344a997c7d410f4437fbe9d8fd965f958e75cec7aef", size = 1063410, upload-time = "2026-10-23T08:52:06.594Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b5/3b/2fcef1eabe52aec90fc8cd253cc154da1d02a446d7bbcdec59b4a51d4be7/huggingface_hub-2.4.0.tar.gz", hash = "sha256:13a6158b9e3393d9d3f248ce99074d50c2a0a1449fb9d8e2f710751e2084c188", size = 1066194, upload-time = "2026-10-29T15:30:12.321Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c7/89/5f6ef1162d0323f167b6baab04d1b4bd6a946161a8af6d86f622d9d79aa1/huggingface_hub-2.3.0-py3-none-any.whl", hash = "sha256:5da369600233568a126eb5578754935b2add9446b42d9e2fc0927d56840ac1a5", size = 855161, upload-time = "2026-10-23T08:52:04.78Z" },
+    { url = "https://files.pythonhosted.org/packages/d4/55/ff47f1b082ecf5f43f4bc1e3b932d68eead171dabbbd1a92666c686301d7/huggingface_hub-2.4.0-py3-none-any.whl", hash = "sha256:42ecfd93ede47bdd333daebbf66a32d7bfe2e18752754fe4d2d4f98a0179d801", size = 857021, upload-time = "2026-10-29T15:30:10.421Z" },
 ]
 
 [[package]]
@@ -445,7 +448,7 @@ name = "nvidia-cublas"
 version = "13.4.1.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cuda-nvrtc", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
+    { name = "nvidia-cuda-nvrtc", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/d0/a0/5cd9d4b08a8320f7ca150ee0d66c97e98092922e338336cb4b62da7500c3/nvidia_cublas-13.4.1.3-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:4eb1472bf92b741e7cf24da7978dde251b58ddec2092d9f6a04f3623eb4e9a15", size = 513048232, upload-time = "2026-07-16T09:45:07.751Z" },
@@ -499,7 +502,7 @@ name = "nvidia-cudnn-cu13"
 version = "9.26.0.51"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cublas", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
+    { name = "nvidia-cublas", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/c5/1c/01e1dd3dec6ffe0baaff7e722b8946d867353d05a01301f128f1730fde0b/nvidia_cudnn_cu13-9.26.0.51-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:8e5b4f5eccff721416f70ecf4353172fc4d5cdd8ca869fe6f983a4a5b0147b20", size = 595329497, upload-time = "2026-09-10T16:45:39.945Z" },
@@ -512,7 +515,7 @@ name = "nvidia-cufft"
 version = "12.2.0.57"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-nvjitlink", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
+    { name = "nvidia-nvjitlink", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/07/8d/f650e6d527f9d22b5ded906c000eaebb037721c06d4ecd906df62f300979/nvidia_cufft-12.2.0.57-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:1ed438568ae1088ba2c25789d10205d4104b8b140b7bd942e39a787947a0fb74", size = 218244742, upload-time = "2026-07-16T09:47:08.76Z" },
@@ -534,9 +537,9 @@ name = "nvidia-cusolver"
 version = "12.2.0.11"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cublas", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
-    { name = "nvidia-cusparse", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
-    { name = "nvidia-nvjitlink", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
+    { name = "nvidia-cublas", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "nvidia-cusparse", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "nvidia-nvjitlink", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/60/df/9e6b603f1d64040ce3e076e9bce1b78e2d588d0aabc9783f351cecd861ab/nvidia_cusolver-12.2.0.11-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:8be097fca28de6be0990ab216ee9b804dd51077e1d1d83acf6c9850650bdc64d", size = 250383075, upload-time = "2026-07-16T09:50:16.355Z" },
@@ -549,7 +552,7 @@ name = "nvidia-cusparse"
 version = "12.7.10.12"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-nvjitlink", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
+    { name = "nvidia-nvjitlink", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/60/35/abbd278fb6d039fcfb5175efa10a21007a11878bec59920d84854b47d766/nvidia_cusparse-12.7.10.12-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:597eff2cd83e3ab1d1e3a0dce9c9c879d77cf64ec2659bfdb5af6a5d02e7aaa9", size = 169043093, upload-time = "2026-07-16T09:51:37.058Z" },
@@ -592,7 +595,7 @@ name = "nvidia-nvshmem-cu13"
 version = "3.7.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cuda-cccl", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
+    { name = "nvidia-cuda-cccl", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/81/11/1767ef120299972822a43aceffbc81ac813aad2089d817e36e4e12aa4c9c/nvidia_nvshmem_cu13-3.7.2-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:0e748308b9e0a8a8d81859353f3e6c98fbe85a85f652a915a2ba60149a0bd124", size = 135174619, upload-time = "2026-07-17T19:24:15.404Z" },
@@ -630,7 +633,7 @@ dependencies = [
     { name = "psutil" },
     { name = "pyyaml" },
     { name = "safetensors" },
-    { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
     { name = "torch", version = "2.15.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
     { name = "tqdm" },
     { name = "transformers" },
@@ -748,7 +751,7 @@ name = "pytest"
 version = "9.0.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
     { name = "iniconfig" },
     { name = "packaging" },
     { name = "pluggy" },
@@ -958,18 +961,18 @@ resolution-markers = [
 dependencies = [
     { name = "cuda-bindings", marker = "(sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
     { name = "cuda-toolkit", extra = ["cublas", "cudart", "cufft", "cufile", "cupti", "cusolver", "cusparse", "nvjitlink", "nvrtc", "nvtx"], marker = "(sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "filelock", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "fsspec", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "jinja2", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "networkx", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "filelock", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "fsspec", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "jinja2", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "networkx", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
     { name = "nvidia-cudnn-cu13", marker = "(sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
     { name = "nvidia-cusparselt-cu13", marker = "(sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
     { name = "nvidia-nccl-cu13", marker = "(sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
     { name = "nvidia-nvshmem-cu13", marker = "(sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "setuptools", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "sympy", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "setuptools", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "sympy", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
     { name = "triton", marker = "(sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "typing-extensions", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "typing-extensions", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/17/24/7b9b755e8c4dd2395c6a94bab6a4ed8aded1735ff2538bc63cbba8abeddd/torch-2.15.0-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:593e5fd0c204284890d1c3dff643be34e549e1d24523e13402510f960d4da438", size = 138558517, upload-time = "2026-10-28T15:16:35.918Z" },
@@ -1016,7 +1019,7 @@ name = "tqdm"
 version = "4.70.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/0d/ea/b2a5bd54b28a324dae8211928b2d730b6547500342c7e6c6dea08bd0a485/tqdm-4.70.1.tar.gz", hash = "sha256:cefd0eca11b2a37a3aee776544d4f4ae913f02688135b5556b8788dfa474afc4", size = 171846, upload-time = "2026-09-11T07:25:16.601Z" }
 wheels = [
@@ -1025,7 +1028,7 @@ wheels = [
 
 [[package]]
 name = "transformers"
-version = "5.22.2"
+version = "5.25.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "huggingface-hub" },
@@ -1038,9 +1041,9 @@ dependencies = [
     { name = "tqdm" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/42/54/b040ac523bad74f303d032505e3464cf4794f9d51defc8981ec66001936e/transformers-5.22.2.tar.gz", hash = "sha256:55f57e5cbd7c0b500b7a706daa0ecd76567b56ca139e6e02ef0bba0437e3a763", size = 10383941, upload-time = "2026-11-06T15:42:57.587Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/49/2b/9f972080c2987e490e60d3b00003e88114e4950e905cff83a53c8b0ea51d/transformers-5.25.0.tar.gz", hash = "sha256:9120226c6bf170d69abc3029036799bb5d48e552f7127646a529a5c9309812e2", size = 10913968, upload-time = "2026-12-01T18:03:55.151Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ff/bb/cc0b27a3000ddcf4903d3a26983c8b4c9a36050bbaf05675f353e8bcb08c/transformers-5.22.2-py3-none-any.whl", hash = "sha256:829c2820aff91730b8ec45a4b8ff4be07f586a140b68a9073998b36fa35297dc", size = 13053178, upload-time = "2026-11-06T15:42:54.257Z" },
+    { url = "https://files.pythonhosted.org/packages/dd/e3/4dcdf5799f37a81fc147cf12ff520321132abb4aa7b682d75151fcbe6e47/transformers-5.25.0-py3-none-any.whl", hash = "sha256:8ca7a96cc329e5a053c9e770711e73d7bd9d77240ff62049fca6d253965cda52", size = 13761841, upload-time = "2026-12-01T18:03:52.131Z" },
 ]
 
 [[package]]
@@ -1067,7 +1070,7 @@ version = "0.29.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "annotated-doc" },
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
     { name = "pydantic" },
     { name = "rich" },
     { name = "shellingham" },
