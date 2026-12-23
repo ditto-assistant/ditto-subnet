@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v0.563.0 (2026-12-23)
+
+### Features
+
+- **infra**: Serve Executor v6.2-9B-FP8 and DocPointer v2 0.6B on L4
+  ([#3909](https://github.com/ditto-assistant/ditto-subnet/pull/3909),
+  [`80655c8`](https://github.com/ditto-assistant/ditto-subnet/commit/80655c83201287f7aa8a0d314de0fbd36577e886))
+
+- **popi**: Split security_popi bucket, council fallback, seed catalog
+  ([#3911](https://github.com/ditto-assistant/ditto-subnet/pull/3911),
+  [`bb57dc2`](https://github.com/ditto-assistant/ditto-subnet/commit/bb57dc234d395209bbaec6f4975c6e30b40755f3))
+
+
 ## v0.562.1 (2026-12-23)
 
 ### Bug Fixes
