@@ -899,10 +899,9 @@ def _sanitize_provider_detail(
     max_len: int = 240,
 ) -> str:
     """Scrub secrets and bound upstream provider error text for safe WARNING logs."""
-    window = max_len * 4 + (len(api_key) if api_key else 0)
-    text = raw[:window]
     if api_key:
-        text = text.replace(api_key, "[redacted]")
+        raw = raw.replace(api_key, "[redacted]")
+    text = raw[: max_len * 4]
     return sanitize_public_rationale(text, max_len=max_len) or "empty"
 
 

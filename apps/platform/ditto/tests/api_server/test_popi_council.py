@@ -384,6 +384,34 @@ async def test_openai_compatible_client_logs_sanitized_warning_on_failures(
     assert "SECRET_MINER_SUBMISSION_CODE" not in err_logs
     assert len(err_logs) < 400
 
+    # 3. API key straddling the internal truncation slice boundary cannot partially leak
+    caplog.clear()
+    boundary_key = "custom-provider-token-boundary-9876543210"
+    boundary_body = (" " * 950) + boundary_key + " tail"
+
+    def _boundary_err_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(502, text=boundary_body)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_boundary_err_handler)
+    ) as http_cli:
+        client = OpenAICompatibleCouncilClient(
+            CouncilConfig(api_key=boundary_key),
+            http_client=http_cli,
+        )
+        with pytest.raises(CouncilModelError, match="HTTP 502"):
+            await client.evaluate(
+                judge=judge,
+                system_prompt="SECRET_SYSTEM_PROMPT",
+                user_prompt="SECRET_MINER_SUBMISSION_CODE",
+            )
+
+    boundary_logs = "\n".join(r.getMessage() for r in caplog.records)
+    assert "HTTP 502" in boundary_logs
+    assert "[redacted]" in boundary_logs
+    assert boundary_key[:10] not in boundary_logs
+    assert boundary_key not in boundary_logs
+
 
 def test_dedicated_judge_api_key_env_fails_closed_without_shared_fallback(
     monkeypatch: pytest.MonkeyPatch,
