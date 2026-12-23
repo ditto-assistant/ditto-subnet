@@ -23,7 +23,7 @@ async def observe_shadow_treasury(
 ) -> TreasuryLedgerPin | None:
     config = runtime if runtime is not None else app_state.config
     policy = getattr(config, "treasury_shadow_policy", None)
-    if policy is None:
+    if policy is None or getattr(config, "mode", None) == "pause":
         app_state.treasury_shadow_observer_status = "disabled"
         return None
     app_state.treasury_shadow_observer_status = "observing"
@@ -99,7 +99,7 @@ def shadow_readiness(
         reasons.extend(
             ["shadow_only", "offline_policy_unverified", "weight_adapter_not_active"]
         )
-    if policy is None:
+    if policy is None or getattr(config, "mode", None) == "pause":
         status = "disabled"
         reasons.append("producer_disabled")
     stored = None

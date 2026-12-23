@@ -979,6 +979,7 @@ class LedgerPinMaterializer:
         from ditto.api_server.treasury_runtime import (
             lock_runtime,
             pinned_allocations,
+            runtime_requires_enforcing_pin,
             treasury_runtime,
         )
 
@@ -1023,39 +1024,86 @@ class LedgerPinMaterializer:
                 ),
             )
         self._stage("treasury_observation")
-        treasury: TreasuryPin | None = await observe_shadow_treasury(
-            app_state, schedule, runtime=runtime
-        )
-        if runtime.treasury_weight_enforcement and (
+        enforcing_epoch = runtime.treasury_weight_enforcement and (
             runtime.activation_epoch is None
             or schedule.subnet_epoch_index >= runtime.activation_epoch
-        ):
+        )
+        requires_enforcing = enforcing_epoch and runtime_requires_enforcing_pin(runtime)
+        treasury: TreasuryPin | None = None
+        try:
+            treasury = await observe_shadow_treasury(
+                app_state, schedule, runtime=runtime
+            )
+        except Exception as error:  # noqa: BLE001 - non-enforcing or 0-bps shadow must not block pin
+            if requires_enforcing:
+                raise
+            logger.warning(
+                "treasury observation unavailable for epoch %d (%s); "
+                "continuing without treasury pin",
+                schedule.subnet_epoch_index,
+                type(error).__name__,
+            )
+            treasury = None
+        if enforcing_epoch:
             from ditto.api_server.treasury_weights import enforcing_pin_from_observation
 
             if treasury is None:
-                raise ValueError("enforcing treasury requires finalized observation")
-            async with session_maker() as session:
-                self._stage("treasury_authorization")
-                treasury = await enforcing_pin_from_observation(
-                    app_state, session, treasury, schedule, runtime=runtime
-                )
+                if requires_enforcing:
+                    raise ValueError(
+                        "enforcing treasury requires finalized observation"
+                    )
+            else:
+                try:
+                    async with session_maker() as session:
+                        self._stage("treasury_authorization")
+                        treasury = await enforcing_pin_from_observation(
+                            app_state, session, treasury, schedule, runtime=runtime
+                        )
+                except SQLAlchemyError:
+                    raise
+                except Exception as error:  # noqa: BLE001 - 0-bps legacy collector must not block pin
+                    if requires_enforcing:
+                        raise
+                    logger.warning(
+                        "enforcing treasury authorization unavailable for epoch %d "
+                        "(%s) with 0 bps legacy collector allocation; continuing "
+                        "without enforcing treasury pin",
+                        schedule.subnet_epoch_index,
+                        type(error).__name__,
+                    )
+                    treasury = None
         if treasury is not None:
             # Preserve the shared snapshot cache; this observation belongs only
             # to the epoch being materialized and is replayed from its stored pin.
             snapshot = replace(snapshot, treasury_pin=treasury)
-            if isinstance(treasury, EnforcingTreasuryPin):
-                collector = treasury.policy.collector_hotkey
-                snapshot = replace(
-                    snapshot,
-                    entries=[
-                        e for e in snapshot.entries if e.miner_hotkey != collector
-                    ],
-                    withheld_entries=[
-                        e
-                        for e in (snapshot.withheld_entries or [])
-                        if e.miner_hotkey != collector
-                    ],
+        collector = (
+            treasury.policy.collector_hotkey
+            if isinstance(treasury, EnforcingTreasuryPin)
+            else (
+                runtime.treasury_shadow_policy.collector_hotkey
+                if enforcing_epoch and runtime.treasury_shadow_policy is not None
+                else None
+            )
+        )
+        if collector is not None and (
+            isinstance(treasury, EnforcingTreasuryPin)
+            or any(
+                e.miner_hotkey == collector
+                for e in (
+                    *snapshot.entries,
+                    *(getattr(snapshot, "withheld_entries", None) or ()),
                 )
+            )
+        ):
+            snapshot = replace(
+                snapshot,
+                entries=[e for e in snapshot.entries if e.miner_hotkey != collector],
+                withheld_entries=[
+                    e
+                    for e in (snapshot.withheld_entries or [])
+                    if e.miner_hotkey != collector
+                ],
+            )
         self._stage("draft")
         draft = build_pin_draft(
             schedule,
