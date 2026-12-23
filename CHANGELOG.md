@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.563.3 (2026-12-23)
+
+### Bug Fixes
+
+- **platform,validator,scorer**: Eliminate dueling slice HOL blocking and slot self-isolation
+  ([#3908](https://github.com/ditto-assistant/ditto-subnet/pull/3908),
+  [`1385bd6`](https://github.com/ditto-assistant/ditto-subnet/commit/1385bd6dc4c51c8728151f4d4e35971d88b26df5))
+
+
 ## v0.563.2 (2026-12-23)
 
 ### Bug Fixes
