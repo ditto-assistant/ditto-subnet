@@ -955,7 +955,6 @@ class PopiWeightEnvelope(BaseModel):
     disable_dueling_seasons: bool = False
     disable_top5_confirmations: bool = False
     single_pass_generator_gate: bool = False
-    council_loop_enabled: bool = True
     agent_stage1_quorum: Annotated[int, Field(ge=1, le=3)] = 3
     settings_version: int = 0
     as_of: datetime | None = None
