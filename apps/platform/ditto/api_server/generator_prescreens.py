@@ -22,10 +22,15 @@ So a batch always closes before the next round opens: it never holds the
 panel or the scorer a round needs, and it never races a round's opening.
 
 The lane ships off (``prescreen_enabled``): it spends inference.
+
+A batch of kind ``single_pass`` uses this lane's leases, tickets and wire
+protocol to score never-scored generators for good while rounds are paused.
+What it does differently is in :mod:`ditto.api_server.generator_single_pass`.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -33,7 +38,7 @@ import logging
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, select, text, true, update
@@ -71,10 +76,28 @@ from ditto.api_server.generator_rounds import (
 )
 from ditto.api_server.generator_scorer_capability import (
     ScorerCapability,
+    live_scorer,
     version_refusal,
 )
 from ditto.api_server.generator_scorer_capability import (
     refusal as capability_refusal,
+)
+from ditto.api_server.generator_single_pass import (
+    KIND_PRESCREEN,
+    KIND_SINGLE_PASS,
+    MIN_ANSWERED_SHARE,
+    SINGLE_PASS_TTL,
+    apply_scores,
+    dataset_families,
+    failed_run_agents,
+    full_panel_size,
+    pick_batch,
+    refill_panel,
+    release_unmeasured,
+    requeue_failed,
+    runs_left,
+    single_pass_active,
+    waiting_generators,
 )
 from ditto.db.models import (
     GeneratorPrescreen,
@@ -84,7 +107,7 @@ from ditto.db.models import (
     GeneratorSubmission,
     ValidatorTicket,
 )
-from ditto.db.queries.generator import claimed_fingerprints
+from ditto.db.queries.generator import claimed_fingerprints, restore_superseded
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -102,6 +125,8 @@ if TYPE_CHECKING:
     from ditto.api_server.generator_rounds import ChainPosition
 
 logger = logging.getLogger(__name__)
+
+RunOutcome = Literal["accepted", "duplicate", "refused"]
 
 # Pre-screen indexes start here (2**40), far above any chain-epoch round
 # index; the database pins it (``generator_prescreens_index_check``).
@@ -217,6 +242,13 @@ async def expire_prescreen_tickets(
     return len(tickets)
 
 
+async def batch_settings(
+    session: AsyncSession, row: GeneratorPrescreen
+) -> GeneratorCompetitionSettings:
+    """The policy the batch opened under."""
+    return await settings_at(session, row.settings_revision)
+
+
 async def void_prescreen(
     session: AsyncSession, row: GeneratorPrescreen, reason: str, *, now: datetime
 ) -> None:
@@ -236,6 +268,10 @@ async def void_prescreen(
         .where(GeneratorSubmission.prescreen_index == row.prescreen_index)
         .values(prescreen_index=None, prescreen_score=None)
     )
+    if row.kind == KIND_SINGLE_PASS:
+        await release_unmeasured(
+            session, row, settings=await batch_settings(session, row), now=now
+        )
 
 
 async def void_expired_prescreens(session: AsyncSession, *, now: datetime) -> list[str]:
@@ -250,7 +286,10 @@ async def void_expired_prescreens(session: AsyncSession, *, now: datetime) -> li
         .with_for_update()
     ):
         await void_prescreen(
-            session, row, f"expired: not scored within {PRESCREEN_TTL}", now=now
+            session,
+            row,
+            f"expired: not scored within {row.expires_at - row.opened_at}",
+            now=now,
         )
         notes.append(f"prescreen {row.prescreen_index}: void (expired)")
     return notes
@@ -328,9 +367,9 @@ async def open_prescreen(
     )
     if contract.bench_version is None:
         return None
-    latest = await session.scalar(select(func.max(GeneratorPrescreen.prescreen_index)))
     prescreen = GeneratorPrescreen(
-        prescreen_index=max(int(latest or 0) + 1, PRESCREEN_INDEX_BASE),
+        prescreen_index=await _next_index(session),
+        kind=KIND_PRESCREEN,
         status="generating",
         seed=secrets.token_hex(32),
         settings_revision=resolved.revision,
@@ -347,6 +386,102 @@ async def open_prescreen(
         row.prescreen_index = prescreen.prescreen_index
         row.prescreen_score = None
     return prescreen
+
+
+async def single_pass_blockers(
+    session: AsyncSession, *, resolved: ResolvedSettings, now: datetime
+) -> list[str]:
+    """Why no single-pass batch can open now, apart from an empty queue."""
+    settings = resolved.settings
+    out: list[str] = []
+    if settings.single_pass_mode == "off":
+        out.append("single_pass_mode is off")
+    if not settings.validator_rounds_enabled:
+        out.append("validator_rounds_enabled is false")
+    popi_settings, _ = await popi_lane.load_settings(session)
+    if not popi_settings.single_pass_generator_gate:
+        out.append(
+            "popi_settings.single_pass_generator_gate is false: rounds score generators"
+        )
+    if await session.scalar(
+        select(func.count())
+        .select_from(GeneratorPrescreen)
+        .where(GeneratorPrescreen.status.in_(IN_FLIGHT_PRESCREEN_STATUSES))
+    ):
+        out.append("a batch is in flight")
+    # Rounds only move while the competition is on, so one left in flight by
+    # mode=off must not hold this lane shut.
+    if settings.mode != "off" and await session.scalar(
+        select(func.count())
+        .select_from(GeneratorRound)
+        .where(GeneratorRound.status.in_(IN_FLIGHT_ROUND_STATUSES))
+    ):
+        out.append("a generator round is in flight")
+    scorer = await live_scorer(session, now=now)
+    refused = capability_refusal(scorer, settings.cases_per_seed)
+    if refused is not None:
+        out.append(refused)
+    contract = await choose_round_bench_version(
+        session,
+        cases_per_column=settings.cases_per_seed,
+        now=now,
+        min_round_validators=settings.min_round_validators,
+    )
+    if contract.bench_version is None:
+        out.append(contract.reason or "no bench contract can run")
+    panel = (await select_round_panel(session, settings)).panel
+    if len(panel) < full_panel_size(settings):
+        out.append(
+            f"only {len(panel)} of {full_panel_size(settings)} panel agents can run"
+        )
+    return out
+
+
+async def open_single_pass(
+    session: AsyncSession, *, resolved: ResolvedSettings, now: datetime
+) -> GeneratorPrescreen | None:
+    """Open the next single-pass batch if the lane is on, idle and able to
+    finish one, else None (caller commits). Nothing is opened that would only
+    be void: a void batch costs its generators an attempt."""
+    settings = resolved.settings
+    if not single_pass_active(settings):
+        return None
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(:key)"), {"key": _OPEN_LOCK_KEY}
+    )
+    picked = pick_batch(await waiting_generators(session, settings), settings, now=now)
+    if not picked or await single_pass_blockers(session, resolved=resolved, now=now):
+        return None
+    contract = await choose_round_bench_version(
+        session,
+        cases_per_column=settings.cases_per_seed,
+        now=now,
+        min_round_validators=settings.min_round_validators,
+    )
+    assert contract.bench_version is not None
+    batch = GeneratorPrescreen(
+        prescreen_index=await _next_index(session),
+        kind=KIND_SINGLE_PASS,
+        status="generating",
+        seed=secrets.token_hex(32),
+        settings_revision=resolved.revision,
+        cases_per_column=settings.cases_per_seed,
+        bench_version=contract.bench_version,
+        columns=[_column(index, row) for index, row in enumerate(picked)],
+        panel=(await select_round_panel(session, settings)).panel,
+        opened_at=now,
+        expires_at=now + SINGLE_PASS_TTL,
+    )
+    session.add(batch)
+    await session.flush()
+    for row in picked:
+        row.single_pass_index = batch.prescreen_index
+    return batch
+
+
+async def _next_index(session: AsyncSession) -> int:
+    latest = await session.scalar(select(func.max(GeneratorPrescreen.prescreen_index)))
+    return max(int(latest or 0) + 1, PRESCREEN_INDEX_BASE)
 
 
 async def advance_prescreens(
@@ -369,6 +504,19 @@ async def advance_prescreens(
             f"{len(opened.columns)} column(s) of {opened.cases_per_column} cases, "
             f"panel {len(opened.panel)}"
         )
+    requeued = await requeue_failed(session, resolved.settings)
+    if requeued:
+        notes.append(f"single pass: requeued {requeued} failed in shadow")
+    single = await open_single_pass(session, resolved=resolved, now=now)
+    if single is not None:
+        notes.append(
+            f"single pass {single.prescreen_index}: opened with "
+            f"{len(single.columns)} generator(s) of {single.cases_per_column} cases, "
+            f"panel {len(single.panel)}"
+        )
+    applied = await apply_scores(session, resolved.settings, now=now)
+    if applied:
+        notes.append(f"single pass: applied {applied} recorded score(s)")
     for note in notes:
         logger.info("generator prescreens: %s", note)
     return notes
@@ -391,7 +539,7 @@ class PrescreenLease:
 def prescreen_score_params(
     settings: GeneratorCompetitionSettings,
 ) -> dict[str, float | int]:
-    """The ``challenge.ScoreParams`` a batch is scored with: the round policy
+    """The ``challenge.ScoreParams`` a pre-screen is scored with: the round policy
     at the batch's case count, with panel minimums no larger than its panel."""
     params = dict(settings.score_params())
     params["target_cases"] = settings.prescreen_cases
@@ -495,11 +643,17 @@ async def lease_prescreen_work(
     ``infra:`` reason, and one whose generation lease keeps expiring is void.
     """
     settings = resolved.settings
-    if settings.mode == "off" or not settings.prescreen_enabled:
+    kinds = []
+    if settings.mode != "off" and settings.prescreen_enabled:
+        kinds.append(KIND_PRESCREEN)
+    if single_pass_active(settings):
+        kinds.append(KIND_SINGLE_PASS)
+    if not kinds:
         return None
     row = await session.scalar(
         select(GeneratorPrescreen)
         .where(
+            GeneratorPrescreen.kind.in_(kinds),
             GeneratorPrescreen.status.in_(("generating", "scoring")),
             (GeneratorPrescreen.lease_id.is_(None))
             | (GeneratorPrescreen.lease_expires_at <= now),
@@ -546,8 +700,11 @@ async def lease_prescreen_work(
             lease_id=row.lease_id,
             round_index=row.prescreen_index,
             lease_expires_at=row.lease_expires_at,
-            params=prescreen_score_params(
-                await settings_at(session, row.settings_revision)
+            params=(
+                # A single pass scores exactly as a round column does.
+                (await batch_settings(session, row)).score_params()
+                if row.kind == KIND_SINGLE_PASS
+                else prescreen_score_params(await batch_settings(session, row))
             ),
             matrix=await build_prescreen_matrix(session, row),
         )
@@ -598,7 +755,8 @@ async def record_prescreen_generation(
     A column that fails on its pre-screen seed scores zero once the batch is
     scored (:func:`_finish_prescreen`), and its generator is not rejected: a
     batch asks for ``prescreen_cases``, which rounds never ask for, so
-    rejection stays a round's verdict.
+    rejection stays a round's verdict. A single pass does ask for a round's
+    cases, so in ``enforce`` it rejects as a round does.
     """
     row = _check_lease(
         await get_prescreen(session, payload.round_index, for_update=True),
@@ -685,6 +843,8 @@ async def record_prescreen_generation(
     row.generation = generation
     row.lease_id = None
     row.lease_expires_at = None
+    if row.kind == KIND_SINGLE_PASS:
+        await _reject_failed_generators(session, row, summary, now=now)
     if not column_cases:
         # Every column failed on its own seed (a scorer that cannot serve the
         # request reports a fault instead, above). The panel has nothing to
@@ -706,12 +866,50 @@ async def record_prescreen_generation(
         raise RoundResultRejected("dataset_base64 is not valid base64") from exc
     if hashlib.sha256(dataset).hexdigest() != payload.dataset_sha256:
         raise RoundResultRejected("dataset bytes do not match dataset_sha256")
+    if row.kind == KIND_SINGLE_PASS:
+        # Up to 32 MB of JSON: parse it off the event loop.
+        row.generation = {
+            **generation,
+            "families": await asyncio.to_thread(dataset_families, dataset),
+        }
     row.dataset_bytes = dataset
     row.dataset_sha256 = payload.dataset_sha256
     row.column_cases = column_cases
     row.status = "running"
     await session.flush()
     return row
+
+
+async def _reject_failed_generators(
+    session: AsyncSession,
+    row: GeneratorPrescreen,
+    summary: list[dict[str, Any]],
+    *,
+    now: datetime,
+) -> None:
+    """In a batch opened in ``enforce``, reject a generator whose build or pack
+    failed on its pass seed, as ``generator_rounds.record_generation`` does. A
+    batch opened in ``shadow`` rejects nobody, even if the mode has changed
+    since. A sandbox failure never gets here: the scorer reports a fault."""
+    if (await batch_settings(session, row)).single_pass_mode != "enforce":
+        return
+    frozen = {column["column_id"]: column for column in row.columns}
+    for result in summary:
+        if result["ok"]:
+            continue
+        sub = await session.get(
+            GeneratorSubmission,
+            UUID(frozen[result["column_id"]]["submission_id"]),
+            with_for_update=True,
+        )
+        if sub is not None and sub.status == "active":
+            sub.status = "rejected"
+            sub.status_reason = (
+                f"single_pass_generation_failed: batch {row.prescreen_index} "
+                f"column {result['column_id']}: {result['error'] or 'invalid pack'}"
+            )[:1000]
+            sub.updated_at = now
+            await restore_superseded(session, sub, now=now)
 
 
 async def record_prescreen_fault(
@@ -760,12 +958,15 @@ async def _drop_ineligible(
     """Drop seated panel agents that can no longer run (banned or held since
     the batch opened; caller commits), as a round does. A dropped agent keeps
     its slot, marked with why and when, its live lease is expired, and it is
-    never leased or scored in this batch again."""
+    never leased or scored in this batch again. In a single pass an agent
+    whose runs keep failing loses its seat too."""
     if row.status != "running":
         return {}
     # Canonical text, so a slot stored in another text form still matches.
     seated = sorted({str(UUID(slot["agent_id"])) for slot in seated_panel(row)})
     blocked = await panel_ineligibility(session, seated)
+    if row.kind == KIND_SINGLE_PASS:
+        blocked = {**await failed_run_agents(session, row, now=now), **blocked}
     if not blocked:
         return {}
     row.panel = [
@@ -801,8 +1002,14 @@ async def close_prescreen_if_reported(
     if row.status != "running":
         return False
     await _drop_ineligible(session, row, now=now)
+    settings = await batch_settings(session, row)
+    if row.kind == KIND_SINGLE_PASS:
+        await refill_panel(session, row, settings)
+        if len(seated_panel(row)) < full_panel_size(settings):
+            # A short panel is on another scale. Another owner may become
+            # runnable before the batch expires, while it may lease more runs.
+            return await _void_if_runs_exhausted(session, row, settings, now=now)
     seated = seated_panel(row)
-    settings = await settings_at(session, row.settings_revision)
     if len(seated) < int(prescreen_score_params(settings)["min_panel"]):
         await void_prescreen(
             session, row, "too few eligible panel agents remain", now=now
@@ -817,7 +1024,9 @@ async def close_prescreen_if_reported(
     )
     # A panel slot stores its agent id as text; compare as UUIDs.
     if not all(UUID(slot["agent_id"]) in reported for slot in seated):
-        return False
+        return row.kind == KIND_SINGLE_PASS and await _void_if_runs_exhausted(
+            session, row, settings, now=now
+        )
     await expire_prescreen_tickets(
         session, row, now=now, detail="pre-screen closed: every panel agent reported"
     )
@@ -825,6 +1034,32 @@ async def close_prescreen_if_reported(
     row.lease_id = None
     row.lease_expires_at = None
     await session.flush()
+    return True
+
+
+async def _void_if_runs_exhausted(
+    session: AsyncSession,
+    row: GeneratorPrescreen,
+    settings: GeneratorCompetitionSettings,
+    *,
+    now: datetime,
+) -> bool:
+    """Void a single pass that is not complete, may lease no more runs and has
+    none live: waiting for it to expire would only block the next batch."""
+    if await runs_left(session, row, settings) > 0:
+        return False
+    live = await session.scalar(
+        select(func.count())
+        .select_from(GeneratorPrescreenAttempt)
+        .where(
+            GeneratorPrescreenAttempt.prescreen_index == row.prescreen_index,
+            GeneratorPrescreenAttempt.status == "leased",
+            GeneratorPrescreenAttempt.ticket_deadline > now,
+        )
+    )
+    if live:
+        return False
+    await void_prescreen(session, row, "infra: too many panel runs failed", now=now)
     return True
 
 
@@ -836,7 +1071,7 @@ async def drop_ineligible_prescreen_agents(
     (``generator_rounds.drop_ineligible_panel_agents``'s twin). Returns one
     note per change."""
     dropped = await _drop_ineligible(session, row, now=now)
-    if not dropped:
+    if not dropped and row.kind != KIND_SINGLE_PASS:
         return []
     notes = [
         f"prescreen {row.prescreen_index}: dropped panel agent {agent_id} ({reason})"
@@ -869,7 +1104,17 @@ async def record_prescreen_score(
         sub = await session.get(
             GeneratorSubmission, UUID(column["submission_id"]), with_for_update=True
         )
-        if sub is not None and sub.prescreen_index == row.prescreen_index:
+        if sub is None:
+            continue
+        if row.kind == KIND_SINGLE_PASS:
+            # A case too few agents answered leaves the pack unmeasured, not
+            # at zero; _finish_prescreen returns its generator to the queue.
+            if (
+                sub.single_pass_index == row.prescreen_index
+                and column_score.pack.status == "scored"
+            ):
+                sub.single_pass_score = column_score.pack.score
+        elif sub.prescreen_index == row.prescreen_index:
             sub.prescreen_score = column_score.pack.score
             sub.updated_at = now
     row.score = payload.score.model_dump(mode="json")
@@ -888,11 +1133,11 @@ async def _finish_prescreen(
 ) -> None:
     """Close a batch as scored. A column that produced no valid pack on its
     seed scores zero here, once the batch is known to finish: a void batch
-    keeps no score (:func:`void_prescreen`)."""
+    keeps no score (:func:`void_prescreen`). In a single pass it gets no score:
+    it was rejected, or waits for a pass that counts (``requeue_failed``)."""
     generated = row.column_cases or {}
-    for column in row.columns:
-        if column["column_id"] in generated:
-            continue
+    failed = [c for c in row.columns if c["column_id"] not in generated]
+    for column in failed if row.kind == KIND_PRESCREEN else ():
         sub = await session.get(
             GeneratorSubmission, UUID(column["submission_id"]), with_for_update=True
         )
@@ -905,6 +1150,17 @@ async def _finish_prescreen(
     row.lease_id = None
     row.lease_expires_at = None
     await session.flush()
+    if row.kind == KIND_SINGLE_PASS:
+        await release_unmeasured(
+            session,
+            row,
+            settings=await batch_settings(session, row),
+            now=now,
+            failed=[UUID(column["submission_id"]) for column in failed],
+        )
+        # Whether scores may be written is the live switch, not the batch's.
+        await apply_scores(session, (await load_settings(session)).settings, now=now)
+        await session.flush()
 
 
 # --- validator panel runs ---------------------------------------------------
@@ -917,11 +1173,16 @@ async def _finish_prescreen(
 
 
 async def running_prescreen(
-    session: AsyncSession, *, for_update: bool = False
+    session: AsyncSession,
+    *,
+    for_update: bool = False,
+    kinds: tuple[str, ...] = (KIND_PRESCREEN, KIND_SINGLE_PASS),
 ) -> GeneratorPrescreen | None:
     stmt = (
         select(GeneratorPrescreen)
-        .where(GeneratorPrescreen.status == "running")
+        .where(
+            GeneratorPrescreen.status == "running", GeneratorPrescreen.kind.in_(kinds)
+        )
         .order_by(GeneratorPrescreen.prescreen_index)
         .limit(1)
     )
@@ -950,7 +1211,12 @@ async def pending_prescreen_agents(
     session: AsyncSession, row: GeneratorPrescreen, *, now: datetime
 ) -> list[UUID]:
     """Seated panel agents with no accepted result and no live lease, in panel
-    order."""
+    order. None once a single pass has leased all the runs it may."""
+    if (
+        row.kind == KIND_SINGLE_PASS
+        and await runs_left(session, row, await batch_settings(session, row)) <= 0
+    ):
+        return []
     done = set(
         await session.scalars(
             select(GeneratorPrescreenResult.agent_id).where(
@@ -1012,9 +1278,11 @@ async def record_prescreen_result(
     results: list[GeneratorRoundCaseResult],
     signature: str,
     now: datetime,
-) -> bool:
-    """Store one agent's results; ``False`` when the agent already reported.
-    Moves the batch to scoring once every panel agent reported."""
+) -> RunOutcome:
+    """Store one agent's results; ``duplicate`` when the agent already reported.
+    Moves the batch to scoring once every panel agent reported. A single pass
+    also refuses a run that answered too few cases (``refused``): it keeps the
+    failed attempt, stores no result, and leases the agent again."""
     existing = await session.get(
         GeneratorPrescreenResult, (row.prescreen_index, agent_id)
     )
@@ -1026,7 +1294,15 @@ async def record_prescreen_result(
         attempt.status = "completed"
         attempt.finished_at = now
     if existing is not None:
-        return False
+        return "duplicate"
+    answered = sum(1 for r in results if not r.fault)
+    if row.kind == KIND_SINGLE_PASS and answered < MIN_ANSWERED_SHARE * len(results):
+        if attempt is not None:
+            attempt.status = "failed"
+            attempt.detail = f"answered only {answered} of {len(results)} cases"
+        await session.flush()
+        await close_prescreen_if_reported(session, row, now=now)
+        return "refused"
     session.add(
         GeneratorPrescreenResult(
             prescreen_index=row.prescreen_index,
@@ -1035,12 +1311,12 @@ async def record_prescreen_result(
             ticket_deadline=ticket_deadline,
             run_id=run_id,
             results=[r.model_dump(mode="json") for r in results],
-            answered=sum(1 for r in results if not r.fault),
-            faulted=sum(1 for r in results if r.fault),
+            answered=answered,
+            faulted=len(results) - answered,
             signature=signature,
             recorded_at=now,
         )
     )
     await session.flush()
     await close_prescreen_if_reported(session, row, now=now)
-    return True
+    return "accepted"

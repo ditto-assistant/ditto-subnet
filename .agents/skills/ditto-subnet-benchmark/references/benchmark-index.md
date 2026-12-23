@@ -69,7 +69,7 @@ rg -n 'BenchVersion|v8|Composite|Score|capabilit' \
   services/dittobench-api/internal services/dittobench-api/cmd ditto/validator
 rg -n 'seed|baseline|run_size|efficiency' \
   services/dittobench-api/internal research/dittobench-datagen
-rg -n 'longmemeval|hermes|openclaw' services/dittobench-api/integrations
+rg -n 'longmemeval|hermes' services/dittobench-api/integrations
 rg -n 'request_job|submit_score|set_weights' ditto/validator apps/platform/ditto
 rg -n 'weight_eligible|workspace_capability|repair_score_micros' \
   research/dittobench-coding-datagen miners/dittobench-coding-starter-kit

@@ -659,6 +659,18 @@ def test_generator_queue_table_filter_and_json(
     assert "Challenger queue: 1 waiting, 1 in flight, 1 awaiting qualification" in out
     assert "permit-history-generator v2" in out
     assert "Round 26300" in out
+    assert "Rounds paused" not in out
+
+    # A paused competition says so instead of implying the queue is moving.
+    monkeypatch.setattr(
+        _ObservabilityFakeClient,
+        "queue",
+        {**_SAMPLE_QUEUE, "rounds_paused_reason": "single_pass_generator_gate_active"},
+    )
+    assert gen_cmd.run(_parse_generator_args("queue")) == 0
+    out = capsys.readouterr().out
+    assert "Rounds paused (single_pass_generator_gate_active)" in out
+    monkeypatch.setattr(_ObservabilityFakeClient, "queue", _SAMPLE_QUEUE)
 
     # Filter by short UUID prefix.
     assert gen_cmd.run(_parse_generator_args("queue", "1e5a9d7b")) == 0

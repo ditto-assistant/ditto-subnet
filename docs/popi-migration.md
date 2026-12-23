@@ -17,7 +17,7 @@ Confirm both PoPI migrations are applied on production Platform Postgres:
 | `apps/platform/alembic/versions/2026_12_20_add_popi_mechanism.py` | `e92a4b7d3f10` | Creates `popi_settings`, `popi_settings_audit`, `popi_capabilities`, `popi_receipts`, `popi_evaluations` (default `mode = 'off'`, all cost-cut toggles `false`). |
 | `apps/platform/alembic/versions/2026_12_20_za_add_popi_dynamic_burn.py` | `f14c8d2a9b31` | Adds dynamic innovation-scaled burn capacity fields (`agent_target_active_credits`, `generator_target_active_credits`, `gate_target_active_submissions`, `min_burn_bps`). |
 | `apps/platform/alembic/versions/2026_12_23_add_popi_eval_retry_and_generator_semver.py` | `e61c3f9a8b52` | Adds evaluation retry superseding metadata (`superseded_at`, `superseded_by`, `superseded_reason`) and optional `generator_semver` tracking on `popi_receipts` and `popi_capabilities`. |
-| `apps/platform/alembic/versions/2026_12_23_zc_add_popi_impact_records.py` | `b94f6c2d1e85` | Adds append-only `popi_impact_records`, the impact columns on `popi_receipts`, and `popi_settings.impact_thresholds`. Existing receipts are not rewritten. |
+| `apps/platform/alembic/versions/2026_12_23_zd_add_popi_impact_records.py` | `c3f81d7a2e96` | Adds append-only `popi_impact_records`, the impact columns on `popi_receipts`, and `popi_settings.impact_thresholds`. Existing receipts are not rewritten. |
 
 Check the live migration head (read-only):
 
@@ -209,26 +209,49 @@ A new agent receipt needs an on/off test of its feature. Platform checks this wh
 | Outcome | Rule | Can it be minted? |
 | --- | --- | --- |
 | `gain` | The metric improves by at least `min_gain`, and the interval is entirely above zero | Yes |
-| `neutral` | The interval rules out a drop of `max_neutral_drop` or more | Only if a blind side-by-side comparison clearly prefers the feature |
+| `neutral` | The interval rules out a drop of more than `max_neutral_drop` | Only if a blind side-by-side comparison clearly prefers the feature |
 | `harm` | The interval is entirely below zero | No. Fix the feature and measure again |
 | `not_measured` | No record, too few questions, or an interval too wide to rule out a meaningful drop | No |
 
 Platform decides the outcome from the numbers. The operator does not choose it.
 
-### Thresholds that need the owner's confirmation
+### Thresholds
 
-**These defaults are proposed, not approved.** `settings.impact_thresholds.owner_confirmed` stays `false` until Peyton approves them. Change them with `set_popi_settings`; every change is audited.
+Peyton approved these defaults on 2026-12-23. The deploy does not record that approval: `owner_confirmed` stays `false`, and the public guide calls the numbers proposed, until an operator makes the call below. Every change is audited.
 
-| Setting | Proposed default | Meaning |
+| Setting | Default | Meaning |
 | --- | --- | --- |
 | `min_sample_size` | `1000` | Fewest questions answered both on and off |
 | `min_confidence_level` | `0.95` | Lowest accepted interval level |
 | `min_gain` | `0.02` | Smallest improvement called a gain (2 points). A smaller real gain is `neutral` |
-| `max_neutral_drop` | `0.01` | Drop that a `neutral` result must rule out (1 point) |
+| `max_neutral_drop` | `0.01` | A `neutral` result must rule out a larger drop than this (1 point) |
 | `min_blind_comparisons` | `100` | Fewest blind comparisons, ties included |
 | `min_blind_preference` | `0.60` | Share that must prefer the feature, with a tie counted as half. The 95% interval must also exclude an even split |
 
 A `neutral` result usually needs more than the minimum sample: at least 1,900 questions if 5% of answers differ between on and off, and at least 3,800 if 10% differ.
+
+To record the approval, read `settings_view.version` and `settings_view.settings.mode` from `get_popi_status`, then call `set_popi_settings`. Use the live mode in the confirmation phrase. This example is for `enforce`:
+
+```json
+{
+  "expectedVersion": "<settings_view.version as a number>",
+  "settings": {
+    "impact_thresholds": {
+      "owner_confirmed": true,
+      "min_sample_size": 1000,
+      "min_confidence_level": 0.95,
+      "min_gain": 0.02,
+      "max_neutral_drop": 0.01,
+      "min_blind_comparisons": 100,
+      "min_blind_preference": 0.6
+    }
+  },
+  "reason": "Peyton approved the PoPI impact thresholds on 2026-12-23",
+  "confirmation": "APPLY POPI ENFORCE"
+}
+```
+
+If the owner has not approved a later change, set `owner_confirmed` to `false` in the same call.
 
 ### Minting an agent receipt
 
@@ -330,7 +353,41 @@ Once `hybrid` is stable (or immediately upon entering `enforce`), disable legacy
 | `disable_continual_retests` | Stops background continual retest scheduling on active KOTH agents. |
 | `disable_dueling_seasons` | Stops head-to-head KOTH dueling seasons. |
 | `disable_top5_confirmations` | Stops expensive top-5 confirmation reruns. |
-| `single_pass_generator_gate` | Runs generator submissions through a single-pass Stage-1 discrimination gate. |
+| `single_pass_generator_gate` | Pauses multi-epoch rounds. New generators then get their score from the single-pass scorer (Step 4.3.1), which has its own switch. |
+
+While `single_pass_generator_gate` is `true`, rounds are paused and no generator gets a first score unless the single-pass scorer is on; see 4.3.1.
+
+#### Step 4.3.1 — Score waiting generators with the single-pass scorer
+
+The council reads `round_score`. The single-pass scorer writes it for each never-scored generator from one panel run (`apps/platform/ditto/api_server/generator_single_pass.py`). It ships off (`single_pass_mode`, a generator competition setting) and spends inference, so turn it on only with explicit approval.
+
+1. Read `get_generator_single_pass` (`{}`). `waiting` is the queue, paid first, then oldest. The only blocker should be `single_pass_mode is off`.
+2. Read `get_generator_competition_settings` and send every effective field back with `set_generator_competition_settings`, changing only `single_pass_mode` to `"shadow"`. Keep `mode` as it is, normally `enforce`, so the confirmation is `APPLY GENERATOR COMPETITION ENFORCE`. **Do not use `mode=off` to pause uploads:** it also stops dueling seasons, and bench v16+ agent runs lease only with a ready dueling slice, so agent scoring stalls.
+3. A batch opens within a minute. Read `get_generator_single_pass` with its `batchIndex`: panel, runs, scores, live families, `frontier_ceiling`, and metered cost.
+4. When the evidence looks right, repeat step 2 with `"enforce"`. The next tick copies the shadow scores to `round_score` without running anyone again, and the council picks up each generator at or above `generator_gate_discrimination_floor`.
+5. To stop, set `single_pass_mode` to `"off"`. Recorded scores stay. An open batch leases nothing more and is void when it expires, which returns its generators to the queue.
+
+A generator whose own build or pack fails gets no score. A batch is judged by the mode it opened under, so a shadow batch rejects nobody, even if you switch to `enforce` while it runs. Its failures appear in `failed_in_shadow`. After the switch each gets one more pass on a fresh seed, and only failing that one rejects it, with the reason in the submission's `status_reason`. Review `failed_in_shadow` before step 4 if you want to warn those miners first.
+
+An infrastructure failure never scores a generator: it returns to the queue after `retry_backoff_seconds`, up to `single_pass_max_attempts`. Raise that setting to requeue one shown as `exhausted`.
+
+**Uploads.** While uploads are open, new generators join the queue and are scored too, at about $0.50 each. Paid ones always go first, and unpaid ones go last. A miner who uploads again replaces their waiting generator, so a paid place is lost if the replacement is unpaid.
+
+**Sharing with dueling and agent scoring.** A batch does not starve either:
+
+- Dueling slices have their own workers and leases on the challenge scorer. The scorer host runs four generators at a time across all its work, and a default batch uses at most three (`single_pass_columns`), so it always leaves one place for a slice. At 4 or more a slice can wait for one of the batch's generators to finish. Season batteries take turns with batches, as they did with rounds.
+- On validators, a panel run takes the slot `generator_round_reserved_slots` already holds back for rounds. Each validator runs one at a time, and canonical agent work keeps its other slots. Slots are reserved for as long as the scorer is on or `mode` is not `off`, whether or not a batch is running.
+
+**Scale.** A pass uses a round column's cases, panel and formula, so the 0.15 floor keeps its meaning. Replaying the 589 miner columns of the v19 and v20 rounds (76 rounds, 197 generators) reproduced every pre-frontier column score to within 0.00001, and showed what a cheaper pass would change:
+
+| Pass | Bias | Mean error | Same side of 0.15 |
+| --- | --- | --- | --- |
+| 70 cases, 5 agents (shipped) | 0 | 0 | 100% |
+| 32 cases, 5 agents | 0.000 | 0.015 | 94.6% |
+| 70 cases, 4 agents | -0.032 | 0.035 | 86.7% |
+| 70 cases, 3 agents | -0.068 | 0.070 | 68.8% |
+
+Two limits. The same generator in two successive rounds, on new seeds and a changed panel, differed by 0.069 on average and landed on the same side of the floor 71% of the time, so one pass near 0.15 is as noisy as one round. And a pass measures no frontier credit: 44 of those 589 columns (7.5%) passed 0.15 only because an oracle later attested their unsolved cases. `frontier_ceiling` marks the scores that could apply to.
 
 ### Step 4.4 — `hybrid → enforce` (100% PoPI / PoBI + dynamic burn)
 

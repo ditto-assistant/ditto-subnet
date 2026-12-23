@@ -8856,12 +8856,9 @@ async def submit_score(
                     before=agent.created_at,
                     exclude_agent_id=agent_id,
                 )
-                # Which earlier artifacts the subnet had itself published by the
-                # time this one was uploaded. Read against the release policy as
-                # it stood *then*, not as it stands now: judging a past upload
-                # by today's embargo would retroactively change what the miner
-                # could have downloaded. Audited public fetches remain proof of
-                # publication even after release policy is paused or tightened.
+                # The policy this miner uploaded under labels the audit entry
+                # below. It does not decide what was public: that is
+                # `list_public_source_releases`, over every policy revision.
                 submitted_at_utc = (
                     agent.created_at.replace(tzinfo=UTC)
                     if agent.created_at.tzinfo is None
@@ -8889,7 +8886,9 @@ async def submit_score(
                 )
                 # Every earlier generation, not only each owner's representative:
                 # a released sibling of the representative is still public, and
-                # it is usually the artifact that explains a match.
+                # it is usually the artifact that explains a match. Source that
+                # went public under an earlier revision stays public here after
+                # a longer embargo or `disclosure = never`.
                 published_before = await list_public_source_releases(
                     session,
                     agent_ids=list(
@@ -8903,7 +8902,6 @@ async def submit_score(
                         }
                     ),
                     quorum=SCORING_QUORUM,
-                    policy=release_policy,
                 )
                 decision = evaluate_duplicate_signals(
                     agent_id=agent_id,

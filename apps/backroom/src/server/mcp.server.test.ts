@@ -676,6 +676,7 @@ describe('Backroom MCP tools', () => {
         'reinstate_generator_submission',
         'list_generator_rounds',
         'list_generator_prescreens',
+        'get_generator_single_pass',
         'get_generator_round',
         'preview_generator_round',
         'get_generator_scorer',

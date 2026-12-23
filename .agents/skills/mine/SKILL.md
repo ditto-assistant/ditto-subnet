@@ -74,9 +74,8 @@ local slice with `challenge-scorer reproduce-slice` from the **public default
 generator only** (`miners/dittobench-generator-starter-kit` in all five
 columns, owner `""`, a throwaway local season secret and anchor), passes it to
 the local scorer, and prints the composite plus each column's mean. Live
-columns come from the top eligible miner generators and stay private until
-their source is released, so a local v16 score is a shape check, not a
-prediction. `--no-slice` scores the datagen half only; `--slice-sandbox docker`
+columns come from the top eligible miner generators and stay private, so a
+local v16 score is a shape check, not a prediction. `--no-slice` scores the datagen half only; `--slice-sandbox docker`
 runs the generator isolated.
 
 ## Practice loops (do not collapse these)

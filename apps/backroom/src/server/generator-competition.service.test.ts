@@ -465,6 +465,51 @@ describe('generator competition MCP tools', () => {
     }
   })
 
+  it('reads the single-pass scorer status and one batch', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
+    const batch = {
+      prescreen_index: 1099511627777, kind: 'single_pass', status: 'scored',
+      opened_at: '2026-12-23T06:00:00Z', expires_at: '2026-12-23T10:00:00Z',
+      settings_revision: 23, cases_per_column: 70, bench_version: 20, lease_attempts: 1,
+      columns: [], panel: [{ agent_id: RUN, owner_key: 'coldkey:panel', champion: false, reference: false, replacement: true }],
+    }
+    const paths: Array<string> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const path = url.replace('https://platform-api.heyditto.ai/api/v1/admin/generator-competition', '')
+      paths.push(path)
+      if (path === '/single-pass?limit=10&offset=0') {
+        return Response.json({
+          mode: 'shadow', single_pass_generator_gate: true, blockers: ['a batch is in flight'],
+          cases_per_generator: 70, panel_size: 5, generators_per_batch: 4,
+          waiting: [{
+            submission_id: SUBMISSION, miner_hotkey: '5Miner', owner_key: 'coldkey:abc', paid: true,
+            submitted_at: '2026-12-19T20:16:51Z', attempts: 0, retry_at: null, exhausted: false,
+          }],
+          recorded: 1, unapplied: 1, failed_in_shadow: [SUBMISSION], batches: [batch],
+        })
+      }
+      return Response.json({
+        batch, seed: 'ab'.repeat(32), score_params: { min_panel: 3 }, attempts: [], results: [], panel_cost_usd: 2.1,
+        columns: [{
+          column_id: 'c0', submission_id: SUBMISSION, miner_hotkey: '5Miner', source_sha256: 'cd'.repeat(32),
+          generated: true, generation_error: null, status: 'scored', score: 0.12, frontier_ceiling: 0.3, round_score: null,
+          families: [{ family: 'rota-pair', cases: 70, credit: 12.6, discriminating: 40, trivial: 10, unsolved: 20, duplicate: 0, insufficient_panel: 0 }],
+        }],
+      })
+    }))
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+    try {
+      expect(json(await client.callTool({ name: 'get_generator_single_pass', arguments: {} })))
+        .toMatchObject({ waiting: [{ paid: true }], failed_in_shadow: [SUBMISSION], batches: [{ kind: 'single_pass', panel: [{ replacement: true }] }] })
+      expect(json(await client.callTool({ name: 'get_generator_single_pass', arguments: { batchIndex: 1099511627777 } })))
+        .toMatchObject({ columns: [{ frontier_ceiling: 0.3, families: [{ family: 'rota-pair' }] }] })
+      expect(paths).toEqual(['/single-pass?limit=10&offset=0', '/single-pass/1099511627777'])
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
   it('admits challenger columns up to the round column capacity', () => {
     // Platform bounds counted plus challenger columns at 8 (MAX_ROUND_COLUMNS),
     // so a revision with three challengers beside five counted columns must

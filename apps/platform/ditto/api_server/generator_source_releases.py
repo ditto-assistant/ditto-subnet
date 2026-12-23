@@ -1,14 +1,22 @@
 """Publish every paid or pinned generator's exact source after its embargo.
 
-The rule: **a generator whose source was paid or pinned goes public after the
-embargo; one that was neither stays private.** Generator pay itself does not
-change.
+All of this holds while the source release policy is public. Under
+``disclosure = never`` no row is ever marked released and the public route
+serves no miner archive, not even one released before. The rows and their
+clocks are still kept (they record payments and pins), but no public read shows
+a clock. A row already released keeps ``released_at``: that source really was
+public, which is what copy checks need to know.
+
+The rule under a public policy: **a generator whose source was paid or pinned
+goes public after the embargo; one that was neither stays private.** Generator
+pay itself does not change.
 
 *Pinned* means it held a column in a bench v16+ dueling season.
 ``dueling-bench.md`` section 2 ("Delayed reproducibility"): a v16 slice is
 reproducible once the season is revealed and every generator that held one of
-its columns has its exact pinned archive published. Publishing is part of the
-contract (season open refuses ``disclosure = never``).
+its columns has its exact pinned archive published. Under ``disclosure =
+never`` that last input is missing: seasons still run, and the public can check
+the commitment, seeds and signed digests but cannot regenerate a miner column.
 
 *Paid* means a ledger epoch paid it generator weight: the epoch's pin served
 a generator track share, the generator competition was in ``enforce`` mode,
@@ -25,7 +33,9 @@ For one submission:
   closed_at of the first season that pinned it + embargo_hours)``
 * ``paid_release_at = first_paid_at + embargo_hours``
 * ``notice_release_at = created_at + embargo_hours``, where ``created_at`` is
-  when the row (the public countdown) first existed
+  when the row (the public countdown) first existed, or when publishing last
+  resumed after ``disclosure = never`` if that is later (no countdown shows
+  while source is withheld)
 * ``release_at = max(the earlier of the pinned and paid clocks that exist,
   notice_release_at)``.
 
@@ -79,11 +89,15 @@ from ditto.db.models import (
     GeneratorSubmission,
     LedgerEpochSnapshot,
 )
-from ditto.db.queries.artifact_release_settings import artifact_release_policy
+from ditto.db.queries.artifact_release_settings import (
+    ArtifactReleasePolicyPeriod,
+    artifact_release_policy,
+    artifact_release_policy_periods,
+)
 from ditto_screening_protocol.dueling import DUELING_MIN_BENCH_VERSION, slice_seed
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.sql.elements import ColumnClause
@@ -147,6 +161,17 @@ def notice_release_time(created_at: datetime, *, embargo_hours: int) -> datetime
     """The notice clock: ``created_at + embargo``, when the public countdown
     has run for a full embargo."""
     return created_at + timedelta(hours=embargo_hours)
+
+
+def publishing_resumed_at(
+    periods: Sequence[ArtifactReleasePolicyPeriod],
+) -> datetime | None:
+    """When the policy last left ``disclosure = never``; None if it never
+    withheld source, or withholds it now."""
+    for period in reversed(periods):
+        if not period.policy.releases_publicly:
+            return period.end
+    return None
 
 
 def effective_release(
@@ -803,6 +828,7 @@ async def sync_generator_source_releases(
     ``created_at`` is ``now``: its notice clock starts on this tick.
     """
     policy = await artifact_release_policy(session)
+    resumed_at = publishing_resumed_at(await artifact_release_policy_periods(session))
     seasons = list(
         await session.scalars(
             select(DuelingSeason)
@@ -917,8 +943,11 @@ async def sync_generator_source_releases(
         if row.released_at is None:
             row.pinned_release_at = pinned_release_at
             row.paid_release_at = paid_release_at
+            visible_from = row.created_at
+            if resumed_at is not None:
+                visible_from = max(visible_from, resumed_at)
             row.notice_release_at = notice_release_time(
-                row.created_at, embargo_hours=policy.embargo_hours
+                visible_from, embargo_hours=policy.embargo_hours
             )
             release_at = effective_release(
                 pinned_release_at=pinned_release_at,
@@ -956,8 +985,8 @@ async def prune_released_slice_bytes(
     caller commits.
     """
     if not (await artifact_release_policy(session)).releases_publicly:
-        # Released sources are not downloadable under a withholding policy, so
-        # nobody else can regenerate the slices: keep every byte.
+        # Miner sources are not downloadable under a withholding policy, so
+        # Platform's copy is the only way to check a slice: keep every byte.
         return []
     cutoff = now - SLICE_SCORE_DISPUTE_WINDOW
     seasons = list(

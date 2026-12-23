@@ -86,6 +86,9 @@ DEFAULT_ALLOWED_FUTURE_SKEW_SECONDS: Final = 60
 EXPECTED_SIGNATURE_ALGORITHM: Final = "ECDSA-P256-SHA256"
 NETWORK_P95_SAMPLE_WINDOW: Final = 20
 LEASE_OUTCOME_LOOKBACK_DAYS: Final = 30
+# Heartbeats arrive every 30s. A node silent for this long is offline: it earns
+# no shadow weight and its slots are not counted as capacity.
+NODE_OFFLINE_AFTER_SECONDS: Final = 900
 
 _TIER_RANK: Final[dict[str, int]] = {
     "tier1": 1,
@@ -562,12 +565,27 @@ def verify_mac_runner_attestation(
 # ---------------------------------------------------------------------------
 
 
+def effective_node_status(node: MacComputeNode, *, now: datetime) -> str:
+    """Stored status, or ``offline`` for an active node that stopped reporting.
+
+    Derived on read: a silent node sends nothing that could update its own row.
+    """
+    if node.status != "active":
+        return str(node.status)
+    if node.last_heartbeat_at is None:
+        return "offline"
+    silence = (_as_utc(now) - _as_utc(node.last_heartbeat_at)).total_seconds()
+    return "offline" if silence > NODE_OFFLINE_AFTER_SECONDS else "active"
+
+
 def node_meets_policy(
     node: MacComputeNode,
     settings: MacComputeSettingsValues,
+    *,
+    now: datetime,
 ) -> bool:
-    """Whether a registered node satisfies the active tier & status gates."""
-    if node.status != "active":
+    """Whether a registered node satisfies the active tier & liveness gates."""
+    if effective_node_status(node, now=now) != "active":
         return False
     if settings.require_strict_mdm or settings.min_tier == "tier2-mdm":
         return bool(node.tier2_strict_mdm_eligible)
@@ -728,7 +746,8 @@ def compute_node_score_breakdown(
     hotkey_active_node_count: int = 1,
 ) -> MacComputeScoreBreakdown:
     """Deterministic IM v2 multi-factor score & full observability breakdown."""
-    if not node_meets_policy(node, settings):
+    ts = _as_utc(now or datetime.now(UTC))
+    if not node_meets_policy(node, settings, now=ts):
         return MacComputeScoreBreakdown(
             formula_version="v2",
             policy_eligible=False,
@@ -741,7 +760,6 @@ def compute_node_score_breakdown(
             composite_score=0.0,
         )
 
-    ts = _as_utc(now or datetime.now(UTC))
     p = settings.scoring_params
 
     # 1. Hardware & capacity factor (monotonic + capped against self-report gaming)
@@ -919,14 +937,23 @@ def live_emissions_active(mode: str) -> bool:
     return mode in ("hybrid", "enforce")
 
 
-async def recompute_fleet_shadow_weights(
+@dataclass(frozen=True)
+class FleetScores:
+    """Every node with its breakdown and shadow weight at one moment."""
+
+    nodes: list[MacComputeNode]
+    breakdowns: dict[str, MacComputeScoreBreakdown]
+    weight_bps: dict[str, int]
+
+
+async def score_fleet(
     session: AsyncSession,
     *,
     settings: MacComputeSettingsValues,
-    now: datetime | None = None,
-) -> list[MacComputeNode]:
-    """Recompute IM v2 breakdown, ``shadow_score``, and ``shadow_weight_bps``."""
-    ts = _as_utc(now or datetime.now(UTC))
+    now: datetime,
+) -> FleetScores:
+    """Score the whole fleet as of ``now`` without writing anything."""
+    ts = _as_utc(now)
     nodes = list(
         (
             await session.scalars(
@@ -935,7 +962,7 @@ async def recompute_fleet_shadow_weights(
         ).all()
     )
     if not nodes:
-        return []
+        return FleetScores(nodes=[], breakdowns={}, weight_bps={})
 
     probe_rows = (
         await session.execute(
@@ -970,14 +997,14 @@ async def recompute_fleet_shadow_weights(
     # Anti-Sybil count of active policy-eligible nodes per owner hotkey
     hotkey_active_counts: dict[str, int] = defaultdict(int)
     for node in nodes:
-        if node_meets_policy(node, settings):
+        if node_meets_policy(node, settings, now=ts):
             hotkey_active_counts[node.owner_hotkey] += 1
 
-    scores: dict[str, float] = {}
+    breakdowns: dict[str, MacComputeScoreBreakdown] = {}
     for node in nodes:
         total_p, passed_p = probe_stats.get(node.node_id, (0, 0))
         node_outcomes = outcomes_by_node.get(node.node_id, [])
-        breakdown = compute_node_score_breakdown(
+        breakdowns[node.node_id] = compute_node_score_breakdown(
             node,
             settings=settings,
             probe_total=total_p,
@@ -988,17 +1015,32 @@ async def recompute_fleet_shadow_weights(
                 1, hotkey_active_counts.get(node.owner_hotkey, 1)
             ),
         )
-        node.score_breakdown_json = breakdown.model_dump(mode="json")
-        node.shadow_score = breakdown.composite_score
-        scores[node.node_id] = breakdown.composite_score
 
     pool_bps = 0 if settings.mode == "off" else settings.shadow_emission_share_bps
-    bps_by_node = allocate_bps_largest_remainder(scores, pool_bps)
-    for node in nodes:
-        node.shadow_weight_bps = bps_by_node.get(node.node_id, 0)
+    weight_bps = allocate_bps_largest_remainder(
+        {node_id: b.composite_score for node_id, b in breakdowns.items()}, pool_bps
+    )
+    return FleetScores(nodes=nodes, breakdowns=breakdowns, weight_bps=weight_bps)
+
+
+async def recompute_fleet_shadow_weights(
+    session: AsyncSession,
+    *,
+    settings: MacComputeSettingsValues,
+    now: datetime | None = None,
+) -> FleetScores:
+    """Recompute and store breakdown, ``shadow_score``, and ``shadow_weight_bps``."""
+    fleet = await score_fleet(
+        session, settings=settings, now=_as_utc(now or datetime.now(UTC))
+    )
+    for node in fleet.nodes:
+        breakdown = fleet.breakdowns[node.node_id]
+        node.score_breakdown_json = breakdown.model_dump(mode="json")
+        node.shadow_score = breakdown.composite_score
+        node.shadow_weight_bps = fleet.weight_bps.get(node.node_id, 0)
 
     await session.flush()
-    return nodes
+    return fleet
 
 
 # ---------------------------------------------------------------------------
@@ -1138,22 +1180,16 @@ async def apply_settings(
     return settings_view(s, row, history=history)
 
 
-def _node_score_breakdown(
-    node: MacComputeNode, *, settings: MacComputeSettingsValues
-) -> MacComputeScoreBreakdown:
-    raw = node.score_breakdown_json
-    if isinstance(raw, Mapping) and raw.get("formula_version") == "v2":
-        try:
-            return MacComputeScoreBreakdown.model_validate(dict(raw))
-        except Exception:
-            pass
-    return compute_node_score_breakdown(node, settings=settings)
-
-
 def node_to_row(
-    node: MacComputeNode, *, settings: MacComputeSettingsValues
+    node: MacComputeNode,
+    *,
+    settings: MacComputeSettingsValues,
+    fleet: FleetScores,
+    now: datetime,
 ) -> MacComputeNodeRow:
     live_active = live_emissions_active(settings.mode)
+    breakdown = fleet.breakdowns[node.node_id]
+    weight_bps = fleet.weight_bps.get(node.node_id, 0)
     return MacComputeNodeRow(
         node_id=node.node_id,
         node_fingerprint=node.node_fingerprint,
@@ -1173,7 +1209,7 @@ def node_to_row(
         runner_binary_sha256=node.runner_binary_sha256,
         team_identifier=node.team_identifier,
         blocking_reasons=list(node.blocking_reasons or []),
-        status=node.status,  # type: ignore[arg-type]
+        status=effective_node_status(node, now=now),  # type: ignore[arg-type]
         last_attestation_at=node.last_attestation_at,
         last_heartbeat_at=node.last_heartbeat_at,
         uptime_seconds_24h=int(node.uptime_seconds_24h),
@@ -1192,11 +1228,11 @@ def node_to_row(
         lease_graceful_drain_count=int(node.lease_graceful_drain_count),
         last_node_lost_at=node.last_node_lost_at,
         verified_probe_passes=int(node.verified_probe_passes),
-        score_breakdown=_node_score_breakdown(node, settings=settings),
-        shadow_score=float(node.shadow_score),
-        shadow_weight_bps=int(node.shadow_weight_bps),
+        score_breakdown=breakdown,
+        shadow_score=breakdown.composite_score,
+        shadow_weight_bps=weight_bps,
         # Strictly 0 while mode in ("off", "shadow")
-        live_weight_bps=int(node.shadow_weight_bps) if live_active else 0,
+        live_weight_bps=weight_bps if live_active else 0,
     )
 
 
@@ -1382,8 +1418,8 @@ async def register_node(
         node = existing
 
     await session.flush()
-    await recompute_fleet_shadow_weights(session, settings=settings, now=ts)
-    return node_to_row(node, settings=settings)
+    fleet = await recompute_fleet_shadow_weights(session, settings=settings, now=ts)
+    return node_to_row(node, settings=settings, fleet=fleet, now=ts)
 
 
 async def heartbeat_node(
@@ -1495,8 +1531,8 @@ async def heartbeat_node(
     node.updated_at = ts
 
     await session.flush()
-    await recompute_fleet_shadow_weights(session, settings=settings, now=ts)
-    return node_to_row(node, settings=settings)
+    fleet = await recompute_fleet_shadow_weights(session, settings=settings, now=ts)
+    return node_to_row(node, settings=settings, fleet=fleet, now=ts)
 
 
 async def record_probe_receipt(
@@ -1610,14 +1646,9 @@ def _lease_outcome_to_row(
     evt: MacComputeLeaseOutcome,
     *,
     idempotent_replay: bool = False,
-    node: MacComputeNode | None = None,
-    settings: MacComputeSettingsValues | None = None,
+    fleet: FleetScores | None = None,
 ) -> MacComputeLeaseOutcomeRow:
-    breakdown = (
-        _node_score_breakdown(node, settings=settings)
-        if node is not None and settings is not None
-        else None
-    )
+    breakdown = fleet.breakdowns.get(evt.node_id) if fleet is not None else None
     return MacComputeLeaseOutcomeRow(
         event_id=evt.event_id,
         node_id=evt.node_id,
@@ -1629,9 +1660,9 @@ def _lease_outcome_to_row(
         occurred_at=evt.occurred_at,
         recorded_at=evt.recorded_at,
         idempotent_replay=idempotent_replay,
-        node_shadow_score=float(node.shadow_score) if node is not None else None,
+        node_shadow_score=breakdown.composite_score if breakdown else None,
         node_shadow_weight_bps=(
-            int(node.shadow_weight_bps) if node is not None else None
+            fleet.weight_bps.get(evt.node_id, 0) if fleet is not None else None
         ),
         node_score_breakdown=breakdown,
     )
@@ -1669,12 +1700,10 @@ async def record_lease_outcome(
     existing = await session.get(MacComputeLeaseOutcome, payload.event_id)
     if existing is not None:
         _validate_lease_outcome_replay(existing, payload)
-        node = await session.get(MacComputeNode, existing.node_id)
         return _lease_outcome_to_row(
             existing,
             idempotent_replay=True,
-            node=node,
-            settings=settings,
+            fleet=await score_fleet(session, settings=settings, now=ts),
         )
 
     node_exists = await session.scalar(
@@ -1707,12 +1736,10 @@ async def record_lease_outcome(
                 detail=f"concurrent conflict recording event_id {payload.event_id!r}",
             )
         _validate_lease_outcome_replay(existing, payload)
-        node = await session.get(MacComputeNode, existing.node_id)
         return _lease_outcome_to_row(
             existing,
             idempotent_replay=True,
-            node=node,
-            settings=settings,
+            fleet=await score_fleet(session, settings=settings, now=ts),
         )
 
     evt = await session.get(MacComputeLeaseOutcome, inserted_event_id)
@@ -1735,13 +1762,8 @@ async def record_lease_outcome(
 
     node.updated_at = ts
     await session.flush()
-    await recompute_fleet_shadow_weights(session, settings=settings, now=ts)
-    return _lease_outcome_to_row(
-        evt,
-        idempotent_replay=False,
-        node=node,
-        settings=settings,
-    )
+    fleet = await recompute_fleet_shadow_weights(session, settings=settings, now=ts)
+    return _lease_outcome_to_row(evt, idempotent_replay=False, fleet=fleet)
 
 
 async def list_lease_outcomes(
@@ -1831,17 +1853,9 @@ async def build_leaderboard(
 ) -> MacComputeLeaderboardResponse:
     ts = _as_utc(as_of or datetime.now(UTC))
     settings, _ = await load_settings(session)
-    all_nodes = (
-        await session.scalars(
-            select(MacComputeNode).order_by(
-                MacComputeNode.shadow_weight_bps.desc(),
-                MacComputeNode.shadow_score.desc(),
-                MacComputeNode.node_id.asc(),
-            )
-        )
-    ).all()
-
-    rows = [node_to_row(n, settings=settings) for n in all_nodes]
+    fleet = await score_fleet(session, settings=settings, now=ts)
+    rows = [node_to_row(n, settings=settings, fleet=fleet, now=ts) for n in fleet.nodes]
+    rows.sort(key=lambda r: (-r.shadow_weight_bps, -r.shadow_score, r.node_id))
     hotkeys = _aggregate_hotkeys(rows)
     live_active = live_emissions_active(settings.mode)
     active_nodes = [n for n in rows if n.status == "active"]
@@ -1877,8 +1891,8 @@ async def build_status(
 ) -> MacComputeStatusResponse:
     ts = _as_utc(as_of or datetime.now(UTC))
     settings, settings_row = await load_settings(session)
-    all_nodes = (await session.scalars(select(MacComputeNode))).all()
-    rows = [node_to_row(n, settings=settings) for n in all_nodes]
+    fleet = await score_fleet(session, settings=settings, now=ts)
+    rows = [node_to_row(n, settings=settings, fleet=fleet, now=ts) for n in fleet.nodes]
 
     total_probes = int(
         await session.scalar(select(func.count()).select_from(MacComputeProbeReceipt))
@@ -1952,7 +1966,9 @@ async def get_node(
     node = await session.get(MacComputeNode, node_id)
     if node is None:
         raise HTTPException(status_code=404, detail="Mac Compute node not found")
-    return node_to_row(node, settings=settings)
+    ts = datetime.now(UTC)
+    fleet = await score_fleet(session, settings=settings, now=ts)
+    return node_to_row(node, settings=settings, fleet=fleet, now=ts)
 
 
 async def list_nodes(
@@ -1975,9 +1991,22 @@ async def list_nodes(
     if source is not None:
         stmt = stmt.where(MacComputeNode.source == source)
         count_stmt = count_stmt.where(MacComputeNode.source == source)
+    ts = datetime.now(UTC)
     if status is not None:
-        stmt = stmt.where(MacComputeNode.status == status)
-        count_stmt = count_stmt.where(MacComputeNode.status == status)
+        # "offline" is derived, so both it and "active" also test the heartbeat.
+        reporting = func.coalesce(
+            MacComputeNode.last_heartbeat_at
+            >= ts - timedelta(seconds=NODE_OFFLINE_AFTER_SECONDS),
+            False,
+        )
+        stored = "active" if status == "offline" else status
+        conditions = [MacComputeNode.status == stored]
+        if status == "active":
+            conditions.append(reporting)
+        elif status == "offline":
+            conditions.append(~reporting)
+        stmt = stmt.where(*conditions)
+        count_stmt = count_stmt.where(*conditions)
     if tier2_only:
         stmt = stmt.where(MacComputeNode.tier2_eligible.is_(True))
         count_stmt = count_stmt.where(MacComputeNode.tier2_eligible.is_(True))
@@ -1994,8 +2023,9 @@ async def list_nodes(
         )
     ).all()
     count = int(await session.scalar(count_stmt) or 0)
+    fleet = await score_fleet(session, settings=settings, now=ts)
     return MacComputeNodePage(
-        items=[node_to_row(n, settings=settings) for n in rows],
+        items=[node_to_row(n, settings=settings, fleet=fleet, now=ts) for n in rows],
         count=count,
         limit=limit,
         offset=offset,

@@ -1622,8 +1622,8 @@ def render_track_skill_markdown(
                 "",
                 f"- **Gain:** at least {t.min_gain * 100:g} points better, and the "
                 "interval excludes zero.",
-                f"- **No measurable drop:** a drop of {t.max_neutral_drop * 100:g} "
-                f"points or more is ruled out, and at least "
+                f"- **No measurable drop:** a drop of more than "
+                f"{t.max_neutral_drop * 100:g} points is ruled out, and at least "
                 f"{t.min_blind_preference * 100:g}% prefer the feature across "
                 f"{t.min_blind_comparisons} or more blind comparisons.",
                 f"- **Enough data:** at least {t.min_sample_size} questions, with "

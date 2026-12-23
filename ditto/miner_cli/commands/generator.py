@@ -743,6 +743,11 @@ def _run_queue(args: argparse.Namespace) -> int:
             f"challenger_columns={data.get('challenger_columns', '?')}, "
             f"aging=1 step/{data.get('aging_interval_hours', '?')}h"
         )
+        if data.get("rounds_paused_reason"):
+            print(
+                f"Rounds paused ({data['rounds_paused_reason']}): no new round is "
+                "scheduled, so there is no wait estimate."
+            )
 
         if (hotkey_filter is not None or sub_filter is not None) and filtered:
             for entry in filtered:

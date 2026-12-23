@@ -4,7 +4,7 @@ A new agent receipt needs a measured on/off result for its feature:
 
 - ``gain``: the primary metric improves by at least ``min_gain`` and its interval
   excludes zero. The receipt may be minted.
-- ``neutral``: enough data to rule out a drop of ``max_neutral_drop`` or more. The
+- ``neutral``: enough data to rule out a drop of more than ``max_neutral_drop``. The
   receipt may be minted if a blind side-by-side comparison clearly prefers the
   feature.
 - ``harm``: the interval is entirely below zero. The receipt may not be minted.
@@ -132,17 +132,17 @@ def assess_impact(
     elif interval_low > 0 and effect >= thresholds.min_gain:
         outcome = "gain"
         detail = "the interval is entirely above zero"
-    elif interval_low > -thresholds.max_neutral_drop:
+    elif interval_low >= -thresholds.max_neutral_drop:
         outcome = "neutral"
         detail = (
-            f"a drop of {thresholds.max_neutral_drop:g} or more is ruled out; "
+            f"a drop of more than {thresholds.max_neutral_drop:g} is ruled out; "
             f"blind comparison: {blind}"
         )
     else:
         outcome = "not_measured"
         detail = (
-            f"the interval does not rule out a drop of "
-            f"{thresholds.max_neutral_drop:g} or more"
+            f"the interval does not rule out a drop of more than "
+            f"{thresholds.max_neutral_drop:g}"
         )
     return ImpactAssessment(outcome=outcome, blind_result=blind, detail=detail)
 

@@ -509,7 +509,8 @@ GeneratorSourceReleaseStatus = Literal[
     "released",
 ]
 """``held``: paid but neither clock runs, because the generator is now rejected
-or copy-held (and any pinning season has not revealed)."""
+or copy-held (and any pinning season has not revealed). ``withheld``: not
+released, and the source release policy has ``disclosure = never``."""
 
 GeneratorSourceReleaseReason = Literal["pinned", "paid", "pinned_and_paid"]
 """Why a source release row exists: the generator held a dueling column
@@ -552,7 +553,7 @@ class PublicGeneratorSource(DuelingModel):
     source_sha256: str
     public_default: bool
     release_reason: GeneratorSourceReleaseReason | None = None
-    """Why its source is released: ``pinned`` (held a dueling column in a
+    """Why this row exists: ``pinned`` (held a dueling column in a
     revealed season), ``paid`` (earned generator weight), or both. Null for
     the public default generator. A pin in a season that has not revealed is
     not shown."""
@@ -575,6 +576,12 @@ class PublicGeneratorSource(DuelingModel):
     public less than ``embargo_hours`` after its countdown first appeared).
     The archive becomes downloadable on the next season tick at or after it."""
     released_at: datetime | None = None
+    """When it was released. It stays set if the policy later withholds
+    source, which stops the download (``available`` false)."""
+    withheld: bool = False
+    """The subnet publishes no miner source (``disclosure = never``): the
+    archive is not served, however long you wait, and no release clock is
+    shown (``release_basis`` and every ``*_release_at`` are null)."""
     available: bool
     """Whether ``archive_path`` serves the archive now."""
     archive_path: str
@@ -583,7 +590,7 @@ class PublicGeneratorSource(DuelingModel):
 
 
 class PublicGeneratorSourceList(DuelingModel):
-    """Every paid or pinned generator with a public release clock, soonest
+    """Every paid or pinned generator with a public release status, soonest
     release first (released ones last, newest release first)."""
 
     total: int

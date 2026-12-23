@@ -129,7 +129,7 @@ questions in copy court and anti-copy enforcement:
 |---|---|---|
 | **First-seen log (SN-521)** | **Upload precedence:** Was artifact `A` uploaded strictly before artifact `B`? | Signed append-only `first_seen_log_entries` (`seq_a < seq_b`) anchored in public signed Merkle checkpoints (`first_seen_checkpoints`). |
 | **Exact-SHA public handoff (SN-299)** | **Actual public availability:** Was artifact `A`'s exact SHA actually handed out on the unauthenticated public artifact route before `B` uploaded? | `artifact_fetch_audit` rows (`endpoint=public.artifact`, `requester_kind='public'`, `requester_id IS NULL`, exact `artifact_sha256 == sha256`, `fetched_at <= t_b`), read by `get_agent_source_release_evidence` and `copy_court_triage`. |
-| **Source embargo (SN-302)** | **Release eligibility window:** When does a winning artifact become eligible for public source download? | Completed-payout `emission_confirmed_at + embargo_hours` for king agents (`artifact_release_settings_revisions`), or, for a paid or pinned generator, the earlier of `first_paid_at + embargo_hours` and `max(first_revealed_at, first_closed_at + embargo_hours)`, never earlier than the release row's `created_at + embargo_hours` (a 48h public notice on every row) (`generator_source_releases.py`). |
+| **Source embargo (SN-302)** | **Release eligibility window:** When does a winning artifact become eligible for public source download? | Completed-payout `emission_confirmed_at + embargo_hours` for king agents (`artifact_release_settings_revisions`), or, for a paid or pinned generator, the earlier of `first_paid_at + embargo_hours` and `max(first_revealed_at, first_closed_at + embargo_hours)`, never earlier than the release row's `created_at + embargo_hours` (a 48h public notice on every row) (`generator_source_releases.py`). Under `disclosure = never` nothing new becomes eligible. |
 
 How they interact across all four cases for two artifacts `A` and `B` from
 different owners:
@@ -148,7 +148,9 @@ different owners:
    - Under SN-299, an actual exact-SHA public handoff remains permanent
      publication evidence even after a policy tightens (releases cannot be
      recalled). Likewise, first-seen log commitments remain permanent,
-     append-only upload-order evidence. Neither rewrites history.
+     append-only upload-order evidence. Neither rewrites history. The copy gates
+     apply the same rule to a release that opened under an earlier policy
+     revision, whether or not a handoff was recorded.
 4. **Late SN-302 emission confirmation:**
    - Derived eligibility (`emission_confirmed_at + embargo_hours`) can arrive
      retroactively when the emission collector catches up; SN-299 explicitly

@@ -5454,8 +5454,10 @@ CREATE TABLE public.generator_prescreens (
     scorer_version text,
     closed_at timestamp with time zone,
     void_reason text,
+    kind text DEFAULT 'prescreen'::text NOT NULL,
     CONSTRAINT ck_generator_prescreens_generator_prescreens_cases_check CHECK (((cases_per_column >= 8) AND (cases_per_column <= 80))),
     CONSTRAINT ck_generator_prescreens_generator_prescreens_index_check CHECK ((prescreen_index >= '1099511627776'::bigint)),
+    CONSTRAINT ck_generator_prescreens_generator_prescreens_kind_check CHECK ((kind = ANY (ARRAY['prescreen'::text, 'single_pass'::text]))),
     CONSTRAINT ck_generator_prescreens_generator_prescreens_status_check CHECK ((status = ANY (ARRAY['generating'::text, 'running'::text, 'scoring'::text, 'scored'::text, 'void'::text]))),
     CONSTRAINT ck_generator_prescreens_generator_prescreens_void_reason_check CHECK (((status = 'void'::text) = (void_reason IS NOT NULL)))
 );
@@ -5826,6 +5828,10 @@ CREATE TABLE public.generator_submissions (
     copy_hold_matched_submission_id uuid,
     copy_hold_cleared_at timestamp with time zone,
     copy_hold_cleared_by text,
+    single_pass_score double precision,
+    single_pass_index bigint,
+    single_pass_attempts integer DEFAULT 0 NOT NULL,
+    single_pass_retry_at timestamp with time zone,
     CONSTRAINT ck_generator_submissions_generator_submissions_attempts_check CHECK ((attempts >= 0)),
     CONSTRAINT ck_generator_submissions_generator_submissions_digest_check CHECK (((source_sha256 ~ '^[0-9a-f]{64}$'::text) AND (tree_sha256 ~ '^[0-9a-f]{64}$'::text))),
     CONSTRAINT ck_generator_submissions_generator_submissions_lease_check CHECK ((((lease_id IS NULL) = (lease_expires_at IS NULL)) AND ((lease_id IS NULL) = (lease_run_id IS NULL)))),

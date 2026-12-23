@@ -3,7 +3,8 @@
 The validator slot policy (``ValidatorSlotSettings.generator_round_reserved_slots``
 and its per-validator overrides) holds slots back for round panel runs, but only
 while rounds can actually be leased: the competition is not ``off`` and
-``validator_rounds_enabled`` is set. With rounds disabled nothing is reserved, so
+``validator_rounds_enabled`` is set, or the single-pass scorer, which runs panel
+agents under any mode, is on. With both disabled nothing is reserved, so
 a reservation can never idle capacity for work that cannot arrive. For the
 same reason a validator whose heartbeat does not advertise round support
 (:func:`validator_advertises_rounds`) reserves nothing either.
@@ -44,7 +45,9 @@ DEFAULT_TTL_SECONDS = 5.0
 
 def rounds_reserve_slots(settings: GeneratorCompetitionSettings) -> bool:
     """Whether this generator policy leases round work to validators."""
-    return settings.mode != "off" and settings.validator_rounds_enabled
+    return settings.validator_rounds_enabled and (
+        settings.mode != "off" or settings.single_pass_mode != "off"
+    )
 
 
 def validator_advertises_rounds(heartbeat: Any) -> bool:

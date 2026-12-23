@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import random
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -11,6 +13,11 @@ from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.agent_status import AgentStatus
+from ditto.api_server.koth import (
+    KOTH_BAND_DECAY_RATE,
+    KOTH_BAND_DECAY_START_COMPOSITE,
+    KOTH_MARGIN,
+)
 from ditto.db.errors import IntegrityError as DbIntegrityError
 from ditto.db.models import (
     Agent,
@@ -20,7 +27,9 @@ from ditto.db.models import (
     Score,
 )
 from ditto.db.queries.scores import (
+    CROWN_ANCHOR_MARGIN,
     MIN_ELIGIBLE_CASES,
+    MIN_RESOLVABLE_COMPOSITE_STEP,
     get_submission_scores,
     list_eligible_ledger,
     list_provisional_ledger,
@@ -225,6 +234,38 @@ _ONE_STEP_BACK = 0.90 - 0.000996
 _OUTSIDE_BAND = 0.88
 
 
+class TestLedgerSketchProjection:
+    async def test_source_hash_is_returned_without_the_sketches(
+        self, session: AsyncSession
+    ) -> None:
+        """The efficiency cohort dedupes on the hash and must not load sketches."""
+        from ditto.api_server.efficiency import _finalized_ranked_rows
+
+        await _seed_scored(
+            session,
+            miner=_miner(1),
+            composite=0.8,
+            created_at=datetime(2026, 6, 8, 12, 0, 0, tzinfo=UTC),
+            n=100,
+            normalized_source_hash="a" * 64,
+            prompt_fingerprint={"v": "p1", "k": 256, "card": 1, "m": [1]},
+            code_embedding=[1.0, 0.0],
+            code_embed_model="embedder@1",
+        )
+
+        [bare] = await list_eligible_ledger(session, include_fingerprints=False)
+        [full] = await list_eligible_ledger(session, include_fingerprints=True)
+        [cohort] = await _finalized_ranked_rows(session)
+
+        for row in (bare, cohort):
+            assert row.normalized_source_hash == "a" * 64
+            assert row.prompt_fingerprint is None
+            assert row.code_embedding is None
+        assert full.normalized_source_hash == "a" * 64
+        assert full.prompt_fingerprint is not None
+        assert full.code_embedding == [1.0, 0.0]
+
+
 class TestListProvisionalLedger:
     async def test_unpaid_legacy_rows_stay_separate_owners(
         self, session: AsyncSession
@@ -253,6 +294,66 @@ class TestListProvisionalLedger:
             first.agent_id,
             second.agent_id,
         }
+
+
+class TestCrownAnchor:
+    """``crown_first_seen`` is resolved per row, against that row's own score."""
+
+    @staticmethod
+    def _expected(row, family) -> datetime | None:
+        """The rule itself, restated without SQL."""
+        decayed = min(max(row.composite, KOTH_BAND_DECAY_START_COMPOSITE), 1.0)
+        above = CROWN_ANCHOR_MARGIN * math.exp(
+            -KOTH_BAND_DECAY_RATE * (decayed - KOTH_BAND_DECAY_START_COMPOSITE)
+        )
+        below = max(above, KOTH_MARGIN, MIN_RESOLVABLE_COMPOSITE_STEP)
+        return min(
+            (
+                other.first_seen
+                for other in family
+                if other.eligible
+                and row.composite - below <= other.composite <= row.composite + above
+            ),
+            default=None,
+        )
+
+    async def test_every_generation_keeps_its_own_familys_earliest_equal(
+        self, session: AsyncSession
+    ) -> None:
+        rng = random.Random(118)
+        for index in range(36):
+            owner = index % 4
+            await _seed_scored(
+                session,
+                miner=f"5Miner{owner}",
+                coldkey=f"5Cold{owner}",
+                composite=round(rng.uniform(0.80, 0.90), 3),
+                created_at=_FIRST_SEEN + timedelta(minutes=rng.randrange(10_000)),
+                # A smoke run is never an ancestor and may have none of its own.
+                n=20 if index % 9 else 5,
+            )
+        # Alone in its family and unranked: no anchor, but still served.
+        lonely = await _seed_scored(
+            session,
+            miner="5Lonely",
+            coldkey="5ColdLonely",
+            composite=0.5,
+            created_at=_FIRST_SEEN,
+            n=5,
+        )
+
+        rows = await list_eligible_ledger(session, dedupe_owners=False)
+
+        assert len(rows) == 37
+        by_id = {row.agent_id: row for row in rows}
+        assert by_id[lonely.agent_id].crown_first_seen is None
+        for row in rows:
+            family = [r for r in rows if r.miner_hotkey == row.miner_hotkey]
+            assert row.crown_first_seen == self._expected(row, family)
+        representatives = await list_eligible_ledger(session)
+        assert len(representatives) == 5
+        for row in representatives:
+            assert row.crown_first_seen == by_id[row.agent_id].crown_first_seen
 
 
 class TestListScoresForBenchVersion:

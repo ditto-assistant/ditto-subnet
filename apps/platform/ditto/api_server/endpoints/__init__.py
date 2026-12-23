@@ -86,6 +86,9 @@ from ditto.api_server.endpoints.admin_generator_competition import (
 from ditto.api_server.endpoints.admin_generator_rounds import (
     router as admin_generator_rounds_router,
 )
+from ditto.api_server.endpoints.admin_generator_single_pass import (
+    router as admin_generator_single_pass_router,
+)
 from ditto.api_server.endpoints.admin_harness_memory import (
     router as admin_harness_memory_router,
 )
@@ -319,6 +322,7 @@ __all__ = [
     "public_dueling_router",
     "public_first_seen_router",
     "admin_generator_rounds_router",
+    "admin_generator_single_pass_router",
     "admin_scoring_lease_settings_router",
     "generator_router",
     "generator_scorer_router",

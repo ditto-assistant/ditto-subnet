@@ -91,6 +91,7 @@ from ditto.api_server.endpoints import (
     admin_gamma_route_router,
     admin_generator_competition_router,
     admin_generator_rounds_router,
+    admin_generator_single_pass_router,
     admin_harness_memory_router,
     admin_hotkey_bans_router,
     admin_inference_admission_router,
@@ -1080,6 +1081,7 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(admin_model_context_router, prefix="/api/v1")
     app.include_router(admin_model_training_router, prefix="/api/v1")
     app.include_router(admin_generator_rounds_router, prefix="/api/v1")
+    app.include_router(admin_generator_single_pass_router, prefix="/api/v1")
     app.include_router(admin_dueling_router, prefix="/api/v1")
     app.include_router(admin_ditto_links_router, prefix="/api/v1")
     app.include_router(public_dueling_router, prefix="/api/v1")

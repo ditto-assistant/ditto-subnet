@@ -295,8 +295,8 @@ class PublicGeneratorChallengerQueueEntry(RoundModel):
     estimated_wait_rounds: int | None = None
     """Estimated rounds after the next opening before this submission is seated
     (``0`` when already seated as ``counted`` or ``challenger`` in the next
-    round; ``None`` when ``in_flight``, ``owner_has_column``, or no challenger
-    slots are available)."""
+    round; ``None`` when ``in_flight``, ``owner_has_column``, no challenger
+    slots are available, or rounds are paused, see ``rounds_paused_reason``)."""
     estimated_wait_hours: float | None = None
     """Estimated wall-clock hours corresponding to ``estimated_wait_rounds``
     under the current round cadence."""
@@ -321,7 +321,11 @@ class PublicGeneratorChallengerQueueResponse(RoundModel):
     incumbents competing for challenger slots."""
     estimated_rounds_per_day: float = 0.0
     """Expected rounds per 24 hours from ``epochs_per_round``, subnet tempo,
-    and 12-second block time."""
+    and 12-second block time. ``0`` while rounds are paused."""
+    rounds_paused_reason: str | None = None
+    """Set while no new round will open (e.g.
+    ``single_pass_generator_gate_active`` or ``mode_off``). The queue order is
+    kept, but there is no next round to estimate a wait against."""
     entries: list[PublicGeneratorChallengerQueueEntry] = Field(default_factory=list)
     generated_at: datetime
 
@@ -381,6 +385,9 @@ class GeneratorRoundPanelSlot(RoundModel):
     stays frozen (nobody takes the seat); the agent is no longer leased and
     its result, if any, is excluded from scoring."""
     dropped_at: datetime | None = None
+    replacement: bool = False
+    """Took a dropped agent's seat mid-batch. Single passes only: a round
+    never refills a seat."""
 
 
 class GeneratorRoundSkippedAgent(RoundModel):
@@ -601,6 +608,7 @@ class AdminGeneratorRoundPreview(RoundModel):
     a round opened now would do with it."""
 
 
+PrescreenKind = Literal["prescreen", "single_pass"]
 PrescreenStatus = Literal["generating", "running", "scoring", "scored", "void"]
 
 
@@ -611,6 +619,9 @@ class GeneratorPrescreenView(RoundModel):
 
     prescreen_index: int
     """At or above ``PRESCREEN_INDEX_BASE`` (2**40), apart from round indexes."""
+    kind: PrescreenKind = "prescreen"
+    """``single_pass`` for a batch that writes first scores
+    (``get_generator_single_pass``)."""
     status: PrescreenStatus
     opened_at: datetime
     expires_at: datetime
@@ -629,6 +640,98 @@ class GeneratorPrescreenView(RoundModel):
 class AdminGeneratorPrescreenListResponse(RoundModel):
     prescreens: list[GeneratorPrescreenView]
     counts_by_status: dict[str, int]
+
+
+class GeneratorSinglePassWaiting(RoundModel):
+    """One generator waiting for its single pass, in scoring order."""
+
+    submission_id: UUID
+    miner_hotkey: str
+    owner_key: str
+    paid: bool
+    submitted_at: datetime
+    attempts: int
+    """Batches that failed to measure it through no fault of its own."""
+    retry_at: datetime | None
+    exhausted: bool
+    """Out of attempts: raise ``single_pass_max_attempts`` to requeue it."""
+
+
+class AdminGeneratorSinglePassStatus(RoundModel):
+    """The single-pass scorer: its switches, queue and batches
+    (``ditto.api_server.generator_single_pass``)."""
+
+    mode: Literal["off", "shadow", "enforce"]
+    single_pass_generator_gate: bool
+    blockers: list[str]
+    """Why no batch can open now. Empty with a queue means the next tick
+    opens one."""
+    cases_per_generator: int
+    panel_size: int
+    generators_per_batch: int
+    waiting: list[GeneratorSinglePassWaiting]
+    recorded: int
+    """Generators a pass has scored."""
+    unapplied: int
+    """Of those, how many still have no ``round_score``: all of them in
+    ``shadow``, and in ``enforce`` only held, superseded or rejected ones."""
+    failed_in_shadow: list[UUID] = Field(default_factory=list)
+    """Active generators whose own build or pack failed in a batch that did not
+    reject them. They have no score and are not in ``waiting``. ``enforce``
+    runs each once more on a fresh seed; failing again rejects it."""
+    batches: list[GeneratorPrescreenView]
+
+
+class GeneratorSinglePassFamily(RoundModel):
+    """One case family a generator emitted on its pass seed.
+
+    ``family`` is the generator's own ``question_type`` label. Its presence
+    proves the code behind it ran; its wording is the miner's claim."""
+
+    family: str
+    cases: int
+    credit: float
+    """Its share of the pack's raw credit."""
+    discriminating: int
+    trivial: int
+    unsolved: int
+    duplicate: int
+    insufficient_panel: int
+
+
+class GeneratorSinglePassColumn(RoundModel):
+    column_id: str
+    submission_id: UUID
+    miner_hotkey: str
+    source_sha256: str
+    generated: bool | None
+    """Whether its pack was valid; null until the scorer reports."""
+    generation_error: str | None
+    status: str | None
+    """``scored``, ``insufficient_panel`` for a pack left unmeasured, or
+    ``generation_failed``; only ``scored`` has a score."""
+    score: float | None
+    frontier_ceiling: float | None
+    """The score if every unsolved case earned frontier credit, which a pass
+    does not measure. A score below the floor with a ceiling above it is the
+    only kind an oracle could change."""
+    round_score: float | None
+    """The generator's live first score now."""
+    families: list[GeneratorSinglePassFamily]
+
+
+class AdminGeneratorSinglePassDetail(RoundModel):
+    """The evidence behind one batch's scores."""
+
+    batch: GeneratorPrescreenView
+    seed: str | None
+    """Shown once the batch is closed; it is never used again."""
+    score_params: dict[str, float | int]
+    columns: list[GeneratorSinglePassColumn]
+    attempts: list[GeneratorRoundAttemptView]
+    results: list[GeneratorRoundResultView]
+    panel_cost_usd: float
+    """Metered inference of every panel run so far, failed ones included."""
 
 
 class GeneratorRoundSkipView(RoundModel):

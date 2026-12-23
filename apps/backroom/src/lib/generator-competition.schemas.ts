@@ -111,8 +111,8 @@ export const generatorCompetitionSettingsSchema = z.object({
   upload_fee_required: z.boolean(),
   // Dueling bench (v16+): open seasons that pin up to five eligible
   // generators into every bench v16+ agent run. Ships off; seasons open only
-  // while a v16+ contract is active or rolling out (shadow seasons) and the
-  // source release policy discloses.
+  // while a v16+ contract is active or rolling out (shadow seasons). The
+  // source release policy does not gate them.
   dueling_enabled: z.boolean(),
   // Generator rounds per dueling season (default 1). Platform refuses to
   // enable dueling with rounds_per_season x epochs_per_round < 2.
@@ -179,6 +179,13 @@ export const generatorCompetitionSettingsSchema = z.object({
   prescreen_cases: z.number().int().min(8).max(80).default(16),
   prescreen_panel_size: z.number().int().min(1).max(16).default(3),
   prescreen_columns: z.number().int().min(1).max(8).default(4),
+  // Single-pass scorer (ships off: inference spend): each never-scored
+  // generator's first round_score, from one round-sized panel run, while
+  // popi_settings.single_pass_generator_gate pauses rounds. Its only
+  // switch: mode is not read. A Platform or revision that predates it reads as off.
+  single_pass_mode: z.enum(GENERATOR_MODES).default('off'),
+  single_pass_columns: z.number().int().min(1).max(8).default(3),
+  single_pass_max_attempts: z.number().int().min(1).max(10).default(3),
   // Generator unreleased-copy hold (SN-520 / SN-479): off skips evaluation,
   // shadow records signals only, enforce places an operator review hold (never
   // an auto-reject) on flagged cross-owner copies of earlier unreleased
@@ -714,6 +721,8 @@ const roundPanelSlotSchema = z.object({
   // Set when the agent became ineligible while the round ran.
   dropped_reason: z.string().nullable().optional().default(null),
   dropped_at: z.string().nullable().optional().default(null),
+  // Took a dropped agent's seat (single-pass batches only).
+  replacement: z.boolean().default(false),
 })
 
 const skippedPanelAgentSchema = z.object({
@@ -997,23 +1006,105 @@ export const listGeneratorPrescreensInputSchema = listGeneratorRoundsInputSchema
 // One pre-screen batch (Platform GeneratorPrescreenView). Its index is at or
 // above 2**40, apart from round indexes; it is never paid and only orders the
 // challenger queue.
+const prescreenBatchSchema = z.object({
+  prescreen_index: z.number().int(),
+  kind: z.enum(['prescreen', 'single_pass']).default('prescreen'),
+  status: z.enum(['generating', 'running', 'scoring', 'scored', 'void']),
+  opened_at: z.string(),
+  expires_at: z.string(),
+  closed_at: z.string().nullable().optional().default(null),
+  settings_revision: z.number().int(),
+  cases_per_column: z.number().int(),
+  bench_version: z.number().int(),
+  columns: z.array(columnSlotSchema),
+  panel: z.array(roundPanelSlotSchema),
+  dataset_sha256: z.string().nullable().optional().default(null),
+  lease_attempts: z.number().int().default(0),
+  void_reason: z.string().nullable().optional().default(null),
+})
+
 export const generatorPrescreenListSchema = z.object({
-  prescreens: z.array(z.object({
-    prescreen_index: z.number().int(),
-    status: z.enum(['generating', 'running', 'scoring', 'scored', 'void']),
-    opened_at: z.string(),
-    expires_at: z.string(),
-    closed_at: z.string().nullable().optional().default(null),
-    settings_revision: z.number().int(),
-    cases_per_column: z.number().int(),
-    bench_version: z.number().int(),
-    columns: z.array(columnSlotSchema),
-    panel: z.array(roundPanelSlotSchema),
-    dataset_sha256: z.string().nullable().optional().default(null),
-    lease_attempts: z.number().int().default(0),
-    void_reason: z.string().nullable().optional().default(null),
-  })),
+  prescreens: z.array(prescreenBatchSchema),
   counts_by_status: z.record(z.string(), z.number().int()),
+})
+
+// batchIndex reads one batch's evidence; without it, the lane's status.
+export const generatorSinglePassInputSchema = z.object({
+  batchIndex: z.number().int().positive().optional(),
+  limit: z.number().int().min(1).max(50).default(10),
+  offset: z.number().int().min(0).default(0),
+})
+
+export const generatorSinglePassStatusSchema = z.object({
+  mode: z.enum(GENERATOR_MODES),
+  single_pass_generator_gate: z.boolean(),
+  blockers: z.array(z.string()),
+  cases_per_generator: z.number().int(),
+  panel_size: z.number().int(),
+  generators_per_batch: z.number().int(),
+  waiting: z.array(z.object({
+    submission_id: uuid,
+    miner_hotkey: z.string(),
+    owner_key: z.string(),
+    paid: z.boolean(),
+    submitted_at: z.string(),
+    attempts: z.number().int(),
+    retry_at: z.string().nullable(),
+    exhausted: z.boolean(),
+  })),
+  recorded: z.number().int(),
+  unapplied: z.number().int(),
+  failed_in_shadow: z.array(uuid).default([]),
+  batches: z.array(prescreenBatchSchema),
+})
+
+export const generatorSinglePassDetailSchema = z.object({
+  batch: prescreenBatchSchema,
+  seed: z.string().nullable(),
+  score_params: z.record(z.string(), z.number()),
+  columns: z.array(z.object({
+    column_id: z.string(),
+    submission_id: uuid,
+    miner_hotkey: z.string(),
+    source_sha256: z.string(),
+    generated: z.boolean().nullable(),
+    generation_error: z.string().nullable(),
+    status: z.string().nullable(),
+    score: z.number().nullable(),
+    frontier_ceiling: z.number().nullable(),
+    round_score: z.number().nullable(),
+    families: z.array(z.object({
+      family: z.string(),
+      cases: z.number().int(),
+      credit: z.number(),
+      discriminating: z.number().int(),
+      trivial: z.number().int(),
+      unsolved: z.number().int(),
+      duplicate: z.number().int(),
+      insufficient_panel: z.number().int(),
+    })),
+  })),
+  attempts: z.array(z.object({
+    agent_id: uuid,
+    validator_hotkey: z.string(),
+    ticket_deadline: z.string(),
+    slot_id: z.string(),
+    status: z.enum(['leased', 'completed', 'failed']),
+    detail: z.string().nullable(),
+    issued_at: z.string(),
+    finished_at: z.string().nullable(),
+  })),
+  results: z.array(z.object({
+    agent_id: uuid,
+    validator_hotkey: z.string(),
+    run_id: z.string(),
+    answered: z.number().int(),
+    faulted: z.number().int(),
+    mean_score: z.number().nullable(),
+    recorded_at: z.string(),
+    excluded_reason: z.string().nullable().optional().default(null),
+  })),
+  panel_cost_usd: z.number(),
 })
 
 export const generatorRoundIndexInputSchema = z.object({

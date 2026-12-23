@@ -77,8 +77,10 @@ PREFERRED = {"on_preferred": 140, "off_preferred": 60, "ties": 0}
         (NEUTRAL | {"sample_size": 999}, "not_measured"),
         (GAIN | {"sample_size": 999}, "not_measured"),
         (GAIN | {"confidence_level": 0.90}, "not_measured"),
+        # A drop of exactly 1 point is allowed; more than that is not.
+        (NEUTRAL | {"interval_low": -0.01, "interval_high": 0.01}, "neutral"),
         # Enough samples, but too noisy to rule out a 1 point drop.
-        (NEUTRAL | {"interval_low": -0.01, "interval_high": 0.01}, "not_measured"),
+        (NEUTRAL | {"interval_low": -0.011, "interval_high": 0.011}, "not_measured"),
         (NEUTRAL | {"interval_low": -0.04, "interval_high": 0.04}, "not_measured"),
     ],
 )
@@ -486,3 +488,9 @@ async def test_thresholds_are_audited_and_apply_when_minting(
     skill = (await api.get(f"{PUBLIC}/tracks/agent/SKILL.md")).text
     assert "at least 5000 questions" in skill
     assert "proposed and may change" in skill
+
+    approved = PopiImpactThresholds(owner_confirmed=True).model_dump()
+    confirmed = await _set(api, 2, {"impact_thresholds": approved})
+    assert confirmed["settings"]["impact_thresholds"] == approved
+    skill = (await api.get(f"{PUBLIC}/tracks/agent/SKILL.md")).text
+    assert "proposed and may change" not in skill

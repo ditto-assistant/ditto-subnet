@@ -2,6 +2,68 @@
 
 <!-- version list -->
 
+## v0.567.6 (2026-12-23)
+
+### Bug Fixes
+
+- **platform,backroom**: Keep released source public to copy checks and run seasons under disclosure
+  never ([#3937](https://github.com/ditto-assistant/ditto-subnet/pull/3937),
+  [`598b518`](https://github.com/ditto-assistant/ditto-subnet/commit/598b518d403ac6a48e114188421213a541e638e4))
+
+
+## v0.567.5 (2026-12-23)
+
+### Bug Fixes
+
+- **dittobench**: Retire the standalone OpenClaw benchmark adapter
+  ([#3936](https://github.com/ditto-assistant/ditto-subnet/pull/3936),
+  [`4ad1f35`](https://github.com/ditto-assistant/ditto-subnet/commit/4ad1f35c91f1d3aa45fa28251faf114cc1c3ff5a))
+
+
+## v0.567.4 (2026-12-23)
+
+### Bug Fixes
+
+- **infra**: Keep the retired Gamma guard off on the production validator
+  ([#3932](https://github.com/ditto-assistant/ditto-subnet/pull/3932),
+  [`6b588a8`](https://github.com/ditto-assistant/ditto-subnet/commit/6b588a82060cadd1c101676e70b758ae0f49498d))
+
+- **platform**: Stop counting silent Mac Compute nodes as active
+  ([#3931](https://github.com/ditto-assistant/ditto-subnet/pull/3931),
+  [`125b23c`](https://github.com/ditto-assistant/ditto-subnet/commit/125b23cd8871e752c323a3aa6ade0c0595a3e2ff))
+
+- **platform**: Stop quoting generator queue waits while rounds are paused
+  ([#3925](https://github.com/ditto-assistant/ditto-subnet/pull/3925),
+  [`816db27`](https://github.com/ditto-assistant/ditto-subnet/commit/816db27425a445e2b051e3194dd356be0a82cd60))
+
+### Performance Improvements
+
+- **platform**: Read queue preview owner gates once for the fleet
+  ([#3928](https://github.com/ditto-assistant/ditto-subnet/pull/3928),
+  [`b360713`](https://github.com/ditto-assistant/ditto-subnet/commit/b360713aa49461d518d84fa26bfd7c88b1d3075a))
+
+- **platform**: Serve the activity page while its cache refreshes
+  ([#3930](https://github.com/ditto-assistant/ditto-subnet/pull/3930),
+  [`a93886e`](https://github.com/ditto-assistant/ditto-subnet/commit/a93886e8e660ba8cd7c9a2194dda565b3c774394))
+
+- **platform**: Stop loading anti-copy sketches for the efficiency cohort
+  ([#3929](https://github.com/ditto-assistant/ditto-subnet/pull/3929),
+  [`edca3a3`](https://github.com/ditto-assistant/ditto-subnet/commit/edca3a3bfcea34b2ac2ecf07b5e686261589cc37))
+
+- **platform**: Stop the score ledger rescanning its pool per row
+  ([#3927](https://github.com/ditto-assistant/ditto-subnet/pull/3927),
+  [`9da551c`](https://github.com/ditto-assistant/ditto-subnet/commit/9da551cc1133b75b314df106f4fc359bea585328))
+
+
+## v0.567.3 (2026-12-23)
+
+### Bug Fixes
+
+- **platform**: Pay the PoPI gate slice once per owner and only for novel work
+  ([#3923](https://github.com/ditto-assistant/ditto-subnet/pull/3923),
+  [`da80085`](https://github.com/ditto-assistant/ditto-subnet/commit/da800850b8ef37edc01f106e53533d37d5f3019a))
+
+
 ## v0.567.2 (2026-12-23)
 
 ### Bug Fixes

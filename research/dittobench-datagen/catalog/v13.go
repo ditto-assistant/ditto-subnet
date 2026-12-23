@@ -663,7 +663,7 @@ func CoinedStem(seed int64, salt string) string {
 }
 
 // ProductionToolNames returns the sorted names of the v13 production surface
-// (no decoys). Mirrors (starter kit, screener oracle, OpenClaw plugin) are
+// (no decoys). Mirrors (starter kit and screener oracle) are
 // regenerated from it.
 func ProductionToolNames(benchVersion int) []string {
 	tools := CatalogForVersion(benchVersion)

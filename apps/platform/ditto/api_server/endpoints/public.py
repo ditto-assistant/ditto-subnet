@@ -570,6 +570,9 @@ router = APIRouter(prefix="/public", tags=["public"])
 # short here, so a stale board is never more than a couple of minutes old.
 _CACHE_CONTROL = "public, max-age=30, stale-while-revalidate=120"
 _OPERATIONS_CACHE_CONTROL = "public, max-age=5, stale-while-revalidate=30"
+# Rebuilding the activity page takes several hundred milliseconds in production.
+# Without a stale window the first viewer after every expiry waited for it.
+_ACTIVITY_CACHE_CONTROL = "public, max-age=10, stale-while-revalidate=30"
 _SUBMISSION_BUILD_WINDOW = timedelta(hours=24)
 _SUBMISSION_BUILD_LIMIT = 8
 _TIMELINE_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=3600"
@@ -8179,7 +8182,7 @@ async def activity(
     summary. Artifact locations, hashes, payments, and raw build logs remain
     private.
     """
-    response.headers["Cache-Control"] = "public, max-age=10"
+    response.headers["Cache-Control"] = _ACTIVITY_CACHE_CONTROL
     efficiency_config = await request.app.state.efficiency_settings.resolve(
         getattr(request.app.state, "session_maker", None)
     )

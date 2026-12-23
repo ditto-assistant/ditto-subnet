@@ -5,7 +5,7 @@ export type MacComputeMode = "off" | "shadow" | "hybrid" | "enforce";
 export type MacComputeTier = "tier1" | "tier2" | "tier2-mdm";
 export type MacComputeNodeSource = "ditto_desktop_sidecar" | "standalone_miner";
 export type MacComputeKeyBacking = "secure-enclave" | "software-fallback";
-export type MacComputeNodeStatus = "active" | "paused" | "drained" | "revoked";
+export type MacComputeNodeStatus = "active" | "offline" | "paused" | "drained" | "revoked";
 
 export interface MacComputeScoreBreakdown {
   formula_version: "v2";

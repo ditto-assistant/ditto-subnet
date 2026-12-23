@@ -229,9 +229,8 @@ class GeneratorCompetitionSettings(BaseModel):
     five eligible generators per season and serve their slices to every
     bench v16+ agent run. Seasons open only while this is set and a v16+
     contract is active or is the desired version of an open rollout (a shadow
-    season), and never while the source release policy has ``disclosure =
-    never``. Off by default, and a revision written before this field existed
-    reads as off."""
+    season). The source release policy does not gate them. Off by default, and
+    a revision written before this field existed reads as off."""
     rounds_per_season: Annotated[int, Field(ge=1, le=48)] = 1
     """Generator rounds per dueling season (one 4-epoch round, about 4.8 h,
     by default). A season is at least 2 epochs: a write that enables dueling
@@ -363,6 +362,28 @@ class GeneratorCompetitionSettings(BaseModel):
     """Top runnable ledger owners on a pre-screen panel."""
     prescreen_columns: Annotated[int, Field(ge=1, le=8)] = 4
     """Never-scored generators per pre-screen batch, one per owner."""
+
+    single_pass_mode: GeneratorMode = "off"
+    """Score each never-scored generator once, on one round-sized panel run,
+    while ``popi_settings.single_pass_generator_gate`` pauses rounds
+    (:mod:`ditto.api_server.generator_single_pass`). ``shadow`` records the
+    scores apart; ``enforce`` also writes them, and those shadow recorded, to
+    ``round_score``, which the PoPI council gates on. It needs
+    ``validator_rounds_enabled`` and does not read ``mode``: this field is its
+    only switch. Do not set ``mode=off`` for it, which also stops dueling
+    seasons and with them agent scoring. Spends inference. Ships off, and a
+    revision written before this field existed reads as off."""
+    single_pass_columns: Annotated[int, Field(ge=1, le=8)] = 3
+    """Generators per single-pass batch, one per owner. A panel agent runs a
+    whole batch on one lease, so more columns make each run longer and lose
+    more when it fails; the cost per generator is the same. The scorer host
+    builds and runs four generators at a time, dueling slices included, so
+    the default leaves one place free: a slice an agent run waits on never
+    queues behind a batch."""
+    single_pass_max_attempts: Annotated[int, Field(ge=1, le=10)] = 3
+    """Batches that may fail to measure a generator, through no fault of its
+    own, before it waits for an operator. Raising it returns those generators
+    to the queue."""
 
     unreleased_copy_mode: GeneratorUnreleasedCopyMode = "off"
     """Generator unreleased-copy signal at qualification (SN-520 / SN-479):
@@ -754,6 +775,8 @@ class GeneratorSubmissionSummary(GeneratorModel):
     public_default: bool = False
     round_score: float | None = None
     round_scored_index: int | None = None
+    """The round that scored it; null with a ``round_score`` means a single
+    pass did."""
     name: str | None = None
     """Public display name: the miner's chosen name, struck when another
     family holds an upheld handle claim on it; ``None`` when unnamed."""

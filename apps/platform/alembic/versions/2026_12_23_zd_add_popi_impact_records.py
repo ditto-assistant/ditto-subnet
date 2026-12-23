@@ -1,7 +1,7 @@
 """Add append-only PoPI impact records and the agent receipt impact gate.
 
-Revision ID: b94f6c2d1e85
-Revises: a83e5b1c0d74
+Revision ID: c3f81d7a2e96
+Revises: b94f6c2d1e85
 Create Date: 2026-12-23
 
 1. ``popi_impact_records`` stores one on/off measurement of one feature.
@@ -12,7 +12,7 @@ Create Date: 2026-12-23
    public reason it was minted without one. Existing receipts keep both columns
    ``NULL`` and are not rewritten.
 3. ``popi_settings.impact_thresholds`` stores the audited thresholds. ``NULL``
-   means the proposed application defaults.
+   means the application defaults.
 """
 
 from collections.abc import Sequence
@@ -22,8 +22,8 @@ from sqlalchemy.dialects import postgresql
 
 from alembic import op
 
-revision: str = "b94f6c2d1e85"
-down_revision: str | Sequence[str] | None = "a83e5b1c0d74"
+revision: str = "c3f81d7a2e96"
+down_revision: str | Sequence[str] | None = "b94f6c2d1e85"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

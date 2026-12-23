@@ -66,8 +66,8 @@ export const popiTrackInstructionsMapSchema = z.object({
   mac_runner_security: popiTrackInstructionSchema.optional(),
 })
 
-// Impact rule for agent receipts. The numbers are proposed defaults until
-// owner_confirmed is true.
+// Impact rule for agent receipts. owner_confirmed records that the
+// subnet owner approved the numbers.
 const popiImpactThresholdsSchema = z.object({
   owner_confirmed: z.boolean(),
   min_sample_size: z.number().int().min(1).max(1000000),

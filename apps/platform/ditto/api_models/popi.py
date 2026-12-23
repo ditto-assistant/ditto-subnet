@@ -446,9 +446,9 @@ _Bps = Annotated[int, Field(ge=0, le=BASIS_POINT_SCALE)]
 class PopiImpactThresholds(BaseModel):
     """Thresholds for the agent receipt impact rule.
 
-    PROPOSED DEFAULTS: the subnet owner has not confirmed these numbers, which is
-    what ``owner_confirmed = False`` says. Values are fractions, so ``0.02`` means
-    2 points.
+    The subnet owner approved these defaults on 2026-12-23. ``owner_confirmed``
+    stays ``False`` until an operator records that approval in the audited
+    settings. Values are fractions, so ``0.02`` means 2 points.
     """
 
     model_config = ConfigDict(extra="ignore", frozen=True)

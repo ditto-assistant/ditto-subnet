@@ -8,7 +8,7 @@ native file-backed memory on the same seed and generated dataset:
 - a separately labeled favorable native-recall replay in
   [`results/2026-07-22-openclaw-favorable-openrouter-v6.json`](results/2026-07-22-openclaw-favorable-openrouter-v6.json).
 
-The adapter is under [`integrations/openclaw`](../../integrations/openclaw/README.md).
+The adapter is retired. For reproduction, use the [archived source and instructions](https://github.com/ditto-assistant/ditto-subnet/tree/31a22ccca4ad38e89fa1447165c743707286e011/services/dittobench-api/integrations/openclaw) in a disposable checkout. Review dependencies before running historical code.
 These are reference-only practice results. They are not miner submissions,
 leaderboard entries, KOTH candidates, validator weights, or payout inputs.
 

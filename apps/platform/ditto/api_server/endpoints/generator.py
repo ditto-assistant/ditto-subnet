@@ -61,6 +61,7 @@ from ditto.api_models.generator_rounds import (
     PublicGeneratorChallengerQueueResponse,
     PublicGeneratorSubmissionDetail,
 )
+from ditto.api_server import popi as popi_lane
 from ditto.api_server.dependencies import (
     get_chain_client,
     get_payment_verifier,
@@ -82,6 +83,7 @@ from ditto.api_server.generator_rounds import (
     CHAIN_BLOCK_SECONDS,
     DEFAULT_SUBNET_TEMPO,
     MAX_COLUMNS,
+    SINGLE_PASS_GENERATOR_GATE_SKIP_REASON,
     column_views,
     get_round,
     hotkey_round_points,
@@ -746,6 +748,14 @@ async def public_challenger_queue(
     resolved = await load_settings(session)
     settings = resolved.settings
     now = datetime.now(UTC)
+    # No round opens while this gate is on or the competition is off, so a wait
+    # estimate would promise a seat that never comes.
+    popi_settings, _ = await popi_lane.load_settings(session)
+    rounds_paused_reason = (
+        SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
+        if popi_settings.single_pass_generator_gate
+        else ("mode_off" if settings.mode == "off" else None)
+    )
     selection = await select_round_columns(session, settings)
     columns = selection.columns
     by_submission = {column["submission_id"]: column for column in columns}
@@ -783,7 +793,7 @@ async def public_challenger_queue(
     round_duration_hours = round_duration_seconds / 3600.0
     estimated_rounds_per_day = (
         round(86400.0 / round_duration_seconds, 2)
-        if round_duration_seconds > 0
+        if round_duration_seconds > 0 and rounds_paused_reason is None
         else 0.0
     )
     seated_challengers = sum(
@@ -827,7 +837,9 @@ async def public_challenger_queue(
         estimated_wait_hours: float | None = None
         if pickable:
             position += 1
-            if status in ("counted", "challenger"):
+            if rounds_paused_reason is not None:
+                pass
+            elif status in ("counted", "challenger"):
                 estimated_wait_rounds = 0
                 estimated_wait_hours = 0.0
             elif effective_slots_per_round > 0:
@@ -873,6 +885,7 @@ async def public_challenger_queue(
         awaiting_qualification=awaiting,
         incumbent_upgrade_count=len(selection.incumbent_upgrade_ids),
         estimated_rounds_per_day=estimated_rounds_per_day,
+        rounds_paused_reason=rounds_paused_reason,
         entries=entries,
         generated_at=now,
     )

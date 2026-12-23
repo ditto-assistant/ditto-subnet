@@ -14722,6 +14722,20 @@ class GeneratorSubmission(Base):
     """The latest pre-screen (:class:`GeneratorPrescreen`) this generator had
     a column in, and its column score there when that pre-screen scored. A
     pre-screen score only orders the challenger queue; it is never paid."""
+    single_pass_score: Mapped[float | None] = mapped_column(Float)
+    single_pass_index: Mapped[int | None] = mapped_column(BigInteger)
+    """The single-pass batch (:class:`GeneratorPrescreen` of kind
+    ``single_pass``) that is measuring or measured this generator, and its
+    column score there. In ``enforce`` the score is copied to ``round_score``
+    with no ``round_scored_index``."""
+    single_pass_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    single_pass_retry_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True)
+    )
+    """Batches that failed to measure this generator through no fault of its
+    own, and when it may join another."""
     name: Mapped[str | None] = mapped_column(Text)
     """Optional miner-chosen display name (1-64 characters), shown with the
     miner's profile on the public generator pages. ``None`` renders a short
@@ -15410,6 +15424,8 @@ class GeneratorPrescreen(Base):
     __tablename__ = "generator_prescreens"
 
     prescreen_index: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    # ``prescreen``, or ``single_pass`` (ditto.api_server.generator_single_pass).
+    kind: Mapped[str] = mapped_column(Text, nullable=False, server_default="prescreen")
     status: Mapped[str] = mapped_column(Text, nullable=False)
     seed: Mapped[str] = mapped_column(Text, nullable=False)
     settings_revision: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -15438,6 +15454,10 @@ class GeneratorPrescreen(Base):
     void_reason: Mapped[str | None] = mapped_column(Text)
 
     __table_args__ = (
+        CheckConstraint(
+            "kind IN ('prescreen', 'single_pass')",
+            name="generator_prescreens_kind_check",
+        ),
         CheckConstraint(
             "prescreen_index >= 1099511627776",
             name="generator_prescreens_index_check",
@@ -15853,7 +15873,7 @@ class GeneratorSourceRelease(Base):
     is null while neither clock is known (the first pinning season is still
     open or unrevealed, and the generator was never paid or is held).
     ``released_at`` is set once, the first tick at or after ``release_at``
-    while the source release policy discloses; a released row never
+    while the source release policy is public; a released row never
     un-releases. The public default generator is already public and never
     gets a row.
     """

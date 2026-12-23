@@ -124,7 +124,7 @@ examples, query rewriting, embeddings, reranking, or a benchmark-specific
 skill. `HERMES_DITTOBENCH_MAX_ITERATIONS`,
 `HERMES_DITTOBENCH_SEARCH_LIMIT`, and `HERMES_DITTOBENCH_MAX_TOKENS` remain
 available as explicit positive-integer overrides for controlled experiments.
-The output cap defaults to `8192`, matching the OpenClaw adapter and keeping
+The output cap defaults to `8192`, keeping
 requests inside the pinned OpenRouter/Nebius context window.
 
 Build and run locally:

@@ -32,8 +32,8 @@ from ditto.db.models import (
     Score,
 )
 from ditto.db.queries.benchmark_rollout import MIN_SCOREABLE_BENCH_VERSION
-from ditto.db.queries.king_reign import KingEmissionProof, record_emission_confirmed
 from ditto.db.queries.scores import list_eligible_ledger
+from ditto.tests.source_release_fixtures import record_collected_proof
 
 _TOKEN = "test-admin-token-at-least-32-characters"
 _HEADERS = {"Authorization": f"Bearer {_TOKEN}", "X-Admin-Actor": "operator"}
@@ -84,23 +84,21 @@ async def test_late_emission_proof_does_not_prove_historical_publication(
         assert before.status_code == 200
         assert before.json()["derived_eligibility_at"] is None
         async with maker() as session, session.begin():
-            await record_emission_confirmed(
+            # A payout three days before the upload, proven a day after it.
+            await record_collected_proof(
                 session,
                 agent_id=source_id,
-                proof=KingEmissionProof(
-                    confirmed_at=_T0 - timedelta(days=3),
-                    block=100,
-                    block_hash="a" * 64,
-                    epoch_index=1,
-                    ledger_digest="b" * 64,
-                ),
+                confirmed_at=_T0 - timedelta(days=3),
+                recorded_at=_T0 + timedelta(days=1),
             )
         after = await client.get(
             path, params={"candidate_agent_id": str(candidate_id)}, headers=_HEADERS
         )
     assert after.status_code == 200
     body = after.json()
-    assert datetime.fromisoformat(body["derived_eligibility_at"]) < _T0
+    assert datetime.fromisoformat(body["derived_eligibility_at"]) == (
+        _T0 + timedelta(days=1)
+    )
     assert body["publication_evidence_at"] is None
     assert body["publication_proven_by_reference_time"] is False
     assert body["exact_sha_public_handoff_count"] == 0
@@ -1042,7 +1040,7 @@ async def test_legacy_references_derive_in_one_ledger_read(
     maker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Many legacy holds under one release policy cost one release read."""
+    """Many legacy holds cost one release read."""
     from ditto.db.queries import copy_hold_reference
 
     for hours in range(4):
@@ -1050,9 +1048,9 @@ async def test_legacy_references_derive_in_one_ledger_read(
     calls: list[int] = []
     real = copy_hold_reference.list_public_source_releases
 
-    async def counting(session, *, agent_ids, quorum, policy):  # type: ignore[no-untyped-def]
+    async def counting(session, *, agent_ids, quorum):  # type: ignore[no-untyped-def]
         calls.append(len(list(agent_ids)))
-        return await real(session, agent_ids=agent_ids, quorum=quorum, policy=policy)
+        return await real(session, agent_ids=agent_ids, quorum=quorum)
 
     monkeypatch.setattr(copy_hold_reference, "list_public_source_releases", counting)
     _install(app, maker)
