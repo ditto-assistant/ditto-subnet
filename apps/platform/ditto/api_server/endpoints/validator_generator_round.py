@@ -92,6 +92,7 @@ from ditto.api_server.generator_frontier import (
     record_oracle_results,
 )
 from ditto.api_server.generator_prescreens import (
+    RunOutcome,
     drop_ineligible_prescreen_agents,
     get_prescreen,
     is_prescreen_index,
@@ -599,7 +600,7 @@ async def _record_prescreen_score(
     payload: GeneratorRoundScoreRequest,
     ticket: ValidatorTicket,
     now: datetime,
-) -> bool:
+) -> RunOutcome:
     """Accept one panel agent's signed results for a pre-screen batch."""
     found = await prescreen_for_dataset(session, payload.dataset_sha256)
     if found is None or found.prescreen_index != payload.round_index:
@@ -870,22 +871,24 @@ async def submit_generator_round_score(
         if ticket.dataset_sha256 != payload.dataset_sha256:
             raise HTTPException(409, "round results name another dataset")
         if is_prescreen_index(payload.round_index):
-            accepted = await _record_prescreen_score(
+            outcome = await _record_prescreen_score(
                 session, agent_id=agent_id, payload=payload, ticket=ticket, now=now
             )
             logger.info(
                 "generator pre-screen result prescreen=%s agent=%s validator=%s "
-                "accepted=%s",
+                "outcome=%s",
                 payload.round_index,
                 agent_id,
                 payload.validator_hotkey,
-                accepted,
+                outcome,
             )
             return GeneratorRoundScoreResponse(
                 round_index=payload.round_index,
                 agent_id=agent_id,
-                accepted=accepted,
-                duplicate=not accepted,
+                accepted=outcome == "accepted",
+                # Neither: the run was refused, its lease is closed, and the
+                # agent is leased again. Validators already back off on that.
+                duplicate=outcome == "duplicate",
             )
         row = await round_for_dataset(session, payload.dataset_sha256)
         if row is None or row.round_index != payload.round_index:

@@ -675,6 +675,10 @@ class AdminGeneratorSinglePassStatus(RoundModel):
     unapplied: int
     """Of those, how many still have no ``round_score``: all of them in
     ``shadow``, and in ``enforce`` only held, superseded or rejected ones."""
+    failed_in_shadow: list[UUID] = Field(default_factory=list)
+    """Active generators whose own build or pack failed in a batch that did not
+    reject them. They have no score and are not in ``waiting``. ``enforce``
+    runs each once more on a fresh seed; failing again rejects it."""
     batches: list[GeneratorPrescreenView]
 
 
@@ -704,7 +708,8 @@ class GeneratorSinglePassColumn(RoundModel):
     """Whether its pack was valid; null until the scorer reports."""
     generation_error: str | None
     status: str | None
-    """``scored``, or ``insufficient_panel`` for a pack left unmeasured."""
+    """``scored``, ``insufficient_panel`` for a pack left unmeasured, or
+    ``generation_failed``; only ``scored`` has a score."""
     score: float | None
     frontier_ceiling: float | None
     """The score if every unsolved case earned frontier credit, which a pass

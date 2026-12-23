@@ -485,7 +485,7 @@ describe('generator competition MCP tools', () => {
             submission_id: SUBMISSION, miner_hotkey: '5Miner', owner_key: 'coldkey:abc', paid: true,
             submitted_at: '2026-12-19T20:16:51Z', attempts: 0, retry_at: null, exhausted: false,
           }],
-          recorded: 1, unapplied: 1, batches: [batch],
+          recorded: 1, unapplied: 1, failed_in_shadow: [SUBMISSION], batches: [batch],
         })
       }
       return Response.json({
@@ -500,7 +500,7 @@ describe('generator competition MCP tools', () => {
     const { client, server } = await connect([BACKROOM_READ_SCOPE])
     try {
       expect(json(await client.callTool({ name: 'get_generator_single_pass', arguments: {} })))
-        .toMatchObject({ waiting: [{ paid: true }], batches: [{ kind: 'single_pass', panel: [{ replacement: true }] }] })
+        .toMatchObject({ waiting: [{ paid: true }], failed_in_shadow: [SUBMISSION], batches: [{ kind: 'single_pass', panel: [{ replacement: true }] }] })
       expect(json(await client.callTool({ name: 'get_generator_single_pass', arguments: { batchIndex: 1099511627777 } })))
         .toMatchObject({ columns: [{ frontier_ceiling: 0.3, families: [{ family: 'rota-pair' }] }] })
       expect(paths).toEqual(['/single-pass?limit=10&offset=0', '/single-pass/1099511627777'])

@@ -1054,6 +1054,7 @@ export const generatorSinglePassStatusSchema = z.object({
   })),
   recorded: z.number().int(),
   unapplied: z.number().int(),
+  failed_in_shadow: z.array(uuid).default([]),
   batches: z.array(prescreenBatchSchema),
 })
 

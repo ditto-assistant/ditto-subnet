@@ -33,9 +33,20 @@ validators need no release. What differs is here.
 An infrastructure failure (a void batch, or a case too few agents answered)
 records no score. It returns the generator to the queue after
 ``retry_backoff_seconds``, alone in its next batch so that it cannot void
-others, up to ``single_pass_max_attempts``. A generator that itself fails on
-its seed scores zero and, in ``enforce``, is rejected as in a round: a retry
-there would let a program crash on seeds it does not like.
+others, up to ``single_pass_max_attempts``.
+
+A generator that itself fails on its seed gets no score either. A batch opened
+in ``enforce`` rejects it with the reason, as a round does: a retry there would
+let a program crash on seeds it does not like. A batch opened in ``shadow``
+rejects nobody, whatever the mode is by then. Its failures are listed on the
+status and wait; ``enforce`` gives each one more pass, on a fresh seed
+(:func:`requeue_failed`), and that one counts.
+
+**Frozen and live policy.** A batch is judged by the settings revision it opened
+under: panel, params, run limits, and whether it rejects. The live settings
+decide only what happens next: whether anything is leased or opened (the kill
+switch), who still has attempts left, and whether recorded scores may be
+written to ``round_score``.
 
 **Modes.** ``single_pass_mode`` is ``off`` (shipped), ``shadow`` (scores are
 recorded on ``single_pass_score`` only) or ``enforce`` (they are also copied
@@ -56,7 +67,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -193,15 +204,17 @@ async def release_unmeasured(
     *,
     settings: GeneratorCompetitionSettings,
     now: datetime,
+    failed: Collection[UUID] = (),
 ) -> None:
     """Return a batch's generators that got no score to the queue, one attempt
-    spent."""
+    spent. ``failed`` ones failed by themselves and stay out of it."""
     for sub in await session.scalars(
         select(GeneratorSubmission)
         .options(defer(GeneratorSubmission.source_bytes, raiseload=True))
         .where(
             GeneratorSubmission.single_pass_index == row.prescreen_index,
             GeneratorSubmission.single_pass_score.is_(None),
+            GeneratorSubmission.submission_id.not_in(failed),
         )
         .with_for_update()
     ):
@@ -210,6 +223,46 @@ async def release_unmeasured(
         sub.single_pass_retry_at = now + timedelta(
             seconds=settings.retry_backoff_seconds
         )
+
+
+async def failed_generators(
+    session: AsyncSession, *, for_update: bool = False
+) -> list[GeneratorSubmission]:
+    """Active generators whose own build or pack failed in a finished batch
+    that did not reject them: a shadow batch, or one an operator overruled by
+    reinstating the generator. A generator with no score still bound to a
+    scored batch is exactly that; an unmeasured one was unbound."""
+    stmt = (
+        select(GeneratorSubmission)
+        .join(
+            GeneratorPrescreen,
+            GeneratorPrescreen.prescreen_index == GeneratorSubmission.single_pass_index,
+        )
+        .options(defer(GeneratorSubmission.source_bytes, raiseload=True))
+        .where(
+            GeneratorSubmission.status == "active",
+            GeneratorSubmission.round_score.is_(None),
+            GeneratorSubmission.single_pass_score.is_(None),
+            GeneratorPrescreen.status == "scored",
+        )
+        .order_by(GeneratorSubmission.submitted_at)
+    )
+    if for_update:
+        stmt = stmt.with_for_update(of=GeneratorSubmission)
+    return list(await session.scalars(stmt))
+
+
+async def requeue_failed(
+    session: AsyncSession, settings: GeneratorCompetitionSettings
+) -> int:
+    """In ``enforce``, give each :func:`failed_generators` entry a pass that
+    counts (caller commits). It cannot loop: an enforced failure rejects."""
+    if settings.single_pass_mode != "enforce":
+        return 0
+    rows = await failed_generators(session, for_update=True)
+    for row in rows:
+        row.single_pass_index = None
+    return len(rows)
 
 
 async def apply_scores(

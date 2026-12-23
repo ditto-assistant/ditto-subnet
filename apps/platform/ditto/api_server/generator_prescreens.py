@@ -38,7 +38,7 @@ import logging
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, select, text, true, update
@@ -94,6 +94,7 @@ from ditto.api_server.generator_single_pass import (
     pick_batch,
     refill_panel,
     release_unmeasured,
+    requeue_failed,
     runs_left,
     single_pass_active,
     waiting_generators,
@@ -124,6 +125,8 @@ if TYPE_CHECKING:
     from ditto.api_server.generator_rounds import ChainPosition
 
 logger = logging.getLogger(__name__)
+
+RunOutcome = Literal["accepted", "duplicate", "refused"]
 
 # Pre-screen indexes start here (2**40), far above any chain-epoch round
 # index; the database pins it (``generator_prescreens_index_check``).
@@ -501,6 +504,9 @@ async def advance_prescreens(
             f"{len(opened.columns)} column(s) of {opened.cases_per_column} cases, "
             f"panel {len(opened.panel)}"
         )
+    requeued = await requeue_failed(session, resolved.settings)
+    if requeued:
+        notes.append(f"single pass: requeued {requeued} failed in shadow")
     single = await open_single_pass(session, resolved=resolved, now=now)
     if single is not None:
         notes.append(
@@ -881,10 +887,11 @@ async def _reject_failed_generators(
     *,
     now: datetime,
 ) -> None:
-    """In ``enforce``, reject a generator whose build or pack failed on its
-    pass seed, as ``generator_rounds.record_generation`` does. A sandbox
-    failure never gets here: the scorer reports it as a fault."""
-    if (await load_settings(session)).settings.single_pass_mode != "enforce":
+    """In a batch opened in ``enforce``, reject a generator whose build or pack
+    failed on its pass seed, as ``generator_rounds.record_generation`` does. A
+    batch opened in ``shadow`` rejects nobody, even if the mode has changed
+    since. A sandbox failure never gets here: the scorer reports a fault."""
+    if (await batch_settings(session, row)).single_pass_mode != "enforce":
         return
     frozen = {column["column_id"]: column for column in row.columns}
     for result in summary:
@@ -1126,20 +1133,15 @@ async def _finish_prescreen(
 ) -> None:
     """Close a batch as scored. A column that produced no valid pack on its
     seed scores zero here, once the batch is known to finish: a void batch
-    keeps no score (:func:`void_prescreen`)."""
+    keeps no score (:func:`void_prescreen`). In a single pass it gets no score:
+    it was rejected, or waits for a pass that counts (``requeue_failed``)."""
     generated = row.column_cases or {}
-    for column in row.columns:
-        if column["column_id"] in generated:
-            continue
+    failed = [c for c in row.columns if c["column_id"] not in generated]
+    for column in failed if row.kind == KIND_PRESCREEN else ():
         sub = await session.get(
             GeneratorSubmission, UUID(column["submission_id"]), with_for_update=True
         )
-        if sub is None:
-            continue
-        if row.kind == KIND_SINGLE_PASS:
-            if sub.single_pass_index == row.prescreen_index:
-                sub.single_pass_score = 0.0
-        elif sub.prescreen_index == row.prescreen_index:
+        if sub is not None and sub.prescreen_index == row.prescreen_index:
             sub.prescreen_score = 0.0
             sub.updated_at = now
     row.scorer_version = scorer_version
@@ -1150,8 +1152,13 @@ async def _finish_prescreen(
     await session.flush()
     if row.kind == KIND_SINGLE_PASS:
         await release_unmeasured(
-            session, row, settings=await batch_settings(session, row), now=now
+            session,
+            row,
+            settings=await batch_settings(session, row),
+            now=now,
+            failed=[UUID(column["submission_id"]) for column in failed],
         )
+        # Whether scores may be written is the live switch, not the batch's.
         await apply_scores(session, (await load_settings(session)).settings, now=now)
         await session.flush()
 
@@ -1271,10 +1278,11 @@ async def record_prescreen_result(
     results: list[GeneratorRoundCaseResult],
     signature: str,
     now: datetime,
-) -> bool:
-    """Store one agent's results; ``False`` when the agent already reported.
+) -> RunOutcome:
+    """Store one agent's results; ``duplicate`` when the agent already reported.
     Moves the batch to scoring once every panel agent reported. A single pass
-    also refuses a run that answered too few cases, and leases it again."""
+    also refuses a run that answered too few cases (``refused``): it keeps the
+    failed attempt, stores no result, and leases the agent again."""
     existing = await session.get(
         GeneratorPrescreenResult, (row.prescreen_index, agent_id)
     )
@@ -1286,7 +1294,7 @@ async def record_prescreen_result(
         attempt.status = "completed"
         attempt.finished_at = now
     if existing is not None:
-        return False
+        return "duplicate"
     answered = sum(1 for r in results if not r.fault)
     if row.kind == KIND_SINGLE_PASS and answered < MIN_ANSWERED_SHARE * len(results):
         if attempt is not None:
@@ -1294,7 +1302,7 @@ async def record_prescreen_result(
             attempt.detail = f"answered only {answered} of {len(results)} cases"
         await session.flush()
         await close_prescreen_if_reported(session, row, now=now)
-        return False
+        return "refused"
     session.add(
         GeneratorPrescreenResult(
             prescreen_index=row.prescreen_index,
@@ -1311,4 +1319,4 @@ async def record_prescreen_result(
     )
     await session.flush()
     await close_prescreen_if_reported(session, row, now=now)
-    return True
+    return "accepted"

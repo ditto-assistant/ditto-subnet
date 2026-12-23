@@ -32,6 +32,7 @@ from ditto.api_server.generator_competition import load_settings
 from ditto.api_server.generator_prescreens import batch_settings, single_pass_blockers
 from ditto.api_server.generator_single_pass import (
     KIND_SINGLE_PASS,
+    failed_generators,
     frontier_ceiling,
     full_panel_size,
     live_families,
@@ -104,6 +105,9 @@ async def admin_single_pass_status(
         ],
         recorded=int(counts[0]),
         unapplied=int(counts[1]),
+        failed_in_shadow=[
+            row.submission_id for row in await failed_generators(session)
+        ],
         batches=[prescreen_view(row) for row in batches],
     )
 
@@ -157,12 +161,12 @@ async def admin_single_pass_detail(
                 source_sha256=column["source_sha256"],
                 generated=result["ok"] if result is not None else None,
                 generation_error=result["error"] if result is not None else None,
-                status=pack["status"] if pack is not None else None,
-                score=(
-                    pack["score"]
-                    if pack is not None and measured
-                    else (0.0 if failed else None)
+                status=(
+                    "generation_failed"
+                    if failed
+                    else (pack["status"] if pack is not None else None)
                 ),
+                score=pack["score"] if pack is not None and measured else None,
                 frontier_ceiling=(
                     frontier_ceiling(pack, params)
                     if pack is not None and measured

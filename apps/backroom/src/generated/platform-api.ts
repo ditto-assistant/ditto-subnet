@@ -16413,6 +16413,8 @@ export interface components {
             blockers: string[];
             /** Cases Per Generator */
             cases_per_generator: number;
+            /** Failed In Shadow */
+            failed_in_shadow?: string[];
             /** Generators Per Batch */
             generators_per_batch: number;
             /**

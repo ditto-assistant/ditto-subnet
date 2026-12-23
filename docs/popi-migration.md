@@ -293,6 +293,8 @@ The council reads `round_score`. The single-pass scorer writes it for each never
 4. When the evidence looks right, repeat step 2 with `"enforce"`. The next tick copies the shadow scores to `round_score` without running anyone again, and the council picks up each generator at or above `generator_gate_discrimination_floor`.
 5. To stop, set `single_pass_mode` to `"off"`. Recorded scores stay. An open batch leases nothing more and is void when it expires, which returns its generators to the queue.
 
+A generator whose own build or pack fails gets no score. A batch is judged by the mode it opened under, so a shadow batch rejects nobody, even if you switch to `enforce` while it runs. Its failures appear in `failed_in_shadow`. After the switch each gets one more pass on a fresh seed, and only failing that one rejects it, with the reason in the submission's `status_reason`. Review `failed_in_shadow` before step 4 if you want to warn those miners first.
+
 An infrastructure failure never scores a generator: it returns to the queue after `retry_backoff_seconds`, up to `single_pass_max_attempts`. Raise that setting to requeue one shown as `exhausted`.
 
 **Uploads.** While uploads are open, new generators join the queue and are scored too, at about $0.50 each. Paid ones always go first, and unpaid ones go last. A miner who uploads again replaces their waiting generator, so a paid place is lost if the replacement is unpaid.

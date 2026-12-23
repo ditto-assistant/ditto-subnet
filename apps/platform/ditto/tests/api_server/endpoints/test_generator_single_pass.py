@@ -413,6 +413,85 @@ async def test_a_generator_failing_on_its_seed_is_rejected_as_in_a_round(
     assert (await _sub(session_maker, ids["good"])).status == "active"
 
 
+async def _enforce(client: httpx.AsyncClient) -> None:
+    await _apply_settings(
+        client,
+        mode="off",
+        validator_rounds_enabled=True,
+        single_pass_mode="enforce",
+        single_pass_columns=2,
+        cases_per_seed=_CASES,
+    )
+
+
+async def test_switching_to_enforce_mid_batch_rejects_nobody(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A batch opened in shadow keeps shadow's policy: its failed generator is
+    not rejected, and gets one enforced pass on a fresh seed."""
+    await _setup(app, client, session_maker, monkeypatch, single_pass_mode="shadow")
+    ids = await _generators(session_maker, "bad", "good")
+    await _tick(app, session_maker)
+    await _enforce(client)
+    case_ids = await _generate(client, failing=frozenset({"c0"}))
+    assert (await _sub(session_maker, ids["bad"])).status == "active"
+    for _ in range(3):
+        await _run_next(client, case_ids)
+    await _score(client)
+    assert (await _sub(session_maker, ids["good"])).round_score == pytest.approx(0.1)
+    bad = await _sub(session_maker, ids["bad"])
+    assert bad.status == "active" and bad.round_score is None
+
+    await _tick(app, session_maker)
+    first, second = await _batches(session_maker)
+    assert [c["submission_id"] for c in second.columns] == [str(ids["bad"])]
+    assert second.seed != first.seed
+    case_ids = await _generate(client)
+    for _ in range(3):
+        await _run_next(client, case_ids)
+    await _score(client)
+    assert (await _sub(session_maker, ids["bad"])).round_score == pytest.approx(0.1)
+
+
+async def test_a_shadow_failure_waits_for_enforce_then_is_retried_with_a_reason(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shadow records no zero and does not rerun the failure over and over; the
+    status lists it. Enforce runs it once more, and only that failure rejects
+    it, saying why."""
+    await _setup(app, client, session_maker, monkeypatch, single_pass_mode="shadow")
+    ids = await _generators(session_maker, "bad")
+    await _tick(app, session_maker)
+    await _generate(client, failing=frozenset({"c0"}))
+    await _tick(app, session_maker)
+    [batch] = await _batches(session_maker)
+    row = await _sub(session_maker, ids["bad"])
+    assert row.status == "active"
+    assert row.round_score is None and row.single_pass_score is None
+    status = (await client.get(_URL, headers=_ADMIN)).json()
+    assert status["failed_in_shadow"] == [str(ids["bad"])]
+    [column] = (await _detail(client, batch))["columns"]
+    assert column["status"] == "generation_failed" and column["score"] is None
+    assert column["generation_error"]
+
+    await _enforce(client)
+    await _tick(app, session_maker)
+    assert (await client.get(_URL, headers=_ADMIN)).json()["failed_in_shadow"] == []
+    assert len(await _batches(session_maker)) == 2
+    await _generate(client, failing=frozenset({"c0"}))
+    row = await _sub(session_maker, ids["bad"])
+    assert row.status == "rejected" and row.round_score is None
+    assert (row.status_reason or "").startswith("single_pass_generation_failed")
+    await _tick(app, session_maker)
+    assert len(await _batches(session_maker)) == 2
+
+
 async def test_a_lost_panel_seat_goes_to_the_next_ranked_owner(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -458,7 +537,13 @@ async def test_a_short_panel_waits_and_a_run_that_mostly_faulted_reruns(
         f"/api/v1/validator/agent/{job['agent_id']}/generator-round-score", json=body
     )
     assert resp.status_code == 200, resp.text
+    # Refused, not a duplicate: nothing was stored and the agent runs again.
     assert resp.json()["accepted"] is False
+    assert resp.json()["duplicate"] is False
+    [batch] = await _batches(session_maker)
+    [attempt] = (await _detail(client, batch))["attempts"]
+    assert attempt["status"] == "failed"
+    assert attempt["detail"] == f"answered only 0 of {_CASES} cases"
     assert await _run_next(client, case_ids) == job["agent_id"]
     await _run_next(client, case_ids)
 
