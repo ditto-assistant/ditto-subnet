@@ -9,8 +9,9 @@ automatically upserts the Public Shipped-Capabilities Catalog.
 
 from __future__ import annotations
 
+import inspect
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -26,6 +27,7 @@ from ditto.api_models.popi import (
     PopiEvaluationRecordRequest,
     PopiEvaluationRetryRequest,
     PopiEvaluationRow,
+    PopiPendingCandidatePage,
     PopiPublicTracksResponse,
     PopiReceiptMintRequest,
     PopiReceiptPage,
@@ -36,9 +38,18 @@ from ditto.api_models.popi import (
     PopiStatusResponse,
     PopiTrack,
 )
+from ditto.api_models.popi_economics import (
+    PopiEconomicsSnapshot,
+    PopiEconomicsWindow,
+    Sn118InfraCostScheduleView,
+    Sn118InfraCostUpdateRequest,
+)
 from ditto.api_server import popi as lane
-from ditto.api_server.dependencies import get_session
+from ditto.api_server import popi_economics as economics
+from ditto.api_server.dependencies import get_price_oracle, get_session
 from ditto.api_server.endpoints.admin_quarantine import require_admin
+from ditto.api_server.popi_council_loop import build_pending_candidates_page
+from ditto.api_server.pricing import PriceOracle
 from ditto.db.models import PopiCapability, PopiEvaluation, PopiReceipt
 
 router = APIRouter(prefix="/admin/popi", tags=["admin"])
@@ -58,8 +69,79 @@ async def get_popi_status(
     council_runtime = None
     if loop is not None:
         values, _ = await lane.load_settings(session)
-        council_runtime = loop.runtime(mode=values.mode)
+        council_runtime = loop.runtime(
+            mode=values.mode,
+            council_loop_enabled=values.council_loop_enabled,
+        )
     return await lane.build_status(session, council_loop=council_runtime)
+
+
+@router.get("/pending-candidates", response_model=PopiPendingCandidatePage)
+async def list_popi_pending_candidates(
+    _admin: AdminDep,
+    session: SessionDep,
+    track: PopiTrack | None = None,
+    limit: LimitQuery = 50,
+    offset: OffsetQuery = 0,
+) -> PopiPendingCandidatePage:
+    """Read-only feed of Stage-1 gate-passing submissions awaiting council review."""
+    return await build_pending_candidates_page(
+        session, track=track, limit=limit, offset=offset
+    )
+
+
+async def _resolve_optional_price_oracle(request: Request) -> PriceOracle | None:
+    override = request.app.dependency_overrides.get(get_price_oracle)
+    if override is not None:
+        raw: Any = override()
+        if inspect.isawaitable(raw):
+            return await raw
+        return raw  # type: ignore[no-any-return]
+    return getattr(request.app.state, "price_oracle", None)
+
+
+@router.get("/economics", response_model=PopiEconomicsSnapshot)
+async def get_popi_economics(
+    request: Request,
+    _admin: AdminDep,
+    session: SessionDep,
+    window: PopiEconomicsWindow = "since_popi_enforce",
+    hours: Annotated[int | None, Query(ge=1, le=744)] = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    tao_usd: Annotated[float | None, Query(gt=0.0, le=1_000_000.0)] = None,
+) -> PopiEconomicsSnapshot:
+    """Unified SN118 & PoPI unit economics, variable costs, and profit metrics."""
+    price_oracle = await _resolve_optional_price_oracle(request)
+    return await economics.build_popi_economics(
+        session,
+        window=window,
+        hours=hours,
+        since=since,
+        until=until,
+        override_tao_usd=tao_usd,
+        price_oracle=price_oracle,
+    )
+
+
+@router.get("/infra-costs", response_model=Sn118InfraCostScheduleView)
+async def get_popi_infra_costs(
+    _admin: AdminDep,
+    session: SessionDep,
+) -> Sn118InfraCostScheduleView:
+    """Read the CAS-versioned SN118 fixed infrastructure cost schedule."""
+    return await economics.load_infra_cost_schedule(session)
+
+
+@router.put("/infra-costs", response_model=Sn118InfraCostScheduleView)
+async def put_popi_infra_costs(
+    payload: Sn118InfraCostUpdateRequest,
+    _admin: AdminDep,
+    session: SessionDep,
+) -> Sn118InfraCostScheduleView:
+    """Update the SN118 fixed infrastructure cost schedule (CAS + confirmation)."""
+    async with session.begin():
+        return await economics.apply_infra_cost_schedule(session, payload)
 
 
 @router.get("/tracks", response_model=PopiPublicTracksResponse)
@@ -244,8 +326,17 @@ async def record_popi_evaluation(
     _admin: AdminDep,
     session: SessionDep,
 ) -> PopiEvaluationRow:
+    effective_payload = payload
+    if (
+        payload.council_votes
+        and payload.council_billing_mode is None
+        and all(v.billing_mode is None for v in payload.council_votes)
+    ):
+        effective_payload = payload.model_copy(
+            update={"council_billing_mode": "manual_local"}
+        )
     async with session.begin():
-        return await lane.record_evaluation(session, payload)
+        return await lane.record_evaluation(session, effective_payload)
 
 
 @router.post("/evaluations/{evaluation_id}/retry", response_model=PopiEvaluationRow)

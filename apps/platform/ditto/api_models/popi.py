@@ -28,6 +28,24 @@ PopiCouncilStatus = Literal[
     "needs_human_review",
     "gate_only",
 ]
+PopiCouncilBillingMode = Literal[
+    "hosted_openrouter",
+    "direct_provider_key",
+    "manual_local",
+]
+PopiCouncilEvalBillingMode = Literal[
+    "hosted_openrouter",
+    "direct_provider_key",
+    "manual_local",
+    "mixed",
+]
+PopiCouncilCostSource = Literal[
+    "provider_usage_cost",
+    "rate_card_estimate",
+    "included_quota",
+    "manual_local",
+    "unmetered",
+]
 PopiRejectionCode = Literal[
     "BELOW_RESEARCHABILITY_GATE",
     "ALREADY_SHIPPED_IN_PRODUCT",
@@ -452,6 +470,7 @@ class PopiSettingsValues(BaseModel):
     disable_dueling_seasons: bool = False
     disable_top5_confirmations: bool = False
     single_pass_generator_gate: bool = False
+    council_loop_enabled: bool = True
     agent_stage1_quorum: Annotated[int, Field(ge=1, le=3)] = 3
     security_target_repos: list[_TargetRepo] = Field(
         default_factory=lambda: [MAC_RUNNER_SECURITY_TARGET_REPO],
@@ -570,6 +589,15 @@ class PopiCouncilVote(BaseModel):
     product_fit: Annotated[int, Field(ge=1, le=5)]
     impact_tier: PopiImpactTier | None = None
     rationale: Annotated[str, Field(min_length=1, max_length=1000)]
+    prompt_tokens: Annotated[int | None, Field(default=None, ge=0)] = None
+    completion_tokens: Annotated[int | None, Field(default=None, ge=0)] = None
+    reasoning_tokens: Annotated[int | None, Field(default=None, ge=0)] = None
+    total_tokens: Annotated[int | None, Field(default=None, ge=0)] = None
+    latency_ms: Annotated[int | None, Field(default=None, ge=0)] = None
+    provider_cost_microusd: Annotated[int | None, Field(default=None, ge=0)] = None
+    cost_microusd: Annotated[int | None, Field(default=None, ge=0)] = None
+    cost_source: PopiCouncilCostSource | None = None
+    billing_mode: PopiCouncilBillingMode | None = None
 
     @model_validator(mode="after")
     def _tier_required_on_accept(self) -> PopiCouncilVote:
@@ -749,6 +777,7 @@ class PopiEvaluationRecordRequest(BaseModel):
         str | None, Field(default=None, min_length=1, max_length=200)
     ] = None
     fix_merged: bool = False
+    council_billing_mode: PopiCouncilBillingMode | None = None
     actor: Annotated[str, Field(min_length=1, max_length=320)] = "admin_api"
 
     @model_validator(mode="after")
@@ -820,6 +849,13 @@ class PopiEvaluationRow(BaseModel):
     superseded_at: datetime | None = None
     superseded_by: str | None = None
     superseded_reason: str | None = None
+    council_prompt_tokens: int = 0
+    council_completion_tokens: int = 0
+    council_reasoning_tokens: int = 0
+    council_cost_microusd: int = 0
+    council_billing_mode: PopiCouncilEvalBillingMode | None = None
+    council_metered_votes: int = 0
+    council_unmetered_votes: int = 0
 
 
 class PopiEvaluationPage(BaseModel):
@@ -829,6 +865,45 @@ class PopiEvaluationPage(BaseModel):
     count: int
     limit: int
     offset: int
+
+
+class PopiPendingCandidate(BaseModel):
+    """One Stage-1 gate-passing submission awaiting PoPI council evaluation."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    track: PopiTrack
+    submission_id: str
+    miner_coldkey: str
+    miner_hotkey: str
+    source_sha256: str
+    stage1_score: float
+    submitted_at: datetime | None = None
+    finalized_at: datetime
+    agent_name: str | None = None
+    agent_version: int | None = None
+    generator_module: str | None = None
+    generator_name: str | None = None
+    is_retry: bool = False
+    prior_superseded_evaluation_ids: list[UUID] = Field(default_factory=list)
+
+
+class PopiPendingCandidatePage(BaseModel):
+    """Read-only feed of pending Stage-1 gate-passing PoPI council candidates."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    as_of: datetime
+    mode: PopiMode
+    council_loop_enabled: bool
+    gate_window_days: int
+    agent_gate_quality_floor: float
+    generator_gate_discrimination_floor: float
+    agent_stage1_quorum: int
+    items: list[PopiPendingCandidate]
+    count: int
+    limit: int
+    offset: int = 0
 
 
 class PopiMinerWeightRow(BaseModel):
@@ -880,6 +955,7 @@ class PopiWeightEnvelope(BaseModel):
     disable_dueling_seasons: bool = False
     disable_top5_confirmations: bool = False
     single_pass_generator_gate: bool = False
+    council_loop_enabled: bool = True
     agent_stage1_quorum: Annotated[int, Field(ge=1, le=3)] = 3
     settings_version: int = 0
     as_of: datetime | None = None

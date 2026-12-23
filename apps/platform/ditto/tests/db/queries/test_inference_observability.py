@@ -274,3 +274,70 @@ async def test_a_reissued_lease_never_borrows_the_old_grants_activity(
     lease = activity[("v", "slot-0", old.agent_id)]
     assert lease.chat_requests == 0
     assert lease.last_activity_at is None
+
+
+async def test_load_inference_grant_costs_projects_all_four_lanes_and_billing_split(
+    session: AsyncSession,
+) -> None:
+    """load_inference_grant_costs returns chat, embedding, decision, and seed
+    split by seed_billing_mode plus platform_actual vs miner-paid vs ledger."""
+    from ditto.db.queries.inference_costs import load_inference_grant_costs
+
+    now = datetime.now(UTC)
+    async with session.begin():
+        platform_grant = await _grant(
+            session, validator_hotkey="v-plat", now=now, slot_id="slot-0"
+        )
+        platform_grant.created_at = now - timedelta(minutes=10)
+        platform_grant.request_count = 10
+        platform_grant.prompt_tokens = 1_000
+        platform_grant.completion_tokens = 200
+        platform_grant.cost_microusd = 50_000
+        platform_grant.embedding_request_count = 4
+        platform_grant.embedding_tokens = 800
+        platform_grant.embedding_cost_microusd = 5_000
+        platform_grant.decision_request_count = 3
+        platform_grant.decision_tokens = 400
+        platform_grant.decision_cost_microusd = 12_000
+        platform_grant.seed_request_count = 5
+        platform_grant.seed_prompt_tokens = 500
+        platform_grant.seed_completion_tokens = 150
+        platform_grant.seed_cost_microusd = 20_000
+        platform_grant.seed_billing_mode = "platform"
+        platform_grant.ledger_cost_microusd = 110_000
+
+        miner_seed_grant = await _grant(
+            session, validator_hotkey="v-miner", now=now, slot_id="slot-1"
+        )
+        miner_seed_grant.created_at = now - timedelta(minutes=5)
+        miner_seed_grant.request_count = 2
+        miner_seed_grant.cost_microusd = 10_000
+        miner_seed_grant.seed_request_count = 8
+        miner_seed_grant.seed_prompt_tokens = 900
+        miner_seed_grant.seed_completion_tokens = 250
+        miner_seed_grant.seed_cost_microusd = 75_000
+        miner_seed_grant.seed_billing_mode = "miner_ditto_balance"
+        miner_seed_grant.ledger_cost_microusd = 90_000
+        await session.flush()
+
+        rows = await load_inference_grant_costs(
+            session, window_start=now - timedelta(hours=1), window_end=now
+        )
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["grants"] == 2
+    assert row["chat_cost_microusd"] == 60_000
+    assert row["embedding_cost_microusd"] == 5_000
+    assert row["decision_calls"] == 3
+    assert row["decision_tokens"] == 400
+    assert row["decision_cost_microusd"] == 12_000
+    assert row["seed_calls"] == 13
+    assert row["seed_prompt_tokens"] == 1_400
+    assert row["seed_completion_tokens"] == 400
+    assert row["seed_cost_microusd"] == 95_000
+    assert row["platform_seed_cost_microusd"] == 20_000
+    assert row["miner_seed_cost_microusd"] == 75_000
+    # Platform actual excludes miner_ditto_balance seed lane: 60k + 5k + 12k + 20k = 97k
+    assert row["platform_actual_cost_microusd"] == 97_000
+    assert row["ledger_cost_microusd"] == 200_000

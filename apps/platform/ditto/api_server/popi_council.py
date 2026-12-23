@@ -41,7 +41,9 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from time import monotonic
 from typing import Any, Final, Literal, Protocol
 
 import httpx
@@ -54,6 +56,8 @@ from ditto.api_models.popi import (
     SLUG_PATTERN,
     TARGET_REPO_RE,
     PopiCapabilityRow,
+    PopiCouncilBillingMode,
+    PopiCouncilCostSource,
     PopiCouncilStatus,
     PopiCouncilVote,
     PopiDisclosureChannel,
@@ -210,6 +214,8 @@ class CouncilConfig:
     max_declaration_chars: int = DEFAULT_MAX_DECLARATION_CHARS
     strip_code_comments: bool = True
     actor: str = "popi-council-evaluator"
+    billing_mode: PopiCouncilBillingMode | None = None
+    cost_source_override: PopiCouncilCostSource | None = None
 
 
 def validate_council_config(config: CouncilConfig) -> None:
@@ -293,6 +299,42 @@ class QuarantinedBundle:
 
 
 @dataclass(frozen=True)
+class CouncilVoteUsage:
+    """Metered token, latency, and cost telemetry for one council judge call."""
+
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    total_tokens: int | None = None
+    latency_ms: int | None = None
+    provider_cost_microusd: int | None = None
+    cost_microusd: int | None = None
+    cost_source: PopiCouncilCostSource = "unmetered"
+    billing_mode: PopiCouncilBillingMode | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "total_tokens": self.total_tokens,
+            "latency_ms": self.latency_ms,
+            "provider_cost_microusd": self.provider_cost_microusd,
+            "cost_microusd": self.cost_microusd,
+            "cost_source": self.cost_source,
+            "billing_mode": self.billing_mode,
+        }
+
+
+@dataclass(frozen=True)
+class CouncilModelResponse:
+    """Raw completion text plus metered provider usage from one judge call."""
+
+    content: str
+    usage: CouncilVoteUsage
+
+
+@dataclass(frozen=True)
 class ParsedCouncilVote:
     """Validated structured vote returned by one council model family."""
 
@@ -305,8 +347,10 @@ class ParsedCouncilVote:
     impact_tier: PopiImpactTier | None
     rationale: str
     cited_capability_slug: str | None = None
+    usage: CouncilVoteUsage | None = None
 
     def to_api_vote(self) -> PopiCouncilVote:
+        usage = self.usage
         return PopiCouncilVote(
             model_family=self.judge.model_family,
             model_id=self.judge.model_id,
@@ -316,10 +360,21 @@ class ParsedCouncilVote:
             product_fit=self.product_fit_score,
             impact_tier=self.impact_tier,
             rationale=self.rationale,
+            prompt_tokens=usage.prompt_tokens if usage is not None else None,
+            completion_tokens=usage.completion_tokens if usage is not None else None,
+            reasoning_tokens=usage.reasoning_tokens if usage is not None else None,
+            total_tokens=usage.total_tokens if usage is not None else None,
+            latency_ms=usage.latency_ms if usage is not None else None,
+            provider_cost_microusd=(
+                usage.provider_cost_microusd if usage is not None else None
+            ),
+            cost_microusd=usage.cost_microusd if usage is not None else None,
+            cost_source=usage.cost_source if usage is not None else None,
+            billing_mode=usage.billing_mode if usage is not None else None,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "model_family": self.judge.model_family,
             "model_id": self.judge.model_id,
             "decision": self.decision,
@@ -331,6 +386,9 @@ class ParsedCouncilVote:
             "rationale": self.rationale,
             "cited_capability_slug": self.cited_capability_slug,
         }
+        if self.usage is not None:
+            payload["usage"] = self.usage.to_dict()
+        return payload
 
 
 @dataclass(frozen=True)
@@ -370,6 +428,7 @@ class CouncilEvaluationResult:
         artifact: SubmissionArtifact,
         *,
         actor: str,
+        billing_mode: PopiCouncilBillingMode | None = None,
     ) -> PopiEvaluationRecordRequest:
         """Convert council result into the exact Platform persistence request."""
         override_status: PopiCouncilStatus | None = None
@@ -407,6 +466,7 @@ class CouncilEvaluationResult:
                 else artifact.target_repo
             ),
             fix_merged=artifact.fix_merged,
+            council_billing_mode=billing_mode,
             actor=actor,
         )
 
@@ -886,6 +946,7 @@ def parse_judge_response(
     judge: CouncilJudgeSpec,
     known_capability_slugs: frozenset[str],
     nonce: str | None = None,
+    usage: CouncilVoteUsage | None = None,
 ) -> ParsedCouncilVote:
     """Strictly parse and validate a single council model's JSON response."""
     data = _extract_json_object(raw_text, model_id=judge.model_id)
@@ -957,12 +1018,174 @@ def parse_judge_response(
         impact_tier=impact_tier,
         rationale=rationale,
         cited_capability_slug=cited_slug,
+        usage=usage,
     )
 
 
 # ---------------------------------------------------------------------------
 # Model Client Protocol & OpenAI-Compatible Implementation
 # ---------------------------------------------------------------------------
+
+
+# Conservative static fallback rate card (micro-USD per 1M prompt / completion
+# tokens) used ONLY when upstream omits ``usage.cost``. Never reports $0 as
+# metered free when tokens were consumed.
+COUNCIL_FALLBACK_RATE_CARD_MICROUSD_PER_MTOK: Final[dict[str, tuple[int, int]]] = {
+    "google/gemini-4-neon": (2_500_000, 15_000_000),
+    "google/gemini-2.5-pro": (2_500_000, 15_000_000),
+    "google/gemini-2.5-flash": (300_000, 2_500_000),
+    "openai/gpt-6.1-sol": (2_500_000, 15_000_000),
+    "openai/gpt-5": (2_500_000, 15_000_000),
+    "openai/gpt-4o": (2_500_000, 10_000_000),
+    "anthropic/claude-sonnet-5.6": (3_000_000, 15_000_000),
+    "anthropic/claude-sonnet-4.6": (3_000_000, 15_000_000),
+    "anthropic/claude-opus-4": (15_000_000, 75_000_000),
+}
+_FAMILY_FALLBACK_RATE_CARD_MICROUSD_PER_MTOK: Final[dict[str, tuple[int, int]]] = {
+    "gemini": (2_500_000, 15_000_000),
+    "google": (2_500_000, 15_000_000),
+    "openai": (2_500_000, 15_000_000),
+    "anthropic": (3_000_000, 15_000_000),
+    "claude": (3_000_000, 15_000_000),
+}
+_MICROUSD_PER_USD: Final = Decimal("1000000")
+_ONE_MILLION: Final = Decimal("1000000")
+
+
+def resolve_judge_billing_mode(
+    config: CouncilConfig, judge: CouncilJudgeSpec
+) -> PopiCouncilBillingMode:
+    """Classify who pays for a council judge call."""
+    if config.billing_mode is not None:
+        return config.billing_mode
+    if judge.api_base is not None or judge.api_key_env is not None:
+        return "direct_provider_key"
+    effective_base = config.api_base.strip().rstrip("/")
+    if effective_base == DEFAULT_API_BASE.rstrip("/"):
+        return "hosted_openrouter"
+    return "direct_provider_key"
+
+
+def _parse_nonneg_int(raw: Any) -> int | None:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw if raw >= 0 else None
+
+
+def _parse_usd_to_microusd(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        dec = Decimal(str(raw))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not dec.is_finite() or dec < 0:
+        return None
+    return int((dec * _MICROUSD_PER_USD).to_integral_value())
+
+
+def estimate_council_cost_microusd(
+    *,
+    judge: CouncilJudgeSpec,
+    prompt_tokens: int | None,
+    completion_tokens: int | None,
+) -> int | None:
+    """Estimate USD micro-cost from the static fallback rate card."""
+    if prompt_tokens is None and completion_tokens is None:
+        return None
+    model_key = judge.model_id.strip().lower()
+    rates = COUNCIL_FALLBACK_RATE_CARD_MICROUSD_PER_MTOK.get(model_key)
+    if rates is None:
+        for prefix, candidate in COUNCIL_FALLBACK_RATE_CARD_MICROUSD_PER_MTOK.items():
+            if model_key.startswith(prefix):
+                rates = candidate
+                break
+    if rates is None:
+        rates = _FAMILY_FALLBACK_RATE_CARD_MICROUSD_PER_MTOK.get(
+            judge.model_family.strip().lower()
+        )
+    if rates is None:
+        return None
+    prompt_rate, completion_rate = rates
+    in_tok = Decimal(max(0, prompt_tokens or 0))
+    out_tok = Decimal(max(0, completion_tokens or 0))
+    microusd = (
+        in_tok * Decimal(prompt_rate) + out_tok * Decimal(completion_rate)
+    ) / _ONE_MILLION
+    return int(microusd.to_integral_value())
+
+
+def extract_council_usage(
+    raw_usage: Any,
+    *,
+    judge: CouncilJudgeSpec,
+    billing_mode: PopiCouncilBillingMode,
+    latency_ms: int | None = None,
+    cost_source_override: PopiCouncilCostSource | None = None,
+) -> CouncilVoteUsage:
+    """Extract normalized token & cost telemetry from a chat completion payload."""
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    total_tokens: int | None = None
+    provider_cost_microusd: int | None = None
+
+    if isinstance(raw_usage, Mapping):
+        prompt_tokens = _parse_nonneg_int(raw_usage.get("prompt_tokens"))
+        completion_tokens = _parse_nonneg_int(raw_usage.get("completion_tokens"))
+        total_tokens = _parse_nonneg_int(raw_usage.get("total_tokens"))
+        comp_details = raw_usage.get("completion_tokens_details")
+        if isinstance(comp_details, Mapping):
+            reasoning_tokens = _parse_nonneg_int(comp_details.get("reasoning_tokens"))
+        if reasoning_tokens is None:
+            reasoning_tokens = _parse_nonneg_int(raw_usage.get("reasoning_tokens"))
+        if total_tokens is None and (
+            prompt_tokens is not None or completion_tokens is not None
+        ):
+            total_tokens = (prompt_tokens or 0) + (completion_tokens or 0)
+        provider_cost_microusd = _parse_usd_to_microusd(raw_usage.get("cost"))
+        if provider_cost_microusd is None:
+            cost_details = raw_usage.get("cost_details")
+            if isinstance(cost_details, Mapping):
+                provider_cost_microusd = _parse_usd_to_microusd(
+                    cost_details.get("upstream_inference_cost")
+                )
+
+    cost_microusd: int | None
+    cost_source: PopiCouncilCostSource
+    if billing_mode == "manual_local":
+        cost_source = "manual_local"
+        cost_microusd = 0
+    elif cost_source_override == "included_quota":
+        cost_source = "included_quota"
+        cost_microusd = 0
+    elif provider_cost_microusd is not None:
+        cost_source = "provider_usage_cost"
+        cost_microusd = provider_cost_microusd
+    else:
+        estimated = estimate_council_cost_microusd(
+            judge=judge,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+        if estimated is not None:
+            cost_source = "rate_card_estimate"
+            cost_microusd = estimated
+        else:
+            cost_source = "unmetered"
+            cost_microusd = None
+
+    return CouncilVoteUsage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        reasoning_tokens=reasoning_tokens,
+        total_tokens=total_tokens,
+        latency_ms=latency_ms,
+        provider_cost_microusd=provider_cost_microusd,
+        cost_microusd=cost_microusd,
+        cost_source=cost_source,
+        billing_mode=billing_mode,
+    )
 
 
 class CouncilModelClient(Protocol):
@@ -974,7 +1197,7 @@ class CouncilModelClient(Protocol):
         judge: CouncilJudgeSpec,
         system_prompt: str,
         user_prompt: str,
-    ) -> str: ...
+    ) -> str | CouncilModelResponse: ...
 
 
 def resolve_judge_api_key(config: CouncilConfig, judge: CouncilJudgeSpec) -> str | None:
@@ -1113,15 +1336,16 @@ class OpenAICompatibleCouncilClient:
             f"no API key configured for council judge {judge.model_family}"
         )
 
-    async def evaluate(
+    async def evaluate_with_usage(
         self,
         *,
         judge: CouncilJudgeSpec,
         system_prompt: str,
         user_prompt: str,
-    ) -> str:
+    ) -> CouncilModelResponse:
         base_url = (judge.api_base or self._config.api_base).rstrip("/")
         api_key = self._resolve_api_key(judge)
+        is_openrouter = base_url == DEFAULT_API_BASE.rstrip("/")
         payload: dict[str, Any] = {
             "model": judge.model_id,
             "temperature": self._config.temperature,
@@ -1132,23 +1356,22 @@ class OpenAICompatibleCouncilClient:
                 {"role": "user", "content": user_prompt},
             ],
         }
-        # OpenRouter supports unified reasoning-budget control so thinking
-        # models (e.g. Gemini 4 Neon) do not exhaust max_tokens on internal
-        # reasoning and emit empty content on large diffs. Restrict this field
-        # strictly to OpenRouter so custom OpenAI-compatible endpoints never
-        # reject an unknown parameter.
-        if (
-            self._config.reasoning_effort is not None
-            and base_url == DEFAULT_API_BASE.rstrip("/")
-        ):
-            payload["reasoning"] = {
-                "effort": self._config.reasoning_effort,
-                "exclude": True,
-            }
+        # OpenRouter supports unified reasoning-budget control and exact USD
+        # usage cost reporting. Restrict both fields strictly to OpenRouter so
+        # custom OpenAI-compatible endpoints never reject unknown parameters.
+        if is_openrouter:
+            payload["usage"] = {"include": True}
+            if self._config.reasoning_effort is not None:
+                payload["reasoning"] = {
+                    "effort": self._config.reasoning_effort,
+                    "exclude": True,
+                }
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
+
+        started = monotonic()
 
         async def _post(client: httpx.AsyncClient) -> httpx.Response:
             return await client.post(
@@ -1168,6 +1391,8 @@ class OpenAICompatibleCouncilClient:
             raise CouncilModelError(
                 f"transport error calling {judge.model_id}: {exc}"
             ) from exc
+
+        latency_ms = max(0, round((monotonic() - started) * 1000))
 
         if resp.status_code != 200:
             detail = _extract_http_error_detail(resp, api_key=api_key)
@@ -1278,7 +1503,31 @@ class OpenAICompatibleCouncilClient:
                 _summarize_usage(body.get("usage")),
             )
 
-        return content
+        usage = extract_council_usage(
+            body.get("usage"),
+            judge=judge,
+            billing_mode=resolve_judge_billing_mode(self._config, judge),
+            latency_ms=latency_ms,
+            cost_source_override=self._config.cost_source_override,
+        )
+        return CouncilModelResponse(content=content, usage=usage)
+
+    async def evaluate(
+        self,
+        *,
+        judge: CouncilJudgeSpec,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> str:
+        response = await self.evaluate_with_usage(
+            judge=judge,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        return response.content
+
+
+OpenRouterJudgeClient = OpenAICompatibleCouncilClient
 
 
 # ---------------------------------------------------------------------------
@@ -1361,16 +1610,33 @@ class PopiCouncilEvaluator:
         nonce: str,
     ) -> tuple[ParsedCouncilVote | None, JudgeFailure | None]:
         try:
-            raw = await self._client.evaluate(
-                judge=judge,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-            )
+            eval_with_usage = getattr(self._client, "evaluate_with_usage", None)
+            if callable(eval_with_usage):
+                response = await eval_with_usage(
+                    judge=judge,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                )
+                raw = response.content
+                usage: CouncilVoteUsage | None = response.usage
+            else:
+                result = await self._client.evaluate(
+                    judge=judge,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                )
+                if isinstance(result, CouncilModelResponse):
+                    raw = result.content
+                    usage = result.usage
+                else:
+                    raw = result
+                    usage = None
             vote = parse_judge_response(
                 raw,
                 judge=judge,
                 known_capability_slugs=known_slugs,
                 nonce=nonce,
+                usage=usage,
             )
             return vote, None
         except (CouncilModelError, CouncilParseError) as exc:
@@ -1671,7 +1937,11 @@ class PopiCouncilEvaluator:
         if dry_run:
             return result, None
 
-        req = result.to_record_request(artifact, actor=self.config.actor)
+        req = result.to_record_request(
+            artifact,
+            actor=self.config.actor,
+            billing_mode=self.config.billing_mode,
+        )
         persisted = await popi_lane.record_evaluation(session, req, now=now)
         return result, persisted
 
@@ -1771,6 +2041,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--actor", default="popi-council-evaluator")
     parser.add_argument(
+        "--billing-mode",
+        choices=("hosted_openrouter", "direct_provider_key", "manual_local"),
+        default=None,
+        help="Optional explicit billing mode tag for council LLM spend accounting.",
+    )
+    parser.add_argument(
+        "--cost-source",
+        choices=("included_quota", "manual_local"),
+        default=None,
+        help=(
+            "Optional cost-source override (e.g. included_quota for monthly plan keys)."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print structured council votes and consensus JSON without writing to DB.",
@@ -1792,6 +2076,8 @@ async def _run_cli(args: argparse.Namespace) -> int:
         tiebreaker_judge=tiebreaker,
         api_base=args.api_base,
         actor=args.actor,
+        billing_mode=args.billing_mode,
+        cost_source_override=args.cost_source,
     )
     evaluator = PopiCouncilEvaluator(config)
     artifact = SubmissionArtifact(
@@ -1841,7 +2127,11 @@ async def _run_cli(args: argparse.Namespace) -> int:
             return 0
 
         async with session_maker() as write_session, write_session.begin():
-            req = result.to_record_request(artifact, actor=config.actor)
+            req = result.to_record_request(
+                artifact,
+                actor=config.actor,
+                billing_mode=config.billing_mode,
+            )
             persisted = await popi_lane.record_evaluation(
                 write_session, req, now=datetime.now(UTC)
             )

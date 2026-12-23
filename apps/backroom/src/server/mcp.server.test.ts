@@ -959,6 +959,10 @@ describe('Backroom MCP tools', () => {
         'authorize_conversation_retry',
         'unban_hotkey',
         'get_popi_status',
+        'get_popi_economics',
+        'get_sn118_infra_costs',
+        'set_sn118_infra_costs',
+        'list_popi_pending_candidates',
         'get_popi_tracks',
         'list_popi_receipts',
         'list_popi_capabilities',
@@ -1258,7 +1262,10 @@ describe('Backroom MCP tools', () => {
     // Adding get_popi_tracks, update_popi_track_instructions, and
     // security_target_repos / track_instructions fields on set_popi_settings
     // brings the catalog to 261,520 bytes; keep ~1 KB headroom.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(262_500)
+    // Adding get_popi_economics, get_sn118_infra_costs, set_sn118_infra_costs,
+    // list_popi_pending_candidates, council_loop_enabled, and per-vote
+    // telemetry fields brings the catalog to 266,023 bytes; keep ~1 KB headroom.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(267_000)
     const retiredTools = [
       'get_l2_report_canary',
       'get_l2_report_canary_preflight',
@@ -12716,5 +12723,254 @@ describe('contributor identity and CLA MCP tools', () => {
     expect(JSON.parse(fetchMock.mock.calls[2][1].body)).toMatchObject({ version: 1 })
     expect(fetchMock.mock.calls[2][1].headers['X-Admin-Actor']).toBe(session.email)
     await client.close(); await server.close()
+  })
+
+  it('exposes PoPI economics, infra costs, and pending candidates with read scope and gates set_sn118_infra_costs on write scope', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
+    const economicsFixture = {
+      window: 'since_popi_enforce',
+      window_start: '2026-12-20T00:00:00Z',
+      window_end: '2026-12-23T00:00:00Z',
+      window_hours: 72,
+      popi_enforced_at: '2026-12-20T00:00:00Z',
+      tao_usd: 400,
+      tao_usd_source: 'live_spot',
+      tao_usd_observed_at: '2026-12-23T00:00:00Z',
+      fee_revenue: {
+        total_fees_rao: 1_000_000_000,
+        total_fees_tao: 1,
+        total_fees_usd_micros: 400_000_000,
+        agent_uploads_count: 5,
+        agent_uploads_rao: 1_000_000_000,
+        generator_uploads_count: 0,
+        generator_uploads_rao: 0,
+        readmissions_count: 0,
+        readmissions_rao: 0,
+        other_count: 0,
+        other_rao: 0,
+        buyback_obligation_rao: 0,
+        buyback_obligation_usd_micros: 0,
+        net_retained_fees_rao: 1_000_000_000,
+        net_retained_fees_tao: 1,
+        net_retained_fees_usd_micros: 400_000_000,
+      },
+      variable_costs: {
+        hosted_inference: {
+          grants_count: 5,
+          chat_calls: 50,
+          chat_prompt_tokens: 5000,
+          chat_completion_tokens: 2000,
+          chat_cost_microusd: 10_000_000,
+          embedding_calls: 10,
+          embedding_tokens: 1000,
+          embedding_cost_microusd: 500_000,
+          decision_calls: 5,
+          decision_tokens: 500,
+          decision_cost_microusd: 500_000,
+          seed_chat_platform_calls: 2,
+          seed_chat_platform_tokens: 400,
+          seed_chat_platform_cost_microusd: 1_000_000,
+          seed_chat_miner_paid_calls: 1,
+          seed_chat_miner_paid_tokens: 200,
+          seed_chat_miner_paid_cost_microusd: 500_000,
+          platform_actual_cost_microusd: 12_000_000,
+          miner_paid_seed_cost_microusd: 500_000,
+          ledger_cost_microusd: 13_000_000,
+          by_purpose: [],
+        },
+        council_llm: {
+          evaluations_count: 1,
+          total_votes: 3,
+          metered_votes: 3,
+          unmetered_votes: 0,
+          prompt_tokens: 10000,
+          completion_tokens: 1000,
+          reasoning_tokens: 200,
+          total_cost_microusd: 0,
+          cash_cost_microusd: 0,
+          by_billing_mode: [],
+          by_model_family: [],
+        },
+        cathedral_eval: {
+          bundles_count: 0,
+          accepted_bundles_count: 0,
+          unmetered_bundles_count: 0,
+          total_cost_microusd: 0,
+        },
+        total_variable_cost_actual_microusd: 12_000_000,
+        total_variable_cost_ledger_microusd: 13_000_000,
+      },
+      variable_profit: {
+        variable_profit_actual_usd_micros: 388_000_000,
+        variable_margin_actual_bps: 9700,
+        variable_profit_ledger_usd_micros: 387_000_000,
+        variable_margin_ledger_bps: 9675,
+      },
+      fixed_infra: {
+        revision: 0,
+        configured: false,
+        monthly_total_usd_micros: 0,
+        prorated_window_usd_micros: 0,
+        items: [],
+      },
+      net_profit: {
+        excludes_unconfigured_fixed_infra: true,
+        net_profit_actual_usd_micros: 388_000_000,
+        net_margin_actual_bps: 9700,
+        net_profit_ledger_usd_micros: 387_000_000,
+        net_margin_ledger_bps: 9675,
+      },
+      deferred_liability: {
+        paid_unscored_agents_count: 0,
+        paid_unscored_generators_count: 0,
+        agent_median_cost_microusd: 0,
+        generator_median_cost_microusd: 0,
+        estimated_agent_liability_microusd: 0,
+        estimated_generator_liability_microusd: 0,
+        total_estimated_liability_microusd: 0,
+        basis_note: 'No backlog.',
+      },
+      pre_vs_post_popi: { available: false },
+      popi_context: {
+        mode: 'enforce',
+        effective_burn_bps: 5000,
+        active_agent_receipts: 1,
+        active_generator_receipts: 0,
+        active_security_receipts: 0,
+        gate_slice_active_submissions: 2,
+        council_loop_enabled: false,
+      },
+    }
+    const infraFixture = {
+      revision: 0,
+      configured: false,
+      monthly_total_usd_micros: 0,
+      items: [],
+      confirmation_hint: 'APPLY INFRA COSTS',
+      recent_revisions: [],
+    }
+    const pendingFixture = {
+      as_of: '2026-12-23T00:00:00Z',
+      mode: 'enforce',
+      council_loop_enabled: false,
+      items: [
+        {
+          track: 'agent',
+          submission_id: 'sub-desktop-1',
+          miner_coldkey: '5Coldkey',
+          miner_hotkey: '5Hotkey',
+          source_sha256: 'd'.repeat(64),
+          stage1_score: 0.79,
+          submitted_at: '2026-12-23T00:00:00Z',
+          finalized_at: '2026-12-23T00:10:00Z',
+          agent_name: 'agent-x',
+          agent_version: 2,
+          generator_module: null,
+          is_retry: false,
+          prior_superseded_evaluation_ids: [],
+        },
+      ],
+      count: 1,
+    }
+    const updatedInfraFixture = {
+      ...infraFixture,
+      revision: 1,
+      configured: true,
+      monthly_total_usd_micros: 900_000_000,
+      items: [
+        {
+          key: 'platform_vm',
+          label: 'Platform VM',
+          category: 'platform',
+          monthly_usd_micros: 900_000_000,
+          notes: null,
+          active: true,
+        },
+      ],
+      updated_by: session.email,
+    }
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(economicsFixture))
+      .mockResolvedValueOnce(Response.json(infraFixture))
+      .mockResolvedValueOnce(Response.json(pendingFixture))
+      .mockResolvedValueOnce(Response.json(updatedInfraFixture))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const readConn = await connect([BACKROOM_READ_SCOPE])
+    try {
+      const econ = readJsonResult(
+        await readConn.client.callTool({
+          name: 'get_popi_economics',
+          arguments: { window: 'since_popi_enforce' },
+        }),
+      ) as { fee_revenue: { total_fees_rao: number } }
+      expect(econ.fee_revenue.total_fees_rao).toBe(1_000_000_000)
+
+      const infra = readJsonResult(
+        await readConn.client.callTool({ name: 'get_sn118_infra_costs', arguments: {} }),
+      ) as { revision: number }
+      expect(infra.revision).toBe(0)
+
+      const pending = readJsonResult(
+        await readConn.client.callTool({
+          name: 'list_popi_pending_candidates',
+          arguments: { track: 'agent' },
+        }),
+      ) as { count: number }
+      expect(pending.count).toBe(1)
+
+      const denied = await readConn.client.callTool({
+        name: 'set_sn118_infra_costs',
+        arguments: {
+          expectedRevision: 0,
+          items: updatedInfraFixture.items,
+          configured: true,
+          reason: 'Set baseline platform VM cost',
+          confirmation: 'APPLY INFRA COSTS',
+        },
+      })
+      expect(denied.isError).toBe(true)
+      expect(TOOL_SCOPE_REQUIREMENTS.get('set_sn118_infra_costs')).toBe(BACKROOM_WRITE_SCOPE)
+    } finally {
+      await readConn.client.close()
+      await readConn.server.close()
+    }
+
+    const writeConn = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
+    try {
+      const tools = await writeConn.client.listTools()
+      expect(
+        tools.tools.find((tool) => tool.name === 'get_popi_economics')?.annotations,
+      ).toMatchObject({ readOnlyHint: true, destructiveHint: false })
+      expect(
+        tools.tools.find((tool) => tool.name === 'list_popi_pending_candidates')?.annotations,
+      ).toMatchObject({ readOnlyHint: true, destructiveHint: false })
+      expect(
+        tools.tools.find((tool) => tool.name === 'set_sn118_infra_costs')?.annotations,
+      ).toMatchObject({ readOnlyHint: false, destructiveHint: false })
+
+      const saved = await writeConn.client.callTool({
+        name: 'set_sn118_infra_costs',
+        arguments: {
+          expectedRevision: 0,
+          items: updatedInfraFixture.items,
+          configured: true,
+          reason: 'Set baseline platform VM cost',
+          confirmation: 'APPLY INFRA COSTS',
+        },
+      })
+      expect(saved.isError).not.toBe(true)
+      expect(fetchMock.mock.calls[3]?.[1]?.headers['X-Admin-Actor']).toBe(session.email)
+      expect(JSON.parse(fetchMock.mock.calls[3]?.[1]?.body)).toMatchObject({
+        expected_revision: 0,
+        actor: session.email,
+        confirmation: 'APPLY INFRA COSTS',
+      })
+    } finally {
+      await writeConn.client.close()
+      await writeConn.server.close()
+    }
   })
 })

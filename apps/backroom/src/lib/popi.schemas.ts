@@ -26,6 +26,38 @@ const popiRejectionCode = z.enum([
   'NO_MATERIAL_NOVELTY',
   'HARNESS_ONLY_OPTIMIZATION',
 ])
+const popiCouncilBillingMode = z.enum([
+  'hosted_openrouter',
+  'direct_provider_key',
+  'manual_local',
+])
+const popiCouncilCostSource = z.enum([
+  'provider_usage_cost',
+  'rate_card_estimate',
+  'included_quota',
+  'manual_local',
+  'unmetered',
+])
+const popiEconomicsWindow = z.enum([
+  'since_popi_enforce',
+  '7h',
+  '24h',
+  '7d',
+  '30d',
+  'custom',
+])
+const infraCostCategory = z.enum([
+  'platform',
+  'inference_relay',
+  'screener',
+  'validator',
+  'challenge_scorer',
+  'cathedral',
+  'storage',
+  'database',
+  'other',
+])
+const infraKey = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)
 
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/)
 const slug = z.string().regex(/^[a-z0-9][a-z0-9_-]{1,95}$/)
@@ -96,6 +128,7 @@ export const popiSettingsValuesSchema = z.object({
   disable_dueling_seasons: z.boolean(),
   disable_top5_confirmations: z.boolean(),
   single_pass_generator_gate: z.boolean(),
+  council_loop_enabled: z.boolean().default(true),
   agent_stage1_quorum: z.number().int().min(1).max(3),
   security_target_repos: z.array(targetRepo).min(1).max(32).optional(),
   track_instructions: popiTrackInstructionsMapSchema.optional(),
@@ -260,8 +293,9 @@ export const setPopiSettingsInputSchema = z
   .object({
     expectedVersion: z.number().int().min(0),
     settings: popiSettingsValuesSchema
-      .omit({ track_instructions: true })
+      .omit({ track_instructions: true, council_loop_enabled: true })
       .extend({
+        council_loop_enabled: z.boolean(),
         track_instructions: z.partialRecord(
           popiTrack,
           popiTrackInstructionPatchSchema,
@@ -294,6 +328,15 @@ const councilVoteInputSchema = z
     product_fit: z.number().int().min(1).max(5),
     impact_tier: popiImpactTier.optional(),
     rationale: z.string().min(1).max(1000),
+    prompt_tokens: z.number().int().min(0).optional(),
+    completion_tokens: z.number().int().min(0).optional(),
+    reasoning_tokens: z.number().int().min(0).optional(),
+    total_tokens: z.number().int().min(0).optional(),
+    latency_ms: z.number().int().min(0).optional(),
+    provider_cost_microusd: z.number().int().min(0).optional(),
+    cost_microusd: z.number().int().min(0).optional(),
+    cost_source: popiCouncilCostSource.optional(),
+    billing_mode: popiCouncilBillingMode.optional(),
   })
   .strict()
 
@@ -307,6 +350,7 @@ export const recordPopiEvaluationInputSchema = z
     stage1_gate_passed: z.boolean(),
     stage1_score: z.number().min(0).max(1).optional(),
     council_votes: z.array(councilVoteInputSchema).default([]),
+    council_billing_mode: popiCouncilBillingMode.optional(),
     override_status: popiCouncilStatus.optional(),
     override_tier: popiImpactTier.optional(),
     rejection_code: popiRejectionCode.optional(),
@@ -355,3 +399,298 @@ export const mintPopiReceiptInputSchema = z
     confirmation: z.string().min(1).max(128),
   })
   .strict()
+
+// --- PoPI Economics, Fixed Infra Schedule & Desktop Pending Candidates ---
+
+export const INFRA_COST_CONFIRMATION = 'APPLY INFRA COSTS'
+
+export const infraCostItemSchema = z
+  .object({
+    key: infraKey,
+    label: z.string().min(1).max(120),
+    category: infraCostCategory.default('other'),
+    monthly_usd_micros: z.number().int().min(0).max(1_000_000_000_000),
+    notes: z.string().max(500).nullable().optional(),
+    active: z.boolean().default(true),
+  })
+  .strict()
+
+export const sn118InfraCostRevisionRowSchema = z.object({
+  revision: z.number().int(),
+  parent_revision: z.number().int(),
+  configured: z.boolean(),
+  monthly_total_usd_micros: z.number().int(),
+  item_count: z.number().int(),
+  reason: z.string(),
+  actor: z.string(),
+  created_at: z.string(),
+})
+
+export const sn118InfraCostScheduleViewSchema = z.object({
+  revision: z.number().int(),
+  configured: z.boolean(),
+  monthly_total_usd_micros: z.number().int(),
+  items: z.array(infraCostItemSchema),
+  updated_by: z.string().nullable().optional(),
+  updated_at: z.string().nullable().optional(),
+  confirmation_hint: z.string(),
+  recent_revisions: z.array(sn118InfraCostRevisionRowSchema).default([]),
+})
+
+export const popiEconomicsSnapshotSchema = z.object({
+  window: popiEconomicsWindow,
+  window_start: z.string(),
+  window_end: z.string(),
+  window_hours: z.number(),
+  popi_enforced_at: z.string().nullable().optional(),
+  tao_usd: z.number().nullable().optional(),
+  tao_usd_source: z.enum(['operator_override', 'live_spot', 'unavailable']),
+  tao_usd_observed_at: z.string().nullable().optional(),
+  fee_revenue: z.object({
+    total_fees_rao: z.number().int(),
+    total_fees_tao: z.number(),
+    total_fees_usd_micros: z.number().int().nullable().optional(),
+    agent_uploads_count: z.number().int(),
+    agent_uploads_rao: z.number().int(),
+    generator_uploads_count: z.number().int(),
+    generator_uploads_rao: z.number().int(),
+    readmissions_count: z.number().int(),
+    readmissions_rao: z.number().int(),
+    other_count: z.number().int().default(0),
+    other_rao: z.number().int().default(0),
+    buyback_obligation_rao: z.number().int(),
+    buyback_obligation_usd_micros: z.number().int().nullable().optional(),
+    net_retained_fees_rao: z.number().int(),
+    net_retained_fees_tao: z.number(),
+    net_retained_fees_usd_micros: z.number().int().nullable().optional(),
+  }),
+  variable_costs: z.object({
+    hosted_inference: z.object({
+      grants_count: z.number().int(),
+      chat_calls: z.number().int(),
+      chat_prompt_tokens: z.number().int(),
+      chat_completion_tokens: z.number().int(),
+      chat_cost_microusd: z.number().int(),
+      embedding_calls: z.number().int(),
+      embedding_tokens: z.number().int(),
+      embedding_cost_microusd: z.number().int(),
+      decision_calls: z.number().int(),
+      decision_tokens: z.number().int(),
+      decision_cost_microusd: z.number().int(),
+      seed_chat_platform_calls: z.number().int(),
+      seed_chat_platform_tokens: z.number().int(),
+      seed_chat_platform_cost_microusd: z.number().int(),
+      seed_chat_miner_paid_calls: z.number().int(),
+      seed_chat_miner_paid_tokens: z.number().int(),
+      seed_chat_miner_paid_cost_microusd: z.number().int(),
+      platform_actual_cost_microusd: z.number().int(),
+      miner_paid_seed_cost_microusd: z.number().int(),
+      ledger_cost_microusd: z.number().int(),
+      by_purpose: z
+        .array(
+          z.object({
+            purpose: z.string(),
+            classification_basis: z.string(),
+            bench_version: z.number().int(),
+            grants: z.number().int(),
+            chat_calls: z.number().int(),
+            prompt_tokens: z.number().int(),
+            completion_tokens: z.number().int(),
+            chat_cost_microusd: z.number().int(),
+            embedding_calls: z.number().int(),
+            embedding_tokens: z.number().int(),
+            embedding_cost_microusd: z.number().int(),
+            decision_calls: z.number().int().default(0),
+            decision_tokens: z.number().int().default(0),
+            decision_cost_microusd: z.number().int().default(0),
+            seed_calls: z.number().int().default(0),
+            seed_prompt_tokens: z.number().int().default(0),
+            seed_completion_tokens: z.number().int().default(0),
+            seed_cost_microusd: z.number().int().default(0),
+            platform_seed_cost_microusd: z.number().int().default(0),
+            miner_seed_cost_microusd: z.number().int().default(0),
+            platform_actual_cost_microusd: z.number().int().default(0),
+            ledger_cost_microusd: z.number().int().default(0),
+          }),
+        )
+        .default([]),
+    }),
+    council_llm: z.object({
+      evaluations_count: z.number().int(),
+      total_votes: z.number().int(),
+      metered_votes: z.number().int(),
+      unmetered_votes: z.number().int(),
+      prompt_tokens: z.number().int(),
+      completion_tokens: z.number().int(),
+      reasoning_tokens: z.number().int(),
+      total_cost_microusd: z.number().int(),
+      cash_cost_microusd: z.number().int(),
+      by_billing_mode: z
+        .array(
+          z.object({
+            billing_mode: z.string(),
+            votes: z.number().int(),
+            metered_votes: z.number().int(),
+            unmetered_votes: z.number().int(),
+            prompt_tokens: z.number().int(),
+            completion_tokens: z.number().int(),
+            reasoning_tokens: z.number().int(),
+            total_cost_microusd: z.number().int(),
+            cash_cost_microusd: z.number().int(),
+          }),
+        )
+        .default([]),
+      by_model_family: z
+        .array(
+          z.object({
+            model_family: z.string(),
+            votes: z.number().int(),
+            metered_votes: z.number().int(),
+            unmetered_votes: z.number().int(),
+            prompt_tokens: z.number().int(),
+            completion_tokens: z.number().int(),
+            reasoning_tokens: z.number().int(),
+            total_cost_microusd: z.number().int(),
+            cash_cost_microusd: z.number().int(),
+          }),
+        )
+        .default([]),
+    }),
+    cathedral_eval: z.object({
+      bundles_count: z.number().int(),
+      accepted_bundles_count: z.number().int(),
+      unmetered_bundles_count: z.number().int(),
+      total_cost_microusd: z.number().int(),
+    }),
+    total_variable_cost_actual_microusd: z.number().int(),
+    total_variable_cost_ledger_microusd: z.number().int(),
+  }),
+  variable_profit: z.object({
+    variable_profit_actual_usd_micros: z.number().int().nullable().optional(),
+    variable_margin_actual_bps: z.number().int().nullable().optional(),
+    variable_profit_ledger_usd_micros: z.number().int().nullable().optional(),
+    variable_margin_ledger_bps: z.number().int().nullable().optional(),
+  }),
+  fixed_infra: z.object({
+    revision: z.number().int(),
+    configured: z.boolean(),
+    monthly_total_usd_micros: z.number().int(),
+    prorated_window_usd_micros: z.number().int(),
+    items: z.array(infraCostItemSchema).default([]),
+  }),
+  net_profit: z.object({
+    excludes_unconfigured_fixed_infra: z.boolean(),
+    net_profit_actual_usd_micros: z.number().int().nullable().optional(),
+    net_margin_actual_bps: z.number().int().nullable().optional(),
+    net_profit_ledger_usd_micros: z.number().int().nullable().optional(),
+    net_margin_ledger_bps: z.number().int().nullable().optional(),
+  }),
+  deferred_liability: z.object({
+    paid_unscored_agents_count: z.number().int(),
+    paid_unscored_generators_count: z.number().int(),
+    agent_median_cost_microusd: z.number().int(),
+    generator_median_cost_microusd: z.number().int(),
+    estimated_agent_liability_microusd: z.number().int(),
+    estimated_generator_liability_microusd: z.number().int(),
+    total_estimated_liability_microusd: z.number().int(),
+    basis_note: z.string(),
+  }),
+  pre_vs_post_popi: z.object({
+    available: z.boolean(),
+    pre_popi: z
+      .object({
+        window_start: z.string(),
+        window_end: z.string(),
+        window_hours: z.number(),
+        daily_fees_rao: z.number().int(),
+        daily_fees_usd_micros: z.number().int().nullable().optional(),
+        daily_hosted_inference_actual_microusd: z.number().int(),
+        daily_hosted_inference_ledger_microusd: z.number().int(),
+      })
+      .nullable()
+      .optional(),
+    post_popi: z
+      .object({
+        window_start: z.string(),
+        window_end: z.string(),
+        window_hours: z.number(),
+        daily_fees_rao: z.number().int(),
+        daily_fees_usd_micros: z.number().int().nullable().optional(),
+        daily_hosted_inference_actual_microusd: z.number().int(),
+        daily_hosted_inference_ledger_microusd: z.number().int(),
+      })
+      .nullable()
+      .optional(),
+    daily_fees_pct_change: z.number().nullable().optional(),
+    daily_hosted_inference_actual_pct_change: z.number().nullable().optional(),
+    daily_hosted_inference_ledger_pct_change: z.number().nullable().optional(),
+  }),
+  popi_context: z.object({
+    mode: popiMode,
+    effective_burn_bps: z.number().int(),
+    active_agent_receipts: z.number().int(),
+    active_generator_receipts: z.number().int(),
+    active_security_receipts: z.number().int(),
+    gate_slice_active_submissions: z.number().int(),
+    council_loop_enabled: z.boolean(),
+  }),
+})
+
+export const popiPendingCandidateSchema = z.object({
+  track: popiTrack,
+  submission_id: z.string(),
+  miner_coldkey: z.string(),
+  miner_hotkey: z.string(),
+  source_sha256: z.string(),
+  stage1_score: z.number().nullable().optional(),
+  submitted_at: z.string().nullable().optional(),
+  finalized_at: z.string().nullable().optional(),
+  agent_name: z.string().nullable().optional(),
+  agent_version: z.number().int().nullable().optional(),
+  generator_module: z.string().nullable().optional(),
+  is_retry: z.boolean().default(false),
+  prior_superseded_evaluation_ids: z.array(z.string()).default([]),
+})
+
+export const popiPendingCandidatePageSchema = z.object({
+  as_of: z.string(),
+  mode: popiMode,
+  council_loop_enabled: z.boolean(),
+  items: z.array(popiPendingCandidateSchema),
+  count: z.number().int(),
+  offset: z.number().int().default(0),
+})
+
+export const getPopiEconomicsInputSchema = z
+  .object({
+    window: popiEconomicsWindow.default('since_popi_enforce'),
+    start_at: z.string().optional(),
+    end_at: z.string().optional(),
+    tao_usd: z.number().gt(0).max(1_000_000).optional(),
+  })
+  .strict()
+
+export const getSn118InfraCostsInputSchema = z.object({}).strict()
+
+export const setSn118InfraCostsInputSchema = z
+  .object({
+    expectedRevision: z.number().int().min(0),
+    items: z.array(infraCostItemSchema).max(100),
+    configured: z.boolean().default(true),
+    reason: z.string().min(8),
+    confirmation: z.string().min(1).max(128),
+  })
+  .strict()
+
+export const listPopiPendingCandidatesInputSchema = z
+  .object({
+    track: popiTrack.optional(),
+    limit: z.number().int().min(1).max(200).default(50),
+    offset: z.number().int().min(0).max(100000).default(0),
+  })
+  .strict()
+
+export type InfraCostItem = z.infer<typeof infraCostItemSchema>
+export type Sn118InfraCostScheduleView = z.infer<typeof sn118InfraCostScheduleViewSchema>
+export type PopiEconomicsSnapshot = z.infer<typeof popiEconomicsSnapshotSchema>
+export type PopiPendingCandidatePage = z.infer<typeof popiPendingCandidatePageSchema>

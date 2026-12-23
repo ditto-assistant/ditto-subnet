@@ -4320,6 +4320,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/popi/economics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Popi Economics
+         * @description Unified SN118 & PoPI unit economics, variable costs, and profit metrics.
+         */
+        get: operations["get_popi_economics_api_v1_admin_popi_economics_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/popi/evaluations": {
         parameters: {
             query?: never;
@@ -4349,6 +4369,50 @@ export interface paths {
         put?: never;
         /** Retry Popi Evaluation */
         post: operations["retry_popi_evaluation_api_v1_admin_popi_evaluations__evaluation_id__retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/infra-costs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Popi Infra Costs
+         * @description Read the CAS-versioned SN118 fixed infrastructure cost schedule.
+         */
+        get: operations["get_popi_infra_costs_api_v1_admin_popi_infra_costs_get"];
+        /**
+         * Put Popi Infra Costs
+         * @description Update the SN118 fixed infrastructure cost schedule (CAS + confirmation).
+         */
+        put: operations["put_popi_infra_costs_api_v1_admin_popi_infra_costs_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/pending-candidates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Popi Pending Candidates
+         * @description Read-only feed of Stage-1 gate-passing submissions awaiting council review.
+         */
+        get: operations["list_popi_pending_candidates_api_v1_admin_popi_pending_candidates_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -35496,6 +35560,21 @@ export interface components {
             classification_basis: string;
             /** Completion Tokens */
             completion_tokens: number;
+            /**
+             * Decision Calls
+             * @default 0
+             */
+            decision_calls: number;
+            /**
+             * Decision Cost Microusd
+             * @default 0
+             */
+            decision_cost_microusd: number;
+            /**
+             * Decision Tokens
+             * @default 0
+             */
+            decision_tokens: number;
             /** Embedding Calls */
             embedding_calls: number;
             /** Embedding Cost Microusd */
@@ -35504,10 +35583,50 @@ export interface components {
             embedding_tokens: number;
             /** Grants */
             grants: number;
+            /**
+             * Ledger Cost Microusd
+             * @default 0
+             */
+            ledger_cost_microusd: number;
+            /**
+             * Miner Seed Cost Microusd
+             * @default 0
+             */
+            miner_seed_cost_microusd: number;
+            /**
+             * Platform Actual Cost Microusd
+             * @default 0
+             */
+            platform_actual_cost_microusd: number;
+            /**
+             * Platform Seed Cost Microusd
+             * @default 0
+             */
+            platform_seed_cost_microusd: number;
             /** Prompt Tokens */
             prompt_tokens: number;
             /** Purpose */
             purpose: string;
+            /**
+             * Seed Calls
+             * @default 0
+             */
+            seed_calls: number;
+            /**
+             * Seed Completion Tokens
+             * @default 0
+             */
+            seed_completion_tokens: number;
+            /**
+             * Seed Cost Microusd
+             * @default 0
+             */
+            seed_cost_microusd: number;
+            /**
+             * Seed Prompt Tokens
+             * @default 0
+             */
+            seed_prompt_tokens: number;
         };
         /** InferenceGrantCostSnapshot */
         InferenceGrantCostSnapshot: {
@@ -35517,15 +35636,50 @@ export interface components {
              * @constant
              */
             aggregation_basis: "grant_created_at_full_lifetime";
+            /**
+             * Chat Cost Microusd
+             * @default 0
+             */
+            chat_cost_microusd: number;
+            /**
+             * Decision Cost Microusd
+             * @default 0
+             */
+            decision_cost_microusd: number;
+            /**
+             * Embedding Cost Microusd
+             * @default 0
+             */
+            embedding_cost_microusd: number;
             /** Grants */
             grants: number;
             /** Groups */
             groups: components["schemas"]["InferenceGrantCostGroup"][];
             /**
+             * Ledger Cost Microusd
+             * @default 0
+             */
+            ledger_cost_microusd: number;
+            /**
+             * Miner Billed Seed Cost Microusd
+             * @default 0
+             */
+            miner_billed_seed_cost_microusd: number;
+            /**
              * Observed At
              * Format: date-time
              */
             observed_at: string;
+            /**
+             * Platform Actual Cost Microusd
+             * @default 0
+             */
+            platform_actual_cost_microusd: number;
+            /**
+             * Platform Seed Cost Microusd
+             * @default 0
+             */
+            platform_seed_cost_microusd: number;
             /**
              * Provider Bill Reconciled
              * @default false
@@ -35538,6 +35692,11 @@ export interface components {
             unclassified_cost_microusd: number;
             /** Unclassified Grants */
             unclassified_grants: number;
+            /**
+             * Unclassified Ledger Cost Microusd
+             * @default 0
+             */
+            unclassified_ledger_cost_microusd: number;
             /**
              * Window End
              * Format: date-time
@@ -35896,6 +36055,31 @@ export interface components {
             settings_revision: number;
             /** Windows */
             windows: components["schemas"]["InferenceLaneWindow"][];
+        };
+        /**
+         * InfraCostItem
+         * @description One recurring monthly fixed infrastructure line item.
+         */
+        InfraCostItem: {
+            /**
+             * Active
+             * @default true
+             */
+            active: boolean;
+            /**
+             * Category
+             * @default other
+             * @enum {string}
+             */
+            category: "platform" | "inference_relay" | "screener" | "validator" | "challenge_scorer" | "cathedral" | "storage" | "database" | "other";
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Monthly Usd Micros */
+            monthly_usd_micros: number;
+            /** Notes */
+            notes?: string | null;
         };
         /** InfraRetryAgentView */
         InfraRetryAgentView: {
@@ -42423,6 +42607,72 @@ export interface components {
             track: "agent" | "generator" | "mac_runner_security";
         };
         /**
+         * PopiCathedralCostBreakdown
+         * @description Cathedral evaluation attestation cost in the selected window.
+         */
+        PopiCathedralCostBreakdown: {
+            /** Accepted Bundles Count */
+            accepted_bundles_count: number;
+            /** Bundles Count */
+            bundles_count: number;
+            /** Total Cost Microusd */
+            total_cost_microusd: number;
+            /** Unmetered Bundles Count */
+            unmetered_bundles_count: number;
+        };
+        /**
+         * PopiCouncilBillingModeCost
+         * @description Council LLM usage and cost grouped by billing mode.
+         */
+        PopiCouncilBillingModeCost: {
+            /** Billing Mode */
+            billing_mode: string;
+            /** Cash Cost Microusd */
+            cash_cost_microusd: number;
+            /** Completion Tokens */
+            completion_tokens: number;
+            /** Metered Votes */
+            metered_votes: number;
+            /** Prompt Tokens */
+            prompt_tokens: number;
+            /** Reasoning Tokens */
+            reasoning_tokens: number;
+            /** Total Cost Microusd */
+            total_cost_microusd: number;
+            /** Unmetered Votes */
+            unmetered_votes: number;
+            /** Votes */
+            votes: number;
+        };
+        /**
+         * PopiCouncilCostBreakdown
+         * @description PoPI Multi-Model Council LLM usage, cash spend, and unmetered coverage.
+         */
+        PopiCouncilCostBreakdown: {
+            /** By Billing Mode */
+            by_billing_mode?: components["schemas"]["PopiCouncilBillingModeCost"][];
+            /** By Model Family */
+            by_model_family?: components["schemas"]["PopiCouncilModelFamilyCost"][];
+            /** Cash Cost Microusd */
+            cash_cost_microusd: number;
+            /** Completion Tokens */
+            completion_tokens: number;
+            /** Evaluations Count */
+            evaluations_count: number;
+            /** Metered Votes */
+            metered_votes: number;
+            /** Prompt Tokens */
+            prompt_tokens: number;
+            /** Reasoning Tokens */
+            reasoning_tokens: number;
+            /** Total Cost Microusd */
+            total_cost_microusd: number;
+            /** Total Votes */
+            total_votes: number;
+            /** Unmetered Votes */
+            unmetered_votes: number;
+        };
+        /**
          * PopiCouncilLoopRuntime
          * @description Health and last-tick observability for the automated PoPI council loop.
          */
@@ -42476,6 +42726,30 @@ export interface components {
             running: boolean;
         };
         /**
+         * PopiCouncilModelFamilyCost
+         * @description Council LLM usage and cost grouped by model family.
+         */
+        PopiCouncilModelFamilyCost: {
+            /** Cash Cost Microusd */
+            cash_cost_microusd: number;
+            /** Completion Tokens */
+            completion_tokens: number;
+            /** Metered Votes */
+            metered_votes: number;
+            /** Model Family */
+            model_family: string;
+            /** Prompt Tokens */
+            prompt_tokens: number;
+            /** Reasoning Tokens */
+            reasoning_tokens: number;
+            /** Total Cost Microusd */
+            total_cost_microusd: number;
+            /** Unmetered Votes */
+            unmetered_votes: number;
+            /** Votes */
+            votes: number;
+        };
+        /**
          * PopiCouncilVerdictSummary
          * @description Sanitized council verdict stored on a PoPI/PoBI receipt.
          */
@@ -42495,10 +42769,20 @@ export interface components {
          * @description One independent model family's blind rubric evaluation.
          */
         PopiCouncilVote: {
+            /** Billing Mode */
+            billing_mode?: ("hosted_openrouter" | "direct_provider_key" | "manual_local") | null;
+            /** Completion Tokens */
+            completion_tokens?: number | null;
+            /** Cost Microusd */
+            cost_microusd?: number | null;
+            /** Cost Source */
+            cost_source?: ("provider_usage_cost" | "rate_card_estimate" | "included_quota" | "manual_local" | "unmetered") | null;
             /** Generalizability */
             generalizability: number;
             /** Impact Tier */
             impact_tier?: ("T1" | "T2" | "T3") | null;
+            /** Latency Ms */
+            latency_ms?: number | null;
             /** Model Family */
             model_family: string;
             /** Model Id */
@@ -42507,13 +42791,134 @@ export interface components {
             novelty: number;
             /** Product Fit */
             product_fit: number;
+            /** Prompt Tokens */
+            prompt_tokens?: number | null;
+            /** Provider Cost Microusd */
+            provider_cost_microusd?: number | null;
             /** Rationale */
             rationale: string;
+            /** Reasoning Tokens */
+            reasoning_tokens?: number | null;
+            /** Total Tokens */
+            total_tokens?: number | null;
             /**
              * Verdict
              * @enum {string}
              */
             verdict: "accept" | "reject";
+        };
+        /**
+         * PopiDailyRunRate
+         * @description Daily run-rate figures over one comparison period.
+         */
+        PopiDailyRunRate: {
+            /** Daily Fees Rao */
+            daily_fees_rao: number;
+            /** Daily Fees Usd Micros */
+            daily_fees_usd_micros?: number | null;
+            /** Daily Hosted Inference Actual Microusd */
+            daily_hosted_inference_actual_microusd: number;
+            /** Daily Hosted Inference Ledger Microusd */
+            daily_hosted_inference_ledger_microusd: number;
+            /**
+             * Window End
+             * Format: date-time
+             */
+            window_end: string;
+            /** Window Hours */
+            window_hours: number;
+            /**
+             * Window Start
+             * Format: date-time
+             */
+            window_start: string;
+        };
+        /**
+         * PopiDeferredScoringLiability
+         * @description Estimated remaining inference liability for paid-but-unscored submissions.
+         */
+        PopiDeferredScoringLiability: {
+            /** Agent Median Cost Microusd */
+            agent_median_cost_microusd: number;
+            /** Basis Note */
+            basis_note: string;
+            /** Estimated Agent Liability Microusd */
+            estimated_agent_liability_microusd: number;
+            /** Estimated Generator Liability Microusd */
+            estimated_generator_liability_microusd: number;
+            /** Generator Median Cost Microusd */
+            generator_median_cost_microusd: number;
+            /** Paid Unscored Agents Count */
+            paid_unscored_agents_count: number;
+            /** Paid Unscored Generators Count */
+            paid_unscored_generators_count: number;
+            /** Total Estimated Liability Microusd */
+            total_estimated_liability_microusd: number;
+        };
+        /**
+         * PopiEconomicsSnapshot
+         * @description Authoritative Postgres-backed SN118 & PoPI unit-economics report.
+         */
+        PopiEconomicsSnapshot: {
+            deferred_liability: components["schemas"]["PopiDeferredScoringLiability"];
+            fee_revenue: components["schemas"]["PopiFeeRevenueBreakdown"];
+            fixed_infra: components["schemas"]["PopiFixedInfraCostBreakdown"];
+            net_profit: components["schemas"]["PopiNetProfitMetrics"];
+            popi_context: components["schemas"]["PopiEmissionsContext"];
+            /** Popi Enforced At */
+            popi_enforced_at?: string | null;
+            pre_vs_post_popi: components["schemas"]["PopiPrePostComparison"];
+            /** Tao Usd */
+            tao_usd?: number | null;
+            /** Tao Usd Observed At */
+            tao_usd_observed_at?: string | null;
+            /**
+             * Tao Usd Source
+             * @enum {string}
+             */
+            tao_usd_source: "operator_override" | "live_spot" | "unavailable";
+            variable_costs: components["schemas"]["PopiVariableCostBreakdown"];
+            variable_profit: components["schemas"]["PopiProfitMetrics"];
+            /**
+             * Window
+             * @enum {string}
+             */
+            window: "since_popi_enforce" | "7h" | "24h" | "7d" | "30d" | "custom";
+            /**
+             * Window End
+             * Format: date-time
+             */
+            window_end: string;
+            /** Window Hours */
+            window_hours: number;
+            /**
+             * Window Start
+             * Format: date-time
+             */
+            window_start: string;
+        };
+        /**
+         * PopiEmissionsContext
+         * @description Current PoPI mode, dynamic burn, and active receipt counts.
+         */
+        PopiEmissionsContext: {
+            /** Active Agent Receipts */
+            active_agent_receipts: number;
+            /** Active Generator Receipts */
+            active_generator_receipts: number;
+            /** Active Security Receipts */
+            active_security_receipts: number;
+            /** Council Loop Enabled */
+            council_loop_enabled: boolean;
+            /** Effective Burn Bps */
+            effective_burn_bps: number;
+            /** Gate Slice Active Submissions */
+            gate_slice_active_submissions: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
         };
         /** PopiEvaluationPage */
         PopiEvaluationPage: {
@@ -42540,6 +42945,8 @@ export interface components {
             cited_blog_url?: string | null;
             /** Cited Submission Id */
             cited_submission_id?: string | null;
+            /** Council Billing Mode */
+            council_billing_mode?: ("hosted_openrouter" | "direct_provider_key" | "manual_local") | null;
             /** Council Votes */
             council_votes?: components["schemas"]["PopiCouncilVote"][];
             /** Disclosure Channel */
@@ -42602,11 +43009,43 @@ export interface components {
             cited_blog_url?: string | null;
             /** Cited Submission Id */
             cited_submission_id?: string | null;
+            /** Council Billing Mode */
+            council_billing_mode?: ("hosted_openrouter" | "direct_provider_key" | "manual_local" | "mixed") | null;
+            /**
+             * Council Completion Tokens
+             * @default 0
+             */
+            council_completion_tokens: number;
+            /**
+             * Council Cost Microusd
+             * @default 0
+             */
+            council_cost_microusd: number;
+            /**
+             * Council Metered Votes
+             * @default 0
+             */
+            council_metered_votes: number;
+            /**
+             * Council Prompt Tokens
+             * @default 0
+             */
+            council_prompt_tokens: number;
+            /**
+             * Council Reasoning Tokens
+             * @default 0
+             */
+            council_reasoning_tokens: number;
             /**
              * Council Status
              * @enum {string}
              */
             council_status: "accepted" | "rejected" | "needs_tiebreaker" | "needs_human_review" | "gate_only";
+            /**
+             * Council Unmetered Votes
+             * @default 0
+             */
+            council_unmetered_votes: number;
             /** Council Votes */
             council_votes?: components["schemas"]["PopiCouncilVote"][];
             /** Disclosure Channel */
@@ -42673,6 +43112,114 @@ export interface components {
             track: "agent" | "generator" | "mac_runner_security";
         };
         /**
+         * PopiFeeRevenueBreakdown
+         * @description Exact on-chain submission fee revenue and buyback-burn deduction.
+         */
+        PopiFeeRevenueBreakdown: {
+            /** Agent Uploads Count */
+            agent_uploads_count: number;
+            /** Agent Uploads Rao */
+            agent_uploads_rao: number;
+            /** Buyback Obligation Rao */
+            buyback_obligation_rao: number;
+            /** Buyback Obligation Usd Micros */
+            buyback_obligation_usd_micros?: number | null;
+            /** Generator Uploads Count */
+            generator_uploads_count: number;
+            /** Generator Uploads Rao */
+            generator_uploads_rao: number;
+            /** Net Retained Fees Rao */
+            net_retained_fees_rao: number;
+            /** Net Retained Fees Tao */
+            net_retained_fees_tao: number;
+            /** Net Retained Fees Usd Micros */
+            net_retained_fees_usd_micros?: number | null;
+            /**
+             * Other Count
+             * @default 0
+             */
+            other_count: number;
+            /**
+             * Other Rao
+             * @default 0
+             */
+            other_rao: number;
+            /** Readmissions Count */
+            readmissions_count: number;
+            /** Readmissions Rao */
+            readmissions_rao: number;
+            /** Total Fees Rao */
+            total_fees_rao: number;
+            /** Total Fees Tao */
+            total_fees_tao: number;
+            /** Total Fees Usd Micros */
+            total_fees_usd_micros?: number | null;
+        };
+        /**
+         * PopiFixedInfraCostBreakdown
+         * @description Operator fixed infrastructure cost prorated to the selected window.
+         */
+        PopiFixedInfraCostBreakdown: {
+            /** Configured */
+            configured: boolean;
+            /** Items */
+            items?: components["schemas"]["InfraCostItem"][];
+            /** Monthly Total Usd Micros */
+            monthly_total_usd_micros: number;
+            /** Prorated Window Usd Micros */
+            prorated_window_usd_micros: number;
+            /** Revision */
+            revision: number;
+        };
+        /**
+         * PopiHostedInferenceCostBreakdown
+         * @description Lane-by-lane hosted inference grant spend in the selected window.
+         */
+        PopiHostedInferenceCostBreakdown: {
+            /** By Purpose */
+            by_purpose?: components["schemas"]["InferenceGrantCostGroup"][];
+            /** Chat Calls */
+            chat_calls: number;
+            /** Chat Completion Tokens */
+            chat_completion_tokens: number;
+            /** Chat Cost Microusd */
+            chat_cost_microusd: number;
+            /** Chat Prompt Tokens */
+            chat_prompt_tokens: number;
+            /** Decision Calls */
+            decision_calls: number;
+            /** Decision Cost Microusd */
+            decision_cost_microusd: number;
+            /** Decision Tokens */
+            decision_tokens: number;
+            /** Embedding Calls */
+            embedding_calls: number;
+            /** Embedding Cost Microusd */
+            embedding_cost_microusd: number;
+            /** Embedding Tokens */
+            embedding_tokens: number;
+            /** Grants Count */
+            grants_count: number;
+            /** Ledger Cost Microusd */
+            ledger_cost_microusd: number;
+            /** Miner Paid Seed Cost Microusd */
+            miner_paid_seed_cost_microusd: number;
+            /** Platform Actual Cost Microusd */
+            platform_actual_cost_microusd: number;
+            /** Seed Chat Miner Paid Calls */
+            seed_chat_miner_paid_calls: number;
+            /** Seed Chat Miner Paid Cost Microusd */
+            seed_chat_miner_paid_cost_microusd: number;
+            /** Seed Chat Miner Paid Tokens */
+            seed_chat_miner_paid_tokens: number;
+            /** Seed Chat Platform Calls */
+            seed_chat_platform_calls: number;
+            /** Seed Chat Platform Cost Microusd */
+            seed_chat_platform_cost_microusd: number;
+            /** Seed Chat Platform Tokens */
+            seed_chat_platform_tokens: number;
+        };
+        /**
          * PopiMinerWeightRow
          * @description Per-miner weight breakdown across the 4 PoPI emission buckets.
          */
@@ -42705,6 +43252,132 @@ export interface components {
             security_popi_weight: number;
             /** Total Weight */
             total_weight: number;
+        };
+        /**
+         * PopiNetProfitMetrics
+         * @description Fully-loaded net profit after prorated fixed infrastructure costs.
+         */
+        PopiNetProfitMetrics: {
+            /** Excludes Unconfigured Fixed Infra */
+            excludes_unconfigured_fixed_infra: boolean;
+            /** Net Margin Actual Bps */
+            net_margin_actual_bps?: number | null;
+            /** Net Margin Ledger Bps */
+            net_margin_ledger_bps?: number | null;
+            /** Net Profit Actual Usd Micros */
+            net_profit_actual_usd_micros?: number | null;
+            /** Net Profit Ledger Usd Micros */
+            net_profit_ledger_usd_micros?: number | null;
+        };
+        /**
+         * PopiPendingCandidate
+         * @description One Stage-1 gate-passing submission awaiting PoPI council evaluation.
+         */
+        PopiPendingCandidate: {
+            /** Agent Name */
+            agent_name?: string | null;
+            /** Agent Version */
+            agent_version?: number | null;
+            /**
+             * Finalized At
+             * Format: date-time
+             */
+            finalized_at: string;
+            /** Generator Module */
+            generator_module?: string | null;
+            /** Generator Name */
+            generator_name?: string | null;
+            /**
+             * Is Retry
+             * @default false
+             */
+            is_retry: boolean;
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Prior Superseded Evaluation Ids */
+            prior_superseded_evaluation_ids?: string[];
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Stage1 Score */
+            stage1_score: number;
+            /** Submission Id */
+            submission_id: string;
+            /** Submitted At */
+            submitted_at?: string | null;
+            /**
+             * Track
+             * @enum {string}
+             */
+            track: "agent" | "generator" | "mac_runner_security";
+        };
+        /**
+         * PopiPendingCandidatePage
+         * @description Read-only feed of pending Stage-1 gate-passing PoPI council candidates.
+         */
+        PopiPendingCandidatePage: {
+            /** Agent Gate Quality Floor */
+            agent_gate_quality_floor: number;
+            /** Agent Stage1 Quorum */
+            agent_stage1_quorum: number;
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
+            /** Council Loop Enabled */
+            council_loop_enabled: boolean;
+            /** Count */
+            count: number;
+            /** Gate Window Days */
+            gate_window_days: number;
+            /** Generator Gate Discrimination Floor */
+            generator_gate_discrimination_floor: number;
+            /** Items */
+            items: components["schemas"]["PopiPendingCandidate"][];
+            /** Limit */
+            limit: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
+            /**
+             * Offset
+             * @default 0
+             */
+            offset: number;
+        };
+        /**
+         * PopiPrePostComparison
+         * @description Trailing 7d pre-PoPI vs post-PoPI daily run-rate comparison.
+         */
+        PopiPrePostComparison: {
+            /** Available */
+            available: boolean;
+            /** Daily Fees Pct Change */
+            daily_fees_pct_change?: number | null;
+            /** Daily Hosted Inference Actual Pct Change */
+            daily_hosted_inference_actual_pct_change?: number | null;
+            /** Daily Hosted Inference Ledger Pct Change */
+            daily_hosted_inference_ledger_pct_change?: number | null;
+            post_popi?: components["schemas"]["PopiDailyRunRate"] | null;
+            pre_popi?: components["schemas"]["PopiDailyRunRate"] | null;
+        };
+        /**
+         * PopiProfitMetrics
+         * @description Variable profit and margin (basis points) on actual and ledger bases.
+         */
+        PopiProfitMetrics: {
+            /** Variable Margin Actual Bps */
+            variable_margin_actual_bps?: number | null;
+            /** Variable Margin Ledger Bps */
+            variable_margin_ledger_bps?: number | null;
+            /** Variable Profit Actual Usd Micros */
+            variable_profit_actual_usd_micros?: number | null;
+            /** Variable Profit Ledger Usd Micros */
+            variable_profit_ledger_usd_micros?: number | null;
         };
         /**
          * PopiPublicLeaderboardResponse
@@ -43201,6 +43874,11 @@ export interface components {
              */
             agent_target_active_credits: number;
             /**
+             * Council Loop Enabled
+             * @default true
+             */
+            council_loop_enabled: boolean;
+            /**
              * Disable Continual Retests
              * @default false
              */
@@ -43410,6 +44088,19 @@ export interface components {
             title: string;
         };
         /**
+         * PopiVariableCostBreakdown
+         * @description Unified variable costs across hosted inference, council LLM, and Cathedral.
+         */
+        PopiVariableCostBreakdown: {
+            cathedral_eval: components["schemas"]["PopiCathedralCostBreakdown"];
+            council_llm: components["schemas"]["PopiCouncilCostBreakdown"];
+            hosted_inference: components["schemas"]["PopiHostedInferenceCostBreakdown"];
+            /** Total Variable Cost Actual Microusd */
+            total_variable_cost_actual_microusd: number;
+            /** Total Variable Cost Ledger Microusd */
+            total_variable_cost_ledger_microusd: number;
+        };
+        /**
          * PopiWeightDiffEntry
          * @description Per-hotkey comparison between shadow/PoPI weights and live KOTH weights.
          */
@@ -43447,6 +44138,11 @@ export interface components {
              * @default 0
              */
             burn_fraction: number;
+            /**
+             * Council Loop Enabled
+             * @default true
+             */
+            council_loop_enabled: boolean;
             /**
              * Disable Continual Retests
              * @default false
@@ -55238,6 +55934,89 @@ export interface components {
              * @default 0.9
              */
             jaccard_threshold: number;
+        };
+        /**
+         * Sn118InfraCostRevisionRow
+         * @description Audit history row for ``sn118_infra_cost_revisions``.
+         */
+        Sn118InfraCostRevisionRow: {
+            /** Actor */
+            actor: string;
+            /** Configured */
+            configured: boolean;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Item Count */
+            item_count: number;
+            /** Monthly Total Usd Micros */
+            monthly_total_usd_micros: number;
+            /** Parent Revision */
+            parent_revision: number;
+            /** Reason */
+            reason: string;
+            /** Revision */
+            revision: number;
+        };
+        /**
+         * Sn118InfraCostScheduleView
+         * @description Current CAS-versioned fixed infrastructure cost schedule.
+         */
+        Sn118InfraCostScheduleView: {
+            /**
+             * Configured
+             * @default false
+             */
+            configured: boolean;
+            /**
+             * Confirmation Hint
+             * @default APPLY INFRA COSTS
+             */
+            confirmation_hint: string;
+            /** Items */
+            items?: components["schemas"]["InfraCostItem"][];
+            /**
+             * Monthly Total Usd Micros
+             * @default 0
+             */
+            monthly_total_usd_micros: number;
+            /** Recent Revisions */
+            recent_revisions?: components["schemas"]["Sn118InfraCostRevisionRow"][];
+            /**
+             * Revision
+             * @default 0
+             */
+            revision: number;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+        };
+        /**
+         * Sn118InfraCostUpdateRequest
+         * @description CAS-guarded update request for ``PUT /api/v1/admin/popi/infra-costs``.
+         */
+        Sn118InfraCostUpdateRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /**
+             * Configured
+             * @default true
+             */
+            configured: boolean;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Items */
+            items: components["schemas"]["InfraCostItem"][];
+            /** Reason */
+            reason: string;
         };
         /**
          * SourceArchiveProviderStatus
@@ -70242,6 +71021,43 @@ export interface operations {
             };
         };
     };
+    get_popi_economics_api_v1_admin_popi_economics_get: {
+        parameters: {
+            query?: {
+                window?: "since_popi_enforce" | "7h" | "24h" | "7d" | "30d" | "custom";
+                hours?: number | null;
+                since?: string | null;
+                until?: string | null;
+                tao_usd?: number | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiEconomicsSnapshot"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_popi_evaluations_api_v1_admin_popi_evaluations_get: {
         parameters: {
             query?: {
@@ -70340,6 +71156,107 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PopiEvaluationRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_popi_infra_costs_api_v1_admin_popi_infra_costs_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Sn118InfraCostScheduleView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_popi_infra_costs_api_v1_admin_popi_infra_costs_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Sn118InfraCostUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Sn118InfraCostScheduleView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_popi_pending_candidates_api_v1_admin_popi_pending_candidates_get: {
+        parameters: {
+            query?: {
+                track?: ("agent" | "generator" | "mac_runner_security") | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiPendingCandidatePage"];
                 };
             };
             /** @description Validation Error */
