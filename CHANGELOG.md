@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.567.2 (2026-12-23)
+
+### Bug Fixes
+
+- **dittobench**: Patch OpenClaw comparison adapter and domutils
+  ([#3924](https://github.com/ditto-assistant/ditto-subnet/pull/3924),
+  [`e0440c1`](https://github.com/ditto-assistant/ditto-subnet/commit/e0440c1350120b7b90da980c7ccf4fb52a9b376a))
+
+
 ## v0.567.1 (2026-12-23)
 
 ### Bug Fixes
