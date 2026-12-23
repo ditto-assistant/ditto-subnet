@@ -110,6 +110,10 @@ const GradingBenchVersionV19 = protocol.BenchVersionV19
 // template coverage). v20 rounds accept packs declaring 19 or 20.
 const GradingBenchVersionV20 = protocol.BenchVersionV20
 
+// GeneratorSemVer is the current Generator PoBI semantic version for this
+// module (re-exported from protocol.GeneratorSemVer).
+const GeneratorSemVer = protocol.GeneratorSemVer
+
 // supportedGradingBenchVersions is the ordered set of policies a pack may
 // declare. It is also the set of bench versions a generator round can run at
 // (Platform's GENERATOR_ROUND_BENCH_VERSIONS; the pin test diffs them): a

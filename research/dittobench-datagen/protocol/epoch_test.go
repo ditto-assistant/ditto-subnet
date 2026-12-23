@@ -1,6 +1,8 @@
 package protocol
 
 import (
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -141,5 +143,30 @@ func TestStagedBenchVersionsAreGeneratableNotSupported(t *testing.T) {
 	}
 	if got, _ := DatasetEpochForVersion(BenchVersionV20); got.Format(time.RFC3339) != "2027-12-01T00:00:00Z" {
 		t.Fatalf("v20 epoch = %s", got)
+	}
+}
+
+var generatorSemVerPattern = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+
+// TestGeneratorSemVer pins the Generator PoBI semantic version format and
+// ensures its major component matches the newest immutable bench_version
+// contract while leaving CurrentBenchVersion untouched.
+func TestGeneratorSemVer(t *testing.T) {
+	if !generatorSemVerPattern.MatchString(GeneratorSemVer) {
+		t.Fatalf("GeneratorSemVer = %q, must match %s", GeneratorSemVer, generatorSemVerPattern)
+	}
+	if GeneratorSemVer != "20.1.0" {
+		t.Fatalf("GeneratorSemVer = %q, want %q", GeneratorSemVer, "20.1.0")
+	}
+	parts := strings.Split(GeneratorSemVer, ".")
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		t.Fatalf("parse GeneratorSemVer major: %v", err)
+	}
+	if major != NewestSupportedBenchVersion() {
+		t.Fatalf("GeneratorSemVer major = %d, want NewestSupportedBenchVersion() = %d", major, NewestSupportedBenchVersion())
+	}
+	if CurrentBenchVersion != BenchVersionV8 {
+		t.Fatalf("CurrentBenchVersion = %d, must remain %d", CurrentBenchVersion, BenchVersionV8)
 	}
 }

@@ -2,6 +2,43 @@
 
 <!-- version list -->
 
+## v20.1.0 (2026-12-23)
+
+First Generator PoBI `MINOR` (`T2`) release. Under the Generator PoBI Semantic
+Versioning model (`protocol.GeneratorSemVer`, matching `^\d+\.\d+\.\d+$`):
+
+- **`PATCH` (`x.y.z`, T1)**: bug, verifier, or realism fixes within the current
+  benchmark; zero leaderboard reset.
+- **`MINOR` (`x.y.0`, T2)**: additive reusable failure-mode or simulator family
+  ported from a council-accepted miner submission within the active integer
+  `bench_version`; zero leaderboard reset, byte-identical `v2..v20` contracts.
+- **`MAJOR` (`x.0.0`, T3)**: structural benchmark paradigm shift introducing a
+  new immutable integer `bench_version`.
+
+### Features
+
+- **temporalpack**: Port the unanimously council-accepted Terry v8 (`waymark`,
+  `ACCEPT T2`) generator mechanisms into `challenge/temporalpack`:
+  - Constraint-aware dated timeline packer (`Builder`, `Pin`, `PinLink`, `Run`,
+    `packDated`) with logical fact handle remapping, post-scheduling exact-date
+    / weekday / as-of placeholder resolution, and timestamp-consistent
+    time-word rewriting.
+  - Multi-hop reasoning families (`LotPair`, `Borrow`, `OwnerPair`, `VanRun`,
+    `SwapRelay`, `Reroute`, `Trail`) with hundred-boundary-straddling
+    contiguous code runs, ordinal arrival indexing, spoken-number endpoints,
+    name-free temporal bridging, state-mutating swaps, and multi-message
+    episode/return reconciliation.
+  - Structured haystack and declared competitor synthesis (same-theme
+    look-alikes, off-by-one neighbors, stale traded answers, cross-case
+    distractors) with orthogonal per-case difficulty variants.
+  - Exported `temporalpack.Generate` and `temporalpack.GenerateStep`
+    entrypoints compatible with `challenge.Validate` through
+    `challenge.GradingBenchVersionV20`.
+- **protocol, challenge**: Add explicit `GeneratorSemVer = "20.1.0"` tracking
+  (`protocol.GeneratorSemVer`, re-exported as `challenge.GeneratorSemVer`) with
+  unit tests verifying SemVer syntax and preserving immutable `v2..v20`
+  contracts and `CurrentBenchVersion`.
+
 ## v0.13.2 (2026-07-31)
 
 ### Bug Fixes

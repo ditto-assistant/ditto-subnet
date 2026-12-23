@@ -183,6 +183,17 @@ const (
 	// report the active release. Generation code must not use it to select a
 	// dataset contract.
 	BenchVersion = CurrentBenchVersion
+
+	// GeneratorSemVer is the current Generator PoBI semantic version for this
+	// module (MAJOR.MINOR.PATCH, matching ^\d+\.\d+\.\d+$). Major tracks the
+	// newest immutable integer bench_version contract (20); Minor tracks
+	// additive Generator PoBI T2 releases (e.g. 20.1.0 for the Terry v8
+	// waymark temporal-pack port) with zero leaderboard reset; Patch tracks T1
+	// verifier, realism, or bug fixes within the same contract.
+	//
+	// Immutable bench contracts v2..v20 and CurrentBenchVersion are unaffected
+	// by MINOR or PATCH bumps.
+	GeneratorSemVer = "20.1.0"
 )
 
 var (
