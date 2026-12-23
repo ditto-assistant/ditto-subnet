@@ -74,18 +74,6 @@ updates:
       default-days: 7
     open-pull-requests-limit: 5
 
-  - package-ecosystem: npm
-    directory: /services/dittobench-api/integrations/openclaw
-    schedule:
-      interval: weekly
-    cooldown:
-      default-days: 7
-    open-pull-requests-limit: 5
-    ignore:
-      # OpenClaw >= 2026.10.0 removes openclaw/extension-api and requires a dedicated adapter migration.
-      - dependency-name: openclaw
-        versions: [">= 2026.10.0"]
-
   - package-ecosystem: uv
     directory: /apps/platform
     schedule:

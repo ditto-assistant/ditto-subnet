@@ -1,6 +1,6 @@
 ---
 name: ditto-subnet-benchmark
-description: Implement, audit, or diagnose validator evaluation, DittoBench execution and v8 scoring, inference relays, live case concurrency, overlapping /run, benchmark datagen, miner starter-kit compatibility, screener protocols, calibration, and LongMemEval, Hermes, or OpenClaw adapters in the ditto-subnet monorepo. Use whenever scoring integrity, version negotiation, seeds, baselines, untrusted execution, adapters, research-to-production boundaries, slow benches, case_concurrency, 6600s timeouts, or concurrent scored cases matter.
+description: Implement, audit, or diagnose validator evaluation, DittoBench execution and v8 scoring, inference relays, live case concurrency, overlapping /run, benchmark datagen, miner starter-kit compatibility, screener protocols, calibration, and LongMemEval or Hermes adapters in the ditto-subnet monorepo. Use whenever scoring integrity, version negotiation, seeds, baselines, untrusted execution, adapters, research-to-production boundaries, slow benches, case_concurrency, 6600s timeouts, or concurrent scored cases matter.
 ---
 
 # Ditto Subnet Benchmark
@@ -51,5 +51,5 @@ touching round contracts, pack policies, or an activation, read
 - Do not change v8 scoring to make a provider, miner, adapter, or research result look better.
 - Do not infer a scoring regression from aggregate dashboards alone; inspect raw run provenance and the exact scorer revision.
 - Keep random seeds, frozen baselines, run sizes, capability negotiation, and score versions explicit.
-- Treat LongMemEval, Hermes, and OpenClaw as adapters using the normal LLM/scoring path, not alternate production scorers.
+- Treat LongMemEval and Hermes as adapters using the normal LLM/scoring path, not alternate production scorers.
 - Never expose host Docker sockets, cloud credentials, provider keys, or Platform tokens to untrusted harnesses.
