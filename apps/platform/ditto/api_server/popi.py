@@ -27,6 +27,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.popi import (
     BASIS_POINT_SCALE,
     DEFAULT_TIER_CREDITS,
@@ -54,6 +55,8 @@ from ditto.api_models.popi import (
     popi_settings_confirmation,
 )
 from ditto.db.models import (
+    Agent,
+    GeneratorSubmission,
     PopiCapability,
     PopiEvaluation,
     PopiReceipt,
@@ -65,6 +68,7 @@ logger = logging.getLogger(__name__)
 
 SETTINGS_ID: Final = 1
 TIER_ORDER: Final[tuple[PopiImpactTier, ...]] = ("T1", "T2", "T3")
+_RETRYABLE_COUNCIL_TRACKS: Final[frozenset[str]] = frozenset({"agent", "generator"})
 DEFAULT_SETTINGS: Final = PopiSettingsValues()
 
 
@@ -829,6 +833,137 @@ async def record_evaluation(
     return evaluation_to_row(ev)
 
 
+async def _validate_retry_eligibility(
+    session: AsyncSession,
+    ev: PopiEvaluation,
+) -> None:
+    """Ensure ``popi_council_loop`` can actually rediscover and re-evaluate ``ev``.
+
+    Validates before mutating ``superseded_at`` so ineligible rows (such as
+    manually-recorded ``mac_runner_security`` evaluations or retired/missing
+    submissions) are never hidden without a replacement evaluation.
+    """
+    if ev.track not in _RETRYABLE_COUNCIL_TRACKS:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"PoPI evaluation track {ev.track!r} is not managed by the "
+                "automated council loop and cannot be retried"
+            ),
+        )
+    if not ev.stage1_gate_passed:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Only Stage-1 gate-passing evaluations can be retried by the "
+                "automated council loop"
+            ),
+        )
+    try:
+        submission_uuid = UUID(ev.submission_id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Evaluation submission_id {ev.submission_id!r} is not a valid "
+                "submission UUID and cannot be re-evaluated by the council loop"
+            ),
+        ) from exc
+
+    if ev.track == "agent":
+        agent_row = (
+            await session.execute(
+                select(
+                    Agent.agent_id,
+                    Agent.sha256,
+                    Agent.status,
+                    Agent.shadow,
+                ).where(Agent.agent_id == submission_uuid)
+            )
+        ).first()
+        if agent_row is None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Backing agent submission not found; council loop cannot "
+                    "re-evaluate this row"
+                ),
+            )
+        if agent_row.sha256 != ev.source_sha256:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Backing agent source_sha256 no longer matches this "
+                    "evaluation; council loop cannot re-evaluate this row"
+                ),
+            )
+        if agent_row.status != AgentStatus.SCORED:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Backing agent status is {agent_row.status!r} (must be "
+                    "'scored' for council re-evaluation)"
+                ),
+            )
+        if agent_row.shadow:
+            raise HTTPException(
+                status_code=409,
+                detail="Shadow agent submissions cannot be retried by the council loop",
+            )
+        return
+
+    gen_row = (
+        await session.execute(
+            select(
+                GeneratorSubmission.submission_id,
+                GeneratorSubmission.source_sha256,
+                GeneratorSubmission.status,
+                GeneratorSubmission.public_default,
+                GeneratorSubmission.copy_held_at,
+            ).where(GeneratorSubmission.submission_id == submission_uuid)
+        )
+    ).first()
+    if gen_row is None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Backing generator submission not found; council loop cannot "
+                "re-evaluate this row"
+            ),
+        )
+    if gen_row.source_sha256 != ev.source_sha256:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Backing generator source_sha256 no longer matches this "
+                "evaluation; council loop cannot re-evaluate this row"
+            ),
+        )
+    if gen_row.status != "active":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Backing generator submission status is {gen_row.status!r} "
+                "(must be 'active' for council re-evaluation)"
+            ),
+        )
+    if gen_row.public_default:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Public default generator submissions cannot be retried by the "
+                "council loop"
+            ),
+        )
+    if gen_row.copy_held_at is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Copy-held generator submissions cannot be retried by the council loop"
+            ),
+        )
+
+
 async def retry_evaluation(
     session: AsyncSession,
     evaluation_id: UUID,
@@ -840,8 +975,9 @@ async def retry_evaluation(
 
     Preserves the full audit trail on ``popi_evaluations`` by stamping
     ``superseded_at``, ``superseded_by``, and ``superseded_reason`` instead of
-    deleting the historical row. Idempotent on already-superseded rows: returns
-    the already-superseded row unchanged.
+    deleting the historical row. Validates council-loop eligibility before
+    mutating the row so ineligible rows return ``409`` unchanged. Idempotent on
+    already-superseded rows: returns the already-superseded row unchanged.
     """
     expected_phrase = f"RETRY POPI EVALUATION {evaluation_id}"
     if payload.confirmation != expected_phrase:
@@ -854,6 +990,8 @@ async def retry_evaluation(
         raise HTTPException(status_code=404, detail="PoPI evaluation not found")
     if ev.superseded_at is not None:
         return evaluation_to_row(ev)
+
+    await _validate_retry_eligibility(session, ev)
 
     ts = now or datetime.now(UTC)
     ev.superseded_at = ts

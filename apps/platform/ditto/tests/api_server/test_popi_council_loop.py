@@ -987,3 +987,197 @@ async def test_retry_endpoint_supersedes_stale_eval_clears_backoff_and_requeues_
     assert len(active_rows) == 1
     assert active_rows[0].council_status == "accepted"
     assert len(active_rows[0].council_votes_json) == 2
+
+
+async def test_retry_recovers_out_of_window_agent_and_generator_evaluations(
+    app: FastAPI,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Retries recover submissions aged past gate_window_days across both tracks."""
+
+    async def _session() -> AsyncIterator[AsyncSession]:
+        async with session_maker() as session:
+            yield session
+
+    app.state.config = replace(app.state.config, admin_api_token=ADMIN_TOKEN)
+    app.dependency_overrides[get_session] = _session
+
+    await _set_popi_mode(
+        session_maker,
+        mode="shadow",
+        expected_version=0,
+        gate_window_days=7,
+    )
+    async with session_maker() as session:
+        bench_v = await active_bench_version(session)
+
+    # Both submissions are 30 days old — outside the 7-day rolling discovery window.
+    old_ts = NOW - timedelta(days=30)
+    agent_tar, agent_sha = _make_tar_gz({"src/agent.py": "def run(): return 'old'\n"})
+    old_agent_id = await _seed_scored_agent(
+        session_maker,
+        sha256=agent_sha,
+        composites=(0.84, 0.85, 0.86),
+        bench_version=bench_v,
+        scored_at=old_ts,
+    )
+
+    gen_tar, gen_sha = _make_tar_gz(
+        {"gen.go": "package gen\nfunc Build() int { return 42 }\n"}
+    )
+    old_gen_id = await _seed_generator(
+        session_maker,
+        tar_bytes=gen_tar,
+        source_sha256=gen_sha,
+        round_score=0.35,
+        updated_at=old_ts,
+        status="active",
+    )
+
+    inactive_tar, inactive_sha = _make_tar_gz(
+        {"gen.go": "package gen\nfunc Build() int { return 99 }\n"}
+    )
+    inactive_gen_id = await _seed_generator(
+        session_maker,
+        tar_bytes=inactive_tar,
+        source_sha256=inactive_sha,
+        round_score=0.35,
+        updated_at=NOW - timedelta(hours=1),
+        status="superseded",
+    )
+
+    storage = FakeStorage({f"{old_agent_id}/agent.tar.gz": agent_tar})
+    healthy_client = FakeCouncilClient(
+        {
+            "gemini": _vote_json(decision="accept", impact_tier="T2"),
+            "openai": _vote_json(decision="accept", impact_tier="T2"),
+        }
+    )
+    loop = PopiCouncilLoop(
+        session_maker=session_maker,
+        storage=storage,
+        council_config=CouncilConfig(api_key="test-key", actor=COUNCIL_LOOP_ACTOR),
+        client=healthy_client,
+        now_fn=lambda: NOW,
+        starter_kit_loader=lambda: {},
+    )
+    app.state.popi_council_loop = loop
+
+    # Normal discovery skips all 3 (old_agent + old_gen out of window;
+    # inactive_gen is not active).
+    c0 = await loop.tick()
+    assert c0["candidates"] == 0
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # Seed historical single-vote needs_human_review rows for all 3 submissions.
+        agent_ev_resp = await client.post(
+            "/api/v1/admin/popi/evaluations",
+            headers=ADMIN_HEADERS,
+            json={
+                "track": "agent",
+                "submission_id": str(old_agent_id),
+                "miner_coldkey": "5ColdkeyAgentOwner",
+                "miner_hotkey": "5HotkeyAgentOwner",
+                "source_sha256": agent_sha,
+                "stage1_gate_passed": True,
+                "stage1_score": 0.85,
+                "council_votes": [],
+                "override_status": "needs_human_review",
+                "public_rationale": "Stale timeout before window rolled",
+                "actor": COUNCIL_LOOP_ACTOR,
+            },
+        )
+        assert agent_ev_resp.status_code == 201
+        agent_ev_id = agent_ev_resp.json()["evaluation_id"]
+
+        gen_ev_resp = await client.post(
+            "/api/v1/admin/popi/evaluations",
+            headers=ADMIN_HEADERS,
+            json={
+                "track": "generator",
+                "submission_id": str(old_gen_id),
+                "miner_coldkey": "ck_gen_owner",
+                "miner_hotkey": "hk_gen_owner",
+                "source_sha256": gen_sha,
+                "stage1_gate_passed": True,
+                "stage1_score": 0.35,
+                "council_votes": [],
+                "override_status": "needs_human_review",
+                "public_rationale": "Stale timeout before window rolled",
+                "actor": COUNCIL_LOOP_ACTOR,
+            },
+        )
+        assert gen_ev_resp.status_code == 201
+        gen_ev_id = gen_ev_resp.json()["evaluation_id"]
+
+        inactive_ev_resp = await client.post(
+            "/api/v1/admin/popi/evaluations",
+            headers=ADMIN_HEADERS,
+            json={
+                "track": "generator",
+                "submission_id": str(inactive_gen_id),
+                "miner_coldkey": "ck_gen_owner",
+                "miner_hotkey": "hk_gen_owner",
+                "source_sha256": inactive_sha,
+                "stage1_gate_passed": True,
+                "stage1_score": 0.35,
+                "council_votes": [],
+                "override_status": "needs_human_review",
+                "actor": COUNCIL_LOOP_ACTOR,
+            },
+        )
+        assert inactive_ev_resp.status_code == 201
+        inactive_ev_id = inactive_ev_resp.json()["evaluation_id"]
+
+        # Retrying inactive generator fails with 409 without superseding.
+        bad_retry = await client.post(
+            f"/api/v1/admin/popi/evaluations/{inactive_ev_id}/retry",
+            headers=ADMIN_HEADERS,
+            json={
+                "reason": "Should be rejected because generator is superseded",
+                "actor": "peyton@heyditto.ai",
+                "confirmation": f"RETRY POPI EVALUATION {inactive_ev_id}",
+            },
+        )
+        assert bad_retry.status_code == 409
+
+        # Retrying both out-of-window rows succeeds and queues them for the loop.
+        for ev_id in (agent_ev_id, gen_ev_id):
+            ok_retry = await client.post(
+                f"/api/v1/admin/popi/evaluations/{ev_id}/retry",
+                headers=ADMIN_HEADERS,
+                json={
+                    "reason": "Requeue out-of-window evaluation after timeout fix",
+                    "actor": "peyton@heyditto.ai",
+                    "confirmation": f"RETRY POPI EVALUATION {ev_id}",
+                },
+            )
+            assert ok_retry.status_code == 200, ok_retry.text
+
+    # Next tick recovers and re-evaluates BOTH out-of-window rows!
+    c1 = await loop.tick()
+    assert c1["candidates"] == 2
+    assert c1["evaluated"] == 2
+    assert c1["accepted"] == 2
+
+    # Subsequent tick finds zero candidates (replacements are now active).
+    c2 = await loop.tick()
+    assert c2["candidates"] == 0
+
+    async with session_maker() as session:
+        for sub_id in (str(old_agent_id), str(old_gen_id)):
+            rows = (
+                await session.scalars(
+                    select(PopiEvaluation).where(PopiEvaluation.submission_id == sub_id)
+                )
+            ).all()
+            assert len(rows) == 2
+            assert sum(1 for r in rows if r.superseded_at is not None) == 1
+            active = [r for r in rows if r.superseded_at is None]
+            assert len(active) == 1
+            assert active[0].council_status == "accepted"
+
+        inactive_row = await session.get(PopiEvaluation, UUID(inactive_ev_id))
+        assert inactive_row is not None
+        assert inactive_row.superseded_at is None

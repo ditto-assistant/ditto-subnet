@@ -187,7 +187,7 @@ uv run python -m ditto.api_server.popi_council \
 
 Use Backroom MCP `list_popi_evaluations` (`backroom:read`, filterable by `track`, `councilStatus`, `submissionId`, `minerColdkey`, `includeSuperseded`) to inspect council outcomes and triage `needs_human_review` rows.
 
-To requeue a stale or transient-error evaluation (for example a single-vote `needs_human_review` row caused by an upstream timeout) without deleting audit history, call `retry_popi_evaluation` (`backroom:write`) with `evaluationId`, `reason` (`>= 8` chars), and `confirmation: "RETRY POPI EVALUATION <evaluationId>"`. Platform stamps `superseded_at` / `superseded_by` / `superseded_reason`, clears any in-memory backoff in `popi_council_loop`, and lets the next council tick re-evaluate `(track, submission_id, source_sha256)`.
+To requeue a stale or transient-error evaluation (for example a single-vote `needs_human_review` row caused by an upstream timeout) without deleting audit history, call `retry_popi_evaluation` (`backroom:write`) with `evaluationId`, `reason` (`>= 8` chars), and `confirmation: "RETRY POPI EVALUATION <evaluationId>"`. Platform validates council-loop eligibility before mutating the row (Stage-1 gate-passing `agent` or `generator` evaluations with an eligible backing submission; manual `mac_runner_security` evaluations or inactive/copy-held/missing submissions return `409` unchanged), stamps `superseded_at` / `superseded_by` / `superseded_reason`, clears any in-memory backoff in `popi_council_loop`, and lets the next council tick recover and re-evaluate `(track, submission_id, source_sha256)` even if the submission has aged past `gate_window_days`.
 
 ---
 

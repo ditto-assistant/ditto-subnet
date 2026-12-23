@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.popi import (
     PopiCouncilVote,
     PopiSettingsValues,
@@ -19,7 +20,7 @@ from ditto.api_models.popi import (
 )
 from ditto.api_server import popi as popi_lane
 from ditto.api_server.dependencies import get_session
-from ditto.db.models import PopiEvaluation, PopiReceipt
+from ditto.db.models import Agent, GeneratorSubmission, PopiEvaluation, PopiReceipt
 
 ADMIN_TOKEN = "test-popi-admin-token-at-least-32-chars"
 ADMIN_HEADERS = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
@@ -935,8 +936,23 @@ async def test_baseline_capabilities_seeded_by_migration(
 @pytest.mark.asyncio
 async def test_popi_evaluation_retry_supersedes_preserves_audit_and_is_idempotent(
     popi_client: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
     client = popi_client
+    agent_id = uuid4()
+    async with session_maker() as session, session.begin():
+        session.add(
+            Agent(
+                agent_id=agent_id,
+                miner_hotkey="hk_stale",
+                name="stale-agent",
+                version=1,
+                sha256=SHA_A,
+                size_bytes=512,
+                status=AgentStatus.SCORED,
+                shadow=False,
+            )
+        )
 
     # Record a stale single-vote needs_human_review evaluation
     created = await client.post(
@@ -944,7 +960,7 @@ async def test_popi_evaluation_retry_supersedes_preserves_audit_and_is_idempoten
         headers=ADMIN_HEADERS,
         json={
             "track": "agent",
-            "submission_id": "sub-stale-timeout",
+            "submission_id": str(agent_id),
             "miner_coldkey": "ck_stale",
             "miner_hotkey": "hk_stale",
             "source_sha256": SHA_A,
@@ -1044,7 +1060,7 @@ async def test_popi_evaluation_retry_supersedes_preserves_audit_and_is_idempoten
         await client.get(
             "/api/v1/admin/popi/evaluations",
             headers=ADMIN_HEADERS,
-            params={"submission_id": "sub-stale-timeout"},
+            params={"submission_id": str(agent_id)},
         )
     ).json()
     assert active_list["count"] == 0
@@ -1054,7 +1070,7 @@ async def test_popi_evaluation_retry_supersedes_preserves_audit_and_is_idempoten
             "/api/v1/admin/popi/evaluations",
             headers=ADMIN_HEADERS,
             params={
-                "submission_id": "sub-stale-timeout",
+                "submission_id": str(agent_id),
                 "include_superseded": "true",
             },
         )
@@ -1063,9 +1079,7 @@ async def test_popi_evaluation_retry_supersedes_preserves_audit_and_is_idempoten
     assert all_list["items"][0]["superseded_by"] == "peyton@heyditto.ai"
 
     # Public endpoint and status counts ignore superseded rows
-    pub_evals = (
-        await client.get("/api/v1/public/popi/evaluations/sub-stale-timeout")
-    ).json()
+    pub_evals = (await client.get(f"/api/v1/public/popi/evaluations/{agent_id}")).json()
     assert pub_evals["count"] == 0
 
     status_after = (
@@ -1073,6 +1087,148 @@ async def test_popi_evaluation_retry_supersedes_preserves_audit_and_is_idempoten
     ).json()
     assert status_after["pending_human_review_count"] == 0
     assert status_after["gate_slice_active_submissions"] == 0
+
+
+@pytest.mark.asyncio
+async def test_popi_evaluation_retry_rejects_ineligible_rows_without_superseding(
+    popi_client: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Ineligible evaluations fail with 409 before mutating superseded_at."""
+    client = popi_client
+    now = datetime.now(UTC)
+
+    inactive_gen_id = uuid4()
+    shadow_agent_id = uuid4()
+    async with session_maker() as session, session.begin():
+        session.add(
+            GeneratorSubmission(
+                submission_id=inactive_gen_id,
+                miner_hotkey="hk_gen_inactive",
+                owner_key="coldkey:ck_gen_inactive",
+                source_sha256=SHA_B,
+                tree_sha256=SHA_C,
+                source_bytes=b"tar",
+                size_bytes=3,
+                module="example.com/gen",
+                go_version="1.23",
+                file_count=1,
+                status="superseded",
+                next_run_at=now,
+                submitted_at=now,
+                updated_at=now,
+                public_default=False,
+                round_score=0.4,
+            )
+        )
+        session.add(
+            Agent(
+                agent_id=shadow_agent_id,
+                miner_hotkey="hk_shadow",
+                name="shadow-agent",
+                version=1,
+                sha256=SHA_A,
+                size_bytes=512,
+                status=AgentStatus.SCORED,
+                shadow=True,
+            )
+        )
+
+    cases = [
+        (
+            "mac_runner_security",
+            {
+                "track": "mac_runner_security",
+                "submission_id": "sec-advisory-1",
+                "miner_coldkey": "ck_sec",
+                "miner_hotkey": "hk_sec",
+                "source_sha256": SHA_A,
+                "stage1_gate_passed": True,
+                "council_votes": [_make_vote("openai", "accept", "T2").model_dump()],
+                "override_status": "needs_human_review",
+                "disclosure_channel": "private_advisory_or_encrypted_submission",
+                "reproducible_poc_required": True,
+                "target_repo": "ditto-assistant/mac-runner",
+                "actor": "peyton@heyditto.ai",
+            },
+        ),
+        (
+            "missing_backing_agent",
+            {
+                "track": "agent",
+                "submission_id": str(uuid4()),
+                "miner_coldkey": "ck_missing",
+                "miner_hotkey": "hk_missing",
+                "source_sha256": SHA_A,
+                "stage1_gate_passed": True,
+                "stage1_score": 0.85,
+                "council_votes": [_make_vote("openai", "accept", "T2").model_dump()],
+                "override_status": "needs_human_review",
+                "actor": "platform:popi-council-loop",
+            },
+        ),
+        (
+            "shadow_agent",
+            {
+                "track": "agent",
+                "submission_id": str(shadow_agent_id),
+                "miner_coldkey": "ck_shadow",
+                "miner_hotkey": "hk_shadow",
+                "source_sha256": SHA_A,
+                "stage1_gate_passed": True,
+                "stage1_score": 0.85,
+                "council_votes": [_make_vote("openai", "accept", "T2").model_dump()],
+                "override_status": "needs_human_review",
+                "actor": "platform:popi-council-loop",
+            },
+        ),
+        (
+            "inactive_generator",
+            {
+                "track": "generator",
+                "submission_id": str(inactive_gen_id),
+                "miner_coldkey": "ck_gen_inactive",
+                "miner_hotkey": "hk_gen_inactive",
+                "source_sha256": SHA_B,
+                "stage1_gate_passed": True,
+                "stage1_score": 0.4,
+                "council_votes": [_make_vote("openai", "accept", "T2").model_dump()],
+                "override_status": "needs_human_review",
+                "actor": "platform:popi-council-loop",
+            },
+        ),
+    ]
+
+    for label, payload in cases:
+        created = await client.post(
+            "/api/v1/admin/popi/evaluations",
+            headers=ADMIN_HEADERS,
+            json=payload,
+        )
+        assert created.status_code == 201, label
+        ev_id = created.json()["evaluation_id"]
+
+        resp = await client.post(
+            f"/api/v1/admin/popi/evaluations/{ev_id}/retry",
+            headers=ADMIN_HEADERS,
+            json={
+                "reason": f"Attempt ineligible retry ({label})",
+                "actor": "peyton@heyditto.ai",
+                "confirmation": f"RETRY POPI EVALUATION {ev_id}",
+            },
+        )
+        assert resp.status_code == 409, f"{label}: {resp.status_code} {resp.text}"
+
+        # Row must remain unsuperseded in DB and visible in default admin list
+        listed = (
+            await client.get(
+                "/api/v1/admin/popi/evaluations",
+                headers=ADMIN_HEADERS,
+                params={"submission_id": payload["submission_id"]},
+            )
+        ).json()
+        assert listed["count"] == 1, label
+        assert listed["items"][0]["superseded_at"] is None, label
 
 
 @pytest.mark.asyncio
