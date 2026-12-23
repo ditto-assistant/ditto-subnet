@@ -83,7 +83,9 @@ export async function fetchGeneratorSettings() {
 function settingsRefusal(cause: unknown) {
   if (!(cause instanceof PlatformAdminError)) return null
   if (cause.status !== 409 && cause.status !== 422) return null
-  const recovery = /confirmation/i.test(cause.message)
+  const recovery = /override_dueling_stop/.test(cause.message)
+    ? 'Nothing was applied. To close uploads, resubmit with uploads_paused=true and mode and dueling_enabled unchanged. Only to stop agent scoring on purpose, resubmit with overrideDuelingStop=true.'
+    : /confirmation/i.test(cause.message)
     ? 'Nothing was applied: the confirmation must be "APPLY GENERATOR COMPETITION <MODE>" naming the mode this revision applies.'
     : /generator scorer/i.test(cause.message)
       ? 'Nothing was applied: the live generator scorer (get_generator_scorer) refuses that cases_per_seed. Redeploy the scorer first, or resubmit with overrideScorerCapability=true to apply it anyway (rounds void with an infra reason and qualifications wait until a capable scorer polls).'
@@ -126,6 +128,7 @@ export async function setGeneratorSettings(rawInput: unknown, actor: string) {
         actor,
         confirmation: input.confirmation,
         ...(input.overrideScorerCapability ? { override_scorer_capability: true } : {}),
+        ...(input.overrideDuelingStop ? { override_dueling_stop: true } : {}),
       },
     })
   } catch (cause) {

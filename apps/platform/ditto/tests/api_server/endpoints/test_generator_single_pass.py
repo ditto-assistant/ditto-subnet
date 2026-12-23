@@ -589,24 +589,33 @@ async def test_a_short_panel_with_no_runs_left_is_void_at_once(
     assert row.round_score is None and row.single_pass_attempts == 1
 
 
-async def test_shadow_runs_beside_dueling_slices_with_the_competition_on(
+@pytest.mark.parametrize(
+    ("single_pass_mode", "uploads_paused"), [("shadow", False), ("enforce", True)]
+)
+async def test_runs_beside_dueling_slices_with_the_competition_on(
     app: FastAPI,
     client: httpx.AsyncClient,
     session_maker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    single_pass_mode: str,
+    uploads_paused: bool,
 ) -> None:
     """Under mode=enforce with rounds paused, slices lease and complete while a
-    batch is generating and while its panel runs, no round opens, and shadow
-    writes no round_score."""
+    batch is generating and while its panel runs, and no round opens. Shadow
+    writes no round_score. Closing uploads changes none of it, and enforce
+    then scores the generators already uploaded."""
     await _setup(
         app,
         client,
         session_maker,
         monkeypatch,
         mode="enforce",
-        single_pass_mode="shadow",
+        single_pass_mode=single_pass_mode,
         dueling_enabled=True,
+        uploads_paused=uploads_paused,
     )
+    terms = (await client.get("/api/v1/generator/upload-terms")).json()
+    assert terms["accepting"] is not uploads_paused
     _active(monkeypatch, 16)
     default = await _generator(
         session_maker,
@@ -656,7 +665,12 @@ async def test_shadow_runs_beside_dueling_slices_with_the_competition_on(
     for name, score in (("a", 0.1), ("b", 0.2)):
         row = await _sub(session_maker, ids[name])
         assert row.single_pass_score == pytest.approx(score)
-        assert row.round_score is None and row.round_scored_index is None
+        assert row.round_scored_index is None
+        assert row.round_score == (
+            pytest.approx(score) if single_pass_mode == "enforce" else None
+        )
+    [batch] = await _batches(session_maker)
+    assert batch.status == "scored"
     async with session_maker() as session:
         assert (
             await session.scalar(select(func.count()).select_from(GeneratorRound)) == 0
