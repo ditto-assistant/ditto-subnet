@@ -409,10 +409,15 @@ def _top_provisional_contenders(
             >= benchmark_contract(bench_version).minimum_screening_policy_version,
             contender_accepted_score_count.between(1, SCORING_QUORUM - 1),
             contender_recorded_score_count >= contender_accepted_score_count,
+            # Keep expired-season rows out of the contender lane even when
+            # ``provisional_contender_floor`` is ``None`` (< 10 finalized
+            # owners): otherwise ``contender_provisional_composite`` is NULL
+            # and PostgreSQL's ``DESC`` (NULLS FIRST) ranks expired rows ahead
+            # of active-window contenders.
             (
                 contender_first_score >= provisional_contender_floor
                 if provisional_contender_floor is not None
-                else literal(True)
+                else contender_first_score.is_not(None)
             ),
         )
         .subquery()
@@ -485,16 +490,24 @@ def _occupied_quorum_slots(
 def _recorded_score_count(
     *,
     bench_version: int,
-    season_scope: ColumnElement[bool],
     agent: AgentEntity = Agent,
 ) -> ColumnElement[int]:
-    """Comparable recorded scores for ``agent`` at ``bench_version``."""
+    """Recorded scores for ``agent`` at ``bench_version`` (unscoped by season).
+
+    Validator quorum (:data:`SCORING_QUORUM`) and the public
+    ``below_score_floor`` classification (:mod:`ditto.db.queries.agents`,
+    :mod:`ditto.api_server.endpoints.public`) both count all ``Score`` rows at
+    ``bench_version``. Filtering by dueling season here would drop a 2-of-3
+    submission's count from 2 to 0 once its scores age out of the 2-season
+    window, letting demoted ``below_score_floor`` rows escape
+    ``below_floor_lane`` and ``overflow_two_score_lane`` and stay pinned in
+    :func:`selected_owner_agent_id`.
+    """
     return (
         select(func.count(Score.validator_hotkey))
         .where(
             Score.agent_id == agent.agent_id,
             Score.bench_version == bench_version,
-            season_scope,
         )
         .correlate(agent)
         .scalar_subquery()
@@ -504,17 +517,19 @@ def _recorded_score_count(
 def _highest_recorded_score(
     *,
     bench_version: int,
-    season_scope: ColumnElement[bool],
     agent: AgentEntity = Agent,
 ) -> ColumnElement[Any]:
-    """Maximum comparable recorded score for ``agent``, or ``0.0`` if none."""
+    """Maximum recorded score for ``agent`` at ``bench_version``, or ``0.0``.
+
+    Unscoped by dueling season to match :func:`_recorded_score_count` and the
+    public ``below_score_floor`` classification.
+    """
     return func.coalesce(
         (
             select(func.max(Score.composite))
             .where(
                 Score.agent_id == agent.agent_id,
                 Score.bench_version == bench_version,
-                season_scope,
             )
             .correlate(agent)
             .scalar_subquery()
@@ -532,11 +547,12 @@ def _below_score_floor_predicate(
     """Whether a submission's upper-bound median already sits below the floor.
 
     A median-of-three cannot be bounded safely after one score. Once at least
-    ``SCORING_QUORUM - 1`` comparable scores exist, their maximum is the best
-    final median the remaining score can produce. Shared by
-    :func:`queue_order_terms` (``below_floor_lane``) and
-    :func:`selected_owner_agent_id` (unpinning demoted rows) so the two cannot
-    drift.
+    ``SCORING_QUORUM - 1`` scores exist at ``bench_version`` (unscoped by
+    dueling season, matching ``ValidatorTicket`` quorum and the public
+    ``below_score_floor`` status), their maximum is the best final median the
+    remaining score can produce. Shared by :func:`queue_order_terms`
+    (``below_floor_lane``) and :func:`selected_owner_agent_id` (unpinning
+    demoted rows) so the two cannot drift.
     """
     from ditto.db.queries.scores import SCORING_QUORUM
 
@@ -586,8 +602,12 @@ def queue_order_terms(
     answer to it exists. Every other term is fleet-wide by construction.
 
     ``score_season_scope`` (:func:`queue_score_season_scope`) keeps, at bench
-    v16+, every recorded-score term inside the version's dueling season
-    window, so a partial quorum compares only against same-window scores.
+    v16+, contender-lane admission and ``provisional_composite`` ranking inside
+    the version's dueling season window, so expired-season scores never inflate
+    current-season contender ranking. Quorum-progress demotions
+    (``below_floor_lane`` and ``overflow_two_score_lane``) count all
+    ``bench_version`` scores so expired 2-of-3 rows cannot jump back to the
+    front of the queue.
     """
     from ditto.db.queries.scores import SCORING_QUORUM
 
@@ -602,12 +622,10 @@ def queue_order_terms(
 
     recorded_score_count = _recorded_score_count(
         bench_version=bench_version,
-        season_scope=season_scope,
         agent=agent,
     )
     highest_recorded_score = _highest_recorded_score(
         bench_version=bench_version,
-        season_scope=season_scope,
         agent=agent,
     )
     provisional_composite = func.coalesce(
@@ -1138,12 +1156,10 @@ async def selected_owner_agent_id(
     )
     owner_recorded_score_count = _recorded_score_count(
         bench_version=bench_version,
-        season_scope=season_scope,
         agent=sibling_agent,
     )
     owner_highest_recorded_score = _highest_recorded_score(
         bench_version=bench_version,
-        season_scope=season_scope,
         agent=sibling_agent,
     )
     # A 2-of-3 submission whose strict upper-bound median already sits below
@@ -1152,8 +1168,11 @@ async def selected_owner_agent_id(
     # healthy/contender siblings behind ``owner_serialized`` while this row
     # waits for the rest of the queue to drain. Unpinning leaves the row
     # leasable once the queue drains; it only releases the owner's slot. Uses
-    # the same season-scoped score definition as ``below_floor_lane`` in
-    # :func:`queue_order_terms`.
+    # the same ``bench_version``-wide score definition as ``below_floor_lane``
+    # in :func:`queue_order_terms` (matching ``owner_progress_started_at`` and
+    # the public ``below_score_floor`` status), so an expired-season 2-of-3
+    # below-floor row stays unpinned after its scores age past the 2-season
+    # dueling window.
     owner_not_below_floor = (
         ~_below_score_floor_predicate(
             recorded_score_count=owner_recorded_score_count,

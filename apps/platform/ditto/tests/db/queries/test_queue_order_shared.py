@@ -847,176 +847,202 @@ class TestBelowFloorOwnerUnpinning:
         assert ticket is not None
         assert ticket.agent_id == below
 
-    @pytest.mark.integration
-    async def test_dueling_season_scope_applies_to_below_floor_and_first_score_pinning(
-        self, session: AsyncSession
-    ) -> None:
-        """At bench v16+, expired-season scores must neither keep nor break a pin."""
-        dueling_bench = 16
-        season_expired = uuid4()
-        season_prev = uuid4()
-        season_curr = uuid4()
+    async def _seed_dueling_seasons(
+        self,
+        session: AsyncSession,
+        *,
+        bench_version: int,
+        season_indices: tuple[int, int, int] = (26312, 26314, 26315),
+    ) -> tuple[UUID, UUID, UUID]:
+        """Seed expired, previous, and current open dueling seasons."""
+        season_expired, season_prev, season_curr = uuid4(), uuid4(), uuid4()
         async with session.begin():
-            for sid, idx, status in (
-                (season_expired, 1, "closed"),
-                (season_prev, 2, "closed"),
-                (season_curr, 3, "open"),
+            for order, (sid, idx, status) in enumerate(
+                (
+                    (season_expired, season_indices[0], "closed"),
+                    (season_prev, season_indices[1], "closed"),
+                    (season_curr, season_indices[2], "open"),
+                ),
+                start=1,
             ):
                 session.add(
                     DuelingSeason(
                         id=sid,
-                        bench_version=dueling_bench,
+                        bench_version=bench_version,
                         season_index=idx,
                         shadow=False,
                         status=status,
                         commitment=f"{idx:064x}",
-                        secret=bytes([idx]) * 32,
-                        committed_at=_NOW - timedelta(days=10 - idx),
+                        secret=bytes([order]) * 32,
+                        committed_at=_NOW - timedelta(days=10 - order),
                         rounds_per_season=4,
                         anchor_block=1000 + idx,
                         anchor_block_hash="0x" + f"{idx + 20:064x}",
                         season_seed=f"{idx + 30:064x}",
                         columns=[],
-                        opened_at=_NOW - timedelta(days=10 - idx),
+                        opened_at=_NOW - timedelta(days=10 - order),
                         detail={},
                     )
                 )
+        return season_expired, season_prev, season_curr
 
+    async def _seed_dueling_agent(
+        self,
+        session: AsyncSession,
+        *,
+        bench_version: int,
+        name: str,
+        hotkey: str,
+        coldkey: str,
+        created_at: datetime,
+        season_scores: tuple[tuple[UUID, float], ...],
+    ) -> UUID:
+        """Seed an EVALUATING dueling-bench agent with scored tickets for each score."""
+        agent_id = uuid4()
+        async with session.begin():
+            session.add(
+                Agent(
+                    agent_id=agent_id,
+                    miner_hotkey=hotkey,
+                    name=name,
+                    sha256=uuid4().hex * 2,
+                    status=AgentStatus.EVALUATING,
+                    screening_policy_version=SCREENING_POLICY_VERSION,
+                    created_at=created_at,
+                    screened_image_sha256="12" * 32,
+                    screened_image_size_bytes=123,
+                    screened_image_id="sha256:" + "34" * 32,
+                    screened_image_ref=f"ditto-screen/{agent_id}:latest",
+                    screened_image_upload_id=uuid4(),
+                    screened_image_verified_at=created_at,
+                )
+            )
+            await session.flush()
+            session.add(
+                BenchmarkDataset(
+                    agent_id=agent_id,
+                    bench_version=bench_version,
+                    seed=1,
+                    sha256="cd" * 32,
+                    run_size="full",
+                )
+            )
+            session.add(
+                EvaluationPayment(
+                    block_hash=f"0x{uuid4().hex}",
+                    extrinsic_index=0,
+                    agent_id=agent_id,
+                    miner_hotkey=hotkey,
+                    miner_coldkey=coldkey,
+                    amount_rao=1,
+                    tao_usd_rate=Decimal("1"),
+                    dest_address="5Destination",
+                    timestamp=created_at,
+                )
+            )
+            for idx, (sid, composite) in enumerate(season_scores):
+                scorer = f"5DuelScorer-{name}-{idx}"
+                scored_at = created_at + timedelta(minutes=idx)
+                session.add(
+                    Score(
+                        agent_id=agent_id,
+                        bench_version=bench_version,
+                        dueling_season_id=sid,
+                        validator_hotkey=scorer,
+                        run_id=f"duel-{name}-{idx}",
+                        signature=None,
+                        seed=idx,
+                        composite=composite,
+                        tool_mean=composite,
+                        memory_mean=composite,
+                        median_ms=100,
+                        n=114,
+                        details={"bench_version": bench_version},
+                        created_at=scored_at,
+                        generated_at=scored_at,
+                    )
+                )
+                session.add(
+                    ValidatorTicket(
+                        agent_id=agent_id,
+                        bench_version=bench_version,
+                        validator_hotkey=scorer,
+                        slot_id="slot-0",
+                        status=TicketStatus.SCORED,
+                        purpose=TicketPurpose.CANONICAL_QUORUM,
+                        purpose_revision=1,
+                        issued_at=scored_at,
+                        deadline=scored_at + _TTL,
+                        attempt_count=1,
+                        dueling_season_id=sid,
+                    )
+                )
+        return agent_id
+
+    @pytest.mark.integration
+    async def test_expired_season_below_floor_stays_demoted_and_releases_pin_bench_v20(
+        self, session: AsyncSession
+    ) -> None:
+        """Live bench v20 regression: expired-season 2-of-3 below_score_floor rows
+        stay in ``below_floor_lane = 1`` and never pin ``selected_owner_agent_id``."""
+        dueling_bench = 20
+        season_expired, season_prev, season_curr = await self._seed_dueling_seasons(
+            session, bench_version=dueling_bench
+        )
+        # 5 finalized owners -> score_continuation_floor=0.60262, provisional=None
+        # (matching live bench v20 with <10 finalized owners in the 2-season window).
         await _seed_finalized_floors(
             session,
-            composites=self._FLOOR_COMPOSITES,
+            composites=(0.75, 0.70, 0.66, 0.63, 0.60262),
             bench_version=dueling_bench,
             dueling_season_id=season_curr,
         )
 
-        async def _seed_dueling_agent(
-            *,
-            name: str,
-            hotkey: str,
-            coldkey: str,
-            created_at: datetime,
-            season_scores: tuple[tuple[UUID, float], ...],
-        ) -> UUID:
-            agent_id = uuid4()
-            async with session.begin():
-                session.add(
-                    Agent(
-                        agent_id=agent_id,
-                        miner_hotkey=hotkey,
-                        name=name,
-                        sha256=uuid4().hex * 2,
-                        status=AgentStatus.EVALUATING,
-                        screening_policy_version=SCREENING_POLICY_VERSION,
-                        created_at=created_at,
-                        screened_image_sha256="12" * 32,
-                        screened_image_size_bytes=123,
-                        screened_image_id="sha256:" + "34" * 32,
-                        screened_image_ref=f"ditto-screen/{agent_id}:latest",
-                        screened_image_upload_id=uuid4(),
-                        screened_image_verified_at=created_at,
-                    )
-                )
-                await session.flush()
-                session.add(
-                    BenchmarkDataset(
-                        agent_id=agent_id,
-                        bench_version=dueling_bench,
-                        seed=1,
-                        sha256="cd" * 32,
-                        run_size="full",
-                    )
-                )
-                session.add(
-                    EvaluationPayment(
-                        block_hash=f"0x{uuid4().hex}",
-                        extrinsic_index=0,
-                        agent_id=agent_id,
-                        miner_hotkey=hotkey,
-                        miner_coldkey=coldkey,
-                        amount_rao=1,
-                        tao_usd_rate=Decimal("1"),
-                        dest_address="5Destination",
-                        timestamp=created_at,
-                    )
-                )
-                for idx, (sid, composite) in enumerate(season_scores):
-                    scorer = f"5DuelScorer-{name}-{idx}"
-                    scored_at = created_at + timedelta(minutes=idx)
-                    session.add(
-                        Score(
-                            agent_id=agent_id,
-                            bench_version=dueling_bench,
-                            dueling_season_id=sid,
-                            validator_hotkey=scorer,
-                            run_id=f"duel-{name}-{idx}",
-                            signature=None,
-                            seed=idx,
-                            composite=composite,
-                            tool_mean=composite,
-                            memory_mean=composite,
-                            median_ms=100,
-                            n=114,
-                            details={"bench_version": dueling_bench},
-                            created_at=scored_at,
-                            generated_at=scored_at,
-                        )
-                    )
-                    if sid == season_curr:
-                        session.add(
-                            ValidatorTicket(
-                                agent_id=agent_id,
-                                bench_version=dueling_bench,
-                                validator_hotkey=scorer,
-                                slot_id="slot-0",
-                                status=TicketStatus.SCORED,
-                                purpose=TicketPurpose.CANONICAL_QUORUM,
-                                purpose_revision=1,
-                                issued_at=scored_at,
-                                deadline=scored_at + _TTL,
-                                attempt_count=1,
-                            )
-                        )
-            return agent_id
-
-        # Owner A: an expired season-1 score of 0.90 must NOT mask two
-        # current-season scores (0.57, 0.59) that are below the 0.60 floor.
-        stale_high_below = await _seed_dueling_agent(
-            name="stale-high-below",
-            hotkey="5DuelOwnerA1",
-            coldkey="5DuelColdA",
-            created_at=_NOW - timedelta(hours=6),
-            season_scores=(
-                (season_expired, 0.90),
-                (season_curr, 0.57),
-                (season_curr, 0.59),
-            ),
+        # Matches live prod rows: snow111-mem v1 (oldest, 2/3 expired below floor),
+        # ICDI v14 (2/3 in expired season 26312 below floor), ICDI v15/v16 (1/3 in
+        # season 26314 above floor), plus a newer 0-of-3 submission.
+        snow111 = await self._seed_dueling_agent(
+            session,
+            bench_version=dueling_bench,
+            name="snow111-mem-v1",
+            hotkey="5Snow111Hotkey",
+            coldkey="5Snow111Cold",
+            created_at=_NOW - timedelta(hours=10),
+            season_scores=((season_expired, 0.05), (season_expired, 0.052)),
         )
-        fresh_contender = await _seed_dueling_agent(
-            name="fresh-contender",
-            hotkey="5DuelOwnerA2",
-            coldkey="5DuelColdA",
+        icdi_v14 = await self._seed_dueling_agent(
+            session,
+            bench_version=dueling_bench,
+            name="icdi-v14",
+            hotkey="5IcdiV20Hot14",
+            coldkey="5IcdiV20Cold",
+            created_at=_NOW - timedelta(hours=8),
+            season_scores=((season_expired, 0.5761), (season_expired, 0.5908)),
+        )
+        icdi_v15 = await self._seed_dueling_agent(
+            session,
+            bench_version=dueling_bench,
+            name="icdi-v15",
+            hotkey="5IcdiV20Hot15",
+            coldkey="5IcdiV20Cold",
+            created_at=_NOW - timedelta(hours=4),
+            season_scores=((season_prev, 0.6877),),
+        )
+        icdi_v16 = await self._seed_dueling_agent(
+            session,
+            bench_version=dueling_bench,
+            name="icdi-v16",
+            hotkey="5IcdiV20Hot16",
+            coldkey="5IcdiV20Cold",
             created_at=_NOW - timedelta(hours=2),
-            season_scores=((season_curr, 0.68),),
+            season_scores=((season_prev, 0.6805),),
         )
-
-        # Owner B: two expired season-1 low scores (0.40, 0.45) must NOT cause
-        # a single current-season score (0.56, between 0.52 and 0.60) to fail
-        # owner_first_score or look like a 2-of-3 below-floor row.
-        recovered_one = await _seed_dueling_agent(
-            name="recovered-one",
-            hotkey="5DuelOwnerB1",
-            coldkey="5DuelColdB",
-            created_at=_NOW - timedelta(hours=5),
-            season_scores=(
-                (season_expired, 0.40),
-                (season_expired, 0.45),
-                (season_curr, 0.56),
-            ),
-        )
-        owner_b_newer = await _seed_dueling_agent(
-            name="owner-b-newer",
-            hotkey="5DuelOwnerB2",
-            coldkey="5DuelColdB",
+        fresh_other = await self._seed_dueling_agent(
+            session,
+            bench_version=dueling_bench,
+            name="fresh-other",
+            hotkey="5FreshOtherHot",
+            coldkey="5FreshOtherCold",
             created_at=_NOW - timedelta(hours=1),
             season_scores=(),
         )
@@ -1024,15 +1050,148 @@ class TestBelowFloorOwnerUnpinning:
         continuation, provisional = await get_score_priority_floors(
             session, bench_version=dueling_bench
         )
-        assert continuation == pytest.approx(0.60)
-        assert provisional == pytest.approx(0.52)
+        assert continuation == pytest.approx(0.60262)
+        assert provisional is None
 
         season_scope = await queue_score_season_scope(
             session, bench_version=dueling_bench
         )
         assert season_scope is not None
 
-        linkage_a = await resolve_owner_linkage(session, agent_id=fresh_contender)
+        # ICDI v14 must NOT stay pinned even though its tickets are unscoped
+        # and provisional_contender_floor is None.
+        icdi_linkage = await resolve_owner_linkage(session, agent_id=icdi_v15)
+        assert (
+            await selected_owner_agent_id(
+                session,
+                linkage=icdi_linkage,
+                bench_version=dueling_bench,
+                now=_NOW,
+                provisional_contender_floor=provisional,
+                rollout=None,
+                capable_validator_hotkeys=(),
+                score_continuation_floor=continuation,
+                score_season_scope=season_scope,
+            )
+            == icdi_v15
+        )
+
+        preview = await preview_queue_order(
+            session,
+            bench_version=dueling_bench,
+            now=_NOW,
+            agent_ids=[snow111, icdi_v14, icdi_v15, icdi_v16, fresh_other],
+            score_continuation_floor=continuation,
+            provisional_contender_floor=provisional,
+            rollout=None,
+        )
+        # ICDI v15 is Rank #1 (contender lane); fresh_other is Rank #2;
+        # snow111 stays demoted in below_floor_lane behind both (never Rank #1!).
+        assert preview[icdi_v15].gate is None
+        assert preview[icdi_v15].rank == 1
+        assert preview[fresh_other].gate is None
+        assert preview[fresh_other].rank == 2
+        assert preview[snow111].gate is None
+        assert preview[snow111].rank == 3
+        assert preview[icdi_v16].gate == "owner_serialized"
+        assert preview[icdi_v14].gate == "owner_serialized"
+        assert preview[icdi_v16].rank < preview[icdi_v14].rank
+
+        # Allocator agrees step-for-step with preview_queue_order:
+        # icdi_v15 (1/3 contender) fills its remaining 2 quorum slots first,
+        # then fresh_other (0/3) fills its 3 quorum slots, and snow111 (2/3
+        # expired below_score_floor) is leased last once the queue drains.
+        await session.rollback()
+        async with session.begin():
+            leases = [
+                await issue_ticket(
+                    session,
+                    validator_hotkey=f"5V20FreshVal{i}",
+                    now=_NOW,
+                    ttl=_TTL,
+                    bench_version=dueling_bench,
+                    artifact_mode=preview_artifact_mode(dueling_bench),
+                    owner_concurrent_submission_limit=1,
+                )
+                for i in range(6)
+            ]
+        assert [t.agent_id if t is not None else None for t in leases] == [
+            icdi_v15,
+            icdi_v15,
+            fresh_other,
+            fresh_other,
+            fresh_other,
+            snow111,
+        ]
+
+    @pytest.mark.integration
+    async def test_expired_and_mixed_below_floor_release_pin_with_provisional_floor(
+        self, session: AsyncSession
+    ) -> None:
+        """Both pure-expired and mixed-season 2-of-3 below-floor rows stay demoted
+        and release the owner pin when both priority floors are active."""
+        dueling_bench = 20
+        season_expired, _season_prev, season_curr = await self._seed_dueling_seasons(
+            session, bench_version=dueling_bench
+        )
+        await _seed_finalized_floors(
+            session,
+            composites=self._FLOOR_COMPOSITES,
+            bench_version=dueling_bench,
+            dueling_season_id=season_curr,
+        )
+
+        # Owner A: expired 2-of-3 below floor + fresh 0-of-3 sibling.
+        expired_below = await self._seed_dueling_agent(
+            session,
+            bench_version=dueling_bench,
+            name="expired-below-2of3",
+            hotkey="5V20OwnerA1",
+            coldkey="5V20ColdA",
+            created_at=_NOW - timedelta(hours=8),
+            season_scores=((season_expired, 0.57), (season_expired, 0.59)),
+        )
+        fresh_sibling = await self._seed_dueling_agent(
+            session,
+            bench_version=dueling_bench,
+            name="fresh-0of3-sibling",
+            hotkey="5V20OwnerA2",
+            coldkey="5V20ColdA",
+            created_at=_NOW - timedelta(hours=1),
+            season_scores=(),
+        )
+
+        # Owner B: 1 expired + 1 current score, both below 0.60 continuation floor.
+        mixed_below = await self._seed_dueling_agent(
+            session,
+            bench_version=dueling_bench,
+            name="mixed-below-2of3",
+            hotkey="5V20OwnerB1",
+            coldkey="5V20ColdB",
+            created_at=_NOW - timedelta(hours=7),
+            season_scores=((season_expired, 0.55), (season_curr, 0.58)),
+        )
+        curr_contender = await self._seed_dueling_agent(
+            session,
+            bench_version=dueling_bench,
+            name="curr-contender-1of3",
+            hotkey="5V20OwnerB2",
+            coldkey="5V20ColdB",
+            created_at=_NOW - timedelta(hours=2),
+            season_scores=((season_curr, 0.68),),
+        )
+
+        continuation, provisional = await get_score_priority_floors(
+            session, bench_version=dueling_bench
+        )
+        assert continuation == pytest.approx(0.60)
+        assert provisional == pytest.approx(0.52)
+        season_scope = await queue_score_season_scope(
+            session, bench_version=dueling_bench
+        )
+        assert season_scope is not None
+
+        linkage_a = await resolve_owner_linkage(session, agent_id=fresh_sibling)
         assert (
             await selected_owner_agent_id(
                 session,
@@ -1045,10 +1204,9 @@ class TestBelowFloorOwnerUnpinning:
                 score_continuation_floor=continuation,
                 score_season_scope=season_scope,
             )
-            == fresh_contender
+            is None
         )
-
-        linkage_b = await resolve_owner_linkage(session, agent_id=owner_b_newer)
+        linkage_b = await resolve_owner_linkage(session, agent_id=curr_contender)
         assert (
             await selected_owner_agent_id(
                 session,
@@ -1061,57 +1219,272 @@ class TestBelowFloorOwnerUnpinning:
                 score_continuation_floor=continuation,
                 score_season_scope=season_scope,
             )
-            == recovered_one
+            == curr_contender
         )
 
         preview_a = await preview_queue_order(
             session,
             bench_version=dueling_bench,
             now=_NOW,
-            agent_ids=[stale_high_below, fresh_contender],
+            agent_ids=[expired_below, fresh_sibling],
             score_continuation_floor=continuation,
             provisional_contender_floor=provisional,
             rollout=None,
         )
-        assert preview_a[fresh_contender].gate is None
-        assert preview_a[stale_high_below].gate == "owner_serialized"
+        assert preview_a[fresh_sibling].gate is None
+        assert preview_a[fresh_sibling].rank == 1
+        assert preview_a[expired_below].gate is None
+        assert preview_a[expired_below].rank == 2
 
         preview_b = await preview_queue_order(
             session,
             bench_version=dueling_bench,
             now=_NOW,
-            agent_ids=[recovered_one, owner_b_newer],
+            agent_ids=[mixed_below, curr_contender],
             score_continuation_floor=continuation,
             provisional_contender_floor=provisional,
             rollout=None,
         )
-        assert preview_b[recovered_one].gate is None
-        assert preview_b[owner_b_newer].gate == "owner_serialized"
+        assert preview_b[curr_contender].gate is None
+        assert preview_b[curr_contender].rank == 1
+        assert preview_b[mixed_below].gate == "owner_serialized"
 
-        # Allocator agrees for both owners under strict serialization.
         await session.rollback()
         async with session.begin():
             ticket_a = await issue_ticket(
                 session,
-                validator_hotkey="5DuelFreshValA",
+                validator_hotkey="5V20FreshValA",
                 now=_NOW,
                 ttl=_TTL,
                 bench_version=dueling_bench,
                 artifact_mode=preview_artifact_mode(dueling_bench),
-                only_agent_ids=(stale_high_below, fresh_contender),
+                only_agent_ids=(expired_below, fresh_sibling),
                 owner_concurrent_submission_limit=1,
             )
             ticket_b = await issue_ticket(
                 session,
-                validator_hotkey="5DuelFreshValB",
+                validator_hotkey="5V20FreshValB",
                 now=_NOW,
                 ttl=_TTL,
                 bench_version=dueling_bench,
                 artifact_mode=preview_artifact_mode(dueling_bench),
-                only_agent_ids=(recovered_one, owner_b_newer),
+                only_agent_ids=(mixed_below, curr_contender),
                 owner_concurrent_submission_limit=1,
             )
-        assert ticket_a is not None
-        assert ticket_a.agent_id == fresh_contender
-        assert ticket_b is not None
-        assert ticket_b.agent_id == recovered_one
+        assert ticket_a is not None and ticket_a.agent_id == fresh_sibling
+        assert ticket_b is not None and ticket_b.agent_id == curr_contender
+
+    @pytest.mark.integration
+    async def test_expired_above_floor_overflows_and_first_score_is_season_scoped(
+        self, session: AsyncSession
+    ) -> None:
+        """Expired-season 2-of-3 rows above floor do not inflate contenders or jump
+        ahead of fresh work; ``owner_first_score`` remains season-scoped."""
+        dueling_bench = 20
+        season_expired, _season_prev, season_curr = await self._seed_dueling_seasons(
+            session, bench_version=dueling_bench
+        )
+        await _seed_finalized_floors(
+            session,
+            composites=self._FLOOR_COMPOSITES,
+            bench_version=dueling_bench,
+            dueling_season_id=season_curr,
+        )
+
+        # Expired 2-of-3 with high scores (0.90, 0.92): must NOT enter the
+        # season-scoped contender lane and must land in overflow_two_score_lane = 1
+        # behind a newer untouched 0-of-3 row.
+        expired_high = await self._seed_dueling_agent(
+            session,
+            bench_version=dueling_bench,
+            name="expired-high-2of3",
+            hotkey="5V20ExpHighHot",
+            coldkey="5V20ExpHighCold",
+            created_at=_NOW - timedelta(hours=8),
+            season_scores=((season_expired, 0.90), (season_expired, 0.92)),
+        )
+        fresh_untouched = await self._seed_dueling_agent(
+            session,
+            bench_version=dueling_bench,
+            name="fresh-untouched",
+            hotkey="5V20FreshHot",
+            coldkey="5V20FreshCold",
+            created_at=_NOW - timedelta(hours=1),
+            season_scores=(),
+        )
+        curr_contender = await self._seed_dueling_agent(
+            session,
+            bench_version=dueling_bench,
+            name="curr-contender",
+            hotkey="5V20ContenderHot",
+            coldkey="5V20ContenderCold",
+            created_at=_NOW - timedelta(hours=2),
+            season_scores=((season_curr, 0.65),),
+        )
+
+        # Owner D: 1 expired low score (0.40 < provisional floor 0.52) plus
+        # 1 current viable score (0.62 >= continuation floor 0.60). Season-scoped
+        # owner_first_score sees 0.62 >= 0.52 and max(0.40, 0.62) >= 0.60, so
+        # the row keeps its pin.
+        recovered = await self._seed_dueling_agent(
+            session,
+            bench_version=dueling_bench,
+            name="recovered-mixed-2of3",
+            hotkey="5V20OwnerD1",
+            coldkey="5V20ColdD",
+            created_at=_NOW - timedelta(hours=5),
+            season_scores=((season_expired, 0.40), (season_curr, 0.62)),
+        )
+        owner_d_newer = await self._seed_dueling_agent(
+            session,
+            bench_version=dueling_bench,
+            name="owner-d-newer",
+            hotkey="5V20OwnerD2",
+            coldkey="5V20ColdD",
+            created_at=_NOW - timedelta(hours=1),
+            season_scores=(),
+        )
+
+        # Owner E: a 1-of-3 row whose only score (0.70) is in an expired season
+        # has NULL season-scoped owner_first_score, so it must NOT pin the owner
+        # when provisional_contender_floor is active.
+        expired_one = await self._seed_dueling_agent(
+            session,
+            bench_version=dueling_bench,
+            name="expired-one-1of3",
+            hotkey="5V20OwnerE1",
+            coldkey="5V20ColdE",
+            created_at=_NOW - timedelta(hours=5),
+            season_scores=((season_expired, 0.70),),
+        )
+        owner_e_newer = await self._seed_dueling_agent(
+            session,
+            bench_version=dueling_bench,
+            name="owner-e-newer",
+            hotkey="5V20OwnerE2",
+            coldkey="5V20ColdE",
+            created_at=_NOW - timedelta(hours=1),
+            season_scores=((season_curr, 0.66),),
+        )
+
+        continuation, provisional = await get_score_priority_floors(
+            session, bench_version=dueling_bench
+        )
+        assert continuation == pytest.approx(0.60)
+        assert provisional == pytest.approx(0.52)
+        season_scope = await queue_score_season_scope(
+            session, bench_version=dueling_bench
+        )
+        assert season_scope is not None
+
+        preview_rank = await preview_queue_order(
+            session,
+            bench_version=dueling_bench,
+            now=_NOW,
+            agent_ids=[expired_high, fresh_untouched, curr_contender],
+            score_continuation_floor=continuation,
+            provisional_contender_floor=provisional,
+            rollout=None,
+        )
+        assert preview_rank[curr_contender].rank == 1
+        assert preview_rank[fresh_untouched].rank == 2
+        assert preview_rank[expired_high].rank == 3
+
+        linkage_d = await resolve_owner_linkage(session, agent_id=owner_d_newer)
+        assert (
+            await selected_owner_agent_id(
+                session,
+                linkage=linkage_d,
+                bench_version=dueling_bench,
+                now=_NOW,
+                provisional_contender_floor=provisional,
+                rollout=None,
+                capable_validator_hotkeys=(),
+                score_continuation_floor=continuation,
+                score_season_scope=season_scope,
+            )
+            == recovered
+        )
+        linkage_e = await resolve_owner_linkage(session, agent_id=owner_e_newer)
+        assert (
+            await selected_owner_agent_id(
+                session,
+                linkage=linkage_e,
+                bench_version=dueling_bench,
+                now=_NOW,
+                provisional_contender_floor=provisional,
+                rollout=None,
+                capable_validator_hotkeys=(),
+                score_continuation_floor=continuation,
+                score_season_scope=season_scope,
+            )
+            == owner_e_newer
+        )
+        preview_d = await preview_queue_order(
+            session,
+            bench_version=dueling_bench,
+            now=_NOW,
+            agent_ids=[recovered, owner_d_newer],
+            score_continuation_floor=continuation,
+            provisional_contender_floor=provisional,
+            rollout=None,
+        )
+        assert preview_d[recovered].gate is None
+        assert preview_d[owner_d_newer].gate == "owner_serialized"
+        preview_e = await preview_queue_order(
+            session,
+            bench_version=dueling_bench,
+            now=_NOW,
+            agent_ids=[expired_one, owner_e_newer],
+            score_continuation_floor=continuation,
+            provisional_contender_floor=provisional,
+            rollout=None,
+        )
+        assert preview_e[owner_e_newer].gate is None
+        assert preview_e[expired_one].gate == "owner_serialized"
+
+        await session.rollback()
+        async with session.begin():
+            rank_leases = [
+                await issue_ticket(
+                    session,
+                    validator_hotkey=f"5V20RankVal{i}",
+                    now=_NOW,
+                    ttl=_TTL,
+                    bench_version=dueling_bench,
+                    artifact_mode=preview_artifact_mode(dueling_bench),
+                    only_agent_ids=(expired_high, fresh_untouched, curr_contender),
+                    owner_concurrent_submission_limit=1,
+                )
+                for i in range(6)
+            ]
+            ticket_d = await issue_ticket(
+                session,
+                validator_hotkey="5V20RankValD",
+                now=_NOW,
+                ttl=_TTL,
+                bench_version=dueling_bench,
+                artifact_mode=preview_artifact_mode(dueling_bench),
+                only_agent_ids=(recovered, owner_d_newer),
+                owner_concurrent_submission_limit=1,
+            )
+            ticket_e = await issue_ticket(
+                session,
+                validator_hotkey="5V20RankValE",
+                now=_NOW,
+                ttl=_TTL,
+                bench_version=dueling_bench,
+                artifact_mode=preview_artifact_mode(dueling_bench),
+                only_agent_ids=(expired_one, owner_e_newer),
+                owner_concurrent_submission_limit=1,
+            )
+        assert [t.agent_id if t is not None else None for t in rank_leases] == [
+            curr_contender,
+            curr_contender,
+            fresh_untouched,
+            fresh_untouched,
+            fresh_untouched,
+            expired_high,
+        ]
+        assert ticket_d is not None and ticket_d.agent_id == recovered
+        assert ticket_e is not None and ticket_e.agent_id == owner_e_newer
