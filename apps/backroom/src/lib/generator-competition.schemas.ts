@@ -109,6 +109,10 @@ export const generatorCompetitionSettingsSchema = z.object({
   // A competitionFees generator fee_required override decides instead when
   // set. Ships off.
   upload_fee_required: z.boolean(),
+  // Close new miner uploads (no fee is charged) and nothing else: seasons,
+  // slices, qualification, rounds and the ledger keep running. Required on a
+  // write, so an omitted field can never reopen uploads.
+  uploads_paused: z.boolean(),
   // Dueling bench (v16+): open seasons that pin up to five eligible
   // generators into every bench v16+ agent run. Ships off; seasons open only
   // while a v16+ contract is active or rolling out (shadow seasons) and the
@@ -209,6 +213,8 @@ export const MIN_DUELING_SEASON_EPOCHS = 2
 // (setGeneratorSettings checks the stored revision).
 const generatorSettingsReadSchema = generatorCompetitionSettingsSchema.extend({
   upload_fee_required: z.boolean().default(false),
+  // A Platform or revision that predates the pause reads as open.
+  uploads_paused: z.boolean().default(false),
   // A revision written before the field reads as the shipped 3, as Platform
   // reads it.
   min_round_validators: z.number().int().min(1).max(32).default(3),
@@ -251,6 +257,7 @@ export const setGeneratorSettingsInputSchema = z
     reason: auditReasonSchema(8),
     confirmation: z.string(),
     overrideScorerCapability: z.boolean().default(false),
+    overrideDuelingStop: z.boolean().default(false),
   })
   .superRefine((input, context) => {
     const expected = generatorSettingsConfirmation(input.settings.mode)

@@ -16318,6 +16318,11 @@ export interface components {
             /** Expected Revision */
             expected_revision: number;
             /**
+             * Override Dueling Stop
+             * @default false
+             */
+            override_dueling_stop: boolean;
+            /**
              * Override Scorer Capability
              * @default false
              */
@@ -26712,6 +26717,8 @@ export interface components {
         CompetitionSubmissionTerms: {
             /** Accepting */
             accepting: boolean;
+            /** Closed Reason */
+            closed_reason?: string | null;
             /**
              * Competition
              * @enum {string}
@@ -32237,6 +32244,11 @@ export interface components {
              * @default false
              */
             upload_fee_required: boolean;
+            /**
+             * Uploads Paused
+             * @default false
+             */
+            uploads_paused: boolean;
             /**
              * Validator Rounds Enabled
              * @default false

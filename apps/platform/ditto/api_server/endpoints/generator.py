@@ -279,10 +279,10 @@ async def upload_terms(
     """What an upload needs now; read it before paying any fee."""
     response.headers["Cache-Control"] = "no-store"
     settings = (await load_settings(session)).settings
-    accepting = settings.mode != "off"
+    accepting = settings.accepts_uploads
     blockers: list[str] = []
-    if not accepting:
-        blockers.append("the generator competition is not accepting submissions")
+    if settings.uploads_closed_reason is not None:
+        blockers.append(settings.uploads_closed_reason)
     payment_required = False
     amount_rao: int | None = None
     send_address: str | None = None
@@ -401,17 +401,23 @@ async def upload_submission(
     active generator."""
     resolved = await load_settings(session)
     settings = resolved.settings
-    if settings.mode == "off":
-        raise HTTPException(
-            status_code=403,
-            detail="the generator competition is not accepting submissions",
-        )
+    closed = settings.uploads_closed_reason
+    if closed is not None and (settings.mode == "off" or not payload.has_payment):
+        raise HTTPException(status_code=403, detail=closed)
     if not _verify_signature(payload):
         raise HTTPException(
             status_code=400, detail="signature did not verify against the hotkey"
         )
     if await is_hotkey_banned(session, hotkey=payload.hotkey):
         raise HTTPException(status_code=403, detail="hotkey is banned from submitting")
+    if closed is not None:
+        # An exact retry of an upload accepted before the pause still gets its
+        # submission back. Anything else is a new upload, and its proof is
+        # not spent.
+        accepted = await _replayed_or_retry(session, payload)
+        if accepted is not None:
+            return accepted
+        raise HTTPException(status_code=403, detail=closed)
     fee, fee_address = await _generator_fee(
         session, request, upload_fee_required=settings.upload_fee_required
     )

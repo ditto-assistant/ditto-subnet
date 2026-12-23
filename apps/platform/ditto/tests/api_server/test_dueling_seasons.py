@@ -502,6 +502,89 @@ class TestDuelingSeasons:
         assert (again.season_index, again.status) == (11, "committed")
         assert again.id != first.id and again.commitment != first.commitment
 
+    async def test_pausing_uploads_keeps_seasons_and_mode_off_is_refused(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """2026-12-23: ``mode=off``, set to close uploads, stopped dueling
+        seasons and with them every bench v16+ lease. The upload pause does
+        not, and ``mode=off`` now needs an explicit override."""
+        _install(app, session_maker)
+        lane: dict[str, Any] = {
+            "epochs_per_round": _EPOCHS,
+            "dueling_enabled": True,
+            "mode": "enforce",
+        }
+        await _open_lane(client, **lane)
+        _active(monkeypatch, 16)
+
+        async def _write(**overrides: Any) -> httpx.Response:
+            board = (await client.get(_SETTINGS_URL, headers=_ADMIN)).json()
+            flags = {
+                key: overrides.pop(key)
+                for key in ("override_dueling_stop",)
+                if key in overrides
+            }
+            settings = _settings(**{**lane, **overrides})
+            return await client.post(
+                _SETTINGS_URL,
+                headers=_ADMIN,
+                json={
+                    "expected_revision": board["effective"]["revision"],
+                    "settings": settings,
+                    "reason": "close generator uploads",
+                    "actor": "backroom:test",
+                    "confirmation": generator_settings_confirmation(settings["mode"]),
+                    **flags,
+                },
+            )
+
+        stops: tuple[dict[str, Any], ...] = (
+            {"mode": "off"},
+            {"dueling_enabled": False},
+            # A canary's shadow seasons do not stand in for the live bench.
+            {"mode": "off", "dueling_shadow_bench_version": 16},
+        )
+        for stop in stops:
+            refused = await _write(**stop)
+            assert refused.status_code == 409, refused.text
+            assert "uploads_paused" in refused.text
+            assert "bench v16" in refused.text
+
+        paused = await _write(uploads_paused=True)
+        assert paused.status_code == 200, paused.text
+        async with session_maker() as session:
+            target = await dueling_mod.dueling_target(
+                session, (await load_settings(session)).settings
+            )
+        assert (target.bench_version, target.blocked) == (16, None)
+        await _tick(session_maker, _ROUND * _EPOCHS + 1)
+        [season] = await _seasons(session_maker)
+        assert (season.season_index, season.status) == (11, "committed")
+
+        forced = await _write(mode="off", override_dueling_stop=True)
+        assert forced.status_code == 200, forced.text
+        # Already stopped: a further write changes nothing and needs no override.
+        again = await _write(mode="off", window_days=8)
+        assert again.status_code == 200, again.text
+
+    async def test_mode_off_needs_no_override_below_the_dueling_bench(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _install(app, session_maker)
+        await _open_lane(client, epochs_per_round=_EPOCHS, dueling_enabled=True)
+        _active(monkeypatch, 15)
+        await _open_lane(
+            client, epochs_per_round=_EPOCHS, dueling_enabled=True, mode="off"
+        )
+
     async def test_scorer_fault_releases_a_slice_lease(
         self,
         app: FastAPI,

@@ -146,7 +146,11 @@ class GeneratorCompetitionSettings(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
 
     mode: GeneratorMode = "off"
-    """``off`` refuses uploads, leases nothing, and opens no rounds; ``shadow``
+    """``off`` refuses uploads, leases nothing, opens no rounds, and stops
+    dueling seasons and their slices. Every bench v16+ agent run needs a
+    slice, so while such a bench is active ``off`` also stops agent scoring; a
+    write that would do that is refused without ``override_dueling_stop``. To
+    close uploads only, set ``uploads_paused``. ``shadow``
     runs the lane with every ledger entry ``weight_eligible=False``;
     ``enforce`` runs it identically but marks qualified miner generators
     ``weight_eligible``. Validators pay those entries only from a governed
@@ -223,6 +227,13 @@ class GeneratorCompetitionSettings(BaseModel):
     ``competition_fees.generator.fee_required`` override, when set, decides
     instead of this switch. Off by default, and a revision written before
     this field existed reads as off."""
+
+    uploads_paused: bool = False
+    """Refuse new miner uploads and charge no fee, and nothing else: seasons,
+    slices, qualification, rounds, pre-screens and the ledger keep running on
+    the generators already uploaded, and the public default generator can
+    still be registered. A revision written before this field existed reads
+    as False."""
 
     dueling_enabled: bool = False
     """Open dueling seasons (bench v16+, ``dueling-bench.md``): freeze up to
@@ -431,6 +442,23 @@ class GeneratorCompetitionSettings(BaseModel):
                 )
         return self
 
+    @property
+    def accepts_uploads(self) -> bool:
+        """Miners may upload: the lane is on and uploads are not paused."""
+        return self.mode != "off" and not self.uploads_paused
+
+    @property
+    def uploads_closed_reason(self) -> str | None:
+        """What a miner is told while uploads are closed, or None when open."""
+        if self.mode == "off":
+            return "the generator competition is not accepting submissions"
+        if self.uploads_paused:
+            return (
+                "new generator uploads are paused; do not send a fee. "
+                "Generators already uploaded keep running"
+            )
+        return None
+
     def dueling_season_refusal(self) -> str | None:
         """Why this policy cannot run dueling seasons, or None.
 
@@ -556,6 +584,10 @@ class AdminGeneratorSettingsRequest(BaseModel):
     override_scorer_capability: bool = False
     """Apply a ``cases_per_seed`` the live generator scorer refuses (for
     example ahead of a scorer redeploy). Refused without it."""
+    override_dueling_stop: bool = False
+    """Apply a policy that stops the dueling slices a live bench v16+ contract
+    needs (``mode=off`` or ``dueling_enabled=false``), which stops agent
+    scoring. Refused without it."""
 
     @model_validator(mode="after")
     def _require_complete_policy(self) -> AdminGeneratorSettingsRequest:

@@ -2184,7 +2184,10 @@ describe('per-competition submission fees and terms', () => {
     }
     const fetchMock = vi.fn().mockResolvedValueOnce(Response.json(terms))
     vi.stubGlobal('fetch', fetchMock)
-    await expect(fetchCompetitionSubmissionTerms()).resolves.toEqual({ ...terms, note: null })
+    await expect(fetchCompetitionSubmissionTerms()).resolves.toEqual({
+      competitions: terms.competitions.map((row) => ({ ...row, closed_reason: null })),
+      note: null,
+    })
     expect(String(fetchMock.mock.calls[0][0])).toContain('/api/v1/public/submission-terms')
 
     vi.stubGlobal(

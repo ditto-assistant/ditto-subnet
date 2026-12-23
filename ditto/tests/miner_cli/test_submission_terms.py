@@ -124,3 +124,11 @@ def test_a_malformed_cost_basis_is_skipped_not_fatal(median: object) -> None:
         }
     )
     assert not any("Cost basis" in line for line in lines)
+
+
+def test_closed_lane_says_why() -> None:
+    closed = {**_GENERATOR_TERMS, "accepting": False}
+    # An older Platform sends no reason.
+    assert "  Status:   not accepting submissions" in format_submission_terms(closed)
+    lines = format_submission_terms({**closed, "closed_reason": "uploads are paused"})
+    assert "  Status:   not accepting submissions (uploads are paused)" in lines

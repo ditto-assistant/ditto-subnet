@@ -343,8 +343,8 @@ opens, once it is scored or void.
   - `get_generator_competition_settings` returns the policy, including the
     round knobs (`epochs_per_round`, columns, reference agents, privacy
     window, on-chain commitment and `validator_rounds_enabled`) and
-    `upload_fee_required`. A Platform that predates the fee field reads as
-    `false`.
+    `upload_fee_required` and `uploads_paused`. A Platform that predates
+    either field reads it as `false`.
   - `list_generator_submissions` and `get_generator_submission` return
     identity, status, qualification and latest round score, never source.
   - `list_generator_source_files`, `search_generator_source` and
@@ -461,6 +461,12 @@ opens, once it is scored or void.
     `effective_competition_fees`), which inherits the default `feeAmountRao`
     until `set_submission_cooldown` `competitionFees` gives generator its own
     price; one payment funds one upload across both lanes. It ships `false`.
+    To close uploads, set `uploads_paused=true` and leave `mode` alone: new
+    uploads are refused with no fee, and seasons, slices, qualification,
+    rounds and pay keep running. `mode=off` also stops dueling seasons, and
+    every bench v16+ agent run needs a dueling slice, so it stops agent
+    scoring. Platform refuses `mode=off` or `dueling_enabled=false` while such
+    a bench is active or rolling out unless `overrideDuelingStop` is set.
   - `register_default_generator` (`REGISTER DEFAULT GENERATOR`) registers the
     public generator that fills empty counted columns.
   - `tick_generator_rounds` runs one idempotent round-driver tick now.
