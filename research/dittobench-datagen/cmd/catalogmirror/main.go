@@ -1,11 +1,10 @@
 // Command catalogmirror regenerates every hand-maintained mirror of the
-// DittoBench tool catalog from catalog.CatalogForVersion, so the starter kit,
-// the screener's behavioral oracle, and the OpenClaw wire adapter never drift
+// DittoBench tool catalog from catalog.CatalogForVersion, so the starter kit
+// and the screener's behavioral oracle never drift
 // from the surface a scored run advertises (issue #1580 acceptance).
 //
 //	go run ./cmd/catalogmirror -bench-version 13 -format rust     # miners/dittobench-starter-kit/src/catalog.rs
 //	go run ./cmd/catalogmirror -bench-version 13 -format python   # workers/screener/ditto_screener/policy.py _ORACLE_TOOL_NAMES
-//	go run ./cmd/catalogmirror -bench-version 13 -format openclaw # services/dittobench-api/integrations/openclaw/plugin/*.json TOOL_NAMES
 //
 // The mirrors carry the seed-free PRODUCTION surface: per-seed decoys are
 // advertised only on the scored wire (catalog.CatalogForSeed) and served by the
@@ -28,7 +27,7 @@ import (
 
 func main() {
 	version := flag.Int("bench-version", protocol.BenchVersionV13, "benchmark contract version to mirror")
-	format := flag.String("format", "rust", "rust | python | openclaw | names")
+	format := flag.String("format", "rust", "rust | python | names")
 	flag.Parse()
 	if !protocol.SupportedBenchVersion(*version) {
 		fmt.Fprintf(os.Stderr, "catalogmirror: unsupported bench_version %d\n", *version)
@@ -42,8 +41,6 @@ func main() {
 		out, err = renderRust(*version, tools)
 	case "python":
 		out = renderPython(*version, tools)
-	case "openclaw":
-		out = renderOpenClaw(tools)
 	case "names":
 		out = strings.Join(catalog.ProductionToolNames(*version), "\n") + "\n"
 	default:
@@ -382,29 +379,5 @@ _ORACLE_TOOL_NAMES: tuple[str, ...] = (
 		fmt.Fprintf(&b, "    %q,\n", tool.Name)
 	}
 	b.WriteString(")\n")
-	return b.String()
-}
-
-// renderOpenClaw emits the plugin manifest's contracts.tools array (also the
-// TOOL_NAMES constant in index.js), four names per line.
-func renderOpenClaw(tools []protocol.ToolDefinition) string {
-	var b strings.Builder
-	b.WriteString("[\n")
-	for i := 0; i < len(tools); i += 4 {
-		end := i + 4
-		if end > len(tools) {
-			end = len(tools)
-		}
-		parts := make([]string, 0, 4)
-		for _, tool := range tools[i:end] {
-			parts = append(parts, fmt.Sprintf("%q", tool.Name))
-		}
-		b.WriteString("      " + strings.Join(parts, ", "))
-		if end < len(tools) {
-			b.WriteString(",")
-		}
-		b.WriteString("\n")
-	}
-	b.WriteString("    ]\n")
 	return b.String()
 }

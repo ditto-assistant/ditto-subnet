@@ -604,7 +604,8 @@ async def claimed_fingerprints(
     fingerprints: Sequence[str],
     exclude_round_index: int | None = None,
 ) -> list[str]:
-    """Fingerprints an earlier scored round (or legacy scored run) holds."""
+    """Fingerprints an earlier scored round, single pass or legacy scored run
+    holds."""
     if not fingerprints:
         return []
     wanted = list(fingerprints)
@@ -642,8 +643,30 @@ async def claimed_fingerprints(
         rounds = rounds.where(
             GeneratorRoundCaseVerdict.round_index != exclude_round_index
         )
-    rows = await session.scalars(legacy.union(rounds))
-    return sorted(set(rows))
+    rows = set(await session.scalars(legacy.union(rounds)))
+    rows.update(await session.scalars(_SINGLE_PASS_CLAIMS, {"wanted": wanted}))
+    return sorted(rows)
+
+
+# A single-pass batch keeps its verdicts on its own row, not in a verdict table.
+_SINGLE_PASS_CLAIMS = text(
+    """
+    SELECT DISTINCT kase->>'fingerprint'
+    FROM generator_prescreens batch
+    CROSS JOIN LATERAL jsonb_array_elements(batch.score->'columns') scored
+    JOIN LATERAL jsonb_array_elements(batch.columns) held
+      ON held->>'column_id' = scored->>'column_id'
+    JOIN generator_submissions sub
+      ON sub.submission_id = (held->>'submission_id')::uuid
+      AND sub.status <> 'rejected'
+    CROSS JOIN LATERAL jsonb_array_elements(scored->'pack'->'cases') kase
+    WHERE batch.kind = 'single_pass' AND batch.status = 'scored'
+      AND jsonb_typeof(batch.score) = 'object'
+      AND scored->'pack'->>'status' = 'scored'
+      AND kase->>'status' NOT IN ('duplicate', 'insufficient_panel')
+      AND kase->>'fingerprint' = ANY(:wanted)
+    """
+)
 
 
 # --- listings --------------------------------------------------------------

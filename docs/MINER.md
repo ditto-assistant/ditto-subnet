@@ -522,8 +522,7 @@ frequent harder versions, is the main defence against overfitting.
   ([dueling-bench.md](../research/dittobench-datagen/docs/dueling-bench.md)
   section 9). `GET /api/v1/public/bench/config` says which version scores. Rehearse it with
   `uv run ditto practice --bench-version 16`, which builds a local slice from
-  the public default generator only; live miner columns stay private until
-  their source is released.
+  the public default generator only; live miner columns stay private.
 - **On the dueling bench, a score counts for two seasons.** Scores count in
   the season they were taken in and the next one (roughly 9.6 hours in all),
   then expire, because scores from different generator sets are not

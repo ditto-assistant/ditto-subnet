@@ -3001,6 +3001,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/generator-competition/single-pass": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Single Pass Status
+         * @description The lane's switches, blockers, queue in scoring order, and batches.
+         */
+        get: operations["admin_single_pass_status_api_v1_admin_generator_competition_single_pass_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/single-pass/{batch_index}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Single Pass Detail
+         * @description One batch: scores, the families each generator emitted, and its runs.
+         */
+        get: operations["admin_single_pass_detail_api_v1_admin_generator_competition_single_pass__batch_index__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/generator-competition/submissions": {
         parameters: {
             query?: never;
@@ -10277,11 +10317,13 @@ export interface paths {
         };
         /**
          * Public Generator Sources
-         * @description Every paid or pinned generator with a public release clock.
+         * @description Every paid or pinned generator with a public release status.
          *
-         *     A generator's source goes public after the embargo when it was paid or
-         *     pinned; one that was neither never appears. Each row says why
-         *     (``release_reason``), which clock set ``release_at`` and both clocks.
+         *     While the source release policy is public, a paid or pinned generator's
+         *     source goes public after the embargo, and each row says why
+         *     (``release_reason``), which clock set ``release_at`` and both clocks. Under
+         *     ``disclosure = never`` nothing is served: each row reads ``withheld`` with
+         *     no clocks. A generator that was neither paid nor pinned never appears.
          *     Unreleased rows come first, soonest ``release_at`` first; released rows
          *     follow, newest release first. Filter by ``miner_hotkey``.
          */
@@ -16403,6 +16445,59 @@ export interface components {
             effective: components["schemas"]["EffectiveGeneratorSettings"];
             /** History */
             history: components["schemas"]["GeneratorSettingsRevision"][];
+        };
+        /**
+         * AdminGeneratorSinglePassDetail
+         * @description The evidence behind one batch's scores.
+         */
+        AdminGeneratorSinglePassDetail: {
+            /** Attempts */
+            attempts: components["schemas"]["GeneratorRoundAttemptView"][];
+            batch: components["schemas"]["GeneratorPrescreenView"];
+            /** Columns */
+            columns: components["schemas"]["GeneratorSinglePassColumn"][];
+            /** Panel Cost Usd */
+            panel_cost_usd: number;
+            /** Results */
+            results: components["schemas"]["GeneratorRoundResultView"][];
+            /** Score Params */
+            score_params: {
+                [key: string]: number;
+            };
+            /** Seed */
+            seed: string | null;
+        };
+        /**
+         * AdminGeneratorSinglePassStatus
+         * @description The single-pass scorer: its switches, queue and batches
+         *     (``ditto.api_server.generator_single_pass``).
+         */
+        AdminGeneratorSinglePassStatus: {
+            /** Batches */
+            batches: components["schemas"]["GeneratorPrescreenView"][];
+            /** Blockers */
+            blockers: string[];
+            /** Cases Per Generator */
+            cases_per_generator: number;
+            /** Failed In Shadow */
+            failed_in_shadow?: string[];
+            /** Generators Per Batch */
+            generators_per_batch: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /** Panel Size */
+            panel_size: number;
+            /** Recorded */
+            recorded: number;
+            /** Single Pass Generator Gate */
+            single_pass_generator_gate: boolean;
+            /** Unapplied */
+            unapplied: number;
+            /** Waiting */
+            waiting: components["schemas"]["GeneratorSinglePassWaiting"][];
         };
         /**
          * AdminGeneratorSourceExcerpt
@@ -32271,6 +32366,22 @@ export interface components {
              */
             seeds_per_run: number;
             /**
+             * Single Pass Columns
+             * @default 3
+             */
+            single_pass_columns: number;
+            /**
+             * Single Pass Max Attempts
+             * @default 3
+             */
+            single_pass_max_attempts: number;
+            /**
+             * Single Pass Mode
+             * @default off
+             * @enum {string}
+             */
+            single_pass_mode: "off" | "shadow" | "enforce";
+            /**
              * Skip Unchanged Rounds
              * @default true
              */
@@ -32890,6 +33001,12 @@ export interface components {
              * Format: date-time
              */
             expires_at: string;
+            /**
+             * Kind
+             * @default prescreen
+             * @enum {string}
+             */
+            kind: "prescreen" | "single_pass";
             /**
              * Lease Attempts
              * @default 0
@@ -33583,6 +33700,11 @@ export interface components {
              * @default false
              */
             reference: boolean;
+            /**
+             * Replacement
+             * @default false
+             */
+            replacement: boolean;
         };
         /**
          * GeneratorRoundPoint
@@ -34085,6 +34207,87 @@ export interface components {
              * @default true
              */
             settings_valid: boolean;
+        };
+        /** GeneratorSinglePassColumn */
+        GeneratorSinglePassColumn: {
+            /** Column Id */
+            column_id: string;
+            /** Families */
+            families: components["schemas"]["GeneratorSinglePassFamily"][];
+            /** Frontier Ceiling */
+            frontier_ceiling: number | null;
+            /** Generated */
+            generated: boolean | null;
+            /** Generation Error */
+            generation_error: string | null;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Round Score */
+            round_score: number | null;
+            /** Score */
+            score: number | null;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Status */
+            status: string | null;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+        };
+        /**
+         * GeneratorSinglePassFamily
+         * @description One case family a generator emitted on its pass seed.
+         *
+         *     ``family`` is the generator's own ``question_type`` label. Its presence
+         *     proves the code behind it ran; its wording is the miner's claim.
+         */
+        GeneratorSinglePassFamily: {
+            /** Cases */
+            cases: number;
+            /** Credit */
+            credit: number;
+            /** Discriminating */
+            discriminating: number;
+            /** Duplicate */
+            duplicate: number;
+            /** Family */
+            family: string;
+            /** Insufficient Panel */
+            insufficient_panel: number;
+            /** Trivial */
+            trivial: number;
+            /** Unsolved */
+            unsolved: number;
+        };
+        /**
+         * GeneratorSinglePassWaiting
+         * @description One generator waiting for its single pass, in scoring order.
+         */
+        GeneratorSinglePassWaiting: {
+            /** Attempts */
+            attempts: number;
+            /** Exhausted */
+            exhausted: boolean;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Owner Key */
+            owner_key: string;
+            /** Paid */
+            paid: boolean;
+            /** Retry At */
+            retry_at: string | null;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Submitted At
+             * Format: date-time
+             */
+            submitted_at: string;
         };
         /** GeneratorSourceReleaseView */
         GeneratorSourceReleaseView: {
@@ -47516,10 +47719,15 @@ export interface components {
             submission_id: string;
             /** Tree Sha256 */
             tree_sha256: string;
+            /**
+             * Withheld
+             * @default false
+             */
+            withheld: boolean;
         };
         /**
          * PublicGeneratorSourceList
-         * @description Every paid or pinned generator with a public release clock, soonest
+         * @description Every paid or pinned generator with a public release status, soonest
          *     release first (released ones last, newest release first).
          */
         PublicGeneratorSourceList: {
@@ -56101,7 +56309,7 @@ export interface components {
             exact_sha_public_handoff_count: number;
             /**
              * Limitations
-             * @default Public fetch auditing is fail-open. Missing rows do not prove no public handoff. Eligibility uses the policy at the reference time and current source status; an earlier shorter release window may be omitted. Derived eligibility is not historical availability proof: emission confirmation may arrive late with an earlier payout-block time. Private operator, miner, screener and validator reads are not publication.
+             * @default Public fetch auditing is fail-open. Missing rows do not prove no public handoff. policy_revision, disclosure and embargo_hours are the policy at the reference time. derived_eligibility_at is when the source first became downloadable under any policy revision, so an earlier release stands after a longer embargo or disclosure = never. It is never before the winner-emission proof was recorded, uses the current source status, and can lie after the reference time. Private operator, miner, screener and validator reads are not publication.
              */
             limitations: string;
             /** Policy Revision */
@@ -68608,6 +68816,73 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GeneratorSettingsRevision"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_single_pass_status_api_v1_admin_generator_competition_single_pass_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorSinglePassStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_single_pass_detail_api_v1_admin_generator_competition_single_pass__batch_index__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                batch_index: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorSinglePassDetail"];
                 };
             };
             /** @description Validation Error */

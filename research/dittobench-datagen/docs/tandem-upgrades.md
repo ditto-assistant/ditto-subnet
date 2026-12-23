@@ -334,8 +334,8 @@ the subnet writes itself ship whenever they are ready. The agent starter-kit REA
 (`starter-kit-provenance-v<N>.json`), so this note lands there with the next
 kit release rather than as a standalone edit.
 
-Generator source is released when the generator was paid or pinned, after the
-embargo ([dueling-bench.md](dueling-bench.md), "Delayed reproducibility
+Under a public policy, generator source is released when the generator was paid
+or pinned, after the embargo ([dueling-bench.md](dueling-bench.md), "Delayed reproducibility
 (decided)"; [generator-competition.md](generator-competition.md) "Privacy").
 Only an improvement derived from a released generator's source may ship in the
 generator starter kit; one that was neither paid nor pinned stays private.

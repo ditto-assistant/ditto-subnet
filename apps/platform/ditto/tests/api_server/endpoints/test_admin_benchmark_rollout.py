@@ -688,19 +688,15 @@ async def test_v16_start_blocker_clears_once_dueling_is_enabled(
     ]
 
 
-async def test_v16_start_is_blocked_while_source_disclosure_is_never(
+async def test_v16_start_is_not_blocked_by_source_disclosure_never(
     session_maker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With dueling on, a ``disclosure = never`` source release policy still
-    keeps every season closed, so a v16 start stays blocked; the guard holds on
-    a direct call with no inference proxy config too."""
-    from types import SimpleNamespace
-
+    """Private miner source does not stop a rollout: seasons open under
+    ``disclosure = never``. Dueling off still blocks it."""
     from ditto.api_models.generator import GeneratorCompetitionSettings
-    from ditto.api_models.source_disclosure import SourceDisclosure
     from ditto.api_server.endpoints import admin_benchmark_rollout
     from ditto.db.queries.generator import insert_generator_settings_revision
+    from ditto.tests.source_release_fixtures import set_release_policy_history
 
     async with session_maker() as session, session.begin():
         settings = GeneratorCompetitionSettings(mode="enforce", dueling_enabled=True)
@@ -712,15 +708,10 @@ async def test_v16_start_is_blocked_while_source_disclosure_is_never(
             reason="dueling on",
             actor="backroom:test",
         )
+        await set_release_policy_history(session, (datetime.now(UTC), "never", 48))
 
-    async def _never(_session: AsyncSession) -> SimpleNamespace:
-        return SimpleNamespace(disclosure=SourceDisclosure.NEVER)
-
-    monkeypatch.setattr(admin_benchmark_rollout, "artifact_release_policy", _never)
     async with session_maker() as session:
-        blocker = await admin_benchmark_rollout._dueling_start_blocker(session, 16)
-        assert blocker is not None and "disclosure = never" in blocker
-        assert await admin_benchmark_rollout._dueling_start_blocker(session, 15) is None
+        assert await admin_benchmark_rollout._dueling_start_blocker(session, 16) is None
 
 
 async def test_control_degrades_the_slow_section_instead_of_hanging(

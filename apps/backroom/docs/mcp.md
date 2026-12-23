@@ -3,11 +3,10 @@
 `get_agent_source_release_evidence` reads exact-artifact publication evidence
 without downloading source. With `candidateAgentId`, its reference time is
 that submission's upload, and its policy revision is the one effective then.
-The result distinguishes conservative eligibility/publication timing from
-actual exact-SHA anonymous public handoffs, which remain evidence after a
-longer embargo or status change. Missing fetch rows do not prove that source
-was private: the audit is fail-open and an earlier shorter release window may
-be omitted. Private operator/validator reads never count. Only `backroom:read`
+`derived_eligibility_at` is when the source first became downloadable under any
+policy revision, so it stands after a longer embargo or `disclosure = never`.
+It is separate from actual exact-SHA anonymous public handoffs. Missing fetch
+rows do not prove that source was private: the audit is fail-open. Private operator/validator reads never count. Only `backroom:read`
 is needed; no URL, IP, requester identity or source bytes are returned.
 
 `get_first_seen_proof` (`backroom:read`, SN-521) reads Platform's append-only
@@ -375,6 +374,16 @@ opens, once it is scored or void.
     and never on the ledger: it only orders the challenger queue. The lane
     ships off (`prescreen_enabled`) because it spends inference; enable it only
     with explicit approval.
+  - `get_generator_single_pass` reads the single-pass scorer, which gives a
+    never-scored generator its first `round_score` while
+    `popi_settings.single_pass_generator_gate` pauses rounds: mode, blockers,
+    the queue in scoring order (paid first, then oldest), and its batches.
+    With `batchIndex` it returns one batch's evidence: panel, runs, seed once
+    closed, scores, the families each generator emitted, and metered cost. The
+    scorer ships off (`single_pass_mode`) because it spends inference, and it
+    does not read `mode`. Do not set `mode=off` for it: that also stops dueling
+    seasons, and with them agent scoring. See `docs/popi-migration.md`,
+    Step 4.3.1.
   - `get_generator_scorer` returns what each generator scorer advertised on
     its last work poll (version, min/max cases, grading versions, build
     revision, last seen) and whether the live one accepts the governing
@@ -445,7 +454,9 @@ opens, once it is scored or void.
     of pinned and paid, never before the notice clock: no source goes public
     less than the embargo after its countdown first appeared) and its
     `release_basis` (`pinned`, `paid` or `notice`), and status (`held` = paid
-    but rejected or copy-held, so no paid clock runs). Miners read the same clocks at public
+    but rejected or copy-held, so no paid clock runs; `withheld` = unreleased
+    while the policy is `disclosure = never`, when no clock leads to a
+    release). Miners read the same clocks, or `withheld`, at public
     `GET /public/dueling/generator-sources`. `payment_replay` shows the
     `first_paid_at` replay watermark: each season tick replays only the ledger
     epoch pins after `processed_through`; `full_replays` counts whole-history

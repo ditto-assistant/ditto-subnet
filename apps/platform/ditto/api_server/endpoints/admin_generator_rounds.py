@@ -464,6 +464,25 @@ async def admin_round_preview(
     )
 
 
+def prescreen_view(row: GeneratorPrescreen) -> GeneratorPrescreenView:
+    return GeneratorPrescreenView(
+        prescreen_index=row.prescreen_index,
+        kind=row.kind,  # type: ignore[arg-type]
+        status=row.status,  # type: ignore[arg-type]
+        opened_at=row.opened_at,
+        expires_at=row.expires_at,
+        closed_at=row.closed_at,
+        settings_revision=row.settings_revision,
+        cases_per_column=row.cases_per_column,
+        bench_version=row.bench_version,
+        columns=[GeneratorRoundColumnSlot(**c) for c in row.columns],
+        panel=[GeneratorRoundPanelSlot(**p) for p in row.panel],
+        dataset_sha256=row.dataset_sha256,
+        lease_attempts=row.lease_attempts,
+        void_reason=row.void_reason,
+    )
+
+
 @router.get("/prescreens", response_model=AdminGeneratorPrescreenListResponse)
 async def admin_list_prescreens(
     _admin: AdminDep,
@@ -488,24 +507,7 @@ async def admin_list_prescreens(
         )
     }
     return AdminGeneratorPrescreenListResponse(
-        prescreens=[
-            GeneratorPrescreenView(
-                prescreen_index=row.prescreen_index,
-                status=row.status,  # type: ignore[arg-type]
-                opened_at=row.opened_at,
-                expires_at=row.expires_at,
-                closed_at=row.closed_at,
-                settings_revision=row.settings_revision,
-                cases_per_column=row.cases_per_column,
-                bench_version=row.bench_version,
-                columns=[GeneratorRoundColumnSlot(**c) for c in row.columns],
-                panel=[GeneratorRoundPanelSlot(**p) for p in row.panel],
-                dataset_sha256=row.dataset_sha256,
-                lease_attempts=row.lease_attempts,
-                void_reason=row.void_reason,
-            )
-            for row in rows
-        ],
+        prescreens=[prescreen_view(row) for row in rows],
         counts_by_status=counts,
     )
 

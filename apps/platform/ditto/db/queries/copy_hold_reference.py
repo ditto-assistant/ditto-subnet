@@ -11,29 +11,20 @@ unreleased content, and the copy gate's alibi test decides that. Nothing here
 clears, rejects, or changes a hold.
 
 "Public" means what the anti-copy gate means:
-:func:`ditto.db.queries.artifact_release.list_public_source_releases`, read
-under the release policy in force when the held agent uploaded, with the
-release time at or before that upload (the gate's ``available <= submitted``).
+:func:`ditto.db.queries.artifact_release.list_public_source_releases`, with
+a release time (under any policy revision) at or before the held agent's upload
+(the gate's ``available <= submitted``).
 """
 
 from __future__ import annotations
 
-from collections import defaultdict
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from sqlalchemy import select
-
-from ditto.api_models.source_disclosure import SourceDisclosure
-from ditto.db.models import ArtifactReleaseSettingsRevision
 from ditto.db.queries.artifact_release import list_public_source_releases
-from ditto.db.queries.artifact_release_settings import (
-    DEFAULT_ARTIFACT_RELEASE_POLICY,
-    ArtifactReleasePolicy,
-)
 from ditto.db.queries.scores import SCORING_QUORUM
 
 if TYPE_CHECKING:
@@ -111,67 +102,25 @@ class ReferenceReleaseQuery:
     held_uploaded_at: datetime
 
 
-def _policy_as_of(
-    revisions: Sequence[tuple[int, datetime, str, int]], at: datetime
-) -> ArtifactReleasePolicy:
-    """In-memory :func:`artifact_release_policy_as_of` over preloaded rows:
-    the highest revision created at or before ``at``."""
-    eligible = [row for row in revisions if _utc(row[1]) <= at]
-    if not eligible:
-        return DEFAULT_ARTIFACT_RELEASE_POLICY
-    _revision, _created, disclosure, embargo_hours = max(
-        eligible, key=lambda row: row[0]
-    )
-    return ArtifactReleasePolicy(
-        disclosure=SourceDisclosure(disclosure), embargo_hours=embargo_hours
-    )
-
-
 async def derive_reference_public_releases(
     session: AsyncSession, queries: Sequence[ReferenceReleaseQuery]
 ) -> dict[Hashable, ReferencePublicRelease]:
     """Compute the fact for many holds at once. Read-only.
 
-    The release-settings revision table is append-only and tiny, so it is read
-    once and each upload's policy is resolved in memory. References are then
-    grouped by policy, so the release ledger is read once per distinct policy
-    (in practice one or two), never once per hold.
+    A release is a fact about the reference alone, so the release ledger is
+    read once for every hold, never once per hold.
     """
     if not queries:
         return {}
-    revisions = [
-        (int(revision), created_at, disclosure, int(embargo_hours))
-        for revision, created_at, disclosure, embargo_hours in (
-            await session.execute(
-                select(
-                    ArtifactReleaseSettingsRevision.revision,
-                    ArtifactReleaseSettingsRevision.created_at,
-                    ArtifactReleaseSettingsRevision.disclosure,
-                    ArtifactReleaseSettingsRevision.embargo_hours,
-                )
-            )
-        ).all()
-    ]
-    by_policy: dict[ArtifactReleasePolicy, set[UUID]] = defaultdict(set)
-    policy_for: dict[Hashable, ArtifactReleasePolicy] = {}
-    for query in queries:
-        policy = _policy_as_of(revisions, _utc(query.held_uploaded_at))
-        policy_for[query.key] = policy
-        by_policy[policy].add(query.reference_agent_id)
-    published_by_policy: dict[ArtifactReleasePolicy, dict[UUID, datetime]] = {}
-    for policy, reference_ids in by_policy.items():
-        published_by_policy[policy] = await list_public_source_releases(
-            session,
-            agent_ids=sorted(reference_ids, key=str),
-            quorum=SCORING_QUORUM,
-            policy=policy,
-        )
+    released = await list_public_source_releases(
+        session,
+        agent_ids=sorted({query.reference_agent_id for query in queries}, key=str),
+        quorum=SCORING_QUORUM,
+    )
     results: dict[Hashable, ReferencePublicRelease] = {}
     for query in queries:
         uploaded = _utc(query.held_uploaded_at)
-        published = published_by_policy[policy_for[query.key]].get(
-            query.reference_agent_id
-        )
+        published = released.get(query.reference_agent_id)
         published_at = _utc(published) if published is not None else None
         results[query.key] = ReferencePublicRelease(
             reference_agent_id=query.reference_agent_id,

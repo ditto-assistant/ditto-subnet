@@ -2,6 +2,24 @@
 
 <!-- version list -->
 
+## v0.567.6 (2026-12-23)
+
+### Bug Fixes
+
+- **platform,backroom**: Keep released source public to copy checks and run seasons under disclosure
+  never ([#3937](https://github.com/ditto-assistant/ditto-subnet/pull/3937),
+  [`598b518`](https://github.com/ditto-assistant/ditto-subnet/commit/598b518d403ac6a48e114188421213a541e638e4))
+
+
+## v0.567.5 (2026-12-23)
+
+### Bug Fixes
+
+- **dittobench**: Retire the standalone OpenClaw benchmark adapter
+  ([#3936](https://github.com/ditto-assistant/ditto-subnet/pull/3936),
+  [`4ad1f35`](https://github.com/ditto-assistant/ditto-subnet/commit/4ad1f35c91f1d3aa45fa28251faf114cc1c3ff5a))
+
+
 ## v0.567.4 (2026-12-23)
 
 ### Bug Fixes
