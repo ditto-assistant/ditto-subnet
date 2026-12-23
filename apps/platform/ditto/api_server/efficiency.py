@@ -1271,12 +1271,11 @@ async def _finalized_ranked_rows(session: AsyncSession) -> list[LedgerRow]:
     # Cohort lineage dedupe needs ``normalized_source_hash``. It catches the
     # same source repacked into byte-different tarballs; falling back to artifact
     # SHA alone lets those copies occupy several top-N slots and move P25. The
-    # ledger API currently groups this scalar with the larger anti-copy sketch,
-    # so load that projection here for reference integrity while still omitting
-    # the much larger score-details JSON.
+    # ledger returns that scalar on every row, so the sketches and the score
+    # details, neither of which this cohort reads, stay in the database.
     rows = await list_eligible_ledger(
         session,
-        include_fingerprints=True,
+        include_fingerprints=False,
         include_details=False,
         dedupe_owners=False,
     )
