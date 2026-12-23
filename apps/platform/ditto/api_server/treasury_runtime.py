@@ -103,11 +103,9 @@ async def lock_runtime(session: AsyncSession) -> None:
 async def treasury_runtime(session: AsyncSession, config: Any) -> TreasuryRuntime:
     row = await latest_runtime_row(session)
     if row is None:
-        policy = getattr(config, "treasury_shadow_policy", None)
-        enforcing = getattr(config, "treasury_weight_enforcement", False)
         return TreasuryRuntime(
             revision=0,
-            treasury_shadow_policy=policy,
+            treasury_shadow_policy=getattr(config, "treasury_shadow_policy", None),
             treasury_shadow_approval=getattr(config, "treasury_shadow_approval", None),
             treasury_approved_policy_digest=getattr(
                 config, "treasury_approved_policy_digest", None
@@ -115,14 +113,14 @@ async def treasury_runtime(session: AsyncSession, config: Any) -> TreasuryRuntim
             treasury_approved_collector_policy_digest=getattr(
                 config, "treasury_approved_collector_policy_digest", None
             ),
-            treasury_weight_enforcement=enforcing,
+            treasury_weight_enforcement=getattr(
+                config, "treasury_weight_enforcement", False
+            ),
             treasury_managed_validator_hotkeys=tuple(
                 getattr(config, "treasury_managed_validator_hotkeys", ())
             ),
             mode=None,
-            effective_service_bps=(
-                await _effective_service_bps(session, policy) if enforcing else None
-            ),
+            effective_service_bps=None,
         )
     s = runtime_revision(row).settings
     enforcing = s.mode == "enforce"

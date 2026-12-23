@@ -857,3 +857,71 @@ async def test_enforce_out_of_range_settings_stays_fail_closed(
     )
     async with session_maker() as s:
         assert list(await s.scalars(select(LedgerEpochSnapshot))) == []
+
+
+@pytest.mark.parametrize("with_mismatched_approval", [False, True])
+async def test_rowless_enforcing_config_zero_bps_stays_fail_closed(
+    app, session_maker, monkeypatch, with_mismatched_approval
+):
+    from unittest.mock import AsyncMock
+
+    from ditto.api_server.endpoints.scoring import _LedgerSnapshot
+    from ditto.api_server.ledger_pin import LedgerPinMaterializer
+    from ditto.api_server.treasury_runtime import (
+        runtime_requires_enforcing_pin,
+        treasury_runtime,
+    )
+    from ditto.db.models import LedgerEpochSnapshot
+    from ditto.tests.api_server.test_ledger_pin import _schedule
+    from ditto.tests.api_server.test_treasury_gamma_range import (
+        ranged_pin,
+        seed_settings,
+        settings,
+    )
+
+    setup(app, session_maker, monkeypatch)
+    p = ranged_pin(low=0, high=7500)
+    schedule = _schedule(p.epoch_index)
+    async with session_maker() as s:
+        await seed_settings(s, settings(p, 0))
+        await s.commit()
+
+    app.state.config = replace(
+        app.state.config,
+        treasury_shadow_policy=p.policy,
+        treasury_shadow_approval=p.approval if with_mismatched_approval else None,
+        treasury_approved_policy_digest=(
+            "0" * 64 if with_mismatched_approval else None
+        ),
+        treasury_approved_collector_policy_digest=(
+            "f" * 64 if with_mismatched_approval else None
+        ),
+        treasury_weight_enforcement=True,
+    )
+
+    async with session_maker() as s:
+        runtime = await treasury_runtime(s, app.state.config)
+        assert runtime.revision == 0
+        assert runtime.effective_service_bps is None
+        assert runtime_requires_enforcing_pin(runtime) is True
+
+    app.state.chain.get_treasury_collector_pin = AsyncMock(
+        side_effect=ValueError("collector deregistered")
+    )
+    monkeypatch.setattr(
+        "ditto.api_server.endpoints.scoring.materialize_ledger_snapshot",
+        AsyncMock(
+            return_value=_LedgerSnapshot(
+                entries=[], generated_at=datetime.now(UTC), active_bench_version=13
+            )
+        ),
+    )
+    materializer = LedgerPinMaterializer()
+    assert (
+        await materializer.ensure(
+            app.state, session_maker, now=datetime.now(UTC), schedule=schedule
+        )
+        is None
+    )
+    async with session_maker() as s:
+        assert list(await s.scalars(select(LedgerEpochSnapshot))) == []
