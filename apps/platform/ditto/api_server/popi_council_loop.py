@@ -545,7 +545,11 @@ class PopiCouncilLoop:
                     return
 
                 try:
-                    result = await evaluator.evaluate(artifact, capabilities)
+                    result = await evaluator.evaluate(
+                        artifact,
+                        capabilities,
+                        allowed_target_repos=settings.security_target_repos,
+                    )
                     outcome = await self._persist_idempotent(
                         cand=cand,
                         artifact=artifact,

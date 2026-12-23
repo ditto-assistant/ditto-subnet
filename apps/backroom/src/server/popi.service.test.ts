@@ -693,6 +693,22 @@ describe('popi.service', () => {
       'VM escape prevention',
     ])
 
+    // Accepts partial single-track track_instructions patch on set_popi_settings
+    expect(
+      setPopiSettingsInputSchema.safeParse({
+        expectedVersion: 2,
+        settings: {
+          track_instructions: {
+            mac_runner_security: {
+              focus_areas: ['Electron IPC isolation'],
+            },
+          },
+        },
+        reason: 'Partial single-track guide update should parse cleanly',
+        confirmation: 'APPLY POPI SHADOW',
+      }).success,
+    ).toBe(true)
+
     // Rejects invalid repo format
     expect(
       updatePopiTrackInstructionsInputSchema.safeParse({

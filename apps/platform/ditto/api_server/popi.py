@@ -1288,10 +1288,11 @@ async def build_public_tracks(
     session: AsyncSession,
     *,
     as_of: datetime | None = None,
+    settings: PopiSettingsValues | None = None,
 ) -> PopiPublicTracksResponse:
     """Build the self-describing public per-track discovery manifest."""
     ts = as_of or datetime.now(UTC)
-    values, _ = await load_settings(session)
+    values = settings if settings is not None else (await load_settings(session))[0]
     active_receipts = (
         await session.scalars(
             select(PopiReceipt).where(PopiReceipt.revoked_at.is_(None))

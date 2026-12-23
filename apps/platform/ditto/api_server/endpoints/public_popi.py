@@ -231,7 +231,7 @@ async def public_popi_track_skill(
     track: PopiTrack,
 ) -> PlainTextResponse:
     values, _ = await lane.load_settings(session)
-    tracks = await lane.build_public_tracks(session)
+    tracks = await lane.build_public_tracks(session, settings=values)
     content = lane.render_track_skill_markdown(tracks, track, settings=values)
     return PlainTextResponse(
         content=content,

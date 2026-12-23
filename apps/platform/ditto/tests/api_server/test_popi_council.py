@@ -998,6 +998,13 @@ async def test_council_mac_runner_security_rubric_and_disclosure_guard() -> None
         reproducible_poc_required=True,
         target_repo="ditto-assistant/ditto-app",
     )
+    # Fails closed to default mac-runner allowlist when allowed_target_repos is omitted.
+    with pytest.raises(ValueError, match="not in allowed security_target_repos"):
+        await sec_evaluator.evaluate(
+            app_artifact,
+            capabilities=[],
+        )
+
     with pytest.raises(ValueError, match="not in allowed security_target_repos"):
         await sec_evaluator.evaluate(
             app_artifact,

@@ -1796,3 +1796,23 @@ async def test_popi_public_tracks_skills_and_configurable_security_repos(
         },
     )
     assert mint_disallowed.status_code == 422
+
+    # SKILL.md endpoint uses a single settings snapshot (no second load_settings read)
+    from unittest.mock import patch
+
+    from ditto.api_server import popi as popi_lane
+
+    load_calls = 0
+    real_load = popi_lane.load_settings
+
+    async def _counting_load_settings(*args, **kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        return await real_load(*args, **kwargs)
+
+    with patch.object(popi_lane, "load_settings", side_effect=_counting_load_settings):
+        skill_snap = await client.get(
+            "/api/v1/public/popi/tracks/mac_runner_security/SKILL.md"
+        )
+    assert skill_snap.status_code == 200
+    assert load_calls == 1

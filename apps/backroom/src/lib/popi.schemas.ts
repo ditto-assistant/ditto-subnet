@@ -262,7 +262,10 @@ export const setPopiSettingsInputSchema = z
     settings: popiSettingsValuesSchema
       .omit({ track_instructions: true })
       .extend({
-        track_instructions: z.record(popiTrack, popiTrackInstructionPatchSchema),
+        track_instructions: z.partialRecord(
+          popiTrack,
+          popiTrackInstructionPatchSchema,
+        ),
       })
       .partial(),
     reason: z.string().min(8),

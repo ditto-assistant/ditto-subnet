@@ -655,10 +655,15 @@ def validate_submission_disclosure(
         raise ValueError(
             f"mac_runner_security target_repo {repo!r} must match 'owner/repo'"
         )
-    if allowed_target_repos is not None and repo not in allowed_target_repos:
+    effective_allowed = (
+        tuple(allowed_target_repos)
+        if allowed_target_repos is not None
+        else (MAC_RUNNER_SECURITY_TARGET_REPO,)
+    )
+    if repo not in effective_allowed:
         raise ValueError(
             f"mac_runner_security target_repo {repo!r} is not in allowed "
-            f"security_target_repos: {list(allowed_target_repos)}"
+            f"security_target_repos: {list(effective_allowed)}"
         )
 
 
@@ -1823,9 +1828,14 @@ async def _run_cli(args: argparse.Namespace) -> int:
         # Read catalog in a short session so no DB transaction stays open across
         # external model HTTP calls.
         async with session_maker() as read_session:
+            settings, _ = await popi_lane.load_settings(read_session)
             capabilities = await load_live_capabilities(read_session)
 
-        result = await evaluator.evaluate(artifact, capabilities)
+        result = await evaluator.evaluate(
+            artifact,
+            capabilities,
+            allowed_target_repos=settings.security_target_repos,
+        )
         if args.dry_run:
             print(json.dumps({"dry_run": True, "result": result.to_dict()}, indent=2))
             return 0
