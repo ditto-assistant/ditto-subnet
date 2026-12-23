@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.563.1 (2026-12-23)
+
+### Bug Fixes
+
+- **platform**: Keep expired-season below_score_floor rows demoted and unpinned
+  ([#3912](https://github.com/ditto-assistant/ditto-subnet/pull/3912),
+  [`9464d26`](https://github.com/ditto-assistant/ditto-subnet/commit/9464d26082147758eef458ce50706e0db5bedded))
+
+
 ## v0.563.0 (2026-12-23)
 
 ### Features
