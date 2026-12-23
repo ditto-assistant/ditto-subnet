@@ -411,4 +411,19 @@ def downgrade() -> None:
         "agent_popi_share_bps + generator_pobi_share_bps "
         "+ gate_slice_share_bps = 10000",
     )
-    # Leave seeded capability rows untouched on downgrade (idempotent data seed).
+    # Remove only rows inserted by this baseline seed so downgrading past
+    # earlier popi_capabilities track constraints (e.g., a27e9b5c4d18) succeeds
+    # cleanly without disturbing operator-created or receipt-minted rows.
+    conn = op.get_bind()
+    delete_stmt = sa.text(
+        """
+        DELETE FROM popi_capabilities
+        WHERE created_by = :created_by
+          AND slug = :slug
+        """
+    )
+    for entry in _BASELINE_CAPABILITIES:
+        conn.execute(
+            delete_stmt,
+            {"created_by": _SEED_CREATED_BY, "slug": entry["slug"]},
+        )
