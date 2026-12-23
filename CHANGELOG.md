@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.562.1 (2026-12-23)
+
+### Bug Fixes
+
+- **platform**: Unpin below_score_floor rows from owner queue slot
+  ([#3910](https://github.com/ditto-assistant/ditto-subnet/pull/3910),
+  [`1160410`](https://github.com/ditto-assistant/ditto-subnet/commit/11604108e0c15bb0bcd37d0e8af018719069041c))
+
+
 ## v0.562.0 (2026-12-23)
 
 ### Features
