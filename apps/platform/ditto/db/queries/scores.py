@@ -2355,10 +2355,12 @@ async def list_eligible_ledger(
                 if diagnostic_excluded_agent_ids
                 else literal(True)
             ),
-            or_(
-                agent_best.c.srn * 2 == agent_best.c.cnt,
-                agent_best.c.srn * 2 == agent_best.c.cnt + 1,
-            ),
+            # Spelled as a range, not two equalities: PostgreSQL has no statistics
+            # on a window output and guesses one match in 200 for ``=``. Stacked
+            # with ``version_rn`` that estimated this relation at one row, so
+            # every join above it became a nested loop over the whole pool.
+            agent_best.c.srn * 2 >= agent_best.c.cnt,
+            agent_best.c.srn * 2 <= agent_best.c.cnt + 1,
         )
         .subquery()
     )
@@ -2447,7 +2449,8 @@ async def list_eligible_ledger(
     # agents). This is the small scalar boundary both aggregates share.
     authoritative = (
         select(selected_version)
-        .where(selected_version.c.version_rn == 1)
+        # ``<= 1`` for the same planner reason as the median range above.
+        .where(selected_version.c.version_rn <= 1)
         .cte("authoritative")
         .prefix_with("MATERIALIZED")
     )
@@ -2741,42 +2744,59 @@ async def list_eligible_ledger(
     # ancestor's 3.5-hour head start, defending a score its own lineage had
     # already beaten and lost. Narrowing the band cannot reach that case,
     # because the offending ancestor *is* the reference the band is measured
-    # from. A correlated minimum can, at the cost of one indexed probe per
-    # candidate row.
+    # from. A minimum taken separately for each surviving row can.
     #
     # Two-sided, and asymmetric. Above the defended score is a reign the owner
     # has regressed out of, and it should stop counting at once. Below it is an
     # ancestor the owner improved past, which must keep counting out to the
     # dethrone margin -- charging an owner for a sub-hysteresis improvement is
     # the failure this anchor exists to prevent.
-    ancestors = rooted.alias("crown_ancestors")
-    crown_first_seen = (
-        select(func.min(ancestors.c.first_seen))
-        .where(
-            ancestors.c.owner_root == owner_ranked.c.owner_root,
-            ancestors.c.eligible,
-            ancestors.c.bench_version == owner_ranked.c.bench_version,
-            ancestors.c.official_score
-            >= owner_ranked.c.official_score
-            - _crown_anchor_floor(
-                owner_ranked.c.official_score, owner_ranked.c.bench_version
-            ),
-            ancestors.c.official_score
-            <= owner_ranked.c.official_score
-            + _crown_band(owner_ranked.c.official_score, owner_ranked.c.bench_version),
-        )
-        .scalar_subquery()
-        .label("crown_first_seen")
-    )
-    owner_provenance = select(owner_ranked, crown_first_seen).cte("owner_provenance")
-    winner_select = select(owner_provenance)
+    #
+    # Joined on the owner root and aggregated, not a correlated subquery: a
+    # correlated probe of a CTE has no index, so it rescanned the whole pool for
+    # every surviving row.
     if dedupe_owners:
-        winner_select = winner_select.where(owner_provenance.c.owner_rank == 1)
+        kept = (
+            select(owner_ranked).where(owner_ranked.c.owner_rank == 1).cte("owner_kept")
+        )
     elif include_family_members:
         raise ValueError(
             "include_family_members cannot be combined with dedupe_owners=False"
         )
-    winners = winner_select.cte("ledger_winners")
+    else:
+        kept = owner_ranked
+    ancestors = rooted.alias("crown_ancestors")
+    crown_anchors = (
+        select(
+            kept.c.agent_id,
+            func.min(ancestors.c.first_seen).label("crown_first_seen"),
+        )
+        .join(
+            ancestors,
+            and_(
+                ancestors.c.owner_root == kept.c.owner_root,
+                ancestors.c.bench_version == kept.c.bench_version,
+            ),
+        )
+        .where(
+            ancestors.c.eligible,
+            ancestors.c.official_score
+            >= kept.c.official_score
+            - _crown_anchor_floor(kept.c.official_score, kept.c.bench_version),
+            ancestors.c.official_score
+            <= kept.c.official_score
+            + _crown_band(kept.c.official_score, kept.c.bench_version),
+        )
+        .group_by(kept.c.agent_id)
+        .cte("crown_anchors")
+    )
+    # ``agent_id`` is unique here (one version per agent survives above), and a
+    # row with no qualifying ancestor keeps a NULL anchor.
+    winners = (
+        select(kept, crown_anchors.c.crown_first_seen)
+        .outerjoin(crown_anchors, crown_anchors.c.agent_id == kept.c.agent_id)
+        .cte("ledger_winners")
+    )
 
     details_evidence = None
     if details_keys is not None:
