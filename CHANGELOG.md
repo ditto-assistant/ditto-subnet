@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.567.3 (2026-12-23)
+
+### Bug Fixes
+
+- **platform**: Pay the PoPI gate slice once per owner and only for novel work
+  ([#3923](https://github.com/ditto-assistant/ditto-subnet/pull/3923),
+  [`da80085`](https://github.com/ditto-assistant/ditto-subnet/commit/da800850b8ef37edc01f106e53533d37d5f3019a))
+
+
 ## v0.567.2 (2026-12-23)
 
 ### Bug Fixes
