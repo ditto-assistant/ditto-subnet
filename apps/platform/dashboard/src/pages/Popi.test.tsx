@@ -522,4 +522,22 @@ describe("PopiPage", () => {
     expect(screen.getByText("pf Isolation Hardening")).toBeInTheDocument();
     expect(screen.queryByText("Episodic Memory Reranker")).not.toBeInTheDocument();
   });
+
+  it("reflects configured tier credits and public security disclosure policy in the track overview", async () => {
+    mockStandardEndpoints({
+      tier_credits: { T1: 2, T2: 5, T3: 10 },
+      security_track_policy: {
+        ...SAMPLE_BOARD.security_track_policy!,
+        disclosure_channel: "public",
+      },
+    });
+    render(() => <PopiPage />);
+
+    const tracksOverview = await screen.findByTestId("popi-tracks-overview");
+    expect(tracksOverview).toHaveTextContent("T1 (2 cr) / T2 (5 cr) / T3 (10 cr)");
+    expect(tracksOverview).not.toHaveTextContent("T1 (1 cr) / T2 (3 cr) / T3 (8 cr)");
+    expect(tracksOverview).not.toHaveTextContent("private disclosure until merged");
+    expect(tracksOverview).not.toHaveTextContent("withheld until patched");
+    expect(tracksOverview).toHaveTextContent("public disclosure channel configured above");
+  });
 });

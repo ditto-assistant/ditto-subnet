@@ -73,8 +73,8 @@ const COMPETITION_TRACKS: ReadonlyArray<{
     bucketKey: "security_popi",
     title: "Mac Runner Security",
     summary:
-      "Responsible-disclosure vulnerabilities and hardening PRs for ditto-assistant/mac-runner (private disclosure until merged).",
-    disclosureNote: "Private disclosure · reproducible PoC required, withheld until patched",
+      "Responsible-disclosure vulnerabilities and hardening PRs for ditto-assistant/mac-runner.",
+    disclosureNote: "Disclosure handling and PoC requirements follow the security policy below",
   },
 ];
 
@@ -600,8 +600,10 @@ export function PopiPage(): JSX.Element {
         <div class="popi-section-title">
           <h3>Competition Tracks</h3>
           <span>
-            Three innovation tracks backed by 1-to-1 emission buckets · T1 (1 cr) / T2 (3 cr) / T3
-            (8 cr)
+            Three innovation tracks backed by 1-to-1 emission buckets · T1 (
+            {num(boardData()?.tier_credits?.T1 ?? 1)} cr) / T2 (
+            {num(boardData()?.tier_credits?.T2 ?? 3)} cr) / T3 (
+            {num(boardData()?.tier_credits?.T3 ?? 8)} cr)
           </span>
         </div>
         <div class="popi-tracks-grid">
@@ -648,9 +650,9 @@ export function PopiPage(): JSX.Element {
             </span>
           </summary>
           <p class="popi-note">
-            Reproducible PoC required. Security submissions are evaluated privately by the
-            Multi-Model Council and technical details stay withheld from public endpoints until a
-            fix merges.
+            {boardData()?.security_track_policy?.disclosure_channel === "public"
+              ? "Reproducible PoC required. Security submissions follow the public disclosure channel configured above and are evaluated by the Multi-Model Council."
+              : "Reproducible PoC required. Security submissions are evaluated privately by the Multi-Model Council and technical details stay withheld from public endpoints until a fix merges."}
           </p>
           <ul class="popi-security-rubric-list">
             <For each={boardData()?.security_track_policy?.tier_rubric ?? DEFAULT_SECURITY_RUBRIC}>
