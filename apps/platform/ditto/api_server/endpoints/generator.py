@@ -198,6 +198,22 @@ def _ensure_payment_fresh(verified: VerifiedPayment) -> None:
         )
 
 
+async def _accepted_response(
+    session: AsyncSession, row: GeneratorSubmission
+) -> GeneratorSubmissionUploadResponse:
+    """The upload response for a submission that is already stored."""
+    return GeneratorSubmissionUploadResponse(
+        submission_id=row.submission_id,
+        source_sha256=row.source_sha256,
+        tree_sha256=row.tree_sha256,
+        status=cast("SubmissionStatus", row.status),
+        superseded=await superseded_by(
+            session, miner_hotkey=row.miner_hotkey, keep=row.submission_id
+        ),
+        name=row.name,
+    )
+
+
 async def _replayed_or_retry(
     session: AsyncSession, payload: GeneratorSubmissionUploadRequest
 ) -> GeneratorSubmissionUploadResponse | None:
@@ -221,16 +237,7 @@ async def _replayed_or_retry(
             and row.miner_hotkey == payload.hotkey
             and row.source_sha256 == payload.source_sha256
         ):
-            return GeneratorSubmissionUploadResponse(
-                submission_id=row.submission_id,
-                source_sha256=row.source_sha256,
-                tree_sha256=row.tree_sha256,
-                status=cast("SubmissionStatus", row.status),
-                superseded=await superseded_by(
-                    session, miner_hotkey=row.miner_hotkey, keep=row.submission_id
-                ),
-                name=row.name,
-            )
+            return await _accepted_response(session, row)
         raise PaymentReplayedError("payment proof already funded another upload")
     if await get_evaluation_payment_for_proof(
         session,
@@ -402,7 +409,7 @@ async def upload_submission(
     resolved = await load_settings(session)
     settings = resolved.settings
     closed = settings.uploads_closed_reason
-    if closed is not None and (settings.mode == "off" or not payload.has_payment):
+    if closed is not None and settings.mode == "off":
         raise HTTPException(status_code=403, detail=closed)
     if not _verify_signature(payload):
         raise HTTPException(
@@ -411,12 +418,13 @@ async def upload_submission(
     if await is_hotkey_banned(session, hotkey=payload.hotkey):
         raise HTTPException(status_code=403, detail="hotkey is banned from submitting")
     if closed is not None:
-        # An exact retry of an upload accepted before the pause still gets its
-        # submission back. Anything else is a new upload, and its proof is
-        # not spent.
-        accepted = await _replayed_or_retry(session, payload)
-        if accepted is not None:
-            return accepted
+        # Uploads are paused. The hotkey re-sending an archive it already
+        # uploaded (a lost response) gets that submission back, paid or free.
+        # Anything else is a new upload: nothing is stored or charged, and an
+        # attached proof is not spent.
+        accepted = await get_submission_by_sha(session, payload.source_sha256)
+        if accepted is not None and accepted.miner_hotkey == payload.hotkey:
+            return await _accepted_response(session, accepted)
         raise HTTPException(status_code=403, detail=closed)
     fee, fee_address = await _generator_fee(
         session, request, upload_fee_required=settings.upload_fee_required

@@ -433,3 +433,37 @@ class TestUploadsPaused:
         )
         assert refused.status_code == 403 and "paused" in refused.text
         assert await _count(session_maker, GeneratorSubmission) == 0
+
+    async def test_free_retry_of_an_accepted_upload_survives_the_pause(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """Only the same hotkey re-sending the same archive gets its response
+        back; every other upload stays refused and nothing is stored."""
+        _install(app, session_maker)
+        await _open_lane(client)
+        raw = _archive("free-kept")
+        first = await client.post(_UPLOAD_URL, json=_upload_body(_MINER, raw))
+        assert first.status_code == 200, first.text
+        await _open_lane(client, uploads_paused=True)
+
+        retried = await client.post(_UPLOAD_URL, json=_upload_body(_MINER, raw))
+        assert retried.status_code == 200, retried.text
+        assert retried.json() == first.json()
+
+        new_archive = _upload_body(_MINER, _archive("free-new"))
+        for body in (
+            new_archive,
+            _with_proof(new_archive, _block_hash(72)),
+            _upload_body(_WEAK_MINER, raw),
+        ):
+            refused = await client.post(_UPLOAD_URL, json=body)
+            assert refused.status_code == 403 and "paused" in refused.text
+        # Another key cannot claim the miner's archive.
+        forged = _upload_body(_WEAK_MINER, raw)
+        forged["hotkey"] = _MINER.ss58_address
+        assert (await client.post(_UPLOAD_URL, json=forged)).status_code == 400
+        assert await _count(session_maker, GeneratorSubmission) == 1
+        assert await _count(session_maker, GeneratorSubmissionPayment) == 0

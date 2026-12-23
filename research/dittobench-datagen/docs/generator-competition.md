@@ -985,8 +985,9 @@ nothing else. `POST /generator/submissions` answers 403, `GET
 /generator/upload-terms` lists the pause in `blockers` and quotes no fee, and
 `GET /public/submission-terms/generator` reads `accepting: false` with a
 `closed_reason` and `fee.required: false`. `ditto generator upload` stops there
-and sends no payment. A refused upload never spends a proof, and an exact paid
-retry of an upload accepted before the pause still returns its submission.
+and sends no payment. A refused upload never spends a proof. A hotkey that
+re-sends the exact archive it uploaded before the pause, paid or free, still
+gets that submission back.
 Seasons, slices, qualification, rounds, pre-screens and the ledger keep running
 on the generators already uploaded.
 
