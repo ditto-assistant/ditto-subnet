@@ -39,6 +39,8 @@ from ditto.api_models.popi import (
     PopiBucketUtilization,
     PopiCapabilityRow,
     PopiCapabilityUpsertRequest,
+    PopiCouncilBillingMode,
+    PopiCouncilEvalBillingMode,
     PopiCouncilLoopRuntime,
     PopiCouncilStatus,
     PopiCouncilVote,
@@ -482,6 +484,7 @@ def _row_to_settings_values(row: PopiSettings | None) -> PopiSettingsValues:
         disable_dueling_seasons=row.disable_dueling_seasons,
         disable_top5_confirmations=row.disable_top5_confirmations,
         single_pass_generator_gate=row.single_pass_generator_gate,
+        council_loop_enabled=bool(row.council_loop_enabled),
         agent_stage1_quorum=row.agent_stage1_quorum,
         security_target_repos=repos,
         track_instructions=_parse_track_instructions_json(row.track_instructions),
@@ -590,6 +593,7 @@ async def apply_settings(
     row.disable_dueling_seasons = s.disable_dueling_seasons
     row.disable_top5_confirmations = s.disable_top5_confirmations
     row.single_pass_generator_gate = s.single_pass_generator_gate
+    row.council_loop_enabled = s.council_loop_enabled
     row.agent_stage1_quorum = s.agent_stage1_quorum
     row.security_target_repos = list(s.security_target_repos)
     row.track_instructions = {
@@ -723,6 +727,13 @@ def evaluation_to_row(
         superseded_at=ev.superseded_at,
         superseded_by=ev.superseded_by,
         superseded_reason=ev.superseded_reason,
+        council_prompt_tokens=int(ev.council_prompt_tokens or 0),
+        council_completion_tokens=int(ev.council_completion_tokens or 0),
+        council_reasoning_tokens=int(ev.council_reasoning_tokens or 0),
+        council_cost_microusd=int(ev.council_cost_microusd or 0),
+        council_billing_mode=ev.council_billing_mode,  # type: ignore[arg-type]
+        council_metered_votes=int(ev.council_metered_votes or 0),
+        council_unmetered_votes=int(ev.council_unmetered_votes or 0),
     )
 
 
@@ -874,6 +885,85 @@ async def revoke_receipt(
     return receipt_to_row(receipt, settings=values, as_of=ts)
 
 
+def _normalize_and_rollup_council_votes(
+    votes: Sequence[PopiCouncilVote],
+    *,
+    default_billing_mode: PopiCouncilBillingMode | None = None,
+) -> tuple[
+    list[PopiCouncilVote],
+    int,
+    int,
+    int,
+    int,
+    PopiCouncilEvalBillingMode | None,
+    int,
+    int,
+]:
+    """Normalize vote telemetry and compute durable ``popi_evaluations`` rollups."""
+    normalized: list[PopiCouncilVote] = []
+    prompt_tokens = 0
+    completion_tokens = 0
+    reasoning_tokens = 0
+    cost_microusd = 0
+    metered_votes = 0
+    unmetered_votes = 0
+    billing_modes: set[PopiCouncilBillingMode] = set()
+
+    for vote in votes:
+        updates: dict[str, object] = {}
+        effective_mode = vote.billing_mode or default_billing_mode
+        if effective_mode is not None and vote.billing_mode is None:
+            updates["billing_mode"] = effective_mode
+        effective_cost_source = vote.cost_source
+        effective_cost = vote.cost_microusd
+        if effective_mode == "manual_local" and effective_cost_source is None:
+            effective_cost_source = "manual_local"
+            updates["cost_source"] = "manual_local"
+            if effective_cost is None:
+                effective_cost = 0
+                updates["cost_microusd"] = 0
+        norm_vote = vote.model_copy(update=updates) if updates else vote
+        normalized.append(norm_vote)
+
+        if norm_vote.billing_mode is not None:
+            billing_modes.add(norm_vote.billing_mode)
+
+        prompt_tokens += int(norm_vote.prompt_tokens or 0)
+        completion_tokens += int(norm_vote.completion_tokens or 0)
+        reasoning_tokens += int(norm_vote.reasoning_tokens or 0)
+        cost_microusd += int(norm_vote.cost_microusd or 0)
+
+        is_metered = norm_vote.cost_source in (
+            "provider_usage_cost",
+            "rate_card_estimate",
+            "included_quota",
+            "manual_local",
+        ) or (norm_vote.cost_source is None and norm_vote.cost_microusd is not None)
+        if is_metered:
+            metered_votes += 1
+        else:
+            unmetered_votes += 1
+
+    rollup_mode: PopiCouncilEvalBillingMode | None
+    if len(billing_modes) == 1:
+        rollup_mode = next(iter(billing_modes))
+    elif len(billing_modes) > 1:
+        rollup_mode = "mixed"
+    else:
+        rollup_mode = default_billing_mode
+
+    return (
+        normalized,
+        prompt_tokens,
+        completion_tokens,
+        reasoning_tokens,
+        cost_microusd,
+        rollup_mode,
+        metered_votes,
+        unmetered_votes,
+    )
+
+
 async def record_evaluation(
     session: AsyncSession,
     payload: PopiEvaluationRecordRequest,
@@ -885,9 +975,22 @@ async def record_evaluation(
         values, _ = await load_settings(session)
         target_repo = validate_security_target_repo(payload.target_repo, values)
     ts = now or datetime.now(UTC)
+    (
+        normalized_votes,
+        council_prompt_tokens,
+        council_completion_tokens,
+        council_reasoning_tokens,
+        council_cost_microusd,
+        council_billing_mode,
+        council_metered_votes,
+        council_unmetered_votes,
+    ) = _normalize_and_rollup_council_votes(
+        payload.council_votes,
+        default_billing_mode=payload.council_billing_mode,
+    )
     status, tier = resolve_council_consensus(
         stage1_gate_passed=payload.stage1_gate_passed,
-        votes=payload.council_votes,
+        votes=normalized_votes,
         override_status=payload.override_status,
         override_tier=payload.override_tier,
     )
@@ -914,7 +1017,7 @@ async def record_evaluation(
         stage1_score=payload.stage1_score,
         council_status=status,
         recommended_tier=tier,
-        council_votes_json=[v.model_dump(mode="json") for v in payload.council_votes],
+        council_votes_json=[v.model_dump(mode="json") for v in normalized_votes],
         rejection_code=rejection_code,
         public_rationale=payload.public_rationale,
         cited_blog_url=payload.cited_blog_url,
@@ -926,6 +1029,13 @@ async def record_evaluation(
         fix_merged=bool(payload.fix_merged),
         recorded_by=payload.actor,
         evaluated_at=ts,
+        council_prompt_tokens=council_prompt_tokens,
+        council_completion_tokens=council_completion_tokens,
+        council_reasoning_tokens=council_reasoning_tokens,
+        council_cost_microusd=council_cost_microusd,
+        council_billing_mode=council_billing_mode,
+        council_metered_votes=council_metered_votes,
+        council_unmetered_votes=council_unmetered_votes,
     )
     session.add(ev)
     await session.flush()

@@ -146,6 +146,15 @@ import {
 import { updateSubmissionDepositAddressInputSchema } from '../lib/submission-deposit-address'
 import { setSubmissionFeeBuybackInputSchema } from '../lib/submission-fee-buyback.schemas'
 import {
+  getPopiEconomicsInputSchema,
+  setSn118InfraCostsInputSchema,
+} from '../lib/popi.schemas'
+import {
+  fetchPopiEconomics,
+  fetchSn118InfraCosts,
+  setSn118InfraCosts as setSn118InfraCostsService,
+} from './popi.service'
+import {
   fetchSubmissionFeeBuyback,
   updateSubmissionFeeBuyback as updateSubmissionFeeBuybackService,
 } from './submission-fee-buyback.service'
@@ -899,4 +908,30 @@ export const readScreeningBaselineDiffFile = createServerFn({ method: 'GET' })
     setResponseHeader('Cache-Control', 'no-store')
     setResponseHeader('Vary', 'Cookie, Authorization')
     return fetchQuarantineBaselineDiffFile(data, context.session.email)
+  })
+
+export const getPopiEconomics = createServerFn({ method: 'GET' })
+  .middleware([authMiddleware])
+  .validator(getPopiEconomicsInputSchema)
+  .handler(({ data }) => {
+    setResponseHeader('Cache-Control', 'no-store')
+    setResponseHeader('Vary', 'Cookie, Authorization')
+    return fetchPopiEconomics(data)
+  })
+
+export const getSn118InfraCosts = createServerFn({ method: 'GET' })
+  .middleware([authMiddleware])
+  .handler(() => {
+    setResponseHeader('Cache-Control', 'no-store')
+    setResponseHeader('Vary', 'Cookie, Authorization')
+    return fetchSn118InfraCosts()
+  })
+
+export const updateSn118InfraCosts = createServerFn({ method: 'POST' })
+  .middleware([writeAuthMiddleware, sameOriginMiddleware])
+  .validator(setSn118InfraCostsInputSchema)
+  .handler(({ context, data }) => {
+    setResponseHeader('Cache-Control', 'no-store')
+    setResponseHeader('Vary', 'Cookie, Authorization')
+    return setSn118InfraCostsService(data, context.session.email)
   })

@@ -85,15 +85,19 @@ import {
   setCathedralEvalSettings,
 } from './cathedral-eval.service'
 import {
+  fetchPopiEconomics,
   fetchPopiStatus,
   fetchPopiTracks,
+  fetchSn118InfraCosts,
   listPopiCapabilities,
   listPopiEvaluations,
+  listPopiPendingCandidates,
   listPopiReceipts,
   mintPopiReceipt,
   recordPopiEvaluation,
   retryPopiEvaluation,
   setPopiSettings,
+  setSn118InfraCosts,
   updatePopiTrackInstructions,
   upsertPopiCapability,
 } from './popi.service'
@@ -112,8 +116,11 @@ import {
   setCathedralEvalSettingsInputSchema,
 } from '../lib/cathedral-eval.schemas'
 import {
+  getPopiEconomicsInputSchema,
+  getSn118InfraCostsInputSchema,
   listPopiCapabilitiesInputSchema,
   listPopiEvaluationsInputSchema,
+  listPopiPendingCandidatesInputSchema,
   listPopiReceiptsInputSchema,
   mintPopiReceiptInputSchema,
   popiStatusInputSchema,
@@ -121,6 +128,7 @@ import {
   recordPopiEvaluationInputSchema,
   retryPopiEvaluationInputSchema,
   setPopiSettingsInputSchema,
+  setSn118InfraCostsInputSchema,
   updatePopiTrackInstructionsInputSchema,
   upsertPopiCapabilityInputSchema,
 } from '../lib/popi.schemas'
@@ -1038,16 +1046,20 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_cathedral_verifier_fleet: 'Validator Cathedral verdicts, disagreements, protocol-38.',
   list_cathedral_eval_leases: 'Cathedral eval leases: status, purpose, failure code.',
   get_popi_status: 'PoPI status, burn, toggles, shadow diff.',
-  get_popi_tracks: 'PoPI track guides, SKILL URLs, repos.',
-  list_popi_receipts: 'PoPI/PoBI/security receipts.',
-  list_popi_capabilities: 'Shipped Capabilities Catalog.',
-  list_popi_evaluations: 'PoPI council evaluations.',
-  upsert_popi_capability: 'Upsert Shipped Capability. Write.',
-  set_popi_settings: 'Set PoPI mode, targets, repos (CAS). Write.',
-  update_popi_track_instructions: 'Update one PoPI track guide (CAS). Write.',
-  record_popi_evaluation: 'Record Stage-1/council verdict. Write.',
-  retry_popi_evaluation: 'Requeue PoPI evaluation retry. Write.',
-  mint_popi_receipt: 'Mint PoPI receipt + catalog. Write.',
+  get_popi_economics: 'SN118 PoPI P&L.',
+  get_sn118_infra_costs: 'Infra costs.',
+  set_sn118_infra_costs: 'Set infra costs. Write.',
+  list_popi_pending_candidates: 'Pending PoPI queue.',
+  get_popi_tracks: 'PoPI tracks & guides.',
+  list_popi_receipts: 'PoPI receipts.',
+  list_popi_capabilities: 'Shipped capabilities.',
+  list_popi_evaluations: 'PoPI evaluations.',
+  upsert_popi_capability: 'Upsert capability. Write.',
+  set_popi_settings: 'Set PoPI policy (CAS). Write.',
+  update_popi_track_instructions: 'Update track guide. Write.',
+  record_popi_evaluation: 'Record PoPI verdict. Write.',
+  retry_popi_evaluation: 'Retry PoPI eval. Write.',
+  mint_popi_receipt: 'Mint PoPI receipt. Write.',
   get_mac_compute_status: 'Mac Compute Sub-IM mode, Tier 2 nodes, VM slots, shadow weights.',
   get_mac_compute_settings: 'Mac Compute IM v2 settings, scoring_params & audit history.',
   list_mac_compute_nodes: 'List attested Apple Silicon Mac Compute nodes (filters/paging).',
@@ -4095,6 +4107,59 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   )
 
   registerTool(
+    'get_popi_economics',
+    {
+      title: 'Get SN118 & PoPI unit economics',
+      description:
+        'SN118 & PoPI unit-economics P&L (since_popi_enforce|7h|24h|7d|30d|custom, optional since/until, tao_usd): fees net of burn, 4-lane inference, council LLM spend, Cathedral attestations, fixed infra, profit, deferred liability, pre/post run-rates. Requires backroom:read.',
+      inputSchema: getPopiEconomicsInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) => result(await fetchPopiEconomics(input)),
+  )
+
+  registerTool(
+    'get_sn118_infra_costs',
+    {
+      title: 'Get SN118 fixed infra cost schedule',
+      description:
+        'Read CAS-versioned monthly fixed infrastructure cost schedule (revision, configured, monthly_total_usd_micros, active/inactive line items, confirmation_hint, recent_revisions). Requires backroom:read.',
+      inputSchema: getSn118InfraCostsInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async () => result(await fetchSn118InfraCosts()),
+  )
+
+  registerTool(
+    'set_sn118_infra_costs',
+    {
+      title: 'Set SN118 fixed infra cost schedule',
+      description:
+        'Update SN118 monthly fixed infrastructure cost items with CAS (expectedRevision from get_sn118_infra_costs), reason (>=8 chars), and exact confirmation "APPLY INFRA COSTS". Audited under signed-in operator actor. Requires backroom:write.',
+      inputSchema: setSn118InfraCostsInputSchema,
+      annotations: toolAnnotations('write', false),
+    },
+    async (input) => write(() => setSn118InfraCosts(input, props.session.email)),
+  )
+
+  registerTool(
+    'list_popi_pending_candidates',
+    {
+      title: 'List pending PoPI council candidates',
+      description:
+        'Read Stage-1-passing candidates awaiting PoPI council review (cursor-paginated via next_cursor, bounded prior_superseded_evaluation_ids on retries). Requires backroom:read.',
+      inputSchema: listPopiPendingCandidatesInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) =>
+      result(
+        compacted(await listPopiPendingCandidates(input), {
+          items: { pin: ['submission_id'] },
+        }),
+      ),
+  )
+
+  registerTool(
     'get_popi_tracks',
     {
       title: 'Get PoPI track instructions & agent discovery manifest',
@@ -4169,7 +4234,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Set PoPI policy settings',
       description:
-        'Mutate SN118 PoPI policy with CAS (expectedVersion from get_popi_status), partial settings patch (mode off|shadow|hybrid|enforce, taper curve/tau/p/half_life, 4-bucket bps summing to 10000, per-bucket capacity targets, min_burn_bps, Phase-1 cost-cut toggles, agent_stage1_quorum 1..3, security_target_repos allowlist, track_instructions), reason (>=8 chars), and exact confirmation "APPLY POPI <MODE>". Audited under signed-in operator actor. Requires backroom:write.',
+        'Mutate SN118 PoPI policy with CAS (expectedVersion from get_popi_status), partial settings patch (mode off|shadow|hybrid|enforce, taper curve/tau/p/half_life, 4-bucket bps summing to 10000, capacity targets, min_burn_bps, Phase-1 cost-cut toggles, council_loop_enabled, agent_stage1_quorum 1..3, security_target_repos, track_instructions), reason (>=8 chars), and confirmation "APPLY POPI <MODE>". Requires backroom:write.',
       inputSchema: setPopiSettingsInputSchema,
       annotations: toolAnnotations('write', true),
     },
@@ -4193,7 +4258,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Record PoPI evaluation / council verdict',
       description:
-        'Record a Stage-1 Researchability Gate result, independent Multi-Model Council votes (novelty, generalizability, product_fit, impact_tier), consensus status, or structured public rejection code (BELOW_RESEARCHABILITY_GATE, ALREADY_SHIPPED_IN_PRODUCT, OVERFIT_OR_BENCH_SPECIFIC, NO_MATERIAL_NOVELTY, HARNESS_ONLY_OPTIMIZATION). Requires backroom:write.',
+        'Record a Stage-1 Researchability Gate result, Multi-Model Council votes (with optional council_billing_mode defaulting to manual_local and per-vote token/cost telemetry), consensus status, or rejection code. Requires backroom:write.',
       inputSchema: recordPopiEvaluationInputSchema,
       annotations: toolAnnotations('write', false),
     },

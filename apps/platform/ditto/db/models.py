@@ -18360,6 +18360,9 @@ class PopiSettings(Base):
     single_pass_generator_gate: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False
     )
+    council_loop_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
     agent_stage1_quorum: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
     security_target_repos: Mapped[list[str] | None] = mapped_column(
         JSONB, nullable=True, default=None
@@ -18567,6 +18570,25 @@ class PopiEvaluation(Base):
     )
     superseded_by: Mapped[str | None] = mapped_column(Text, nullable=True)
     superseded_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    council_prompt_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    council_completion_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    council_reasoning_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    council_cost_microusd: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    council_billing_mode: Mapped[str | None] = mapped_column(Text, nullable=True)
+    council_metered_votes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    council_unmetered_votes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
 
     __table_args__ = (
         CheckConstraint(
@@ -18577,10 +18599,95 @@ class PopiEvaluation(Base):
             "superseded_reason IS NULL OR length(superseded_reason) >= 8",
             name="popi_evaluations_superseded_reason_check",
         ),
+        CheckConstraint(
+            "council_prompt_tokens >= 0 AND council_completion_tokens >= 0 "
+            "AND council_reasoning_tokens >= 0 AND council_cost_microusd >= 0 "
+            "AND council_metered_votes >= 0 AND council_unmetered_votes >= 0",
+            name="popi_evaluations_council_tokens_nonneg_check",
+        ),
+        CheckConstraint(
+            "council_billing_mode IS NULL OR council_billing_mode IN "
+            "('hosted_openrouter', 'direct_provider_key', 'manual_local', 'mixed')",
+            name="popi_evaluations_council_billing_mode_check",
+        ),
         Index("popi_evaluations_track_eval_idx", "track", "evaluated_at"),
         Index("popi_evaluations_submission_idx", "submission_id"),
         Index("popi_evaluations_status_idx", "council_status", "evaluated_at"),
         Index("popi_evaluations_gate_slice_idx", "gate_slice_eligible", "evaluated_at"),
+        Index("popi_evaluations_evaluated_at_idx", "evaluated_at"),
+    )
+
+
+class Sn118InfraCostSettings(Base):
+    """Singleton CAS-guarded operator fixed infrastructure cost schedule."""
+
+    __tablename__ = "sn118_infra_cost_settings"
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, default=1)
+    revision: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    configured: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    items_json: Mapped[list] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    updated_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("id = 1", name="sn118_infra_cost_settings_singleton_check"),
+        CheckConstraint(
+            "revision >= 0", name="sn118_infra_cost_settings_revision_check"
+        ),
+        CheckConstraint(
+            "jsonb_typeof(items_json) = 'array'",
+            name="sn118_infra_cost_settings_items_array_check",
+        ),
+    )
+
+
+class Sn118InfraCostRevision(Base):
+    """Append-only audit history for ``sn118_infra_cost_settings`` mutations."""
+
+    __tablename__ = "sn118_infra_cost_revisions"
+
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    parent_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    configured: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    items_json: Mapped[list] = mapped_column(JSONB, nullable=False)
+    monthly_total_usd_micros: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "revision >= 1 AND parent_revision >= 0 AND parent_revision = revision - 1",
+            name="sn118_infra_cost_revisions_chain_check",
+        ),
+        CheckConstraint(
+            "monthly_total_usd_micros >= 0",
+            name="sn118_infra_cost_revisions_monthly_nonneg_check",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(items_json) = 'array'",
+            name="sn118_infra_cost_revisions_items_array_check",
+        ),
+        CheckConstraint(
+            "length(reason) >= 8",
+            name="sn118_infra_cost_revisions_reason_check",
+        ),
+        CheckConstraint(
+            "length(actor) BETWEEN 1 AND 320",
+            name="sn118_infra_cost_revisions_actor_check",
+        ),
+        Index("sn118_infra_cost_revisions_created_idx", "created_at"),
     )
 
 

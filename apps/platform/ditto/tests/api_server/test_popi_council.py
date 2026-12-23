@@ -1044,3 +1044,199 @@ async def test_council_mac_runner_security_rubric_and_disclosure_guard() -> None
         app_record_req.disclosure_channel == "private_advisory_or_encrypted_submission"
     )
     assert app_record_req.reproducible_poc_required is True
+
+
+# ---------------------------------------------------------------------------
+# PoPI Council Usage & Cost Metering tests
+# ---------------------------------------------------------------------------
+
+
+async def test_openai_compatible_client_extracts_openrouter_usage_cost() -> None:
+    """OpenRouter requests include usage.include=true and extract cost_microusd."""
+    vote_payload = _vote_json(decision="accept", impact_tier="T2")
+    captured: dict[str, object] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured["json"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": vote_payload},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 12_000,
+                    "completion_tokens": 1_500,
+                    "total_tokens": 13_500,
+                    "cost": 0.0425,
+                    "completion_tokens_details": {"reasoning_tokens": 900},
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_cli:
+        client = OpenAICompatibleCouncilClient(
+            CouncilConfig(api_key="test-key"),
+            http_client=http_cli,
+        )
+        resp = await client.evaluate_with_usage(
+            judge=CouncilJudgeSpec("gemini", "google/gemini-4-neon"),
+            system_prompt="sys",
+            user_prompt="usr",
+        )
+
+    req_json = captured["json"]
+    assert isinstance(req_json, dict)
+    assert req_json["usage"] == {"include": True}
+    assert resp.content == vote_payload
+    assert resp.usage.prompt_tokens == 12_000
+    assert resp.usage.completion_tokens == 1_500
+    assert resp.usage.reasoning_tokens == 900
+    assert resp.usage.total_tokens == 13_500
+    assert resp.usage.provider_cost_microusd == 42_500
+    assert resp.usage.cost_microusd == 42_500
+    assert resp.usage.cost_source == "provider_usage_cost"
+    assert resp.usage.billing_mode == "hosted_openrouter"
+    assert resp.usage.latency_ms is not None and resp.usage.latency_ms >= 0
+
+
+async def test_openai_compatible_client_falls_back_to_rate_card_never_zero() -> None:
+    """When usage.cost is absent on a direct provider, rate-card fallback applies."""
+    vote_payload = _vote_json(decision="accept", impact_tier="T1")
+    captured: dict[str, object] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured["json"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": vote_payload},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10_000,
+                    "completion_tokens": 2_000,
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_cli:
+        client = OpenAICompatibleCouncilClient(
+            CouncilConfig(
+                api_base="https://api.openai.com/v1",
+                api_key="sk-direct-test",
+            ),
+            http_client=http_cli,
+        )
+        resp = await client.evaluate_with_usage(
+            judge=CouncilJudgeSpec("openai", "openai/gpt-6.1-sol"),
+            system_prompt="sys",
+            user_prompt="usr",
+        )
+
+    req_json = captured["json"]
+    assert isinstance(req_json, dict)
+    assert "usage" not in req_json  # Not sent to non-OpenRouter base
+    assert resp.usage.provider_cost_microusd is None
+    assert resp.usage.cost_microusd is not None and resp.usage.cost_microusd > 0
+    assert resp.usage.cost_source == "rate_card_estimate"
+    assert resp.usage.billing_mode == "direct_provider_key"
+
+
+async def test_evaluator_persists_metered_rollups_on_popi_evaluation(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Metered judge usage persists into popi_evaluations rollup columns."""
+    from ditto.api_server.popi_council import CouncilModelResponse, CouncilVoteUsage
+
+    class MeteredFakeClient:
+        async def evaluate(
+            self, *, judge: CouncilJudgeSpec, system_prompt: str, user_prompt: str
+        ) -> str:
+            return (
+                await self.evaluate_with_usage(
+                    judge=judge, system_prompt=system_prompt, user_prompt=user_prompt
+                )
+            ).content
+
+        async def evaluate_with_usage(
+            self,
+            *,
+            judge: CouncilJudgeSpec,
+            system_prompt: str,
+            user_prompt: str,
+        ) -> CouncilModelResponse:
+            del judge, system_prompt, user_prompt
+            return CouncilModelResponse(
+                content=_vote_json(decision="accept", impact_tier="T2"),
+                usage=CouncilVoteUsage(
+                    prompt_tokens=8_000,
+                    completion_tokens=1_200,
+                    reasoning_tokens=400,
+                    total_tokens=9_200,
+                    latency_ms=850,
+                    provider_cost_microusd=25_000,
+                    cost_microusd=25_000,
+                    cost_source="provider_usage_cost",
+                    billing_mode="hosted_openrouter",
+                ),
+            )
+
+    evaluator = PopiCouncilEvaluator(CouncilConfig(), client=MeteredFakeClient())
+    async with session_maker() as s, s.begin():
+        _, persisted = await evaluator.evaluate_and_persist(
+            s, _make_artifact(), dry_run=False, now=NOW
+        )
+    assert persisted is not None
+    assert persisted.council_prompt_tokens == 16_000
+    assert persisted.council_completion_tokens == 2_400
+    assert persisted.council_reasoning_tokens == 800
+    assert persisted.council_cost_microusd == 50_000
+    assert persisted.council_billing_mode == "hosted_openrouter"
+    assert persisted.council_metered_votes == 2
+    assert persisted.council_unmetered_votes == 0
+    assert all(v.cost_source == "provider_usage_cost" for v in persisted.council_votes)
+
+
+def test_estimate_council_cost_microusd_exact_match_only() -> None:
+    """Only explicit rate-card entries are estimated; unknown models stay unmetered."""
+    from ditto.api_server.popi_council import (
+        estimate_council_cost_microusd,
+        extract_council_usage,
+    )
+
+    known = CouncilJudgeSpec("openai", "openai/gpt-5")
+    mini = CouncilJudgeSpec("openai", "openai/gpt-5-mini")
+    unknown = CouncilJudgeSpec("anthropic", "anthropic/claude-unknown-99")
+
+    exact_cost = estimate_council_cost_microusd(
+        judge=known, prompt_tokens=1_000_000, completion_tokens=1_000_000
+    )
+    assert exact_cost == 17_500_000
+
+    assert (
+        estimate_council_cost_microusd(
+            judge=mini, prompt_tokens=1_000_000, completion_tokens=1_000_000
+        )
+        is None
+    )
+    assert (
+        estimate_council_cost_microusd(
+            judge=unknown, prompt_tokens=1_000_000, completion_tokens=1_000_000
+        )
+        is None
+    )
+
+    unmetered_usage = extract_council_usage(
+        {"prompt_tokens": 10_000, "completion_tokens": 2_000},
+        judge=mini,
+        billing_mode="direct_provider_key",
+    )
+    assert unmetered_usage.cost_microusd is None
+    assert unmetered_usage.cost_source == "unmetered"
