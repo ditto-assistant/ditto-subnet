@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.567.1 (2026-12-23)
+
+### Bug Fixes
+
+- **platform,backroom**: Pause legacy generator rounds under single_pass_generator_gate
+  ([#3922](https://github.com/ditto-assistant/ditto-subnet/pull/3922),
+  [`ad61b69`](https://github.com/ditto-assistant/ditto-subnet/commit/ad61b693a9bf9268c9fd498526b03df9375ce9c4))
+
+
 ## v0.567.0 (2026-12-23)
 
 ### Features
