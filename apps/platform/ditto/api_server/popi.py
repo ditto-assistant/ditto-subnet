@@ -81,6 +81,17 @@ SETTINGS_ID: Final = 1
 TIER_ORDER: Final[tuple[PopiImpactTier, ...]] = ("T1", "T2", "T3")
 _RETRYABLE_COUNCIL_TRACKS: Final[frozenset[str]] = frozenset({"agent", "generator"})
 DEFAULT_SETTINGS: Final = PopiSettingsValues()
+# Outcomes that never earn the researchability gate slice. Work that is already
+# shipped or not novel is excluded alongside gate failures and overfitting, so
+# re-uploading variants of a known submission cannot farm the slice.
+GATE_SLICE_INELIGIBLE_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "BELOW_RESEARCHABILITY_GATE",
+        "OVERFIT_OR_BENCH_SPECIFIC",
+        "ALREADY_SHIPPED_IN_PRODUCT",
+        "NO_MATERIAL_NOVELTY",
+    }
+)
 
 
 def compute_taper(age_days: float, settings: PopiSettingsValues) -> float:
@@ -206,7 +217,9 @@ def compute_popi_weights(
     linearly to its miner hotkey inside its track bucket (``agent``, ``generator``,
     or ``mac_runner_security``).
     Gate-slice-eligible evaluations inside the rolling ``gate_window_days`` window
-    split the gate engagement bucket equally per qualifying submission.
+    split the gate engagement bucket equally per owner coldkey: each coldkey holds
+    one slot, paid to the hotkey of its newest qualifying submission, however many
+    submissions, hotkeys, or tracks it uses.
 
     Dynamic innovation-scaled emission burn: each bucket unlocks
     ``utilization_b = min(1.0, active_load_b / target_b)`` of its configured
@@ -253,17 +266,14 @@ def compute_popi_weights(
             gen_raw[hk] = gen_raw.get(hk, 0.0) + effective
             gen_counts[hk] = gen_counts.get(hk, 0) + 1
 
-    # Deduplicate gate-eligible evaluations per (track, submission_id) in rolling window
-    seen_gate_subs: set[tuple[str, str]] = set()
+    # One gate slot per owner coldkey: keep its newest qualifying evaluation.
+    gate_slots: dict[str, tuple[datetime, str, str]] = {}
     for ev in gate_evaluations:
         if ev.superseded_at is not None:
             continue
         if not ev.gate_slice_eligible or not ev.stage1_gate_passed:
             continue
-        if ev.rejection_code in (
-            "BELOW_RESEARCHABILITY_GATE",
-            "OVERFIT_OR_BENCH_SPECIFIC",
-        ):
+        if ev.rejection_code in GATE_SLICE_INELIGIBLE_CODES:
             continue
         ev_time = (
             ev.evaluated_at.astimezone(UTC)
@@ -272,12 +282,13 @@ def compute_popi_weights(
         )
         if ev_time < window_start:
             continue
-        key = (ev.track, ev.submission_id)
-        if key in seen_gate_subs:
-            continue
-        seen_gate_subs.add(key)
-        hk = ev.miner_hotkey
-        coldkey_by_hotkey.setdefault(hk, ev.miner_coldkey)
+        # The submission id breaks timestamp ties so every reader folds alike.
+        candidate = (ev_time, ev.submission_id, ev.miner_hotkey)
+        held = gate_slots.get(ev.miner_coldkey)
+        if held is None or candidate > held:
+            gate_slots[ev.miner_coldkey] = candidate
+    for coldkey, (_, _, hk) in sorted(gate_slots.items()):
+        coldkey_by_hotkey.setdefault(hk, coldkey)
         gate_raw[hk] = gate_raw.get(hk, 0.0) + 1.0
         gate_counts[hk] = gate_counts.get(hk, 0) + 1
 
@@ -887,9 +898,9 @@ async def record_evaluation(
     if payload.gate_slice_eligible is not None:
         gate_eligible = payload.gate_slice_eligible
     else:
-        gate_eligible = payload.stage1_gate_passed and rejection_code not in (
-            "BELOW_RESEARCHABILITY_GATE",
-            "OVERFIT_OR_BENCH_SPECIFIC",
+        gate_eligible = (
+            payload.stage1_gate_passed
+            and rejection_code not in GATE_SLICE_INELIGIBLE_CODES
         )
 
     ev = PopiEvaluation(

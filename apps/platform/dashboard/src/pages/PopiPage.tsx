@@ -43,8 +43,8 @@ const BUCKET_META: Record<
   },
   gate_slice: {
     label: "Researchability Gate",
-    unit: "submissions",
-    desc: "Recent submissions clearing Stage-1 researchability",
+    unit: "owners",
+    desc: "Owners with a recent novel submission clearing Stage-1 (one slot each)",
   },
 };
 

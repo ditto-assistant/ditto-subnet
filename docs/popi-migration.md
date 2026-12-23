@@ -231,6 +231,7 @@ In `shadow` mode, Platform serves `popi_weight_envelope` on `LedgerResponse`, va
 **Observe in `get_popi_status` over 1–3 weight epochs:**
 - `shadow_vs_live_diff` and `shadow_l1_distance` behave as expected given minted receipts and rolling `gate_window_days` evaluations.
 - `bucket_utilization.{agent_popi,generator_pobi,gate_slice}` shows accurate `active_load / target`, `paid_bps`, and `burned_bps`.
+- `gate_slice.active_load` counts owner coldkeys, not uploads: each owner holds one slot per `gate_window_days`, and `ALREADY_SHIPPED_IN_PRODUCT` or `NO_MATERIAL_NOVELTY` rejections hold none.
 - `effective_burn_bps` matches `10000 - sum(paid_bps)` (confirming under-utilized buckets burn cleanly instead of overpaying capital).
 - Validators adopt the `popi_weight_envelope` without errors.
 
