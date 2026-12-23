@@ -257,6 +257,44 @@ class TestPrescreenBatches:
             "prescreen tick failed: RuntimeError: boom"
         ]
 
+    async def test_single_pass_generator_gate_blocks_new_prescreen_batches(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ditto.api_models.popi import (
+            PopiSettingsUpdate,
+            PopiSettingsValues,
+            popi_settings_confirmation,
+        )
+        from ditto.api_server import popi as popi_lane
+
+        _install(app, session_maker)
+        await _enable(client)
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        await _seed_queue(session_maker)
+
+        async with session_maker() as session, session.begin():
+            await popi_lane.apply_settings(
+                session,
+                PopiSettingsUpdate(
+                    expected_version=0,
+                    settings=PopiSettingsValues(
+                        mode="enforce",
+                        single_pass_generator_gate=True,
+                    ),
+                    reason="test prescreen pause under single_pass_generator_gate",
+                    actor="test@heyditto.ai",
+                    confirmation=popi_settings_confirmation("enforce"),
+                ),
+            )
+
+        assert await _tick(session_maker) == []
+        assert await _batches(session_maker) == []
+
 
 def test_seconds_until_epoch_follows_the_chain_head() -> None:
     """The next epoch fires at next_epoch_block; each further one adds tempo

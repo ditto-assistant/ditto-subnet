@@ -1086,11 +1086,12 @@ describe('generator competition MCP tools', () => {
     }
     const loop = {
       available: true,
-      status: { last_tick_at: null, last_success_at: null, last_error: null, last_actions: ['round 12: skipped'], ticks: 1 },
+      status: { last_tick_at: null, last_success_at: null, last_error: null, last_actions: ['round 12: skipped'], ticks: 1, last_skip_reason: 'single_pass_generator_gate_active' },
       schedule: { mode: 'enforce', epochs_per_round: 4 },
       skip_unchanged_rounds: true,
       skipped_rounds: 3,
       last_skipped_round: { round_index: 12, reason: 'skipped_unchanged', carried_from_round: 11, skipped_at: '2026-11-04T05:00:00Z' },
+      single_pass_generator_gate: true,
     }
     vi.stubGlobal('fetch', vi.fn(async (url: string) => (
       url.includes('/rounds/loop')
@@ -1108,9 +1109,11 @@ describe('generator competition MCP tools', () => {
         .toMatchObject({ summary: { status: 'skipped', skip_reason: 'skipped_unchanged', carried_from_round: 11 } })
       expect(json(await reader.client.callTool({ name: 'get_generator_round_loop', arguments: {} })))
         .toMatchObject({
+          status: { last_skip_reason: 'single_pass_generator_gate_active' },
           skip_unchanged_rounds: true,
           skipped_rounds: 3,
           last_skipped_round: { round_index: 12, reason: 'skipped_unchanged', carried_from_round: 11 },
+          single_pass_generator_gate: true,
         })
     } finally {
       await reader.client.close()

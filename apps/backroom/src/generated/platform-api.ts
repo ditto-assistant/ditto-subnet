@@ -33465,6 +33465,8 @@ export interface components {
             available: boolean;
             last_skipped_round?: components["schemas"]["GeneratorRoundSkipView"] | null;
             schedule: components["schemas"]["GeneratorRoundSchedule"] | null;
+            /** Single Pass Generator Gate */
+            single_pass_generator_gate?: boolean | null;
             /** Skip Unchanged Rounds */
             skip_unchanged_rounds?: boolean | null;
             /**
@@ -33483,6 +33485,8 @@ export interface components {
             last_actions: string[];
             /** Last Error */
             last_error: string | null;
+            /** Last Skip Reason */
+            last_skip_reason?: string | null;
             /** Last Success At */
             last_success_at: string | null;
             /** Last Tick At */

@@ -891,6 +891,7 @@ export const generatorRoundLoopSchema = z.object({
       last_error: z.string().nullable(),
       last_actions: z.array(z.string()),
       ticks: z.number().int(),
+      last_skip_reason: z.string().nullable().optional().default(null),
     })
     .nullable(),
   schedule: roundScheduleSchema.nullable(),
@@ -908,6 +909,7 @@ export const generatorRoundLoopSchema = z.object({
     .nullable()
     .optional()
     .default(null),
+  single_pass_generator_gate: z.boolean().nullable().optional().default(null),
 })
 
 const generatorScorerHeartbeatSchema = z.object({

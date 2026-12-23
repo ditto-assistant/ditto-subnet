@@ -650,6 +650,9 @@ class GeneratorRoundLoopStatus(RoundModel):
     last_error: str | None
     last_actions: list[str]
     ticks: int
+    last_skip_reason: str | None = None
+    """Why the last tick skipped opening/committing new legacy rounds, if any
+    (e.g. ``mode_off`` or ``single_pass_generator_gate_active``)."""
 
 
 # --- scorer -----------------------------------------------------------------

@@ -49,6 +49,7 @@ from ditto.api_models.generator_rounds import (
     RoundSourceColumn,
 )
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_server import popi as popi_lane
 from ditto.api_server.generator_competition import (
     load_settings,
     scorer_request_error,
@@ -274,6 +275,12 @@ async def open_prescreen(
         or next_round_in is None
         or next_round_in <= PRESCREEN_TTL.total_seconds()
     ):
+        return None
+    # Match validator_generator_round.request_generator_round_job: when PoPI's
+    # single-pass generator gate is active, validators receive 204 before
+    # _lease_prescreen_job, so opening a batch would only burn scorer compute.
+    popi_settings, _ = await popi_lane.load_settings(session)
+    if popi_settings.single_pass_generator_gate:
         return None
     await session.execute(
         text("SELECT pg_advisory_xact_lock(:key)"), {"key": _OPEN_LOCK_KEY}

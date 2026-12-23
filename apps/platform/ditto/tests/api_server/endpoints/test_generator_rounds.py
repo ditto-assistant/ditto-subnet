@@ -3539,3 +3539,252 @@ class TestRoundDatasetChunks:
         assert resp.status_code == 200, resp.text
         assert resp.json()["next_offset"] is None
         assert base64.b64decode(resp.json()["chunk_base64"]) == b"{}"
+
+
+class TestPopiSinglePassGeneratorGate:
+    """When ``popi_settings.single_pass_generator_gate`` is enabled,
+    ``validator_generator_round`` returns 204 for legacy multi-epoch panel
+    leases. ``GeneratorRoundLoop`` / ``advance_rounds`` must match that exact
+    gate (regardless of ``popi_settings.mode``) so it stops committing/opening
+    doomed legacy rounds while keeping single-pass Stage-1 qualification,
+    in-flight round closure, and past-round reveals intact."""
+
+    async def _set_popi_gate(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        *,
+        expected_version: int,
+        enabled: bool,
+        mode: str = "enforce",
+    ) -> int:
+        from ditto.api_models.popi import (
+            PopiSettingsUpdate,
+            PopiSettingsValues,
+            popi_settings_confirmation,
+        )
+        from ditto.api_server import popi as popi_lane
+
+        async with session_maker() as session, session.begin():
+            view = await popi_lane.apply_settings(
+                session,
+                PopiSettingsUpdate(
+                    expected_version=expected_version,
+                    settings=PopiSettingsValues(
+                        mode=mode,  # type: ignore[arg-type]
+                        single_pass_generator_gate=enabled,
+                    ),
+                    reason=f"test single_pass_generator_gate={enabled} mode={mode}",
+                    actor="test@heyditto.ai",
+                    confirmation=popi_settings_confirmation(mode),  # type: ignore[arg-type]
+                ),
+            )
+            return view.version
+
+    async def test_loop_skips_rounds_under_single_pass_gate_and_resumes(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ditto.api_server.generator_rounds import (
+            SINGLE_PASS_GENERATOR_GATE_SKIP_REASON,
+        )
+
+        chain = _install(app, session_maker)
+        await _apply_settings(client, validator_rounds_enabled=True)
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        _patch_lane(monkeypatch)
+        await _register_default(client)
+        await _qualify_all(session_maker)
+        # Seed an unqualified generator so we verify single-pass Stage-1
+        # qualification (/generator-scorer/work) remains completely untouched.
+        unqualified_id = await _seed_generator(
+            session_maker,
+            hotkey="5GenStageOne",
+            owner="coldkey:stage1",
+            salt="s1",
+            qualified=False,
+        )
+
+        loop = GeneratorRoundLoop(app_state=app.state, session_maker=session_maker)
+        app.state.generator_round_loop = loop
+
+        def _set_epoch(epoch: int) -> None:
+            chain.read_epoch_schedule = AsyncMock(
+                return_value=SimpleNamespace(
+                    subnet_epoch_index=epoch,
+                    last_epoch_block=epoch * 360,
+                    tempo=360,
+                    block=epoch * 360 + 5,
+                    next_epoch_block=(epoch + 1) * 360,
+                )
+            )
+            chain.get_finalized_block_hash = AsyncMock(return_value=_BLOCK)
+
+        # Enable single_pass_generator_gate with mode="off" first to prove the
+        # gate applies whenever single_pass_generator_gate=True regardless of
+        # popi_settings.mode (matching validator_generator_round.py).
+        ver = await self._set_popi_gate(
+            session_maker, expected_version=0, enabled=True, mode="off"
+        )
+        _set_epoch(12)
+        actions = await loop.tick()
+        assert actions.skip_reason == SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
+        assert any(SINGLE_PASS_GENERATOR_GATE_SKIP_REASON in a for a in actions.actions)
+        assert loop.status.last_skip_reason == SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
+
+        async with session_maker() as session:
+            assert (await session.scalars(select(GeneratorRound))).all() == []
+
+        # Also check enforce mode at subsequent round boundaries: zero new
+        # rounds committed, opened, or voided, and zero round-work leased.
+        ver = await self._set_popi_gate(
+            session_maker, expected_version=ver, enabled=True, mode="enforce"
+        )
+        _set_epoch(16)
+        actions = await loop.tick()
+        assert actions.skip_reason == SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
+        assert loop.status.last_skip_reason == SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
+        async with session_maker() as session:
+            assert (await session.scalars(select(GeneratorRound))).all() == []
+
+        # Admin loop and preview endpoints surface the skip reason cleanly.
+        loop_body = (await client.get(f"{_ROUNDS_URL}/loop", headers=_ADMIN)).json()
+        assert loop_body["available"] is True
+        assert loop_body["single_pass_generator_gate"] is True
+        assert (
+            loop_body["status"]["last_skip_reason"]
+            == SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
+        )
+        assert any(
+            SINGLE_PASS_GENERATOR_GATE_SKIP_REASON in a
+            for a in loop_body["status"]["last_actions"]
+        )
+        preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
+        assert any(
+            SINGLE_PASS_GENERATOR_GATE_SKIP_REASON in b for b in preview["blockers"]
+        )
+
+        # challenge-scorer gets no legacy round generation work, while
+        # single-pass Stage-1 qualification (/work) is still leased normally.
+        assert (
+            await client.get("/api/v1/generator-scorer/round-work", headers=_SCORER)
+        ).json()["work"] is None
+        qual_work = (
+            await client.get("/api/v1/generator-scorer/work", headers=_SCORER)
+        ).json()["work"]
+        assert qual_work is not None
+        assert qual_work["submission_id"] == str(unqualified_id)
+
+        # Disable single_pass_generator_gate: normal commit + open resumes.
+        await self._set_popi_gate(
+            session_maker, expected_version=ver, enabled=False, mode="enforce"
+        )
+        _set_epoch(19)
+        resumed = await loop.tick()
+        assert resumed.skip_reason is None
+        assert loop.status.last_skip_reason is None
+        assert "round 5: committed" in resumed.actions
+        loop_body = (await client.get(f"{_ROUNDS_URL}/loop", headers=_ADMIN)).json()
+        assert loop_body["single_pass_generator_gate"] is False
+        assert loop_body["status"]["last_skip_reason"] is None
+
+        _set_epoch(20)
+        opened = await loop.tick()
+        assert opened.skip_reason is None
+        assert "round 5: generating" in opened.actions
+        assert "round 6: committed" in opened.actions
+        async with session_maker() as session:
+            rnd5 = await get_round(session, 5)
+            rnd6 = await get_round(session, 6)
+            assert rnd5 is not None and rnd5.status == "generating"
+            assert rnd6 is not None and rnd6.status == "committed"
+
+    async def test_running_and_precommitted_rounds_drain_under_single_pass_gate(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An already-running round (like SN118 round 26318) still closes
+        cleanly at round end, a pre-committed successor voids without opening
+        or burning challenge-scorer compute, and past rounds still reveal."""
+        from ditto.api_server.generator_rounds import (
+            SINGLE_PASS_GENERATOR_GATE_SKIP_REASON,
+        )
+
+        _install(app, session_maker)
+        await _apply_settings(client, validator_rounds_enabled=True)
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        _patch_lane(monkeypatch)
+        await _register_default(client)
+        await _qualify_all(session_maker)
+
+        # Commit round 1 at epoch 3, open & generate round 1 at epoch 4 (this
+        # also pre-commits round 2, matching the live 26318-running /
+        # 26319-committed state).
+        await _advance(session_maker, 3)
+        await _advance(session_maker, 4)
+        await _generate_round(client)
+        async with session_maker() as session:
+            r1 = await get_round(session, 1)
+            r2 = await get_round(session, 2)
+            assert r1 is not None and r1.status == "running"
+            assert r2 is not None and r2.status == "committed"
+
+        # Enable single_pass_generator_gate while round 1 is running.
+        await self._set_popi_gate(
+            session_maker, expected_version=0, enabled=True, mode="enforce"
+        )
+
+        # Mid-round tick (epoch 5): round 1 stays running, round 2 stays
+        # untouched, and no round 3 is committed.
+        actions = await _advance(session_maker, 5)
+        assert any(SINGLE_PASS_GENERATOR_GATE_SKIP_REASON in a for a in actions)
+        async with session_maker() as session:
+            r1 = await get_round(session, 1)
+            r2 = await get_round(session, 2)
+            assert r1 is not None and r1.status == "running"
+            assert r2 is not None and r2.status == "committed"
+            assert await get_round(session, 3) is None
+
+        # Round 2 boundary (epoch 8): round 1 closes cleanly at round end,
+        # pre-committed round 2 voids unopened (never entering generating),
+        # and no round 3 is committed.
+        actions = await _advance(session_maker, 8)
+        assert "round 1: void at round end" in actions
+        assert f"round 2: void ({SINGLE_PASS_GENERATOR_GATE_SKIP_REASON})" in actions
+        async with session_maker() as session:
+            r1 = await get_round(session, 1)
+            r2 = await get_round(session, 2)
+            assert r1 is not None and r1.status == "void"
+            assert r2 is not None and r2.status == "void"
+            assert r2.seed is None
+            assert r2.dataset_sha256 is None
+            assert SINGLE_PASS_GENERATOR_GATE_SKIP_REASON in (r2.void_reason or "")
+            assert await get_round(session, 3) is None
+
+        # No round work is leased to challenge-scorer.
+        assert (
+            await client.get("/api/v1/generator-scorer/round-work", headers=_SCORER)
+        ).json()["work"] is None
+
+        # Next round boundary (epoch 12): no round 3 or 4 row is created at all,
+        # and past final rounds still reveal once privacy_window_rounds elapses.
+        await _advance(session_maker, 12)
+        async with session_maker() as session:
+            assert await get_round(session, 3) is None
+            assert await get_round(session, 4) is None
+
+        await _advance(session_maker, 20)
+        async with session_maker() as session:
+            r1 = await get_round(session, 1)
+            r2 = await get_round(session, 2)
+            assert r1 is not None and r1.revealed_at is not None
+            assert r2 is not None and r2.revealed_at is not None
+            assert await get_round(session, 5) is None
+            assert await get_round(session, 6) is None
