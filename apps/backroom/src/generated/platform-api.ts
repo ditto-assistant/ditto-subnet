@@ -4338,6 +4338,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/popi/evaluations/{evaluation_id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retry Popi Evaluation */
+        post: operations["retry_popi_evaluation_api_v1_admin_popi_evaluations__evaluation_id__retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/popi/receipts": {
         parameters: {
             query?: never;
@@ -42300,6 +42317,8 @@ export interface components {
             created_at: string;
             /** Created By */
             created_by: string;
+            /** Generator Semver */
+            generator_semver?: string | null;
             /**
              * Shipped At
              * Format: date-time
@@ -42326,6 +42345,8 @@ export interface components {
             actor: string;
             /** Blog Post Url */
             blog_post_url: string;
+            /** Generator Semver */
+            generator_semver?: string | null;
             /** Shipped At */
             shipped_at?: string | null;
             /** Slug */
@@ -42494,6 +42515,21 @@ export interface components {
              */
             track: "agent" | "generator" | "mac_runner_security";
         };
+        /**
+         * PopiEvaluationRetryRequest
+         * @description Supersede an existing evaluation row so ``popi_council_loop`` re-evaluates it.
+         */
+        PopiEvaluationRetryRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Reason */
+            reason: string;
+        };
         /** PopiEvaluationRow */
         PopiEvaluationRow: {
             /** Cited Blog Url */
@@ -42556,6 +42592,12 @@ export interface components {
             stage1_score?: number | null;
             /** Submission Id */
             submission_id: string;
+            /** Superseded At */
+            superseded_at?: string | null;
+            /** Superseded By */
+            superseded_by?: string | null;
+            /** Superseded Reason */
+            superseded_reason?: string | null;
             /** Target Repo */
             target_repo?: string | null;
             /**
@@ -42677,6 +42719,8 @@ export interface components {
             feature_summary: string;
             /** Feature Title */
             feature_title: string;
+            /** Generator Semver */
+            generator_semver?: string | null;
             /**
              * Impact Tier
              * @enum {string}
@@ -42753,6 +42797,8 @@ export interface components {
             feature_summary: string;
             /** Feature Title */
             feature_title: string;
+            /** Generator Semver */
+            generator_semver?: string | null;
             /**
              * Impact Tier
              * @enum {string}
@@ -69924,6 +69970,7 @@ export interface operations {
                 council_status?: ("accepted" | "rejected" | "needs_tiebreaker" | "needs_human_review" | "gate_only") | null;
                 submission_id?: string | null;
                 miner_coldkey?: string | null;
+                include_superseded?: boolean;
                 limit?: number;
                 offset?: number;
             };
@@ -69972,6 +70019,43 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiEvaluationRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retry_popi_evaluation_api_v1_admin_popi_evaluations__evaluation_id__retry_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                evaluation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiEvaluationRetryRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };

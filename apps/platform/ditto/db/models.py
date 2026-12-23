@@ -18370,6 +18370,7 @@ class PopiCapability(Base):
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     blog_post_url: Mapped[str] = mapped_column(Text, nullable=False)
     track: Mapped[str] = mapped_column(Text, nullable=False)
+    generator_semver: Mapped[str | None] = mapped_column(Text, nullable=True)
     shipped_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
@@ -18379,6 +18380,11 @@ class PopiCapability(Base):
     )
 
     __table_args__ = (
+        CheckConstraint(
+            "generator_semver IS NULL OR "
+            "generator_semver ~ '^[0-9]+\\.[0-9]+\\.[0-9]+$'",
+            name="popi_capabilities_generator_semver_check",
+        ),
         Index("popi_capabilities_track_shipped_idx", "track", "shipped_at"),
     )
 
@@ -18410,6 +18416,7 @@ class PopiReceipt(Base):
     revocation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     disclosure_channel: Mapped[str | None] = mapped_column(Text, nullable=True)
     target_repo: Mapped[str | None] = mapped_column(Text, nullable=True)
+    generator_semver: Mapped[str | None] = mapped_column(Text, nullable=True)
     minted_by: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
@@ -18471,6 +18478,11 @@ class PopiReceipt(Base):
             name="popi_receipts_target_repo_check",
         ),
         CheckConstraint(
+            "generator_semver IS NULL OR "
+            "generator_semver ~ '^[0-9]+\\.[0-9]+\\.[0-9]+$'",
+            name="popi_receipts_generator_semver_check",
+        ),
+        CheckConstraint(
             "length(minted_by) BETWEEN 1 AND 320", name="popi_receipts_minted_by_check"
         ),
         UniqueConstraint(
@@ -18520,8 +18532,21 @@ class PopiEvaluation(Base):
     evaluated_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
+    superseded_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    superseded_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    superseded_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
+        CheckConstraint(
+            "superseded_by IS NULL OR length(superseded_by) BETWEEN 1 AND 320",
+            name="popi_evaluations_superseded_by_check",
+        ),
+        CheckConstraint(
+            "superseded_reason IS NULL OR length(superseded_reason) >= 8",
+            name="popi_evaluations_superseded_reason_check",
+        ),
         Index("popi_evaluations_track_eval_idx", "track", "evaluated_at"),
         Index("popi_evaluations_submission_idx", "submission_id"),
         Index("popi_evaluations_status_idx", "council_status", "evaluated_at"),

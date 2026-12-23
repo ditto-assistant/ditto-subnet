@@ -16,6 +16,7 @@ Confirm both PoPI migrations are applied on production Platform Postgres:
 | --- | --- | --- |
 | `apps/platform/alembic/versions/2026_12_20_add_popi_mechanism.py` | `e92a4b7d3f10` | Creates `popi_settings`, `popi_settings_audit`, `popi_capabilities`, `popi_receipts`, `popi_evaluations` (default `mode = 'off'`, all cost-cut toggles `false`). |
 | `apps/platform/alembic/versions/2026_12_20_za_add_popi_dynamic_burn.py` | `f14c8d2a9b31` | Adds dynamic innovation-scaled burn capacity fields (`agent_target_active_credits`, `generator_target_active_credits`, `gate_target_active_submissions`, `min_burn_bps`). |
+| `apps/platform/alembic/versions/2026_12_23_add_popi_eval_retry_and_generator_semver.py` | `e61c3f9a8b52` | Adds evaluation retry superseding metadata (`superseded_at`, `superseded_by`, `superseded_reason`) and optional `generator_semver` tracking on `popi_receipts` and `popi_capabilities`. |
 
 Check the live migration head (read-only):
 
@@ -181,6 +182,24 @@ uv run python -m ditto.api_server.popi_council \
 - `unanimous_accept` / `tiebreaker_accept` → persisted as `council_status = "accepted"` with conservative `recommended_tier` (`T1`/`T2`/`T3`); queue for private productization, then call Backroom MCP `mint_popi_receipt` (`confirmation: "MINT POPI RECEIPT <feature_slug>"`) once merged and blogged.
 - `unanimous_reject` / `tiebreaker_reject` → persisted as `council_status = "rejected"` with structured `rejection_code` and sanitized `public_rationale`.
 - Split without tiebreaker, or any model/JSON/schema error → fails closed to `council_status = "needs_human_review"`.
+
+### 3.1 Inspecting and Retrying Evaluations via Backroom MCP
+
+Use Backroom MCP `list_popi_evaluations` (`backroom:read`, filterable by `track`, `councilStatus`, `submissionId`, `minerColdkey`, `includeSuperseded`) to inspect council outcomes and triage `needs_human_review` rows.
+
+To requeue a stale or transient-error evaluation (for example a single-vote `needs_human_review` row caused by an upstream timeout) without deleting audit history, call `retry_popi_evaluation` (`backroom:write`) with `evaluationId`, `reason` (`>= 8` chars), and `confirmation: "RETRY POPI EVALUATION <evaluationId>"`. Platform validates council-loop eligibility before mutating the row (Stage-1 gate-passing `agent` or `generator` evaluations with an eligible backing submission; manual `mac_runner_security` evaluations or inactive/copy-held/missing submissions return `409` unchanged), stamps `superseded_at` / `superseded_by` / `superseded_reason`, clears any in-memory backoff in `popi_council_loop`, and lets the next council tick recover and re-evaluate `(track, submission_id, source_sha256)` even if the submission has aged past `gate_window_days`.
+
+---
+
+## 3.2 Generator PoBI Semantic Versioning (`generator_semver`)
+
+`dittobench-datagen` releases tied to Generator PoBI improvements follow `MAJOR.MINOR.PATCH` semantic versioning (`^\d+\.\d+\.\d+$`, e.g. `20.0.1`, `20.1.0`, `21.0.0`), recorded optionally via `generator_semver` on `mint_popi_receipt` and `upsert_popi_capability` (and rendered as a version badge on `/popi`):
+
+| Bump | Example | PoBI Tier | Scope & Leaderboard Impact |
+| --- | --- | --- | --- |
+| `PATCH` (`x.y.z`) | `20.0.1` | `T1` | Bug, verifier, or realism fixes within the current benchmark. No leaderboard reset. |
+| `MINOR` (`x.y.0`) | `20.1.0` | `T2` | Reusable new failure-mode or simulator family ported from a miner; additive/rolling minor within the active integer `bench_version`. |
+| `MAJOR` (`x.0.0`) | `21.0.0` | `T3` | Structural benchmark paradigm shift introducing a new integer `bench_version`. |
 
 ---
 

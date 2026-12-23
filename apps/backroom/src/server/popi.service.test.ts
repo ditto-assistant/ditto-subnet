@@ -1,15 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  listPopiEvaluationsInputSchema,
   mintPopiReceiptInputSchema,
+  retryPopiEvaluationInputSchema,
   setPopiSettingsInputSchema,
   upsertPopiCapabilityInputSchema,
 } from '../lib/popi.schemas'
 import {
   fetchPopiStatus,
   listPopiCapabilities,
+  listPopiEvaluations,
   listPopiReceipts,
   mintPopiReceipt,
   recordPopiEvaluation,
+  retryPopiEvaluation,
   setPopiSettings,
   upsertPopiCapability,
 } from './popi.service'
@@ -372,5 +376,177 @@ describe('popi.service', () => {
         council_verdict: { consensus: 'human_override', votes: [] },
       }).success,
     ).toBe(true)
+  })
+
+  it('lists and retries PoPI evaluations and validates generator_semver', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'test-token'
+    process.env.DITTO_PLATFORM_API_URL = 'https://platform.test'
+
+    const evalId = '11111111-2222-4333-8444-555555555555'
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            items: [{ evaluation_id: evalId, council_status: 'needs_human_review' }],
+            count: 1,
+            limit: 20,
+            offset: 0,
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            evaluation_id: evalId,
+            council_status: 'needs_human_review',
+            superseded_at: '2026-12-23T00:00:00Z',
+            superseded_by: 'peyton@heyditto.ai',
+            superseded_reason: 'Pre-#3913 Gemini timeout left single vote',
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            receipt_id: 'rcpt-gen-1',
+            feature_slug: 'calendar-conflict-sim',
+            generator_semver: '20.1.0',
+          }),
+          { status: 201 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            slug: 'calendar-conflict-sim',
+            title: 'Calendar Conflict Simulator',
+            track: 'generator',
+            generator_semver: '20.1.0',
+          }),
+          { status: 201 },
+        ),
+      )
+
+    const evals = await listPopiEvaluations({
+      track: 'agent',
+      councilStatus: 'needs_human_review',
+      submissionId: 'sub-timeout-1',
+      minerColdkey: 'ck1',
+      includeSuperseded: true,
+      limit: 20,
+      offset: 0,
+    })
+    expect(evals.count).toBe(1)
+    const listUrl = String(fetchMock.mock.calls[0]?.[0])
+    expect(listUrl).toContain('/api/v1/admin/popi/evaluations?')
+    expect(listUrl).toContain('track=agent')
+    expect(listUrl).toContain('council_status=needs_human_review')
+    expect(listUrl).toContain('submission_id=sub-timeout-1')
+    expect(listUrl).toContain('miner_coldkey=ck1')
+    expect(listUrl).toContain('include_superseded=true')
+
+    const retried = await retryPopiEvaluation(
+      {
+        evaluationId: evalId,
+        reason: 'Pre-#3913 Gemini timeout left single vote',
+        confirmation: `RETRY POPI EVALUATION ${evalId}`,
+      },
+      'peyton@heyditto.ai',
+    )
+    expect(retried.superseded_by).toBe('peyton@heyditto.ai')
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain(
+      `/api/v1/admin/popi/evaluations/${evalId}/retry`,
+    )
+    const retryBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))
+    expect(retryBody).toEqual({
+      reason: 'Pre-#3913 Gemini timeout left single vote',
+      actor: 'peyton@heyditto.ai',
+      confirmation: `RETRY POPI EVALUATION ${evalId}`,
+    })
+
+    // generator_semver forwarded cleanly on mintPopiReceipt and upsertPopiCapability
+    const rcpt = await mintPopiReceipt(
+      {
+        track: 'generator',
+        miner_coldkey: 'ck1',
+        miner_hotkey: 'hk1',
+        submission_id: 'sub-gen-1',
+        source_sha256: 'c'.repeat(64),
+        feature_slug: 'calendar-conflict-sim',
+        feature_title: 'Calendar Conflict Simulator',
+        feature_summary: 'Reusable failure-mode family.',
+        impact_tier: 'T2',
+        blog_post_url: 'https://heyditto.ai/blog/dittobench-20-1-0',
+        private_merge_attestation_sha: '2'.repeat(64),
+        council_verdict: { consensus: 'human_override', votes: [] },
+        generator_semver: '20.1.0',
+        confirmation: 'MINT POPI RECEIPT calendar-conflict-sim',
+      },
+      'peyton@heyditto.ai',
+    )
+    expect(rcpt.generator_semver).toBe('20.1.0')
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body)).generator_semver).toBe('20.1.0')
+
+    const cap = await upsertPopiCapability(
+      {
+        slug: 'calendar-conflict-sim',
+        title: 'Calendar Conflict Simulator',
+        summary: 'Reusable failure-mode family.',
+        blog_post_url: 'https://heyditto.ai/blog/dittobench-20-1-0',
+        track: 'generator',
+        generator_semver: '20.1.0',
+      },
+      'peyton@heyditto.ai',
+    )
+    expect(cap.generator_semver).toBe('20.1.0')
+    expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body)).generator_semver).toBe('20.1.0')
+
+    // Validation guards
+    expect(listPopiEvaluationsInputSchema.safeParse({ councilStatus: 'bogus' }).success).toBe(false)
+    expect(
+      retryPopiEvaluationInputSchema.safeParse({
+        evaluationId: 'not-a-uuid',
+        reason: 'Long enough reason',
+        confirmation: 'RETRY POPI EVALUATION not-a-uuid',
+      }).success,
+    ).toBe(false)
+    expect(
+      retryPopiEvaluationInputSchema.safeParse({
+        evaluationId: evalId,
+        reason: 'short',
+        confirmation: `RETRY POPI EVALUATION ${evalId}`,
+      }).success,
+    ).toBe(false)
+    expect(
+      upsertPopiCapabilityInputSchema.safeParse({
+        slug: 'gen-semver-check',
+        title: 'Bad Semver',
+        summary: 'Summary.',
+        blog_post_url: 'https://heyditto.ai/blog/gen-semver-check',
+        track: 'generator',
+        generator_semver: 'v20.1.0',
+      }).success,
+    ).toBe(false)
+    expect(
+      mintPopiReceiptInputSchema.safeParse({
+        track: 'generator',
+        miner_coldkey: 'ck1',
+        miner_hotkey: 'hk1',
+        submission_id: 'sub-gen-2',
+        source_sha256: 'c'.repeat(64),
+        feature_slug: 'gen-semver-check',
+        feature_title: 'Bad Semver',
+        feature_summary: 'Summary.',
+        impact_tier: 'T1',
+        blog_post_url: 'https://heyditto.ai/blog/gen-semver-check',
+        private_merge_attestation_sha: '2'.repeat(64),
+        council_verdict: { consensus: 'human_override', votes: [] },
+        generator_semver: '20.1',
+        confirmation: 'MINT POPI RECEIPT gen-semver-check',
+      }).success,
+    ).toBe(false)
   })
 })

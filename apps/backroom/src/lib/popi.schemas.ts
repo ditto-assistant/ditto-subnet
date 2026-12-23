@@ -29,6 +29,7 @@ const popiRejectionCode = z.enum([
 
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/)
 const slug = z.string().regex(/^[a-z0-9][a-z0-9_-]{1,95}$/)
+const semver = z.string().regex(/^\d+\.\d+\.\d+$/)
 
 export const popiSettingsValuesSchema = z.object({
   mode: popiMode,
@@ -129,6 +130,13 @@ export const popiCapabilityPageSchema = z.object({
   offset: z.number().int(),
 })
 
+export const popiEvaluationPageSchema = z.object({
+  items: z.array(z.record(z.string(), z.unknown())),
+  count: z.number().int(),
+  limit: z.number().int(),
+  offset: z.number().int(),
+})
+
 export const popiCapabilityRowSchema = z.record(z.string(), z.unknown())
 export const popiReceiptRowSchema = z.record(z.string(), z.unknown())
 export const popiEvaluationRowSchema = z.record(z.string(), z.unknown())
@@ -155,6 +163,26 @@ export const listPopiCapabilitiesInputSchema = z
   })
   .strict()
 
+export const listPopiEvaluationsInputSchema = z
+  .object({
+    track: popiTrack.optional(),
+    councilStatus: popiCouncilStatus.optional(),
+    submissionId: z.string().min(1).max(128).optional(),
+    minerColdkey: z.string().min(1).max(128).optional(),
+    includeSuperseded: z.boolean().default(false),
+    limit: z.number().int().min(1).max(200).default(50),
+    offset: z.number().int().min(0).max(100000).default(0),
+  })
+  .strict()
+
+export const retryPopiEvaluationInputSchema = z
+  .object({
+    evaluationId: z.string().uuid(),
+    reason: z.string().min(8),
+    confirmation: z.string().min(1).max(128),
+  })
+  .strict()
+
 export const upsertPopiCapabilityInputSchema = z
   .object({
     slug,
@@ -162,6 +190,7 @@ export const upsertPopiCapabilityInputSchema = z
     summary: z.string().min(1).max(2000),
     blog_post_url: z.string().min(1).max(512),
     track: popiTrack,
+    generator_semver: semver.optional(),
     shipped_at: z.string().optional(),
   })
   .strict()
@@ -242,6 +271,7 @@ export const mintPopiReceiptInputSchema = z
     shipped_at: z.string().optional(),
     disclosure_channel: popiDisclosureChannel.optional(),
     target_repo: z.string().min(1).max(200).optional(),
+    generator_semver: semver.optional(),
     confirmation: z.string().min(1).max(128),
   })
   .strict()

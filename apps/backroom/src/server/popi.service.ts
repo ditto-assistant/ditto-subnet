@@ -1,15 +1,18 @@
 import {
   listPopiCapabilitiesInputSchema,
+  listPopiEvaluationsInputSchema,
   listPopiReceiptsInputSchema,
   mintPopiReceiptInputSchema,
   popiCapabilityPageSchema,
   popiCapabilityRowSchema,
+  popiEvaluationPageSchema,
   popiEvaluationRowSchema,
   popiReceiptPageSchema,
   popiReceiptRowSchema,
   popiSettingsViewSchema,
   popiStatusResponseSchema,
   recordPopiEvaluationInputSchema,
+  retryPopiEvaluationInputSchema,
   setPopiSettingsInputSchema,
   upsertPopiCapabilityInputSchema,
 } from '../lib/popi.schemas'
@@ -43,6 +46,39 @@ export async function listPopiCapabilities(rawInput: unknown = {}) {
   return popiCapabilityPageSchema.parse(
     await platformAdminRequest(`${BASE}/capabilities?${params}`),
   )
+}
+
+export async function listPopiEvaluations(rawInput: unknown = {}) {
+  const input = listPopiEvaluationsInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    limit: String(input.limit),
+    offset: String(input.offset),
+    include_superseded: String(input.includeSuperseded),
+  })
+  if (input.track) params.set('track', input.track)
+  if (input.councilStatus) params.set('council_status', input.councilStatus)
+  if (input.submissionId) params.set('submission_id', input.submissionId)
+  if (input.minerColdkey) params.set('miner_coldkey', input.minerColdkey)
+  return popiEvaluationPageSchema.parse(
+    await platformAdminRequest(`${BASE}/evaluations?${params}`),
+  )
+}
+
+export async function retryPopiEvaluation(rawInput: unknown, actor: string) {
+  const input = retryPopiEvaluationInputSchema.parse(rawInput)
+  const payload = await platformAdminRequest(
+    `${BASE}/evaluations/${encodeURIComponent(input.evaluationId)}/retry`,
+    {
+      method: 'POST',
+      actor,
+      body: {
+        reason: input.reason,
+        actor,
+        confirmation: input.confirmation,
+      },
+    },
+  )
+  return popiEvaluationRowSchema.parse(payload)
 }
 
 export async function upsertPopiCapability(rawInput: unknown, actor: string) {

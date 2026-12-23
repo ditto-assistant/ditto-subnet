@@ -37,6 +37,7 @@ PopiRejectionCode = Literal[
 BASIS_POINT_SCALE = 10_000
 HEX64_PATTERN = r"^[0-9a-f]{64}$"
 SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]{1,95}$"
+SEMVER_PATTERN = r"^\d+\.\d+\.\d+$"
 
 DEFAULT_TIER_CREDITS: dict[PopiImpactTier, float] = {
     "T1": 1.0,
@@ -111,6 +112,7 @@ MAC_RUNNER_SECURITY_TRACK_POLICY = PopiSecurityTrackPolicy()
 
 _Hex64 = Annotated[str, Field(pattern=HEX64_PATTERN)]
 _Slug = Annotated[str, Field(pattern=SLUG_PATTERN)]
+_Semver = Annotated[str, Field(pattern=SEMVER_PATTERN, max_length=64)]
 _Bps = Annotated[int, Field(ge=0, le=BASIS_POINT_SCALE)]
 
 
@@ -257,6 +259,7 @@ class PopiCapabilityRow(BaseModel):
     summary: str
     blog_post_url: str
     track: PopiTrack
+    generator_semver: str | None = None
     shipped_at: datetime
     created_by: str
     created_at: datetime
@@ -270,6 +273,7 @@ class PopiCapabilityUpsertRequest(BaseModel):
     summary: Annotated[str, Field(min_length=1, max_length=2000)]
     blog_post_url: Annotated[str, Field(min_length=1, max_length=512)]
     track: PopiTrack
+    generator_semver: _Semver | None = None
     shipped_at: datetime | None = None
     actor: Annotated[str, Field(min_length=1, max_length=320)] = "admin_api"
 
@@ -309,6 +313,7 @@ class PopiReceiptRow(BaseModel):
     revocation_reason: str | None = None
     disclosure_channel: PopiDisclosureChannel | None = None
     target_repo: str | None = None
+    generator_semver: str | None = None
     minted_by: str
     created_at: datetime
 
@@ -335,6 +340,7 @@ class PopiReceiptMintRequest(BaseModel):
     target_repo: Annotated[
         str | None, Field(default=None, min_length=1, max_length=200)
     ] = None
+    generator_semver: _Semver | None = None
     actor: Annotated[str, Field(min_length=1, max_length=320)] = "admin_api"
     confirmation: Annotated[str, Field(min_length=1, max_length=128)]
 
@@ -442,6 +448,16 @@ class PopiEvaluationRecordRequest(BaseModel):
         return self
 
 
+class PopiEvaluationRetryRequest(BaseModel):
+    """Supersede an existing evaluation row so ``popi_council_loop`` re-evaluates it."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    reason: Annotated[str, Field(min_length=8)]
+    actor: Annotated[str, Field(min_length=1, max_length=320)] = "admin_api"
+    confirmation: Annotated[str, Field(min_length=1, max_length=128)]
+
+
 class PopiEvaluationRow(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
@@ -468,6 +484,9 @@ class PopiEvaluationRow(BaseModel):
     redacted_for_responsible_disclosure: bool = False
     recorded_by: str
     evaluated_at: datetime
+    superseded_at: datetime | None = None
+    superseded_by: str | None = None
+    superseded_reason: str | None = None
 
 
 class PopiEvaluationPage(BaseModel):
