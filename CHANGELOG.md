@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.562.0 (2026-12-23)
+
+### Features
+
+- **platform,backroom**: Automate PoPI council and capability upsert
+  ([#3907](https://github.com/ditto-assistant/ditto-subnet/pull/3907),
+  [`fa94599`](https://github.com/ditto-assistant/ditto-subnet/commit/fa94599ba92dbef8803ffaecf3a5eaba5e0ce640))
+
+
 ## v0.561.1 (2026-12-22)
 
 ### Bug Fixes
