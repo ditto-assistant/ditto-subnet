@@ -1041,13 +1041,6 @@ COUNCIL_FALLBACK_RATE_CARD_MICROUSD_PER_MTOK: Final[dict[str, tuple[int, int]]] 
     "anthropic/claude-sonnet-4.6": (3_000_000, 15_000_000),
     "anthropic/claude-opus-4": (15_000_000, 75_000_000),
 }
-_FAMILY_FALLBACK_RATE_CARD_MICROUSD_PER_MTOK: Final[dict[str, tuple[int, int]]] = {
-    "gemini": (2_500_000, 15_000_000),
-    "google": (2_500_000, 15_000_000),
-    "openai": (2_500_000, 15_000_000),
-    "anthropic": (3_000_000, 15_000_000),
-    "claude": (3_000_000, 15_000_000),
-}
 _MICROUSD_PER_USD: Final = Decimal("1000000")
 _ONE_MILLION: Final = Decimal("1000000")
 
@@ -1095,15 +1088,6 @@ def estimate_council_cost_microusd(
         return None
     model_key = judge.model_id.strip().lower()
     rates = COUNCIL_FALLBACK_RATE_CARD_MICROUSD_PER_MTOK.get(model_key)
-    if rates is None:
-        for prefix, candidate in COUNCIL_FALLBACK_RATE_CARD_MICROUSD_PER_MTOK.items():
-            if model_key.startswith(prefix):
-                rates = candidate
-                break
-    if rates is None:
-        rates = _FAMILY_FALLBACK_RATE_CARD_MICROUSD_PER_MTOK.get(
-            judge.model_family.strip().lower()
-        )
     if rates is None:
         return None
     prompt_rate, completion_rate = rates

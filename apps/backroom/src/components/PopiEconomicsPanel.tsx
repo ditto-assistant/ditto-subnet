@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useServerFn } from '@tanstack/react-start'
 import {
   AlertTriangle,
@@ -149,6 +149,7 @@ export function PopiEconomicsPanel({
   const [savingInfra, setSavingInfra] = useState(false)
   const [infraError, setInfraError] = useState('')
   const [infraSuccess, setInfraSuccess] = useState('')
+  const loadWindowRequestIdRef = useRef(0)
 
   const parseTaoOverride = (): number | undefined => {
     const trimmed = taoUsdOverride.trim()
@@ -161,6 +162,7 @@ export function PopiEconomicsPanel({
     nextWindow: 'since_popi_enforce' | '7h' | '24h' | '7d' | '30d',
     overrideValue?: number,
   ) => {
+    const requestId = ++loadWindowRequestIdRef.current
     setLoadingEconomics(true)
     setEconomicsError('')
     try {
@@ -170,14 +172,18 @@ export function PopiEconomicsPanel({
           ...(overrideValue !== undefined ? { tao_usd: overrideValue } : {}),
         },
       })
+      if (requestId !== loadWindowRequestIdRef.current) return
       setSnapshot(next)
       setSelectedWindow(nextWindow)
     } catch (cause) {
+      if (requestId !== loadWindowRequestIdRef.current) return
       setEconomicsError(
         cause instanceof Error ? cause.message : 'Unable to refresh PoPI economics',
       )
     } finally {
-      setLoadingEconomics(false)
+      if (requestId === loadWindowRequestIdRef.current) {
+        setLoadingEconomics(false)
+      }
     }
   }
 
@@ -223,10 +229,12 @@ export function PopiEconomicsPanel({
     reason.trim().length >= 8 &&
     confirmation.trim() === INFRA_COST_CONFIRMATION &&
     rows.every((row) => {
-      const parsed = Number(row.monthlyUsd)
+      const trimmed = row.monthlyUsd.trim()
+      const parsed = Number(trimmed)
       return (
         /^[a-z0-9][a-z0-9_-]{0,63}$/.test(row.key.trim()) &&
         row.label.trim().length > 0 &&
+        trimmed !== '' &&
         Number.isFinite(parsed) &&
         parsed >= 0
       )

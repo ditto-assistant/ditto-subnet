@@ -170,20 +170,28 @@ async def apply_infra_cost_schedule(
             status_code=400,
             detail=f"confirmation must match exact phrase: {INFRA_COST_CONFIRMATION!r}",
         )
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
     ts = now or datetime.now(UTC)
-    row = await session.get(
-        Sn118InfraCostSettings, _INFRA_SETTINGS_ID, with_for_update=True
-    )
-    if row is None:
-        row = Sn118InfraCostSettings(
+    await session.execute(
+        pg_insert(Sn118InfraCostSettings)
+        .values(
             id=_INFRA_SETTINGS_ID,
             revision=0,
             configured=False,
             items_json=[],
             updated_at=ts,
         )
-        session.add(row)
-        await session.flush()
+        .on_conflict_do_nothing(index_elements=[Sn118InfraCostSettings.id])
+    )
+    row = await session.get(
+        Sn118InfraCostSettings, _INFRA_SETTINGS_ID, with_for_update=True
+    )
+    if row is None:
+        raise HTTPException(
+            status_code=500,
+            detail="failed to initialize sn118_infra_cost_settings singleton",
+        )
 
     if row.revision != payload.expected_revision:
         raise HTTPException(

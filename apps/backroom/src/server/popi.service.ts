@@ -35,8 +35,8 @@ export async function fetchPopiStatus() {
 export async function fetchPopiEconomics(rawInput: unknown = {}) {
   const input = getPopiEconomicsInputSchema.parse(rawInput)
   const params = new URLSearchParams({ window: input.window })
-  if (input.start_at) params.set('start_at', input.start_at)
-  if (input.end_at) params.set('end_at', input.end_at)
+  if (input.since) params.set('since', input.since)
+  if (input.until) params.set('until', input.until)
   if (input.tao_usd !== undefined) params.set('tao_usd', String(input.tao_usd))
   return popiEconomicsSnapshotSchema.parse(
     await platformAdminRequest(`${BASE}/economics?${params}`),
@@ -70,9 +70,9 @@ export async function listPopiPendingCandidates(rawInput: unknown = {}) {
   const input = listPopiPendingCandidatesInputSchema.parse(rawInput)
   const params = new URLSearchParams({
     limit: String(input.limit),
-    offset: String(input.offset),
   })
   if (input.track) params.set('track', input.track)
+  if (input.cursor) params.set('cursor', input.cursor)
   return popiPendingCandidatePageSchema.parse(
     await platformAdminRequest(`${BASE}/pending-candidates?${params}`),
   )

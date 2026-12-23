@@ -29,7 +29,9 @@ Safety and operational invariants:
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import json
 import logging
 import os
 import zlib
@@ -40,7 +42,7 @@ from time import monotonic
 from typing import Any, Final, Literal, Protocol
 from uuid import UUID
 
-from sqlalchemy import Text, cast, exists, func, select, text
+from sqlalchemy import Text, cast, exists, func, select, text, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased, defer
 
@@ -839,30 +841,125 @@ class PopiCouncilLoop:
 # ---------------------------------------------------------------------------
 
 
+MAX_PRIOR_SUPERSEDED_IDS_PER_SUBMISSION: Final[int] = 20
+
+
+class PendingCandidatesCursorError(ValueError):
+    """Raised when a pending-candidates pagination cursor is malformed."""
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingCursor:
+    bucket: int  # 0 = retry, 1 = fresh
+    finalized_at: datetime
+    track: str
+    submission_id: str
+
+
+def _encode_pending_cursor(cand: _GateCandidate) -> str:
+    payload = {
+        "b": 0 if cand.is_retry else 1,
+        "t": cand.finalized_at.astimezone(UTC).isoformat(),
+        "k": cand.track,
+        "s": cand.submission_id,
+    }
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_pending_cursor(raw: str) -> _PendingCursor:
+    try:
+        padded = raw + "=" * (-len(raw) % 4)
+        decoded = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+        if not isinstance(decoded, dict):
+            raise ValueError("cursor payload must be an object")
+        bucket = decoded.get("b")
+        ts_raw = decoded.get("t")
+        track = decoded.get("k")
+        sub_id = decoded.get("s")
+        if bucket not in (0, 1) or isinstance(bucket, bool):
+            raise ValueError("invalid cursor bucket")
+        if (
+            not isinstance(ts_raw, str)
+            or not isinstance(track, str)
+            or not isinstance(sub_id, str)
+        ):
+            raise ValueError("invalid cursor fields")
+        if track not in ("agent", "generator") or not sub_id:
+            raise ValueError("invalid cursor track or submission_id")
+        ts = datetime.fromisoformat(ts_raw)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=UTC)
+        return _PendingCursor(
+            bucket=bucket,
+            finalized_at=ts.astimezone(UTC),
+            track=track,
+            submission_id=sub_id,
+        )
+    except Exception as exc:
+        raise PendingCandidatesCursorError("invalid pending-candidates cursor") from exc
+
+
+def _keyset_after_clause(
+    ts_col: Any,
+    track_literal: str,
+    id_text_col: Any,
+    after: _PendingCursor,
+) -> Any:
+    """SQL predicate matching ``(ts_col, track_literal, id_text_col) > after``."""
+    if track_literal == after.track:
+        return tuple_(ts_col, id_text_col) > (after.finalized_at, after.submission_id)
+    if track_literal > after.track:
+        return ts_col >= after.finalized_at
+    return ts_col > after.finalized_at
+
+
 async def _load_prior_superseded_ids(
     session: AsyncSession,
     candidates: list[_GateCandidate],
+    *,
+    max_per_submission: int = MAX_PRIOR_SUPERSEDED_IDS_PER_SUBMISSION,
 ) -> dict[tuple[str, str, str], tuple[UUID, ...]]:
-    """Fetch all superseded ``evaluation_id``s for a batch of candidates."""
-    if not candidates:
+    """Fetch up to ``max_per_submission`` most-recent superseded IDs per candidate."""
+    if not candidates or max_per_submission <= 0:
         return {}
     sub_ids = list({c.submission_id for c in candidates})
+    ranked = (
+        select(
+            PopiEvaluation.track.label("track"),
+            PopiEvaluation.submission_id.label("submission_id"),
+            PopiEvaluation.source_sha256.label("source_sha256"),
+            PopiEvaluation.evaluation_id.label("evaluation_id"),
+            func.row_number()
+            .over(
+                partition_by=(
+                    PopiEvaluation.track,
+                    PopiEvaluation.submission_id,
+                    PopiEvaluation.source_sha256,
+                ),
+                order_by=(
+                    PopiEvaluation.superseded_at.desc(),
+                    PopiEvaluation.evaluation_id.desc(),
+                ),
+            )
+            .label("rn"),
+        )
+        .where(
+            PopiEvaluation.submission_id.in_(sub_ids),
+            PopiEvaluation.superseded_at.is_not(None),
+        )
+        .subquery()
+    )
     rows = (
         await session.execute(
             select(
-                PopiEvaluation.track,
-                PopiEvaluation.submission_id,
-                PopiEvaluation.source_sha256,
-                PopiEvaluation.evaluation_id,
+                ranked.c.track,
+                ranked.c.submission_id,
+                ranked.c.source_sha256,
+                ranked.c.evaluation_id,
             )
-            .where(
-                PopiEvaluation.submission_id.in_(sub_ids),
-                PopiEvaluation.superseded_at.is_not(None),
-            )
-            .order_by(
-                PopiEvaluation.superseded_at.desc(),
-                PopiEvaluation.evaluation_id.desc(),
-            )
+            .where(ranked.c.rn <= max_per_submission)
+            .order_by(ranked.c.rn.asc())
         )
     ).all()
     grouped: dict[tuple[str, str, str], list[UUID]] = {}
@@ -876,6 +973,7 @@ async def _select_retry_agent_candidates(
     session: AsyncSession,
     *,
     limit: int,
+    after: _PendingCursor | None = None,
 ) -> list[_GateCandidate]:
     if limit <= 0:
         return []
@@ -916,6 +1014,19 @@ async def _select_retry_agent_candidates(
         .subquery()
     )
 
+    agent_id_text = cast(Agent.agent_id, Text)
+    where_clauses: list[Any] = [
+        latest_superseded.c.rn == 1,
+        Agent.status == AgentStatus.SCORED,
+        Agent.shadow.is_(False),
+    ]
+    if after is not None:
+        where_clauses.append(
+            _keyset_after_clause(
+                latest_superseded.c.superseded_at, "agent", agent_id_text, after
+            )
+        )
+
     rows = (
         await session.execute(
             select(
@@ -930,17 +1041,13 @@ async def _select_retry_agent_candidates(
             )
             .join(
                 latest_superseded,
-                (latest_superseded.c.submission_id == cast(Agent.agent_id, Text))
+                (latest_superseded.c.submission_id == agent_id_text)
                 & (latest_superseded.c.source_sha256 == Agent.sha256),
             )
-            .where(
-                latest_superseded.c.rn == 1,
-                Agent.status == AgentStatus.SCORED,
-                Agent.shadow.is_(False),
-            )
+            .where(*where_clauses)
             .order_by(
                 latest_superseded.c.superseded_at.asc(),
-                Agent.agent_id.asc(),
+                agent_id_text.asc(),
             )
             .limit(limit)
         )
@@ -974,6 +1081,7 @@ async def _select_retry_generator_candidates(
     session: AsyncSession,
     *,
     limit: int,
+    after: _PendingCursor | None = None,
 ) -> list[_GateCandidate]:
     if limit <= 0:
         return []
@@ -1014,6 +1122,20 @@ async def _select_retry_generator_candidates(
         .subquery()
     )
 
+    sub_id_text = cast(GeneratorSubmission.submission_id, Text)
+    where_clauses: list[Any] = [
+        latest_superseded.c.rn == 1,
+        GeneratorSubmission.status == "active",
+        GeneratorSubmission.public_default.is_(False),
+        GeneratorSubmission.copy_held_at.is_(None),
+    ]
+    if after is not None:
+        where_clauses.append(
+            _keyset_after_clause(
+                latest_superseded.c.superseded_at, "generator", sub_id_text, after
+            )
+        )
+
     rows = (
         await session.execute(
             select(
@@ -1030,24 +1152,16 @@ async def _select_retry_generator_candidates(
             )
             .join(
                 latest_superseded,
-                (
-                    latest_superseded.c.submission_id
-                    == cast(GeneratorSubmission.submission_id, Text)
-                )
+                (latest_superseded.c.submission_id == sub_id_text)
                 & (
                     latest_superseded.c.source_sha256
                     == GeneratorSubmission.source_sha256
                 ),
             )
-            .where(
-                latest_superseded.c.rn == 1,
-                GeneratorSubmission.status == "active",
-                GeneratorSubmission.public_default.is_(False),
-                GeneratorSubmission.copy_held_at.is_(None),
-            )
+            .where(*where_clauses)
             .order_by(
                 latest_superseded.c.superseded_at.asc(),
-                GeneratorSubmission.submission_id.asc(),
+                sub_id_text.asc(),
             )
             .limit(limit)
         )
@@ -1082,6 +1196,8 @@ async def _select_agent_candidates(
     settings: PopiSettingsValues,
     window_start: datetime,
     limit: int,
+    after: _PendingCursor | None = None,
+    exclude_retries: bool = False,
 ) -> list[_GateCandidate]:
     if limit <= 0:
         return []
@@ -1116,12 +1232,34 @@ async def _select_agent_candidates(
         .subquery()
     )
 
+    agent_id_text = cast(Agent.agent_id, Text)
     already_evaluated = exists().where(
         PopiEvaluation.track == "agent",
-        PopiEvaluation.submission_id == cast(Agent.agent_id, Text),
+        PopiEvaluation.submission_id == agent_id_text,
         PopiEvaluation.source_sha256 == Agent.sha256,
         PopiEvaluation.superseded_at.is_(None),
     )
+
+    where_clauses: list[Any] = [
+        Agent.status == AgentStatus.SCORED,
+        Agent.shadow.is_(False),
+        ~already_evaluated,
+    ]
+    if exclude_retries:
+        has_superseded_retry = exists().where(
+            PopiEvaluation.track == "agent",
+            PopiEvaluation.submission_id == agent_id_text,
+            PopiEvaluation.source_sha256 == Agent.sha256,
+            PopiEvaluation.stage1_gate_passed.is_(True),
+            PopiEvaluation.superseded_at.is_not(None),
+        )
+        where_clauses.append(~has_superseded_retry)
+    if after is not None:
+        where_clauses.append(
+            _keyset_after_clause(
+                score_agg.c.finalized_at, "agent", agent_id_text, after
+            )
+        )
 
     rows = (
         await session.execute(
@@ -1136,12 +1274,8 @@ async def _select_agent_candidates(
                 score_agg.c.finalized_at,
             )
             .join(score_agg, score_agg.c.agent_id == Agent.agent_id)
-            .where(
-                Agent.status == AgentStatus.SCORED,
-                Agent.shadow.is_(False),
-                ~already_evaluated,
-            )
-            .order_by(score_agg.c.finalized_at.asc(), Agent.agent_id.asc())
+            .where(*where_clauses)
+            .order_by(score_agg.c.finalized_at.asc(), agent_id_text.asc())
             .limit(limit)
         )
     ).all()
@@ -1175,34 +1309,53 @@ async def _select_generator_candidates(
     settings: PopiSettingsValues,
     window_start: datetime,
     limit: int,
+    after: _PendingCursor | None = None,
+    exclude_retries: bool = False,
 ) -> list[_GateCandidate]:
     if limit <= 0:
         return []
 
+    sub_id_text = cast(GeneratorSubmission.submission_id, Text)
     already_evaluated = exists().where(
         PopiEvaluation.track == "generator",
-        PopiEvaluation.submission_id == cast(GeneratorSubmission.submission_id, Text),
+        PopiEvaluation.submission_id == sub_id_text,
         PopiEvaluation.source_sha256 == GeneratorSubmission.source_sha256,
         PopiEvaluation.superseded_at.is_(None),
     )
+
+    where_clauses: list[Any] = [
+        GeneratorSubmission.status == "active",
+        GeneratorSubmission.public_default.is_(False),
+        GeneratorSubmission.copy_held_at.is_(None),
+        GeneratorSubmission.round_score.is_not(None),
+        GeneratorSubmission.round_score >= settings.generator_gate_discrimination_floor,
+        GeneratorSubmission.updated_at >= window_start,
+        ~already_evaluated,
+    ]
+    if exclude_retries:
+        has_superseded_retry = exists().where(
+            PopiEvaluation.track == "generator",
+            PopiEvaluation.submission_id == sub_id_text,
+            PopiEvaluation.source_sha256 == GeneratorSubmission.source_sha256,
+            PopiEvaluation.stage1_gate_passed.is_(True),
+            PopiEvaluation.superseded_at.is_not(None),
+        )
+        where_clauses.append(~has_superseded_retry)
+    if after is not None:
+        where_clauses.append(
+            _keyset_after_clause(
+                GeneratorSubmission.updated_at, "generator", sub_id_text, after
+            )
+        )
 
     rows = (
         await session.scalars(
             select(GeneratorSubmission)
             .options(defer(GeneratorSubmission.source_bytes))
-            .where(
-                GeneratorSubmission.status == "active",
-                GeneratorSubmission.public_default.is_(False),
-                GeneratorSubmission.copy_held_at.is_(None),
-                GeneratorSubmission.round_score.is_not(None),
-                GeneratorSubmission.round_score
-                >= settings.generator_gate_discrimination_floor,
-                GeneratorSubmission.updated_at >= window_start,
-                ~already_evaluated,
-            )
+            .where(*where_clauses)
             .order_by(
                 GeneratorSubmission.updated_at.asc(),
-                GeneratorSubmission.submission_id.asc(),
+                sub_id_text.asc(),
             )
             .limit(limit)
         )
@@ -1235,6 +1388,7 @@ async def discover_pending_candidates(
     track: PopiTrack | None = None,
     include_agents: bool = True,
     include_prior_superseded_ids: bool = False,
+    after: _PendingCursor | None = None,
 ) -> list[_GateCandidate]:
     """Discover Stage-1 gate-passing submissions awaiting PoPI council review."""
     if limit <= 0 or track == "mac_runner_security":
@@ -1244,30 +1398,49 @@ async def discover_pending_candidates(
     want_agents = include_agents and (track is None or track == "agent")
     want_generators = track is None or track == "generator"
 
-    retry_agents = (
-        await _select_retry_agent_candidates(session, limit=limit)
-        if want_agents
-        else []
-    )
-    retry_generators = (
-        await _select_retry_generator_candidates(session, limit=limit)
-        if want_generators
-        else []
-    )
-    retries = [*retry_agents, *retry_generators]
-    retries.sort(key=lambda c: (c.finalized_at, c.track, c.submission_id))
-    retries = retries[:limit]
+    retries: list[_GateCandidate] = []
+    if after is None or after.bucket == 0:
+        retry_after = after if (after is not None and after.bucket == 0) else None
+        retry_agents = (
+            await _select_retry_agent_candidates(
+                session, limit=limit, after=retry_after
+            )
+            if want_agents
+            else []
+        )
+        retry_generators = (
+            await _select_retry_generator_candidates(
+                session, limit=limit, after=retry_after
+            )
+            if want_generators
+            else []
+        )
+        retries = [*retry_agents, *retry_generators]
+        retries.sort(key=lambda c: (c.finalized_at, c.track, c.submission_id))
+        retries = retries[:limit]
 
+    fresh_after = after if (after is not None and after.bucket == 1) else None
+    exclude_retries_from_fresh = after is not None
     agents = (
         await _select_agent_candidates(
-            session, settings=settings, window_start=window_start, limit=limit
+            session,
+            settings=settings,
+            window_start=window_start,
+            limit=limit,
+            after=fresh_after,
+            exclude_retries=exclude_retries_from_fresh,
         )
         if want_agents
         else []
     )
     generators = (
         await _select_generator_candidates(
-            session, settings=settings, window_start=window_start, limit=limit
+            session,
+            settings=settings,
+            window_start=window_start,
+            limit=limit,
+            after=fresh_after,
+            exclude_retries=exclude_retries_from_fresh,
         )
         if want_generators
         else []
@@ -1355,26 +1528,31 @@ async def build_pending_candidates_page(
     *,
     track: PopiTrack | None = None,
     limit: int = 50,
-    offset: int = 0,
+    cursor: str | None = None,
     now: datetime | None = None,
 ) -> PopiPendingCandidatePage:
     """Build the read-only pending-candidates page for desktop T3 Council."""
     ts = now or datetime.now(UTC)
+    parsed_cursor = _decode_pending_cursor(cursor) if cursor else None
     settings, _ = await popi_lane.load_settings(session)
-    safe_offset = max(0, offset)
     candidates = await discover_pending_candidates(
         session,
         settings=settings,
         now=ts,
-        limit=limit + safe_offset,
+        limit=limit + 1,
         track=track,
         include_agents=True,
         include_prior_superseded_ids=True,
+        after=parsed_cursor,
     )
-    items = [
-        cand.to_pending_model()
-        for cand in candidates[safe_offset : safe_offset + limit]
-    ]
+    has_more = len(candidates) > limit
+    page_candidates = candidates[:limit]
+    items = [cand.to_pending_model() for cand in page_candidates]
+    next_cursor = (
+        _encode_pending_cursor(page_candidates[-1])
+        if has_more and page_candidates
+        else None
+    )
     return PopiPendingCandidatePage(
         as_of=ts,
         mode=settings.mode,
@@ -1386,5 +1564,6 @@ async def build_pending_candidates_page(
         items=items,
         count=len(items),
         limit=limit,
-        offset=safe_offset,
+        has_more=has_more,
+        next_cursor=next_cursor,
     )

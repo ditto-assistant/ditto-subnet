@@ -1,7 +1,7 @@
 """Add PoPI council LLM usage/cost columns and SN118 fixed infra cost schedule tables.
 
-Revision ID: b94f6c2d1e85
-Revises: a83e5b1c0d74
+Revision ID: c05a7d3e2f96
+Revises: b94f6c2d1e85
 Create Date: 2026-12-23
 
 1. Adds metered usage & cost rollup columns to ``popi_evaluations`` and
@@ -19,8 +19,8 @@ from sqlalchemy.dialects import postgresql
 
 from alembic import op
 
-revision: str = "b94f6c2d1e85"
-down_revision: str | Sequence[str] | None = "a83e5b1c0d74"
+revision: str = "c05a7d3e2f96"
+down_revision: str | Sequence[str] | None = "b94f6c2d1e85"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -213,14 +213,40 @@ def upgrade() -> None:
         "sn118_infra_cost_revisions",
         ["created_at"],
     )
+    op.execute(
+        """CREATE FUNCTION sn118_infra_cost_revisions_immutable()
+        RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          RAISE EXCEPTION 'sn118_infra_cost_revisions is append-only';
+        END $$"""
+    )
+    op.execute(
+        "CREATE TRIGGER sn118_infra_cost_revisions_immutable "
+        "BEFORE UPDATE OR DELETE ON sn118_infra_cost_revisions "
+        "FOR EACH ROW EXECUTE FUNCTION sn118_infra_cost_revisions_immutable()"
+    )
+    op.execute(
+        "CREATE TRIGGER sn118_infra_cost_revisions_no_truncate "
+        "BEFORE TRUNCATE ON sn118_infra_cost_revisions "
+        "FOR EACH STATEMENT EXECUTE FUNCTION sn118_infra_cost_revisions_immutable()"
+    )
 
 
 def downgrade() -> None:
+    op.execute(
+        "DROP TRIGGER sn118_infra_cost_revisions_no_truncate "
+        "ON sn118_infra_cost_revisions"
+    )
+    op.execute(
+        "DROP TRIGGER sn118_infra_cost_revisions_immutable "
+        "ON sn118_infra_cost_revisions"
+    )
     op.drop_index(
         "sn118_infra_cost_revisions_created_idx",
         table_name="sn118_infra_cost_revisions",
     )
     op.drop_table("sn118_infra_cost_revisions")
+    op.execute("DROP FUNCTION sn118_infra_cost_revisions_immutable()")
     op.drop_table("sn118_infra_cost_settings")
 
     op.drop_index(

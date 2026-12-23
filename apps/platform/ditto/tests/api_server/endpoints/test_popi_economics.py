@@ -3,6 +3,7 @@ and manual_local council evaluation recording."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import tarfile
@@ -15,6 +16,8 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.agent_status import AgentStatus
@@ -1053,3 +1056,254 @@ async def test_pending_candidates_feed_and_manual_local_evaluation_recording(
     assert len(manual_rows) == 1
     assert manual_rows[0]["votes"] == 2
     assert manual_rows[0]["cash_cost_microusd"] == 0
+
+
+async def test_infra_cost_revisions_are_immutable_in_db(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """UPDATE, DELETE, and TRUNCATE on sn118_infra_cost_revisions are rejected."""
+    _install(app, session_maker, oracle=_StubPriceOracle(Decimal("400.00")))
+    put_resp = await client.put(
+        "/api/v1/admin/popi/infra-costs",
+        headers=ADMIN_HEADERS,
+        json={
+            "expected_revision": 0,
+            "items": [
+                {
+                    "key": "hetzner_screeners",
+                    "label": "Hetzner screeners",
+                    "category": "screener",
+                    "monthly_usd_micros": 100_000_000,
+                    "active": True,
+                }
+            ],
+            "configured": True,
+            "reason": "Seed revision 1 to test DB immutability triggers",
+            "actor": "peyton@heyditto.ai",
+            "confirmation": INFRA_COST_CONFIRMATION,
+        },
+    )
+    assert put_resp.status_code == 200, put_resp.text
+
+    for sql in (
+        (
+            "UPDATE sn118_infra_cost_revisions "
+            "SET reason = 'tampered reason' WHERE revision = 1"
+        ),
+        "DELETE FROM sn118_infra_cost_revisions WHERE revision = 1",
+        "TRUNCATE sn118_infra_cost_revisions",
+    ):
+        with pytest.raises(DBAPIError, match="append-only"):
+            async with session_maker() as s, s.begin():
+                await s.execute(text(sql))
+
+
+async def test_concurrent_first_infra_cost_updates_return_409_not_500(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Concurrent revision-0 updates serialize cleanly: one 200 and one 409."""
+    _install(app, session_maker, oracle=_StubPriceOracle(Decimal("400.00")))
+    body = {
+        "expected_revision": 0,
+        "items": [
+            {
+                "key": "platform_db",
+                "label": "Cloud SQL Postgres",
+                "category": "database",
+                "monthly_usd_micros": 250_000_000,
+                "active": True,
+            }
+        ],
+        "configured": True,
+        "reason": "Concurrent first-time fixed infra schedule update",
+        "actor": "peyton@heyditto.ai",
+        "confirmation": INFRA_COST_CONFIRMATION,
+    }
+    r1, r2 = await asyncio.gather(
+        client.put("/api/v1/admin/popi/infra-costs", headers=ADMIN_HEADERS, json=body),
+        client.put("/api/v1/admin/popi/infra-costs", headers=ADMIN_HEADERS, json=body),
+    )
+    assert sorted([r1.status_code, r2.status_code]) == [200, 409]
+
+
+async def test_pending_candidates_cursor_pagination_and_bounded_superseded_history(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Cursor pagination does not skip candidates when earlier ones are evaluated,
+    and prior_superseded_evaluation_ids is bounded per submission."""
+    from ditto.api_server.popi_council_loop import (
+        MAX_PRIOR_SUPERSEDED_IDS_PER_SUBMISSION,
+    )
+
+    _install(app, session_maker, oracle=_StubPriceOracle(Decimal("400.00")))
+    now = datetime.now(UTC)
+    async with session_maker() as s, s.begin():
+        await popi_lane.apply_settings(
+            s,
+            PopiSettingsUpdate(
+                expected_version=0,
+                settings=PopiSettingsValues(
+                    mode="enforce",
+                    agent_stage1_quorum=1,
+                    agent_gate_quality_floor=0.70,
+                    generator_gate_discrimination_floor=0.15,
+                    council_loop_enabled=False,
+                ),
+                reason="Test cursor stability and bounded superseded history",
+                actor="peyton@heyditto.ai",
+                confirmation=popi_settings_confirmation("enforce"),
+            ),
+            now=now - timedelta(hours=3),
+        )
+        gen_ids = [uuid4(), uuid4(), uuid4()]
+        gen_shas: list[str] = []
+        # Candidate 0 has 25 superseded evaluations (retry bucket = 0);
+        # Candidates 1 & 2 are fresh (bucket = 1), ordered by updated_at ASC.
+        for idx, gid in enumerate(gen_ids):
+            gen_tar, gsha = _make_tar_gz({"gen.go": f"package gen // {idx}\n"})
+            gen_shas.append(gsha)
+            s.add(
+                GeneratorSubmission(
+                    submission_id=gid,
+                    owner_key=f"coldkey:ck-cur-{idx}",
+                    miner_hotkey=f"hk-cur-{idx}",
+                    source_sha256=gsha,
+                    tree_sha256=hashlib.sha256(f"tree-cur-{idx}".encode()).hexdigest(),
+                    source_bytes=gen_tar,
+                    size_bytes=len(gen_tar),
+                    module=f"example.com/miner/cur-{idx}",
+                    go_version="1.23",
+                    file_count=1,
+                    status="active",
+                    next_run_at=now - timedelta(minutes=30 - idx * 5),
+                    submitted_at=now - timedelta(hours=2),
+                    updated_at=now - timedelta(minutes=30 - idx * 5),
+                    public_default=False,
+                    round_score=0.25 + idx * 0.05,
+                    round_scored_index=1,
+                )
+            )
+        superseded_ids_oldest_to_newest: list[str] = []
+        for k in range(MAX_PRIOR_SUPERSEDED_IDS_PER_SUBMISSION + 5):
+            ev_id = uuid4()
+            superseded_ids_oldest_to_newest.append(str(ev_id))
+            s.add(
+                PopiEvaluation(
+                    evaluation_id=ev_id,
+                    track="generator",
+                    submission_id=str(gen_ids[0]),
+                    miner_coldkey="ck-cur-0",
+                    miner_hotkey="hk-cur-0",
+                    source_sha256=gen_shas[0],
+                    stage1_gate_passed=True,
+                    stage1_score=0.25,
+                    council_status="needs_human_review",
+                    council_votes_json=[],
+                    gate_slice_eligible=False,
+                    recorded_by="popi-council-loop",
+                    evaluated_at=now - timedelta(minutes=100 - k),
+                    superseded_at=now - timedelta(minutes=90 - k),
+                    superseded_by="peyton@heyditto.ai",
+                    superseded_reason=f"Retry #{k}",
+                )
+            )
+
+    # Page 1 (limit=1) returns candidate 0 (retry) with bounded superseded IDs
+    p1 = await client.get(
+        "/api/v1/admin/popi/pending-candidates?limit=1",
+        headers=ADMIN_HEADERS,
+    )
+    assert p1.status_code == 200, p1.text
+    b1 = p1.json()
+    assert b1["count"] == 1
+    assert b1["has_more"] is True
+    assert b1["next_cursor"]
+    assert b1["items"][0]["submission_id"] == str(gen_ids[0])
+    assert b1["items"][0]["is_retry"] is True
+    expected_recent_20 = list(
+        reversed(
+            superseded_ids_oldest_to_newest[-MAX_PRIOR_SUPERSEDED_IDS_PER_SUBMISSION:]
+        )
+    )
+    assert (
+        len(b1["items"][0]["prior_superseded_evaluation_ids"])
+        == MAX_PRIOR_SUPERSEDED_IDS_PER_SUBMISSION
+    )
+    assert b1["items"][0]["prior_superseded_evaluation_ids"] == expected_recent_20
+
+    # Simulate council loop evaluating candidate 0 between page 1 and page 2!
+    async with session_maker() as s, s.begin():
+        s.add(
+            PopiEvaluation(
+                evaluation_id=uuid4(),
+                track="generator",
+                submission_id=str(gen_ids[0]),
+                miner_coldkey="ck-cur-0",
+                miner_hotkey="hk-cur-0",
+                source_sha256=gen_shas[0],
+                stage1_gate_passed=True,
+                stage1_score=0.25,
+                council_status="rejected",
+                council_votes_json=[],
+                gate_slice_eligible=False,
+                recorded_by="popi-council-loop",
+                evaluated_at=now,
+            )
+        )
+
+    # Page 2 using next_cursor MUST return candidate 1 (not skip to candidate 2!)
+    p2 = await client.get(
+        f"/api/v1/admin/popi/pending-candidates?limit=1&cursor={b1['next_cursor']}",
+        headers=ADMIN_HEADERS,
+    )
+    assert p2.status_code == 200, p2.text
+    b2 = p2.json()
+    assert b2["count"] == 1
+    assert b2["has_more"] is True
+    assert b2["next_cursor"]
+    assert b2["items"][0]["submission_id"] == str(gen_ids[1])
+    assert b2["items"][0]["is_retry"] is False
+
+    # Evaluate candidate 1 before page 3 -> page 3 must still return candidate 2
+    async with session_maker() as s, s.begin():
+        s.add(
+            PopiEvaluation(
+                evaluation_id=uuid4(),
+                track="generator",
+                submission_id=str(gen_ids[1]),
+                miner_coldkey="ck-cur-1",
+                miner_hotkey="hk-cur-1",
+                source_sha256=gen_shas[1],
+                stage1_gate_passed=True,
+                stage1_score=0.30,
+                council_status="rejected",
+                council_votes_json=[],
+                gate_slice_eligible=False,
+                recorded_by="popi-council-loop",
+                evaluated_at=now,
+            )
+        )
+
+    p3 = await client.get(
+        f"/api/v1/admin/popi/pending-candidates?limit=1&cursor={b2['next_cursor']}",
+        headers=ADMIN_HEADERS,
+    )
+    assert p3.status_code == 200, p3.text
+    b3 = p3.json()
+    assert b3["count"] == 1
+    assert b3["has_more"] is False
+    assert b3["next_cursor"] is None
+    assert b3["items"][0]["submission_id"] == str(gen_ids[2])
+
+    # Malformed cursor returns 400
+    bad = await client.get(
+        "/api/v1/admin/popi/pending-candidates?cursor=not-valid-base64!!!",
+        headers=ADMIN_HEADERS,
+    )
+    assert bad.status_code == 400

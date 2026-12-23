@@ -926,6 +926,7 @@ describe('popi.service', () => {
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(new Response(JSON.stringify(economicsFixture), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(economicsFixture), { status: 200 }))
       .mockResolvedValueOnce(new Response(JSON.stringify(infraViewFixture), { status: 200 }))
       .mockResolvedValueOnce(
         new Response(JSON.stringify({ ...infraViewFixture, revision: 2 }), { status: 200 }),
@@ -943,10 +944,20 @@ describe('popi.service', () => {
         ),
       )
 
+    const customEcon = await fetchPopiEconomics({
+      window: 'custom',
+      since: '2026-12-23T00:00:00Z',
+      until: '2026-12-23T12:00:00Z',
+    })
+    expect(customEcon.window).toBe('since_popi_enforce')
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
+      '/api/v1/admin/popi/economics?window=custom&since=2026-12-23T00%3A00%3A00Z&until=2026-12-23T12%3A00%3A00Z',
+    )
+
     const econ = await fetchPopiEconomics({ window: 'since_popi_enforce', tao_usd: 400 })
     expect(econ.variable_costs.hosted_inference.platform_actual_cost_microusd).toBe(60_000_000)
     expect(econ.popi_context.council_loop_enabled).toBe(false)
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain(
       '/api/v1/admin/popi/economics?window=since_popi_enforce&tao_usd=400',
     )
 
@@ -964,18 +975,22 @@ describe('popi.service', () => {
       'peyton@heyditto.ai',
     )
     expect(savedInfra.revision).toBe(2)
-    const infraPutBody = JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))
+    const infraPutBody = JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body))
     expect(infraPutBody.expected_revision).toBe(1)
     expect(infraPutBody.actor).toBe('peyton@heyditto.ai')
 
-    const pending = await listPopiPendingCandidates({ track: 'agent', limit: 25 })
+    const pending = await listPopiPendingCandidates({
+      track: 'agent',
+      limit: 25,
+      cursor: 'abc-cursor',
+    })
     expect(pending.count).toBe(1)
     expect(pending.council_loop_enabled).toBe(false)
     expect(pending.items[0]?.prior_superseded_evaluation_ids).toEqual([
       '11111111-1111-4111-8111-111111111111',
     ])
-    expect(String(fetchMock.mock.calls[3]?.[0])).toContain(
-      '/api/v1/admin/popi/pending-candidates?limit=25&offset=0&track=agent',
+    expect(String(fetchMock.mock.calls[4]?.[0])).toContain(
+      '/api/v1/admin/popi/pending-candidates?limit=25&track=agent&cursor=abc-cursor',
     )
 
     const manualEval = await recordPopiEvaluation(
@@ -1009,7 +1024,7 @@ describe('popi.service', () => {
       'peyton@heyditto.ai',
     )
     expect(manualEval.council_billing_mode).toBe('manual_local')
-    const evalPostBody = JSON.parse(String(fetchMock.mock.calls[4]?.[1]?.body))
+    const evalPostBody = JSON.parse(String(fetchMock.mock.calls[5]?.[1]?.body))
     expect(evalPostBody.council_billing_mode).toBe('manual_local')
     expect(evalPostBody.council_votes[0].prompt_tokens).toBe(12000)
 

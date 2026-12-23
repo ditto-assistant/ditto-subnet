@@ -658,14 +658,15 @@ export const popiPendingCandidatePageSchema = z.object({
   council_loop_enabled: z.boolean(),
   items: z.array(popiPendingCandidateSchema),
   count: z.number().int(),
-  offset: z.number().int().default(0),
+  has_more: z.boolean().default(false),
+  next_cursor: z.string().nullable().optional(),
 })
 
 export const getPopiEconomicsInputSchema = z
   .object({
     window: popiEconomicsWindow.default('since_popi_enforce'),
-    start_at: z.string().optional(),
-    end_at: z.string().optional(),
+    since: z.string().optional(),
+    until: z.string().optional(),
     tao_usd: z.number().gt(0).max(1_000_000).optional(),
   })
   .strict()
@@ -686,7 +687,7 @@ export const listPopiPendingCandidatesInputSchema = z
   .object({
     track: popiTrack.optional(),
     limit: z.number().int().min(1).max(200).default(50),
-    offset: z.number().int().min(0).max(100000).default(0),
+    cursor: z.string().min(1).max(512).optional(),
   })
   .strict()
 

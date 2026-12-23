@@ -1202,3 +1202,41 @@ async def test_evaluator_persists_metered_rollups_on_popi_evaluation(
     assert persisted.council_metered_votes == 2
     assert persisted.council_unmetered_votes == 0
     assert all(v.cost_source == "provider_usage_cost" for v in persisted.council_votes)
+
+
+def test_estimate_council_cost_microusd_exact_match_only() -> None:
+    """Only explicit rate-card entries are estimated; unknown models stay unmetered."""
+    from ditto.api_server.popi_council import (
+        estimate_council_cost_microusd,
+        extract_council_usage,
+    )
+
+    known = CouncilJudgeSpec("openai", "openai/gpt-5")
+    mini = CouncilJudgeSpec("openai", "openai/gpt-5-mini")
+    unknown = CouncilJudgeSpec("anthropic", "anthropic/claude-unknown-99")
+
+    exact_cost = estimate_council_cost_microusd(
+        judge=known, prompt_tokens=1_000_000, completion_tokens=1_000_000
+    )
+    assert exact_cost == 17_500_000
+
+    assert (
+        estimate_council_cost_microusd(
+            judge=mini, prompt_tokens=1_000_000, completion_tokens=1_000_000
+        )
+        is None
+    )
+    assert (
+        estimate_council_cost_microusd(
+            judge=unknown, prompt_tokens=1_000_000, completion_tokens=1_000_000
+        )
+        is None
+    )
+
+    unmetered_usage = extract_council_usage(
+        {"prompt_tokens": 10_000, "completion_tokens": 2_000},
+        judge=mini,
+        billing_mode="direct_provider_key",
+    )
+    assert unmetered_usage.cost_microusd is None
+    assert unmetered_usage.cost_source == "unmetered"

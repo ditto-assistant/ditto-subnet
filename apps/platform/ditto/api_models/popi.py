@@ -903,7 +903,8 @@ class PopiPendingCandidatePage(BaseModel):
     items: list[PopiPendingCandidate]
     count: int
     limit: int
-    offset: int = 0
+    has_more: bool = False
+    next_cursor: str | None = None
 
 
 class PopiMinerWeightRow(BaseModel):

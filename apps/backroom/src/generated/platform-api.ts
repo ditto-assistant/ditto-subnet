@@ -43537,6 +43537,11 @@ export interface components {
             gate_window_days: number;
             /** Generator Gate Discrimination Floor */
             generator_gate_discrimination_floor: number;
+            /**
+             * Has More
+             * @default false
+             */
+            has_more: boolean;
             /** Items */
             items: components["schemas"]["PopiPendingCandidate"][];
             /** Limit */
@@ -43546,11 +43551,8 @@ export interface components {
              * @enum {string}
              */
             mode: "off" | "shadow" | "hybrid" | "enforce";
-            /**
-             * Offset
-             * @default 0
-             */
-            offset: number;
+            /** Next Cursor */
+            next_cursor?: string | null;
         };
         /**
          * PopiPrePostComparison
@@ -44341,11 +44343,6 @@ export interface components {
              * @default 0
              */
             burn_fraction: number;
-            /**
-             * Council Loop Enabled
-             * @default true
-             */
-            council_loop_enabled: boolean;
             /**
              * Disable Continual Retests
              * @default false
@@ -71515,7 +71512,7 @@ export interface operations {
             query?: {
                 track?: ("agent" | "generator" | "mac_runner_security") | null;
                 limit?: number;
-                offset?: number;
+                cursor?: string | null;
             };
             header?: {
                 authorization?: string | null;

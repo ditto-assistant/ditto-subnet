@@ -1354,6 +1354,18 @@ CREATE FUNCTION public.scores_stderr_projection_refresh() RETURNS trigger
 
 
 --
+-- Name: sn118_infra_cost_revisions_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sn118_infra_cost_revisions_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          RAISE EXCEPTION 'sn118_infra_cost_revisions is append-only';
+        END $$;
+
+
+--
 -- Name: stamp_review_deadline_activation_created_at(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -18116,6 +18128,20 @@ CREATE TRIGGER screening_review_events_immutable BEFORE DELETE OR UPDATE ON publ
 --
 
 CREATE TRIGGER screening_verification_replay_private_receipts_immutable BEFORE DELETE OR UPDATE ON public.screening_verification_replay_private_receipts FOR EACH ROW EXECUTE FUNCTION public.reject_v13_private_generation_mutation();
+
+
+--
+-- Name: sn118_infra_cost_revisions sn118_infra_cost_revisions_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER sn118_infra_cost_revisions_immutable BEFORE DELETE OR UPDATE ON public.sn118_infra_cost_revisions FOR EACH ROW EXECUTE FUNCTION public.sn118_infra_cost_revisions_immutable();
+
+
+--
+-- Name: sn118_infra_cost_revisions sn118_infra_cost_revisions_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER sn118_infra_cost_revisions_no_truncate BEFORE TRUNCATE ON public.sn118_infra_cost_revisions FOR EACH STATEMENT EXECUTE FUNCTION public.sn118_infra_cost_revisions_immutable();
 
 
 --

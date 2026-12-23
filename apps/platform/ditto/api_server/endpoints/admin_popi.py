@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,7 +48,10 @@ from ditto.api_server import popi as lane
 from ditto.api_server import popi_economics as economics
 from ditto.api_server.dependencies import get_price_oracle, get_session
 from ditto.api_server.endpoints.admin_quarantine import require_admin
-from ditto.api_server.popi_council_loop import build_pending_candidates_page
+from ditto.api_server.popi_council_loop import (
+    PendingCandidatesCursorError,
+    build_pending_candidates_page,
+)
 from ditto.api_server.pricing import PriceOracle
 from ditto.db.models import PopiCapability, PopiEvaluation, PopiReceipt
 
@@ -82,12 +85,15 @@ async def list_popi_pending_candidates(
     session: SessionDep,
     track: PopiTrack | None = None,
     limit: LimitQuery = 50,
-    offset: OffsetQuery = 0,
+    cursor: Annotated[str | None, Query(max_length=512)] = None,
 ) -> PopiPendingCandidatePage:
     """Read-only feed of Stage-1 gate-passing submissions awaiting council review."""
-    return await build_pending_candidates_page(
-        session, track=track, limit=limit, offset=offset
-    )
+    try:
+        return await build_pending_candidates_page(
+            session, track=track, limit=limit, cursor=cursor
+        )
+    except PendingCandidatesCursorError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 async def _resolve_optional_price_oracle(request: Request) -> PriceOracle | None:

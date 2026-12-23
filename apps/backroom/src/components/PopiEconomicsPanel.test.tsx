@@ -293,4 +293,108 @@ describe('PopiEconomicsPanel', () => {
       },
     })
   })
+
+  it('rejects blank monthly USD while allowing explicit 0', () => {
+    render(
+      <PopiEconomicsPanel
+        initialSnapshot={baseSnapshot}
+        initialInfraCosts={baseInfra}
+        readOnly={false}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /Add infra item/ }))
+    fireEvent.change(screen.getByLabelText('Item 1 key'), {
+      target: { value: 'hetzner_screeners' },
+    })
+    fireEvent.change(screen.getByLabelText('Item 1 label'), {
+      target: { value: 'Hetzner screeners' },
+    })
+    fireEvent.change(screen.getByLabelText('Infra change reason'), {
+      target: { value: 'Validate blank vs explicit zero cost' },
+    })
+    fireEvent.change(screen.getByLabelText('Infra change confirmation'), {
+      target: { value: INFRA_COST_CONFIRMATION },
+    })
+
+    const saveBtn = screen.getByRole('button', { name: 'Save infra schedule' }) as HTMLButtonElement
+    fireEvent.change(screen.getByLabelText('Item 1 monthly USD'), {
+      target: { value: '   ' },
+    })
+    expect(saveBtn.disabled).toBe(true)
+
+    fireEvent.change(screen.getByLabelText('Item 1 monthly USD'), {
+      target: { value: '0' },
+    })
+    expect(saveBtn.disabled).toBe(false)
+  })
+
+  it('ignores stale overlapping window responses during infra save refresh', async () => {
+    let resolveSlow!: (value: PopiEconomicsSnapshot) => void
+    let resolveFast!: (value: PopiEconomicsSnapshot) => void
+    const slowPromise = new Promise<PopiEconomicsSnapshot>((resolve) => {
+      resolveSlow = resolve
+    })
+    const fastPromise = new Promise<PopiEconomicsSnapshot>((resolve) => {
+      resolveFast = resolve
+    })
+
+    getPopiEconomicsMock
+      .mockReturnValueOnce(slowPromise)
+      .mockReturnValueOnce(fastPromise)
+
+    render(
+      <PopiEconomicsPanel
+        initialSnapshot={baseSnapshot}
+        initialInfraCosts={baseInfra}
+        readOnly={false}
+      />,
+    )
+
+    // Trigger an in-flight window refresh that will resolve late
+    fireEvent.click(screen.getByRole('button', { name: '24h' }))
+
+    // Save fixed infra schedule while the 24h refresh is still pending
+    fireEvent.click(screen.getByRole('button', { name: /Add infra item/ }))
+    fireEvent.change(screen.getByLabelText('Item 1 key'), {
+      target: { value: 'hetzner_screeners' },
+    })
+    fireEvent.change(screen.getByLabelText('Item 1 label'), {
+      target: { value: 'Hetzner screeners' },
+    })
+    fireEvent.change(screen.getByLabelText('Item 1 monthly USD'), {
+      target: { value: '500' },
+    })
+    fireEvent.change(screen.getByLabelText('Infra change reason'), {
+      target: { value: 'Trigger overlapping save refresh' },
+    })
+    fireEvent.change(screen.getByLabelText('Infra change confirmation'), {
+      target: { value: INFRA_COST_CONFIRMATION },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Save infra schedule' }))
+
+    await waitFor(() => expect(getPopiEconomicsMock).toHaveBeenCalledTimes(2))
+
+    resolveFast({
+      ...baseSnapshot,
+      window: 'since_popi_enforce',
+      fee_revenue: {
+        ...baseSnapshot.fee_revenue,
+        net_retained_fees_usd_micros: 999_000_000,
+      },
+    })
+    await waitFor(() => expect(screen.getByText('$999.00')).toBeTruthy())
+
+    resolveSlow({
+      ...baseSnapshot,
+      window: '24h',
+      fee_revenue: {
+        ...baseSnapshot.fee_revenue,
+        net_retained_fees_usd_micros: 111_000_000,
+      },
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(screen.getByText('$999.00')).toBeTruthy()
+    expect(screen.queryByText('$111.00')).toBeNull()
+  })
 })
