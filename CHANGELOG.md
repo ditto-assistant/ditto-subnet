@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.568.0 (2026-12-23)
+
+### Features
+
+- **platform,backroom**: Score new generators with a single-pass scorer
+  ([#3935](https://github.com/ditto-assistant/ditto-subnet/pull/3935),
+  [`614e0e7`](https://github.com/ditto-assistant/ditto-subnet/commit/614e0e7ba44a2e923e21538850120e2d1be53755))
+
+
 ## v0.567.6 (2026-12-23)
 
 ### Bug Fixes
