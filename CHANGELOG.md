@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.563.2 (2026-12-23)
+
+### Bug Fixes
+
+- **popi**: Raise council max_tokens to 8192 and timeout to 120s for thinking models
+  ([#3913](https://github.com/ditto-assistant/ditto-subnet/pull/3913),
+  [`e8511fa`](https://github.com/ditto-assistant/ditto-subnet/commit/e8511fa7aa2f95a2f56eeee73acc30680f1b346a))
+
+
 ## v0.563.1 (2026-12-23)
 
 ### Bug Fixes
