@@ -19,7 +19,6 @@ from ditto.api_models.benchmark_contract import (
     benchmark_contracts,
 )
 from ditto.api_models.inference_concurrency_settings import InferenceConcurrencySettings
-from ditto.api_models.source_disclosure import SourceDisclosure
 from ditto.api_server.benchmark_rollout import (
     admit_stranded_previous_era_agent,
     expand_rolling_qualification,
@@ -50,7 +49,6 @@ from ditto.db.models import (
     InferenceRoutingPolicy,
     ValidatorHeartbeat,
 )
-from ditto.db.queries.artifact_release_settings import artifact_release_policy
 from ditto.db.queries.benchmark_era_stranded import stranded_previous_era_agents
 from ditto.db.queries.benchmark_rollout import (
     MIN_SCOREABLE_BENCH_VERSION,
@@ -445,9 +443,8 @@ async def _dueling_start_blocker(
     """A v16+ (dueling) rollout needs a dueling season to be able to open.
 
     Every v16+ ticket leases only with a ready slice from an open dueling
-    season, and a season opens only while ``dueling_enabled`` is on, the
-    competition is not off, and the source release policy is not
-    ``disclosure = never`` (``dueling_seasons.dueling_target``). Opening the
+    season, and a season opens only while ``dueling_enabled`` is on and the
+    competition is not off (``dueling_seasons.dueling_target``). Opening the
     rollout without them would admit a cohort whose every lease answers 503,
     so the start is refused. Unlike the proxy and decision-lane blockers this
     is not about inference, so it applies on every call path.
@@ -461,13 +458,6 @@ async def _dueling_start_blocker(
             f"benchmark v{desired_version} rollout requires dueling_enabled with "
             "the generator competition on (set_generator_competition_settings); "
             "its tickets lease only with a ready dueling slice"
-        )
-    policy = await artifact_release_policy(session)
-    if policy.disclosure is SourceDisclosure.NEVER:
-        return (
-            f"benchmark v{desired_version} rollout requires a source release "
-            "policy other than disclosure = never; a dueling season cannot open "
-            "without releasing every pinned generator's source"
         )
     return None
 

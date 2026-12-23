@@ -10213,11 +10213,13 @@ export interface paths {
         };
         /**
          * Public Generator Sources
-         * @description Every paid or pinned generator with a public release clock.
+         * @description Every paid or pinned generator with a public release status.
          *
-         *     A generator's source goes public after the embargo when it was paid or
-         *     pinned; one that was neither never appears. Each row says why
-         *     (``release_reason``), which clock set ``release_at`` and both clocks.
+         *     While the source release policy is public, a paid or pinned generator's
+         *     source goes public after the embargo, and each row says why
+         *     (``release_reason``), which clock set ``release_at`` and both clocks. Under
+         *     ``disclosure = never`` nothing is served: each row reads ``withheld`` with
+         *     no clocks. A generator that was neither paid nor pinned never appears.
          *     Unreleased rows come first, soonest ``release_at`` first; released rows
          *     follow, newest release first. Filter by ``miner_hotkey``.
          */
@@ -46832,10 +46834,15 @@ export interface components {
             submission_id: string;
             /** Tree Sha256 */
             tree_sha256: string;
+            /**
+             * Withheld
+             * @default false
+             */
+            withheld: boolean;
         };
         /**
          * PublicGeneratorSourceList
-         * @description Every paid or pinned generator with a public release clock, soonest
+         * @description Every paid or pinned generator with a public release status, soonest
          *     release first (released ones last, newest release first).
          */
         PublicGeneratorSourceList: {
@@ -55334,7 +55341,7 @@ export interface components {
             exact_sha_public_handoff_count: number;
             /**
              * Limitations
-             * @default Public fetch auditing is fail-open. Missing rows do not prove no public handoff. Eligibility uses the policy at the reference time and current source status; an earlier shorter release window may be omitted. Derived eligibility is not historical availability proof: emission confirmation may arrive late with an earlier payout-block time. Private operator, miner, screener and validator reads are not publication.
+             * @default Public fetch auditing is fail-open. Missing rows do not prove no public handoff. policy_revision, disclosure and embargo_hours are the policy at the reference time. derived_eligibility_at is when the source first became downloadable under any policy revision, so an earlier release stands after a longer embargo or disclosure = never. It is never before the winner-emission proof was recorded, uses the current source status, and can lie after the reference time. Private operator, miner, screener and validator reads are not publication.
              */
             limitations: string;
             /** Policy Revision */

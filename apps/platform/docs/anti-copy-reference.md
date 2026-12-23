@@ -152,9 +152,9 @@ baseline bundle is review-only and safe to refresh whenever the kit moves.
 
 Every rule above answers whether a submission arrived carrying another owner's
 custom surface. None answers whether the miner had to copy to get it, and on
-SN118 the subnet itself is a lawful source: `disclosure = public` with a
-`120`-hour embargo (revision 3, 2026-07-28), and the subnet owner has confirmed
-that building on a released miner agent is permitted. A fired signal is
+SN118 the subnet itself has been a lawful source: it published kings' source
+after an embargo until 2026-12-23, and the subnet owner has confirmed that
+building on a released miner agent is permitted. A fired signal is
 therefore *withdrawn* — recorded, not held — in two cases.
 
 **Already published.** Release is **king-only** and the window runs from
@@ -165,9 +165,17 @@ embargo from `emission_confirmed_at`. Missing payout proof fails closed; legacy
 `weight_confirmed_at` is not an alternative release anchor. Of
 roughly 1600 submissions, 30 have ever been served. `list_public_source_releases`
 computes that set and is pinned to the public route's own projection by test.
-The policy applied is the revision in force at the *candidate's* upload time, so
-a later change to the window cannot retroactively rewrite what a miner could
-have downloaded.
+
+Release is a fact about the past, so it is read from the whole append-only
+policy history. A release opened at the first moment when, under some public
+revision while that revision was in force, the embargo had passed, the emission
+proof had been *recorded*, and the quorum was complete. A later longer embargo
+or `disclosure = never` does not undo it, and a clock that was still running at
+such a change never opened. The recording time matters because the collector can
+attribute a payout days after its block: until then the route served nothing.
+An exact-SHA public fetch on record also proves publication. Generators use
+`generator_source_releases.released_at`, which is set only when the archive is
+actually released and never cleared.
 
 **Own lineage.** When a published codebase spreads, the nearest earlier match is
 often the newest recipient rather than the originator. An owner row that
@@ -212,8 +220,7 @@ a candidate that absorbed two codebases resembles each of them completely, so
 the first test alone would tie.
 
 What still fires, unchanged: a copy of an artifact still inside its embargo
-window; any copy at all under `disclosure = never`, where the published set is
-empty; a match closer to an embargoed artifact than to any published one; and
+window, or never released because the policy became `disclosure = never` first; a match closer to an embargoed artifact than to any published one; and
 the rule-2 inconclusive branch, which fires on the *absence* of a comparison and
 so has no match for a published artifact to account for.
 

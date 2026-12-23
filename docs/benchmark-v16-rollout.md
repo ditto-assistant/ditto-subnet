@@ -83,8 +83,7 @@ accept packs declaring 15 or 16. Policy 16 grades like 15.
    re-registered).
 2. `set_generator_competition_settings` with `dueling_enabled: true` and
    `dueling_shadow_bench_version: 16` (mode not `off`; `rounds_per_season x
-   epochs_per_round >= 2`). The source release policy must not be
-   `disclosure = never`.
+   epochs_per_round >= 2`). The source release policy does not matter here.
 3. Wait for `get_dueling_season` to show an **open shadow season** at bench 16.
    A season commits before its anchor round and opens at the next round
    boundary, so allow up to two rounds (about 9.6 h). Check its battery
@@ -106,8 +105,8 @@ accept packs declaring 15 or 16. Policy 16 grades like 15.
 
 - the inference proxy configuration;
 - the decision lane enabled with a pinned model (v15 and later);
-- `dueling_enabled` with the generator competition on, and a source release
-  policy other than `disclosure = never` (v16 and later, on every call path);
+- `dueling_enabled` with the generator competition on (v16 and later, on every
+  call path);
 - capacity: enough fresh, identity-matched v16 validators. That means a scorer
   that advertises 16, carries the version-bound `v16_scored_runtime_env`
   packet, and forwards 16 in `dueling_slice_bench_versions`.
@@ -123,14 +122,14 @@ Each must be closed, or waived by the operator, before activation.
   the statistical band cap need v16 values from shadow calibration, gated on
   `bench_version >= 16`. Recheck `TOP5_MIN_CONFIRMATION_SEEDS` too: 35-case
   columns are noisier per seed.
-- **Generator source release.** A miner column's cases are revealed only after
+- **Generator source release.** Not a blocker since 2026-12-23: miner source
+  stays private and seasons run under `disclosure = never`. The rest applies
+  only under a public policy. A miner column's cases are revealed only after
   that generator's source is released (embargo, `privacy_window_rounds`). Since
   2026-12-11 a generator that was paid but never pinned is released too, on
   `first_paid_at + embargo_hours`. No source goes public less than
   `embargo_hours` after its release row (public countdown) first existed, so a
   generator paid before that date releases an embargo after its row appears.
-  Source release must be live before any miner generator column enters a
-  season that can be revealed.
 - **Outlier and anomaly thresholds** recalibrated on the v16 shadow
   distribution.
 - **Priced cost curve re-check.** The priced inference cost factor

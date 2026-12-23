@@ -779,8 +779,7 @@ technically ready.
   `TestV13ToolBenchContractAcrossFortySeeds` (#1843)). Catalog mirrors are
   regenerated from `catalog.CatalogForVersion` and drift-tested
   (`TestStarterKitCatalogMirrorMatchesV13Surface` (#1843),
-  `TestScreenerOracleToolNamesMatchV13Surface` (#1843),
-  `TestOpenClawPluginToolsMatchV13Surface` (#1843)).
+  `TestScreenerOracleToolNamesMatchV13Surface` (#1843)).
 - *Discovery inventories and dropped families.* Accent colours and fonts come
   from the public corpora with a planted near-miss pair; a 1–3-edit alias has
   a unique nearest listed option with margin ≥ 1

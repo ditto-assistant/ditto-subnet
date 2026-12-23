@@ -500,6 +500,9 @@ def release_status(row: GeneratorSourceRelease, *, now: datetime) -> str:
     """Where a paid or pinned generator's source release stands."""
     if row.released_at is not None:
         return "released"
+    if row.disclosure == SourceDisclosure.NEVER.value:
+        # No clock leads to a release under this policy.
+        return "withheld"
     if row.release_at is None:
         if row.first_season_id is None:
             # Paid only, and its paid clock is held (rejected or copy-held).
@@ -511,10 +514,7 @@ def release_status(row: GeneratorSourceRelease, *, now: datetime) -> str:
             return "held"
         return "waiting_reveal"
     if row.release_at <= now:
-        # Due: released on the next season tick while the policy publishes.
-        if row.disclosure == SourceDisclosure.PUBLIC.value:
-            return "due"
-        return "withheld"
+        return "due"  # Released on the next season tick.
     return "embargoed"
 
 

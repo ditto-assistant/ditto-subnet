@@ -61,13 +61,16 @@ with generator rounds and spans ``rounds_per_season`` of them. The lifecycle
    (``/public/dueling/seasons``), with the pins ``reproduce-slice`` needs.
 6. **Release.** Each pinned generator's exact source is published at
    ``max(first pinning season's reveal, first pinning season's close +
-   embargo_hours)`` (:mod:`ditto.api_server.generator_source_releases`).
-   Once every source a revealed season pinned is released and the score
-   dispute window has passed, its slice bytes are pruned (digests kept).
+   embargo_hours)`` while the source release policy is public
+   (:mod:`ditto.api_server.generator_source_releases`). Once every source a
+   revealed season pinned is released and the score dispute window has
+   passed, its slice bytes are pruned (digests kept). Under ``disclosure =
+   never`` no new source is published, so the public cannot rebuild a slice
+   that has a miner column, and the slice bytes are kept.
 
 Seasons only open while ``dueling_enabled``, a contract ``>= 16`` is active
 (an authoritative season) or is the desired version of an open rollout (a
-``shadow`` season), and the source release policy discloses. Nothing here
+``shadow`` season). The source release policy does not gate them. Nothing here
 runs below ``DUELING_MIN_BENCH_VERSION``: until a v16 contract ships, every
 path is inert.
 """
@@ -102,7 +105,6 @@ from ditto.api_models.dueling import (
     DuelingWork,
 )
 from ditto.api_models.generator_round_validator import accepted_grading_versions
-from ditto.api_models.source_disclosure import SourceDisclosure
 from ditto.api_server.dueling_season_commitments import (
     settle_season_commitment_publications,
 )
@@ -118,7 +120,6 @@ from ditto.db.models import (
     GeneratorRound,
     GeneratorSubmission,
 )
-from ditto.db.queries.artifact_release_settings import artifact_release_policy
 from ditto.db.queries.benchmark_rollout import active_bench_version, open_rollout
 from ditto_screening_protocol.dueling import (
     DUELING_SLICE_CASES_PER_COLUMN,
@@ -221,13 +222,6 @@ async def dueling_target(
             + (f", rollout desired v{desired}" if desired is not None else "")
             + ")"
         )
-    else:
-        policy = await artifact_release_policy(session)
-        if policy.disclosure is SourceDisclosure.NEVER:
-            blocked = (
-                "the source release policy has disclosure = never; a dueling "
-                "season requires every pinned generator's source to be released"
-            )
     return DuelingTarget(
         bench_version=version, shadow=shadow, blocked=blocked, live_versions=live
     )
@@ -2387,7 +2381,7 @@ async def advance_seasons(
     await session.flush()
     # Close on-chain commitment publication for seasons that left committed.
     notes.extend(await settle_season_commitment_publications(session))
-    # 5. Publish pinned generator sources whose embargo and reveal have passed.
+    # 5. Publish due generator sources (never under disclosure = never).
     try:
         async with session.begin_nested():
             notes.extend(await sync_generator_source_releases(session, now=now))

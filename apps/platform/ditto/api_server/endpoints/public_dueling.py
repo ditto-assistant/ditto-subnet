@@ -1,8 +1,11 @@
 """Public reads of revealed dueling seasons and released generator sources.
 
 Delayed reproducibility (``dueling-bench.md`` section 2): once a season is
-revealed, anyone can rebuild any of its slices byte for byte with
-``challenge-scorer reproduce-slice``:
+revealed and the sources it pinned are published, anyone can rebuild its slices
+byte for byte with ``challenge-scorer reproduce-slice``. While the source
+release policy has ``disclosure = never`` no miner archive is served, so only
+slices built entirely from the public default generator can be rebuilt; the
+seeds, pins and digests are still published:
 
 - ``GET /public/dueling/seasons``: revealed seasons, newest first, each with
   its secret, anchor block hash, season seed, frozen pins and where each pinned
@@ -84,18 +87,21 @@ def _source_view(
     publishes: bool,
 ) -> PublicGeneratorSource:
     released = release is not None and release.released_at is not None
+    withheld = not publishes and not sub.public_default
     # A pin is public once its first season revealed (its clock is known);
     # before that the row reads as paid only.
     pinned_public = release is not None and release.pinned_release_at is not None
     paid = release is not None and release.first_paid_at is not None
     reason = release_reason(pinned=pinned_public, paid=paid)
     basis = None
-    if release is not None:
+    # A withheld source has no release to count down to.
+    clocks = None if withheld else release
+    if clocks is not None:
         basis = clock_basis(
-            release_at=release.release_at,
-            pinned_release_at=release.pinned_release_at if pinned_public else None,
-            paid_release_at=release.paid_release_at if paid else None,
-            notice_release_at=release.notice_release_at,
+            release_at=clocks.release_at,
+            pinned_release_at=clocks.pinned_release_at if pinned_public else None,
+            paid_release_at=clocks.paid_release_at if paid else None,
+            notice_release_at=clocks.notice_release_at,
         )
     return PublicGeneratorSource(
         submission_id=sub.submission_id,
@@ -108,18 +114,19 @@ def _source_view(
         release_basis=basis,
         first_paid_at=None if release is None else release.first_paid_at,
         pinned_release_at=(
-            None if release is None or not pinned_public else release.pinned_release_at
+            None if clocks is None or not pinned_public else clocks.pinned_release_at
         ),
-        paid_release_at=None if release is None else release.paid_release_at,
+        paid_release_at=None if clocks is None else clocks.paid_release_at,
         # Only when binding: the row's creation time could date an
         # unrevealed pin.
         notice_release_at=(
-            release.notice_release_at
-            if release is not None and basis == "notice"
+            clocks.notice_release_at
+            if clocks is not None and basis == "notice"
             else None
         ),
-        release_at=None if release is None else release.release_at,
+        release_at=None if clocks is None else clocks.release_at,
         released_at=None if release is None else release.released_at,
+        withheld=withheld,
         available=bool(sub.public_default) or (released and publishes),
         archive_path=_archive_path(sub.submission_id),
         scorer_version=None if release is None else release.scorer_version,
@@ -349,11 +356,13 @@ async def public_generator_sources(
     limit: Annotated[int, Query(ge=1, le=_MAX_SOURCES)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> PublicGeneratorSourceList:
-    """Every paid or pinned generator with a public release clock.
+    """Every paid or pinned generator with a public release status.
 
-    A generator's source goes public after the embargo when it was paid or
-    pinned; one that was neither never appears. Each row says why
-    (``release_reason``), which clock set ``release_at`` and both clocks.
+    While the source release policy is public, a paid or pinned generator's
+    source goes public after the embargo, and each row says why
+    (``release_reason``), which clock set ``release_at`` and both clocks. Under
+    ``disclosure = never`` nothing is served: each row reads ``withheld`` with
+    no clocks. A generator that was neither paid nor pinned never appears.
     Unreleased rows come first, soonest ``release_at`` first; released rows
     follow, newest release first. Filter by ``miner_hotkey``.
     """
@@ -438,7 +447,10 @@ async def public_generator_source_archive(
         if not (await artifact_release_policy(session)).releases_publicly:
             raise HTTPException(
                 status_code=403,
-                detail="the source release policy withholds generator source",
+                detail=(
+                    "subnet policy withholds all miner generator source; no "
+                    "archive is published, however long you wait"
+                ),
             )
         assert release is not None
         if release.released_at is None:

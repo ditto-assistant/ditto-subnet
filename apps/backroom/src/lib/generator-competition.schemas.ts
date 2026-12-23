@@ -115,8 +115,8 @@ export const generatorCompetitionSettingsSchema = z.object({
   uploads_paused: z.boolean(),
   // Dueling bench (v16+): open seasons that pin up to five eligible
   // generators into every bench v16+ agent run. Ships off; seasons open only
-  // while a v16+ contract is active or rolling out (shadow seasons) and the
-  // source release policy discloses.
+  // while a v16+ contract is active or rolling out (shadow seasons). The
+  // source release policy does not gate them.
   dueling_enabled: z.boolean(),
   // Generator rounds per dueling season (default 1). Platform refuses to
   // enable dueling with rounds_per_season x epochs_per_round < 2.

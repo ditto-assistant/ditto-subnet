@@ -561,7 +561,7 @@ caller-supplied harness URLs, so it guards against abuse:
   platform-owned dynamic relative efficiency policy.
 - `docs/hermes-benchmark/README.md`: the reproducible Hermes Agent adapter and
   sanitized full-v6 OpenRouter measurement.
-- `docs/openclaw-benchmark/README.md`: the native-memory OpenClaw adapter and
+- `docs/openclaw-benchmark/README.md`: the retired OpenClaw adapter’s history and
   sanitized full-v6 OpenRouter measurement.
 
 ## License

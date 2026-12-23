@@ -1012,8 +1012,10 @@ submission contract only; build bounties have their own terms.
 
 ## Privacy
 
-Generator source is never served publicly or to agent miners, unless the
-generator was paid or pinned: a generator that earned generator weight in a
+Generator source is never served publicly or to agent miners while the source
+release policy has `disclosure = never`, which is the owner's decision of
+2026-12-23. Under a public policy there is one exception, for a generator that
+was paid or pinned: a generator that earned generator weight in a
 ledger epoch, or held a dueling column, has its exact archive published after
 the source release embargo (`dueling-bench.md`, "Delayed reproducibility
 (decided)": `release_at` is the earlier of `first_paid_at + embargo_hours` and

@@ -50,7 +50,6 @@ from ditto.db.models import (
     UnreleasedCopySignal,
 )
 from ditto.db.queries.artifact_release import list_public_source_releases
-from ditto.db.queries.artifact_release_settings import artifact_release_policy_as_of
 from ditto.db.queries.attestation import list_linked_hotkeys
 from ditto.db.queries.benchmark_rollout import preserve_desired_authority
 from ditto.db.queries.first_seen_log import load_first_seen_seq_map
@@ -349,9 +348,8 @@ async def load_context(
     owners = canonical_owners(
         ((a.agent_id, a.miner_hotkey, coldkeys.get(a.agent_id)) for a in rows), links
     )
-    policy = await artifact_release_policy_as_of(session, at=uploaded_at)
     released = await list_public_source_releases(
-        session, agent_ids=list(shared), quorum=SCORING_QUORUM, policy=policy
+        session, agent_ids=list(shared), quorum=SCORING_QUORUM
     )
     first_seen_seqs: dict[UUID, int] = {}
     if use_first_seen_authority:
@@ -387,11 +385,10 @@ async def load_context(
 
 
 async def released_agent_ids(session: AsyncSession, *, at: datetime) -> list[UUID]:
-    """Released kings (the fuzzy-pass corpus) as of ``at``, under that policy."""
-    policy = await artifact_release_policy_as_of(session, at=at)
+    """Released kings (the fuzzy-pass corpus) released before ``at``."""
     kings = list((await session.scalars(select(AgentKingship.agent_id))).all())
     released = await list_public_source_releases(
-        session, agent_ids=kings, quorum=SCORING_QUORUM, policy=policy
+        session, agent_ids=kings, quorum=SCORING_QUORUM
     )
     return sorted((a for a, t in released.items() if t < at), key=str)
 
