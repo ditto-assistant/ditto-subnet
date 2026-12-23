@@ -151,6 +151,7 @@ class PopiSettingsValues(BaseModel):
     disable_dueling_seasons: bool = False
     disable_top5_confirmations: bool = False
     single_pass_generator_gate: bool = False
+    agent_stage1_quorum: Annotated[int, Field(ge=1, le=3)] = 3
 
     @field_validator("tier_credits")
     @classmethod
@@ -547,6 +548,7 @@ class PopiWeightEnvelope(BaseModel):
     disable_dueling_seasons: bool = False
     disable_top5_confirmations: bool = False
     single_pass_generator_gate: bool = False
+    agent_stage1_quorum: Annotated[int, Field(ge=1, le=3)] = 3
     settings_version: int = 0
     as_of: datetime | None = None
 
@@ -570,8 +572,9 @@ class PopiCouncilLoopRuntime(BaseModel):
     running: bool = False
     enabled: bool = False
     api_key_configured: bool = False
-    interval_seconds: float = 120.0
-    max_per_tick: int = 3
+    interval_seconds: float = 30.0
+    max_per_tick: int = 10
+    concurrency: int = 3
     last_tick_started_at: datetime | None = None
     last_tick_finished_at: datetime | None = None
     last_skip_reason: str | None = None

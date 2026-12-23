@@ -42,6 +42,7 @@ const baseSettings = {
   disable_dueling_seasons: false,
   disable_top5_confirmations: false,
   single_pass_generator_gate: false,
+  agent_stage1_quorum: 3,
 }
 
 describe('popi.service', () => {
@@ -98,8 +99,9 @@ describe('popi.service', () => {
               running: true,
               enabled: true,
               api_key_configured: true,
-              interval_seconds: 120,
-              max_per_tick: 3,
+              interval_seconds: 30,
+              max_per_tick: 10,
+              concurrency: 3,
               last_skip_reason: null,
               last_tick_counters: { evaluated: 2, accepted: 1, rejected: 1 },
               backoff_count: 0,

@@ -5318,6 +5318,12 @@
       },
       "PopiWeightEnvelope": {
         "properties": {
+          "agent_stage1_quorum": {
+            "default": 3,
+            "maximum": 3,
+            "minimum": 1,
+            "type": "integer"
+          },
           "as_of": {
             "anyOf": [
               {

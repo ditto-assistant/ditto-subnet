@@ -16,9 +16,10 @@ Safety and operational invariants:
   inspection) after verifying exact SHA-256 integrity.
 - **No long-held transactions:** Storage downloads, archive decompression, and
   external LLM HTTP calls execute strictly outside database transactions.
-- **Bounded concurrency & backoff:** Evaluates at most one submission at a time
-  and ``max_per_tick`` per sweep, with per-submission backoff on transient
-  fetch/runtime errors so one broken artifact never starves the queue.
+- **Bounded concurrency & backoff:** Evaluates at most ``concurrency``
+  submissions in parallel (default 3) and ``max_per_tick`` per sweep (default
+  10), with per-submission backoff on transient fetch/runtime errors so one
+  broken artifact never starves the queue.
 - **Fail-closed judging, operator-gated minting:** Council errors fail closed
   to ``needs_human_review`` via :class:`PopiCouncilEvaluator` and persist via
   :func:`ditto.api_server.popi.record_evaluation`. Receipts are NEVER
@@ -56,8 +57,10 @@ from ditto.api_server.popi_council import (
     DEFAULT_API_BASE,
     DEFAULT_MAX_TOKENS,
     DEFAULT_PRIMARY_JUDGES,
+    DEFAULT_REASONING_EFFORT,
     DEFAULT_TIEBREAKER_JUDGE,
     DEFAULT_TIMEOUT_SECONDS,
+    VALID_REASONING_EFFORTS,
     CouncilConfig,
     CouncilJudgeSpec,
     CouncilModelClient,
@@ -86,12 +89,13 @@ from ditto.db.models import (
 )
 from ditto.db.queries.benchmark_rollout import active_bench_version
 from ditto.db.queries.payments import get_miner_coldkeys_for_agents
-from ditto.db.queries.scores import MIN_ELIGIBLE_CASES, SCORING_QUORUM
+from ditto.db.queries.scores import MIN_ELIGIBLE_CASES
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_POPI_COUNCIL_INTERVAL_SECONDS: Final = 120.0
-DEFAULT_POPI_COUNCIL_MAX_PER_TICK: Final = 3
+DEFAULT_POPI_COUNCIL_INTERVAL_SECONDS: Final = 30.0
+DEFAULT_POPI_COUNCIL_MAX_PER_TICK: Final = 10
+DEFAULT_POPI_COUNCIL_CONCURRENCY: Final = 3
 DEFAULT_POPI_COUNCIL_BACKOFF_SECONDS: Final = 1800.0
 AGENT_SNAPSHOT_MAX_FILES: Final = 512
 AGENT_SNAPSHOT_MAX_BYTES: Final = 8 * 1024 * 1024
@@ -202,6 +206,20 @@ def council_config_from_env() -> CouncilConfig:
         "POPI_COUNCIL_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS
     )
     max_tokens = _parse_env_int("POPI_COUNCIL_MAX_TOKENS", DEFAULT_MAX_TOKENS)
+    reasoning_env = os.environ.get("POPI_COUNCIL_REASONING_EFFORT")
+    reasoning_effort: str | None = DEFAULT_REASONING_EFFORT
+    if reasoning_env is not None:
+        normalized_effort = reasoning_env.strip().lower()
+        if not normalized_effort or normalized_effort in ("none", "off"):
+            reasoning_effort = None
+        elif normalized_effort in VALID_REASONING_EFFORTS:
+            reasoning_effort = normalized_effort
+        else:
+            logger.warning(
+                "Ignoring invalid POPI_COUNCIL_REASONING_EFFORT=%r; using default %r",
+                reasoning_env,
+                DEFAULT_REASONING_EFFORT,
+            )
     return CouncilConfig(
         primary_judges=primary_judges,
         tiebreaker_judge=tiebreaker,
@@ -209,6 +227,7 @@ def council_config_from_env() -> CouncilConfig:
         api_key=api_key,
         timeout_seconds=timeout_seconds,
         max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
         actor=COUNCIL_LOOP_ACTOR,
     )
 
@@ -275,6 +294,7 @@ class PopiCouncilLoop:
         client: CouncilModelClient | None = None,
         interval_seconds: float | None = None,
         max_per_tick: int | None = None,
+        concurrency: int | None = None,
         backoff_seconds: float = DEFAULT_POPI_COUNCIL_BACKOFF_SECONDS,
         now_fn: Callable[[], datetime] | None = None,
         starter_kit_loader: Callable[[], dict[str, str]] | None = None,
@@ -293,10 +313,19 @@ class PopiCouncilLoop:
                 "POPI_COUNCIL_MAX_PER_TICK", DEFAULT_POPI_COUNCIL_MAX_PER_TICK
             )
         )
+        resolved_concurrency = (
+            concurrency
+            if concurrency is not None
+            else _parse_env_int(
+                "POPI_COUNCIL_CONCURRENCY", DEFAULT_POPI_COUNCIL_CONCURRENCY
+            )
+        )
         if resolved_interval <= 0:
             raise ValueError("PoPI council loop interval must be positive")
         if resolved_max <= 0:
             raise ValueError("PoPI council loop max_per_tick must be positive")
+        if resolved_concurrency <= 0:
+            raise ValueError("PoPI council loop concurrency must be positive")
         if backoff_seconds < 0:
             raise ValueError("PoPI council loop backoff_seconds must be non-negative")
 
@@ -306,6 +335,7 @@ class PopiCouncilLoop:
         self._client = client
         self._interval_seconds = resolved_interval
         self._max_per_tick = resolved_max
+        self._concurrency = resolved_concurrency
         self._backoff_seconds = backoff_seconds
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self._starter_kit_loader = starter_kit_loader or starter_kit_head_text
@@ -348,6 +378,7 @@ class PopiCouncilLoop:
             api_key_configured=key_ok,
             interval_seconds=self._interval_seconds,
             max_per_tick=self._max_per_tick,
+            concurrency=self._concurrency,
             last_tick_started_at=self._last_started,
             last_tick_finished_at=self._last_finished,
             last_skip_reason=self._last_skip_reason,
@@ -470,71 +501,92 @@ class PopiCouncilLoop:
             if len(selected) >= self._max_per_tick:
                 break
 
-        # Evaluate strictly 1 at a time (bounded concurrency = 1) outside DB txns.
+        # Evaluate up to ``self._concurrency`` submissions in parallel outside
+        # DB transactions while isolating errors and halting promptly if
+        # ``popi_settings.mode`` flips to ``"off"``.
         tick_skip_reason: str | None = None
-        for cand in selected:
-            try:
-                artifact = await self._load_artifact(cand)
-            except ArtifactFetchError as exc:
-                counters["fetch_errors"] += 1
-                self._backoff[cand.identity_key] = monotonic() + self._backoff_seconds
-                logger.warning(
-                    "PoPI council loop: artifact unavailable for track=%s "
-                    "submission_id=%s: %s",
-                    cand.track,
-                    cand.submission_id,
-                    exc,
-                )
-                continue
-            except Exception:  # noqa: BLE001 — isolate per submission
-                counters["errors"] += 1
-                self._backoff[cand.identity_key] = monotonic() + self._backoff_seconds
-                logger.exception(
-                    "PoPI council loop: unexpected load error for track=%s "
-                    "submission_id=%s",
-                    cand.track,
-                    cand.submission_id,
-                )
-                continue
+        semaphore = asyncio.Semaphore(self._concurrency)
+        mode_off_event = asyncio.Event()
 
-            try:
-                result = await evaluator.evaluate(artifact, capabilities)
-                outcome = await self._persist_idempotent(
-                    cand=cand,
-                    artifact=artifact,
-                    result=result,
-                    actor=config.actor,
-                )
-                if outcome.status == "skipped_mode_off":
-                    counters["skipped_mode_off"] += 1
-                    tick_skip_reason = "mode_off"
-                    logger.info(
-                        "PoPI council loop: popi_settings.mode switched to 'off' "
-                        "during evaluation of track=%s submission_id=%s; skipping",
+        async def _process_candidate(cand: _GateCandidate) -> None:
+            nonlocal tick_skip_reason
+            async with semaphore:
+                if mode_off_event.is_set():
+                    return
+                try:
+                    artifact = await self._load_artifact(cand)
+                except ArtifactFetchError as exc:
+                    counters["fetch_errors"] += 1
+                    self._backoff[cand.identity_key] = (
+                        monotonic() + self._backoff_seconds
+                    )
+                    logger.warning(
+                        "PoPI council loop: artifact unavailable for track=%s "
+                        "submission_id=%s: %s",
+                        cand.track,
+                        cand.submission_id,
+                        exc,
+                    )
+                    return
+                except Exception:  # noqa: BLE001 — isolate per submission
+                    counters["errors"] += 1
+                    self._backoff[cand.identity_key] = (
+                        monotonic() + self._backoff_seconds
+                    )
+                    logger.exception(
+                        "PoPI council loop: unexpected load error for track=%s "
+                        "submission_id=%s",
                         cand.track,
                         cand.submission_id,
                     )
-                    break
-                if outcome.status == "skipped_existing" or outcome.row is None:
-                    counters["skipped_existing"] += 1
-                    continue
-                counters["evaluated"] += 1
-                if outcome.row.council_status == "accepted":
-                    counters["accepted"] += 1
-                elif outcome.row.council_status == "rejected":
-                    counters["rejected"] += 1
-                elif outcome.row.council_status == "needs_human_review":
-                    counters["needs_human_review"] += 1
-            except Exception as exc:  # noqa: BLE001 — never block remaining queue
-                counters["errors"] += 1
-                self._backoff[cand.identity_key] = monotonic() + self._backoff_seconds
-                logger.exception(
-                    "PoPI council loop: evaluation/persist failed for track=%s "
-                    "submission_id=%s: %s",
-                    cand.track,
-                    cand.submission_id,
-                    exc,
-                )
+                    return
+
+                if mode_off_event.is_set():
+                    return
+
+                try:
+                    result = await evaluator.evaluate(artifact, capabilities)
+                    outcome = await self._persist_idempotent(
+                        cand=cand,
+                        artifact=artifact,
+                        result=result,
+                        actor=config.actor,
+                    )
+                    if outcome.status == "skipped_mode_off":
+                        counters["skipped_mode_off"] += 1
+                        tick_skip_reason = "mode_off"
+                        mode_off_event.set()
+                        logger.info(
+                            "PoPI council loop: popi_settings.mode switched to 'off' "
+                            "during evaluation of track=%s submission_id=%s; skipping",
+                            cand.track,
+                            cand.submission_id,
+                        )
+                        return
+                    if outcome.status == "skipped_existing" or outcome.row is None:
+                        counters["skipped_existing"] += 1
+                        return
+                    counters["evaluated"] += 1
+                    if outcome.row.council_status == "accepted":
+                        counters["accepted"] += 1
+                    elif outcome.row.council_status == "rejected":
+                        counters["rejected"] += 1
+                    elif outcome.row.council_status == "needs_human_review":
+                        counters["needs_human_review"] += 1
+                except Exception as exc:  # noqa: BLE001 — never block remaining queue
+                    counters["errors"] += 1
+                    self._backoff[cand.identity_key] = (
+                        monotonic() + self._backoff_seconds
+                    )
+                    logger.exception(
+                        "PoPI council loop: evaluation/persist failed for track=%s "
+                        "submission_id=%s: %s",
+                        cand.track,
+                        cand.submission_id,
+                        exc,
+                    )
+
+        await asyncio.gather(*(_process_candidate(cand) for cand in selected))
 
         logger.info(
             "PoPI council loop tick (mode=%s): %.2fs %s",
@@ -806,6 +858,7 @@ class PopiCouncilLoop:
             return []
 
         active_version = await active_bench_version(session)
+        required_quorum = popi_lane.effective_agent_stage1_quorum(settings)
         median_composite = (
             func.percentile_disc(0.5)
             .within_group(Score.composite)
@@ -826,7 +879,7 @@ class PopiCouncilLoop:
             )
             .group_by(Score.agent_id)
             .having(
-                func.count(Score.validator_hotkey) >= SCORING_QUORUM,
+                func.count(Score.validator_hotkey) >= required_quorum,
                 func.max(Score.created_at) >= window_start,
                 func.percentile_disc(0.5).within_group(Score.composite)
                 >= settings.agent_gate_quality_floor,

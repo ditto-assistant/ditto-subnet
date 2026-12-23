@@ -6229,6 +6229,68 @@ class TestQuorumSpreadTelemetry:
             assert audit_rows[0].payload["median_composite"] == pytest.approx(0.55)
             assert audit_rows[0].payload["status"] == AgentStatus.SCORED.value
 
+    async def test_finalization_at_single_score_under_popi_enforce_stage1_quorum_1(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        from ditto.api_models.popi import (
+            PopiSettingsUpdate,
+            PopiSettingsValues,
+            popi_settings_confirmation,
+        )
+        from ditto.api_server import popi as popi_lane
+
+        _install_db(app, session_maker)
+        _install_chain(app)
+        _install_storage(app)
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+
+        async with session_maker() as session, session.begin():
+            await popi_lane.apply_settings(
+                session,
+                PopiSettingsUpdate(
+                    expected_version=0,
+                    settings=PopiSettingsValues(
+                        mode="enforce", agent_stage1_quorum=1
+                    ),
+                    reason="Single-pass Stage-1 quorum under PoPI enforce",
+                    actor="ops@test",
+                    confirmation=popi_settings_confirmation("enforce"),
+                ),
+            )
+
+        kp = _KEYPAIRS[0]
+        await _seed_ticket(session_maker, agent_id, keypair=kp)
+        resp = await client.post(
+            f"/api/v1/validator/agent/{agent_id}/score",
+            json=_score_payload(
+                agent_id,
+                run_id="run_popi_single_pass",
+                keypair=kp,
+                composite=0.81,
+            ),
+        )
+        assert resp.status_code == 200, resp.text
+
+        async with session_maker() as session:
+            agent = await session.get(Agent, agent_id)
+            assert agent is not None
+            assert agent.status == AgentStatus.SCORED
+            audit_rows = (
+                await session.scalars(
+                    select(ScoreAuditEntry).where(
+                        ScoreAuditEntry.agent_id == agent_id,
+                        ScoreAuditEntry.event == EVENT_FINALIZED,
+                    )
+                )
+            ).all()
+            assert len(audit_rows) == 1
+            assert audit_rows[0].payload["quorum"] == 1
+            assert audit_rows[0].payload["score_count"] == 1
+            assert audit_rows[0].payload["median_composite"] == pytest.approx(0.81)
+
 
 class TestMultiValidatorConsensus:
     @pytest.fixture(autouse=True)

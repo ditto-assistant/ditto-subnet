@@ -1389,3 +1389,142 @@ async def test_popi_generator_semver_receipts_and_capabilities(
     )
     assert mint_agent.status_code == 201
     assert mint_agent.json()["generator_semver"] is None
+
+
+@pytest.mark.asyncio
+async def test_popi_agent_stage1_quorum_1_caps_validator_tickets_under_enforce(
+    popi_client: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Under PoPI enforce with agent_stage1_quorum=1, issue_ticket stops at 1 ticket."""
+    from ditto.db.models import BenchmarkDataset
+    from ditto.db.queries.tickets import issue_ticket
+
+    client = popi_client
+    now = datetime.now(UTC)
+
+    # Setting agent_stage1_quorum < 3 outside enforce mode is rejected.
+    bad = await client.put(
+        "/api/v1/admin/popi/settings",
+        headers=ADMIN_HEADERS,
+        json={
+            "expected_version": 0,
+            "settings": {
+                **PopiSettingsValues().model_dump(),
+                "mode": "shadow",
+                "agent_stage1_quorum": 1,
+            },
+            "reason": "Must fail outside enforce mode",
+            "actor": "ops@heyditto.ai",
+            "confirmation": popi_settings_confirmation("shadow"),
+        },
+    )
+    assert bad.status_code == 422, bad.text
+
+    # Under enforce mode, agent_stage1_quorum=1 is accepted.
+    ok = await client.put(
+        "/api/v1/admin/popi/settings",
+        headers=ADMIN_HEADERS,
+        json={
+            "expected_version": 0,
+            "settings": {
+                **PopiSettingsValues().model_dump(),
+                "mode": "enforce",
+                "agent_stage1_quorum": 1,
+            },
+            "reason": "Single-pass Stage-1 quorum under PoPI enforce",
+            "actor": "ops@heyditto.ai",
+            "confirmation": popi_settings_confirmation("enforce"),
+        },
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["settings"]["agent_stage1_quorum"] == 1
+
+    # Seed one evaluating agent at bench v12 (non-dueling, no cohort pin).
+    agent_id = uuid4()
+    async with session_maker() as session, session.begin():
+        session.add(
+            Agent(
+                agent_id=agent_id,
+                miner_hotkey="hk_fast_miner",
+                name="fast-popi-agent",
+                version=1,
+                sha256=SHA_A,
+                size_bytes=512,
+                status=AgentStatus.EVALUATING,
+                screening_policy_version=99,
+                created_at=now - timedelta(minutes=5),
+                screened_image_sha256="aa" * 32,
+                screened_image_size_bytes=1024,
+                screened_image_id="sha256:" + "aa" * 32,
+                screened_image_ref="registry.test/fast@sha256:" + "aa" * 32,
+                screened_image_upload_id=uuid4(),
+                screened_image_verified_at=now - timedelta(minutes=5),
+            )
+        )
+        session.add(
+            BenchmarkDataset(
+                agent_id=agent_id,
+                bench_version=7,
+                seed=777,
+                sha256="bb" * 32,
+                run_size="full",
+                seed_block=1000,
+                seed_block_hash="0x" + "11" * 32,
+            )
+        )
+
+    # First validator gets a ticket; second validator gets None because
+    # effective_agent_stage1_quorum == 1.
+    async with session_maker() as session, session.begin():
+        t1 = await issue_ticket(
+            session,
+            validator_hotkey="hk_val_1",
+            now=now,
+            ttl=timedelta(hours=1),
+            bench_version=7,
+            artifact_mode="legacy",
+        )
+        assert t1 is not None
+        assert t1.agent_id == agent_id
+
+    async with session_maker() as session, session.begin():
+        t2 = await issue_ticket(
+            session,
+            validator_hotkey="hk_val_2",
+            now=now,
+            ttl=timedelta(hours=1),
+            bench_version=7,
+            artifact_mode="legacy",
+        )
+        assert t2 is None
+
+    # Rolling back to shadow restores effective quorum to 3, so validator 2 can claim.
+    rollback = await client.put(
+        "/api/v1/admin/popi/settings",
+        headers=ADMIN_HEADERS,
+        json={
+            "expected_version": 1,
+            "settings": {
+                **PopiSettingsValues().model_dump(),
+                "mode": "shadow",
+                "agent_stage1_quorum": 1,
+            },
+            "reason": "Rollback to shadow restores k=3 quorum",
+            "actor": "ops@heyditto.ai",
+            "confirmation": popi_settings_confirmation("shadow"),
+        },
+    )
+    assert rollback.status_code == 200, rollback.text
+
+    async with session_maker() as session, session.begin():
+        t2_after = await issue_ticket(
+            session,
+            validator_hotkey="hk_val_2",
+            now=now,
+            ttl=timedelta(hours=1),
+            bench_version=7,
+            artifact_mode="legacy",
+        )
+        assert t2_after is not None
+        assert t2_after.agent_id == agent_id

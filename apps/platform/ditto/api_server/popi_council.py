@@ -97,7 +97,11 @@ DEFAULT_MAX_TOTAL_DIFF_CHARS: Final = 64_000
 DEFAULT_MAX_DECLARATION_CHARS: Final = 8_000
 DEFAULT_API_BASE: Final = "https://openrouter.ai/api/v1"
 DEFAULT_TIMEOUT_SECONDS: Final = 120.0
-DEFAULT_MAX_TOKENS: Final = 8192
+DEFAULT_MAX_TOKENS: Final = 16384
+DEFAULT_REASONING_EFFORT: Final = "medium"
+VALID_REASONING_EFFORTS: Final[frozenset[str]] = frozenset(
+    {"minimal", "low", "medium", "high"}
+)
 
 _PROSE_BASENAMES: Final[frozenset[str]] = frozenset(
     {
@@ -152,6 +156,9 @@ _PRIVATE_INTERNAL_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
 _JSON_FENCE_RE: Final = re.compile(
     r"^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$", flags=re.IGNORECASE
 )
+_ANY_JSON_FENCE_RE: Final = re.compile(
+    r"```(?:json)?\s*([\s\S]*?)\s*```", flags=re.IGNORECASE
+)
 
 
 class CouncilConfigError(ValueError):
@@ -196,6 +203,7 @@ class CouncilConfig:
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     temperature: float = 0.0
     max_tokens: int = DEFAULT_MAX_TOKENS
+    reasoning_effort: str | None = DEFAULT_REASONING_EFFORT
     max_file_diff_chars: int = DEFAULT_MAX_FILE_DIFF_CHARS
     max_total_diff_chars: int = DEFAULT_MAX_TOTAL_DIFF_CHARS
     max_declaration_chars: int = DEFAULT_MAX_DECLARATION_CHARS
@@ -238,6 +246,14 @@ def validate_council_config(config: CouncilConfig) -> None:
         raise CouncilConfigError("timeout_seconds must be positive")
     if config.max_tokens <= 0:
         raise CouncilConfigError("max_tokens must be positive")
+    if (
+        config.reasoning_effort is not None
+        and config.reasoning_effort not in VALID_REASONING_EFFORTS
+    ):
+        raise CouncilConfigError(
+            f"reasoning_effort must be None or one of "
+            f"{sorted(VALID_REASONING_EFFORTS)}, got {config.reasoning_effort!r}"
+        )
     if config.max_file_diff_chars <= 0 or config.max_total_diff_chars <= 0:
         raise CouncilConfigError("diff character limits must be positive")
     if config.max_declaration_chars <= 0:
@@ -762,6 +778,87 @@ def _parse_int_score(raw: Any, field_name: str) -> int:
     return raw
 
 
+def _extract_json_object(raw_text: str, *, model_id: str) -> dict[str, Any]:
+    """Parse a single JSON object from a judge response, failing closed on ambiguity.
+
+    Accepts:
+    1. Pure JSON (optionally wrapped in a single markdown fence).
+    2. A single fenced JSON object embedded in brief surrounding prose.
+    3. A single unambiguous top-level JSON object embedded in surrounding prose.
+
+    Any missing, malformed, non-object, or multi-object response fails closed
+    with :class:`CouncilParseError`.
+    """
+    stripped = raw_text.strip()
+    fence_match = _JSON_FENCE_RE.match(stripped)
+    if fence_match is not None:
+        stripped = fence_match.group(1).strip()
+
+    try:
+        direct = json.loads(stripped)
+    except json.JSONDecodeError as direct_exc:
+        direct = None
+        first_error = direct_exc
+    else:
+        if not isinstance(direct, dict):
+            raise CouncilParseError(f"expected JSON object from {model_id}")
+        return direct
+
+    fenced_objects: list[dict[str, Any]] = []
+    for match in _ANY_JSON_FENCE_RE.finditer(raw_text):
+        candidate_text = match.group(1).strip()
+        try:
+            parsed = json.loads(candidate_text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            fenced_objects.append(parsed)
+    if len(fenced_objects) == 1:
+        return fenced_objects[0]
+    if len(fenced_objects) > 1:
+        raise CouncilParseError(
+            f"ambiguous response with {len(fenced_objects)} JSON objects "
+            f"from {model_id}"
+        )
+
+    decoder = json.JSONDecoder()
+    scanned_objects: list[dict[str, Any]] = []
+    idx = 0
+    while idx < len(stripped):
+        brace = stripped.find("{", idx)
+        if brace == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(stripped, brace)
+        except json.JSONDecodeError:
+            idx = brace + 1
+            continue
+        if isinstance(obj, dict):
+            scanned_objects.append(obj)
+            idx = end
+        else:
+            idx = brace + 1
+
+    if len(scanned_objects) == 1:
+        return scanned_objects[0]
+    if len(scanned_objects) > 1:
+        raise CouncilParseError(
+            f"ambiguous response with {len(scanned_objects)} JSON objects "
+            f"from {model_id}"
+        )
+    raise CouncilParseError(
+        f"invalid JSON from {model_id}: {first_error}"
+    ) from first_error
+
+
+def _normalize_optional_str(raw: Any) -> Any:
+    """Normalize empty/whitespace-only strings on nullable fields to ``None``."""
+    if isinstance(raw, str):
+        trimmed = raw.strip()
+        return trimmed or None
+    return raw
+
+
 def parse_judge_response(
     raw_text: str,
     *,
@@ -770,18 +867,7 @@ def parse_judge_response(
     nonce: str | None = None,
 ) -> ParsedCouncilVote:
     """Strictly parse and validate a single council model's JSON response."""
-    stripped = raw_text.strip()
-    fence_match = _JSON_FENCE_RE.match(stripped)
-    if fence_match is not None:
-        stripped = fence_match.group(1).strip()
-
-    try:
-        data = json.loads(stripped)
-    except json.JSONDecodeError as exc:
-        raise CouncilParseError(f"invalid JSON from {judge.model_id}: {exc}") from exc
-
-    if not isinstance(data, dict):
-        raise CouncilParseError(f"expected JSON object from {judge.model_id}")
+    data = _extract_json_object(raw_text, model_id=judge.model_id)
 
     decision = data.get("decision")
     if decision not in ("accept", "reject"):
@@ -793,8 +879,8 @@ def parse_judge_response(
     )
     product_fit = _parse_int_score(data.get("product_fit_score"), "product_fit_score")
 
-    raw_tier = data.get("impact_tier")
-    raw_rejection = data.get("rejection_code")
+    raw_tier = _normalize_optional_str(data.get("impact_tier"))
+    raw_rejection = _normalize_optional_str(data.get("rejection_code"))
 
     impact_tier: PopiImpactTier | None
     rejection_code: PopiRejectionCode | None
@@ -1015,7 +1101,7 @@ class OpenAICompatibleCouncilClient:
     ) -> str:
         base_url = (judge.api_base or self._config.api_base).rstrip("/")
         api_key = self._resolve_api_key(judge)
-        payload = {
+        payload: dict[str, Any] = {
             "model": judge.model_id,
             "temperature": self._config.temperature,
             "max_tokens": self._config.max_tokens,
@@ -1025,6 +1111,19 @@ class OpenAICompatibleCouncilClient:
                 {"role": "user", "content": user_prompt},
             ],
         }
+        # OpenRouter supports unified reasoning-budget control so thinking
+        # models (e.g. Gemini 4 Neon) do not exhaust max_tokens on internal
+        # reasoning and emit empty content on large diffs. Restrict this field
+        # strictly to OpenRouter so custom OpenAI-compatible endpoints never
+        # reject an unknown parameter.
+        if (
+            self._config.reasoning_effort is not None
+            and base_url == DEFAULT_API_BASE.rstrip("/")
+        ):
+            payload["reasoning"] = {
+                "effort": self._config.reasoning_effort,
+                "exclude": True,
+            }
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",

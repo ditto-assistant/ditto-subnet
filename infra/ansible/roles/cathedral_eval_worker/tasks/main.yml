@@ -6,7 +6,7 @@
       - cathedral_eval_api_url is match('^https://[A-Za-z0-9.:-]+$')
       - cathedral_eval_hotel_id == '' or cathedral_eval_hotel_id is match('^[a-z0-9][a-z0-9_-]{0,63}$')
       - cathedral_eval_max_rooms | int >= 1
-      - cathedral_eval_max_rooms | int <= 16
+      - cathedral_eval_max_rooms | int <= 32
       - cathedral_eval_max_exec_seconds | int >= 60
     quiet: true
     fail_msg: Cathedral eval worker configuration is malformed.

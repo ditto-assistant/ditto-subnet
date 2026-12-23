@@ -168,17 +168,29 @@ async def lease(
     response.headers["Cache-Control"] = "no-store"
     now = lane.cathedral_now(request)
     values, _ = await lane.load_settings(session)
+    from ditto.api_server import popi as popi_lane
+
+    popi_settings, _ = await popi_lane.load_settings(session)
     policy = None
     if values.mode != "off":
         policy = lane.parse_policy(values.runner_policy)
     candidate = None
     if policy is not None:
-        candidate = await lane.select_candidate(session, values, now)
+        candidate = await lane.select_candidate(
+            session,
+            values,
+            now,
+            disable_dueling_seasons=popi_settings.disable_dueling_seasons,
+            replicates_needed=lane.effective_replicates(values, popi_settings.mode),
+        )
     await session.rollback()
     if policy is None or candidate is None:
         return _no_lease()
     resolved = await lane.resolve_slice(
-        getattr(request.app.state, "session_maker", None), candidate, now
+        getattr(request.app.state, "session_maker", None),
+        candidate,
+        now,
+        disable_dueling_seasons=popi_settings.disable_dueling_seasons,
     )
     if resolved is None:
         return _no_lease()

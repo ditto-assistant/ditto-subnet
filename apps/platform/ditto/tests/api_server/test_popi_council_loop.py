@@ -262,25 +262,34 @@ async def _seed_generator(
 async def test_council_config_from_env_defaults_and_overrides(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Default 8192 max_tokens and 120s timeout, with safe env overrides."""
+    """Default 16384 max_tokens, medium reasoning_effort, and 120s timeout."""
     monkeypatch.delenv("POPI_COUNCIL_MAX_TOKENS", raising=False)
     monkeypatch.delenv("POPI_COUNCIL_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("POPI_COUNCIL_REASONING_EFFORT", raising=False)
     default_cfg = council_config_from_env()
-    assert default_cfg.max_tokens == 8192
+    assert default_cfg.max_tokens == 16384
     assert default_cfg.timeout_seconds == 120.0
+    assert default_cfg.reasoning_effort == "medium"
 
-    monkeypatch.setenv("POPI_COUNCIL_MAX_TOKENS", "16384")
+    monkeypatch.setenv("POPI_COUNCIL_MAX_TOKENS", "24576")
     monkeypatch.setenv("POPI_COUNCIL_TIMEOUT_SECONDS", "180.5")
+    monkeypatch.setenv("POPI_COUNCIL_REASONING_EFFORT", "low")
     overridden = council_config_from_env()
-    assert overridden.max_tokens == 16384
+    assert overridden.max_tokens == 24576
     assert overridden.timeout_seconds == 180.5
+    assert overridden.reasoning_effort == "low"
+
+    monkeypatch.setenv("POPI_COUNCIL_REASONING_EFFORT", "none")
+    assert council_config_from_env().reasoning_effort is None
 
     # Invalid / non-positive overrides fall back cleanly to defaults.
     monkeypatch.setenv("POPI_COUNCIL_MAX_TOKENS", "0")
     monkeypatch.setenv("POPI_COUNCIL_TIMEOUT_SECONDS", "not-a-float")
+    monkeypatch.setenv("POPI_COUNCIL_REASONING_EFFORT", "invalid-effort")
     fallback = council_config_from_env()
-    assert fallback.max_tokens == 8192
+    assert fallback.max_tokens == 16384
     assert fallback.timeout_seconds == 120.0
+    assert fallback.reasoning_effort == "medium"
 
 
 async def test_loop_mode_off_is_noop(
@@ -1181,3 +1190,113 @@ async def test_retry_recovers_out_of_window_agent_and_generator_evaluations(
         inactive_row = await session.get(PopiEvaluation, UUID(inactive_ev_id))
         assert inactive_row is not None
         assert inactive_row.superseded_at is None
+
+
+async def test_agent_stage1_quorum_1_under_enforce_runs_parallel(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Under PoPI enforce with agent_stage1_quorum=1, 1-score agents run in parallel."""
+    from fastapi import HTTPException
+
+    async with session_maker() as session, session.begin():
+        # Setting agent_stage1_quorum < 3 outside enforce is rejected.
+        with pytest.raises(HTTPException) as exc_info:
+            await popi_lane.apply_settings(
+                session,
+                PopiSettingsUpdate(
+                    expected_version=0,
+                    settings=PopiSettingsValues(mode="shadow", agent_stage1_quorum=1),
+                    reason="Should fail outside enforce mode",
+                    actor="ops@test",
+                    confirmation=popi_settings_confirmation("shadow"),
+                ),
+                now=NOW,
+            )
+        assert exc_info.value.status_code == 422
+        assert "agent_stage1_quorum" in str(exc_info.value.detail)
+
+    async with session_maker() as session, session.begin():
+        await popi_lane.apply_settings(
+            session,
+            PopiSettingsUpdate(
+                expected_version=0,
+                settings=PopiSettingsValues(mode="enforce", agent_stage1_quorum=1),
+                reason="Enable fast single-score Stage-1 quorum under PoPI enforce",
+                actor="ops@test",
+                confirmation=popi_settings_confirmation("enforce"),
+            ),
+            now=NOW,
+        )
+        bench_v = await active_bench_version(session)
+
+    # Seed 3 agents each with ONLY 1 score (not 3).
+    objects: dict[str, bytes] = {}
+    agent_ids: list[UUID] = []
+    for idx in range(3):
+        tar_bytes, sha = _make_tar_gz(
+            {"src/agent.py": f"def run():\n    return {idx + 10}\n"}
+        )
+        agent_id = await _seed_scored_agent(
+            session_maker,
+            sha256=sha,
+            composites=(0.82,),
+            bench_version=bench_v,
+            scored_at=NOW - timedelta(minutes=10 - idx),
+        )
+        objects[f"{agent_id}/agent.tar.gz"] = tar_bytes
+        agent_ids.append(agent_id)
+
+    in_flight = 0
+    peak_in_flight = 0
+
+    class _ConcurrentClient:
+        async def evaluate(
+            self,
+            *,
+            judge: CouncilJudgeSpec,
+            system_prompt: str,
+            user_prompt: str,
+        ) -> str:
+            nonlocal in_flight, peak_in_flight
+            assert judge.model_id and system_prompt and user_prompt
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            await asyncio.sleep(0.05)
+            in_flight -= 1
+            return _vote_json(decision="accept", impact_tier="T1")
+
+    loop = PopiCouncilLoop(
+        session_maker=session_maker,
+        storage=FakeStorage(objects),
+        council_config=CouncilConfig(api_key="test-key", actor=COUNCIL_LOOP_ACTOR),
+        client=_ConcurrentClient(),
+        now_fn=lambda: NOW,
+        starter_kit_loader=lambda: {},
+    )
+    rt = loop.runtime(mode="enforce")
+    assert rt.interval_seconds == 30.0
+    assert rt.max_per_tick == 10
+    assert rt.concurrency == 3
+
+    counters = await loop.tick()
+    assert counters["candidates"] == 3
+    assert counters["evaluated"] == 3
+    assert counters["accepted"] == 3
+    # 3 submissions x 2 primary judges each running in parallel under semaphore(3)
+    assert peak_in_flight >= 4
+
+    # Emergency rollback from enforce to off is never blocked even while
+    # agent_stage1_quorum is 1 (and effective_agent_stage1_quorum reverts to 3).
+    async with session_maker() as session, session.begin():
+        view = await popi_lane.apply_settings(
+            session,
+            PopiSettingsUpdate(
+                expected_version=1,
+                settings=PopiSettingsValues(mode="off", agent_stage1_quorum=1),
+                reason="Emergency rollback to off must stay unblocked",
+                actor="ops@test",
+                confirmation=popi_settings_confirmation("off"),
+            ),
+            now=NOW,
+        )
+        assert popi_lane.effective_agent_stage1_quorum(view.settings) == 3

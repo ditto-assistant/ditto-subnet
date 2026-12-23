@@ -573,6 +573,7 @@ async def issue_ticket(
     ),
     only_ready_dueling_slices: bool = False,
     deferred_dueling_slices: list[DeferredDuelingSlice] | None = None,
+    score_quorum: int | None = None,
 ) -> ValidatorTicket | None:
     """Issue a ticket to ``validator_hotkey`` for the next eligible agent.
 
@@ -780,6 +781,14 @@ async def issue_ticket(
 
     # Cheap existence probe before the full-ledger priority-floor fold,
     # season-scope lookup, fleet capability scan, and dueling-slice probe.
+    if score_quorum is None:
+        from ditto.api_server import popi as popi_lane
+
+        popi_settings, _ = await popi_lane.load_settings(session)
+        effective_quorum = popi_lane.effective_agent_stage1_quorum(popi_settings)
+    else:
+        effective_quorum = max(1, min(SCORING_QUORUM, score_quorum))
+
     # Empty-queue polls execute inside the global rollout-dispatch lock, so
     # computing ranking floors only to find zero matching candidates stalls the
     # entire allocator.
@@ -1062,7 +1071,7 @@ async def issue_ticket(
                 scoring_retry_ticket(),
             )
         )
-        if (occupied or 0) >= SCORING_QUORUM:
+        if (occupied or 0) >= effective_quorum:
             skipped.append(agent_id)
             continue
         if completion_first:

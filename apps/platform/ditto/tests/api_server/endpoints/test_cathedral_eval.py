@@ -207,60 +207,67 @@ def room_input(issued: dict[str, Any]) -> dict[str, Any]:
 
 
 async def install_inference(
-    app: FastAPI, maker: async_sessionmaker[AsyncSession]
+    app: FastAPI,
+    maker: async_sessionmaker[AsyncSession],
+    *,
+    bench_version: int = BENCH,
 ) -> None:
-    """A mintable ticket-scoped grant for BENCH (policy + one eligible route)."""
+    """A mintable ticket-scoped grant for ``bench_version`` (policy + route)."""
     from ditto.api_server.inference_routing import benchmark_model
 
     now = datetime.now(UTC)
-    model = benchmark_model(BENCH)
+    model = benchmark_model(bench_version)
     async with maker() as session, session.begin():
-        session.add(
-            InferenceRoutingPolicy(
-                model=model,
-                enabled=True,
-                speed_weight=0.65,
-                cost_weight=0.25,
-                exploration_weight=0.10,
-                exploration_ticket_budget=3,
-                min_tool_accuracy=0.55,
-                min_composite=0.15,
-                min_calibration_samples=20,
-                max_error_rate=0.25,
-                max_timeout_rate=0.15,
-                cooldown_seconds=30,
-                ewma_alpha=0.20,
-                updated_at=now,
+        if await session.get(InferenceRoutingPolicy, model) is None:
+            session.add(
+                InferenceRoutingPolicy(
+                    model=model,
+                    enabled=True,
+                    speed_weight=0.65,
+                    cost_weight=0.25,
+                    exploration_weight=0.10,
+                    exploration_ticket_budget=3,
+                    min_tool_accuracy=0.55,
+                    min_composite=0.15,
+                    min_calibration_samples=20,
+                    max_error_rate=0.25,
+                    max_timeout_rate=0.15,
+                    cooldown_seconds=30,
+                    ewma_alpha=0.20,
+                    updated_at=now,
+                )
             )
-        )
-        session.add(
-            InferenceProviderRoute(
-                model=model,
-                provider="Groq",
-                profile_revision="openrouter-route-test-v1",
-                status="healthy",
-                calibration_status="eligible",
-                calibration_tool_accuracy=0.65,
-                calibration_composite=0.20,
-                calibration_sample_count=60,
-                calibration_manifest_sha256="c" * 64,
-                ewma_error_rate=0,
-                ewma_timeout_rate=0,
-                sample_count=60,
-                selected_ticket_count=0,
-                exploration_ticket_count=0,
-                discovered_at=now,
-                last_observed_at=now,
-                updated_at=now,
+            session.add(
+                InferenceProviderRoute(
+                    model=model,
+                    provider="Groq",
+                    profile_revision=f"openrouter-route-test-v{bench_version}",
+                    status="healthy",
+                    calibration_status="eligible",
+                    calibration_tool_accuracy=0.65,
+                    calibration_composite=0.20,
+                    calibration_sample_count=60,
+                    calibration_manifest_sha256="c" * 64,
+                    ewma_error_rate=0,
+                    ewma_timeout_rate=0,
+                    sample_count=60,
+                    selected_ticket_count=0,
+                    exploration_ticket_count=0,
+                    discovered_at=now,
+                    last_observed_at=now,
+                    updated_at=now,
+                )
             )
-        )
+    allowed = tuple(
+        dict.fromkeys((*app.state.config.inference_proxy.allowed_models, model))
+    )
     app.state.config = replace(
         app.state.config,
         inference_proxy=replace(
             app.state.config.inference_proxy,
             enabled=True,
             openrouter_api_key="test-only",
-            allowed_models=(model,),
+            allowed_models=allowed,
             routing_mode="adaptive",
             public_base_url="https://platform.test",
         ),
@@ -998,3 +1005,181 @@ async def test_shadow_pairs_excludes_records_older_than_lookback(env: Env) -> No
             )
             == []
         )
+
+
+async def test_dueling_version_leases_without_season_when_popi_disables_dueling_seasons(
+    env: Env,
+) -> None:
+    """Bug 1 fix: v16+ agents lease in shadow & cutover when PoPI disables seasons."""
+    from ditto.api_models.popi import (
+        PopiSettingsUpdate,
+        PopiSettingsValues,
+        popi_settings_confirmation,
+    )
+    from ditto.api_server import popi as popi_lane
+
+    await install_inference(env.app, env.maker, bench_version=20)
+    agent_id = await env.agent_with_ticket(bench_version=20, season_id=None)
+    assert (await env.settings(mode="shadow")).status_code == 200
+    # Without disable_dueling_seasons, v20 without an open season returns 204.
+    assert (await env.lease()).status_code == 204
+
+    # Enable PoPI enforce + disable_dueling_seasons.
+    async with env.maker() as session, session.begin():
+        await popi_lane.apply_settings(
+            session,
+            PopiSettingsUpdate(
+                expected_version=0,
+                settings=PopiSettingsValues(
+                    mode="enforce", disable_dueling_seasons=True
+                ),
+                reason="Enable PoPI enforce with dueling seasons disabled",
+                actor="ops@test",
+                confirmation=popi_settings_confirmation("enforce"),
+            ),
+            now=env.clock.now,
+        )
+
+    issued = await _issued(env)
+    lease = issued["lease"]
+    assert lease["agent_id"] == str(agent_id)
+    assert lease["bench_version"] == 20
+    assert lease["dueling_season_id"] is None
+    assert lease["dueling_slice_sha256"] is None
+    assert issued.get("slice_b64") is None
+
+
+async def test_general_cutover_drains_evaluating_agents_and_finalizes_stage1_score(
+    env: Env,
+) -> None:
+    """Bug 2 + PoPI 1-replicate cutover: empty canary_agent_ids drains FIFO."""
+    from ditto.api_models.popi import (
+        PopiSettingsUpdate,
+        PopiSettingsValues,
+        popi_settings_confirmation,
+    )
+    from ditto.api_server import popi as popi_lane
+    from ditto.db.models import BenchmarkRollout
+
+    # Set active bench version to 20 (a dueling bench version) and enable
+    # PoPI enforce with disable_dueling_seasons=True.
+    await install_inference(env.app, env.maker, bench_version=20)
+    env.clock.now = datetime.now(UTC)
+    await _heartbeat(env, protocol=38, mode="enforce")
+    async with env.maker() as session, session.begin():
+        session.add(
+            BenchmarkRollout(
+                rollout_id=uuid4(),
+                from_version=19,
+                desired_version=20,
+                status="activated",
+                created_at=env.clock.now - timedelta(days=2),
+                activated_at=env.clock.now - timedelta(days=2),
+            )
+        )
+
+    # replicates_per_agent < 3 is rejected while PoPI is off.
+    bad_rep = await env.settings(
+        mode="cutover", canary_agent_ids=[], replicates_per_agent=1
+    )
+    assert bad_rep.status_code == 422, bad_rep.text
+
+    async with env.maker() as session, session.begin():
+        await popi_lane.apply_settings(
+            session,
+            PopiSettingsUpdate(
+                expected_version=0,
+                settings=PopiSettingsValues(
+                    mode="enforce",
+                    disable_dueling_seasons=True,
+                    agent_stage1_quorum=1,
+                ),
+                reason="PoPI enforce with 1-replicate Cathedral cutover",
+                actor="ops@test",
+                confirmation=popi_settings_confirmation("enforce"),
+            ),
+            now=env.clock.now,
+        )
+
+    # Create two screened EVALUATING agents with NO validator tickets at all
+    # (general cutover must drain them directly in FIFO order).
+    async with env.maker() as session, session.begin():
+        first_agent = Agent(
+            agent_id=uuid4(),
+            miner_hotkey="5Fminer1",
+            name="cutover-first",
+            sha256="1" * 64,
+            status=AgentStatus.EVALUATING,
+            created_at=env.clock.now - timedelta(hours=2),
+            screened_image_sha256="11" * 32,
+            screened_image_size_bytes=1024,
+            screened_image_id="sha256:" + "11" * 32,
+            screened_image_ref="registry.test/first@sha256:" + "11" * 32,
+            screened_image_upload_id=uuid4(),
+            screened_image_verified_at=env.clock.now - timedelta(hours=2),
+        )
+        second_agent = Agent(
+            agent_id=uuid4(),
+            miner_hotkey="5Fminer2",
+            name="cutover-second",
+            sha256="2" * 64,
+            status=AgentStatus.EVALUATING,
+            created_at=env.clock.now - timedelta(hours=1),
+            screened_image_sha256="22" * 32,
+            screened_image_size_bytes=1024,
+            screened_image_id="sha256:" + "22" * 32,
+            screened_image_ref="registry.test/second@sha256:" + "22" * 32,
+            screened_image_upload_id=uuid4(),
+            screened_image_verified_at=env.clock.now - timedelta(hours=1),
+        )
+        session.add_all([first_agent, second_agent])
+
+    # Enable cutover with empty canary_agent_ids=[] and replicates_per_agent=1.
+    ok_cutover = await env.settings(
+        mode="cutover", canary_agent_ids=[], replicates_per_agent=1
+    )
+    assert ok_cutover.status_code == 200, ok_cutover.text
+    assert ok_cutover.json()["settings"]["replicates_per_agent"] == 1
+
+    # Leases drain in FIFO order: first_agent then second_agent, 1 replicate each.
+    # Pin server clock to fake.T0 so synthetic hotel cert validity matches.
+    env.clock.now = T0
+    lease1 = (await _issued(env))["lease"]
+    lease2 = (await _issued(env))["lease"]
+    assert (await env.lease()).status_code == 204
+    assert lease1["agent_id"] == str(first_agent.agent_id)
+    assert lease2["agent_id"] == str(second_agent.agent_id)
+    assert lease1["weight_eligible"] is True
+    assert lease1["bench_version"] == 20
+    assert lease1["dueling_season_id"] is None
+    async with env.maker() as session:
+        lease_row = await session.get(CathedralEvalLease, lease1["lease_id"])
+        assert lease_row is not None
+        assert lease_row.purpose == "cutover"
+
+    # Submit verified bundle for first_agent -> records attested Score and
+    # transitions AgentStatus.EVALUATING -> AgentStatus.SCORED immediately.
+    env.clock.now = T0 + timedelta(hours=1)
+    res1 = await env.submit(lease1["lease_id"], bundle_for(env, lease1))
+    assert res1.status_code == 200, res1.text
+    assert res1.json()["platform_verdict"] == "verified"
+    sha1 = res1.json()["bundle_sha256"]
+
+    async with env.maker() as session:
+        refreshed = await session.get(Agent, first_agent.agent_id)
+        assert refreshed is not None
+        assert refreshed.status == AgentStatus.SCORED
+        score = await session.get(
+            Score,
+            (first_agent.agent_id, 20, lane.runner_hotkey(lease1["lease_id"])),
+        )
+        assert score is not None
+        assert score.signature is None
+        assert score.details is not None
+        assert score.details["source"] == "cathedral_eval"
+        assert score.details["bundle_sha256"] == sha1
+        assert await lane.ledger_bundle_refs(
+            session, {first_agent.agent_id: ("5Fminer1", 20)}
+        ) == {first_agent.agent_id: [sha1]}
+        # Cathedral-recorded scores must never pollute shadow_pairs validator scores.
+        assert await lane.shadow_pairs(session, now=env.clock.now) == []

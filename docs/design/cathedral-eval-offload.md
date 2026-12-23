@@ -217,16 +217,22 @@ per-case results must be hidden from validators. Neither holds today.
 - **Seasons (v16+).** The lease carries `dueling_season_id` and the slice
   hash; the statement echoes them, and step 7 checks both. A bundle from a
   closed or voided season is never folded (same rule as `_dueling_fold_ready`).
-  No-open-season stalls behave as today: no leases are issued.
+  Under legacy KotH, no-open-season stalls behave as today (no leases are
+  issued). Under PoPI `enforce` with `disable_dueling_seasons = true`, when no
+  open season exists Cathedral leases cleanly with `dueling_season_id = null`
+  and `dueling_slice_sha256 = null`.
 - **Generator rounds.** Generator-scorer batteries and round commitments stay
   on validators for now (`round_commitments.py`). Agent scores that a round
   consumes carry `generator_round_id`, so the round sees which bundles it used.
   Moving generator batteries into Cathedral is a later phase.
 - **Confirmation seeds / CRN.** Confirmation runs become Cathedral leases with
   the same block-anchored seed; the paired CRN statistic is unchanged.
-- **Replicates.** "Median of three" keeps its meaning: three Cathedral
-  replicates with distinct seeds and fresh rooms, not three verifications of
-  one run.
+- **Replicates.** "Median of three" keeps its meaning under legacy KotH: three
+  Cathedral replicates with distinct seeds and fresh rooms, not three
+  verifications of one run. Under PoPI `enforce` mode (where Stage 1 is a
+  qualification floor before the Multi-Model Council), `replicates_per_agent`
+  may be lowered to `1` (default `3`, range `1..3`) so submissions clear
+  Stage 1 in a single attested pass.
 
 ## 8. Platform, validator, Backroom, dashboard
 
@@ -234,9 +240,15 @@ per-case results must be hidden from validators. Neither holds today.
   nonce) and `cathedral_eval_attestations` (bundle, verdict, codes, verifier
   version, shadow comparison). Operator settings row `cathedral_eval_settings`
   with an audit trail: `mode ∈ {off, shadow, canary, cutover}`,
-  `canary_agent_ids`, `max_concurrent_rooms`, `dedicated_hotel_id`,
-  `validator_fallback`, `fallback_after_minutes`, `score_diff_z`. Every change
-  is written to the audit table.
+  `canary_agent_ids`, `max_concurrent_rooms` (Platform up to 64; worker/Ansible
+  up to 32), `replicates_per_agent` (1..3, default 3; <3 only under PoPI
+  `enforce`), `dedicated_hotel_id`, `validator_fallback`,
+  `fallback_after_minutes`, `score_diff_z`. Every change is written to the
+  audit table. In `cutover`, Platform drains all eligible active-bench
+  `evaluating` agents in FIFO order without requiring `canary_agent_ids`, and
+  records verified weight-eligible bundles as attested `Score` rows that
+  finalize `evaluating → scored` once `replicates_per_agent` verified bundles
+  land.
 - **Validator**: `VALIDATOR_CATHEDRAL_VERIFY_MODE ∈ {off, shadow, enforce}`
   (default `off`, release switches to `shadow`). In `shadow` the validator
   verifies and reports verdicts in its heartbeat but folds as today. In

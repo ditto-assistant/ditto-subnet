@@ -31,6 +31,7 @@ export const cathedralEvalSettingsValuesSchema = z.object({
   score_diff_z: z.number().gt(0).max(10),
   runner_policy: z.record(z.string(), z.unknown()).nullable(),
   shadow_sample_per_hour: z.number().int().min(0).max(120),
+  replicates_per_agent: z.number().int().min(1).max(3),
 })
 
 export const cathedralEvalSettingsViewSchema = z.object({

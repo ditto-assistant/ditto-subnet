@@ -21,7 +21,7 @@ from datetime import datetime
 from typing import Annotated, Any, Final, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 CathedralEvalMode = Literal["off", "shadow", "canary", "cutover"]
 CathedralLeaseStatus = Literal[
@@ -48,6 +48,8 @@ _HEX64_PATTERN = r"^[0-9a-f]{64}$"
 class CathedralEvalSettingsValues(BaseModel):
     """The operator knob. Every field has a default; the default is ``off``."""
 
+    model_config = ConfigDict(extra="ignore")
+
     mode: CathedralEvalMode = "off"
     canary_agent_ids: Annotated[list[UUID], Field(max_length=64)] = Field(
         default_factory=list
@@ -68,6 +70,15 @@ class CathedralEvalSettingsValues(BaseModel):
         ),
     )
     shadow_sample_per_hour: Annotated[int, Field(ge=0, le=120)] = 4
+    replicates_per_agent: Annotated[int, Field(ge=1, le=3)] = Field(
+        default=3,
+        description=(
+            "Weight-eligible Cathedral replicates per agent in canary/cutover. "
+            "Default 3 (median-of-three for legacy KotH); values below 3 "
+            "(e.g. 1 for fast single-pass Stage-1 qualification) are allowed "
+            "only when popi_settings.mode == 'enforce'."
+        ),
+    )
 
 
 class CathedralEvalSettingsView(BaseModel):
