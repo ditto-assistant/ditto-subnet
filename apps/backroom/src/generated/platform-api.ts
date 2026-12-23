@@ -25268,6 +25268,12 @@ export interface components {
              */
             mode: "off" | "shadow" | "canary" | "cutover";
             /**
+             * Replicates Per Agent
+             * @description Weight-eligible Cathedral replicates per agent in canary/cutover. Default 3 (median-of-three for legacy KotH); values below 3 (e.g. 1 for fast single-pass Stage-1 qualification) are allowed only when popi_settings.mode == 'enforce'.
+             * @default 3
+             */
+            replicates_per_agent: number;
+            /**
              * Runner Policy
              * @description RunnerPolicy JSON (ditto.sn118.cathedral_runner_policy.v1). Required for any mode other than off; Platform parses it with the shared verifier before saving.
              */
@@ -42377,13 +42383,18 @@ export interface components {
              */
             backoff_count: number;
             /**
+             * Concurrency
+             * @default 3
+             */
+            concurrency: number;
+            /**
              * Enabled
              * @default false
              */
             enabled: boolean;
             /**
              * Interval Seconds
-             * @default 120
+             * @default 30
              */
             interval_seconds: number;
             /** Last Skip Reason */
@@ -42400,7 +42411,7 @@ export interface components {
             last_tick_started_at?: string | null;
             /**
              * Max Per Tick
-             * @default 3
+             * @default 10
              */
             max_per_tick: number;
             /**
@@ -42955,6 +42966,11 @@ export interface components {
              */
             agent_popi_share_bps: number;
             /**
+             * Agent Stage1 Quorum
+             * @default 3
+             */
+            agent_stage1_quorum: number;
+            /**
              * Agent Target Active Credits
              * @default 10
              */
@@ -43159,6 +43175,11 @@ export interface components {
          *     ``False`` so the legacy scoring ledger wire is byte-identical on deploy.
          */
         PopiWeightEnvelope: {
+            /**
+             * Agent Stage1 Quorum
+             * @default 3
+             */
+            agent_stage1_quorum: number;
             /** As Of */
             as_of?: string | null;
             /** Bucket Utilization */

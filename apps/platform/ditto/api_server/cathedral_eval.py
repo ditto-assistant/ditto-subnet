@@ -11,12 +11,17 @@ Lanes:
   scoring (a validator ticket in the last ``SHADOW_LOOKBACK``), on that
   ticket's seed, dataset and dueling slice so the diff is paired. Never
   weight-eligible.
-- ``canary`` / ``cutover``: up to ``REPLICATES`` weight-eligible replicates for
-  each named canary agent, on fresh deterministic seeds in the open season.
-  Their verified bundles are referenced from the agent's ledger entry
-  (``cathedral_bundle_sha256s``). Routing *every* scored lease to Cathedral
-  (``cutover`` for agents outside the canary list) is not implemented here;
-  see ``docs/design/cathedral-eval-offload.md`` §9.
+- ``canary`` / ``cutover``: up to ``replicates_per_agent`` (default
+  ``REPLICATES = 3``; ``1..3`` under PoPI ``enforce`` mode) weight-eligible
+  replicates on fresh deterministic seeds. ``canary`` leases only
+  ``canary_agent_ids``; ``cutover`` prioritizes any ``canary_agent_ids`` and
+  then drains all eligible active-bench ``evaluating`` agents in FIFO order.
+  Verified weight-eligible bundles record their attested ``Score`` row,
+  finalize ``evaluating -> scored`` once the replicate count is met, and are
+  referenced from the ledger entry (``cathedral_bundle_sha256s``). When
+  ``popi_settings.disable_dueling_seasons`` is enabled and no open dueling
+  season exists, both ``shadow`` and ``canary`` / ``cutover`` lease cleanly
+  with ``season_id=None`` and ``slice_sha256=None``.
 
 No automatic retry (``docs/no-automatic-retries.md``): a failed, rejected or
 expired lease stays terminal and still counts toward its agent's replicate
@@ -43,6 +48,7 @@ from sqlalchemy import exists, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.cathedral_eval import (
     CATHEDRAL_VERIFIER_PROTOCOL,
     CathedralAttestationRow,
@@ -60,6 +66,7 @@ from ditto.api_models.ticket_status import (
 )
 from ditto.db.models import (
     Agent,
+    BenchmarkDataset,
     CathedralEvalAttestation,
     CathedralEvalLease,
     CathedralEvalSettings,
@@ -70,6 +77,7 @@ from ditto.db.models import (
     ValidatorHeartbeat,
     ValidatorTicket,
 )
+from ditto.db.queries.benchmark_rollout import active_bench_version
 from ditto.db.queries.inference import (
     ensure_inference_grant,
     revoke_ticket_inference,
@@ -94,6 +102,7 @@ LEASE_TTL: Final = timedelta(hours=4)
 IMAGE_URL_TTL: Final = timedelta(hours=1)
 SHADOW_LOOKBACK: Final = timedelta(days=7)
 SHADOW_CANDIDATE_SCAN: Final = 32
+CUTOVER_CANDIDATE_SCAN: Final = 64
 REPLICATES: Final = 3
 LEDGER_REFS_MAX: Final = 64
 """The ledger field's bound (#3820)."""
@@ -140,8 +149,21 @@ def _values(row: CathedralEvalSettings | None) -> CathedralEvalSettingsValues:
             "score_diff_z": row.score_diff_z,
             "runner_policy": row.runner_policy,
             "shadow_sample_per_hour": row.shadow_sample_per_hour,
+            "replicates_per_agent": row.replicates_per_agent,
         }
     )
+
+
+def effective_replicates(values: CathedralEvalSettingsValues, popi_mode: str) -> int:
+    """Effective weight-eligible replicates per agent.
+
+    Legacy KOTH always uses ``REPLICATES`` (3). Under PoPI ``enforce`` mode,
+    operators may lower ``replicates_per_agent`` (e.g. to 1) for fast
+    single-pass Stage-1 qualification.
+    """
+    if popi_mode == "enforce":
+        return max(1, min(REPLICATES, int(values.replicates_per_agent)))
+    return REPLICATES
 
 
 async def load_settings(
@@ -210,11 +232,24 @@ async def apply_settings(
         new = new.model_copy(update={"runner_policy": policy.to_json()})
     if new.mode != "off" and new.runner_policy is None:
         raise HTTPException(422, f"mode={new.mode} requires a runner_policy")
-    if new.mode in ("canary", "cutover") and not new.canary_agent_ids:
-        raise HTTPException(422, f"mode={new.mode} requires canary_agent_ids")
+    if new.mode == "canary" and not new.canary_agent_ids:
+        raise HTTPException(422, "mode=canary requires canary_agent_ids")
     if len(set(new.canary_agent_ids)) != len(new.canary_agent_ids):
         raise HTTPException(422, "canary_agent_ids must be unique")
     before, row = await load_settings(session, for_update=True)
+    if (
+        new.replicates_per_agent < REPLICATES
+        and new.replicates_per_agent != before.replicates_per_agent
+    ):
+        from ditto.api_server import popi as popi_lane
+
+        popi_settings, _ = await popi_lane.load_settings(session)
+        if popi_settings.mode != "enforce":
+            raise HTTPException(
+                422,
+                f"replicates_per_agent={new.replicates_per_agent} (< {REPLICATES}) "
+                "is only allowed when popi_settings.mode == 'enforce'",
+            )
     version = row.version if row is not None else 0
     if new.mode == "cutover" and before.mode != "cutover":
         live, ready, fleet_ready = await verifier_fleet_readiness(session, now)
@@ -243,6 +278,7 @@ async def apply_settings(
     row.score_diff_z = new.score_diff_z
     row.runner_policy = new.runner_policy
     row.shadow_sample_per_hour = new.shadow_sample_per_hour
+    row.replicates_per_agent = new.replicates_per_agent
     row.version = version + 1
     row.updated_by = change.actor
     row.updated_at = now
@@ -330,7 +366,11 @@ async def _open_season_id(session: AsyncSession, bench_version: int) -> UUID | N
 
 
 async def _shadow_candidate(
-    session: AsyncSession, values: CathedralEvalSettingsValues, now: datetime
+    session: AsyncSession,
+    values: CathedralEvalSettingsValues,
+    now: datetime,
+    *,
+    disable_dueling_seasons: bool = False,
 ) -> LeaseCandidate | None:
     issued_last_hour = await session.scalar(
         select(func.count())
@@ -380,19 +420,24 @@ async def _shadow_candidate(
     ).all()
     open_seasons: dict[int, UUID | None] = {}
     for row in rows:
+        season_id = row.dueling_season_id
+        slice_sha256 = row.slice_sha256
         if is_dueling_bench_version(row.bench_version):
             if row.bench_version not in open_seasons:
                 open_seasons[row.bench_version] = await _open_season_id(
                     session, row.bench_version
                 )
             season = open_seasons[row.bench_version]
-            # No open season → no lease; a ticket from a closed season is
-            # never compared (the fold's rule too).
-            if (
-                season is None
-                or row.dueling_season_id != season
-                or row.slice_sha256 is None
-            ):
+            if season is None:
+                # Under PoPI enforce with disable_dueling_seasons=True, seasons
+                # are intentionally disabled; lease cleanly without a season.
+                if not disable_dueling_seasons:
+                    continue
+                season_id = None
+                slice_sha256 = None
+            elif row.dueling_season_id != season or row.slice_sha256 is None:
+                # A ticket from a closed season is never paired against an open
+                # season (the fold's rule too).
                 continue
         return LeaseCandidate(
             agent_id=row.agent_id,
@@ -403,8 +448,8 @@ async def _shadow_candidate(
             seed=int(row.seed),
             seed_scope="agent",
             dataset_sha256=row.dataset_sha256,
-            season_id=row.dueling_season_id,
-            slice_sha256=row.slice_sha256,
+            season_id=season_id,
+            slice_sha256=slice_sha256,
             purpose="shadow",
             replicate=0,
             weight_eligible=False,
@@ -430,8 +475,26 @@ async def _replicates_used(
 
 
 async def _replicate_candidate(
-    session: AsyncSession, values: CathedralEvalSettingsValues, purpose: str
+    session: AsyncSession,
+    values: CathedralEvalSettingsValues,
+    purpose: str,
+    *,
+    disable_dueling_seasons: bool = False,
+    replicates_needed: int = REPLICATES,
 ) -> LeaseCandidate | None:
+    open_seasons: dict[int, UUID | None] = {}
+
+    async def _season_for(bench_version: int) -> tuple[bool, UUID | None]:
+        if not is_dueling_bench_version(bench_version):
+            return True, None
+        if bench_version not in open_seasons:
+            open_seasons[bench_version] = await _open_season_id(session, bench_version)
+        season = open_seasons[bench_version]
+        if season is None and not disable_dueling_seasons:
+            return False, None
+        return True, season
+
+    # Explicit canary list (mandatory for canary, prioritized first for cutover).
     for agent_id in values.canary_agent_ids:
         agent = (
             await session.execute(
@@ -439,6 +502,7 @@ async def _replicate_candidate(
                     Agent.miner_hotkey,
                     Agent.screened_image_sha256,
                     Agent.screened_image_upload_id,
+                    Agent.status,
                 ).where(Agent.agent_id == agent_id)
             )
         ).first()
@@ -451,28 +515,106 @@ async def _replicate_candidate(
         bench_version = await session.scalar(
             select(func.max(Score.bench_version)).where(Score.agent_id == agent_id)
         )
+        if (
+            bench_version is None
+            and purpose == "cutover"
+            and agent.status == AgentStatus.EVALUATING
+        ):
+            bench_version = await active_bench_version(session)
         if bench_version is None:
             continue
-        used = await _replicates_used(session, agent_id, int(bench_version))
-        if used >= REPLICATES:
+        bv = int(bench_version)
+        used = await _replicates_used(session, agent_id, bv)
+        if used >= replicates_needed:
             continue
-        season = None
-        if is_dueling_bench_version(int(bench_version)):
-            season = await _open_season_id(session, int(bench_version))
-            if season is None:
-                continue
+        ok_season, season = await _season_for(bv)
+        if not ok_season:
+            continue
+        dataset_sha256 = await session.scalar(
+            select(BenchmarkDataset.sha256).where(
+                BenchmarkDataset.agent_id == agent_id,
+                BenchmarkDataset.bench_version == bv,
+            )
+        )
         return LeaseCandidate(
             agent_id=agent_id,
             miner_hotkey=agent.miner_hotkey,
             screened_image_sha256=agent.screened_image_sha256,
             screened_image_upload_id=agent.screened_image_upload_id,
-            bench_version=int(bench_version),
-            seed=replicate_seed(agent_id, int(bench_version), used),
+            bench_version=bv,
+            seed=replicate_seed(agent_id, bv, used),
             seed_scope="agent",
-            dataset_sha256=None,
+            dataset_sha256=dataset_sha256,
             season_id=season,
             slice_sha256=None,
             purpose=purpose,
+            replicate=used,
+            weight_eligible=True,
+        )
+
+    if purpose != "cutover":
+        return None
+
+    # General cutover: drain all eligible active-bench evaluating submissions
+    # in FIFO order without requiring canary_agent_ids.
+    active_bv = await active_bench_version(session)
+    ok_season, season = await _season_for(active_bv)
+    if not ok_season:
+        return None
+
+    used_leases = (
+        select(func.count())
+        .select_from(CathedralEvalLease)
+        .where(
+            CathedralEvalLease.agent_id == Agent.agent_id,
+            CathedralEvalLease.bench_version == active_bv,
+            CathedralEvalLease.purpose.in_(("canary", "cutover")),
+        )
+        .correlate(Agent)
+        .scalar_subquery()
+    )
+    rows = (
+        await session.execute(
+            select(
+                Agent.agent_id,
+                Agent.miner_hotkey,
+                Agent.screened_image_sha256,
+                Agent.screened_image_upload_id,
+                used_leases.label("used"),
+            )
+            .where(
+                Agent.status == AgentStatus.EVALUATING,
+                Agent.shadow.is_(False),
+                Agent.screened_image_sha256.is_not(None),
+                Agent.screened_image_upload_id.is_not(None),
+                used_leases < replicates_needed,
+            )
+            .order_by(Agent.created_at.asc(), Agent.agent_id.asc())
+            .limit(CUTOVER_CANDIDATE_SCAN)
+        )
+    ).all()
+    for row in rows:
+        used = int(row.used or 0)
+        if used >= replicates_needed:
+            continue
+        dataset_sha256 = await session.scalar(
+            select(BenchmarkDataset.sha256).where(
+                BenchmarkDataset.agent_id == row.agent_id,
+                BenchmarkDataset.bench_version == active_bv,
+            )
+        )
+        return LeaseCandidate(
+            agent_id=row.agent_id,
+            miner_hotkey=row.miner_hotkey,
+            screened_image_sha256=row.screened_image_sha256,
+            screened_image_upload_id=row.screened_image_upload_id,
+            bench_version=active_bv,
+            seed=replicate_seed(row.agent_id, active_bv, used),
+            seed_scope="agent",
+            dataset_sha256=dataset_sha256,
+            season_id=season,
+            slice_sha256=None,
+            purpose="cutover",
             replicate=used,
             weight_eligible=True,
         )
@@ -480,14 +622,28 @@ async def _replicate_candidate(
 
 
 async def select_candidate(
-    session: AsyncSession, values: CathedralEvalSettingsValues, now: datetime
+    session: AsyncSession,
+    values: CathedralEvalSettingsValues,
+    now: datetime,
+    *,
+    disable_dueling_seasons: bool = False,
+    replicates_needed: int = REPLICATES,
 ) -> LeaseCandidate | None:
     if values.mode == "shadow":
-        return await _shadow_candidate(session, values, now)
+        return await _shadow_candidate(
+            session,
+            values,
+            now,
+            disable_dueling_seasons=disable_dueling_seasons,
+        )
     if values.mode in ("canary", "cutover"):
-        # Canary agents score only in Cathedral; cutover reuses the same
-        # replicate path for the named agents (full routing is not built).
-        return await _replicate_candidate(session, values, values.mode)
+        return await _replicate_candidate(
+            session,
+            values,
+            values.mode,
+            disable_dueling_seasons=disable_dueling_seasons,
+            replicates_needed=replicates_needed,
+        )
     return None
 
 
@@ -502,9 +658,13 @@ async def resolve_slice(
     sessions: async_sessionmaker[AsyncSession] | None,
     candidate: LeaseCandidate,
     now: datetime,
+    *,
+    disable_dueling_seasons: bool = False,
 ) -> ResolvedSlice | None:
     """The dueling slice the room needs, or ``None`` to refuse this poll."""
     if not is_dueling_bench_version(candidate.bench_version):
+        return ResolvedSlice(None, None, None)
+    if candidate.season_id is None and disable_dueling_seasons:
         return ResolvedSlice(None, None, None)
     if sessions is None:
         return None
@@ -669,11 +829,16 @@ async def issue_lease(
         )
         if taken:
             return None
-    elif (
-        await _replicates_used(session, candidate.agent_id, candidate.bench_version)
-        != candidate.replicate
-    ):
-        return None
+    else:
+        from ditto.api_server import popi as popi_lane
+
+        popi_settings, _ = await popi_lane.load_settings(session)
+        replicates_needed = effective_replicates(values, popi_settings.mode)
+        used = await _replicates_used(
+            session, candidate.agent_id, candidate.bench_version
+        )
+        if used >= replicates_needed or used != candidate.replicate:
+            return None
     issued_at = int(now.timestamp())
     lease = CathedralEvalLease(
         lease_id=f"cel_{secrets.token_hex(16)}",
@@ -815,6 +980,23 @@ async def ingest_result(
     await close_runner_ticket(session, lease, now)
     lease.updated_at = now
     lease.finished_at = now
+    if (
+        verdict is not None
+        and lease.weight_eligible
+        and lease.purpose
+        in (
+            "canary",
+            "cutover",
+        )
+    ):
+        await _record_verified_cathedral_score(
+            session,
+            lease=lease,
+            attestation=row,
+            statement=statement,
+            verdict=verdict,
+            now=now,
+        )
     if verdict is None:
         logger.warning(
             "cathedral bundle rejected lease=%s agent=%s code=%s",
@@ -823,6 +1005,128 @@ async def ingest_result(
             code,
         )
     return IngestOutcome(attestation=row, lease_status=lease.status)
+
+
+async def _record_verified_cathedral_score(
+    session: AsyncSession,
+    *,
+    lease: CathedralEvalLease,
+    attestation: CathedralEvalAttestation,
+    statement: Mapping[str, Any],
+    verdict: Any,
+    now: datetime,
+) -> None:
+    """Fold a verified weight-eligible Cathedral bundle into ``scores`` and status.
+
+    Records one ``Score`` row keyed by ``(agent_id, bench_version, runner_hotkey)``
+    with ``signature=None`` (validators verify the Cathedral attestation bundles
+    offline via ``cathedral_bundle_sha256s``). Once the agent has met its
+    effective replicate threshold, transitions ``evaluating -> scored`` so both
+    the PoPI Stage-1 council loop and the scoring ledger pick it up immediately.
+    """
+    from ditto.api_server import popi as popi_lane
+
+    def _unit_interval(micros: Any) -> float:
+        return max(0.0, min(1.0, int(micros) / 1_000_000))
+
+    composite = _unit_interval(statement["composite_micros"])
+    tool_mean = _unit_interval(statement["tool_mean_micros"])
+    memory_mean = _unit_interval(statement["memory_mean_micros"])
+    composite_stderr = int(statement["composite_stderr_micros"]) / 1_000_000
+    median_ms = max(0, int(statement["p50_case_ms"]))
+    n_cases = max(0, int(statement["n_cases"]))
+    run_id = str(statement.get("run_id") or f"cathedral:{lease.lease_id}")
+    dueling_season_id = (
+        UUID(lease.dueling_season_id) if lease.dueling_season_id is not None else None
+    )
+    score_details = {
+        "source": "cathedral_eval",
+        "lease_id": lease.lease_id,
+        "bundle_sha256": attestation.bundle_sha256,
+        "composite_stderr": composite_stderr,
+        "cost_nano_usd": int(statement["cost_nano_usd"]),
+        "wall_ms": int(statement["wall_ms"]),
+        "hotel": verdict.hotel,
+        "measurement": verdict.measurement,
+        "tenancy": verdict.tenancy,
+    }
+    existing = await session.get(
+        Score, (lease.agent_id, lease.bench_version, lease.runner_hotkey)
+    )
+    if existing is None:
+        session.add(
+            Score(
+                agent_id=lease.agent_id,
+                bench_version=lease.bench_version,
+                validator_hotkey=lease.runner_hotkey,
+                run_id=run_id,
+                signature=None,
+                seed=int(statement["seed"]),
+                composite=composite,
+                tool_mean=tool_mean,
+                memory_mean=memory_mean,
+                median_ms=median_ms,
+                n=n_cases,
+                model_calls=int(statement["requests"]),
+                model_prompt_tokens=int(statement["prompt_tokens"]),
+                model_completion_tokens=int(statement["completion_tokens"]),
+                dueling_season_id=dueling_season_id,
+                details=score_details,
+                generated_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    else:
+        existing.run_id = run_id
+        existing.seed = int(statement["seed"])
+        existing.composite = composite
+        existing.tool_mean = tool_mean
+        existing.memory_mean = memory_mean
+        existing.median_ms = median_ms
+        existing.n = n_cases
+        existing.model_calls = int(statement["requests"])
+        existing.model_prompt_tokens = int(statement["prompt_tokens"])
+        existing.model_completion_tokens = int(statement["completion_tokens"])
+        existing.dueling_season_id = dueling_season_id
+        existing.details = score_details
+        existing.generated_at = now
+        existing.updated_at = now
+    await session.flush()
+
+    agent = await session.get(Agent, lease.agent_id, with_for_update=True)
+    if agent is None or agent.status != AgentStatus.EVALUATING:
+        return
+    values, _ = await load_settings(session)
+    popi_settings, _ = await popi_lane.load_settings(session)
+    needed = effective_replicates(values, popi_settings.mode)
+    verified_replicates = int(
+        await session.scalar(
+            select(func.count())
+            .select_from(CathedralEvalAttestation)
+            .join(
+                CathedralEvalLease,
+                CathedralEvalLease.lease_id == CathedralEvalAttestation.lease_id,
+            )
+            .where(
+                CathedralEvalLease.agent_id == lease.agent_id,
+                CathedralEvalLease.bench_version == lease.bench_version,
+                CathedralEvalLease.weight_eligible.is_(True),
+                CathedralEvalLease.purpose.in_(("canary", "cutover")),
+                CathedralEvalAttestation.platform_verdict == "verified",
+            )
+        )
+        or 0
+    )
+    if verified_replicates >= needed:
+        agent.status = AgentStatus.SCORED
+        logger.info(
+            "cathedral eval finalized agent=%s v%d -> scored (%d/%d replicates)",
+            lease.agent_id,
+            lease.bench_version,
+            verified_replicates,
+            needed,
+        )
 
 
 async def record_failure(
@@ -1052,7 +1356,10 @@ async def shadow_pairs(
                 Score.bench_version,
                 Score.composite,
                 Score.details["composite_stderr"].as_float(),
-            ).where(Score.agent_id.in_(agent_ids))
+            ).where(
+                Score.agent_id.in_(agent_ids),
+                ~Score.validator_hotkey.startswith(RUNNER_PREFIX),
+            )
         )
     ).all()
     by_key: dict[tuple[UUID, int], list[tuple[float, float | None]]] = {}
@@ -1095,8 +1402,13 @@ async def ledger_bundle_refs(
     """
     if not entries:
         return {}
-    if await current_mode(session) not in ("canary", "cutover"):
+    values, _ = await load_settings(session)
+    if values.mode not in ("canary", "cutover"):
         return {}
+    from ditto.api_server import popi as popi_lane
+
+    popi_settings, _ = await popi_lane.load_settings(session)
+    needed = effective_replicates(values, popi_settings.mode)
     rows = (
         await session.execute(
             select(
@@ -1125,7 +1437,7 @@ async def ledger_bundle_refs(
     return {
         agent: shas[:LEDGER_REFS_MAX]
         for agent, shas in out.items()
-        if len(shas) >= REPLICATES
+        if len(shas) >= needed
     }
 
 

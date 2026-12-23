@@ -253,10 +253,13 @@ def test_default_council_judge_models_use_live_frontier_openrouter_ids() -> None
 
 def test_default_council_config_budgets_support_thinking_models() -> None:
     cfg = CouncilConfig()
-    assert cfg.max_tokens == 8192
+    assert cfg.max_tokens == 16384
     assert cfg.timeout_seconds == 120.0
+    assert cfg.reasoning_effort == "medium"
     with pytest.raises(CouncilConfigError, match="max_tokens must be positive"):
         validate_council_config(CouncilConfig(max_tokens=0))
+    with pytest.raises(CouncilConfigError, match="reasoning_effort"):
+        validate_council_config(CouncilConfig(reasoning_effort="ultra"))
 
 
 async def test_openai_compatible_client_extracts_content_parts_list() -> None:
@@ -297,8 +300,111 @@ async def test_openai_compatible_client_extracts_content_parts_list() -> None:
     assert raw == vote_payload
     req_json = captured["json"]
     assert isinstance(req_json, dict)
-    assert req_json["max_tokens"] == 8192
+    assert req_json["max_tokens"] == 16384
     assert req_json["response_format"] == {"type": "json_object"}
+    assert req_json["reasoning"] == {"effort": "medium", "exclude": True}
+
+
+async def test_openai_compatible_client_omits_reasoning_on_custom_base() -> None:
+    vote_payload = _vote_json(decision="accept", impact_tier="T1")
+    captured: dict[str, object] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured["json"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": vote_payload},
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_cli:
+        client = OpenAICompatibleCouncilClient(
+            CouncilConfig(
+                api_base="https://custom-llm.internal/v1",
+                api_key="test-key",
+                reasoning_effort="medium",
+            ),
+            http_client=http_cli,
+        )
+        raw = await client.evaluate(
+            judge=CouncilJudgeSpec("gemini", "google/gemini-4-neon"),
+            system_prompt="system prompt",
+            user_prompt="user prompt",
+        )
+
+    assert raw == vote_payload
+    req_json = captured["json"]
+    assert isinstance(req_json, dict)
+    assert "reasoning" not in req_json
+
+
+def test_parse_judge_response_handles_prose_fences_and_empty_nullable_fields() -> None:
+    judge = CouncilJudgeSpec("gemini", "google/gemini-4-neon")
+    # 1. Prose before/after a fenced JSON block + empty-string rejection_code on accept.
+    raw_fenced = (
+        "Here is my independent evaluation:\n```json\n"
+        + json.dumps(
+            {
+                "decision": "accept",
+                "rejection_code": "",
+                "novelty_score": 4,
+                "generalizability_score": 4,
+                "product_fit_score": 5,
+                "impact_tier": "T2",
+                "rationale": "Adds reusable memory consolidation.",
+                "cited_capability_slug": "",
+            }
+        )
+        + "\n```\nLet me know if anything else is needed."
+    )
+    vote = parse_judge_response(
+        raw_fenced, judge=judge, known_capability_slugs=frozenset()
+    )
+    assert vote.decision == "accept"
+    assert vote.rejection_code is None
+    assert vote.impact_tier == "T2"
+    assert vote.cited_capability_slug is None
+
+    # 2. Unfenced prose with one JSON object + empty impact_tier on reject.
+    raw_inline = (
+        "Evaluation complete: "
+        + json.dumps(
+            {
+                "decision": "reject",
+                "rejection_code": "NO_MATERIAL_NOVELTY",
+                "novelty_score": 2,
+                "generalizability_score": 2,
+                "product_fit_score": 2,
+                "impact_tier": "   ",
+                "rationale": "Only tweaks prompt formatting.",
+                "cited_capability_slug": None,
+            }
+        )
+        + " (end)"
+    )
+    vote2 = parse_judge_response(
+        raw_inline, judge=judge, known_capability_slugs=frozenset()
+    )
+    assert vote2.decision == "reject"
+    assert vote2.rejection_code == "NO_MATERIAL_NOVELTY"
+    assert vote2.impact_tier is None
+
+    # 3. Multiple JSON objects fail closed (ambiguous).
+    ambiguous = (
+        _vote_json(decision="accept", impact_tier="T1")
+        + "\n"
+        + _vote_json(
+            decision="reject", impact_tier=None, rejection_code="NO_MATERIAL_NOVELTY"
+        )
+    )
+    with pytest.raises(CouncilParseError, match="ambiguous"):
+        parse_judge_response(ambiguous, judge=judge, known_capability_slugs=frozenset())
 
 
 async def test_openai_compatible_client_logs_sanitized_warning_on_failures(

@@ -441,7 +441,24 @@ def _row_to_settings_values(row: PopiSettings | None) -> PopiSettingsValues:
         disable_dueling_seasons=row.disable_dueling_seasons,
         disable_top5_confirmations=row.disable_top5_confirmations,
         single_pass_generator_gate=row.single_pass_generator_gate,
+        agent_stage1_quorum=row.agent_stage1_quorum,
     )
+
+
+def effective_agent_stage1_quorum(settings: PopiSettingsValues) -> int:
+    """Effective Stage-1 score quorum for agents.
+
+    Outside PoPI ``enforce`` mode (``off`` / ``shadow`` / ``hybrid``), legacy
+    KOTH/leaderboard contracts always require the full 3-validator quorum
+    (``SCORING_QUORUM``). Under ``enforce`` mode, Stage 1 is strictly the
+    quality floor gate before the AI Council, so operators may lower
+    ``agent_stage1_quorum`` down to 1 without risking legacy weight contracts.
+    """
+    from ditto.db.queries.scores import SCORING_QUORUM
+
+    if settings.mode != "enforce":
+        return SCORING_QUORUM
+    return max(1, min(SCORING_QUORUM, int(settings.agent_stage1_quorum)))
 
 
 def settings_view(
@@ -492,8 +509,21 @@ async def apply_settings(
             ),
         )
 
-    before_dict = _row_to_settings_values(row).model_dump(mode="json")
+    before_values = _row_to_settings_values(row)
+    before_dict = before_values.model_dump(mode="json")
     s = payload.settings
+    if (
+        s.mode != "enforce"
+        and s.agent_stage1_quorum < 3
+        and s.agent_stage1_quorum != before_values.agent_stage1_quorum
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"agent_stage1_quorum={s.agent_stage1_quorum} (< 3) "
+                "is only allowed when mode == 'enforce'"
+            ),
+        )
     row.mode = s.mode
     row.hybrid_popi_share_bps = s.hybrid_popi_share_bps
     row.agent_popi_share_bps = s.agent_popi_share_bps
@@ -517,6 +547,7 @@ async def apply_settings(
     row.disable_dueling_seasons = s.disable_dueling_seasons
     row.disable_top5_confirmations = s.disable_top5_confirmations
     row.single_pass_generator_gate = s.single_pass_generator_gate
+    row.agent_stage1_quorum = s.agent_stage1_quorum
     row.version = row.version + 1
     row.updated_by = payload.actor
     row.updated_at = ts

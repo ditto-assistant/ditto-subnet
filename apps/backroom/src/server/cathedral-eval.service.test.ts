@@ -47,6 +47,7 @@ const settingsValues = {
   score_diff_z: 1.64,
   runner_policy: { version: 1 },
   shadow_sample_per_hour: 4,
+  replicates_per_agent: 3,
 }
 
 const settingsView = {

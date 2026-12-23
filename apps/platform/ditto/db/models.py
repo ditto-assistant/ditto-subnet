@@ -18114,6 +18114,9 @@ class CathedralEvalSettings(Base):
     shadow_sample_per_hour: Mapped[int] = mapped_column(
         Integer, nullable=False, default=4
     )
+    replicates_per_agent: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=3
+    )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     updated_by: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
@@ -18337,6 +18340,7 @@ class PopiSettings(Base):
     single_pass_generator_gate: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False
     )
+    agent_stage1_quorum: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     updated_by: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(

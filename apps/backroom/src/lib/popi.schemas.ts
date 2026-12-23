@@ -61,6 +61,7 @@ export const popiSettingsValuesSchema = z.object({
   disable_dueling_seasons: z.boolean(),
   disable_top5_confirmations: z.boolean(),
   single_pass_generator_gate: z.boolean(),
+  agent_stage1_quorum: z.number().int().min(1).max(3),
 })
 
 export const popiSettingsViewSchema = z.object({
@@ -83,8 +84,9 @@ export const popiCouncilLoopRuntimeSchema = z.object({
   running: z.boolean().default(false),
   enabled: z.boolean().default(false),
   api_key_configured: z.boolean().default(false),
-  interval_seconds: z.number().default(120),
-  max_per_tick: z.number().int().default(3),
+  interval_seconds: z.number().default(30),
+  max_per_tick: z.number().int().default(10),
+  concurrency: z.number().int().default(3),
   last_tick_started_at: z.string().nullable().optional(),
   last_tick_finished_at: z.string().nullable().optional(),
   last_skip_reason: z.string().nullable().optional(),

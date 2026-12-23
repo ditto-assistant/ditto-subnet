@@ -8798,10 +8798,14 @@ async def submit_score(
         # still ``evaluating`` here, so it is not yet in the eligible ledger (no
         # self-match). A below-quorum score just records the row and waits.
         if agent.status == AgentStatus.EVALUATING:
+            from ditto.api_server import popi as popi_lane
+
+            popi_settings, _ = await popi_lane.load_settings(session)
+            finalization_quorum = popi_lane.effective_agent_stage1_quorum(popi_settings)
             agent_scores = await list_scores_for_agent(
                 session, agent_id=agent_id, bench_version=ticket.bench_version
             )
-            if len(agent_scores) >= SCORING_QUORUM:
+            if len(agent_scores) >= finalization_quorum:
                 median_composite = statistics.median(s.composite for s in agent_scores)
                 finalized_dataset = await session.get(
                     BenchmarkDataset, (agent_id, ticket.bench_version)
@@ -9184,7 +9188,7 @@ async def submit_score(
                         "miner_hotkey": agent.miner_hotkey,
                         "median_composite": median_composite,
                         "bench_version": ticket.bench_version,
-                        "quorum": SCORING_QUORUM,
+                        "quorum": finalization_quorum,
                         "score_count": len(agent_scores),
                         "validator_hotkeys": sorted(
                             s.validator_hotkey for s in agent_scores
