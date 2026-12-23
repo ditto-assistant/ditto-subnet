@@ -397,4 +397,108 @@ describe('PopiEconomicsPanel', () => {
     expect(screen.getByText('$999.00')).toBeTruthy()
     expect(screen.queryByText('$111.00')).toBeNull()
   })
+
+  it('generates a unique infra key when adding a row after removing an earlier row', () => {
+    render(
+      <PopiEconomicsPanel
+        initialSnapshot={baseSnapshot}
+        initialInfraCosts={baseInfra}
+        readOnly={false}
+      />,
+    )
+
+    const addBtn = screen.getByRole('button', { name: /Add infra item/ })
+    fireEvent.click(addBtn)
+    fireEvent.click(addBtn)
+
+    expect((screen.getByLabelText('Item 1 key') as HTMLInputElement).value).toBe('infra_item_1')
+    expect((screen.getByLabelText('Item 2 key') as HTMLInputElement).value).toBe('infra_item_2')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove infra_item_1' }))
+    fireEvent.click(addBtn)
+
+    const key1 = (screen.getByLabelText('Item 1 key') as HTMLInputElement).value
+    const key2 = (screen.getByLabelText('Item 2 key') as HTMLInputElement).value
+    expect(key1).toBe('infra_item_2')
+    expect(key2).toBe('infra_item_3')
+    expect(key1).not.toBe(key2)
+
+    fireEvent.change(screen.getByLabelText('Item 1 label'), {
+      target: { value: 'Screeners' },
+    })
+    fireEvent.change(screen.getByLabelText('Item 2 label'), {
+      target: { value: 'Validators' },
+    })
+    fireEvent.change(screen.getByLabelText('Infra change reason'), {
+      target: { value: 'Confirm unique keys after row removal' },
+    })
+    fireEvent.change(screen.getByLabelText('Infra change confirmation'), {
+      target: { value: INFRA_COST_CONFIRMATION },
+    })
+    const saveBtn = screen.getByRole('button', { name: 'Save infra schedule' }) as HTMLButtonElement
+    expect(saveBtn.disabled).toBe(false)
+  })
+
+  it('rejects invalid non-empty TAO/USD overrides without refreshing at live spot, while allowing valid overrides and blank input', async () => {
+    render(
+      <PopiEconomicsPanel
+        initialSnapshot={baseSnapshot}
+        initialInfraCosts={baseInfra}
+        readOnly={false}
+      />,
+    )
+
+    const overrideInput = screen.getByLabelText('TAO/USD override')
+
+    // Zero or negative non-empty override stops refresh and displays error
+    fireEvent.change(overrideInput, { target: { value: '0' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(getPopiEconomicsMock).not.toHaveBeenCalled()
+    expect(
+      screen.getByText(/TAO\/USD override must be a positive number/),
+    ).toBeTruthy()
+
+    fireEvent.change(overrideInput, { target: { value: '-25' } })
+    fireEvent.click(screen.getByRole('button', { name: '24h' }))
+    expect(getPopiEconomicsMock).not.toHaveBeenCalled()
+
+    // Post-save refresh also respects invalid override instead of silently falling back
+    fireEvent.click(screen.getByRole('button', { name: /Add infra item/ }))
+    fireEvent.change(screen.getByLabelText('Item 1 key'), {
+      target: { value: 'hetzner_screeners' },
+    })
+    fireEvent.change(screen.getByLabelText('Item 1 label'), {
+      target: { value: 'Hetzner screeners' },
+    })
+    fireEvent.change(screen.getByLabelText('Item 1 monthly USD'), {
+      target: { value: '500' },
+    })
+    fireEvent.change(screen.getByLabelText('Infra change reason'), {
+      target: { value: 'Verify post-save respects invalid override' },
+    })
+    fireEvent.change(screen.getByLabelText('Infra change confirmation'), {
+      target: { value: INFRA_COST_CONFIRMATION },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Save infra schedule' }))
+    await waitFor(() => expect(updateSn118InfraCostsMock).toHaveBeenCalledTimes(1))
+    expect(getPopiEconomicsMock).not.toHaveBeenCalled()
+
+    // Valid positive override succeeds and passes tao_usd
+    fireEvent.change(overrideInput, { target: { value: '425.5' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() =>
+      expect(getPopiEconomicsMock).toHaveBeenCalledWith({
+        data: { window: 'since_popi_enforce', tao_usd: 425.5 },
+      }),
+    )
+
+    // Blank override succeeds and omits tao_usd (live spot)
+    fireEvent.change(overrideInput, { target: { value: '' } })
+    fireEvent.click(screen.getByRole('button', { name: '7d' }))
+    await waitFor(() =>
+      expect(getPopiEconomicsMock).toHaveBeenLastCalledWith({
+        data: { window: '7d' },
+      }),
+    )
+  })
 })

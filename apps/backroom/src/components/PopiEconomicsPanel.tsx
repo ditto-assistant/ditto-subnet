@@ -151,11 +151,30 @@ export function PopiEconomicsPanel({
   const [infraSuccess, setInfraSuccess] = useState('')
   const loadWindowRequestIdRef = useRef(0)
 
-  const parseTaoOverride = (): number | undefined => {
+  const parseTaoOverride = ():
+    | { ok: true; value: number | undefined }
+    | { ok: false; error: string } => {
     const trimmed = taoUsdOverride.trim()
-    if (!trimmed) return undefined
+    if (!trimmed) return { ok: true, value: undefined }
     const parsed = Number(trimmed)
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      return {
+        ok: false,
+        error: 'TAO/USD override must be a positive number (or leave blank for live spot).',
+      }
+    }
+    return { ok: true, value: parsed }
+  }
+
+  const refreshWindow = async (
+    nextWindow: 'since_popi_enforce' | '7h' | '24h' | '7d' | '30d',
+  ) => {
+    const parsed = parseTaoOverride()
+    if (!parsed.ok) {
+      setEconomicsError(parsed.error)
+      return
+    }
+    await loadWindow(nextWindow, parsed.value)
   }
 
   const loadWindow = async (
@@ -199,17 +218,22 @@ export function PopiEconomicsPanel({
 
   const addRow = () => {
     setConfigured(true)
-    setRows((prev) => [
-      ...prev,
-      {
-        key: `infra_item_${prev.length + 1}`,
-        label: '',
-        category: 'other',
-        monthlyUsd: '0.00',
-        notes: '',
-        active: true,
-      },
-    ])
+    setRows((prev) => {
+      const used = new Set(prev.map((row) => row.key.trim()))
+      let n = prev.length + 1
+      while (used.has(`infra_item_${n}`)) n += 1
+      return [
+        ...prev,
+        {
+          key: `infra_item_${n}`,
+          label: '',
+          category: 'other',
+          monthlyUsd: '0.00',
+          notes: '',
+          active: true,
+        },
+      ]
+    })
   }
 
   const removeRow = (index: number) => {
@@ -228,6 +252,7 @@ export function PopiEconomicsPanel({
     !savingInfra &&
     reason.trim().length >= 8 &&
     confirmation.trim() === INFRA_COST_CONFIRMATION &&
+    new Set(rows.map((row) => row.key.trim())).size === rows.length &&
     rows.every((row) => {
       const trimmed = row.monthlyUsd.trim()
       const parsed = Number(trimmed)
@@ -271,7 +296,7 @@ export function PopiEconomicsPanel({
       setInfraSuccess(
         `Saved fixed infra schedule revision ${updated.revision} (${fmtUsdMicros(updated.monthly_total_usd_micros)}/mo).`,
       )
-      await loadWindow(selectedWindow, parseTaoOverride())
+      await refreshWindow(selectedWindow)
     } catch (cause) {
       setInfraError(
         cause instanceof Error ? cause.message : 'Unable to save fixed infra schedule',
@@ -313,7 +338,7 @@ export function PopiEconomicsPanel({
                   key={win.id}
                   type="button"
                   disabled={loadingEconomics}
-                  onClick={() => void loadWindow(win.id, parseTaoOverride())}
+                  onClick={() => void refreshWindow(win.id)}
                   className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
                     active
                       ? 'border-[var(--acid)]/50 bg-[var(--acid-dim)] text-[var(--acid)]'
@@ -342,7 +367,7 @@ export function PopiEconomicsPanel({
             <button
               type="button"
               disabled={loadingEconomics}
-              onClick={() => void loadWindow(selectedWindow, parseTaoOverride())}
+              onClick={() => void refreshWindow(selectedWindow)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--line)] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-white hover:border-[var(--line-strong)] disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loadingEconomics ? 'animate-spin' : ''}`} />
