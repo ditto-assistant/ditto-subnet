@@ -19,7 +19,7 @@ MacComputeMode = Literal["off", "shadow", "hybrid", "enforce"]
 MacComputeTier = Literal["tier1", "tier2", "tier2-mdm"]
 MacComputeNodeSource = Literal["ditto_desktop_sidecar", "standalone_miner"]
 MacComputeKeyBacking = Literal["secure-enclave", "software-fallback"]
-MacComputeNodeStatus = Literal["active", "paused", "drained", "revoked"]
+MacComputeNodeStatus = Literal["active", "offline", "paused", "drained", "revoked"]
 MacComputeProbeType = Literal["liveness", "attestation", "benchmark", "network"]
 MacComputeLeaseOutcomeType = Literal[
     "lease_completed",
