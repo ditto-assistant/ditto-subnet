@@ -54,8 +54,10 @@ from ditto.api_models.popi import (
 from ditto.api_server import popi as popi_lane
 from ditto.api_server.popi_council import (
     DEFAULT_API_BASE,
+    DEFAULT_MAX_TOKENS,
     DEFAULT_PRIMARY_JUDGES,
     DEFAULT_TIEBREAKER_JUDGE,
+    DEFAULT_TIMEOUT_SECONDS,
     CouncilConfig,
     CouncilJudgeSpec,
     CouncilModelClient,
@@ -196,13 +198,17 @@ def council_config_from_env() -> CouncilConfig:
 
     api_base = os.environ.get("POPI_COUNCIL_API_BASE", "").strip() or DEFAULT_API_BASE
     api_key = os.environ.get("POPI_COUNCIL_API_KEY", "").strip()
-    timeout_seconds = _parse_env_float("POPI_COUNCIL_TIMEOUT_SECONDS", 60.0)
+    timeout_seconds = _parse_env_float(
+        "POPI_COUNCIL_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS
+    )
+    max_tokens = _parse_env_int("POPI_COUNCIL_MAX_TOKENS", DEFAULT_MAX_TOKENS)
     return CouncilConfig(
         primary_judges=primary_judges,
         tiebreaker_judge=tiebreaker,
         api_base=api_base,
         api_key=api_key,
         timeout_seconds=timeout_seconds,
+        max_tokens=max_tokens,
         actor=COUNCIL_LOOP_ACTOR,
     )
 

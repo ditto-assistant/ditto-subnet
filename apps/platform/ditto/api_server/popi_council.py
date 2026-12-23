@@ -96,6 +96,8 @@ DEFAULT_MAX_FILE_DIFF_CHARS: Final = 16_000
 DEFAULT_MAX_TOTAL_DIFF_CHARS: Final = 64_000
 DEFAULT_MAX_DECLARATION_CHARS: Final = 8_000
 DEFAULT_API_BASE: Final = "https://openrouter.ai/api/v1"
+DEFAULT_TIMEOUT_SECONDS: Final = 120.0
+DEFAULT_MAX_TOKENS: Final = 8192
 
 _PROSE_BASENAMES: Final[frozenset[str]] = frozenset(
     {
@@ -191,9 +193,9 @@ class CouncilConfig:
     tiebreaker_judge: CouncilJudgeSpec | None = DEFAULT_TIEBREAKER_JUDGE
     api_base: str = DEFAULT_API_BASE
     api_key: str = ""
-    timeout_seconds: float = 60.0
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     temperature: float = 0.0
-    max_tokens: int = 1024
+    max_tokens: int = DEFAULT_MAX_TOKENS
     max_file_diff_chars: int = DEFAULT_MAX_FILE_DIFF_CHARS
     max_total_diff_chars: int = DEFAULT_MAX_TOTAL_DIFF_CHARS
     max_declaration_chars: int = DEFAULT_MAX_DECLARATION_CHARS
@@ -234,6 +236,8 @@ def validate_council_config(config: CouncilConfig) -> None:
             )
     if config.timeout_seconds <= 0:
         raise CouncilConfigError("timeout_seconds must be positive")
+    if config.max_tokens <= 0:
+        raise CouncilConfigError("max_tokens must be positive")
     if config.max_file_diff_chars <= 0 or config.max_total_diff_chars <= 0:
         raise CouncilConfigError("diff character limits must be positive")
     if config.max_declaration_chars <= 0:
@@ -888,6 +892,94 @@ def resolve_judge_api_key(config: CouncilConfig, judge: CouncilJudgeSpec) -> str
     return None
 
 
+def _sanitize_provider_detail(
+    raw: str,
+    *,
+    api_key: str | None = None,
+    max_len: int = 240,
+) -> str:
+    """Scrub secrets and bound upstream provider error text for safe WARNING logs."""
+    if api_key:
+        raw = raw.replace(api_key, "[redacted]")
+    text = raw[: max_len * 4]
+    return sanitize_public_rationale(text, max_len=max_len) or "empty"
+
+
+def _format_provider_error(
+    raw_error: Any,
+    *,
+    api_key: str | None = None,
+    max_len: int = 240,
+) -> str:
+    if isinstance(raw_error, Mapping):
+        parts: list[str] = []
+        for key in ("code", "type", "message"):
+            val = raw_error.get(key)
+            if val is not None and str(val).strip():
+                parts.append(f"{key}={val}")
+        metadata = raw_error.get("metadata")
+        if isinstance(metadata, Mapping):
+            provider_name = metadata.get("provider_name")
+            if provider_name:
+                parts.append(f"provider={provider_name}")
+            raw_meta = metadata.get("raw")
+            if raw_meta:
+                parts.append(f"raw={raw_meta}")
+        joined = "; ".join(parts) if parts else json.dumps(raw_error, default=str)
+        return _sanitize_provider_detail(joined, api_key=api_key, max_len=max_len)
+    return _sanitize_provider_detail(str(raw_error), api_key=api_key, max_len=max_len)
+
+
+def _extract_http_error_detail(
+    resp: httpx.Response,
+    *,
+    api_key: str | None = None,
+) -> str:
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if isinstance(body, Mapping) and body.get("error") is not None:
+        return _format_provider_error(body["error"], api_key=api_key)
+    return _sanitize_provider_detail(resp.text, api_key=api_key)
+
+
+def _summarize_usage(usage: Any) -> str:
+    if not isinstance(usage, Mapping):
+        return "none"
+    fields: list[str] = []
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        val = usage.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            fields.append(f"{key}={val}")
+    comp_details = usage.get("completion_tokens_details")
+    if isinstance(comp_details, Mapping):
+        reasoning_tokens = comp_details.get("reasoning_tokens")
+        if isinstance(reasoning_tokens, int) and not isinstance(reasoning_tokens, bool):
+            fields.append(f"reasoning_tokens={reasoning_tokens}")
+    return ",".join(fields) if fields else "none"
+
+
+def _extract_message_content(raw_content: Any) -> str | None:
+    """Extract completion text from a string or OpenRouter content-parts list."""
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, list):
+        parts: list[str] = []
+        for item in raw_content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, Mapping):
+                part_type = item.get("type")
+                if part_type not in (None, "text", "output_text"):
+                    continue
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    return None
+
+
 class OpenAICompatibleCouncilClient:
     """Calls an OpenAI-compatible ``/chat/completions`` endpoint (e.g. OpenRouter)."""
 
@@ -958,18 +1050,114 @@ class OpenAICompatibleCouncilClient:
             ) from exc
 
         if resp.status_code != 200:
+            detail = _extract_http_error_detail(resp, api_key=api_key)
+            logger.warning(
+                "PoPI council HTTP %s from %s (%s): %s",
+                resp.status_code,
+                judge.model_family,
+                judge.model_id,
+                detail,
+            )
             raise CouncilModelError(f"HTTP {resp.status_code} calling {judge.model_id}")
 
         try:
             body = resp.json()
-            content = body["choices"][0]["message"]["content"]
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
+        except ValueError as exc:
+            logger.warning(
+                "PoPI council non-JSON HTTP 200 response from %s (%s): %s",
+                judge.model_family,
+                judge.model_id,
+                _sanitize_provider_detail(resp.text, api_key=api_key),
+            )
             raise CouncilModelError(
                 f"unexpected response envelope from {judge.model_id}"
             ) from exc
 
-        if not isinstance(content, str) or not content.strip():
+        if not isinstance(body, Mapping):
+            logger.warning(
+                "PoPI council unexpected JSON type %s from %s (%s)",
+                type(body).__name__,
+                judge.model_family,
+                judge.model_id,
+            )
+            raise CouncilModelError(
+                f"unexpected response envelope from {judge.model_id}"
+            )
+
+        if body.get("error") is not None and not body.get("choices"):
+            detail = _format_provider_error(body["error"], api_key=api_key)
+            logger.warning(
+                "PoPI council provider error in HTTP 200 from %s (%s): %s",
+                judge.model_family,
+                judge.model_id,
+                detail,
+            )
+            raise CouncilModelError(
+                f"unexpected response envelope from {judge.model_id}"
+            )
+
+        try:
+            choice = body["choices"][0]
+            if not isinstance(choice, Mapping):
+                raise TypeError("choice is not a mapping")
+            message = choice["message"]
+            if not isinstance(message, Mapping):
+                raise TypeError("choice.message is not a mapping")
+        except (KeyError, IndexError, TypeError) as exc:
+            logger.warning(
+                "PoPI council unexpected response envelope from %s (%s): keys=%s",
+                judge.model_family,
+                judge.model_id,
+                sorted(str(k) for k in body)[:10],
+            )
+            raise CouncilModelError(
+                f"unexpected response envelope from {judge.model_id}"
+            ) from exc
+
+        finish_reason = choice.get("finish_reason")
+        native_finish_reason = choice.get("native_finish_reason")
+        raw_content = message.get("content")
+        content = _extract_message_content(raw_content)
+
+        if content is None or not content.strip():
+            raw_err = (
+                choice.get("error")
+                if choice.get("error") is not None
+                else body.get("error")
+            )
+            if raw_err is not None:
+                error_detail = _format_provider_error(raw_err, api_key=api_key)
+            elif message.get("refusal"):
+                error_detail = _sanitize_provider_detail(
+                    f"refusal={message['refusal']}", api_key=api_key
+                )
+            else:
+                error_detail = "none"
+            logger.warning(
+                "PoPI council empty completion from %s (%s): "
+                "finish_reason=%r native_finish_reason=%r content_type=%s "
+                "usage=%s detail=%s",
+                judge.model_family,
+                judge.model_id,
+                finish_reason,
+                native_finish_reason,
+                type(raw_content).__name__,
+                _summarize_usage(body.get("usage")),
+                error_detail,
+            )
             raise CouncilModelError(f"empty completion from {judge.model_id}")
+
+        if finish_reason == "length":
+            logger.warning(
+                "PoPI council completion truncated from %s (%s): "
+                "finish_reason=%r native_finish_reason=%r usage=%s",
+                judge.model_family,
+                judge.model_id,
+                finish_reason,
+                native_finish_reason,
+                _summarize_usage(body.get("usage")),
+            )
+
         return content
 
 
