@@ -1042,7 +1042,7 @@ class TestBelowFloorOwnerUnpinning:
             bench_version=dueling_bench,
             name="fresh-other",
             hotkey="5FreshOtherHot",
-            coldkey="5FreshOtherCold",
+            coldkey="5FreshCold",
             created_at=_NOW - timedelta(hours=1),
             season_scores=(),
         )
@@ -1299,7 +1299,7 @@ class TestBelowFloorOwnerUnpinning:
             bench_version=dueling_bench,
             name="expired-high-2of3",
             hotkey="5V20ExpHighHot",
-            coldkey="5V20ExpHighCold",
+            coldkey="5ColdExp",
             created_at=_NOW - timedelta(hours=8),
             season_scores=((season_expired, 0.90), (season_expired, 0.92)),
         )
@@ -1308,7 +1308,7 @@ class TestBelowFloorOwnerUnpinning:
             bench_version=dueling_bench,
             name="fresh-untouched",
             hotkey="5V20FreshHot",
-            coldkey="5V20FreshCold",
+            coldkey="5ColdFresh",
             created_at=_NOW - timedelta(hours=1),
             season_scores=(),
         )
@@ -1317,7 +1317,7 @@ class TestBelowFloorOwnerUnpinning:
             bench_version=dueling_bench,
             name="curr-contender",
             hotkey="5V20ContenderHot",
-            coldkey="5V20ContenderCold",
+            coldkey="5ColdTop",
             created_at=_NOW - timedelta(hours=2),
             season_scores=((season_curr, 0.65),),
         )
