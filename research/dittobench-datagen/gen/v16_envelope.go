@@ -96,6 +96,9 @@ func memoryEnvelopeForVersion(mem, benchVersion int) (V13MemoryEnvelope, bool) {
 		// never inherits the newest one through the floor below.
 		return V13MemoryEnvelope{}, false
 	}
+	if benchVersion >= protocol.BenchVersionV21 {
+		return v21EnvelopeFor(mem)
+	}
 	if benchVersion >= protocol.BenchVersionV20 {
 		return v20EnvelopeFor(mem)
 	}
@@ -140,6 +143,9 @@ var MixGateV16 = MixGateV13
 
 // MixGateForVersion is the full-profile mix gate a contract publishes.
 func MixGateForVersion(benchVersion int) MixGate {
+	if benchVersion >= protocol.BenchVersionV21 {
+		return MixGateV21
+	}
 	if benchVersion >= protocol.BenchVersionV16 {
 		return MixGateV16
 	}

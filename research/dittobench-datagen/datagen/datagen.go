@@ -2393,6 +2393,11 @@ func GenerateCasesWithFillersForVersion(r *rand.Rand, seed int64, n, benchVersio
 		// v13 and connector pass so none of their cases moves.
 		applyV18EncounterBench(seed, benchVersion, cases)
 	}
+	if benchVersion >= protocol.BenchVersionV21 {
+		// v21 everyday requests (datagen/v21_everyday.go) spend surplus
+		// connector and encounter slots, after both passes installed theirs.
+		applyV21EverydayBench(seed, cases)
+	}
 	if benchVersion >= protocol.BenchVersionV16 && benchVersion < protocol.BenchVersionV18 {
 		// v16: linked-connector, unlinked-probe and named-product cases
 		// (datagen/v16.go), after every v13 pass so none of their slots move.
