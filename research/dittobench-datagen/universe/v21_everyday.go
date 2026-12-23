@@ -2,6 +2,7 @@ package universe
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -351,13 +352,24 @@ func GenerateV21Everyday(seed int64, w World, count int) ([]V19BreakerCase, erro
 	return out, nil
 }
 
+// givenOutside draws a first name that is not one of the topic's answers, so a
+// question naming a person never gives the answer away.
+func (b *v19BreakerBuilder) givenOutside(values []string) string {
+	for {
+		name := b.given()
+		if !slices.ContainsFunc(values, func(v string) bool { return strings.EqualFold(v, name) }) {
+			return name
+		}
+	}
+}
+
 func (b *v19BreakerBuilder) v21Everyday(family string, topic v21Topic, ordinal int) (V19BreakerCase, error) {
 	key := func(s string) string { return fmt.Sprintf("v21/%d/%s", ordinal, s) }
 	// Three different values from one bank: the answer, someone else's, and the
 	// one a correction retires.
 	draw := v13Perm(b.seed, key("values"), len(topic.Values))
 	value, decoy, old := topic.Values[draw[0]], topic.Values[draw[1]], topic.Values[draw[2]]
-	first, second := b.given(), b.given()
+	first, second := b.givenOutside(topic.Values), b.givenOutside(topic.Values)
 	fill := strings.NewReplacer("{v}", value, "{d}", decoy, "{o}", old, "{p}", first, "{q}", second)
 
 	c := V19BreakerCase{Family: family, About: first}
