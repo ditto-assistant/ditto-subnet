@@ -26,6 +26,7 @@ from ditto.api_models.popi import (
     PopiEvaluationRecordRequest,
     PopiEvaluationRetryRequest,
     PopiEvaluationRow,
+    PopiPublicTracksResponse,
     PopiReceiptMintRequest,
     PopiReceiptPage,
     PopiReceiptRevokeRequest,
@@ -59,6 +60,14 @@ async def get_popi_status(
         values, _ = await lane.load_settings(session)
         council_runtime = loop.runtime(mode=values.mode)
     return await lane.build_status(session, council_loop=council_runtime)
+
+
+@router.get("/tracks", response_model=PopiPublicTracksResponse)
+async def get_popi_tracks(
+    _admin: AdminDep,
+    session: SessionDep,
+) -> PopiPublicTracksResponse:
+    return await lane.build_public_tracks(session)
 
 
 @router.get("/settings", response_model=PopiSettingsView)

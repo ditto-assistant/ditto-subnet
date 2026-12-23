@@ -7527,6 +7527,8 @@ CREATE TABLE public.popi_settings (
     security_popi_share_bps integer DEFAULT 800 NOT NULL,
     security_target_active_credits double precision DEFAULT '4'::double precision NOT NULL,
     agent_stage1_quorum integer DEFAULT 3 NOT NULL,
+    security_target_repos jsonb,
+    track_instructions jsonb,
     CONSTRAINT ck_popi_settings_popi_settings_agent_bps_check CHECK (((agent_popi_share_bps >= 0) AND (agent_popi_share_bps <= 10000))),
     CONSTRAINT ck_popi_settings_popi_settings_agent_floor_check CHECK (((agent_gate_quality_floor >= (0)::double precision) AND (agent_gate_quality_floor <= (1.0)::double precision))),
     CONSTRAINT ck_popi_settings_popi_settings_agent_stage1_quorum_check CHECK (((agent_stage1_quorum >= 1) AND (agent_stage1_quorum <= 3))),
@@ -7543,11 +7545,13 @@ CREATE TABLE public.popi_settings (
     CONSTRAINT ck_popi_settings_popi_settings_mode_check CHECK ((mode = ANY (ARRAY['off'::text, 'shadow'::text, 'hybrid'::text, 'enforce'::text]))),
     CONSTRAINT ck_popi_settings_popi_settings_security_bps_check CHECK (((security_popi_share_bps >= 0) AND (security_popi_share_bps <= 10000))),
     CONSTRAINT ck_popi_settings_popi_settings_security_target_check CHECK (((security_target_active_credits > (0)::double precision) AND (security_target_active_credits <= (100000)::double precision))),
+    CONSTRAINT ck_popi_settings_popi_settings_security_target_repos_check CHECK (((security_target_repos IS NULL) OR ((jsonb_typeof(security_target_repos) = 'array'::text) AND (jsonb_array_length(security_target_repos) >= 1)))),
     CONSTRAINT ck_popi_settings_popi_settings_singleton_check CHECK ((id = 1)),
     CONSTRAINT ck_popi_settings_popi_settings_taper_curve_check CHECK ((taper_curve = ANY (ARRAY['power_law'::text, 'exponential'::text]))),
     CONSTRAINT ck_popi_settings_popi_settings_taper_half_life_check CHECK (((taper_half_life_days > (0)::double precision) AND (taper_half_life_days <= (3650)::double precision))),
     CONSTRAINT ck_popi_settings_popi_settings_taper_power_check CHECK (((taper_power_p > (0)::double precision) AND (taper_power_p <= (10)::double precision))),
     CONSTRAINT ck_popi_settings_popi_settings_taper_tau_check CHECK (((taper_tau_days > (0)::double precision) AND (taper_tau_days <= (3650)::double precision))),
+    CONSTRAINT ck_popi_settings_popi_settings_track_instructions_check CHECK (((track_instructions IS NULL) OR (jsonb_typeof(track_instructions) = 'object'::text))),
     CONSTRAINT ck_popi_settings_popi_settings_updated_by_check CHECK (((updated_by IS NULL) OR ((length(updated_by) >= 1) AND (length(updated_by) <= 320)))),
     CONSTRAINT ck_popi_settings_popi_settings_version_check CHECK ((version >= 0))
 );

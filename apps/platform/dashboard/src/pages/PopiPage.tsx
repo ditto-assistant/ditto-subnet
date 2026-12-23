@@ -15,7 +15,10 @@ import type {
   PopiReceiptRow,
   PopiRejectionCode,
   PopiTrack,
+  PopiTrackInstruction,
 } from "../types/popi";
+
+const PUBLIC_SKILL_ORIGIN = "https://platform-api.heyditto.ai";
 
 const BUCKET_ORDER = ["agent_popi", "generator_pobi", "security_popi", "gate_slice"] as const;
 
@@ -83,6 +86,76 @@ const TRACK_LABELS: Record<PopiTrack, string> = {
   generator: "Generator PoBI",
   mac_runner_security: "Mac Runner Security",
 };
+
+const DEFAULT_TRACK_INSTRUCTIONS: Record<PopiTrack, PopiTrackInstruction> = {
+  agent: {
+    title: "Agent PoPI",
+    summary:
+      "Generalizable HeyDitto agent product improvements (memory, retrieval, tool routing, reasoning) that clear Stage-1 DittoBench quality and ship to Ditto.",
+    submission_channel: "dittobench_agent_upload",
+    submission_url: "https://dittobench.ai/reviews",
+    skill_repo_url:
+      "https://github.com/ditto-assistant/ditto-subnet/blob/main/.agents/skills/mine/SKILL.md",
+    how_to_submit: [
+      "Check already-shipped agent capabilities via GET /api/v1/public/popi/capabilities?track=agent.",
+      "Implement a generalizable improvement on the SN118 starter kit and rehearse locally on DittoBench.",
+      "Include DECLARATION.md and upload via the SN118 miner CLI (`ditto upload`).",
+    ],
+    focus_areas: [
+      "Long-horizon episodic memory indexing, temporal reasoning, and contradiction resolution",
+      "Multi-tool planning, grounded parameter extraction, and error recovery",
+    ],
+    instructions_markdown: "",
+  },
+  generator: {
+    title: "Generator PoBI",
+    summary:
+      "DittoBench benchmark and task-generator improvements that measurably raise discrimination and resist overfitting.",
+    submission_channel: "dittobench_generator_upload",
+    submission_url: "https://dittobench.ai/generators",
+    skill_repo_url:
+      "https://github.com/ditto-assistant/ditto-subnet/blob/main/.agents/skills/mine/SKILL.md",
+    how_to_submit: [
+      "Check already-shipped generator capabilities via GET /api/v1/public/popi/capabilities?track=generator.",
+      "Build a deterministic, leakage-free benchmark task generator pack with DECLARATION.md.",
+      "Upload via `ditto generator upload` to clear Stage-1 discrimination and enter Council review.",
+    ],
+    focus_areas: [
+      "Un-regexable real-world multi-step reasoning and cross-tool state consistency tasks",
+      "Deterministic, leakage-free verifiers that increase frontier discrimination",
+    ],
+    instructions_markdown: "",
+  },
+  mac_runner_security: {
+    title: "Mac Runner Security",
+    summary:
+      "Responsible-disclosure vulnerabilities, reproducible PoCs, and hardening PRs for allowlisted Ditto security target repos.",
+    submission_channel: "github_private_vulnerability_reporting",
+    submission_url: "https://github.com/ditto-assistant/mac-runner/security/advisories/new",
+    skill_repo_url:
+      "https://github.com/ditto-assistant/mac-runner/blob/main/.agents/skills/sn118-security-popi/SKILL.md",
+    how_to_submit: [
+      "Link your GitHub account to your SN118 hotkey on https://dittobench.ai (Miner sign-in).",
+      "Check GET /api/v1/public/popi/capabilities?track=mac_runner_security before filing.",
+      "Submit ALL findings privately via GitHub Private Vulnerability Reporting with miner_hotkey, miner_coldkey, claimed tier, reproducible PoC, and optional private-fork fix + CLA v1.",
+    ],
+    focus_areas: [
+      "Tier 2 Apple Silicon VM isolation and renter-to-host / operator-reads-memory escapes",
+      "Sidecar auth/CSRF validation, pf network isolation, and host-integrity attestation",
+    ],
+    instructions_markdown: "",
+  },
+};
+
+function trackSkillCurlCommand(track: PopiTrack): string {
+  return `curl -fsSL ${PUBLIC_SKILL_ORIGIN}/api/v1/public/popi/tracks/${track}/SKILL.md`;
+}
+
+function submitActionLabel(track: PopiTrack): string {
+  if (track === "mac_runner_security") return "Report Privately on GitHub ↗";
+  if (track === "generator") return "Open Generator Portal ↗";
+  return "Open Miner Sign-In ↗";
+}
 
 const DEFAULT_SECURITY_RUBRIC = [
   {
@@ -205,6 +278,7 @@ export function PopiPage(): JSX.Element {
   const capabilities = useEndpoint<PopiCapabilityPage>("/public/popi/capabilities?limit=200");
 
   const [expandedMiner, setExpandedMiner] = createSignal<string | null>(null);
+  const [copiedSkillTrack, setCopiedSkillTrack] = createSignal<PopiTrack | null>(null);
   const [capQuery, setCapQuery] = createSignal("");
   const [capTrack, setCapTrack] = createSignal<"all" | PopiTrack>("all");
 
@@ -287,6 +361,25 @@ export function PopiPage(): JSX.Element {
   function toggleMiner(hotkey: string): void {
     setExpandedMiner((prev) => (prev === hotkey ? null : hotkey));
   }
+
+  async function copySkillCommand(track: PopiTrack): Promise<void> {
+    const cmd = trackSkillCurlCommand(track);
+    try {
+      await navigator.clipboard?.writeText(cmd);
+      setCopiedSkillTrack(track);
+      window.setTimeout(() => {
+        setCopiedSkillTrack((prev) => (prev === track ? null : prev));
+      }, 2000);
+    } catch {
+      // Clipboard API may be unavailable in non-secure contexts; URL remains selectable.
+    }
+  }
+
+  const securityTargetRepos = createMemo<string[]>(() => {
+    const policy = boardData()?.security_track_policy;
+    if (policy?.target_repos && policy.target_repos.length > 0) return policy.target_repos;
+    return [policy?.target_repo ?? "ditto-assistant/mac-runner"];
+  });
 
   return (
     <section
@@ -621,24 +714,110 @@ export function PopiPage(): JSX.Element {
             {(item) => {
               const shareBps = () => boardData()?.bucket_shares_bps[item.bucketKey];
               const tiers = () => boardData()?.tier_credits ?? { T1: 1, T2: 3, T3: 8 };
+              const instruction = (): PopiTrackInstruction =>
+                boardData()?.track_instructions?.[item.track] ??
+                DEFAULT_TRACK_INSTRUCTIONS[item.track];
+              const submitHref = () => safeExternalUrl(instruction().submission_url);
+              const repoSkillHref = () => safeExternalUrl(instruction().skill_repo_url);
+              const skillCmd = trackSkillCurlCommand(item.track);
               return (
                 <article class="popi-track-card" data-track={item.track}>
                   <div class="popi-cap-head">
                     <div>
-                      <strong>{item.title}</strong>
+                      <strong>{instruction().title || item.title}</strong>
                       <code class="popi-subtext popi-mono">{item.track}</code>
                     </div>
                     <Show when={shareBps() !== undefined}>
                       <span class="popi-badge status-neutral">{fmtBpsPct(shareBps()!)} pool</span>
                     </Show>
                   </div>
-                  <p class="popi-cap-summary">{item.summary}</p>
+                  <p class="popi-cap-summary">{instruction().summary || item.summary}</p>
+                  <Show when={item.track === "mac_runner_security"}>
+                    <div
+                      class="popi-target-repos"
+                      data-testid="popi-security-target-repos"
+                      aria-label="Allowed security target repositories"
+                    >
+                      <For each={securityTargetRepos()}>
+                        {(repo) => <span class="popi-badge repo-badge">{repo}</span>}
+                      </For>
+                    </div>
+                  </Show>
                   <div class="popi-track-tiers">
                     <span class="popi-badge tier-T1">T1 ({num(tiers().T1 ?? 1)} cr)</span>
                     <span class="popi-badge tier-T2">T2 ({num(tiers().T2 ?? 3)} cr)</span>
                     <span class="popi-badge tier-T3">T3 ({num(tiers().T3 ?? 8)} cr)</span>
                   </div>
                   <span class="popi-subtext">{item.disclosureNote}</span>
+
+                  <details class="popi-track-guide" data-testid={"popi-track-guide-" + item.track}>
+                    <summary>How to Submit &amp; Agent Skill</summary>
+                    <div class="popi-track-guide-body">
+                      <Show when={instruction().focus_areas.length > 0}>
+                        <div class="popi-track-guide-section">
+                          <strong>Active focus areas</strong>
+                          <ul class="popi-track-list">
+                            <For each={instruction().focus_areas}>{(area) => <li>{area}</li>}</For>
+                          </ul>
+                        </div>
+                      </Show>
+                      <Show when={instruction().how_to_submit.length > 0}>
+                        <div class="popi-track-guide-section">
+                          <strong>How to submit</strong>
+                          <ol class="popi-track-checklist">
+                            <For each={instruction().how_to_submit}>
+                              {(step) => <li>{step}</li>}
+                            </For>
+                          </ol>
+                        </div>
+                      </Show>
+                      <div class="popi-track-guide-section">
+                        <strong>Agent SKILL.md</strong>
+                        <div class="popi-skill-cmd-row">
+                          <code
+                            class="popi-mono popi-skill-cmd"
+                            data-testid={"popi-skill-cmd-" + item.track}
+                          >
+                            {skillCmd}
+                          </code>
+                          <button
+                            type="button"
+                            class="btn ghost popi-copy-btn"
+                            aria-label={"Copy " + item.title + " SKILL.md command"}
+                            onClick={() => void copySkillCommand(item.track)}
+                          >
+                            {copiedSkillTrack() === item.track ? "Copied" : "Copy"}
+                          </button>
+                        </div>
+                      </div>
+                      <div class="popi-track-actions">
+                        <Show when={submitHref()}>
+                          {(href) => (
+                            <a
+                              class="btn popi-track-submit-link"
+                              href={href()}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              {submitActionLabel(item.track)}
+                            </a>
+                          )}
+                        </Show>
+                        <Show when={repoSkillHref()}>
+                          {(href) => (
+                            <a
+                              class="popi-track-secondary-link"
+                              href={href()}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              Repo SKILL.md ↗
+                            </a>
+                          )}
+                        </Show>
+                      </div>
+                    </div>
+                  </details>
                 </article>
               );
             }}
@@ -648,11 +827,8 @@ export function PopiPage(): JSX.Element {
         <details class="popi-security-disclosure" data-testid="popi-security-track">
           <summary>
             <span>
-              <strong>Mac Runner Security disclosure &amp; severity rubric</strong> · target{" "}
-              <code class="popi-mono">
-                {boardData()?.security_track_policy?.target_repo ?? "ditto-assistant/mac-runner"}
-              </code>{" "}
-              · channel{" "}
+              <strong>Mac Runner Security disclosure &amp; severity rubric</strong> · targets{" "}
+              <code class="popi-mono">{securityTargetRepos().join(", ")}</code> · channel{" "}
               <code class="popi-mono">
                 {boardData()?.security_track_policy?.disclosure_channel ??
                   "private_advisory_or_encrypted_submission"}

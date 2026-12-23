@@ -38,10 +38,69 @@ export interface PopiSecurityTrackPolicy {
   track: "mac_runner_security";
   title: string;
   target_repo: string;
+  target_repos?: string[];
   disclosure_channel: PopiDisclosureChannel;
   reproducible_poc_required: boolean;
   private_until_fix_merged: boolean;
   tier_rubric: PopiSecurityRubricTier[];
+}
+
+export interface PopiTrackInstruction {
+  title: string;
+  summary: string;
+  submission_channel: string;
+  submission_url: string | null;
+  skill_repo_url: string | null;
+  how_to_submit: string[];
+  focus_areas: string[];
+  instructions_markdown: string;
+}
+
+export interface PopiPublicTrackManifest {
+  track: PopiTrack;
+  bucket_key: string;
+  title: string;
+  summary: string;
+  share_bps: number;
+  active_load: number;
+  target_credits: number;
+  utilization: number;
+  paid_bps: number;
+  burned_bps: number;
+  active_receipts: number;
+  target_repos: string[];
+  tier_credits: Record<string, number>;
+  disclosure_channel: PopiDisclosureChannel;
+  reproducible_poc_required: boolean;
+  submission_channel: string;
+  submission_url: string | null;
+  skill_url: string;
+  skill_repo_url: string | null;
+  capabilities_url: string;
+  receipts_url: string;
+  how_to_submit: string[];
+  focus_areas: string[];
+  instructions_markdown: string;
+}
+
+export interface PopiPublicTracksResponse {
+  mode: PopiMode;
+  as_of: string;
+  taper_curve: PopiTaperCurve;
+  taper_tau_days: number;
+  taper_power_p: number;
+  taper_half_life_days: number;
+  burn_fraction: number;
+  effective_burn_bps: number;
+  tier_credits: Record<string, number>;
+  already_shipped_capabilities_url: string;
+  leaderboard_url: string;
+  receipts_url: string;
+  evaluations_url_template?: string;
+  security_policy_url?: string;
+  github_link_url: string;
+  tracks: PopiPublicTrackManifest[];
+  tracks_by_id: Record<PopiTrack, PopiPublicTrackManifest>;
 }
 
 export interface PopiMinerWeightRow {
@@ -74,6 +133,7 @@ export interface PopiPublicLeaderboardResponse {
   total_active_receipts: number;
   total_capabilities: number;
   security_track_policy?: PopiSecurityTrackPolicy;
+  track_instructions?: Partial<Record<PopiTrack, PopiTrackInstruction>>;
 }
 
 export interface PopiCouncilVote {

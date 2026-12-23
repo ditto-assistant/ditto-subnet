@@ -18,17 +18,19 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query
+from fastapi.responses import PlainTextResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.popi import (
-    MAC_RUNNER_SECURITY_TRACK_POLICY,
     PopiCapabilityPage,
     PopiEvaluationPage,
     PopiPublicLeaderboardResponse,
+    PopiPublicTracksResponse,
     PopiReceiptPage,
     PopiSecurityTrackPolicy,
     PopiTrack,
+    build_security_track_policy,
 )
 from ditto.api_server import popi as lane
 from ditto.api_server.dependencies import get_session
@@ -91,6 +93,8 @@ async def public_popi_leaderboard(
         entries=computed.rows[:limit],
         total_active_receipts=len(active_receipts),
         total_capabilities=cap_count,
+        security_track_policy=build_security_track_policy(values),
+        track_instructions=values.track_instructions,
     )
 
 
@@ -198,5 +202,38 @@ async def public_popi_submission_evaluations(
 
 
 @router.get("/security-policy", response_model=PopiSecurityTrackPolicy)
-async def public_popi_security_policy() -> PopiSecurityTrackPolicy:
-    return MAC_RUNNER_SECURITY_TRACK_POLICY
+async def public_popi_security_policy(
+    session: SessionDep,
+) -> PopiSecurityTrackPolicy:
+    values, _ = await lane.load_settings(session)
+    return build_security_track_policy(values)
+
+
+@router.get("/tracks", response_model=PopiPublicTracksResponse)
+async def public_popi_tracks(
+    session: SessionDep,
+) -> PopiPublicTracksResponse:
+    return await lane.build_public_tracks(session)
+
+
+@router.get(
+    "/tracks/{track}/SKILL.md",
+    response_class=PlainTextResponse,
+    responses={
+        200: {
+            "content": {"text/markdown; charset=utf-8": {}},
+            "description": "Live agent- and human-friendly SKILL.md for a PoPI track.",
+        }
+    },
+)
+async def public_popi_track_skill(
+    session: SessionDep,
+    track: PopiTrack,
+) -> PlainTextResponse:
+    values, _ = await lane.load_settings(session)
+    tracks = await lane.build_public_tracks(session, settings=values)
+    content = lane.render_track_skill_markdown(tracks, track, settings=values)
+    return PlainTextResponse(
+        content=content,
+        media_type="text/markdown; charset=utf-8",
+    )

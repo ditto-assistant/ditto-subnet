@@ -18341,6 +18341,12 @@ class PopiSettings(Base):
         Boolean, nullable=False, default=False
     )
     agent_stage1_quorum: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    security_target_repos: Mapped[list[str] | None] = mapped_column(
+        JSONB, nullable=True, default=None
+    )
+    track_instructions: Mapped[dict | None] = mapped_column(
+        JSONB, nullable=True, default=None
+    )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     updated_by: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(

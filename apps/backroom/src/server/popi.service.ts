@@ -11,9 +11,11 @@ import {
   popiReceiptRowSchema,
   popiSettingsViewSchema,
   popiStatusResponseSchema,
+  popiTracksResponseSchema,
   recordPopiEvaluationInputSchema,
   retryPopiEvaluationInputSchema,
   setPopiSettingsInputSchema,
+  updatePopiTrackInstructionsInputSchema,
   upsertPopiCapabilityInputSchema,
 } from '../lib/popi.schemas'
 import { platformAdminRequest } from './ditto.server'
@@ -22,6 +24,10 @@ const BASE = '/api/v1/admin/popi'
 
 export async function fetchPopiStatus() {
   return popiStatusResponseSchema.parse(await platformAdminRequest(`${BASE}/status`))
+}
+
+export async function fetchPopiTracks() {
+  return popiTracksResponseSchema.parse(await platformAdminRequest(`${BASE}/tracks`))
 }
 
 export async function listPopiReceipts(rawInput: unknown = {}) {
@@ -94,12 +100,66 @@ export async function upsertPopiCapability(rawInput: unknown, actor: string) {
 export async function setPopiSettings(rawInput: unknown, actor: string) {
   const input = setPopiSettingsInputSchema.parse(rawInput)
   const current = popiSettingsViewSchema.parse(await platformAdminRequest(`${BASE}/settings`))
+  let mergedTrackInstructions = current.settings.track_instructions
+  if (input.settings.track_instructions) {
+    const existing = current.settings.track_instructions ?? {}
+    mergedTrackInstructions = { ...existing }
+    for (const track of ['agent', 'generator', 'mac_runner_security'] as const) {
+      const patch = input.settings.track_instructions[track]
+      if (patch) {
+        mergedTrackInstructions[track] = {
+          ...(existing[track] ?? {}),
+          ...patch,
+        } as typeof existing.agent
+      }
+    }
+  }
+  const nextSettings = {
+    ...current.settings,
+    ...input.settings,
+    ...(mergedTrackInstructions !== undefined
+      ? { track_instructions: mergedTrackInstructions }
+      : {}),
+  }
   const payload = await platformAdminRequest(`${BASE}/settings`, {
     method: 'PUT',
     actor,
     body: {
       expected_version: input.expectedVersion,
-      settings: { ...current.settings, ...input.settings },
+      settings: nextSettings,
+      reason: input.reason,
+      actor,
+      confirmation: input.confirmation,
+    },
+  })
+  return popiSettingsViewSchema.parse(payload)
+}
+
+export async function updatePopiTrackInstructions(rawInput: unknown, actor: string) {
+  const input = updatePopiTrackInstructionsInputSchema.parse(rawInput)
+  const current = popiSettingsViewSchema.parse(await platformAdminRequest(`${BASE}/settings`))
+  const existingTracks = current.settings.track_instructions ?? {}
+  const existingTrack = existingTracks[input.track]
+  const nextTrackInstruction = {
+    ...(existingTrack ?? {}),
+    ...input.instruction,
+  }
+  const nextSettings = {
+    ...current.settings,
+    ...(input.security_target_repos !== undefined
+      ? { security_target_repos: input.security_target_repos }
+      : {}),
+    track_instructions: {
+      ...existingTracks,
+      [input.track]: nextTrackInstruction,
+    },
+  }
+  const payload = await platformAdminRequest(`${BASE}/settings`, {
+    method: 'PUT',
+    actor,
+    body: {
+      expected_version: input.expectedVersion,
+      settings: nextSettings,
       reason: input.reason,
       actor,
       confirmation: input.confirmation,

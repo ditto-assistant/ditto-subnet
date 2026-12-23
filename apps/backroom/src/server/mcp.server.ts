@@ -86,6 +86,7 @@ import {
 } from './cathedral-eval.service'
 import {
   fetchPopiStatus,
+  fetchPopiTracks,
   listPopiCapabilities,
   listPopiEvaluations,
   listPopiReceipts,
@@ -93,6 +94,7 @@ import {
   recordPopiEvaluation,
   retryPopiEvaluation,
   setPopiSettings,
+  updatePopiTrackInstructions,
   upsertPopiCapability,
 } from './popi.service'
 import {
@@ -115,9 +117,11 @@ import {
   listPopiReceiptsInputSchema,
   mintPopiReceiptInputSchema,
   popiStatusInputSchema,
+  popiTracksInputSchema,
   recordPopiEvaluationInputSchema,
   retryPopiEvaluationInputSchema,
   setPopiSettingsInputSchema,
+  updatePopiTrackInstructionsInputSchema,
   upsertPopiCapabilityInputSchema,
 } from '../lib/popi.schemas'
 import {
@@ -1030,15 +1034,17 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_cathedral_shadow_diffs: 'Cathedral vs validator-median composites + z-bands.',
   get_cathedral_verifier_fleet: 'Validator Cathedral verdicts, disagreements, protocol-38.',
   list_cathedral_eval_leases: 'Cathedral eval leases: status, purpose, failure code.',
-  get_popi_status: 'PoPI status, burn/utilization, toggles, shadow diff.',
-  list_popi_receipts: 'PoPI/PoBI/security receipts with tapered credits.',
-  list_popi_capabilities: 'Shipped Capabilities Catalog (agent/gen/security).',
-  list_popi_evaluations: 'PoPI/PoBI council evaluations by track/status.',
-  upsert_popi_capability: 'Seed/update Shipped Capabilities entry. Write.',
-  set_popi_settings: 'Set PoPI mode, burn targets, taper, toggles (CAS). Write.',
-  record_popi_evaluation: 'Record Stage-1 gate, council votes, rejection. Write.',
-  retry_popi_evaluation: 'Supersede an evaluation row to requeue retry. Write.',
-  mint_popi_receipt: 'Mint PoPI/security receipt + update catalog. Write.',
+  get_popi_status: 'PoPI status, burn, toggles, shadow diff.',
+  get_popi_tracks: 'PoPI track guides, SKILL URLs, repos.',
+  list_popi_receipts: 'PoPI/PoBI/security receipts.',
+  list_popi_capabilities: 'Shipped Capabilities Catalog.',
+  list_popi_evaluations: 'PoPI council evaluations.',
+  upsert_popi_capability: 'Upsert Shipped Capability. Write.',
+  set_popi_settings: 'Set PoPI mode, targets, repos (CAS). Write.',
+  update_popi_track_instructions: 'Update one PoPI track guide (CAS). Write.',
+  record_popi_evaluation: 'Record Stage-1/council verdict. Write.',
+  retry_popi_evaluation: 'Requeue PoPI evaluation retry. Write.',
+  mint_popi_receipt: 'Mint PoPI receipt + catalog. Write.',
   get_mac_compute_status: 'Mac Compute Sub-IM mode, Tier 2 nodes, VM slots, shadow weights.',
   get_mac_compute_settings: 'Mac Compute IM v2 settings, scoring_params & audit history.',
   list_mac_compute_nodes: 'List attested Apple Silicon Mac Compute nodes (filters/paging).',
@@ -4080,6 +4086,23 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   )
 
   registerTool(
+    'get_popi_tracks',
+    {
+      title: 'Get PoPI track instructions & agent discovery manifest',
+      description:
+        'Read live per-track PoPI instructions (agent, generator, mac_runner_security), SKILL.md URLs, active focus areas, how_to_submit steps, live bucket utilization, and security_target_repos allowlist. Requires backroom:read.',
+      inputSchema: popiTracksInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async () =>
+      result(
+        compacted(await fetchPopiTracks(), {
+          tracks: { pin: ['track'] },
+        }),
+      ),
+  )
+
+  registerTool(
     'list_popi_receipts',
     {
       title: 'List PoPI / PoBI receipts',
@@ -4137,11 +4160,23 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Set PoPI policy settings',
       description:
-        'Mutate SN118 PoPI policy with CAS (expectedVersion from get_popi_status), partial settings patch (mode off|shadow|hybrid|enforce, taper curve/tau/p/half_life, 4-bucket bps agent_popi_share_bps/generator_pobi_share_bps/security_popi_share_bps/gate_slice_share_bps summing to 10000, per-bucket capacity targets agent_target_active_credits/generator_target_active_credits/security_target_active_credits/gate_target_active_submissions, min_burn_bps, Phase-1 cost-cut toggles, agent_stage1_quorum 1..3 where <3 requires enforce mode), reason (>=8 chars), and exact confirmation "APPLY POPI <MODE>". Audited under signed-in operator actor. Requires backroom:write.',
+        'Mutate SN118 PoPI policy with CAS (expectedVersion from get_popi_status), partial settings patch (mode off|shadow|hybrid|enforce, taper curve/tau/p/half_life, 4-bucket bps summing to 10000, per-bucket capacity targets, min_burn_bps, Phase-1 cost-cut toggles, agent_stage1_quorum 1..3, security_target_repos allowlist, track_instructions), reason (>=8 chars), and exact confirmation "APPLY POPI <MODE>". Audited under signed-in operator actor. Requires backroom:write.',
       inputSchema: setPopiSettingsInputSchema,
       annotations: toolAnnotations('write', true),
     },
     async (input) => write(() => setPopiSettings(input, props.session.email)),
+  )
+
+  registerTool(
+    'update_popi_track_instructions',
+    {
+      title: 'Update PoPI track instructions',
+      description:
+        'Update one PoPI track guide (agent|generator|mac_runner_security) — title, summary, submission_channel, submission_url, skill_repo_url, how_to_submit, focus_areas, instructions_markdown — and optionally security_target_repos via CAS (expectedVersion from get_popi_status), reason (>=8 chars), and exact confirmation "APPLY POPI <MODE>". Audited under signed-in operator actor. Requires backroom:write.',
+      inputSchema: updatePopiTrackInstructionsInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) => write(() => updatePopiTrackInstructions(input, props.session.email)),
   )
 
   registerTool(

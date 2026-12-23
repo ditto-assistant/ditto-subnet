@@ -1528,3 +1528,291 @@ async def test_popi_agent_stage1_quorum_1_caps_validator_tickets_under_enforce(
         )
         assert t2_after is not None
         assert t2_after.agent_id == agent_id
+
+
+@pytest.mark.asyncio
+async def test_popi_public_tracks_skills_and_configurable_security_repos(
+    popi_client: AsyncClient,
+) -> None:
+    import yaml
+
+    client = popi_client
+
+    # 1. Default tracks manifest serves all 3 tracks with rich defaults
+    tracks_res = await client.get("/api/v1/public/popi/tracks")
+    assert tracks_res.status_code == 200, tracks_res.text
+    tracks_body = tracks_res.json()
+    assert tracks_body["mode"] == "off"
+    assert (
+        tracks_body["already_shipped_capabilities_url"]
+        == "/api/v1/public/popi/capabilities"
+    )
+    assert tracks_body["leaderboard_url"] == "/api/v1/public/popi/leaderboard"
+    assert tracks_body["receipts_url"] == "/api/v1/public/popi/receipts"
+    assert tracks_body["github_link_url"] == "https://dittobench.ai/reviews"
+    assert [t["track"] for t in tracks_body["tracks"]] == [
+        "agent",
+        "generator",
+        "mac_runner_security",
+    ]
+    sec_track = tracks_body["tracks_by_id"]["mac_runner_security"]
+    assert sec_track["target_repos"] == ["ditto-assistant/mac-runner"]
+    assert sec_track["submission_channel"] == "github_private_vulnerability_reporting"
+    assert (
+        sec_track["submission_url"]
+        == "https://github.com/ditto-assistant/mac-runner/security/advisories/new"
+    )
+    assert (
+        sec_track["skill_url"]
+        == "/api/v1/public/popi/tracks/mac_runner_security/SKILL.md"
+    )
+    assert any("dittobench.ai" in step for step in sec_track["how_to_submit"])
+    assert "CLA v1" in sec_track["instructions_markdown"]
+
+    # Leaderboard also includes track_instructions and security target_repos
+    lb_res = await client.get("/api/v1/public/popi/leaderboard")
+    assert lb_res.status_code == 200
+    lb_body = lb_res.json()
+    assert set(lb_body["track_instructions"].keys()) == {
+        "agent",
+        "generator",
+        "mac_runner_security",
+    }
+    assert lb_body["security_track_policy"]["target_repos"] == [
+        "ditto-assistant/mac-runner"
+    ]
+
+    # 2. Live SKILL.md renders valid YAML frontmatter + instructions for every track
+    for track_name in ("agent", "generator", "mac_runner_security"):
+        skill_res = await client.get(
+            f"/api/v1/public/popi/tracks/{track_name}/SKILL.md"
+        )
+        assert skill_res.status_code == 200
+        assert skill_res.headers["content-type"].startswith("text/markdown")
+        text = skill_res.text
+        assert text.startswith("---\n")
+        _, fm_raw, body_md = text.split("---", 2)
+        fm = yaml.safe_load(fm_raw)
+        assert fm["track"] == track_name
+        assert fm["mode"] == "off"
+        assert "share_bps" in fm
+        assert "submission_channel" in fm
+        assert "api_endpoints" in fm
+        assert fm["api_endpoints"]["skill"].endswith(
+            f"/api/v1/public/popi/tracks/{track_name}/SKILL.md"
+        )
+        assert "## Live Tier Rubric" in body_md
+        assert "## Quick API Commands" in body_md
+        if track_name == "mac_runner_security":
+            assert fm["target_repos"] == ["ditto-assistant/mac-runner"]
+            assert "advisories/new" in body_md
+
+    # 3. Unallowlisted target_repo fails closed (422) before settings update
+    bad_repo_eval = await client.post(
+        "/api/v1/admin/popi/evaluations",
+        headers=ADMIN_HEADERS,
+        json={
+            "track": "mac_runner_security",
+            "submission_id": "sec-ditto-app-early",
+            "miner_coldkey": "ck_sec",
+            "miner_hotkey": "hk_sec",
+            "source_sha256": SHA_A,
+            "stage1_gate_passed": True,
+            "target_repo": "ditto-assistant/ditto-app",
+            "actor": "ops@heyditto.ai",
+        },
+    )
+    assert bad_repo_eval.status_code == 422
+
+    # Invalid repo format rejected by model validator
+    malformed_settings = await client.put(
+        "/api/v1/admin/popi/settings",
+        headers=ADMIN_HEADERS,
+        json={
+            "expected_version": 0,
+            "settings": {
+                **PopiSettingsValues().model_dump(),
+                "security_target_repos": ["invalid-repo-no-slash"],
+            },
+            "reason": "Test invalid repo format rejected",
+            "actor": "ops@heyditto.ai",
+            "confirmation": popi_settings_confirmation("off"),
+        },
+    )
+    assert malformed_settings.status_code == 422
+
+    # 4. Expand security_target_repos to ditto-app and update track instructions
+    base_settings = PopiSettingsValues().model_dump()
+    custom_sec_instr = dict(base_settings["track_instructions"]["mac_runner_security"])
+    custom_sec_instr["focus_areas"] = [
+        "Electron IPC sandbox escapes in ditto-assistant/ditto-app",
+        "Tier 2 VM escapes in ditto-assistant/mac-runner",
+    ]
+    custom_sec_instr["instructions_markdown"] = (
+        "## Live Multi-Repo Security Scope\n\nTarget both mac-runner and ditto-app."
+    )
+    upd = await client.put(
+        "/api/v1/admin/popi/settings",
+        headers=ADMIN_HEADERS,
+        json={
+            "expected_version": 0,
+            "settings": {
+                **base_settings,
+                "mode": "shadow",
+                "security_target_repos": [
+                    "ditto-assistant/mac-runner",
+                    "ditto-assistant/ditto-app",
+                    "ditto-assistant/mac-runner",
+                ],
+                "track_instructions": {
+                    **base_settings["track_instructions"],
+                    "mac_runner_security": custom_sec_instr,
+                },
+            },
+            "reason": "Expand security PoPI allowlist to ditto-app with updated focus",
+            "actor": "peyton@heyditto.ai",
+            "confirmation": popi_settings_confirmation("shadow"),
+        },
+    )
+    assert upd.status_code == 200, upd.text
+    upd_settings = upd.json()["settings"]
+    assert upd_settings["security_target_repos"] == [
+        "ditto-assistant/mac-runner",
+        "ditto-assistant/ditto-app",
+    ]
+
+    # Public security policy, tracks manifest, and SKILL.md reflect live update
+    pol = await client.get("/api/v1/public/popi/security-policy")
+    assert pol.status_code == 200
+    assert pol.json()["target_repo"] == "ditto-assistant/mac-runner"
+    assert pol.json()["target_repos"] == [
+        "ditto-assistant/mac-runner",
+        "ditto-assistant/ditto-app",
+    ]
+
+    sec_skill = await client.get(
+        "/api/v1/public/popi/tracks/mac_runner_security/SKILL.md"
+    )
+    assert sec_skill.status_code == 200
+    _, fm2_raw, body2_md = sec_skill.text.split("---", 2)
+    fm2 = yaml.safe_load(fm2_raw)
+    assert fm2["mode"] == "shadow"
+    assert fm2["target_repos"] == [
+        "ditto-assistant/mac-runner",
+        "ditto-assistant/ditto-app",
+    ]
+    assert "Electron IPC sandbox escapes in ditto-assistant/ditto-app" in body2_md
+    assert "Live Multi-Repo Security Scope" in body2_md
+
+    # Admin /tracks mirrors public tracks manifest
+    admin_tracks = await client.get("/api/v1/admin/popi/tracks", headers=ADMIN_HEADERS)
+    assert admin_tracks.status_code == 200
+    assert admin_tracks.json()["tracks_by_id"]["mac_runner_security"][
+        "target_repos"
+    ] == ["ditto-assistant/mac-runner", "ditto-assistant/ditto-app"]
+
+    # 5. ditto-app evaluation and receipt succeed with redaction & private guard
+    ev_app = await client.post(
+        "/api/v1/admin/popi/evaluations",
+        headers=ADMIN_HEADERS,
+        json={
+            "track": "mac_runner_security",
+            "submission_id": "sec-ditto-app-001",
+            "miner_coldkey": "ck_sec",
+            "miner_hotkey": "hk_sec",
+            "source_sha256": SHA_A,
+            "stage1_gate_passed": True,
+            "stage1_score": 1.0,
+            "target_repo": "ditto-assistant/ditto-app",
+            "public_rationale": "SENSITIVE IPC escape details.",
+            "fix_merged": False,
+            "actor": "peyton@heyditto.ai",
+        },
+    )
+    assert ev_app.status_code == 201, ev_app.text
+    assert ev_app.json()["target_repo"] == "ditto-assistant/ditto-app"
+    assert (
+        ev_app.json()["disclosure_channel"]
+        == "private_advisory_or_encrypted_submission"
+    )
+    assert ev_app.json()["reproducible_poc_required"] is True
+
+    # Public evaluation view redacts unpatched ditto-app finding
+    pub_ev = await client.get("/api/v1/public/popi/evaluations/sec-ditto-app-001")
+    assert pub_ev.status_code == 200
+    pub_item = pub_ev.json()["items"][0]
+    assert pub_item["redacted_for_responsible_disclosure"] is True
+    assert "SENSITIVE" not in pub_item["public_rationale"]
+    assert "ditto-assistant/ditto-app" in pub_item["public_rationale"]
+
+    # Mint receipt targeting ditto-assistant/ditto-app succeeds
+    mint_app = await client.post(
+        "/api/v1/admin/popi/receipts",
+        headers=ADMIN_HEADERS,
+        json={
+            "track": "mac_runner_security",
+            "miner_coldkey": "ck_sec",
+            "miner_hotkey": "hk_sec",
+            "submission_id": "sec-ditto-app-001",
+            "source_sha256": SHA_A,
+            "feature_slug": "ditto-app-ipc-hardening",
+            "feature_title": "Ditto App IPC Hardening",
+            "feature_summary": "Hardens Electron IPC channel validation.",
+            "impact_tier": "T2",
+            "blog_post_url": "https://heyditto.ai/security/ditto-app-ipc-hardening",
+            "private_merge_attestation_sha": SHA_B,
+            "council_verdict": {
+                "consensus": "human_override",
+                "votes": [],
+            },
+            "target_repo": "ditto-assistant/ditto-app",
+            "actor": "peyton@heyditto.ai",
+            "confirmation": "MINT POPI RECEIPT ditto-app-ipc-hardening",
+        },
+    )
+    assert mint_app.status_code == 201, mint_app.text
+    assert mint_app.json()["target_repo"] == "ditto-assistant/ditto-app"
+
+    # Unallowlisted repo still fails closed on receipt minting
+    mint_disallowed = await client.post(
+        "/api/v1/admin/popi/receipts",
+        headers=ADMIN_HEADERS,
+        json={
+            "track": "mac_runner_security",
+            "miner_coldkey": "ck_sec",
+            "miner_hotkey": "hk_sec",
+            "submission_id": "sec-unknown-repo",
+            "source_sha256": SHA_A,
+            "feature_slug": "unknown-repo-fix",
+            "feature_title": "Unknown Repo Fix",
+            "feature_summary": "Should be rejected by allowlist.",
+            "impact_tier": "T1",
+            "blog_post_url": "https://heyditto.ai/security/unknown",
+            "private_merge_attestation_sha": SHA_B,
+            "council_verdict": {"consensus": "human_override", "votes": []},
+            "target_repo": "ditto-assistant/not-allowlisted",
+            "actor": "peyton@heyditto.ai",
+            "confirmation": "MINT POPI RECEIPT unknown-repo-fix",
+        },
+    )
+    assert mint_disallowed.status_code == 422
+
+    # SKILL.md endpoint uses a single settings snapshot (no second load_settings read)
+    from unittest.mock import patch
+
+    from ditto.api_server import popi as popi_lane
+
+    load_calls = 0
+    real_load = popi_lane.load_settings
+
+    async def _counting_load_settings(*args, **kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        return await real_load(*args, **kwargs)
+
+    with patch.object(popi_lane, "load_settings", side_effect=_counting_load_settings):
+        skill_snap = await client.get(
+            "/api/v1/public/popi/tracks/mac_runner_security/SKILL.md"
+        )
+    assert skill_snap.status_code == 200
+    assert load_calls == 1
