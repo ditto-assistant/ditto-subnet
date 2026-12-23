@@ -128,21 +128,21 @@ vLLM servers run `--language-model-only` (no vision tower).
 | Server | Flags | Budget | Measured peak |
 |---|---|---|---|
 | executor (`v6.2-9B-FP8`) | `--max-model-len 16384`, `--max-num-seqs 64`, `--kv-cache-memory-bytes` 3 GiB (`executor_kv_cache_gib`), guard `--gpu-memory-utilization 0.65` | weights 10.29 GiB + 3 GiB KV (80,195 tokens, 4.89× full 16k concurrency) + ~1.18 GiB CUDA graphs/activations (11.6 GiB fixed budgeted) | 14.47 GiB |
-| doc pointer + tools head v2 | bfloat16, PyTorch cap 2.5 GiB (`docpointer_gpu_memory_gib`), plus 0.5 GiB budgeted for its CUDA context | weights 1.93 GiB (two 0.6B encoders sharing one 0.3 GiB embedding table) + one 8,192-token batch | 2.40 GiB |
+| doc pointer + tools head v2 | bfloat16, PyTorch cap 3.5 GiB (`docpointer_gpu_memory_gib`), plus 0.5 GiB budgeted for its CUDA context | weights 1.93 GiB (two 0.6B encoders sharing one 0.3 GiB embedding table) + concurrent 128-tool / 8,192-token batches | 2.75 GiB (3.5 GiB cap avoids 503 allocator bursts) |
 | CPM packer | bfloat16, `torch.cuda.set_per_process_memory_fraction` cap 3 GiB (`cpm_gpu_memory_gib`) | 2.45 GiB for one 8k-token document | 3.0 GiB (at the cap) |
 
 The KV cache is a fixed size, not a fraction, so the split does not depend on
 start order. vLLM still refuses to start unless its `--gpu-memory-utilization`
 fraction of the device is free; 0.65 of an L4 is free even when the executor
-starts last (6.4 GiB <= 0.35 × 22 GiB = 7.7 GiB). Total budgeted peak for the
-three active servers plus 0.4 GiB device overhead is **21.0 GiB** against about
+starts last (7.4 GiB <= 0.35 × 22 GiB = 7.7 GiB). Total budgeted peak for the
+three active servers plus 0.4 GiB device overhead is **22.0 GiB** against about
 22 GiB usable on an L4 (`g6.xlarge`, $0.80/hr), keeping the entire stack off a
 larger `g6e.xlarge` (L40S).
 
 Every plan checks the active servers together (`variables.tf`
 `cpm_gpu_memory_gib`), using measured peaks less KV caches (executor 11.6 GiB,
 retired tools head v1 2.6 GiB, 0.4 GiB for the device) and the doc pointer's
-cap plus 0.5 GiB: all active servers at peak fit 22 GiB (21.0 GiB with the
+cap plus 0.5 GiB: all active servers at peak fit 22 GiB (22.0 GiB with the
 defaults), and each enabled vLLM's start guard still holds with the other
 servers at peak.
 
