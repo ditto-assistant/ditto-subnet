@@ -682,6 +682,9 @@ describe('Backroom MCP tools', () => {
         'get_generator_scorer',
         'get_dueling_season',
         'list_dueling_slices',
+        'get_dueling_slice_archive',
+        'set_dueling_slice_archive',
+        'restore_dueling_slice',
         'list_generator_source_releases',
         'rotate_dueling_season',
         'republish_dueling_season_commitment',
@@ -1266,7 +1269,10 @@ describe('Backroom MCP tools', () => {
     // Adding get_popi_economics, get_sn118_infra_costs, set_sn118_infra_costs,
     // list_popi_pending_candidates, council_loop_enabled, and per-vote
     // telemetry fields brings the catalog to 266,023 bytes; keep ~1 KB headroom.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(267_000)
+    // The dueling slice archive trio (one read, two guarded writes; one-line
+    // summaries, detail in tool help) brings it to a measured 268,723 bytes;
+    // keep ~0.5 KB headroom.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(269_300)
     const retiredTools = [
       'get_l2_report_canary',
       'get_l2_report_canary_preflight',

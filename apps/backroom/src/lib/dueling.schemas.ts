@@ -165,6 +165,8 @@ export const duelingSlicesSchema = z.object({
     slice_sha256: nullableString,
     size_bytes: nullableInt,
     bytes_pruned: z.boolean(),
+    bytes_archived: z.boolean().optional().default(false),
+    archive_verified_at: nullableString.optional().default(null),
     columns: z.array(z.record(z.string(), z.unknown())).nullable(),
     error: nullableString,
     scorer_version: nullableString,
@@ -316,6 +318,130 @@ export const retryDuelingSliceInputSchema = z
   })
   .superRefine((input, context) => {
     const expected = retryDuelingSliceConfirmation(input.preparationId)
+    if (input.confirmation !== expected) {
+      context.addIssue({
+        code: 'custom',
+        message: `confirmation must be exactly ${expected}`,
+        path: ['confirmation'],
+      })
+    }
+  })
+
+// Old slice bytes in private object storage, and the database host's disk.
+// Never the bytes themselves: they are hidden benchmark cases.
+export const DUELING_SLICE_ARCHIVE_CONFIRMATION = 'APPLY DUELING SLICE ARCHIVE SETTINGS'
+const sliceArchiveMode = z.enum(['off', 'dry_run', 'copy', 'archive'])
+const sliceArchiveSettings = z.object({
+  mode: sliceArchiveMode,
+  max_slices_per_tick: z.number().int(),
+})
+export const sliceArchiveRevisionSchema = sliceArchiveSettings.extend({
+  revision: z.number().int(),
+  parent_revision: z.number().int(),
+  reason: z.string(),
+  actor: z.string(),
+  created_at: z.string(),
+})
+
+export const sliceArchiveStatusSchema = z.object({
+  observed_at: z.string(),
+  settings: sliceArchiveSettings,
+  settings_revision: z.number().int(),
+  history: z.array(sliceArchiveRevisionSchema),
+  hold_days_after_reveal: z.number().int(),
+  rows_in_database: z.number().int(),
+  bytes_in_database: z.number().int(),
+  eligible_rows: z.number().int(),
+  eligible_bytes: z.number().int(),
+  copied_rows: z.number().int(),
+  archived_rows: z.number().int(),
+  archived_raw_bytes: z.number().int(),
+  archived_stored_bytes: z.number().int(),
+  failed_rows: z.number().int(),
+  failures: z.array(z.object({
+    preparation_id: uuid,
+    season_id: uuid,
+    attempts: z.number().int(),
+    error: nullableString,
+    retry_at: nullableString,
+  })),
+  slice_growth_bytes_per_day: z.number().int(),
+  table_bytes: z.number().int(),
+  reusable_bytes: z.number().int(),
+  database_bytes: z.number().int(),
+  last_tick: z.object({
+    last_tick_at: z.string(),
+    settings_revision: z.number().int(),
+    mode: sliceArchiveMode,
+    selected: z.number().int(),
+    copied: z.number().int(),
+    cleared: z.number().int(),
+    skipped: z.number().int(),
+    failed: z.number().int(),
+    raw_bytes: z.number().int(),
+    stored_bytes: z.number().int(),
+    last_error: nullableString,
+  }).nullable(),
+  disk: z.object({
+    level: z.enum(['ok', 'warning', 'critical', 'unknown']),
+    detail: z.string(),
+    observed_at: nullableString,
+    total_bytes: nullableInt,
+    available_bytes: nullableInt,
+    used_percent: z.number().nullable(),
+    wal_bytes: nullableInt,
+    log_bytes: nullableInt,
+    growth_bytes_per_day: nullableInt,
+    days_until_full: z.number().nullable(),
+  }),
+  verification: z.object({
+    preparation_id: uuid,
+    slice_sha256: z.string(),
+    location: z.enum(['archive', 'none']),
+    verified: z.boolean(),
+    raw_bytes: nullableInt,
+    detail: nullableString,
+  }).nullable().optional().default(null),
+})
+
+export const sliceRestoreSchema = z.object({
+  preparation_id: uuid,
+  slice_sha256: z.string(),
+  raw_bytes: z.number().int(),
+  restored_at: z.string(),
+  keep_until: z.string(),
+})
+
+export const getDuelingSliceArchiveInputSchema = z.object({
+  verifyPreparationId: uuid.nullish(),
+})
+
+export const setDuelingSliceArchiveInputSchema = z
+  .object({
+    expectedRevision: z.number().int().min(0),
+    mode: sliceArchiveMode,
+    maxSlicesPerTick: z.number().int().min(1).max(200),
+    reason: auditReasonSchema(8),
+    confirmation: z.string(),
+  })
+  .superRefine((input, context) => {
+    if (input.confirmation !== DUELING_SLICE_ARCHIVE_CONFIRMATION) {
+      context.addIssue({
+        code: 'custom',
+        message: `confirmation must be exactly ${DUELING_SLICE_ARCHIVE_CONFIRMATION}`,
+        path: ['confirmation'],
+      })
+    }
+  })
+
+export const restoreDuelingSliceInputSchema = z
+  .object({
+    preparationId: uuid,
+    reason: auditReasonSchema(8),
+    confirmation: z.string(),
+  })
+  .superRefine((input, context) => {
+    const expected = `RESTORE DUELING SLICE ${input.preparationId.toLowerCase()}`
     if (input.confirmation !== expected) {
       context.addIssue({
         code: 'custom',

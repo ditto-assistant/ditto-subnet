@@ -208,7 +208,10 @@ async def dueling_slice_states_for_agents(
             select(
                 DuelingSlicePreparation.run_seed,
                 DuelingSlicePreparation.status,
-                DuelingSlicePreparation.slice_bytes.is_not(None),
+                or_(
+                    DuelingSlicePreparation.slice_bytes.is_not(None),
+                    DuelingSlicePreparation.archive_key.is_not(None),
+                ),
             ).where(
                 DuelingSlicePreparation.season_id == season_id,
                 DuelingSlicePreparation.run_seed.in_(agents_by_seed.keys()),
@@ -330,7 +333,10 @@ async def dueling_head_slice_status(
             select(
                 DuelingSlicePreparation.status,
                 DuelingSlicePreparation.requested_by,
-                DuelingSlicePreparation.slice_bytes.is_not(None),
+                or_(
+                    DuelingSlicePreparation.slice_bytes.is_not(None),
+                    DuelingSlicePreparation.archive_key.is_not(None),
+                ),
             ).where(
                 DuelingSlicePreparation.season_id == season_id,
                 DuelingSlicePreparation.run_seed == run_seed,

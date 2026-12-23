@@ -191,6 +191,7 @@ async def lease(
         candidate,
         now,
         disable_dueling_seasons=popi_settings.disable_dueling_seasons,
+        storage=getattr(request.app.state, "storage", None),
     )
     if resolved is None:
         return _no_lease()

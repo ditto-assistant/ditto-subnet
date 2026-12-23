@@ -446,6 +446,10 @@ opens, once it is scored or void.
     counts. The secret and season seed appear only once a season is revealed.
   - `list_dueling_slices` lists slice preparations (one per season and run
     seed) with status, attempts, latency and digests, never the bytes.
+  - `get_dueling_slice_archive` shows old slice bytes moving from Postgres to
+    private object storage (settings, bytes in the database and archived,
+    failures, growth) and the database host's disk with the estimated days
+    until full. `verifyPreparationId` checks one archived object's digest.
   - `list_generator_source_releases` lists one row per paid or pinned miner
     generator (neither: no row, the source stays private) with
     `release_reason` (`pinned`, `paid`, `pinned_and_paid`), `first_paid_at`,
@@ -538,6 +542,11 @@ opens, once it is scored or void.
     the open dueling season at the next round boundary, or on the next
     round-driver tick with `immediate: true`; the next season opens at the
     following boundary on a fresh battery. Columns are never swapped in place.
+  - `set_dueling_slice_archive` (`APPLY DUELING SLICE ARCHIVE SETTINGS`)
+    appends one archive settings revision: `off` (default), `dry_run`, `copy`
+    or `archive`. `restore_dueling_slice` (`RESTORE DUELING SLICE {id}`) puts
+    one archived slice's verified bytes back in Postgres. Runbook:
+    `apps/platform/docs/dueling-slice-archive.md`.
   - `retry_dueling_slice_preparation` (`RETRY DUELING SLICE {id}`, audited
     reason, `expectedStatus: failed` plus the exact `expectedError`) re-queues
     one failed slice preparation of an open season (attempts kept, error

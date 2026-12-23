@@ -67,6 +67,8 @@ export const WRITE_TOOL_NAMES = new Set([
   'rotate_dueling_season',
   'republish_dueling_season_commitment',
   'retry_dueling_slice_preparation',
+  'set_dueling_slice_archive',
+  'restore_dueling_slice',
   'close_generator_round',
   'republish_generator_round_commitment',
   'release_generator_round_lease',

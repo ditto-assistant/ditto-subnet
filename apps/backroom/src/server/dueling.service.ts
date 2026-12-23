@@ -4,11 +4,17 @@ import {
   duelingSlicesSchema,
   generatorSourceReleasesSchema,
   getDuelingSeasonInputSchema,
+  getDuelingSliceArchiveInputSchema,
   listDuelingSlicesInputSchema,
   listGeneratorSourceReleasesInputSchema,
   republishDuelingCommitmentInputSchema,
+  restoreDuelingSliceInputSchema,
   retryDuelingSliceInputSchema,
   rotateDuelingSeasonInputSchema,
+  setDuelingSliceArchiveInputSchema,
+  sliceArchiveRevisionSchema,
+  sliceArchiveStatusSchema,
+  sliceRestoreSchema,
 } from '../lib/dueling.schemas'
 import { PlatformAdminError, platformAdminRequest } from './ditto.server'
 
@@ -137,4 +143,46 @@ export async function retryDuelingSlicePreparation(rawInput: unknown, actor: str
     }
     throw cause
   }
+}
+
+// Slice bytes in Postgres and in the private archive, plus the database disk.
+export async function fetchDuelingSliceArchive(rawInput: unknown) {
+  const { verifyPreparationId } = getDuelingSliceArchiveInputSchema.parse(rawInput)
+  const query = verifyPreparationId
+    ? `?verify_preparation_id=${encodeURIComponent(verifyPreparationId)}`
+    : ''
+  return sliceArchiveStatusSchema.parse(
+    await platformAdminRequest(`${BASE}/slice-archive${query}`, { timeoutMs: 60_000 }),
+  )
+}
+
+export async function setDuelingSliceArchive(rawInput: unknown, actor: string) {
+  const input = setDuelingSliceArchiveInputSchema.parse(rawInput)
+  return sliceArchiveRevisionSchema.parse(
+    await platformAdminRequest(`${BASE}/slice-archive/settings`, {
+      method: 'POST',
+      actor,
+      body: {
+        expected_revision: input.expectedRevision,
+        settings: { mode: input.mode, max_slices_per_tick: input.maxSlicesPerTick },
+        reason: input.reason,
+        actor,
+        confirmation: input.confirmation,
+      },
+    }),
+  )
+}
+
+export async function restoreDuelingSlice(rawInput: unknown, actor: string) {
+  const input = restoreDuelingSliceInputSchema.parse(rawInput)
+  return sliceRestoreSchema.parse(
+    await platformAdminRequest(
+      `${BASE}/slice-archive/${encodeURIComponent(input.preparationId)}/restore`,
+      {
+        method: 'POST',
+        actor,
+        body: { reason: input.reason, actor, confirmation: input.confirmation },
+      },
+    ),
+  )
 }

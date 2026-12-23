@@ -414,6 +414,10 @@ class DuelingSliceView(DuelingModel):
     slice_sha256: str | None
     size_bytes: int | None
     bytes_pruned: bool
+    bytes_archived: bool = False
+    """The bytes are in the private archive instead of the database; leases and
+    ``restore_dueling_slice`` still read them."""
+    archive_verified_at: datetime | None = None
     columns: list[dict] | None
     error: str | None
     scorer_version: str | None

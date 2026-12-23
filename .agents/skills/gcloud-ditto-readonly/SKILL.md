@@ -46,7 +46,12 @@ read-only host diagnostic (no SQL or credentials):
 .agents/skills/gcloud-ditto-readonly/scripts/inspect_platform_postgres.sh
 ```
 
-The manual `Diagnose Platform PostgreSQL` workflow runs this same bounded
+Add `--disk-only` for sizes alone: free space, the data directory, WAL, the
+PostgreSQL text logs and whether the housekeeping timers are installed. The
+Platform app VM (`inspect_platform_disk.sh`) is a different disk.
+
+The manual `Diagnose Platform PostgreSQL` workflow (which also runs
+`--disk-only` daily and fails at 80% used) runs this same bounded
 script from main under the protected prod environment and the existing
 Platform deployment identity. It accepts no remote commands or target inputs,
 changes no IAM, and never restarts PostgreSQL or modifies WAL/data files.

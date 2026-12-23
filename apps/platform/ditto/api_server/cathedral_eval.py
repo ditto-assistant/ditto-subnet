@@ -93,6 +93,7 @@ from ditto_screening_protocol.dueling import is_dueling_bench_version
 
 if TYPE_CHECKING:
     from ditto.api_server.config import InferenceProxyConfig
+    from ditto.api_server.storage import S3StorageClient
 
 logger = logging.getLogger(__name__)
 
@@ -660,6 +661,7 @@ async def resolve_slice(
     now: datetime,
     *,
     disable_dueling_seasons: bool = False,
+    storage: S3StorageClient | None = None,
 ) -> ResolvedSlice | None:
     """The dueling slice the room needs, or ``None`` to refuse this poll."""
     if not is_dueling_bench_version(candidate.bench_version):
@@ -681,6 +683,7 @@ async def resolve_slice(
             pinned_season_id=candidate.season_id if candidate.slice_sha256 else None,
             pinned_slice_sha256=candidate.slice_sha256,
             now=now,
+            storage=storage,
         )
     except DuelingSliceUnavailable as exc:
         logger.info(
