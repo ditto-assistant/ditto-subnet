@@ -175,11 +175,11 @@ class CouncilJudgeSpec:
 
 
 DEFAULT_PRIMARY_JUDGES: Final[tuple[CouncilJudgeSpec, ...]] = (
-    CouncilJudgeSpec(model_family="gemini", model_id="google/gemini-2.5-pro"),
-    CouncilJudgeSpec(model_family="openai", model_id="openai/gpt-5.2"),
+    CouncilJudgeSpec(model_family="gemini", model_id="google/gemini-4-neon"),
+    CouncilJudgeSpec(model_family="openai", model_id="openai/gpt-6.1-sol"),
 )
 DEFAULT_TIEBREAKER_JUDGE: Final = CouncilJudgeSpec(
-    model_family="anthropic", model_id="anthropic/claude-sonnet-4"
+    model_family="anthropic", model_id="anthropic/claude-sonnet-5.6"
 )
 
 
@@ -866,6 +866,28 @@ class CouncilModelClient(Protocol):
     ) -> str: ...
 
 
+def resolve_judge_api_key(config: CouncilConfig, judge: CouncilJudgeSpec) -> str | None:
+    """Resolve the bearer token for one judge without leaking OPENROUTER_API_KEY.
+
+    Resolution order:
+    1. If ``judge.api_key_env`` is set, read ONLY that env var (fail closed).
+    2. Explicit ``config.api_key`` or ``POPI_COUNCIL_API_KEY``.
+    3. ``OPENROUTER_API_KEY`` ONLY when the judge's effective ``api_base``
+       matches ``DEFAULT_API_BASE`` (never leak it to a custom URL).
+    """
+    if judge.api_key_env:
+        return os.environ.get(judge.api_key_env, "").strip() or None
+    explicit = (
+        config.api_key.strip() or os.environ.get("POPI_COUNCIL_API_KEY", "").strip()
+    )
+    if explicit:
+        return explicit
+    effective_base = (judge.api_base or config.api_base).strip().rstrip("/")
+    if effective_base == DEFAULT_API_BASE.rstrip("/"):
+        return os.environ.get("OPENROUTER_API_KEY", "").strip() or None
+    return None
+
+
 class OpenAICompatibleCouncilClient:
     """Calls an OpenAI-compatible ``/chat/completions`` endpoint (e.g. OpenRouter)."""
 
@@ -879,25 +901,18 @@ class OpenAICompatibleCouncilClient:
         self._http_client = http_client
 
     def _resolve_api_key(self, judge: CouncilJudgeSpec) -> str:
+        key = resolve_judge_api_key(self._config, judge)
+        if key:
+            return key
         if judge.api_key_env:
-            key = os.environ.get(judge.api_key_env, "").strip()
-            if key:
-                return key
             raise CouncilModelError(
                 f"judge {judge.model_family} declares "
                 f"api_key_env={judge.api_key_env!r} but it is unset; refusing "
                 "to send the shared platform key to this judge's endpoint"
             )
-        key = (
-            self._config.api_key.strip()
-            or os.environ.get("POPI_COUNCIL_API_KEY", "").strip()
-            or os.environ.get("OPENROUTER_API_KEY", "").strip()
+        raise CouncilModelError(
+            f"no API key configured for council judge {judge.model_family}"
         )
-        if not key:
-            raise CouncilModelError(
-                f"no API key configured for council judge {judge.model_family}"
-            )
-        return key
 
     async def evaluate(
         self,
@@ -1417,12 +1432,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--primary-models",
-        default="gemini:google/gemini-2.5-pro,openai:openai/gpt-5.2",
+        default="gemini:google/gemini-4-neon,openai:openai/gpt-6.1-sol",
         help="Comma-separated '<family>:<model_id>' specs (2+ independent families).",
     )
     parser.add_argument(
         "--tiebreaker-model",
-        default="anthropic:anthropic/claude-sonnet-4",
+        default="anthropic:anthropic/claude-sonnet-5.6",
         help=(
             "Optional 3rd-family '<family>:<model_id>' spec, "
             "or empty string to disable."

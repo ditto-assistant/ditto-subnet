@@ -3,8 +3,9 @@
 Implements:
 1. Sybil-proof time-tapered lifetime weighting (Power-Law Royalty & Exponential
    Half-Life) summed linearly per miner hotkey across non-revoked receipts.
-2. Three-bucket emission allocation (Agent PoPI, Generator PoBI, Researchability
-   Gate Engagement Slice) with deterministic renormalization across active buckets.
+2. Four-bucket emission allocation (Agent PoPI, Generator PoBI, Mac Runner
+   Security PoPI, and Researchability Gate Engagement Slice) with dynamic
+   innovation-scaled utilization and burn.
 3. Multi-Model Council consensus resolution (unanimous accept/reject, split-vote
    tiebreaker escalation, conservative/median tier selection).
 4. CAS-guarded settings updates, receipt minting (+ automatic capability catalog
@@ -186,7 +187,8 @@ def compute_popi_weights(
     """Deterministic, Sybil-proof lifetime PoPI/PoBI + Gate Slice weight fold.
 
     Each non-revoked receipt contributes ``TierCredit_i * Taper(as_of - shipped_at_i)``
-    linearly to its miner hotkey inside its track bucket (``agent`` or ``generator``).
+    linearly to its miner hotkey inside its track bucket (``agent``, ``generator``,
+    or ``mac_runner_security``).
     Gate-slice-eligible evaluations inside the rolling ``gate_window_days`` window
     split the gate engagement bucket equally per qualifying submission.
 
@@ -201,11 +203,12 @@ def compute_popi_weights(
 
     agent_raw: dict[str, float] = {}
     gen_raw: dict[str, float] = {}
+    security_raw: dict[str, float] = {}
     gate_raw: dict[str, float] = {}
     coldkey_by_hotkey: dict[str, str] = {}
     agent_counts: dict[str, int] = {}
     gen_counts: dict[str, int] = {}
-    sec_counts: dict[str, int] = {}
+    security_counts: dict[str, int] = {}
     gate_counts: dict[str, int] = {}
 
     for receipt in receipts:
@@ -228,9 +231,8 @@ def compute_popi_weights(
             agent_raw[hk] = agent_raw.get(hk, 0.0) + effective
             agent_counts[hk] = agent_counts.get(hk, 0) + 1
         elif receipt.track == "mac_runner_security":
-            # Security hardening receipts earn T1/T2/T3 product-improvement credits.
-            agent_raw[hk] = agent_raw.get(hk, 0.0) + effective
-            sec_counts[hk] = sec_counts.get(hk, 0) + 1
+            security_raw[hk] = security_raw.get(hk, 0.0) + effective
+            security_counts[hk] = security_counts.get(hk, 0) + 1
         elif receipt.track == "generator":
             gen_raw[hk] = gen_raw.get(hk, 0.0) + effective
             gen_counts[hk] = gen_counts.get(hk, 0) + 1
@@ -263,6 +265,7 @@ def compute_popi_weights(
 
     agent_total = sum(agent_raw.values())
     gen_total = sum(gen_raw.values())
+    security_total = sum(security_raw.values())
     gate_total = sum(gate_raw.values())
 
     min_burn_scale = (BASIS_POINT_SCALE - settings.min_burn_bps) / BASIS_POINT_SCALE
@@ -278,6 +281,12 @@ def compute_popi_weights(
         target=float(settings.generator_target_active_credits),
         min_burn_scale=min_burn_scale,
     )
+    security_share, security_util = _bucket_utilization(
+        bucket_bps=settings.security_popi_share_bps,
+        active_load=security_total,
+        target=float(settings.security_target_active_credits),
+        min_burn_scale=min_burn_scale,
+    )
     gate_share, gate_util = _bucket_utilization(
         bucket_bps=settings.gate_slice_share_bps,
         active_load=gate_total,
@@ -285,7 +294,7 @@ def compute_popi_weights(
         min_burn_scale=min_burn_scale,
     )
 
-    total_paid_share = agent_share + gen_share + gate_share
+    total_paid_share = agent_share + gen_share + security_share + gate_share
     burn_fraction = min(1.0, max(0.0, 1.0 - total_paid_share))
     effective_burn_bps = min(
         BASIS_POINT_SCALE, max(0, round(burn_fraction * BASIS_POINT_SCALE))
@@ -293,6 +302,7 @@ def compute_popi_weights(
     bucket_utilization = {
         "agent_popi": agent_util,
         "generator_pobi": gen_util,
+        "security_popi": security_util,
         "gate_slice": gate_util,
     }
 
@@ -303,6 +313,7 @@ def compute_popi_weights(
             effective_bucket_shares={
                 "agent_popi": 0.0,
                 "generator_pobi": 0.0,
+                "security_popi": 0.0,
                 "gate_slice": 0.0,
             },
             burn_fraction=1.0,
@@ -310,7 +321,9 @@ def compute_popi_weights(
             bucket_utilization=bucket_utilization,
         )
 
-    all_hotkeys = sorted(set(agent_raw) | set(gen_raw) | set(gate_raw))
+    all_hotkeys = sorted(
+        set(agent_raw) | set(gen_raw) | set(security_raw) | set(gate_raw)
+    )
     weights: dict[str, float] = {}
     rows: list[PopiMinerWeightRow] = []
 
@@ -321,12 +334,17 @@ def compute_popi_weights(
             else 0.0
         )
         g_w = (gen_raw.get(hk, 0.0) / gen_total) * gen_share if gen_total > 0.0 else 0.0
-        s_w = (
+        sec_w = (
+            (security_raw.get(hk, 0.0) / security_total) * security_share
+            if security_total > 0.0
+            else 0.0
+        )
+        gate_w = (
             (gate_raw.get(hk, 0.0) / gate_total) * gate_share
             if gate_total > 0.0
             else 0.0
         )
-        total_w = a_w + g_w + s_w
+        total_w = a_w + g_w + sec_w + gate_w
         if total_w <= 0.0:
             continue
         weights[hk] = total_w
@@ -336,11 +354,12 @@ def compute_popi_weights(
                 miner_coldkey=coldkey_by_hotkey.get(hk),
                 agent_popi_weight=a_w,
                 generator_pobi_weight=g_w,
-                gate_slice_weight=s_w,
+                security_popi_weight=sec_w,
+                gate_slice_weight=gate_w,
                 total_weight=total_w,
                 active_agent_receipts=agent_counts.get(hk, 0),
                 active_generator_receipts=gen_counts.get(hk, 0),
-                active_security_receipts=sec_counts.get(hk, 0),
+                active_security_receipts=security_counts.get(hk, 0),
                 gate_slice_submissions=gate_counts.get(hk, 0),
             )
         )
@@ -352,6 +371,7 @@ def compute_popi_weights(
         effective_bucket_shares={
             "agent_popi": agent_share,
             "generator_pobi": gen_share,
+            "security_popi": security_share,
             "gate_slice": gate_share,
         },
         burn_fraction=burn_fraction,
@@ -395,9 +415,11 @@ def _row_to_settings_values(row: PopiSettings | None) -> PopiSettingsValues:
         hybrid_popi_share_bps=row.hybrid_popi_share_bps,
         agent_popi_share_bps=row.agent_popi_share_bps,
         generator_pobi_share_bps=row.generator_pobi_share_bps,
+        security_popi_share_bps=row.security_popi_share_bps,
         gate_slice_share_bps=row.gate_slice_share_bps,
         agent_target_active_credits=row.agent_target_active_credits,
         generator_target_active_credits=row.generator_target_active_credits,
+        security_target_active_credits=row.security_target_active_credits,
         gate_target_active_submissions=row.gate_target_active_submissions,
         min_burn_bps=row.min_burn_bps,
         taper_curve=row.taper_curve,  # type: ignore[arg-type]
@@ -469,9 +491,11 @@ async def apply_settings(
     row.hybrid_popi_share_bps = s.hybrid_popi_share_bps
     row.agent_popi_share_bps = s.agent_popi_share_bps
     row.generator_pobi_share_bps = s.generator_pobi_share_bps
+    row.security_popi_share_bps = s.security_popi_share_bps
     row.gate_slice_share_bps = s.gate_slice_share_bps
     row.agent_target_active_credits = s.agent_target_active_credits
     row.generator_target_active_credits = s.generator_target_active_credits
+    row.security_target_active_credits = s.security_target_active_credits
     row.gate_target_active_submissions = s.gate_target_active_submissions
     row.min_burn_bps = s.min_burn_bps
     row.taper_curve = s.taper_curve

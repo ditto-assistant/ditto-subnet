@@ -80,6 +80,7 @@ async def public_popi_leaderboard(
         bucket_shares_bps={
             "agent_popi": values.agent_popi_share_bps,
             "generator_pobi": values.generator_pobi_share_bps,
+            "security_popi": values.security_popi_share_bps,
             "gate_slice": values.gate_slice_share_bps,
         },
         burn_fraction=computed.burn_fraction,

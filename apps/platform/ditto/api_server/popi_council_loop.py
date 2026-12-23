@@ -8,8 +8,9 @@ generators meeting ``generator_gate_discrimination_floor`` within
 
 Safety and operational invariants:
 - **Gated execution:** No-op unless ``popi_settings.mode != "off"`` AND a
-  council provider API key (``POPI_COUNCIL_API_KEY`` or configured judge/config
-  key) is present. Logs clearly and records ``last_skip_reason`` when skipped.
+  council provider API key (``POPI_COUNCIL_API_KEY``, configured judge/config
+  key, or ``OPENROUTER_API_KEY`` strictly when ``api_base == DEFAULT_API_BASE``)
+  is present. Logs clearly and records ``last_skip_reason`` when skipped.
 - **No untrusted execution:** Reads submission tarballs purely as bounded UTF-8
   text via :class:`TarSourceInspector` (same read-only path as Backroom source
   inspection) after verifying exact SHA-256 integrity.
@@ -62,6 +63,7 @@ from ditto.api_server.popi_council import (
     SubmissionArtifact,
     _parse_judge_spec,
     load_live_capabilities,
+    resolve_judge_api_key,
 )
 from ditto.api_server.source_inspect import (
     MAX_TARBALL_BYTES,
@@ -319,20 +321,11 @@ class PopiCouncilLoop:
         return council_config_from_env()
 
     def _api_key_configured(self, config: CouncilConfig) -> bool:
-        """True only when every configured council judge has a provider key."""
+        """True only when every configured council judge resolves a provider key."""
         judges = list(config.primary_judges)
         if config.tiebreaker_judge is not None:
             judges.append(config.tiebreaker_judge)
-        shared_key = (
-            config.api_key.strip() or os.environ.get("POPI_COUNCIL_API_KEY", "").strip()
-        )
-        for judge in judges:
-            if judge.api_key_env:
-                if not os.environ.get(judge.api_key_env, "").strip():
-                    return False
-            elif not shared_key:
-                return False
-        return True
+        return all(resolve_judge_api_key(config, judge) is not None for judge in judges)
 
     def runtime(self, *, mode: PopiMode | None = None) -> PopiCouncilLoopRuntime:
         """Health snapshot surfaced in ``GET /api/v1/admin/popi/status``."""
@@ -432,8 +425,9 @@ class PopiCouncilLoop:
         if not self._api_key_configured(config):
             logger.info(
                 "PoPI council loop skipped (mode=%s): "
-                "POPI_COUNCIL_API_KEY is not configured",
+                "no council API key configured for api_base=%s",
                 settings.mode,
+                config.api_base,
             )
             self._finish(counters, skip_reason="api_key_unconfigured")
             return counters

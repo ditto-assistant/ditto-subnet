@@ -298,9 +298,10 @@ async def test_loop_missing_api_key_is_noop(
     session_maker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Even in shadow mode, missing POPI_COUNCIL_API_KEY skips cleanly."""
+    """Even in shadow mode, missing council + OpenRouter keys skips cleanly."""
     monkeypatch.delenv("POPI_COUNCIL_API_KEY", raising=False)
-    monkeypatch.setenv("OPENROUTER_API_KEY", "proxy-only-key-must-not-auto-run")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("POPI_COUNCIL_API_BASE", raising=False)
     await _set_popi_mode(session_maker, mode="shadow")
 
     tar_bytes, sha = _make_tar_gz({"src/agent.py": "def run(): return 1\n"})
@@ -332,6 +333,59 @@ async def test_loop_missing_api_key_is_noop(
     rt = loop.runtime()
     assert rt.api_key_configured is False
     assert rt.last_skip_reason == "api_key_unconfigured"
+
+
+async def test_loop_openrouter_fallback_on_default_base_and_no_leak_on_custom_base(
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Falls back to OPENROUTER_API_KEY on DEFAULT_API_BASE, never on custom base."""
+    monkeypatch.delenv("POPI_COUNCIL_API_KEY", raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-prod-key")
+    await _set_popi_mode(session_maker, mode="shadow")
+
+    tar_bytes, sha = _make_tar_gz({"src/agent.py": "def run(): return 2\n"})
+    async with session_maker() as session:
+        bench_v = await active_bench_version(session)
+    agent_id = await _seed_scored_agent(
+        session_maker, sha256=sha, composites=(0.82, 0.84, 0.86), bench_version=bench_v
+    )
+
+    storage = FakeStorage({f"{agent_id}/agent.tar.gz": tar_bytes})
+    client = FakeCouncilClient(
+        {
+            "gemini": _vote_json(decision="accept"),
+            "openai": _vote_json(decision="accept"),
+        }
+    )
+    loop = PopiCouncilLoop(
+        session_maker=session_maker,
+        storage=storage,
+        client=client,
+        now_fn=lambda: NOW,
+        starter_kit_loader=lambda: {},
+    )
+
+    # 1. Custom POPI_COUNCIL_API_BASE must NOT inherit OPENROUTER_API_KEY.
+    monkeypatch.setenv("POPI_COUNCIL_API_BASE", "https://custom-llm.example/v1")
+    counters_custom = await loop.tick()
+    assert counters_custom["evaluated"] == 0
+    assert storage.calls == []
+    assert client.calls == []
+    rt_custom = loop.runtime()
+    assert rt_custom.api_key_configured is False
+    assert rt_custom.enabled is False
+    assert rt_custom.last_skip_reason == "api_key_unconfigured"
+
+    # 2. DEFAULT_API_BASE activates via OPENROUTER_API_KEY fallback.
+    monkeypatch.delenv("POPI_COUNCIL_API_BASE", raising=False)
+    counters_default = await loop.tick()
+    assert counters_default["evaluated"] == 1
+    assert counters_default["accepted"] == 1
+    rt_default = loop.runtime()
+    assert rt_default.api_key_configured is True
+    assert rt_default.enabled is True
+    assert rt_default.last_skip_reason is None
 
 
 async def test_loop_selects_gate_passing_agent_accepts_and_is_idempotent(

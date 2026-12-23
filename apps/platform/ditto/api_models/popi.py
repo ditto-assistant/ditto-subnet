@@ -126,11 +126,13 @@ class PopiSettingsValues(BaseModel):
 
     mode: PopiMode = "off"
     hybrid_popi_share_bps: _Bps = 5000
-    agent_popi_share_bps: _Bps = 7200
+    agent_popi_share_bps: _Bps = 6400
     generator_pobi_share_bps: _Bps = 1600
+    security_popi_share_bps: _Bps = 800
     gate_slice_share_bps: _Bps = 1200
     agent_target_active_credits: Annotated[float, Field(gt=0.0, le=100_000.0)] = 10.0
     generator_target_active_credits: Annotated[float, Field(gt=0.0, le=100_000.0)] = 4.0
+    security_target_active_credits: Annotated[float, Field(gt=0.0, le=100_000.0)] = 4.0
     gate_target_active_submissions: Annotated[int, Field(ge=1, le=10_000)] = 5
     min_burn_bps: _Bps = 0
     taper_curve: PopiTaperCurve = "power_law"
@@ -166,12 +168,14 @@ class PopiSettingsValues(BaseModel):
         total = (
             self.agent_popi_share_bps
             + self.generator_pobi_share_bps
+            + self.security_popi_share_bps
             + self.gate_slice_share_bps
         )
         if total != BASIS_POINT_SCALE:
             raise ValueError(
                 "agent_popi_share_bps + generator_pobi_share_bps "
-                f"+ gate_slice_share_bps must equal {BASIS_POINT_SCALE}, got {total}"
+                "+ security_popi_share_bps + gate_slice_share_bps "
+                f"must equal {BASIS_POINT_SCALE}, got {total}"
             )
         return self
 
@@ -476,7 +480,7 @@ class PopiEvaluationPage(BaseModel):
 
 
 class PopiMinerWeightRow(BaseModel):
-    """Per-miner weight breakdown across the 3 PoPI emission buckets."""
+    """Per-miner weight breakdown across the 4 PoPI emission buckets."""
 
     model_config = ConfigDict(extra="ignore", frozen=True)
 
@@ -484,6 +488,7 @@ class PopiMinerWeightRow(BaseModel):
     miner_coldkey: str | None = None
     agent_popi_weight: float
     generator_pobi_weight: float
+    security_popi_weight: float = 0.0
     gate_slice_weight: float
     total_weight: float
     active_agent_receipts: int

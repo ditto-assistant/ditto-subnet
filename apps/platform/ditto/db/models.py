@@ -18285,10 +18285,13 @@ class PopiSettings(Base):
         Integer, nullable=False, default=5000
     )
     agent_popi_share_bps: Mapped[int] = mapped_column(
-        Integer, nullable=False, default=7200
+        Integer, nullable=False, default=6400
     )
     generator_pobi_share_bps: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1600
+    )
+    security_popi_share_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=800
     )
     gate_slice_share_bps: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1200
@@ -18297,6 +18300,9 @@ class PopiSettings(Base):
         Float, nullable=False, default=10.0
     )
     generator_target_active_credits: Mapped[float] = mapped_column(
+        Float, nullable=False, default=4.0
+    )
+    security_target_active_credits: Mapped[float] = mapped_column(
         Float, nullable=False, default=4.0
     )
     gate_target_active_submissions: Mapped[int] = mapped_column(

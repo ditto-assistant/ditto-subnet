@@ -42566,7 +42566,7 @@ export interface components {
         };
         /**
          * PopiMinerWeightRow
-         * @description Per-miner weight breakdown across the 3 PoPI emission buckets.
+         * @description Per-miner weight breakdown across the 4 PoPI emission buckets.
          */
         PopiMinerWeightRow: {
             /** Active Agent Receipts */
@@ -42590,6 +42590,11 @@ export interface components {
             miner_coldkey?: string | null;
             /** Miner Hotkey */
             miner_hotkey: string;
+            /**
+             * Security Popi Weight
+             * @default 0
+             */
+            security_popi_weight: number;
             /** Total Weight */
             total_weight: number;
         };
@@ -42900,7 +42905,7 @@ export interface components {
             agent_gate_quality_floor: number;
             /**
              * Agent Popi Share Bps
-             * @default 7200
+             * @default 6400
              */
             agent_popi_share_bps: number;
             /**
@@ -42969,6 +42974,16 @@ export interface components {
              * @enum {string}
              */
             mode: "off" | "shadow" | "hybrid" | "enforce";
+            /**
+             * Security Popi Share Bps
+             * @default 800
+             */
+            security_popi_share_bps: number;
+            /**
+             * Security Target Active Credits
+             * @default 4
+             */
+            security_target_active_credits: number;
             /**
              * Single Pass Generator Gate
              * @default false
