@@ -3243,7 +3243,10 @@ class TestPublicActivity:
 
         resp = await client.get("/api/v1/public/activity")
         assert resp.status_code == 200
-        assert resp.headers["Cache-Control"] == "public, max-age=10"
+        assert (
+            resp.headers["Cache-Control"]
+            == "public, max-age=10, stale-while-revalidate=30"
+        )
         body = resp.json()
         assert body["count"] == 3
         assert body["total"] == 3
