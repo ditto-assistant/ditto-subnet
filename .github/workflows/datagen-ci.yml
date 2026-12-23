@@ -39,6 +39,10 @@ jobs:
         # the heavy tests run in parallel, so the suite fits well inside this
         # bound on a 4-vCPU runner. A timeout here means a regression in test
         # cost, not a reason to raise the bound.
+        env:
+          # Match the release gate: less frequent collection for the
+          # allocation-heavy seed sweeps.
+          GOGC: "400"
         run: go test -timeout 15m ./...
       - name: Grader audit release gate
         run: go run ./cmd/graderaudit -release-gate
