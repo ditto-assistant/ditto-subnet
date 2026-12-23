@@ -1599,7 +1599,9 @@ async def _serve_epoch_pin(
         await session.rollback()
     pin = await materializer.ensure(request.app.state, session_maker, now=now)
     runtime = await _gamma_runtime_or_503(session, request.app.state)
-    if runtime.treasury_weight_enforcement and (
+    from ditto.api_server.treasury_runtime import runtime_requires_enforcing_pin
+
+    if runtime_requires_enforcing_pin(runtime) and (
         pin is None
         or not isinstance(
             response_from_pin(pin, stale=False, now=now).treasury_pin,
@@ -1640,8 +1642,10 @@ async def _require_statistical_cap_requester(
 ) -> LedgerResponse:
     """Refuse a v28 rejoiner while a pinned v29 fold remains active."""
     if app_state is not None:
+        from ditto.api_server.treasury_runtime import runtime_requires_enforcing_pin
+
         runtime = await _gamma_runtime_or_503(session, app_state)
-        if runtime.treasury_weight_enforcement and not isinstance(
+        if runtime_requires_enforcing_pin(runtime) and not isinstance(
             ledger.treasury_pin, EnforcingTreasuryPin
         ):
             raise HTTPException(

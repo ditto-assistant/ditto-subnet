@@ -158,3 +158,46 @@ def test_readiness_current_proposal_drift_does_not_rewrite_stored_policy():
     assert result.configured_proposal.revision == pin().policy.revision + 1
     assert "proposal_pin_mismatch" in result.blocking_reasons
     assert result.can_enforce_weights is False
+
+
+@pytest.mark.asyncio
+async def test_paused_runtime_skips_collector_observation_and_reports_disabled(
+    monkeypatch,
+):
+    from ditto.api_server.treasury_runtime import TreasuryRuntime
+    from ditto.tests.api_server.test_treasury_weights import pin as enforcing_pin
+
+    enforcing = enforcing_pin()
+    app = state(enforcing.policy)
+    app.chain.get_treasury_collector_pin.side_effect = ValueError(
+        "collector deregistered"
+    )
+    paused = TreasuryRuntime(
+        revision=21,
+        treasury_shadow_policy=enforcing.policy,
+        treasury_shadow_approval=enforcing.approval,
+        treasury_approved_policy_digest=enforcing.policy_digest,
+        treasury_approved_collector_policy_digest=(
+            enforcing.policy.collector_policy_digest
+        ),
+        treasury_weight_enforcement=False,
+        activation_epoch=None,
+        treasury_managed_validator_hotkeys=tuple(
+            m.validator_hotkey for m in enforcing.fleet
+        ),
+        mode="pause",
+    )
+    assert await observe_shadow_treasury(app, schedule(), runtime=paused) is None
+    assert app.treasury_shadow_observer_status == "disabled"
+    app.chain.get_treasury_collector_pin.assert_not_awaited()
+
+    monkeypatch.setattr(
+        "ditto.api_server.treasury_shadow.verify_public_signature", lambda *_: True
+    )
+    readiness = shadow_readiness(app, None, runtime=paused)
+    assert readiness.configured_proposal == enforcing.policy
+    assert readiness.proposal_approval_status == "verified"
+    assert readiness.observer_status == "disabled"
+    assert "producer_disabled" in readiness.blocking_reasons
+    assert readiness.enforcement_configured is False
+    assert readiness.can_enforce_weights is False
