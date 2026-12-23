@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.566.1 (2026-12-23)
+
+### Bug Fixes
+
+- **platform**: Unblock epoch ledger pinning for paused or zero-bps legacy treasury collector
+  ([#3919](https://github.com/ditto-assistant/ditto-subnet/pull/3919),
+  [`7df3988`](https://github.com/ditto-assistant/ditto-subnet/commit/7df3988f9a99cf35118afb4f59cc8e56b79bd3f2))
+
+
 ## v0.566.0 (2026-12-23)
 
 ### Features
