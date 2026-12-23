@@ -229,9 +229,8 @@ class GeneratorCompetitionSettings(BaseModel):
     five eligible generators per season and serve their slices to every
     bench v16+ agent run. Seasons open only while this is set and a v16+
     contract is active or is the desired version of an open rollout (a shadow
-    season), and never while the source release policy has ``disclosure =
-    never``. Off by default, and a revision written before this field existed
-    reads as off."""
+    season). The source release policy does not gate them. Off by default, and
+    a revision written before this field existed reads as off."""
     rounds_per_season: Annotated[int, Field(ge=1, le=48)] = 1
     """Generator rounds per dueling season (one 4-epoch round, about 4.8 h,
     by default). A season is at least 2 epochs: a write that enables dueling

@@ -9,6 +9,14 @@ afterEach(() => {
 });
 
 describe("completed winner earnings source release", () => {
+  it("promises no release while the subnet withholds source", () => {
+    const release = { status: "withheld", disclosure: "never" };
+    render(() => <ArtifactReleaseCard agentId="agent" release={release} />);
+    expect(screen.getByText("Source private")).toBeTruthy();
+    expect(screen.queryByText(/ever released|privacy window/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Download submitted source" })).toBeNull();
+    expect(artifactReleaseNote(release)).toBeNull();
+  });
   it.each([undefined, null, "", "invalid"])(
     "withholds old available responses without payout proof (%s)",
     (emission_confirmed_at) => {

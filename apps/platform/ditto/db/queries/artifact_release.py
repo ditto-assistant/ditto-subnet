@@ -2,17 +2,29 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.agent_status import AgentStatus
-from ditto.db.models import Agent, AgentKingship, ArtifactFetchAudit, Score
+from ditto.db.models import (
+    Agent,
+    AgentKingship,
+    ArtifactFetchAudit,
+    Score,
+    SourceEmissionPayout,
+    SourceEmissionPayoutResolution,
+)
 from ditto.db.queries.artifact_fetch_audit import ENDPOINT_PUBLIC_ARTIFACT
-from ditto.db.queries.artifact_release_settings import ArtifactReleasePolicy
+from ditto.db.queries.artifact_release_settings import (
+    ArtifactReleasePolicy,
+    ArtifactReleasePolicyPeriod,
+    artifact_release_policy_periods,
+)
 from ditto.db.queries.king_reign import get_king_reveal
 
 
@@ -109,19 +121,20 @@ async def list_public_source_releases(
     *,
     agent_ids: list[UUID] | set[UUID] | tuple[UUID, ...],
     quorum: int,
-    policy: ArtifactReleasePolicy,
 ) -> dict[UUID, datetime]:
     """Publication evidence for anti-copy review, never download authorization.
 
-    A recorded public handoff remains publication even after policy tightens or
-    a submission is suspended. Only the exact artifact SHA and unauthenticated
+    The earlier of two facts: when a release first opened under any policy
+    revision (:func:`list_eligible_source_releases`), and the first recorded
+    public handoff of the exact artifact. Both survive a later longer embargo
+    or ``disclosure = never``. Only the exact artifact SHA and unauthenticated
     public artifact route count; private operator/validator reads do not.
     Callers must compare the returned time with the candidate's upload time.
     Missing audit records do not prove publication, and legacy weight-only
     confirmations remain insufficient without an actual public fetch receipt.
     """
     releases = await list_eligible_source_releases(
-        session, agent_ids=agent_ids, quorum=quorum, policy=policy
+        session, agent_ids=agent_ids, quorum=quorum
     )
     if not agent_ids:
         return releases
@@ -145,51 +158,165 @@ async def list_public_source_releases(
     return releases
 
 
+@dataclass(frozen=True)
+class EmissionConfirmation:
+    """One proof the release clock ran from, and when Platform recorded it."""
+
+    confirmed_at: datetime
+    """The clock's anchor: the embargo counts from here."""
+    recorded_at: datetime
+    """The route could not serve the source before this, whatever the anchor."""
+
+
+def first_release_opening(
+    periods: Sequence[ArtifactReleasePolicyPeriod],
+    confirmations: Sequence[EmissionConfirmation],
+    *,
+    quorum_at: datetime,
+) -> datetime | None:
+    """The earliest time any policy revision actually let the source out.
+
+    Under a public revision in force over ``[start, end)`` the route starts
+    serving at the latest of the revision's start, the embargo's end, the
+    confirmation being recorded and the score quorum. That counts only when it
+    falls before ``end``: a clock still running when the operator lengthened
+    the embargo or withheld source never opened. The revision in force now has
+    no end, so its opening can lie in the future; callers compare it with an
+    upload time.
+    """
+    openings: list[datetime] = []
+    for period in periods:
+        if not period.policy.releases_publicly:
+            continue
+        embargo = timedelta(hours=period.policy.embargo_hours)
+        for confirmation in confirmations:
+            opened = max(
+                confirmation.confirmed_at + embargo,
+                confirmation.recorded_at,
+                quorum_at,
+            )
+            if period.start is not None:
+                opened = max(opened, period.start)
+            if period.end is None or opened < period.end:
+                openings.append(opened)
+    return min(openings) if openings else None
+
+
+async def _emission_confirmations(
+    session: AsyncSession, confirmed: dict[UUID, datetime]
+) -> dict[UUID, list[EmissionConfirmation]]:
+    """The proofs each confirmed king's release clock can have run from.
+
+    ``emission_confirmed_at`` is a payout block's time, but the collector can
+    attribute that payout days later, and an out-of-order proof can move the
+    anchor to an earlier block after the fact. So this reads two proofs per
+    king: the first one recorded, which started the clock, and the one behind
+    the current anchor. Each keeps its own recording time.
+
+    A king with no recorded proof gets none and so no release: when the route
+    could first serve it is unknown.
+    """
+    proof = SourceEmissionPayoutResolution
+    payout = SourceEmissionPayout
+    matching = and_(
+        proof.agent_id.in_(confirmed), proof.artifact_sha256 == Agent.sha256
+    )
+    first = (
+        select(
+            proof.agent_id,
+            proof.netuid,
+            proof.block_hash,
+            proof.created_at,
+        )
+        .join(Agent, Agent.agent_id == proof.agent_id)
+        .where(matching)
+        .distinct(proof.agent_id)
+        .order_by(proof.agent_id, proof.created_at, proof.block_hash)
+        .subquery()
+    )
+    out: dict[UUID, list[EmissionConfirmation]] = {}
+    for agent_id, recorded_at, block_timestamp in await session.execute(
+        select(
+            first.c.agent_id,
+            first.c.created_at,
+            payout.proof[("receipt", "block_timestamp")].as_float(),
+        ).outerjoin(
+            payout,
+            and_(
+                payout.netuid == first.c.netuid,
+                payout.block_hash == first.c.block_hash,
+            ),
+        )
+    ):
+        recorded = _as_utc(recorded_at)
+        out[agent_id] = [
+            EmissionConfirmation(
+                # A payout is never later than its recording, so without the
+                # block time the recording time can only date the release late.
+                confirmed_at=(
+                    recorded
+                    if block_timestamp is None
+                    else datetime.fromtimestamp(block_timestamp, UTC)
+                ),
+                recorded_at=recorded,
+            )
+        ]
+    for agent_id, recorded_at in await session.execute(
+        select(proof.agent_id, proof.created_at)
+        .join(Agent, Agent.agent_id == proof.agent_id)
+        .join(
+            AgentKingship,
+            and_(
+                AgentKingship.agent_id == proof.agent_id,
+                AgentKingship.emission_block_hash == proof.block_hash,
+            ),
+        )
+        .where(matching)
+    ):
+        out[agent_id].append(
+            EmissionConfirmation(
+                confirmed_at=_as_utc(confirmed[agent_id]),
+                recorded_at=_as_utc(recorded_at),
+            )
+        )
+    return out
+
+
 async def list_eligible_source_releases(
     session: AsyncSession,
     *,
     agent_ids: list[UUID] | set[UUID] | tuple[UUID, ...],
     quorum: int,
-    policy: ArtifactReleasePolicy,
 ) -> dict[UUID, datetime]:
-    """Return source eligibility times derived from currently recorded facts.
+    """When each agent's source first became downloadable, under any revision.
 
-    This is not historical handoff proof: emission confirmation can arrive
-    late with an earlier payout-block time. A derived time before a candidate
-    upload does not establish that the route could serve source at that time.
+    Source release is **king-only** and its clock starts at completed winner
+    emissions, not at upload or score quorum. An agent is present here only
+    when it (1) completed a same-version score quorum, (2) held the crown and
+    has a recorded winner-emission proof, (3) is currently in
+    ``SOURCE_RELEASE_STATUSES`` (``scored``, ``live`` or ``banned``), and
+    (4) its embargo ran out while a public policy revision was in force
+    (:func:`first_release_opening`). Agents that never reigned -- the
+    overwhelming majority -- are simply absent.
 
-    The current predicate the public routes serve, expressed for consumers that
-    need the *fact* of publication rather than a wire projection: source release
-    is **king-only** and its clock starts at completed winner emissions, not at
-    upload or score quorum. An agent is present here only when it (1) completed
-    a same-version score quorum, (2) held the crown and earned confirmed winner
-    emissions in a completed tempo, and (3) is currently in
-    ``SOURCE_RELEASE_STATUSES`` (``scored``, ``live`` or ``banned``);
-    ``available_at`` is ``emission_confirmed_at + policy.embargo_hours``. Agents
-    that never reigned — the overwhelming majority — are simply absent.
+    Publication is a fact about the past, so it is read from the append-only
+    revision history: a later longer embargo or ``disclosure = never`` closes
+    the download route but does not make copied source unreleased again. It is
+    not a download authorization; the public route reads the live policy.
 
-    ``policy`` is passed in rather than read here so the caller controls *which*
-    revision applies. The anti-copy gate passes the revision that was in force
-    when the candidate was uploaded; a live read passes the current one.
-
-    Two deliberate conservatisms, both of which can only *omit* a release and so
-    can only preserve a copy hold, never create a false exemption:
-
-    * status is read as it stands now, so an artifact that was downloadable and
-      has since been rejected or reopened for review does not count;
-    * one policy revision is applied to the whole window, so a release that
-      opened under a shorter embargo and was re-closed by a later, longer one is
-      not credited to the shorter revision.
+    Status is read as it stands now, so an artifact that was downloadable and
+    has since been rejected or reopened for review does not count. That can
+    only omit a release and preserve a copy hold.
     """
-    if not agent_ids or not policy.releases_publicly:
+    if not agent_ids:
         return {}
 
     # Kings first. `agent_kingship` is tiny and indexed on the primary key,
     # whereas the quorum lookup windows over every score row of every id it is
     # given -- and this runs on the score-finalization path with the whole
     # eligible ledger as input. Narrowing to confirmed kings before asking about
-    # quorums keeps the expensive query proportional to the ~30 artifacts that
-    # have ever been published rather than to the ledger.
+    # quorums keeps the expensive query proportional to the published
+    # artifacts rather than to the ledger.
     reveals = await get_king_reveal(session, agent_ids=list(agent_ids))
     confirmed = {
         agent_id: reveal.emission_confirmed_at
@@ -201,31 +328,28 @@ async def list_eligible_source_releases(
     quorums = await list_first_score_quorums(
         session, agent_ids=list(confirmed), quorum=quorum
     )
-    confirmed = {
-        agent_id: emission_confirmed_at
-        for agent_id, emission_confirmed_at in confirmed.items()
-        if agent_id in quorums
-    }
-    if not confirmed:
-        return {}
     releasable = set(
-        (
-            await session.execute(
-                select(Agent.agent_id).where(
-                    Agent.agent_id.in_(confirmed),
-                    Agent.status.in_(SOURCE_RELEASE_STATUSES),
-                )
+        await session.scalars(
+            select(Agent.agent_id).where(
+                Agent.agent_id.in_(quorums),
+                Agent.status.in_(SOURCE_RELEASE_STATUSES),
             )
         )
-        .scalars()
-        .all()
     )
-    window = timedelta(hours=policy.embargo_hours)
-    return {
-        agent_id: _as_utc(emission_confirmed_at) + window
-        for agent_id, emission_confirmed_at in confirmed.items()
-        if agent_id in releasable
-    }
+    if not releasable:
+        return {}
+    confirmations = await _emission_confirmations(
+        session, {agent_id: confirmed[agent_id] for agent_id in releasable}
+    )
+    periods = await artifact_release_policy_periods(session)
+    releases: dict[UUID, datetime] = {}
+    for agent_id, pairs in confirmations.items():
+        opened = first_release_opening(
+            periods, pairs, quorum_at=quorums[agent_id].finalized_at
+        )
+        if opened is not None:
+            releases[agent_id] = opened
+    return releases
 
 
 async def available_public_source_agent_ids(

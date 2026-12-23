@@ -84,6 +84,7 @@ from ditto.tests.api_server.endpoints.test_generator_competition import (
     _settings,
 )
 from ditto.tests.api_server.endpoints.test_generator_rounds import _seed_agent
+from ditto.tests.source_release_fixtures import set_release_policy_history
 from ditto_screening_protocol.dueling import season_commitment, season_seed, slice_seed
 
 _WORK = "/api/v1/generator-scorer/dueling-work"
@@ -487,13 +488,13 @@ class TestDuelingSeasons:
         [first] = await _seasons(session_maker)
         assert (first.season_index, first.status) == (11, "committed")
 
-        async def _never(*_args: Any, **_kwargs: Any) -> ArtifactReleasePolicy:
-            return ArtifactReleasePolicy(
-                disclosure=SourceDisclosure.NEVER, embargo_hours=24
-            )
+        async def _no_rollout(*_args: Any, **_kwargs: Any) -> None:
+            return None
 
         with monkeypatch.context() as patch:
-            patch.setattr(dueling_mod, "artifact_release_policy", _never)
+            # The target contract goes away before the season's boundary.
+            _active(patch, 15)
+            patch.setattr(dueling_mod, "open_rollout", _no_rollout)
             await _tick(session_maker, _ROUND * _EPOCHS + 2)
         [voided] = await _seasons(session_maker)
         assert voided.status == "void"
@@ -501,6 +502,29 @@ class TestDuelingSeasons:
         [again] = await _seasons(session_maker)
         assert (again.season_index, again.status) == (11, "committed")
         assert again.id != first.id and again.commitment != first.commitment
+
+    async def test_seasons_run_while_source_is_never_released(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """``disclosure = never`` used to block every season, and with it
+        every bench v16+ lease (2026-12-23)."""
+        _install(app, session_maker)
+        await _open_lane(client, epochs_per_round=_EPOCHS, dueling_enabled=True)
+        _active(monkeypatch, 16)
+        async with session_maker() as session, session.begin():
+            await set_release_policy_history(session, (datetime.now(UTC), "never", 48))
+        async with session_maker() as session:
+            target = await dueling_mod.dueling_target(
+                session, (await load_settings(session)).settings
+            )
+        assert (target.bench_version, target.blocked) == (16, None)
+        await _tick(session_maker, _ROUND * _EPOCHS + 1)
+        [season] = await _seasons(session_maker)
+        assert (season.season_index, season.status) == (11, "committed")
 
     async def test_scorer_fault_releases_a_slice_lease(
         self,

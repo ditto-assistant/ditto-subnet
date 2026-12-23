@@ -136,8 +136,6 @@ from ditto.db.queries.confirmation_scores import (
     append_confirmation_scores,
 )
 from ditto.db.queries.king_reign import (
-    KingEmissionProof,
-    record_emission_confirmed,
     record_first_crowned,
     record_weight_confirmed,
 )
@@ -159,6 +157,10 @@ from ditto.metrics import (
     VALIDATOR_TRANSCRIPT_UPLOADS,
 )
 from ditto.tests.legacy_era import retired_era_writes_allowed
+from ditto.tests.source_release_fixtures import (
+    record_collected_proof,
+    set_release_policy_history,
+)
 
 # Real dev keypairs: sign for real so _verify_signature runs end to end. The k=3
 # quorum needs three distinct permitted validators before an agent finalizes.
@@ -5437,11 +5439,13 @@ class TestAntiCopyGate:
         assert resp.status_code == 200
         assert resp.json()["status"] == AgentStatus.ATH_PENDING_REVIEW
 
+    @pytest.mark.parametrize("later_disclosure", ["public", "never"])
     async def test_copy_of_a_subnet_published_artifact_is_not_held(
         self,
         app: FastAPI,
         client: httpx.AsyncClient,
         session_maker: async_sessionmaker[AsyncSession],
+        later_disclosure: str,
     ) -> None:
         """The white-bolt / red-dragon shape, end to end through the score path.
 
@@ -5465,18 +5469,21 @@ class TestAntiCopyGate:
                 s, agent_id=incumbent, now=confirmed_at - timedelta(hours=1)
             )
             await record_weight_confirmed(s, agent_id=incumbent, now=confirmed_at)
-            await record_emission_confirmed(
-                s,
-                agent_id=incumbent,
-                proof=KingEmissionProof(
-                    confirmed_at=confirmed_at,
-                    block=100,
-                    block_hash="0x" + "ab" * 32,
-                    epoch_index=1,
-                    ledger_digest="cd" * 32,
-                ),
+            for score in await s.scalars(
+                select(Score).where(Score.agent_id == incumbent)
+            ):
+                score.created_at = confirmed_at - timedelta(hours=2)
+            await record_collected_proof(
+                s, agent_id=incumbent, confirmed_at=confirmed_at
             )
-        # Uploaded after the 120-hour window elapsed: the source was public.
+            # Released under 48 hours, then the policy tightened before the
+            # second upload (the 2026-12-23 stopgap). The source stays public.
+            await set_release_policy_history(
+                s,
+                (confirmed_at, "public", 48),
+                (datetime.now(UTC) - timedelta(hours=1), later_disclosure, 8760),
+            )
+        # Uploaded after the 48-hour window elapsed: the source was public.
         derived = await _seed_agent(
             session_maker,
             status=AgentStatus.EVALUATING,
@@ -5511,7 +5518,7 @@ class TestAntiCopyGate:
             assert entry.payload["kind"] == "public_release"
             assert entry.payload["signal"] == "exact_byte"
             assert entry.payload["source_agent_id"] == str(incumbent)
-            assert entry.payload["disclosure"] == "public"
+            assert entry.payload["disclosure"] == later_disclosure
 
 
 class TestPublicMirror:

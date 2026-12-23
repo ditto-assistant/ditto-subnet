@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.source_disclosure import SourceDisclosure
 from ditto.api_server.endpoints.public import _public_artifact_release
-from ditto.db.models import Agent, AgentStatus, Score
+from ditto.db.models import (
+    Agent,
+    AgentStatus,
+    Score,
+)
 from ditto.db.queries.artifact_release import (
     available_public_source_agent_ids,
     list_first_score_quorums,
@@ -26,6 +32,10 @@ from ditto.db.queries.king_reign import (
     record_first_crowned,
     record_weight_confirmed,
 )
+from ditto.tests.source_release_fixtures import (
+    record_collected_proof,
+    set_release_policy_history,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -37,6 +47,18 @@ _NEVER = ArtifactReleasePolicy(disclosure=SourceDisclosure.NEVER, embargo_hours=
 _UPLOADED = datetime(2026, 8, 4, 6, 21, 53, tzinfo=UTC)
 
 
+@pytest_asyncio.fixture(autouse=True)
+async def _no_seeded_policy(session: AsyncSession) -> None:
+    await set_release_policy_history(session)
+
+
+async def _released_at(session: AsyncSession, agent_id: UUID) -> datetime | None:
+    releases = await list_public_source_releases(
+        session, agent_ids=[agent_id], quorum=_QUORUM
+    )
+    return releases.get(agent_id)
+
+
 async def _submission(
     session: AsyncSession,
     *,
@@ -45,6 +67,7 @@ async def _submission(
     status: AgentStatus = AgentStatus.SCORED,
     crowned_at: datetime | None = None,
     emission_confirmed_at: datetime | None = None,
+    emission_recorded_at: datetime | None = None,
     weight_confirmed_at: datetime | None = None,
 ) -> UUID:
     agent_id = uuid4()
@@ -87,10 +110,11 @@ async def _submission(
             session, agent_id=agent_id, now=weight_confirmed_at
         )
     if emission_confirmed_at is not None:
-        await record_emission_confirmed(
+        await record_collected_proof(
             session,
             agent_id=agent_id,
-            proof=KingEmissionProof(emission_confirmed_at, 100, "0xabc", 1, "digest"),
+            confirmed_at=emission_confirmed_at,
+            recorded_at=emission_recorded_at,
         )
     await session.flush()
     return agent_id
@@ -106,15 +130,14 @@ async def test_below_quorum_king_is_not_published(session: AsyncSession) -> None
     )
 
     assert (
-        await list_public_source_releases(
-            session, agent_ids=[agent_id], quorum=_QUORUM, policy=_PUBLIC_120H
-        )
+        await list_public_source_releases(session, agent_ids=[agent_id], quorum=_QUORUM)
         == {}
     )
 
 
 async def test_banned_king_is_still_published(session: AsyncSession) -> None:
     """A ban does not withhold a king's source, so it still counts as public."""
+    await set_release_policy_history(session, (_UPLOADED, "public", 120))
     confirmed = datetime(2026, 8, 4, 11, 46, 31, tzinfo=UTC)
     agent_id = await _submission(
         session,
@@ -125,7 +148,7 @@ async def test_banned_king_is_still_published(session: AsyncSession) -> None:
     )
 
     assert await list_public_source_releases(
-        session, agent_ids=[agent_id], quorum=_QUORUM, policy=_PUBLIC_120H
+        session, agent_ids=[agent_id], quorum=_QUORUM
     ) == {agent_id: confirmed + timedelta(hours=120)}
 
 
@@ -140,6 +163,7 @@ async def test_agrees_with_the_public_route_projection(
     holding miners for public ones -- so pin them to each other rather than to a
     hand-written expectation.
     """
+    await set_release_policy_history(session, (_UPLOADED, "public", 120))
     confirmed = datetime(2026, 8, 4, 11, 46, 31, tzinfo=UTC)
     agent_id = await _submission(
         session,
@@ -148,7 +172,7 @@ async def test_agrees_with_the_public_route_projection(
         emission_confirmed_at=confirmed,
     )
     releases = await list_public_source_releases(
-        session, agent_ids=[agent_id], quorum=_QUORUM, policy=_PUBLIC_120H
+        session, agent_ids=[agent_id], quorum=_QUORUM
     )
     available_at = releases[agent_id]
 
@@ -198,9 +222,7 @@ async def test_legacy_weights_do_not_release_or_enter_available_index(
         weight_confirmed_at=confirmed,
     )
     assert (
-        await list_public_source_releases(
-            session, agent_ids=[agent_id], quorum=_QUORUM, policy=_PUBLIC_120H
-        )
+        await list_public_source_releases(session, agent_ids=[agent_id], quorum=_QUORUM)
         == {}
     )
     assert agent_id not in await available_public_source_agent_ids(
@@ -256,7 +278,6 @@ async def test_actual_publication_survives_policy_pause_and_agent_suspension(
         session,
         agent_ids=[agent_id],
         quorum=_QUORUM,
-        policy=policy,
     ) == {agent_id: first_fetch}
     # Historical publication must never reopen today's download index.
     assert agent_id not in await available_public_source_agent_ids(
@@ -265,6 +286,150 @@ async def test_actual_publication_survives_policy_pause_and_agent_suspension(
         policy=policy,
         now=first_fetch + timedelta(days=100),
     )
+
+
+_PUBLIC = "public"
+_WITHHELD = "never"
+_CONFIRMED = _UPLOADED + timedelta(hours=2)
+_OPENED = _CONFIRMED + timedelta(hours=48)
+
+
+class TestReleaseHistory:
+    """A release that opened under one revision stays a fact under the next."""
+
+    async def _king(self, session: AsyncSession, **kwargs: Any) -> UUID:
+        kwargs.setdefault("emission_confirmed_at", _CONFIRMED)
+        return await _submission(session, name="king", crowned_at=_UPLOADED, **kwargs)
+
+    @pytest.mark.parametrize("later", [(_PUBLIC, 8760), (_WITHHELD, 48)])
+    async def test_later_tightening_does_not_undo_a_release(
+        self, session: AsyncSession, later: tuple[str, int]
+    ) -> None:
+        """The 2026-12-23 incident: a year-long embargo, set as a stopgap,
+        made every king released under 48 hours look unreleased."""
+        agent_id = await self._king(session)
+        await set_release_policy_history(
+            session,
+            (_UPLOADED, _PUBLIC, 48),
+            (_OPENED + timedelta(hours=1), *later),
+        )
+        assert await _released_at(session, agent_id) == _OPENED
+
+    @pytest.mark.parametrize("later", [(_PUBLIC, 8760), (_WITHHELD, 48)])
+    async def test_clock_still_running_at_the_change_never_opened(
+        self, session: AsyncSession, later: tuple[str, int]
+    ) -> None:
+        agent_id = await self._king(session)
+        await set_release_policy_history(
+            session, (_UPLOADED, _PUBLIC, 48), (_OPENED, *later)
+        )
+        released = await _released_at(session, agent_id)
+        assert released == (
+            _CONFIRMED + timedelta(hours=8760) if later[0] == _PUBLIC else None
+        )
+
+    async def test_shortened_embargo_opens_no_earlier_than_its_revision(
+        self, session: AsyncSession
+    ) -> None:
+        shortened = _CONFIRMED + timedelta(hours=100)
+        agent_id = await self._king(session)
+        await set_release_policy_history(
+            session, (_UPLOADED, _PUBLIC, 8760), (shortened, _PUBLIC, 24)
+        )
+        assert await _released_at(session, agent_id) == shortened
+
+    async def test_release_waits_for_public_policy_to_resume(
+        self, session: AsyncSession
+    ) -> None:
+        resumed = _OPENED + timedelta(days=9)
+        agent_id = await self._king(session)
+        await set_release_policy_history(
+            session, (_UPLOADED, _WITHHELD, 48), (resumed, _PUBLIC, 48)
+        )
+        assert await _released_at(session, agent_id) == resumed
+
+    async def test_built_in_default_counts_before_the_first_revision(
+        self, session: AsyncSession
+    ) -> None:
+        agent_id = await self._king(session)
+        await set_release_policy_history(
+            session, (_OPENED + timedelta(hours=1), _WITHHELD, 48)
+        )
+        assert await _released_at(session, agent_id) == _OPENED
+
+    async def test_late_proof_does_not_backdate_a_release(
+        self, session: AsyncSession
+    ) -> None:
+        """The collector can attribute a payout days after it. The route
+        served nothing until then, so nothing was public."""
+        recorded = _OPENED + timedelta(days=5)
+        agent_id = await self._king(session, emission_recorded_at=recorded)
+        await set_release_policy_history(session, (_UPLOADED, _PUBLIC, 48))
+        assert await _released_at(session, agent_id) == recorded
+        # Withheld before the proof arrived: never public at all.
+        await set_release_policy_history(
+            session,
+            (_UPLOADED, _PUBLIC, 48),
+            (recorded - timedelta(hours=1), _WITHHELD, 48),
+        )
+        assert await _released_at(session, agent_id) is None
+
+    async def test_out_of_order_proof_keeps_the_release_it_started(
+        self, session: AsyncSession
+    ) -> None:
+        """An earlier payout attributed later moves the anchor, not history."""
+        agent_id = await self._king(session)
+        await record_collected_proof(
+            session,
+            agent_id=agent_id,
+            confirmed_at=_CONFIRMED - timedelta(hours=1),
+            recorded_at=_OPENED + timedelta(days=3),
+        )
+        await set_release_policy_history(
+            session,
+            (_UPLOADED, _PUBLIC, 48),
+            (_OPENED + timedelta(hours=1), _WITHHELD, 48),
+        )
+        assert await _released_at(session, agent_id) == _OPENED
+
+    async def test_anchor_without_a_recorded_proof_is_not_a_release(
+        self, session: AsyncSession
+    ) -> None:
+        agent_id = await self._king(session, emission_confirmed_at=None)
+        await record_emission_confirmed(
+            session,
+            agent_id=agent_id,
+            proof=KingEmissionProof(_CONFIRMED, 100, "0xabc", 1, "digest"),
+        )
+        assert await _released_at(session, agent_id) is None
+
+    async def test_every_copy_check_sees_the_earlier_release(
+        self, session: AsyncSession
+    ) -> None:
+        from ditto.db.queries.copy_hold_reference import (
+            derive_reference_public_release,
+        )
+        from ditto.db.queries.unreleased_copy import released_agent_ids
+
+        agent_id = await self._king(session)
+        stopgap = _OPENED + timedelta(days=1)
+        await set_release_policy_history(
+            session, (_UPLOADED, _PUBLIC, 48), (stopgap, _PUBLIC, 8760)
+        )
+        fork_uploaded = stopgap + timedelta(hours=1)
+        assert await released_agent_ids(session, at=fork_uploaded) == [agent_id]
+        assert await released_agent_ids(session, at=_OPENED) == []
+        reference = await derive_reference_public_release(
+            session, reference_agent_id=agent_id, held_uploaded_at=fork_uploaded
+        )
+        assert reference.public_before_upload is True
+        assert reference.published_at == _OPENED
+        early = await derive_reference_public_release(
+            session,
+            reference_agent_id=agent_id,
+            held_uploaded_at=_OPENED - timedelta(minutes=1),
+        )
+        assert early.public_before_upload is False
 
 
 class TestPipelinePaused:

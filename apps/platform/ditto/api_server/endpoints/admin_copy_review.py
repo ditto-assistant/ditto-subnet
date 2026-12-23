@@ -164,7 +164,7 @@ async def get_agent_source_release_evidence(
         .limit(1)
     )
     eligibility = await list_eligible_source_releases(
-        session, agent_ids=[agent_id], quorum=SCORING_QUORUM, policy=policy
+        session, agent_ids=[agent_id], quorum=SCORING_QUORUM
     )
     count, earliest = (
         await session.execute(
