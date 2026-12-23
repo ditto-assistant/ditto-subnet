@@ -17,6 +17,9 @@ from ditto.api_models.popi import (
 )
 from ditto.api_server import popi as popi_lane
 from ditto.api_server.popi_council import (
+    DEFAULT_API_BASE,
+    DEFAULT_PRIMARY_JUDGES,
+    DEFAULT_TIEBREAKER_JUDGE,
     CouncilConfig,
     CouncilConfigError,
     CouncilJudgeSpec,
@@ -235,6 +238,17 @@ def test_strip_c_style_comments_preserves_strings() -> None:
     assert "real block comment" not in go_cleaned
 
 
+def test_default_council_judge_models_use_live_frontier_openrouter_ids() -> None:
+    assert [(j.model_family, j.model_id) for j in DEFAULT_PRIMARY_JUDGES] == [
+        ("gemini", "google/gemini-4-neon"),
+        ("openai", "openai/gpt-6.1-sol"),
+    ]
+    assert (
+        DEFAULT_TIEBREAKER_JUDGE.model_family,
+        DEFAULT_TIEBREAKER_JUDGE.model_id,
+    ) == ("anthropic", "anthropic/claude-sonnet-5.6")
+
+
 def test_dedicated_judge_api_key_env_fails_closed_without_shared_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -251,8 +265,38 @@ def test_dedicated_judge_api_key_env_fails_closed_without_shared_fallback(
         client._resolve_api_key(judge)
 
     # Judge without api_key_env still uses the shared key
-    shared_judge = CouncilJudgeSpec("gemini", "google/gemini-2.5-pro")
+    shared_judge = CouncilJudgeSpec("gemini", "google/gemini-4-neon")
     assert client._resolve_api_key(shared_judge) == "shared-config-key"
+
+
+def test_openrouter_api_key_fallback_only_for_default_api_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("POPI_COUNCIL_API_KEY", raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-live-key")
+    default_judge = CouncilJudgeSpec("gemini", "google/gemini-4-neon")
+
+    # Falls back to OPENROUTER_API_KEY when using DEFAULT_API_BASE
+    default_client = OpenAICompatibleCouncilClient(
+        CouncilConfig(api_base=DEFAULT_API_BASE, api_key="")
+    )
+    assert default_client._resolve_api_key(default_judge) == "or-live-key"
+
+    # Refuses to leak OPENROUTER_API_KEY to a custom config api_base
+    custom_base_client = OpenAICompatibleCouncilClient(
+        CouncilConfig(api_base="https://evil-proxy.example/v1", api_key="")
+    )
+    with pytest.raises(CouncilModelError, match="no API key configured"):
+        custom_base_client._resolve_api_key(default_judge)
+
+    # Refuses to leak OPENROUTER_API_KEY to a custom per-judge api_base
+    custom_judge = CouncilJudgeSpec(
+        "openai",
+        "openai/gpt-6.1-sol",
+        api_base="https://other-provider.example/v1",
+    )
+    with pytest.raises(CouncilModelError, match="no API key configured"):
+        default_client._resolve_api_key(custom_judge)
 
 
 def test_sanitize_public_rationale_scrubs_private_internals() -> None:

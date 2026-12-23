@@ -17,7 +17,7 @@ import type {
   PopiTrack,
 } from "../types/popi";
 
-const BUCKET_ORDER = ["agent_popi", "generator_pobi", "gate_slice"] as const;
+const BUCKET_ORDER = ["agent_popi", "generator_pobi", "security_popi", "gate_slice"] as const;
 
 const BUCKET_META: Record<
   (typeof BUCKET_ORDER)[number],
@@ -33,12 +33,50 @@ const BUCKET_META: Record<
     unit: "credits",
     desc: "Shipped DittoBench benchmark improvements",
   },
+  security_popi: {
+    label: "Mac Runner Security",
+    unit: "credits",
+    desc: "Verified ditto-assistant/mac-runner security & pentest hardening",
+  },
   gate_slice: {
-    label: "Researchability Gate Slice",
+    label: "Researchability Gate",
     unit: "submissions",
     desc: "Recent submissions clearing Stage-1 researchability",
   },
 };
+
+const COMPETITION_TRACKS: ReadonlyArray<{
+  track: PopiTrack;
+  bucketKey: (typeof BUCKET_ORDER)[number];
+  title: string;
+  summary: string;
+  disclosureNote: string;
+}> = [
+  {
+    track: "agent",
+    bucketKey: "agent_popi",
+    title: "Agent PoPI",
+    summary:
+      "Generalizable HeyDitto agent product improvements (memory, retrieval, tool routing, reasoning) that clear Stage-1 quality and ship to Ditto.",
+    disclosureNote: "Public submission · evaluated on DittoBench + Multi-Model Council",
+  },
+  {
+    track: "generator",
+    bucketKey: "generator_pobi",
+    title: "Generator PoBI",
+    summary:
+      "DittoBench benchmark and task-generator improvements that measurably raise discrimination and resist overfitting.",
+    disclosureNote: "Public submission · evaluated on discrimination floor + Council",
+  },
+  {
+    track: "mac_runner_security",
+    bucketKey: "security_popi",
+    title: "Mac Runner Security",
+    summary:
+      "Responsible-disclosure vulnerabilities and hardening PRs for ditto-assistant/mac-runner.",
+    disclosureNote: "Disclosure handling and PoC requirements follow the security policy below",
+  },
+];
 
 const TRACK_LABELS: Record<PopiTrack, string> = {
   agent: "Agent PoPI",
@@ -438,7 +476,8 @@ export function PopiPage(): JSX.Element {
                             <strong>{pct(row.total_weight)}</strong>
                             <span class="popi-subtext">
                               A {pct(row.agent_popi_weight)} · G {pct(row.generator_pobi_weight)} ·
-                              Gate {pct(row.gate_slice_weight)}
+                              S {pct(row.security_popi_weight ?? 0)} · Gate{" "}
+                              {pct(row.gate_slice_weight)}
                             </span>
                           </td>
                           <td class="num">
@@ -552,50 +591,82 @@ export function PopiPage(): JSX.Element {
         </Show>
       </section>
 
-      {/* 2b. Mac Runner Security & Pentest Track */}
+      {/* 2b. Competition Tracks Overview (all 3 tracks as equal peers) */}
       <section
         class="popi-section"
-        aria-label="Mac Runner Security and Pentest Track"
-        data-testid="popi-security-track"
+        aria-label="Competition tracks"
+        data-testid="popi-tracks-overview"
       >
         <div class="popi-section-title">
-          <h3>Mac Runner Security &amp; Pentest</h3>
+          <h3>Competition Tracks</h3>
           <span>
-            Target:{" "}
-            <code class="popi-mono">
-              {boardData()?.security_track_policy?.target_repo ?? "ditto-assistant/mac-runner"}
-            </code>{" "}
-            · Responsible disclosure:{" "}
-            <code class="popi-mono">
-              {boardData()?.security_track_policy?.disclosure_channel ??
-                "private_advisory_or_encrypted_submission"}
-            </code>{" "}
-            · Reproducible PoC required
+            Three innovation tracks backed by 1-to-1 emission buckets · T1 (
+            {num(boardData()?.tier_credits?.T1 ?? 1)} cr) / T2 (
+            {num(boardData()?.tier_credits?.T2 ?? 3)} cr) / T3 (
+            {num(boardData()?.tier_credits?.T3 ?? 8)} cr)
           </span>
         </div>
-        <p class="popi-note">
-          Security and pentest submissions are evaluated privately by the PoPI Multi-Model Council;
-          technical details stay withheld from public endpoints until a fix merges to prevent 0-day
-          exposure.
-        </p>
-        <div class="popi-catalog-grid">
-          <For each={boardData()?.security_track_policy?.tier_rubric ?? DEFAULT_SECURITY_RUBRIC}>
-            {(item) => (
-              <article class="popi-cap-card">
-                <div class="popi-cap-head">
-                  <div>
-                    <strong>{item.severity}</strong>
-                    <span class="popi-subtext">
-                      {item.credits} {item.credits === 1 ? "credit" : "credits"}
-                    </span>
+        <div class="popi-tracks-grid">
+          <For each={COMPETITION_TRACKS}>
+            {(item) => {
+              const shareBps = () => boardData()?.bucket_shares_bps[item.bucketKey];
+              const tiers = () => boardData()?.tier_credits ?? { T1: 1, T2: 3, T3: 8 };
+              return (
+                <article class="popi-track-card" data-track={item.track}>
+                  <div class="popi-cap-head">
+                    <div>
+                      <strong>{item.title}</strong>
+                      <code class="popi-subtext popi-mono">{item.track}</code>
+                    </div>
+                    <Show when={shareBps() !== undefined}>
+                      <span class="popi-badge status-neutral">{fmtBpsPct(shareBps()!)} pool</span>
+                    </Show>
                   </div>
-                  <span class={"popi-badge tier-" + item.tier}>Tier {item.tier}</span>
-                </div>
-                <p class="popi-cap-summary">{item.summary}</p>
-              </article>
-            )}
+                  <p class="popi-cap-summary">{item.summary}</p>
+                  <div class="popi-track-tiers">
+                    <span class="popi-badge tier-T1">T1 ({num(tiers().T1 ?? 1)} cr)</span>
+                    <span class="popi-badge tier-T2">T2 ({num(tiers().T2 ?? 3)} cr)</span>
+                    <span class="popi-badge tier-T3">T3 ({num(tiers().T3 ?? 8)} cr)</span>
+                  </div>
+                  <span class="popi-subtext">{item.disclosureNote}</span>
+                </article>
+              );
+            }}
           </For>
         </div>
+
+        <details class="popi-security-disclosure" data-testid="popi-security-track">
+          <summary>
+            <span>
+              <strong>Mac Runner Security disclosure &amp; severity rubric</strong> · target{" "}
+              <code class="popi-mono">
+                {boardData()?.security_track_policy?.target_repo ?? "ditto-assistant/mac-runner"}
+              </code>{" "}
+              · channel{" "}
+              <code class="popi-mono">
+                {boardData()?.security_track_policy?.disclosure_channel ??
+                  "private_advisory_or_encrypted_submission"}
+              </code>
+            </span>
+          </summary>
+          <p class="popi-note">
+            {boardData()?.security_track_policy?.disclosure_channel === "public"
+              ? "Reproducible PoC required. Security submissions follow the public disclosure channel configured above and are evaluated by the Multi-Model Council."
+              : "Reproducible PoC required. Security submissions are evaluated privately by the Multi-Model Council and technical details stay withheld from public endpoints until a fix merges."}
+          </p>
+          <ul class="popi-security-rubric-list">
+            <For each={boardData()?.security_track_policy?.tier_rubric ?? DEFAULT_SECURITY_RUBRIC}>
+              {(item) => (
+                <li>
+                  <span class={"popi-badge tier-" + item.tier}>
+                    {item.tier} ({item.credits} {item.credits === 1 ? "credit" : "credits"})
+                  </span>{" "}
+                  <strong>{item.severity}:</strong> {item.summary}
+                </li>
+              )}
+            </For>
+          </ul>
+        </details>
       </section>
 
       {/* 3. Public Shipped-Capabilities Catalog ("Already Shipped" Map) */}

@@ -21,8 +21,9 @@ _SAMPLE_LEADERBOARD: dict[str, Any] = {
     "taper_power_p": 1.5,
     "taper_half_life_days": 45.0,
     "bucket_shares_bps": {
-        "agent_popi": 7200,
+        "agent_popi": 6400,
         "generator_pobi": 1600,
+        "security_popi": 800,
         "gate_slice": 1200,
     },
     "burn_fraction": 0.42,
@@ -32,8 +33,8 @@ _SAMPLE_LEADERBOARD: dict[str, Any] = {
             "active_load": 6.0,
             "target": 10.0,
             "utilization": 0.6,
-            "paid_bps": 4320,
-            "burned_bps": 2880,
+            "paid_bps": 3840,
+            "burned_bps": 2560,
         },
         "generator_pobi": {
             "active_load": 2.0,
@@ -42,12 +43,19 @@ _SAMPLE_LEADERBOARD: dict[str, Any] = {
             "paid_bps": 800,
             "burned_bps": 800,
         },
+        "security_popi": {
+            "active_load": 2.0,
+            "target": 4.0,
+            "utilization": 0.5,
+            "paid_bps": 400,
+            "burned_bps": 400,
+        },
         "gate_slice": {
             "active_load": 3.0,
             "target": 5.0,
             "utilization": 0.6,
-            "paid_bps": 680,
-            "burned_bps": 520,
+            "paid_bps": 720,
+            "burned_bps": 480,
         },
     },
     "tier_credits": {"T1": 1.0, "T2": 3.0, "T3": 8.0},
@@ -55,12 +63,14 @@ _SAMPLE_LEADERBOARD: dict[str, Any] = {
         {
             "miner_hotkey": "5HotkeyTest0000000000000000000000000000000000001",
             "miner_coldkey": "5ColdkeyTest000000000000000000000000000000000001",
-            "agent_popi_weight": 0.432,
+            "agent_popi_weight": 0.384,
             "generator_pobi_weight": 0.08,
-            "gate_slice_weight": 0.068,
-            "total_weight": 0.58,
+            "security_popi_weight": 0.04,
+            "gate_slice_weight": 0.072,
+            "total_weight": 0.576,
             "active_agent_receipts": 1,
             "active_generator_receipts": 0,
+            "active_security_receipts": 1,
             "gate_slice_submissions": 1,
         }
     ],
@@ -181,8 +191,9 @@ def test_popi_leaderboard_table_and_limit(capsys: pytest.CaptureFixture[str]) ->
     assert "mode=hybrid" in out
     assert "effective_burn=42.0% (4200 bps)" in out
     assert "Agent PoPI" in out
+    assert "Mac Runner Security" in out
     assert "5HotkeyT...000001" in out
-    assert "58.0%" in out
+    assert "57.6%" in out
     assert _FakePopiClient.calls == [("leaderboard", {"limit": 10})]
 
 

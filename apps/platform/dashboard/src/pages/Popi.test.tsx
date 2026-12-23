@@ -25,8 +25,9 @@ const SAMPLE_BOARD: PopiPublicLeaderboardResponse = {
   taper_power_p: 1.5,
   taper_half_life_days: 45,
   bucket_shares_bps: {
-    agent_popi: 7200,
+    agent_popi: 6400,
     generator_pobi: 1600,
+    security_popi: 800,
     gate_slice: 1200,
   },
   burn_fraction: 0.42,
@@ -36,8 +37,8 @@ const SAMPLE_BOARD: PopiPublicLeaderboardResponse = {
       active_load: 6.0,
       target: 10.0,
       utilization: 0.6,
-      paid_bps: 4320,
-      burned_bps: 2880,
+      paid_bps: 3840,
+      burned_bps: 2560,
     },
     generator_pobi: {
       active_load: 2.0,
@@ -46,12 +47,19 @@ const SAMPLE_BOARD: PopiPublicLeaderboardResponse = {
       paid_bps: 800,
       burned_bps: 800,
     },
+    security_popi: {
+      active_load: 2.0,
+      target: 4.0,
+      utilization: 0.5,
+      paid_bps: 400,
+      burned_bps: 400,
+    },
     gate_slice: {
       active_load: 3.0,
       target: 5.0,
       utilization: 0.6,
-      paid_bps: 680,
-      burned_bps: 520,
+      paid_bps: 720,
+      burned_bps: 480,
     },
   },
   tier_credits: { T1: 1, T2: 3, T3: 8 },
@@ -59,12 +67,14 @@ const SAMPLE_BOARD: PopiPublicLeaderboardResponse = {
     {
       miner_hotkey: "5HotkeyTest0000000000000000000000000000000000001",
       miner_coldkey: "5ColdkeyTest000000000000000000000000000000000001",
-      agent_popi_weight: 0.432,
+      agent_popi_weight: 0.384,
       generator_pobi_weight: 0.08,
-      gate_slice_weight: 0.068,
-      total_weight: 0.58,
+      security_popi_weight: 0.04,
+      gate_slice_weight: 0.072,
+      total_weight: 0.576,
       active_agent_receipts: 1,
       active_generator_receipts: 0,
+      active_security_receipts: 0,
       gate_slice_submissions: 1,
     },
   ],
@@ -192,7 +202,7 @@ function mockStandardEndpoints(boardOverrides: Partial<PopiPublicLeaderboardResp
 }
 
 describe("PopiPage", () => {
-  it("renders dynamic burn, 3-bucket utilization bars, and expandable shipped receipts", async () => {
+  it("renders dynamic burn, 4-bucket utilization bars, balanced 3-track overview, and expandable shipped receipts", async () => {
     mockStandardEndpoints();
     render(() => <PopiPage />);
 
@@ -207,8 +217,20 @@ describe("PopiPage", () => {
       "50",
     );
     expect(
-      screen.getByRole("progressbar", { name: "Researchability Gate Slice utilization" }),
+      screen.getByRole("progressbar", { name: "Mac Runner Security utilization" }),
+    ).toHaveAttribute("aria-valuenow", "50");
+    expect(
+      screen.getByRole("progressbar", { name: "Researchability Gate utilization" }),
     ).toHaveAttribute("aria-valuenow", "60");
+
+    // 3-column Competition Tracks overview presents all three tracks as equal peers
+    const tracksOverview = screen.getByTestId("popi-tracks-overview");
+    expect(tracksOverview).toHaveTextContent("Agent PoPI");
+    expect(tracksOverview).toHaveTextContent("64% pool");
+    expect(tracksOverview).toHaveTextContent("Generator PoBI");
+    expect(tracksOverview).toHaveTextContent("16% pool");
+    expect(tracksOverview).toHaveTextContent("Mac Runner Security");
+    expect(tracksOverview).toHaveTextContent("8% pool");
 
     // Expand miner receipts
     const toggle = screen.getByRole("button", { name: "Receipts (1)" });
@@ -491,7 +513,7 @@ describe("PopiPage", () => {
 
     render(() => <PopiPage />);
     const secSection = await screen.findByTestId("popi-security-track");
-    expect(secSection).toHaveTextContent("Mac Runner Security & Pentest");
+    expect(secSection).toHaveTextContent("Mac Runner Security disclosure");
     expect(secSection).toHaveTextContent("ditto-assistant/mac-runner");
     expect(secSection).toHaveTextContent("private_advisory_or_encrypted_submission");
     expect(secSection).toHaveTextContent("8 credits");
@@ -499,5 +521,23 @@ describe("PopiPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Mac Runner Security" }));
     expect(screen.getByText("pf Isolation Hardening")).toBeInTheDocument();
     expect(screen.queryByText("Episodic Memory Reranker")).not.toBeInTheDocument();
+  });
+
+  it("reflects configured tier credits and public security disclosure policy in the track overview", async () => {
+    mockStandardEndpoints({
+      tier_credits: { T1: 2, T2: 5, T3: 10 },
+      security_track_policy: {
+        ...SAMPLE_BOARD.security_track_policy!,
+        disclosure_channel: "public",
+      },
+    });
+    render(() => <PopiPage />);
+
+    const tracksOverview = await screen.findByTestId("popi-tracks-overview");
+    expect(tracksOverview).toHaveTextContent("T1 (2 cr) / T2 (5 cr) / T3 (10 cr)");
+    expect(tracksOverview).not.toHaveTextContent("T1 (1 cr) / T2 (3 cr) / T3 (8 cr)");
+    expect(tracksOverview).not.toHaveTextContent("private disclosure until merged");
+    expect(tracksOverview).not.toHaveTextContent("withheld until patched");
+    expect(tracksOverview).toHaveTextContent("public disclosure channel configured above");
   });
 });

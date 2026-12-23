@@ -17,11 +17,13 @@ import {
 const baseSettings = {
   mode: 'off',
   hybrid_popi_share_bps: 5000,
-  agent_popi_share_bps: 7200,
+  agent_popi_share_bps: 6400,
   generator_pobi_share_bps: 1600,
+  security_popi_share_bps: 800,
   gate_slice_share_bps: 1200,
   agent_target_active_credits: 10,
   generator_target_active_credits: 4,
+  security_target_active_credits: 4,
   gate_target_active_submissions: 5,
   min_burn_bps: 0,
   taper_curve: 'power_law',
@@ -70,12 +72,18 @@ describe('popi.service', () => {
             pending_tiebreaker_count: 1,
             pending_human_review_count: 0,
             accepted_unminted_count: 1,
-            effective_bucket_shares: { agent_popi: 0.216, generator_pobi: 0.04, gate_slice: 0.096 },
-            burn_fraction: 0.648,
-            effective_burn_bps: 6480,
+            effective_bucket_shares: {
+              agent_popi: 0.192,
+              generator_pobi: 0.04,
+              security_popi: 0.02,
+              gate_slice: 0.096,
+            },
+            burn_fraction: 0.652,
+            effective_burn_bps: 6520,
             bucket_utilization: {
-              agent_popi: { active_load: 3, target: 10, utilization: 0.3, paid_bps: 2160, burned_bps: 5040 },
+              agent_popi: { active_load: 3, target: 10, utilization: 0.3, paid_bps: 1920, burned_bps: 4480 },
               generator_pobi: { active_load: 1, target: 4, utilization: 0.25, paid_bps: 400, burned_bps: 1200 },
+              security_popi: { active_load: 1, target: 4, utilization: 0.25, paid_bps: 200, burned_bps: 600 },
               gate_slice: { active_load: 4, target: 5, utilization: 0.8, paid_bps: 960, burned_bps: 240 },
             },
             top_miners: [],
@@ -106,9 +114,10 @@ describe('popi.service', () => {
     const status = await fetchPopiStatus()
     expect(status.settings_view.settings.mode).toBe('shadow')
     expect(status.active_agent_receipts).toBe(2)
-    expect(status.burn_fraction).toBeCloseTo(0.648)
-    expect(status.effective_burn_bps).toBe(6480)
+    expect(status.burn_fraction).toBeCloseTo(0.652)
+    expect(status.effective_burn_bps).toBe(6520)
     expect(status.bucket_utilization.agent_popi?.utilization).toBeCloseTo(0.3)
+    expect(status.bucket_utilization.security_popi?.utilization).toBeCloseTo(0.25)
     expect(status.council_loop?.running).toBe(true)
     expect(status.council_loop?.api_key_configured).toBe(true)
 
@@ -179,6 +188,9 @@ describe('popi.service', () => {
           mode: 'shadow',
           disable_continual_retests: true,
           agent_target_active_credits: 12,
+          security_popi_share_bps: 1000,
+          security_target_active_credits: 5,
+          agent_popi_share_bps: 6200,
           min_burn_bps: 500,
         },
         reason: 'Phase 1 cost cut + shadow mode',
@@ -189,7 +201,9 @@ describe('popi.service', () => {
     expect(updated.version).toBe(1)
     const putBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))
     expect(putBody.actor).toBe('peyton@heyditto.ai')
-    expect(putBody.settings.agent_popi_share_bps).toBe(7200)
+    expect(putBody.settings.agent_popi_share_bps).toBe(6200)
+    expect(putBody.settings.security_popi_share_bps).toBe(1000)
+    expect(putBody.settings.security_target_active_credits).toBe(5)
     expect(putBody.settings.agent_target_active_credits).toBe(12)
     expect(putBody.settings.min_burn_bps).toBe(500)
     expect(putBody.settings.disable_continual_retests).toBe(true)

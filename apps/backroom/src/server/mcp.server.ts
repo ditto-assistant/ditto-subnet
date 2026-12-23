@@ -4059,7 +4059,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Get PoPI migration status',
       description:
-        'Read SN118 Proof of Product Improvement (PoPI/PoBI) status: migration mode (off|shadow|hybrid|enforce), cost-cut toggles (disable_continual_retests, disable_dueling_seasons, disable_top5_confirmations, single_pass_generator_gate), active receipt counts, gate slice submissions, pending tiebreaker/human review queues, effective 3-bucket shares, top miners, and shadow-vs-live weight diff. Requires backroom:read.',
+        'Read SN118 Proof of Product Improvement (PoPI/PoBI) status: migration mode (off|shadow|hybrid|enforce), cost-cut toggles (disable_continual_retests, disable_dueling_seasons, disable_top5_confirmations, single_pass_generator_gate), active receipt counts across agent/generator/mac_runner_security, gate slice submissions, pending tiebreaker/human review queues, effective 4-bucket shares (agent_popi, generator_pobi, security_popi, gate_slice), top miners, council_loop health, and shadow-vs-live weight diff. Requires backroom:read.',
       inputSchema: popiStatusInputSchema,
       annotations: toolAnnotations('read'),
     },
@@ -4078,7 +4078,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'List PoPI / PoBI receipts',
       description:
-        'List PoPI/PoBI receipts newest first, filtered by track (agent|generator), minerColdkey, and includeRevoked. Returns tier credit, live time-based taper, effective credit, blog_post_url, and opaque private_merge_attestation_sha. Requires backroom:read.',
+        'List PoPI/PoBI/security receipts newest first, filtered by track (agent|generator|mac_runner_security), minerColdkey, and includeRevoked. Returns tier credit, live time-based taper, effective credit, blog_post_url, and opaque private_merge_attestation_sha. Requires backroom:read.',
       inputSchema: listPopiReceiptsInputSchema,
       annotations: toolAnnotations('read'),
     },
@@ -4116,7 +4116,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Set PoPI policy settings',
       description:
-        'Mutate SN118 PoPI policy with CAS (expectedVersion from get_popi_status), partial settings patch (mode off|shadow|hybrid|enforce, taper curve/tau/p/half_life, 3-bucket bps summing to 10000, per-bucket capacity targets agent_target_active_credits/generator_target_active_credits/gate_target_active_submissions, min_burn_bps, Phase-1 cost-cut toggles), reason (>=8 chars), and exact confirmation "APPLY POPI <MODE>". Audited under signed-in operator actor. Requires backroom:write.',
+        'Mutate SN118 PoPI policy with CAS (expectedVersion from get_popi_status), partial settings patch (mode off|shadow|hybrid|enforce, taper curve/tau/p/half_life, 4-bucket bps agent_popi_share_bps/generator_pobi_share_bps/security_popi_share_bps/gate_slice_share_bps summing to 10000, per-bucket capacity targets agent_target_active_credits/generator_target_active_credits/security_target_active_credits/gate_target_active_submissions, min_burn_bps, Phase-1 cost-cut toggles), reason (>=8 chars), and exact confirmation "APPLY POPI <MODE>". Audited under signed-in operator actor. Requires backroom:write.',
       inputSchema: setPopiSettingsInputSchema,
       annotations: toolAnnotations('write', true),
     },

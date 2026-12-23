@@ -2,7 +2,7 @@
 
 Read-only public observability commands backed by ``/api/v1/public/popi/*``:
 
-* ``leaderboard [--limit N] [--json]``: dynamic burn summary, 3-bucket
+* ``leaderboard [--limit N] [--json]``: dynamic burn summary, 4-bucket
   utilization, and ranked time-tapered miner weights.
 * ``capabilities [--track agent|generator|mac_runner_security] [--json]``:
   Public Shipped-Capabilities Catalog ("Already Shipped" map) and Mac Runner
@@ -32,6 +32,7 @@ from ditto.miner_cli.network import resolve_network
 _BUCKET_ORDER: tuple[tuple[str, str], ...] = (
     ("agent_popi", "Agent PoPI"),
     ("generator_pobi", "Generator PoBI"),
+    ("security_popi", "Mac Runner Security"),
     ("gate_slice", "Researchability Gate"),
 )
 
@@ -257,13 +258,14 @@ def _run_leaderboard(args: argparse.Namespace) -> int:
                 _fmt_pct(entry.get("total_weight")),
                 _fmt_pct(entry.get("agent_popi_weight")),
                 _fmt_pct(entry.get("generator_pobi_weight")),
+                _fmt_pct(entry.get("security_popi_weight")),
                 _fmt_pct(entry.get("gate_slice_weight")),
                 receipts,
             ]
         )
     print(
         format_table(
-            ["RANK", "HOTKEY", "SHARE", "AGENT", "GEN", "GATE", "RECEIPTS"],
+            ["RANK", "HOTKEY", "SHARE", "AGENT", "GEN", "SEC", "GATE", "RECEIPTS"],
             rows,
         )
     )

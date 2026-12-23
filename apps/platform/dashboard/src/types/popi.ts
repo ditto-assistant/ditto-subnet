@@ -49,6 +49,7 @@ export interface PopiMinerWeightRow {
   miner_coldkey: string | null;
   agent_popi_weight: number;
   generator_pobi_weight: number;
+  security_popi_weight?: number;
   gate_slice_weight: number;
   total_weight: number;
   active_agent_receipts: number;

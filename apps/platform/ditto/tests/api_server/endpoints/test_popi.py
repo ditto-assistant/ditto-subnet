@@ -160,14 +160,16 @@ def test_sybil_resistance_linear_additive_sum() -> None:
     assert w_single["hk_other"] == pytest.approx(w_sybil["hk_other"])
 
 
-def test_three_bucket_allocation_and_gate_window() -> None:
+def test_four_bucket_allocation_and_gate_window() -> None:
     now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
     settings = PopiSettingsValues(
-        agent_popi_share_bps=7200,
+        agent_popi_share_bps=6400,
         generator_pobi_share_bps=1600,
+        security_popi_share_bps=800,
         gate_slice_share_bps=1200,
         agent_target_active_credits=3.0,
         generator_target_active_credits=1.0,
+        security_target_active_credits=3.0,
         gate_target_active_submissions=1,
         gate_window_days=14,
     )
@@ -176,6 +178,14 @@ def test_three_bucket_allocation_and_gate_window() -> None:
     )
     gen_r = _make_receipt(
         hotkey="hk_gen", coldkey="ck_g", track="generator", tier="T1", shipped_at=now
+    )
+    sec_r = _make_receipt(
+        hotkey="hk_sec",
+        coldkey="ck_sec",
+        track="mac_runner_security",
+        tier="T2",
+        shipped_at=now,
+        slug="sec-hardening",
     )
     revoked_r = _make_receipt(
         hotkey="hk_revoked",
@@ -249,14 +259,21 @@ def test_three_bucket_allocation_and_gate_window() -> None:
     )
 
     comp = popi_lane.compute_popi_weights(
-        receipts=[agent_r, gen_r, revoked_r],
+        receipts=[agent_r, gen_r, sec_r, revoked_r],
         gate_evaluations=[gate_ok, gate_old, gate_overfit],
         settings=settings,
         as_of=now,
     )
-    assert comp.weights["hk_agent"] == pytest.approx(0.72)
+    assert comp.weights["hk_agent"] == pytest.approx(0.64)
     assert comp.weights["hk_gen"] == pytest.approx(0.16)
+    assert comp.weights["hk_sec"] == pytest.approx(0.08)
     assert comp.weights["hk_small"] == pytest.approx(0.12)
+    rows_by_hk = {r.miner_hotkey: r for r in comp.rows}
+    assert rows_by_hk["hk_sec"].security_popi_weight == pytest.approx(0.08)
+    assert rows_by_hk["hk_sec"].agent_popi_weight == pytest.approx(0.0)
+    assert rows_by_hk["hk_sec"].active_security_receipts == 1
+    assert rows_by_hk["hk_agent"].security_popi_weight == pytest.approx(0.0)
+    assert comp.effective_bucket_shares["security_popi"] == pytest.approx(0.08)
     assert comp.burn_fraction == pytest.approx(0.0)
     assert comp.effective_burn_bps == 0
     assert "hk_revoked" not in comp.weights
@@ -267,7 +284,8 @@ def test_three_bucket_allocation_and_gate_window() -> None:
 def test_dynamic_innovation_scaled_burn_math() -> None:
     """Under-utilized innovation capacity burns automatically instead of overpaying."""
     now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
-    settings = PopiSettingsValues()  # targets: agent=10.0, gen=4.0, gate=5, min_burn=0
+    # defaults: agent=6400/10.0, gen=1600/4.0, sec=800/4.0, gate=1200/5, min_burn=0
+    settings = PopiSettingsValues()
 
     # 1. Zero receipts & zero gate passes -> 100% burn
     empty = popi_lane.compute_popi_weights(
@@ -277,8 +295,9 @@ def test_dynamic_innovation_scaled_burn_math() -> None:
     assert empty.burn_fraction == pytest.approx(1.0)
     assert empty.effective_burn_bps == 10_000
     assert empty.bucket_utilization["agent_popi"].utilization == 0.0
-    assert empty.bucket_utilization["agent_popi"].burned_bps == 7200
+    assert empty.bucket_utilization["agent_popi"].burned_bps == 6400
     assert empty.bucket_utilization["generator_pobi"].burned_bps == 1600
+    assert empty.bucket_utilization["security_popi"].burned_bps == 800
     assert empty.bucket_utilization["gate_slice"].burned_bps == 1200
 
     # 2. Single fresh T1 agent receipt (1.0/10.0 = 10% util) -> 90% of Agent burns
@@ -291,13 +310,13 @@ def test_dynamic_innovation_scaled_burn_math() -> None:
     assert low.bucket_utilization["agent_popi"].active_load == pytest.approx(1.0)
     assert low.bucket_utilization["agent_popi"].target == pytest.approx(10.0)
     assert low.bucket_utilization["agent_popi"].utilization == pytest.approx(0.1)
-    assert low.bucket_utilization["agent_popi"].paid_bps == 720
-    assert low.bucket_utilization["agent_popi"].burned_bps == 6480
-    assert low.weights["hk_t1"] == pytest.approx(0.072)
-    assert low.burn_fraction == pytest.approx(0.928)
-    assert low.effective_burn_bps == 9280
+    assert low.bucket_utilization["agent_popi"].paid_bps == 640
+    assert low.bucket_utilization["agent_popi"].burned_bps == 5760
+    assert low.weights["hk_t1"] == pytest.approx(0.064)
+    assert low.burn_fraction == pytest.approx(0.936)
+    assert low.effective_burn_bps == 9360
 
-    # 3. Full utilization across all buckets -> 0% under-utilization burn
+    # 3. Full utilization across all 4 buckets -> 0% under-utilization burn
     full_receipts = [
         _make_receipt(
             hotkey="hk_a1",
@@ -322,6 +341,14 @@ def test_dynamic_innovation_scaled_burn_math() -> None:
             tier="T3",
             shipped_at=now,
             slug="g1",
+        ),  # 8 >= 4
+        _make_receipt(
+            hotkey="hk_sec1",
+            coldkey="ck_sec1",
+            track="mac_runner_security",
+            tier="T3",
+            shipped_at=now,
+            slug="sec1",
         ),  # 8 >= 4
     ]
     full_gates = [
@@ -358,6 +385,7 @@ def test_dynamic_innovation_scaled_burn_math() -> None:
     assert sum(full.weights.values()) == pytest.approx(1.0)
     assert full.bucket_utilization["agent_popi"].utilization == pytest.approx(1.0)
     assert full.bucket_utilization["generator_pobi"].utilization == pytest.approx(1.0)
+    assert full.bucket_utilization["security_popi"].utilization == pytest.approx(1.0)
     assert full.bucket_utilization["gate_slice"].utilization == pytest.approx(1.0)
 
     # 4. Full utilization with min_burn_bps = 2000 -> exactly 20% baseline burn
@@ -371,8 +399,10 @@ def test_dynamic_innovation_scaled_burn_math() -> None:
     assert floored.burn_fraction == pytest.approx(0.2)
     assert floored.effective_burn_bps == 2000
     assert sum(floored.weights.values()) == pytest.approx(0.8)
-    assert floored.bucket_utilization["agent_popi"].paid_bps == 5760
-    assert floored.bucket_utilization["agent_popi"].burned_bps == 1440
+    assert floored.bucket_utilization["agent_popi"].paid_bps == 5120
+    assert floored.bucket_utilization["agent_popi"].burned_bps == 1280
+    assert floored.bucket_utilization["security_popi"].paid_bps == 640
+    assert floored.bucket_utilization["security_popi"].burned_bps == 160
 
 
 def test_council_consensus_rules() -> None:
@@ -567,28 +597,43 @@ async def test_popi_end_to_end_lifecycle(
         receipt_id = mint.json()["receipt_id"]
         assert mint.json()["tier_credit"] == 3.0
 
-        # 7. Verify public endpoints expose catalog, leaderboard, and rejections
+        # 7. Verify public endpoints expose catalog (16 baseline + 1 minted),
+        #    leaderboard, and rejections
         pub_caps = await client.get("/api/v1/public/popi/capabilities")
         assert pub_caps.status_code == 200
-        assert pub_caps.json()["count"] == 1
-        assert pub_caps.json()["items"][0]["slug"] == "temporal-graph-recall"
+        assert pub_caps.json()["count"] == 17
+        slugs = {item["slug"] for item in pub_caps.json()["items"]}
+        assert "temporal-graph-recall" in slugs
+        assert "hybrid-memory-retrieval" in slugs
+        assert "recurring-schedules-returns-and-exact-math" in slugs
+        assert "dittobench-v20-self-rebuilding-generator" in slugs
+        assert "mac-runner-tier2-vz-isolation" in slugs
 
         pub_lb = await client.get("/api/v1/public/popi/leaderboard")
         assert pub_lb.status_code == 200
         lb_data = pub_lb.json()
         assert lb_data["mode"] == "shadow"
         assert lb_data["total_active_receipts"] == 1
+        assert lb_data["bucket_shares_bps"] == {
+            "agent_popi": 6400,
+            "generator_pobi": 1600,
+            "security_popi": 800,
+            "gate_slice": 1200,
+        }
         hotkeys = {e["miner_hotkey"]: e["total_weight"] for e in lb_data["entries"]}
-        # Default capacity targets: agent=10.0 (T2=3.0 -> 30% util -> 0.72*0.3=0.216),
-        # generator=4.0 (0 -> 0%), gate=5 (1 -> 20% util -> 0.12*0.2=0.024).
-        # Unutilized capacity (76%) accrues to burn_fraction.
-        assert hotkeys["hk_winner"] == pytest.approx(0.216, rel=1e-3)
+        # Default capacity targets: agent=10.0 (T2=3.0 -> 30% util -> 0.64*0.3=0.192),
+        # generator=4.0 (0 -> 0%), security=4.0 (0 -> 0%),
+        # gate=5 (1 -> 20% util -> 0.12*0.2=0.024).
+        # Unutilized capacity (78.4%) accrues to burn_fraction.
+        assert hotkeys["hk_winner"] == pytest.approx(0.192, rel=1e-3)
         assert hotkeys["hk_m1"] == pytest.approx(0.024, rel=1e-3)
-        assert lb_data["burn_fraction"] == pytest.approx(0.76, rel=1e-3)
-        assert lb_data["effective_burn_bps"] == 7600
+        assert lb_data["burn_fraction"] == pytest.approx(0.784, rel=1e-3)
+        assert lb_data["effective_burn_bps"] == 7840
         agent_util = lb_data["bucket_utilization"]["agent_popi"]["utilization"]
+        sec_util = lb_data["bucket_utilization"]["security_popi"]["utilization"]
         gate_util = lb_data["bucket_utilization"]["gate_slice"]["utilization"]
         assert agent_util == pytest.approx(0.3, rel=1e-3)
+        assert sec_util == pytest.approx(0.0, rel=1e-3)
         assert gate_util == pytest.approx(0.2, rel=1e-3)
 
         pub_ev = await client.get("/api/v1/public/popi/evaluations/sub-already-shipped")
@@ -603,10 +648,11 @@ async def test_popi_end_to_end_lifecycle(
             assert env is not None
             assert env.mode == "shadow"
             assert env.disable_continual_retests is True
-            assert env.weights["hk_winner"] == pytest.approx(0.216, rel=1e-3)
-            assert env.burn_fraction == pytest.approx(0.76, rel=1e-3)
-            assert env.effective_burn_bps == 7600
+            assert env.weights["hk_winner"] == pytest.approx(0.192, rel=1e-3)
+            assert env.burn_fraction == pytest.approx(0.784, rel=1e-3)
+            assert env.effective_burn_bps == 7840
             assert "agent_popi" in env.bucket_utilization
+            assert "security_popi" in env.bucket_utilization
 
         # 8b. Update dynamic burn capacity targets & min_burn_bps via CAS PUT
         upd_burn = await client.put(
@@ -618,6 +664,7 @@ async def test_popi_end_to_end_lifecycle(
                     "mode": "shadow",
                     "agent_target_active_credits": 3.0,
                     "generator_target_active_credits": 2.0,
+                    "security_target_active_credits": 2.0,
                     "gate_target_active_submissions": 1,
                     "min_burn_bps": 1000,
                 },
@@ -633,9 +680,9 @@ async def test_popi_end_to_end_lifecycle(
         st2 = await client.get("/api/v1/admin/popi/status", headers=ADMIN_HEADERS)
         assert st2.status_code == 200
         st2_body = st2.json()
-        # agent (7200*1.0*0.9=6480) + gate (1200*1.0*0.9=1080) = 7560 paid -> 2440 burn
-        assert st2_body["effective_burn_bps"] == 2440
-        assert st2_body["burn_fraction"] == pytest.approx(0.244, rel=1e-3)
+        # agent (6400*1.0*0.9=5760) + gate (1200*1.0*0.9=1080) = 6840 paid -> 3160 burn
+        assert st2_body["effective_burn_bps"] == 3160
+        assert st2_body["burn_fraction"] == pytest.approx(0.316, rel=1e-3)
 
         # 9. Revoke receipt zeroes its weight
         rev = await client.post(
@@ -834,21 +881,52 @@ async def test_popi_mac_runner_security_track_tiers_and_private_disclosure_guard
         assert m_body["target_repo"] == "ditto-assistant/mac-runner"
 
     # Capabilities catalog filters cleanly by track=mac_runner_security
+    # (1 baseline seeded + 3 newly minted)
     sec_caps = await client.get(
         "/api/v1/public/popi/capabilities",
         params={"track": "mac_runner_security"},
     )
     assert sec_caps.status_code == 200
-    assert sec_caps.json()["count"] == 3
+    assert sec_caps.json()["count"] == 4
 
-    # Leaderboard weights reflect 1:3:8 credit ratio for T1/T2/T3 security receipts
+    # Leaderboard weights route strictly into security_popi (never agent_popi)
+    # and reflect 1:3:8 credit ratio for T1/T2/T3 security receipts.
     lb = await client.get("/api/v1/public/popi/leaderboard")
     assert lb.status_code == 200
-    entries = {e["miner_hotkey"]: e for e in lb.json()["entries"]}
+    lb_body = lb.json()
+    assert lb_body["bucket_utilization"]["agent_popi"]["active_load"] == pytest.approx(
+        0.0
+    )
+    assert lb_body["bucket_utilization"]["security_popi"][
+        "active_load"
+    ] == pytest.approx(12.0, rel=1e-3)
+    assert lb_body["bucket_utilization"]["security_popi"][
+        "utilization"
+    ] == pytest.approx(1.0)
+    entries = {e["miner_hotkey"]: e for e in lb_body["entries"]}
     assert entries["hk_T3"]["active_security_receipts"] == 1
+    assert entries["hk_T3"]["agent_popi_weight"] == pytest.approx(0.0)
+    assert entries["hk_T3"]["security_popi_weight"] == pytest.approx(
+        entries["hk_T3"]["total_weight"]
+    )
     assert entries["hk_T3"]["total_weight"] == pytest.approx(
         entries["hk_T1"]["total_weight"] * 8.0, rel=1e-3
     )
     assert entries["hk_T2"]["total_weight"] == pytest.approx(
         entries["hk_T1"]["total_weight"] * 3.0, rel=1e-3
     )
+
+
+@pytest.mark.asyncio
+async def test_baseline_capabilities_seeded_by_migration(
+    popi_client: AsyncClient,
+) -> None:
+    resp = await popi_client.get("/api/v1/public/popi/capabilities")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["count"] == 16
+    by_track: dict[str, int] = {}
+    for item in body["items"]:
+        by_track[item["track"]] = by_track.get(item["track"], 0) + 1
+        assert item["created_by"] == "seed:popi-baseline"
+    assert by_track == {"agent": 14, "generator": 1, "mac_runner_security": 1}
