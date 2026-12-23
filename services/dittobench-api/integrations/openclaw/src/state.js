@@ -36,8 +36,8 @@ export class OpenClawState {
     return path.join(this.userRoot(userId), "agent");
   }
 
-  sessionFile(userId, caseId) {
-    return path.join(this.userRoot(userId), "eval", `${digest(caseId)}.jsonl`);
+  sessionDir(userId) {
+    return path.join(this.userRoot(userId), "eval", "agents", this.agentId(userId), "sessions");
   }
 
   memoryFile(userId, pairId) {
@@ -66,7 +66,7 @@ export class OpenClawState {
   async ensureUser(userId) {
     await fs.mkdir(path.join(this.workspace(userId), "memory"), { recursive: true });
     await fs.mkdir(this.agentDir(userId), { recursive: true });
-    await fs.mkdir(path.dirname(this.sessionFile(userId, "bootstrap")), { recursive: true });
+    await fs.mkdir(this.sessionDir(userId), { recursive: true });
   }
 
   async seed(request) {
