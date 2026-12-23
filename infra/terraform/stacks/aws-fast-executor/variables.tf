@@ -448,12 +448,19 @@ variable "docpointer_v2_sha256" {
     condition = (
       length(setsubtract(["config.json", "tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt"], keys(var.docpointer_v2_sha256))) == 0 &&
       (
-        contains(keys(var.docpointer_v2_sha256), "model.safetensors") ||
-        (contains(keys(var.docpointer_v2_sha256), "model.safetensors.index.json") && anytrue([for k in keys(var.docpointer_v2_sha256) : endswith(k, ".safetensors")]))
+        (
+          contains(keys(var.docpointer_v2_sha256), "model.safetensors") &&
+          !contains(keys(var.docpointer_v2_sha256), "model.safetensors.index.json")
+        ) ||
+        (
+          !contains(keys(var.docpointer_v2_sha256), "model.safetensors") &&
+          contains(keys(var.docpointer_v2_sha256), "model.safetensors.index.json") &&
+          anytrue([for k in keys(var.docpointer_v2_sha256) : endswith(k, ".safetensors")])
+        )
       ) &&
       alltrue([for v in values(var.docpointer_v2_sha256) : can(regex("^[0-9a-f]{64}$", v))])
     )
-    error_message = "docpointer_v2_sha256 must pin config.json, model.safetensors (or model.safetensors.index.json plus weight shards) and the four tokenizer files to lowercase hex SHA-256."
+    error_message = "docpointer_v2_sha256 must pin config.json, either model.safetensors or model.safetensors.index.json plus weight shards (not both), and the four tokenizer files to lowercase hex SHA-256."
   }
 }
 

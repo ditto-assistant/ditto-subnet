@@ -381,6 +381,22 @@ run "rejects_docpointer_v2_without_weights_pinned" {
   expect_failures = [var.docpointer_v2_sha256]
 }
 
+run "rejects_docpointer_v2_mixing_single_and_sharded_weights" {
+  command = plan
+  variables {
+    docpointer_v2_sha256 = {
+      "config.json"                    = "71cefc44ad3bb309147caf795e2e12eb5b27724e740a7376322b34d6d0f056a5"
+      "merges.txt"                     = "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
+      "model.safetensors"              = "66b909f43432e23177f3762ccd9a3878d0108c6bb3b0a4a1b5d91984ab4a1a48"
+      "model.safetensors.index.json"   = "dc1f9b1f04f580c196828b455251ec7f8f5d6521a90c9efeb03377ebc9945cee"
+      "tokenizer.json"                 = "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a"
+      "tokenizer_config.json"          = "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0"
+      "vocab.json"                     = "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+    }
+  }
+  expect_failures = [var.docpointer_v2_sha256]
+}
+
 # The doc pointer's names must not shadow the tools head's: Caddy would route
 # every tools-head request to the doc pointer.
 run "rejects_a_doc_pointer_name_that_shadows_the_tools_head" {
