@@ -1904,6 +1904,50 @@ only as decoys, the fonts `Swanky and Moo Moo`, `Black And White Picture`,
 `Stick No Bills` and `Playwrite NO`. The audit bank is `v15-1`
 (`grade.AuditBankV15`).
 
+## Generator PoBI Semantic Versioning (`20.1.0`)
+
+Generator PoBI (Proof of Benchmark Improvement) releases of
+`dittobench-datagen` track a dedicated `MAJOR.MINOR.PATCH` semantic version in
+`protocol.GeneratorSemVer` (re-exported as `challenge.GeneratorSemVer`,
+validated by `TestGeneratorSemVer` against `^\d+\.\d+\.\d+$`), orthogonal to
+the immutable integer `bench_version` wire contracts (`v2..v20`) and
+`protocol.CurrentBenchVersion`:
+
+| Bump | Example | PoBI Tier | Scope & Leaderboard Impact |
+| --- | --- | --- | --- |
+| `PATCH` (`x.y.z`) | `20.0.1` | `T1` | Bug, verifier, or realism fixes within the current benchmark. Zero leaderboard reset; immutable `v2..vN` known vectors stay byte-identical. |
+| `MINOR` (`x.y.0`) | `20.1.0` | `T2` | Reusable new failure-mode or simulator family ported from a council-accepted miner submission; additive within the active integer `bench_version`, zero leaderboard reset, immutable `v2..vN` known vectors stay byte-identical. |
+| `MAJOR` (`x.0.0`) | `21.0.0` | `T3` | Structural benchmark paradigm shift introducing a new immutable integer `bench_version` contract. |
+
+### `20.1.0` — `challenge/temporalpack` (Terry v8 / `waymark` port)
+
+`20.1.0` is the first Generator PoBI `MINOR` (`T2`) release. It ports the
+unanimously council-accepted Terry v8 (`waymark`, verdict `ACCEPT T2`)
+challenge-pack generator into the zero-external-dependency Go package
+`challenge/temporalpack` without modifying any `v2..v20` known vector, grading
+policy, or `protocol.CurrentBenchVersion`:
+
+- **Constraint-aware dated timeline packer** (`Builder`, `Pin`, `PinLink`,
+  `Run`, `packDated`): schedules waves one session per calendar day with
+  per-theme day isolation for consecutive-day and same-day pins, tight/loose
+  multi-message episode runs, logical fact handle remapping to final evidence
+  pair IDs, post-scheduling exact-date / weekday / as-of placeholder
+  resolution, and timestamp-consistent time-word rewriting.
+- **Multi-hop reasoning families** (`LotPair`, `Borrow`, `OwnerPair`,
+  `VanRun`, plus lineage families `SwapRelay`, `Reroute`, and `Trail`):
+  hundred-boundary-straddling contiguous code runs, ordinal arrival indexing,
+  spoken-number endpoints, name-free temporal bridging, state-mutating swaps,
+  and multi-message van-run episode/return reconciliation (including
+  lexical-disjoint paraphrased event-kind and head-noun return notes).
+- **Structured haystack & competitor synthesis** (`lookalikes`,
+  `crossDistract`, `Step.Variants`): same-theme look-alike records,
+  off-by-one neighbors, range neighbors, stale traded answers, and cross-case
+  distractors paired with orthogonal per-case difficulty variants.
+- **Contract-compatible entrypoint** (`temporalpack.Generate` and
+  `temporalpack.GenerateStep`): deterministic pure function of
+  `challenge.GenerateRequest`, emitting `challenge.Validate`-compliant packs
+  through `challenge.GradingBenchVersionV20`.
+
 ## Auditing an old score
 
 Pin two things: the `bench_version` published with the score, and the **module
