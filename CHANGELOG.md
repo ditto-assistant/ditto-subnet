@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.564.0 (2026-12-23)
+
+### Features
+
+- **popi**: Add evaluation retry MCP tools and generator_semver tracking
+  ([#3914](https://github.com/ditto-assistant/ditto-subnet/pull/3914),
+  [`eac36ee`](https://github.com/ditto-assistant/ditto-subnet/commit/eac36eeb0772c3c6f37c48c29feced26795c4379))
+
+
 ## v0.563.3 (2026-12-23)
 
 ### Bug Fixes
