@@ -2131,7 +2131,8 @@ async def list_eligible_ledger(
     the right call for every consumer except the scoring gate, which is the
     only reader that compares them. The public leaderboard, validator ledger
     read, and ticket-eligibility paths were paying that serialization cost on
-    every poll for data they never used.
+    every poll for data they never used. ``normalized_source_hash`` is one short
+    string, so every row carries it whatever this flag says.
 
     ``details_keys=(...)`` is the middle setting between the two: the row still
     carries a ``details`` dict, but Postgres builds it from only those keys, so
@@ -2938,7 +2939,6 @@ async def list_eligible_ledger(
             Agent.structural_fingerprint.label("structural_fingerprint"),
             Agent.prompt_fingerprint.label("prompt_fingerprint"),
             Agent.code_embedding.label("code_embedding"),
-            Agent.normalized_source_hash.label("normalized_source_hash"),
             Agent.code_embed_model.label("code_embed_model"),
         )
     else:
@@ -2947,7 +2947,6 @@ async def list_eligible_ledger(
             null().label("structural_fingerprint"),
             null().label("prompt_fingerprint"),
             null().label("code_embedding"),
-            null().label("normalized_source_hash"),
             null().label("code_embed_model"),
         )
     family_agent = Agent.__table__.alias("family_agent")
@@ -3042,6 +3041,7 @@ async def list_eligible_ledger(
             EvaluationPayment.miner_coldkey,
             Agent.sha256,
             Agent.size_bytes,
+            Agent.normalized_source_hash.label("normalized_source_hash"),
             *sketch_columns,
             Agent.created_at.label("first_seen"),
             winners.c.status,

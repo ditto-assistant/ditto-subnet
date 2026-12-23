@@ -11,6 +11,7 @@ from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.agent_status import AgentStatus
+from ditto.api_server.efficiency import _finalized_ranked_rows
 from ditto.db.errors import IntegrityError as DbIntegrityError
 from ditto.db.models import (
     Agent,
@@ -468,6 +469,36 @@ class TestThresholdGatedAuthority:
 
         self._assert_single_version(ledger, _ROLLOUT_FROM)
         assert len(ledger) == MIN_DESIRED_AUTHORITY_AGENTS - 1
+
+
+class TestLedgerSketchProjection:
+    async def test_source_hash_is_returned_without_the_sketches(
+        self, session: AsyncSession
+    ) -> None:
+        """The efficiency cohort dedupes on the hash and must not load sketches."""
+        await _seed_scored(
+            session,
+            miner=_miner(1),
+            composite=0.8,
+            created_at=datetime(2026, 6, 8, 12, 0, 0, tzinfo=UTC),
+            n=100,
+            normalized_source_hash="a" * 64,
+            prompt_fingerprint={"v": "p1", "k": 256, "card": 1, "m": [1]},
+            code_embedding=[1.0, 0.0],
+            code_embed_model="embedder@1",
+        )
+
+        [bare] = await list_eligible_ledger(session, include_fingerprints=False)
+        [full] = await list_eligible_ledger(session, include_fingerprints=True)
+        [cohort] = await _finalized_ranked_rows(session)
+
+        for row in (bare, cohort):
+            assert row.normalized_source_hash == "a" * 64
+            assert row.prompt_fingerprint is None
+            assert row.code_embedding is None
+        assert full.normalized_source_hash == "a" * 64
+        assert full.prompt_fingerprint is not None
+        assert full.code_embedding == [1.0, 0.0]
 
 
 _DIGEST = "d" * 64
