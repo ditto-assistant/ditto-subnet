@@ -377,6 +377,10 @@ export const recordPopiImpactInputSchema = z
     confirmation: z.string().min(1).max(128),
   })
   .strict()
+  .refine((value) => value.interval_low <= value.interval_high, {
+    message: 'interval_low must not be above interval_high',
+    path: ['interval_low'],
+  })
 
 export const mintPopiReceiptInputSchema = z
   .object({

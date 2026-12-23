@@ -728,7 +728,7 @@ describe('popi.service', () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'secret'
     process.env.DITTO_PLATFORM_API_URL = 'https://platform.test'
     const thresholds = {
-      owner_confirmed: false,
+      owner_confirmed: true,
       min_sample_size: 1000,
       min_confidence_level: 0.95,
       min_gain: 0.02,
@@ -745,6 +745,8 @@ describe('popi.service', () => {
       .spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(Response.json({ outcome: 'gain', mintable: true }, { status: 201 }))
       .mockResolvedValueOnce(Response.json({ items: [], count: 0, limit: 50, offset: 0 }))
+      .mockResolvedValueOnce(Response.json(view))
+      .mockResolvedValueOnce(Response.json(view))
       .mockResolvedValueOnce(Response.json(view))
       .mockResolvedValueOnce(Response.json(view))
 
@@ -771,6 +773,14 @@ describe('popi.service', () => {
     await expect(
       recordPopiImpact({ ...input, outcome: 'gain' }, 'op@heyditto.ai'),
     ).rejects.toThrow()
+    // Inverted bounds stop here instead of failing the database constraint.
+    await expect(
+      recordPopiImpact(
+        { ...input, interval_low: 0.0400001, interval_high: 0.0399999 },
+        'op@heyditto.ai',
+      ),
+    ).rejects.toThrow('interval_low must not be above interval_high')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
 
     await listPopiImpact({ submissionId: 'sub-1', featureSlug: 'graph-recall' })
     expect(String(fetchMock.mock.calls[1]?.[0])).toContain(
@@ -788,6 +798,19 @@ describe('popi.service', () => {
     )
     expect(
       JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body)).settings.impact_thresholds,
+    ).toEqual({ ...thresholds, min_gain: 0.03, owner_confirmed: false })
+
+    await setPopiSettings(
+      {
+        expectedVersion: 3,
+        settings: { impact_thresholds: { min_gain: 0.03, owner_confirmed: true } },
+        reason: 'Owner approved the new gain',
+        confirmation: 'APPLY POPI OFF',
+      },
+      'op@heyditto.ai',
+    )
+    expect(
+      JSON.parse(String(fetchMock.mock.calls[5]?.[1]?.body)).settings.impact_thresholds,
     ).toEqual({ ...thresholds, min_gain: 0.03 })
   })
 })

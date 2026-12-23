@@ -251,7 +251,7 @@ To record the approval, read `settings_view.version` and `settings_view.settings
 }
 ```
 
-If the owner has not approved a later change, set `owner_confirmed` to `false` in the same call.
+A later threshold change that leaves out `owner_confirmed` resets it to `false`. Send `true` only when the owner approved the new numbers.
 
 ### Minting an agent receipt
 

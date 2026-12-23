@@ -424,6 +424,7 @@ async def test_existing_receipt_is_labelled_without_being_rewritten(
 @pytest.mark.parametrize(
     "bad",
     [
+        {"interval_low": 0.0400001, "interval_high": 0.0399999},
         {"interval_low": 0.05},  # interval does not contain the effect
         {"eval_set_commitment": "short"},
         {"code_revision": "main"},

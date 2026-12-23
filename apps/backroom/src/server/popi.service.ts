@@ -125,6 +125,9 @@ export async function setPopiSettings(rawInput: unknown, actor: string) {
       ? {
           impact_thresholds: {
             ...current.settings.impact_thresholds,
+            // An earlier approval covered the earlier numbers, so it never
+            // carries over to a patch that does not state its own approval.
+            owner_confirmed: false,
             ...input.settings.impact_thresholds,
           },
         }

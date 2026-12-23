@@ -751,6 +751,8 @@ class PopiImpactRecordRequest(BaseModel):
             raise ValueError("set exactly one of evaluation_id or receipt_id")
         if self.evaluation_id is not None and self.feature_slug is None:
             raise ValueError("feature_slug is required with evaluation_id")
+        if self.interval_low > self.interval_high:
+            raise ValueError("interval_low must not be above interval_high")
         effect = self.on_value - self.off_value
         if not self.interval_low - 1e-6 <= effect <= self.interval_high + 1e-6:
             raise ValueError(
