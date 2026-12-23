@@ -364,6 +364,24 @@ class GeneratorCompetitionSettings(BaseModel):
     prescreen_columns: Annotated[int, Field(ge=1, le=8)] = 4
     """Never-scored generators per pre-screen batch, one per owner."""
 
+    single_pass_mode: GeneratorMode = "off"
+    """Score each never-scored generator once, on one round-sized panel run,
+    while ``popi_settings.single_pass_generator_gate`` pauses rounds
+    (:mod:`ditto.api_server.generator_single_pass`). ``shadow`` records the
+    scores apart; ``enforce`` also writes them, and those shadow recorded, to
+    ``round_score``, which the PoPI council gates on. It needs
+    ``validator_rounds_enabled`` but not ``mode``, so the waiting generators
+    can be scored while ``mode=off`` pauses uploads. Spends inference. Ships
+    off, and a revision written before this field existed reads as off."""
+    single_pass_columns: Annotated[int, Field(ge=1, le=8)] = 4
+    """Generators per single-pass batch, one per owner. A panel agent runs a
+    whole batch on one lease, so more columns make each run longer and lose
+    more when it fails; the cost per generator is the same."""
+    single_pass_max_attempts: Annotated[int, Field(ge=1, le=10)] = 3
+    """Batches that may fail to measure a generator, through no fault of its
+    own, before it waits for an operator. Raising it returns those generators
+    to the queue."""
+
     unreleased_copy_mode: GeneratorUnreleasedCopyMode = "off"
     """Generator unreleased-copy signal at qualification (SN-520 / SN-479):
     ``off`` skips evaluation (shipped default); ``shadow`` evaluates and
@@ -754,6 +772,8 @@ class GeneratorSubmissionSummary(GeneratorModel):
     public_default: bool = False
     round_score: float | None = None
     round_scored_index: int | None = None
+    """The round that scored it; null with a ``round_score`` means a single
+    pass did."""
     name: str | None = None
     """Public display name: the miner's chosen name, struck when another
     family holds an upheld handle claim on it; ``None`` when unnamed."""

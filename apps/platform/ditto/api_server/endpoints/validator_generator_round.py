@@ -122,6 +122,11 @@ from ditto.api_server.generator_rounds import (
     running_round,
     validate_round_results,
 )
+from ditto.api_server.generator_single_pass import (
+    KIND_PRESCREEN,
+    KIND_SINGLE_PASS,
+    single_pass_active,
+)
 from ditto.api_server.inference_concurrency_settings import resolved_proxy_config
 from ditto.db.models import (
     Agent,
@@ -265,12 +270,17 @@ async def request_generator_round_job(
             raise HTTPException(409, "round job nonce has already been used") from exc
         resolved = await load_settings(session)
         settings = resolved.settings
-        if settings.mode == "off" or not settings.validator_rounds_enabled:
-            return _no_work()
+        # Rounds stop with the competition and with PoPI's single-pass gate;
+        # the single-pass lane has its own switch and runs under both.
         popi_settings, _ = await popi_lane.load_settings(session)
-        if popi_settings.single_pass_generator_gate:
+        rounds_open = (
+            settings.mode != "off"
+            and settings.validator_rounds_enabled
+            and not popi_settings.single_pass_generator_gate
+        )
+        if not rounds_open and not single_pass_active(settings):
             return _no_work()
-        current = await running_round(session)
+        current = await running_round(session) if rounds_open else None
         heartbeat = await session.get(ValidatorHeartbeat, payload.validator_hotkey)
         panel_possible = (
             current is not None
@@ -304,7 +314,7 @@ async def request_generator_round_job(
                 inference_settings=inference_settings,
                 slot_settings=slot_settings,
             )
-    if job is None:
+    if job is None and rounds_open:
         job = await _lease_oracle_job(
             session,
             request=request,
@@ -323,6 +333,7 @@ async def request_generator_round_job(
             inference_config=inference_config,
             inference_settings=inference_settings,
             slot_settings=slot_settings,
+            prescreens_open=rounds_open,
         )
     if job is None:
         return _no_work()
@@ -463,6 +474,7 @@ async def _lease_panel_job(
 async def _lease_prescreen_job(
     session,  # type: ignore[no-untyped-def]
     *,
+    prescreens_open: bool,
     request: Request,
     payload: GeneratorRoundJobRequest,
     now: datetime,
@@ -480,14 +492,20 @@ async def _lease_prescreen_job(
     async with session.begin():
         resolved = await load_settings(session)
         settings = resolved.settings
+        kinds: list[str] = []
         if (
-            settings.mode == "off"
-            or not settings.validator_rounds_enabled
-            or not settings.prescreen_enabled
+            prescreens_open
+            and settings.mode != "off"
+            and settings.validator_rounds_enabled
+            and settings.prescreen_enabled
         ):
+            kinds.append(KIND_PRESCREEN)
+        if single_pass_active(settings):
+            kinds.append(KIND_SINGLE_PASS)
+        if not kinds:
             return None
         heartbeat = await session.get(ValidatorHeartbeat, payload.validator_hotkey)
-        row = await running_prescreen(session, for_update=True)
+        row = await running_prescreen(session, for_update=True, kinds=tuple(kinds))
         if row is None or row.dataset_sha256 is None:
             return None
         capacity = _round_column_capacity(

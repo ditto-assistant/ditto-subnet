@@ -3001,6 +3001,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/generator-competition/single-pass": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Single Pass Status
+         * @description The lane's switches, blockers, queue in scoring order, and batches.
+         */
+        get: operations["admin_single_pass_status_api_v1_admin_generator_competition_single_pass_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/single-pass/{batch_index}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Single Pass Detail
+         * @description One batch: scores, the families each generator emitted, and its runs.
+         */
+        get: operations["admin_single_pass_detail_api_v1_admin_generator_competition_single_pass__batch_index__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/generator-competition/submissions": {
         parameters: {
             query?: never;
@@ -16339,6 +16379,57 @@ export interface components {
             effective: components["schemas"]["EffectiveGeneratorSettings"];
             /** History */
             history: components["schemas"]["GeneratorSettingsRevision"][];
+        };
+        /**
+         * AdminGeneratorSinglePassDetail
+         * @description The evidence behind one batch's scores.
+         */
+        AdminGeneratorSinglePassDetail: {
+            /** Attempts */
+            attempts: components["schemas"]["GeneratorRoundAttemptView"][];
+            batch: components["schemas"]["GeneratorPrescreenView"];
+            /** Columns */
+            columns: components["schemas"]["GeneratorSinglePassColumn"][];
+            /** Panel Cost Usd */
+            panel_cost_usd: number;
+            /** Results */
+            results: components["schemas"]["GeneratorRoundResultView"][];
+            /** Score Params */
+            score_params: {
+                [key: string]: number;
+            };
+            /** Seed */
+            seed: string | null;
+        };
+        /**
+         * AdminGeneratorSinglePassStatus
+         * @description The single-pass scorer: its switches, queue and batches
+         *     (``ditto.api_server.generator_single_pass``).
+         */
+        AdminGeneratorSinglePassStatus: {
+            /** Batches */
+            batches: components["schemas"]["GeneratorPrescreenView"][];
+            /** Blockers */
+            blockers: string[];
+            /** Cases Per Generator */
+            cases_per_generator: number;
+            /** Generators Per Batch */
+            generators_per_batch: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /** Panel Size */
+            panel_size: number;
+            /** Recorded */
+            recorded: number;
+            /** Single Pass Generator Gate */
+            single_pass_generator_gate: boolean;
+            /** Unapplied */
+            unapplied: number;
+            /** Waiting */
+            waiting: components["schemas"]["GeneratorSinglePassWaiting"][];
         };
         /**
          * AdminGeneratorSourceExcerpt
@@ -32207,6 +32298,22 @@ export interface components {
              */
             seeds_per_run: number;
             /**
+             * Single Pass Columns
+             * @default 4
+             */
+            single_pass_columns: number;
+            /**
+             * Single Pass Max Attempts
+             * @default 3
+             */
+            single_pass_max_attempts: number;
+            /**
+             * Single Pass Mode
+             * @default off
+             * @enum {string}
+             */
+            single_pass_mode: "off" | "shadow" | "enforce";
+            /**
              * Skip Unchanged Rounds
              * @default true
              */
@@ -32826,6 +32933,12 @@ export interface components {
              * Format: date-time
              */
             expires_at: string;
+            /**
+             * Kind
+             * @default prescreen
+             * @enum {string}
+             */
+            kind: "prescreen" | "single_pass";
             /**
              * Lease Attempts
              * @default 0
@@ -33519,6 +33632,11 @@ export interface components {
              * @default false
              */
             reference: boolean;
+            /**
+             * Replacement
+             * @default false
+             */
+            replacement: boolean;
         };
         /**
          * GeneratorRoundPoint
@@ -34021,6 +34139,87 @@ export interface components {
              * @default true
              */
             settings_valid: boolean;
+        };
+        /** GeneratorSinglePassColumn */
+        GeneratorSinglePassColumn: {
+            /** Column Id */
+            column_id: string;
+            /** Families */
+            families: components["schemas"]["GeneratorSinglePassFamily"][];
+            /** Frontier Ceiling */
+            frontier_ceiling: number | null;
+            /** Generated */
+            generated: boolean | null;
+            /** Generation Error */
+            generation_error: string | null;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Round Score */
+            round_score: number | null;
+            /** Score */
+            score: number | null;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Status */
+            status: string | null;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+        };
+        /**
+         * GeneratorSinglePassFamily
+         * @description One case family a generator emitted on its pass seed.
+         *
+         *     ``family`` is the generator's own ``question_type`` label. Its presence
+         *     proves the code behind it ran; its wording is the miner's claim.
+         */
+        GeneratorSinglePassFamily: {
+            /** Cases */
+            cases: number;
+            /** Credit */
+            credit: number;
+            /** Discriminating */
+            discriminating: number;
+            /** Duplicate */
+            duplicate: number;
+            /** Family */
+            family: string;
+            /** Insufficient Panel */
+            insufficient_panel: number;
+            /** Trivial */
+            trivial: number;
+            /** Unsolved */
+            unsolved: number;
+        };
+        /**
+         * GeneratorSinglePassWaiting
+         * @description One generator waiting for its single pass, in scoring order.
+         */
+        GeneratorSinglePassWaiting: {
+            /** Attempts */
+            attempts: number;
+            /** Exhausted */
+            exhausted: boolean;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Owner Key */
+            owner_key: string;
+            /** Paid */
+            paid: boolean;
+            /** Retry At */
+            retry_at: string | null;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Submitted At
+             * Format: date-time
+             */
+            submitted_at: string;
         };
         /** GeneratorSourceReleaseView */
         GeneratorSourceReleaseView: {
@@ -67829,6 +68028,73 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GeneratorSettingsRevision"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_single_pass_status_api_v1_admin_generator_competition_single_pass_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorSinglePassStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_single_pass_detail_api_v1_admin_generator_competition_single_pass__batch_index__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                batch_index: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorSinglePassDetail"];
                 };
             };
             /** @description Validation Error */
