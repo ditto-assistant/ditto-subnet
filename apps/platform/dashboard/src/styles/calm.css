@@ -1521,20 +1521,71 @@ tbody tr.champion .rank {
   font: 400 14px/1 var(--sans);
 }
 
-/* Phone top bar: the footer links lost their icons above, so their labels
-   come back here or the links would be invisible. */
+/* Mobile shell: slim sticky top bar by default, expandable navigation sheet
+   when opened, and compact page padding so phone screens show content rather
+   than stacked chrome. */
 @media (max-width: 960px) {
   .sidebar {
+    padding: 8px 16px;
+    gap: 10px;
     background: var(--bg);
+    border-bottom: 1px solid var(--hair);
   }
-  .sidebar .nav-item {
-    padding-inline: 10px;
+  .sidebar .brand {
+    --wordmark-width: 72px;
+    gap: 0;
+    padding: 0;
+  }
+  .sidebar .brand .sub {
+    display: none;
+  }
+  .sidebar:not(.mobile-open) > .epoch-clock,
+  .sidebar:not(.mobile-open) > .nav,
+  .sidebar:not(.mobile-open) > .side-theme,
+  .sidebar:not(.mobile-open) > .side-foot {
+    display: none;
+  }
+  .sidebar.mobile-open {
+    padding: 10px 16px 20px;
+    gap: 12px 10px;
+  }
+  .sidebar.mobile-open .brand {
+    gap: 3px;
+  }
+  .sidebar.mobile-open .brand .sub {
+    display: flex;
+  }
+  .sidebar.mobile-open > .nav {
+    border-top-color: var(--hair);
+    border-bottom-color: var(--hair);
+  }
+  .sidebar.mobile-open .nav-item {
+    padding: 8px 4px;
+    font-size: 14px;
+  }
+  .sidebar.mobile-open > .side-theme {
+    border-top-color: var(--hair);
   }
   #wandb-link .btn-label,
   #github-link .btn-label {
     display: inline;
   }
-  .side-foot {
-    gap: 4px 12px;
+  .sidebar.mobile-open > .side-foot {
+    gap: 4px 14px;
+  }
+  .wrap {
+    padding: 18px 16px 64px;
+  }
+  header.top {
+    gap: 10px 12px;
+    margin-bottom: 18px;
+  }
+  .page-title h1 {
+    font-size: 26px;
+  }
+  .page-title .sub,
+  #page-sub {
+    margin-top: 4px;
+    font-size: 13px;
   }
 }

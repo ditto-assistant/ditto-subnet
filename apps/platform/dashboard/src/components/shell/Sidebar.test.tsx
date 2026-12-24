@@ -120,6 +120,45 @@ describe("Sidebar routes every section (row 28)", () => {
     expect(wandb).toHaveAttribute("aria-label", "Full telemetry (wandb)");
     expect(wandb).toHaveAttribute("rel", "noopener");
   });
+
+  it("toggles the mobile navigation drawer and dismisses on navigate, backdrop click, or Escape", () => {
+    renderSidebar();
+    const sidebar = document.querySelector("aside.sidebar");
+    const toggle = document.querySelector<HTMLButtonElement>(".mobile-menu-toggle");
+    const current = document.querySelector(".mobile-current-page");
+    if (!sidebar || !toggle) throw new Error("missing sidebar or mobile menu toggle");
+
+    expect(current).toHaveTextContent("Overview");
+    expect(sidebar.classList.contains("mobile-open")).toBe(false);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(document.querySelector(".sidebar-backdrop")).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(sidebar.classList.contains("mobile-open")).toBe(true);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const backdrop = document.querySelector(".sidebar-backdrop");
+    expect(backdrop).toBeTruthy();
+
+    // Backdrop click closes the drawer.
+    if (backdrop) fireEvent.click(backdrop);
+    expect(sidebar.classList.contains("mobile-open")).toBe(false);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+    // Escape closes the drawer.
+    fireEvent.click(toggle);
+    expect(sidebar.classList.contains("mobile-open")).toBe(true);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(sidebar.classList.contains("mobile-open")).toBe(false);
+
+    // Selecting a section navigates, updates the compact mobile label, and closes the drawer.
+    fireEvent.click(toggle);
+    const docs = document.querySelector<HTMLAnchorElement>('.nav-item[data-page="docs"]');
+    if (!docs) throw new Error("missing docs nav item");
+    fireEvent.click(docs);
+    expect(currentPage()).toBe("docs");
+    expect(current).toHaveTextContent("Docs");
+    expect(sidebar.classList.contains("mobile-open")).toBe(false);
+  });
 });
 
 describe("Public source repositories (row 29)", () => {
