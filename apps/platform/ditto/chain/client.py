@@ -1755,6 +1755,7 @@ class ChainClient:
                     tuple(vectors),
                     tuple(last_updates),
                     tuple(timestamps),
+                    registered_hotkeys=tuple(sorted(hotkeys.values())),
                 )
         except ChainEmissionReceiptUnavailable:
             raise

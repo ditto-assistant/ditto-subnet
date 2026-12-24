@@ -931,7 +931,7 @@ def classify_vector_against_pins(
         return all(abs(actual[h] - expected[h] / paid) <= tolerance for h in expected)
 
     def matches_with_generators(expected: dict[str, float], fraction: float) -> bool:
-        if fraction <= 0.0 or not set(expected) <= set(actual):
+        if not expected or fraction <= 0.0 or not set(expected) <= set(actual):
             return False
         memory = 1.0 - fraction
         paid = sum(expected.values())

@@ -570,6 +570,7 @@ class ChainMinerEmissionReceipt:
     vectors: tuple[ChainWeightVector, ...]
     validator_last_updates: tuple[tuple[int, int], ...]
     validator_last_update_timestamps: tuple[tuple[int, int], ...]
+    registered_hotkeys: tuple[str, ...] | None = None
 
 
 def _axon_info_to_dict(axon: Any) -> dict[str, Any]:

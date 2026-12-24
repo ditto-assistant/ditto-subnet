@@ -950,6 +950,51 @@ class TestPopiPinExpectedShares:
             == "diverged"
         )
 
+    def test_empty_expected_shares_with_positive_generator_fraction_is_diverged(
+        self,
+    ) -> None:
+        from ditto.api_server.ledger_pin import (
+            classify_vector_against_pins,
+            pin_generator_fraction,
+        )
+
+        # Hybrid PoPI pin that leaves no paid memory pool while track_shares_bps
+        # still advertises a positive generator share.
+        pin = self._pin(
+            [],
+            envelope={
+                "mode": "hybrid",
+                "popi_blend_bps": 10000,
+                "weights": {},
+                "burn_fraction": 1.0,
+            },
+            extra_served={"track_shares_bps": {"memory": 7000, "generator": 3000}},
+        )
+        expected = pin_expected_shares(pin, burn_hotkey=self._BURN)
+        generator = pin_generator_fraction(pin.context["served"])
+        assert expected == {}
+        assert generator == pytest.approx(0.3)
+        assert (
+            classify_vector_against_pins(
+                {self._POPI_1: 65_535, self._BURN: 1000},
+                expected_current=expected,
+                expected_previous=None,
+                burn_hotkey=self._BURN,
+                generator_current=generator,
+            )
+            == "diverged"
+        )
+        assert (
+            classify_vector_against_pins(
+                {self._BURN: 65_535},
+                expected_current=expected,
+                expected_previous=None,
+                burn_hotkey=self._BURN,
+                generator_current=generator,
+            )
+            == "current"
+        )
+
 
 class TestPinCrownHeir:
     """#2991 review guards for public crown-heir resolution."""
