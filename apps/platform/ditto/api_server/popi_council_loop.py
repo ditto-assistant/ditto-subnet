@@ -29,7 +29,9 @@ Safety and operational invariants:
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import json
 import logging
 import os
 import zlib
@@ -40,7 +42,7 @@ from time import monotonic
 from typing import Any, Final, Literal, Protocol
 from uuid import UUID
 
-from sqlalchemy import Text, cast, exists, func, select, text
+from sqlalchemy import Text, cast, exists, func, select, text, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased, defer
 
@@ -49,6 +51,8 @@ from ditto.api_models.popi import (
     PopiCouncilLoopRuntime,
     PopiEvaluationRow,
     PopiMode,
+    PopiPendingCandidate,
+    PopiPendingCandidatePage,
     PopiSettingsValues,
     PopiTrack,
 )
@@ -133,10 +137,35 @@ class _GateCandidate:
     source_sha256: str
     stage1_score: float
     finalized_at: datetime
+    submitted_at: datetime | None = None
+    agent_name: str | None = None
+    agent_version: int | None = None
+    generator_module: str | None = None
+    generator_name: str | None = None
+    is_retry: bool = False
+    prior_superseded_evaluation_ids: tuple[UUID, ...] = ()
 
     @property
     def identity_key(self) -> tuple[str, str, str]:
         return (self.track, self.submission_id, self.source_sha256)
+
+    def to_pending_model(self) -> PopiPendingCandidate:
+        return PopiPendingCandidate(
+            track=self.track,
+            submission_id=self.submission_id,
+            miner_coldkey=self.miner_coldkey,
+            miner_hotkey=self.miner_hotkey,
+            source_sha256=self.source_sha256,
+            stage1_score=self.stage1_score,
+            submitted_at=self.submitted_at,
+            finalized_at=self.finalized_at,
+            agent_name=self.agent_name,
+            agent_version=self.agent_version,
+            generator_module=self.generator_module,
+            generator_name=self.generator_name,
+            is_retry=self.is_retry,
+            prior_superseded_evaluation_ids=list(self.prior_superseded_evaluation_ids),
+        )
 
 
 def _strip_owner_prefix(owner_key: str) -> str:
@@ -347,6 +376,7 @@ class PopiCouncilLoop:
         self._last_finished: datetime | None = None
         self._last_skip_reason: str | None = None
         self._observed_mode: PopiMode | None = None
+        self._observed_council_loop_enabled: bool | None = None
         self._last_counters: dict[str, int] = {}
         self._last_error: str | None = None
         self._backoff: dict[tuple[str, str, str], float] = {}
@@ -363,7 +393,12 @@ class PopiCouncilLoop:
             judges.append(config.tiebreaker_judge)
         return all(resolve_judge_api_key(config, judge) is not None for judge in judges)
 
-    def runtime(self, *, mode: PopiMode | None = None) -> PopiCouncilLoopRuntime:
+    def runtime(
+        self,
+        *,
+        mode: PopiMode | None = None,
+        council_loop_enabled: bool | None = None,
+    ) -> PopiCouncilLoopRuntime:
         """Health snapshot surfaced in ``GET /api/v1/admin/popi/status``."""
         config = self._active_config()
         key_ok = self._api_key_configured(config)
@@ -371,7 +406,21 @@ class PopiCouncilLoop:
         now_mono = monotonic()
         active_backoffs = sum(1 for until in self._backoff.values() if until > now_mono)
         effective_mode = mode if mode is not None else self._observed_mode
-        enabled = key_ok and effective_mode is not None and effective_mode != "off"
+        effective_loop_enabled = (
+            council_loop_enabled
+            if council_loop_enabled is not None
+            else (
+                self._observed_council_loop_enabled
+                if self._observed_council_loop_enabled is not None
+                else True
+            )
+        )
+        enabled = (
+            key_ok
+            and effective_mode is not None
+            and effective_mode != "off"
+            and effective_loop_enabled
+        )
         return PopiCouncilLoopRuntime(
             running=running,
             enabled=enabled,
@@ -456,10 +505,20 @@ class PopiCouncilLoop:
         async with self._session_maker() as session:
             settings, _ = await popi_lane.load_settings(session)
         self._observed_mode = settings.mode
+        self._observed_council_loop_enabled = settings.council_loop_enabled
 
         if settings.mode == "off":
             logger.debug("PoPI council loop skipped: popi_settings.mode == 'off'")
             self._finish(counters, skip_reason="mode_off")
+            return counters
+
+        if not settings.council_loop_enabled:
+            logger.info(
+                "PoPI council loop skipped (mode=%s): "
+                "popi_settings.council_loop_enabled is False",
+                settings.mode,
+            )
+            self._finish(counters, skip_reason="disabled_by_settings")
             return counters
 
         config = self._active_config()
@@ -610,384 +669,13 @@ class PopiCouncilLoop:
         limit: int,
     ) -> list[_GateCandidate]:
         """Find unevaluated Stage-1 gate-passing agents & generators plus retries."""
-        window_start = now - timedelta(days=settings.gate_window_days)
-        retries = await self._select_retry_candidates(session, limit=limit)
-        agents = await self._select_agent_candidates(
-            session, settings=settings, window_start=window_start, limit=limit
+        return await discover_pending_candidates(
+            session,
+            settings=settings,
+            now=now,
+            limit=limit,
+            include_agents=self._storage is not None,
         )
-        generators = await self._select_generator_candidates(
-            session, settings=settings, window_start=window_start, limit=limit
-        )
-        fresh = [*agents, *generators]
-        fresh.sort(key=lambda c: (c.finalized_at, c.track, c.submission_id))
-        fresh_by_key = {c.identity_key: c for c in fresh}
-
-        selected: list[_GateCandidate] = []
-        seen: set[tuple[str, str, str]] = set()
-        # Operator-requested retries go first (using live Stage-1 score when also
-        # inside the rolling window) so stale-window retries are never starved.
-        for cand in retries:
-            if cand.identity_key in seen:
-                continue
-            seen.add(cand.identity_key)
-            selected.append(fresh_by_key.get(cand.identity_key, cand))
-            if len(selected) >= limit:
-                return selected
-        for cand in fresh:
-            if cand.identity_key in seen:
-                continue
-            seen.add(cand.identity_key)
-            selected.append(cand)
-            if len(selected) >= limit:
-                return selected
-        return selected
-
-    async def _select_retry_candidates(
-        self,
-        session: AsyncSession,
-        *,
-        limit: int,
-    ) -> list[_GateCandidate]:
-        """Recover operator-retried evaluations even outside ``gate_window_days``.
-
-        Selects ``(track, submission_id, source_sha256)`` tuples with a
-        superseded Stage-1 gate-passing evaluation and no active replacement,
-        verifying the backing submission is still eligible for council review.
-        """
-        agents = await self._select_retry_agent_candidates(session, limit=limit)
-        generators = await self._select_retry_generator_candidates(session, limit=limit)
-        combined = [*agents, *generators]
-        combined.sort(key=lambda c: (c.finalized_at, c.track, c.submission_id))
-        return combined[:limit]
-
-    async def _select_retry_agent_candidates(
-        self,
-        session: AsyncSession,
-        *,
-        limit: int,
-    ) -> list[_GateCandidate]:
-        if self._storage is None or limit <= 0:
-            return []
-
-        active_ev = aliased(PopiEvaluation)
-        has_active = exists().where(
-            active_ev.track == "agent",
-            active_ev.submission_id == PopiEvaluation.submission_id,
-            active_ev.source_sha256 == PopiEvaluation.source_sha256,
-            active_ev.superseded_at.is_(None),
-        )
-
-        latest_superseded = (
-            select(
-                PopiEvaluation.submission_id.label("submission_id"),
-                PopiEvaluation.source_sha256.label("source_sha256"),
-                PopiEvaluation.stage1_score.label("stage1_score"),
-                PopiEvaluation.superseded_at.label("superseded_at"),
-                func.row_number()
-                .over(
-                    partition_by=(
-                        PopiEvaluation.submission_id,
-                        PopiEvaluation.source_sha256,
-                    ),
-                    order_by=(
-                        PopiEvaluation.superseded_at.desc(),
-                        PopiEvaluation.evaluation_id.desc(),
-                    ),
-                )
-                .label("rn"),
-            )
-            .where(
-                PopiEvaluation.track == "agent",
-                PopiEvaluation.stage1_gate_passed.is_(True),
-                PopiEvaluation.superseded_at.is_not(None),
-                ~has_active,
-            )
-            .subquery()
-        )
-
-        rows = (
-            await session.execute(
-                select(
-                    Agent.agent_id,
-                    Agent.miner_hotkey,
-                    Agent.sha256,
-                    latest_superseded.c.stage1_score,
-                    latest_superseded.c.superseded_at,
-                )
-                .join(
-                    latest_superseded,
-                    (latest_superseded.c.submission_id == cast(Agent.agent_id, Text))
-                    & (latest_superseded.c.source_sha256 == Agent.sha256),
-                )
-                .where(
-                    latest_superseded.c.rn == 1,
-                    Agent.status == AgentStatus.SCORED,
-                    Agent.shadow.is_(False),
-                )
-                .order_by(
-                    latest_superseded.c.superseded_at.asc(),
-                    Agent.agent_id.asc(),
-                )
-                .limit(limit)
-            )
-        ).all()
-
-        if not rows:
-            return []
-
-        agent_ids: set[UUID] = {row.agent_id for row in rows}
-        coldkeys = await get_miner_coldkeys_for_agents(session, agent_ids=agent_ids)
-        return [
-            _GateCandidate(
-                track="agent",
-                submission_id=str(row.agent_id),
-                submission_uuid=row.agent_id,
-                miner_coldkey=coldkeys.get(row.agent_id) or row.miner_hotkey,
-                miner_hotkey=row.miner_hotkey,
-                source_sha256=row.sha256,
-                stage1_score=float(row.stage1_score or 0.0),
-                finalized_at=row.superseded_at,
-            )
-            for row in rows
-        ]
-
-    async def _select_retry_generator_candidates(
-        self,
-        session: AsyncSession,
-        *,
-        limit: int,
-    ) -> list[_GateCandidate]:
-        if limit <= 0:
-            return []
-
-        active_ev = aliased(PopiEvaluation)
-        has_active = exists().where(
-            active_ev.track == "generator",
-            active_ev.submission_id == PopiEvaluation.submission_id,
-            active_ev.source_sha256 == PopiEvaluation.source_sha256,
-            active_ev.superseded_at.is_(None),
-        )
-
-        latest_superseded = (
-            select(
-                PopiEvaluation.submission_id.label("submission_id"),
-                PopiEvaluation.source_sha256.label("source_sha256"),
-                PopiEvaluation.stage1_score.label("stage1_score"),
-                PopiEvaluation.superseded_at.label("superseded_at"),
-                func.row_number()
-                .over(
-                    partition_by=(
-                        PopiEvaluation.submission_id,
-                        PopiEvaluation.source_sha256,
-                    ),
-                    order_by=(
-                        PopiEvaluation.superseded_at.desc(),
-                        PopiEvaluation.evaluation_id.desc(),
-                    ),
-                )
-                .label("rn"),
-            )
-            .where(
-                PopiEvaluation.track == "generator",
-                PopiEvaluation.stage1_gate_passed.is_(True),
-                PopiEvaluation.superseded_at.is_not(None),
-                ~has_active,
-            )
-            .subquery()
-        )
-
-        rows = (
-            await session.execute(
-                select(
-                    GeneratorSubmission.submission_id,
-                    GeneratorSubmission.owner_key,
-                    GeneratorSubmission.miner_hotkey,
-                    GeneratorSubmission.source_sha256,
-                    GeneratorSubmission.round_score,
-                    latest_superseded.c.stage1_score,
-                    latest_superseded.c.superseded_at,
-                )
-                .join(
-                    latest_superseded,
-                    (
-                        latest_superseded.c.submission_id
-                        == cast(GeneratorSubmission.submission_id, Text)
-                    )
-                    & (
-                        latest_superseded.c.source_sha256
-                        == GeneratorSubmission.source_sha256
-                    ),
-                )
-                .where(
-                    latest_superseded.c.rn == 1,
-                    GeneratorSubmission.status == "active",
-                    GeneratorSubmission.public_default.is_(False),
-                    GeneratorSubmission.copy_held_at.is_(None),
-                )
-                .order_by(
-                    latest_superseded.c.superseded_at.asc(),
-                    GeneratorSubmission.submission_id.asc(),
-                )
-                .limit(limit)
-            )
-        ).all()
-
-        return [
-            _GateCandidate(
-                track="generator",
-                submission_id=str(row.submission_id),
-                submission_uuid=row.submission_id,
-                miner_coldkey=_strip_owner_prefix(row.owner_key) or row.miner_hotkey,
-                miner_hotkey=row.miner_hotkey,
-                source_sha256=row.source_sha256,
-                stage1_score=float(
-                    row.round_score
-                    if row.round_score is not None
-                    else (row.stage1_score or 0.0)
-                ),
-                finalized_at=row.superseded_at,
-            )
-            for row in rows
-        ]
-
-    async def _select_agent_candidates(
-        self,
-        session: AsyncSession,
-        *,
-        settings: PopiSettingsValues,
-        window_start: datetime,
-        limit: int,
-    ) -> list[_GateCandidate]:
-        if self._storage is None:
-            return []
-
-        active_version = await active_bench_version(session)
-        required_quorum = popi_lane.effective_agent_stage1_quorum(settings)
-        median_composite = (
-            func.percentile_disc(0.5)
-            .within_group(Score.composite)
-            .label("median_composite")
-        )
-        finalized_at = func.max(Score.created_at).label("finalized_at")
-
-        score_agg = (
-            select(
-                Score.agent_id.label("agent_id"),
-                median_composite,
-                finalized_at,
-            )
-            .where(
-                Score.bench_version == active_version,
-                Score.n >= MIN_ELIGIBLE_CASES,
-                Score.composite > 0.0,
-            )
-            .group_by(Score.agent_id)
-            .having(
-                func.count(Score.validator_hotkey) >= required_quorum,
-                func.max(Score.created_at) >= window_start,
-                func.percentile_disc(0.5).within_group(Score.composite)
-                >= settings.agent_gate_quality_floor,
-            )
-            .subquery()
-        )
-
-        already_evaluated = exists().where(
-            PopiEvaluation.track == "agent",
-            PopiEvaluation.submission_id == cast(Agent.agent_id, Text),
-            PopiEvaluation.source_sha256 == Agent.sha256,
-            PopiEvaluation.superseded_at.is_(None),
-        )
-
-        rows = (
-            await session.execute(
-                select(
-                    Agent.agent_id,
-                    Agent.miner_hotkey,
-                    Agent.sha256,
-                    score_agg.c.median_composite,
-                    score_agg.c.finalized_at,
-                )
-                .join(score_agg, score_agg.c.agent_id == Agent.agent_id)
-                .where(
-                    Agent.status == AgentStatus.SCORED,
-                    Agent.shadow.is_(False),
-                    ~already_evaluated,
-                )
-                .order_by(score_agg.c.finalized_at.asc(), Agent.agent_id.asc())
-                .limit(limit)
-            )
-        ).all()
-
-        if not rows:
-            return []
-
-        agent_ids: set[UUID] = {row.agent_id for row in rows}
-        coldkeys = await get_miner_coldkeys_for_agents(session, agent_ids=agent_ids)
-        return [
-            _GateCandidate(
-                track="agent",
-                submission_id=str(row.agent_id),
-                submission_uuid=row.agent_id,
-                miner_coldkey=coldkeys.get(row.agent_id) or row.miner_hotkey,
-                miner_hotkey=row.miner_hotkey,
-                source_sha256=row.sha256,
-                stage1_score=float(row.median_composite),
-                finalized_at=row.finalized_at,
-            )
-            for row in rows
-        ]
-
-    async def _select_generator_candidates(
-        self,
-        session: AsyncSession,
-        *,
-        settings: PopiSettingsValues,
-        window_start: datetime,
-        limit: int,
-    ) -> list[_GateCandidate]:
-        already_evaluated = exists().where(
-            PopiEvaluation.track == "generator",
-            PopiEvaluation.submission_id
-            == cast(GeneratorSubmission.submission_id, Text),
-            PopiEvaluation.source_sha256 == GeneratorSubmission.source_sha256,
-            PopiEvaluation.superseded_at.is_(None),
-        )
-
-        rows = (
-            await session.scalars(
-                select(GeneratorSubmission)
-                .options(defer(GeneratorSubmission.source_bytes))
-                .where(
-                    GeneratorSubmission.status == "active",
-                    GeneratorSubmission.public_default.is_(False),
-                    GeneratorSubmission.copy_held_at.is_(None),
-                    GeneratorSubmission.round_score.is_not(None),
-                    GeneratorSubmission.round_score
-                    >= settings.generator_gate_discrimination_floor,
-                    GeneratorSubmission.updated_at >= window_start,
-                    ~already_evaluated,
-                )
-                .order_by(
-                    GeneratorSubmission.updated_at.asc(),
-                    GeneratorSubmission.submission_id.asc(),
-                )
-                .limit(limit)
-            )
-        ).all()
-
-        return [
-            _GateCandidate(
-                track="generator",
-                submission_id=str(sub.submission_id),
-                submission_uuid=sub.submission_id,
-                miner_coldkey=_strip_owner_prefix(sub.owner_key) or sub.miner_hotkey,
-                miner_hotkey=sub.miner_hotkey,
-                source_sha256=sub.source_sha256,
-                stage1_score=float(sub.round_score or 0.0),
-                finalized_at=sub.updated_at,
-            )
-            for sub in rows
-        ]
 
     async def _load_artifact(self, cand: _GateCandidate) -> SubmissionArtifact:
         if cand.track == "agent":
@@ -1139,6 +827,743 @@ class PopiCouncilLoop:
             if existing is not None:
                 return _PersistOutcome(status="skipped_existing")
 
-            req = result.to_record_request(artifact, actor=actor)
+            req = result.to_record_request(
+                artifact,
+                actor=actor,
+                billing_mode=self._active_config().billing_mode,
+            )
             row = await popi_lane.record_evaluation(session, req, now=self._now_fn())
             return _PersistOutcome(status="persisted", row=row)
+
+
+# ---------------------------------------------------------------------------
+# Shared Stage-1 Candidate Discovery (used by cloud loop + desktop T3 feed)
+# ---------------------------------------------------------------------------
+
+
+MAX_PRIOR_SUPERSEDED_IDS_PER_SUBMISSION: Final[int] = 20
+
+
+class PendingCandidatesCursorError(ValueError):
+    """Raised when a pending-candidates pagination cursor is malformed."""
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingCursor:
+    bucket: int  # 0 = retry, 1 = fresh
+    finalized_at: datetime
+    track: str
+    submission_id: str
+
+
+def _encode_pending_cursor(cand: _GateCandidate) -> str:
+    payload = {
+        "b": 0 if cand.is_retry else 1,
+        "t": cand.finalized_at.astimezone(UTC).isoformat(),
+        "k": cand.track,
+        "s": cand.submission_id,
+    }
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_pending_cursor(raw: str) -> _PendingCursor:
+    try:
+        padded = raw + "=" * (-len(raw) % 4)
+        decoded = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+        if not isinstance(decoded, dict):
+            raise ValueError("cursor payload must be an object")
+        bucket = decoded.get("b")
+        ts_raw = decoded.get("t")
+        track = decoded.get("k")
+        sub_id = decoded.get("s")
+        if bucket not in (0, 1) or isinstance(bucket, bool):
+            raise ValueError("invalid cursor bucket")
+        if (
+            not isinstance(ts_raw, str)
+            or not isinstance(track, str)
+            or not isinstance(sub_id, str)
+        ):
+            raise ValueError("invalid cursor fields")
+        if track not in ("agent", "generator") or not sub_id:
+            raise ValueError("invalid cursor track or submission_id")
+        ts = datetime.fromisoformat(ts_raw)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=UTC)
+        return _PendingCursor(
+            bucket=bucket,
+            finalized_at=ts.astimezone(UTC),
+            track=track,
+            submission_id=sub_id,
+        )
+    except Exception as exc:
+        raise PendingCandidatesCursorError("invalid pending-candidates cursor") from exc
+
+
+def _keyset_after_clause(
+    ts_col: Any,
+    track_literal: str,
+    id_text_col: Any,
+    after: _PendingCursor,
+) -> Any:
+    """SQL predicate matching ``(ts_col, track_literal, id_text_col) > after``."""
+    if track_literal == after.track:
+        return tuple_(ts_col, id_text_col) > (after.finalized_at, after.submission_id)
+    if track_literal > after.track:
+        return ts_col >= after.finalized_at
+    return ts_col > after.finalized_at
+
+
+async def _load_prior_superseded_ids(
+    session: AsyncSession,
+    candidates: list[_GateCandidate],
+    *,
+    max_per_submission: int = MAX_PRIOR_SUPERSEDED_IDS_PER_SUBMISSION,
+) -> dict[tuple[str, str, str], tuple[UUID, ...]]:
+    """Fetch up to ``max_per_submission`` most-recent superseded IDs per candidate."""
+    if not candidates or max_per_submission <= 0:
+        return {}
+    sub_ids = list({c.submission_id for c in candidates})
+    ranked = (
+        select(
+            PopiEvaluation.track.label("track"),
+            PopiEvaluation.submission_id.label("submission_id"),
+            PopiEvaluation.source_sha256.label("source_sha256"),
+            PopiEvaluation.evaluation_id.label("evaluation_id"),
+            func.row_number()
+            .over(
+                partition_by=(
+                    PopiEvaluation.track,
+                    PopiEvaluation.submission_id,
+                    PopiEvaluation.source_sha256,
+                ),
+                order_by=(
+                    PopiEvaluation.superseded_at.desc(),
+                    PopiEvaluation.evaluation_id.desc(),
+                ),
+            )
+            .label("rn"),
+        )
+        .where(
+            PopiEvaluation.submission_id.in_(sub_ids),
+            PopiEvaluation.superseded_at.is_not(None),
+        )
+        .subquery()
+    )
+    rows = (
+        await session.execute(
+            select(
+                ranked.c.track,
+                ranked.c.submission_id,
+                ranked.c.source_sha256,
+                ranked.c.evaluation_id,
+            )
+            .where(ranked.c.rn <= max_per_submission)
+            .order_by(ranked.c.rn.asc())
+        )
+    ).all()
+    grouped: dict[tuple[str, str, str], list[UUID]] = {}
+    for row in rows:
+        key = (str(row.track), str(row.submission_id), str(row.source_sha256))
+        grouped.setdefault(key, []).append(row.evaluation_id)
+    return {k: tuple(v) for k, v in grouped.items()}
+
+
+async def _select_retry_agent_candidates(
+    session: AsyncSession,
+    *,
+    limit: int,
+    after: _PendingCursor | None = None,
+) -> list[_GateCandidate]:
+    if limit <= 0:
+        return []
+
+    active_ev = aliased(PopiEvaluation)
+    has_active = exists().where(
+        active_ev.track == "agent",
+        active_ev.submission_id == PopiEvaluation.submission_id,
+        active_ev.source_sha256 == PopiEvaluation.source_sha256,
+        active_ev.superseded_at.is_(None),
+    )
+
+    latest_superseded = (
+        select(
+            PopiEvaluation.submission_id.label("submission_id"),
+            PopiEvaluation.source_sha256.label("source_sha256"),
+            PopiEvaluation.stage1_score.label("stage1_score"),
+            PopiEvaluation.superseded_at.label("superseded_at"),
+            func.row_number()
+            .over(
+                partition_by=(
+                    PopiEvaluation.submission_id,
+                    PopiEvaluation.source_sha256,
+                ),
+                order_by=(
+                    PopiEvaluation.superseded_at.desc(),
+                    PopiEvaluation.evaluation_id.desc(),
+                ),
+            )
+            .label("rn"),
+        )
+        .where(
+            PopiEvaluation.track == "agent",
+            PopiEvaluation.stage1_gate_passed.is_(True),
+            PopiEvaluation.superseded_at.is_not(None),
+            ~has_active,
+        )
+        .subquery()
+    )
+
+    agent_id_text = cast(Agent.agent_id, Text)
+    where_clauses: list[Any] = [
+        latest_superseded.c.rn == 1,
+        Agent.status == AgentStatus.SCORED,
+        Agent.shadow.is_(False),
+    ]
+    if after is not None:
+        where_clauses.append(
+            _keyset_after_clause(
+                latest_superseded.c.superseded_at, "agent", agent_id_text, after
+            )
+        )
+
+    rows = (
+        await session.execute(
+            select(
+                Agent.agent_id,
+                Agent.miner_hotkey,
+                Agent.sha256,
+                Agent.name,
+                Agent.version,
+                Agent.created_at,
+                latest_superseded.c.stage1_score,
+                latest_superseded.c.superseded_at,
+            )
+            .join(
+                latest_superseded,
+                (latest_superseded.c.submission_id == agent_id_text)
+                & (latest_superseded.c.source_sha256 == Agent.sha256),
+            )
+            .where(*where_clauses)
+            .order_by(
+                latest_superseded.c.superseded_at.asc(),
+                agent_id_text.asc(),
+            )
+            .limit(limit)
+        )
+    ).all()
+
+    if not rows:
+        return []
+
+    agent_ids: set[UUID] = {row.agent_id for row in rows}
+    coldkeys = await get_miner_coldkeys_for_agents(session, agent_ids=agent_ids)
+    return [
+        _GateCandidate(
+            track="agent",
+            submission_id=str(row.agent_id),
+            submission_uuid=row.agent_id,
+            miner_coldkey=coldkeys.get(row.agent_id) or row.miner_hotkey,
+            miner_hotkey=row.miner_hotkey,
+            source_sha256=row.sha256,
+            stage1_score=float(row.stage1_score or 0.0),
+            finalized_at=row.superseded_at,
+            submitted_at=row.created_at,
+            agent_name=row.name,
+            agent_version=row.version,
+            is_retry=True,
+        )
+        for row in rows
+    ]
+
+
+async def _select_retry_generator_candidates(
+    session: AsyncSession,
+    *,
+    limit: int,
+    after: _PendingCursor | None = None,
+) -> list[_GateCandidate]:
+    if limit <= 0:
+        return []
+
+    active_ev = aliased(PopiEvaluation)
+    has_active = exists().where(
+        active_ev.track == "generator",
+        active_ev.submission_id == PopiEvaluation.submission_id,
+        active_ev.source_sha256 == PopiEvaluation.source_sha256,
+        active_ev.superseded_at.is_(None),
+    )
+
+    latest_superseded = (
+        select(
+            PopiEvaluation.submission_id.label("submission_id"),
+            PopiEvaluation.source_sha256.label("source_sha256"),
+            PopiEvaluation.stage1_score.label("stage1_score"),
+            PopiEvaluation.superseded_at.label("superseded_at"),
+            func.row_number()
+            .over(
+                partition_by=(
+                    PopiEvaluation.submission_id,
+                    PopiEvaluation.source_sha256,
+                ),
+                order_by=(
+                    PopiEvaluation.superseded_at.desc(),
+                    PopiEvaluation.evaluation_id.desc(),
+                ),
+            )
+            .label("rn"),
+        )
+        .where(
+            PopiEvaluation.track == "generator",
+            PopiEvaluation.stage1_gate_passed.is_(True),
+            PopiEvaluation.superseded_at.is_not(None),
+            ~has_active,
+        )
+        .subquery()
+    )
+
+    sub_id_text = cast(GeneratorSubmission.submission_id, Text)
+    where_clauses: list[Any] = [
+        latest_superseded.c.rn == 1,
+        GeneratorSubmission.status == "active",
+        GeneratorSubmission.public_default.is_(False),
+        GeneratorSubmission.copy_held_at.is_(None),
+    ]
+    if after is not None:
+        where_clauses.append(
+            _keyset_after_clause(
+                latest_superseded.c.superseded_at, "generator", sub_id_text, after
+            )
+        )
+
+    rows = (
+        await session.execute(
+            select(
+                GeneratorSubmission.submission_id,
+                GeneratorSubmission.owner_key,
+                GeneratorSubmission.miner_hotkey,
+                GeneratorSubmission.source_sha256,
+                GeneratorSubmission.round_score,
+                GeneratorSubmission.submitted_at,
+                GeneratorSubmission.module,
+                GeneratorSubmission.name,
+                latest_superseded.c.stage1_score,
+                latest_superseded.c.superseded_at,
+            )
+            .join(
+                latest_superseded,
+                (latest_superseded.c.submission_id == sub_id_text)
+                & (
+                    latest_superseded.c.source_sha256
+                    == GeneratorSubmission.source_sha256
+                ),
+            )
+            .where(*where_clauses)
+            .order_by(
+                latest_superseded.c.superseded_at.asc(),
+                sub_id_text.asc(),
+            )
+            .limit(limit)
+        )
+    ).all()
+
+    return [
+        _GateCandidate(
+            track="generator",
+            submission_id=str(row.submission_id),
+            submission_uuid=row.submission_id,
+            miner_coldkey=_strip_owner_prefix(row.owner_key) or row.miner_hotkey,
+            miner_hotkey=row.miner_hotkey,
+            source_sha256=row.source_sha256,
+            stage1_score=float(
+                row.round_score
+                if row.round_score is not None
+                else (row.stage1_score or 0.0)
+            ),
+            finalized_at=row.superseded_at,
+            submitted_at=row.submitted_at,
+            generator_module=row.module,
+            generator_name=row.name,
+            is_retry=True,
+        )
+        for row in rows
+    ]
+
+
+async def _select_agent_candidates(
+    session: AsyncSession,
+    *,
+    settings: PopiSettingsValues,
+    window_start: datetime,
+    limit: int,
+    after: _PendingCursor | None = None,
+    exclude_retries: bool = False,
+) -> list[_GateCandidate]:
+    if limit <= 0:
+        return []
+
+    active_version = await active_bench_version(session)
+    required_quorum = popi_lane.effective_agent_stage1_quorum(settings)
+    median_composite = (
+        func.percentile_disc(0.5)
+        .within_group(Score.composite)
+        .label("median_composite")
+    )
+    finalized_at = func.max(Score.created_at).label("finalized_at")
+
+    score_agg = (
+        select(
+            Score.agent_id.label("agent_id"),
+            median_composite,
+            finalized_at,
+        )
+        .where(
+            Score.bench_version == active_version,
+            Score.n >= MIN_ELIGIBLE_CASES,
+            Score.composite > 0.0,
+        )
+        .group_by(Score.agent_id)
+        .having(
+            func.count(Score.validator_hotkey) >= required_quorum,
+            func.max(Score.created_at) >= window_start,
+            func.percentile_disc(0.5).within_group(Score.composite)
+            >= settings.agent_gate_quality_floor,
+        )
+        .subquery()
+    )
+
+    agent_id_text = cast(Agent.agent_id, Text)
+    already_evaluated = exists().where(
+        PopiEvaluation.track == "agent",
+        PopiEvaluation.submission_id == agent_id_text,
+        PopiEvaluation.source_sha256 == Agent.sha256,
+        PopiEvaluation.superseded_at.is_(None),
+    )
+
+    where_clauses: list[Any] = [
+        Agent.status == AgentStatus.SCORED,
+        Agent.shadow.is_(False),
+        ~already_evaluated,
+    ]
+    if exclude_retries:
+        has_superseded_retry = exists().where(
+            PopiEvaluation.track == "agent",
+            PopiEvaluation.submission_id == agent_id_text,
+            PopiEvaluation.source_sha256 == Agent.sha256,
+            PopiEvaluation.stage1_gate_passed.is_(True),
+            PopiEvaluation.superseded_at.is_not(None),
+        )
+        where_clauses.append(~has_superseded_retry)
+    if after is not None:
+        where_clauses.append(
+            _keyset_after_clause(
+                score_agg.c.finalized_at, "agent", agent_id_text, after
+            )
+        )
+
+    rows = (
+        await session.execute(
+            select(
+                Agent.agent_id,
+                Agent.miner_hotkey,
+                Agent.sha256,
+                Agent.name,
+                Agent.version,
+                Agent.created_at,
+                score_agg.c.median_composite,
+                score_agg.c.finalized_at,
+            )
+            .join(score_agg, score_agg.c.agent_id == Agent.agent_id)
+            .where(*where_clauses)
+            .order_by(score_agg.c.finalized_at.asc(), agent_id_text.asc())
+            .limit(limit)
+        )
+    ).all()
+
+    if not rows:
+        return []
+
+    agent_ids: set[UUID] = {row.agent_id for row in rows}
+    coldkeys = await get_miner_coldkeys_for_agents(session, agent_ids=agent_ids)
+    return [
+        _GateCandidate(
+            track="agent",
+            submission_id=str(row.agent_id),
+            submission_uuid=row.agent_id,
+            miner_coldkey=coldkeys.get(row.agent_id) or row.miner_hotkey,
+            miner_hotkey=row.miner_hotkey,
+            source_sha256=row.sha256,
+            stage1_score=float(row.median_composite),
+            finalized_at=row.finalized_at,
+            submitted_at=row.created_at,
+            agent_name=row.name,
+            agent_version=row.version,
+        )
+        for row in rows
+    ]
+
+
+async def _select_generator_candidates(
+    session: AsyncSession,
+    *,
+    settings: PopiSettingsValues,
+    window_start: datetime,
+    limit: int,
+    after: _PendingCursor | None = None,
+    exclude_retries: bool = False,
+) -> list[_GateCandidate]:
+    if limit <= 0:
+        return []
+
+    sub_id_text = cast(GeneratorSubmission.submission_id, Text)
+    already_evaluated = exists().where(
+        PopiEvaluation.track == "generator",
+        PopiEvaluation.submission_id == sub_id_text,
+        PopiEvaluation.source_sha256 == GeneratorSubmission.source_sha256,
+        PopiEvaluation.superseded_at.is_(None),
+    )
+
+    where_clauses: list[Any] = [
+        GeneratorSubmission.status == "active",
+        GeneratorSubmission.public_default.is_(False),
+        GeneratorSubmission.copy_held_at.is_(None),
+        GeneratorSubmission.round_score.is_not(None),
+        GeneratorSubmission.round_score >= settings.generator_gate_discrimination_floor,
+        GeneratorSubmission.updated_at >= window_start,
+        ~already_evaluated,
+    ]
+    if exclude_retries:
+        has_superseded_retry = exists().where(
+            PopiEvaluation.track == "generator",
+            PopiEvaluation.submission_id == sub_id_text,
+            PopiEvaluation.source_sha256 == GeneratorSubmission.source_sha256,
+            PopiEvaluation.stage1_gate_passed.is_(True),
+            PopiEvaluation.superseded_at.is_not(None),
+        )
+        where_clauses.append(~has_superseded_retry)
+    if after is not None:
+        where_clauses.append(
+            _keyset_after_clause(
+                GeneratorSubmission.updated_at, "generator", sub_id_text, after
+            )
+        )
+
+    rows = (
+        await session.scalars(
+            select(GeneratorSubmission)
+            .options(defer(GeneratorSubmission.source_bytes))
+            .where(*where_clauses)
+            .order_by(
+                GeneratorSubmission.updated_at.asc(),
+                sub_id_text.asc(),
+            )
+            .limit(limit)
+        )
+    ).all()
+
+    return [
+        _GateCandidate(
+            track="generator",
+            submission_id=str(sub.submission_id),
+            submission_uuid=sub.submission_id,
+            miner_coldkey=_strip_owner_prefix(sub.owner_key) or sub.miner_hotkey,
+            miner_hotkey=sub.miner_hotkey,
+            source_sha256=sub.source_sha256,
+            stage1_score=float(sub.round_score or 0.0),
+            finalized_at=sub.updated_at,
+            submitted_at=sub.submitted_at,
+            generator_module=sub.module,
+            generator_name=sub.name,
+        )
+        for sub in rows
+    ]
+
+
+async def discover_pending_candidates(
+    session: AsyncSession,
+    *,
+    settings: PopiSettingsValues,
+    now: datetime,
+    limit: int = 50,
+    track: PopiTrack | None = None,
+    include_agents: bool = True,
+    include_prior_superseded_ids: bool = False,
+    after: _PendingCursor | None = None,
+) -> list[_GateCandidate]:
+    """Discover Stage-1 gate-passing submissions awaiting PoPI council review."""
+    if limit <= 0 or track == "mac_runner_security":
+        return []
+
+    window_start = now - timedelta(days=settings.gate_window_days)
+    want_agents = include_agents and (track is None or track == "agent")
+    want_generators = track is None or track == "generator"
+
+    retries: list[_GateCandidate] = []
+    if after is None or after.bucket == 0:
+        retry_after = after if (after is not None and after.bucket == 0) else None
+        retry_agents = (
+            await _select_retry_agent_candidates(
+                session, limit=limit, after=retry_after
+            )
+            if want_agents
+            else []
+        )
+        retry_generators = (
+            await _select_retry_generator_candidates(
+                session, limit=limit, after=retry_after
+            )
+            if want_generators
+            else []
+        )
+        retries = [*retry_agents, *retry_generators]
+        retries.sort(key=lambda c: (c.finalized_at, c.track, c.submission_id))
+        retries = retries[:limit]
+
+    fresh_after = after if (after is not None and after.bucket == 1) else None
+    exclude_retries_from_fresh = after is not None
+    agents = (
+        await _select_agent_candidates(
+            session,
+            settings=settings,
+            window_start=window_start,
+            limit=limit,
+            after=fresh_after,
+            exclude_retries=exclude_retries_from_fresh,
+        )
+        if want_agents
+        else []
+    )
+    generators = (
+        await _select_generator_candidates(
+            session,
+            settings=settings,
+            window_start=window_start,
+            limit=limit,
+            after=fresh_after,
+            exclude_retries=exclude_retries_from_fresh,
+        )
+        if want_generators
+        else []
+    )
+    fresh = [*agents, *generators]
+    fresh.sort(key=lambda c: (c.finalized_at, c.track, c.submission_id))
+    fresh_by_key = {c.identity_key: c for c in fresh}
+
+    selected: list[_GateCandidate] = []
+    seen: set[tuple[str, str, str]] = set()
+    # Operator-requested retries go first (using live Stage-1 score when also
+    # inside the rolling window) so stale-window retries are never starved.
+    for cand in retries:
+        if cand.identity_key in seen:
+            continue
+        seen.add(cand.identity_key)
+        live = fresh_by_key.get(cand.identity_key)
+        if live is not None:
+            selected.append(
+                _GateCandidate(
+                    track=live.track,
+                    submission_id=live.submission_id,
+                    submission_uuid=live.submission_uuid,
+                    miner_coldkey=live.miner_coldkey,
+                    miner_hotkey=live.miner_hotkey,
+                    source_sha256=live.source_sha256,
+                    stage1_score=live.stage1_score,
+                    finalized_at=cand.finalized_at,
+                    submitted_at=live.submitted_at,
+                    agent_name=live.agent_name,
+                    agent_version=live.agent_version,
+                    generator_module=live.generator_module,
+                    generator_name=live.generator_name,
+                    is_retry=True,
+                )
+            )
+        else:
+            selected.append(cand)
+        if len(selected) >= limit:
+            break
+
+    if len(selected) < limit:
+        for cand in fresh:
+            if cand.identity_key in seen:
+                continue
+            seen.add(cand.identity_key)
+            selected.append(cand)
+            if len(selected) >= limit:
+                break
+
+    if include_prior_superseded_ids and selected:
+        superseded_map = await _load_prior_superseded_ids(session, selected)
+        enriched: list[_GateCandidate] = []
+        for cand in selected:
+            prior_ids = superseded_map.get(cand.identity_key, ())
+            if prior_ids:
+                enriched.append(
+                    _GateCandidate(
+                        track=cand.track,
+                        submission_id=cand.submission_id,
+                        submission_uuid=cand.submission_uuid,
+                        miner_coldkey=cand.miner_coldkey,
+                        miner_hotkey=cand.miner_hotkey,
+                        source_sha256=cand.source_sha256,
+                        stage1_score=cand.stage1_score,
+                        finalized_at=cand.finalized_at,
+                        submitted_at=cand.submitted_at,
+                        agent_name=cand.agent_name,
+                        agent_version=cand.agent_version,
+                        generator_module=cand.generator_module,
+                        generator_name=cand.generator_name,
+                        is_retry=cand.is_retry,
+                        prior_superseded_evaluation_ids=prior_ids,
+                    )
+                )
+            else:
+                enriched.append(cand)
+        return enriched
+
+    return selected
+
+
+async def build_pending_candidates_page(
+    session: AsyncSession,
+    *,
+    track: PopiTrack | None = None,
+    limit: int = 50,
+    cursor: str | None = None,
+    now: datetime | None = None,
+) -> PopiPendingCandidatePage:
+    """Build the read-only pending-candidates page for desktop T3 Council."""
+    ts = now or datetime.now(UTC)
+    parsed_cursor = _decode_pending_cursor(cursor) if cursor else None
+    settings, _ = await popi_lane.load_settings(session)
+    candidates = await discover_pending_candidates(
+        session,
+        settings=settings,
+        now=ts,
+        limit=limit + 1,
+        track=track,
+        include_agents=True,
+        include_prior_superseded_ids=True,
+        after=parsed_cursor,
+    )
+    has_more = len(candidates) > limit
+    page_candidates = candidates[:limit]
+    items = [cand.to_pending_model() for cand in page_candidates]
+    next_cursor = (
+        _encode_pending_cursor(page_candidates[-1])
+        if has_more and page_candidates
+        else None
+    )
+    return PopiPendingCandidatePage(
+        as_of=ts,
+        mode=settings.mode,
+        council_loop_enabled=settings.council_loop_enabled,
+        gate_window_days=settings.gate_window_days,
+        agent_gate_quality_floor=settings.agent_gate_quality_floor,
+        generator_gate_discrimination_floor=settings.generator_gate_discrimination_floor,
+        agent_stage1_quorum=popi_lane.effective_agent_stage1_quorum(settings),
+        items=items,
+        count=len(items),
+        limit=limit,
+        has_more=has_more,
+        next_cursor=next_cursor,
+    )

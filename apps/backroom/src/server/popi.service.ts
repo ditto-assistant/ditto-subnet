@@ -1,15 +1,19 @@
 import {
+  getPopiEconomicsInputSchema,
   listPopiCapabilitiesInputSchema,
   listPopiEvaluationsInputSchema,
   listPopiImpactInputSchema,
+  listPopiPendingCandidatesInputSchema,
   listPopiReceiptsInputSchema,
   mintPopiReceiptInputSchema,
   popiCapabilityPageSchema,
   popiCapabilityRowSchema,
+  popiEconomicsSnapshotSchema,
   popiEvaluationPageSchema,
   popiEvaluationRowSchema,
   popiImpactPageSchema,
   popiImpactRowSchema,
+  popiPendingCandidatePageSchema,
   popiReceiptPageSchema,
   popiReceiptRowSchema,
   popiSettingsViewSchema,
@@ -19,6 +23,8 @@ import {
   recordPopiImpactInputSchema,
   retryPopiEvaluationInputSchema,
   setPopiSettingsInputSchema,
+  setSn118InfraCostsInputSchema,
+  sn118InfraCostScheduleViewSchema,
   updatePopiTrackInstructionsInputSchema,
   upsertPopiCapabilityInputSchema,
 } from '../lib/popi.schemas'
@@ -28,6 +34,52 @@ const BASE = '/api/v1/admin/popi'
 
 export async function fetchPopiStatus() {
   return popiStatusResponseSchema.parse(await platformAdminRequest(`${BASE}/status`))
+}
+
+export async function fetchPopiEconomics(rawInput: unknown = {}) {
+  const input = getPopiEconomicsInputSchema.parse(rawInput)
+  const params = new URLSearchParams({ window: input.window })
+  if (input.since) params.set('since', input.since)
+  if (input.until) params.set('until', input.until)
+  if (input.tao_usd !== undefined) params.set('tao_usd', String(input.tao_usd))
+  return popiEconomicsSnapshotSchema.parse(
+    await platformAdminRequest(`${BASE}/economics?${params}`),
+  )
+}
+
+export async function fetchSn118InfraCosts() {
+  return sn118InfraCostScheduleViewSchema.parse(
+    await platformAdminRequest(`${BASE}/infra-costs`),
+  )
+}
+
+export async function setSn118InfraCosts(rawInput: unknown, actor: string) {
+  const input = setSn118InfraCostsInputSchema.parse(rawInput)
+  const payload = await platformAdminRequest(`${BASE}/infra-costs`, {
+    method: 'PUT',
+    actor,
+    body: {
+      expected_revision: input.expectedRevision,
+      items: input.items,
+      configured: input.configured,
+      reason: input.reason,
+      actor,
+      confirmation: input.confirmation,
+    },
+  })
+  return sn118InfraCostScheduleViewSchema.parse(payload)
+}
+
+export async function listPopiPendingCandidates(rawInput: unknown = {}) {
+  const input = listPopiPendingCandidatesInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    limit: String(input.limit),
+  })
+  if (input.track) params.set('track', input.track)
+  if (input.cursor) params.set('cursor', input.cursor)
+  return popiPendingCandidatePageSchema.parse(
+    await platformAdminRequest(`${BASE}/pending-candidates?${params}`),
+  )
 }
 
 export async function fetchPopiTracks() {

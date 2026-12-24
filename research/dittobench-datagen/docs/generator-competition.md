@@ -978,6 +978,25 @@ turns it on in Backroom (`set_generator_competition_settings`).
 - **Older CLIs.** A CLI that predates the fee sends no proof and gets
   `402` telling the miner to upgrade.
 
+## Closing uploads
+
+`uploads_paused` in the generator settings closes new miner uploads and
+nothing else. `POST /generator/submissions` answers 403, `GET
+/generator/upload-terms` lists the pause in `blockers` and quotes no fee, and
+`GET /public/submission-terms/generator` reads `accepting: false` with a
+`closed_reason` and `fee.required: false`. `ditto generator upload` stops there
+and sends no payment. A refused upload never spends a proof. A hotkey that
+re-sends the exact archive it uploaded before the pause, paid or free, still
+gets that submission back.
+Seasons, slices, qualification, rounds, pre-screens and the ledger keep running
+on the generators already uploaded.
+
+Do not use `mode=off` for this. It also stops dueling seasons, and every bench
+v16+ agent run leases only with a dueling slice, so agent scoring stops (this
+happened on 2026-12-23). Platform refuses a write that would do that, by
+`mode=off` or `dueling_enabled=false`, unless it carries
+`override_dueling_stop` (Backroom `overrideDuelingStop`).
+
 ## Submission terms
 
 `GET /api/v1/public/submission-terms` (and `/{competition}`) states what each

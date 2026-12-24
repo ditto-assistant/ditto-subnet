@@ -1,7 +1,7 @@
 """Add append-only PoPI impact records and the agent receipt impact gate.
 
 Revision ID: c3f81d7a2e96
-Revises: b94f6c2d1e85
+Revises: c05a7d3e2f96
 Create Date: 2026-12-23
 
 1. ``popi_impact_records`` stores one on/off measurement of one feature.
@@ -23,7 +23,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision: str = "c3f81d7a2e96"
-down_revision: str | Sequence[str] | None = "b94f6c2d1e85"
+down_revision: str | Sequence[str] | None = "c05a7d3e2f96"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

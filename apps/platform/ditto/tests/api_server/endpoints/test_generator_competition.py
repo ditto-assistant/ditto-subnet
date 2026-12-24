@@ -91,6 +91,7 @@ def _settings(**overrides: Any) -> dict[str, Any]:
         "validator_rounds_enabled": False,
         "min_round_validators": 3,
         "upload_fee_required": False,
+        "uploads_paused": False,
         "dueling_enabled": False,
         "rounds_per_season": 1,
         "dueling_shadow_bench_version": None,

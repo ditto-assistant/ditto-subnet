@@ -227,6 +227,37 @@ async def dueling_target(
     )
 
 
+async def agent_scoring_stop_refusal(
+    session: AsyncSession,
+    *,
+    current: GeneratorCompetitionSettings,
+    proposed: GeneratorCompetitionSettings,
+) -> str | None:
+    """Why ``proposed`` would stop agent scoring, or None.
+
+    Every bench v16+ agent run leases only with a slice from an open dueling
+    season. A policy that blocks seasons while such a bench is active or
+    rolling out therefore stops agent scoring: on 2026-12-23 ``mode=off``,
+    meant to close uploads, did. Only a write that starts the stop is refused;
+    one that keeps seasons stopped, or a canary's shadow seasons, is not.
+    """
+
+    def live(settings: GeneratorCompetitionSettings) -> GeneratorCompetitionSettings:
+        return settings.model_copy(update={"dueling_shadow_bench_version": None})
+
+    before = await dueling_target(session, live(current))
+    if before.blocked is not None:
+        return None
+    after = await dueling_target(session, live(proposed))
+    if after.blocked is None:
+        return None
+    return (
+        f"this stops dueling seasons ({after.blocked}), and every bench "
+        f"v{before.bench_version} agent run needs a dueling slice, so agent "
+        "scoring would stop"
+    )
+
+
 # --- eligibility ------------------------------------------------------------
 
 

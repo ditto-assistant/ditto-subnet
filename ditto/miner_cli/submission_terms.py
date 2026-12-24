@@ -76,7 +76,11 @@ def format_submission_terms(terms: dict[str, Any]) -> list[str]:
         else:
             lines.append(f"  Fee:      none required (price if enabled: {price})")
     if terms.get("accepting") is False:
-        lines.append("  Status:   not accepting submissions")
+        reason = terms.get("closed_reason")
+        lines.append(
+            "  Status:   not accepting submissions"
+            + (f" ({reason})" if isinstance(reason, str) and reason else "")
+        )
     lines.extend(_readmission_lines(terms.get("readmission")))
     return lines
 

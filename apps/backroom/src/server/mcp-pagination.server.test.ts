@@ -64,6 +64,20 @@ describe('Backroom MCP collection pagination', () => {
             .toBeLessThanOrEqual(properties.maxKeys?.maximum ?? -1)
           continue
         }
+        if (properties && 'cursor' in properties) {
+          const limit = properties.limit
+          expect.soft(limit, `${tool.name}.limit`).toMatchObject({
+            type: 'integer',
+            minimum: 1,
+            maximum: expect.any(Number),
+            default: expect.any(Number),
+          })
+          expect.soft(limit?.default, `${tool.name}.limit default`).toBeGreaterThanOrEqual(1)
+          expect
+            .soft(limit?.default, `${tool.name}.limit default`)
+            .toBeLessThanOrEqual(limit?.maximum ?? -1)
+          continue
+        }
         const limit = properties?.limit
         const offset = properties?.offset
 

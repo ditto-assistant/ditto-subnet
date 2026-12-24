@@ -23,6 +23,7 @@ import { Route as AuthenticatedGammaRouteImport } from './routes/_authenticated/
 import { Route as AuthenticatedInferenceConcurrencyRouteImport } from './routes/_authenticated/inference-concurrency'
 import { Route as AuthenticatedInferenceRoutingRouteImport } from './routes/_authenticated/inference-routing'
 import { Route as AuthenticatedMinerFeesRouteImport } from './routes/_authenticated/miner-fees'
+import { Route as AuthenticatedPopiEconomicsRouteImport } from './routes/_authenticated/popi-economics'
 import { Route as AuthenticatedScoreOutliersRouteImport } from './routes/_authenticated/score-outliers'
 import { Route as AuthenticatedScreenerCapacityRouteImport } from './routes/_authenticated/screener-capacity'
 import { Route as AuthenticatedScreenerReviewSettingsRouteImport } from './routes/_authenticated/screener-review-settings'
@@ -111,6 +112,12 @@ const AuthenticatedMinerFeesRoute = AuthenticatedMinerFeesRouteImport.update({
   path: '/miner-fees',
   getParentRoute: () => AuthenticatedRoute,
 } as any)
+const AuthenticatedPopiEconomicsRoute =
+  AuthenticatedPopiEconomicsRouteImport.update({
+    id: '/popi-economics',
+    path: '/popi-economics',
+    getParentRoute: () => AuthenticatedRoute,
+  } as any)
 const AuthenticatedScoreOutliersRoute =
   AuthenticatedScoreOutliersRouteImport.update({
     id: '/score-outliers',
@@ -190,6 +197,7 @@ export interface FileRoutesByFullPath {
   '/inference-concurrency': typeof AuthenticatedInferenceConcurrencyRoute
   '/inference-routing': typeof AuthenticatedInferenceRoutingRoute
   '/miner-fees': typeof AuthenticatedMinerFeesRoute
+  '/popi-economics': typeof AuthenticatedPopiEconomicsRoute
   '/score-outliers': typeof AuthenticatedScoreOutliersRoute
   '/screener-capacity': typeof AuthenticatedScreenerCapacityRoute
   '/screener-review-settings': typeof AuthenticatedScreenerReviewSettingsRoute
@@ -216,6 +224,7 @@ export interface FileRoutesByTo {
   '/inference-concurrency': typeof AuthenticatedInferenceConcurrencyRoute
   '/inference-routing': typeof AuthenticatedInferenceRoutingRoute
   '/miner-fees': typeof AuthenticatedMinerFeesRoute
+  '/popi-economics': typeof AuthenticatedPopiEconomicsRoute
   '/score-outliers': typeof AuthenticatedScoreOutliersRoute
   '/screener-capacity': typeof AuthenticatedScreenerCapacityRoute
   '/screener-review-settings': typeof AuthenticatedScreenerReviewSettingsRoute
@@ -243,6 +252,7 @@ export interface FileRoutesById {
   '/_authenticated/inference-concurrency': typeof AuthenticatedInferenceConcurrencyRoute
   '/_authenticated/inference-routing': typeof AuthenticatedInferenceRoutingRoute
   '/_authenticated/miner-fees': typeof AuthenticatedMinerFeesRoute
+  '/_authenticated/popi-economics': typeof AuthenticatedPopiEconomicsRoute
   '/_authenticated/score-outliers': typeof AuthenticatedScoreOutliersRoute
   '/_authenticated/screener-capacity': typeof AuthenticatedScreenerCapacityRoute
   '/_authenticated/screener-review-settings': typeof AuthenticatedScreenerReviewSettingsRoute
@@ -271,6 +281,7 @@ export interface FileRouteTypes {
     | '/inference-concurrency'
     | '/inference-routing'
     | '/miner-fees'
+    | '/popi-economics'
     | '/score-outliers'
     | '/screener-capacity'
     | '/screener-review-settings'
@@ -297,6 +308,7 @@ export interface FileRouteTypes {
     | '/inference-concurrency'
     | '/inference-routing'
     | '/miner-fees'
+    | '/popi-economics'
     | '/score-outliers'
     | '/screener-capacity'
     | '/screener-review-settings'
@@ -323,6 +335,7 @@ export interface FileRouteTypes {
     | '/_authenticated/inference-concurrency'
     | '/_authenticated/inference-routing'
     | '/_authenticated/miner-fees'
+    | '/_authenticated/popi-economics'
     | '/_authenticated/score-outliers'
     | '/_authenticated/screener-capacity'
     | '/_authenticated/screener-review-settings'
@@ -444,6 +457,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedMinerFeesRouteImport
       parentRoute: typeof AuthenticatedRoute
     }
+    '/_authenticated/popi-economics': {
+      id: '/_authenticated/popi-economics'
+      path: '/popi-economics'
+      fullPath: '/popi-economics'
+      preLoaderRoute: typeof AuthenticatedPopiEconomicsRouteImport
+      parentRoute: typeof AuthenticatedRoute
+    }
     '/_authenticated/score-outliers': {
       id: '/_authenticated/score-outliers'
       path: '/score-outliers'
@@ -557,6 +577,7 @@ interface AuthenticatedRouteChildren {
   AuthenticatedInferenceConcurrencyRoute: typeof AuthenticatedInferenceConcurrencyRoute
   AuthenticatedInferenceRoutingRoute: typeof AuthenticatedInferenceRoutingRoute
   AuthenticatedMinerFeesRoute: typeof AuthenticatedMinerFeesRoute
+  AuthenticatedPopiEconomicsRoute: typeof AuthenticatedPopiEconomicsRoute
   AuthenticatedScoreOutliersRoute: typeof AuthenticatedScoreOutliersRoute
   AuthenticatedScreenerCapacityRoute: typeof AuthenticatedScreenerCapacityRoute
   AuthenticatedScreenerReviewSettingsRoute: typeof AuthenticatedScreenerReviewSettingsRoute
@@ -578,6 +599,7 @@ const AuthenticatedRouteChildren: AuthenticatedRouteChildren = {
     AuthenticatedInferenceConcurrencyRoute,
   AuthenticatedInferenceRoutingRoute: AuthenticatedInferenceRoutingRoute,
   AuthenticatedMinerFeesRoute: AuthenticatedMinerFeesRoute,
+  AuthenticatedPopiEconomicsRoute: AuthenticatedPopiEconomicsRoute,
   AuthenticatedScoreOutliersRoute: AuthenticatedScoreOutliersRoute,
   AuthenticatedScreenerCapacityRoute: AuthenticatedScreenerCapacityRoute,
   AuthenticatedScreenerReviewSettingsRoute:
@@ -602,3 +624,13 @@ const rootRouteChildren: RootRouteChildren = {
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)
   ._addFileTypes<FileRouteTypes>()
+
+import type { getRouter } from './router.tsx'
+import type { startInstance } from './start.ts'
+declare module '@tanstack/react-start' {
+  interface Register {
+    ssr: true
+    router: Awaited<ReturnType<typeof getRouter>>
+    config: Awaited<ReturnType<typeof startInstance.getOptions>>
+  }
+}

@@ -114,18 +114,32 @@ async def get_inference_grant_costs(
     )
     groups = [InferenceGrantCostGroup.model_validate(dict(row)) for row in rows]
     unknown = [group for group in groups if group.classification_basis == "unknown"]
+    chat_cost = sum(group.chat_cost_microusd for group in groups)
+    embedding_cost = sum(group.embedding_cost_microusd for group in groups)
+    decision_cost = sum(group.decision_cost_microusd for group in groups)
+    platform_seed_cost = sum(group.platform_seed_cost_microusd for group in groups)
+    miner_seed_cost = sum(group.miner_seed_cost_microusd for group in groups)
+    platform_actual_cost = sum(group.platform_actual_cost_microusd for group in groups)
+    ledger_cost = sum(group.ledger_cost_microusd for group in groups)
+    unclassified_actual_cost = sum(
+        group.platform_actual_cost_microusd for group in unknown
+    )
+    unclassified_ledger_cost = sum(group.ledger_cost_microusd for group in unknown)
     return InferenceGrantCostSnapshot(
         observed_at=observed_at,
         window_start=window_start,
         window_end=observed_at,
         groups=groups,
-        total_cost_microusd=sum(
-            group.chat_cost_microusd + group.embedding_cost_microusd for group in groups
-        ),
-        unclassified_cost_microusd=sum(
-            group.chat_cost_microusd + group.embedding_cost_microusd
-            for group in unknown
-        ),
+        total_cost_microusd=platform_actual_cost,
+        unclassified_cost_microusd=unclassified_actual_cost,
+        chat_cost_microusd=chat_cost,
+        embedding_cost_microusd=embedding_cost,
+        decision_cost_microusd=decision_cost,
+        platform_seed_cost_microusd=platform_seed_cost,
+        miner_billed_seed_cost_microusd=miner_seed_cost,
+        platform_actual_cost_microusd=platform_actual_cost,
+        ledger_cost_microusd=ledger_cost,
+        unclassified_ledger_cost_microusd=unclassified_ledger_cost,
         grants=sum(group.grants for group in groups),
         unclassified_grants=sum(group.grants for group in unknown),
     )

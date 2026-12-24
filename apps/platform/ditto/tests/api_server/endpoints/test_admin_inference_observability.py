@@ -290,7 +290,104 @@ async def test_grant_costs_require_admin_and_bound_window(
     assert data["provider_bill_reconciled"] is False
     assert data["groups"] == []
     assert data["total_cost_microusd"] == data["unclassified_cost_microusd"] == 0
+    assert data["platform_actual_cost_microusd"] == 0
+    assert data["miner_billed_seed_cost_microusd"] == 0
+    assert data["ledger_cost_microusd"] == 0
     assert data["grants"] == data["unclassified_grants"] == 0
+
+
+async def test_grant_costs_endpoint_exposes_all_four_lanes_and_billing_split(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    _install(app)
+    _install_session(app, session_maker)
+    now = datetime.now(UTC)
+    async with session_maker() as session, session.begin():
+        agent = Agent(
+            agent_id=uuid4(),
+            miner_hotkey=f"miner-{uuid4().hex[:8]}",
+            name="four-lane-costs",
+            sha256=uuid4().hex * 2,
+            status=AgentStatus.EVALUATING,
+            created_at=now,
+        )
+        ticket = ValidatorTicket(
+            agent_id=agent.agent_id,
+            validator_hotkey="validator-four-lane",
+            slot_id="slot-0",
+            status=TicketStatus.ISSUED,
+            issued_at=now - timedelta(hours=1),
+            deadline=now + timedelta(minutes=30),
+            bench_version=18,
+            attempt_count=1,
+        )
+        session.add_all([agent, ticket])
+        await session.flush()
+        session.add(
+            InferenceGrant(
+                grant_id=uuid4(),
+                agent_id=agent.agent_id,
+                bench_version=18,
+                validator_hotkey=ticket.validator_hotkey,
+                slot_id=ticket.slot_id,
+                ticket_deadline=ticket.deadline,
+                status="active",
+                bearer_digest=None,
+                broker_public_key=None,
+                generation=1,
+                allowed_models=["openai/gpt-oss-20b"],
+                route_provider="Groq",
+                route_profile="openrouter-route-test-v1",
+                request_budget=1000,
+                token_budget=1_000_000,
+                embedding_model="test-embedding",
+                embedding_profile="openrouter-embedding-test-v1",
+                embedding_provider="perplexity",
+                embedding_dimensions=768,
+                embedding_request_budget=1000,
+                embedding_token_budget=1_000_000,
+                embedding_request_count=2,
+                embedding_tokens=500,
+                embedding_cost_microusd=4_000,
+                embedding_active_requests=0,
+                request_count=8,
+                prompt_tokens=1_000,
+                completion_tokens=200,
+                cost_microusd=30_000,
+                active_requests=0,
+                decision_request_count=3,
+                decision_tokens=500,
+                decision_cost_microusd=9_000,
+                seed_request_count=5,
+                seed_prompt_tokens=600,
+                seed_completion_tokens=150,
+                seed_cost_microusd=50_000,
+                seed_billing_mode="miner_ditto_balance",
+                ledger_cost_microusd=99_000,
+                expires_at=ticket.deadline,
+                created_at=now - timedelta(minutes=5),
+            )
+        )
+
+    response = await client.get(
+        "/api/v1/admin/inference-grant-costs?hours=24", headers=_HEADERS
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["platform_actual_cost_microusd"] == 43_000
+    assert data["total_cost_microusd"] == 43_000
+    assert data["miner_billed_seed_cost_microusd"] == 50_000
+    assert data["ledger_cost_microusd"] == 99_000
+    assert len(data["groups"]) == 1
+    grp = data["groups"][0]
+    assert grp["decision_cost_microusd"] == 9_000
+    assert grp["seed_cost_microusd"] == 50_000
+    assert grp["platform_seed_cost_microusd"] == 0
+    assert grp["miner_seed_cost_microusd"] == 50_000
+    assert grp["platform_actual_cost_microusd"] == 43_000
+    assert grp["ledger_cost_microusd"] == 99_000
 
 
 async def test_runtime_metrics_handles_seed_chat_rows_without_500(

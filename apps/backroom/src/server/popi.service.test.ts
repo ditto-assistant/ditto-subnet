@@ -1,24 +1,30 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  INFRA_COST_CONFIRMATION,
   listPopiEvaluationsInputSchema,
   mintPopiReceiptInputSchema,
   retryPopiEvaluationInputSchema,
   setPopiSettingsInputSchema,
+  setSn118InfraCostsInputSchema,
   updatePopiTrackInstructionsInputSchema,
   upsertPopiCapabilityInputSchema,
 } from '../lib/popi.schemas'
 import {
+  fetchPopiEconomics,
   fetchPopiStatus,
   fetchPopiTracks,
+  fetchSn118InfraCosts,
   listPopiCapabilities,
   listPopiEvaluations,
   listPopiImpact,
+  listPopiPendingCandidates,
   listPopiReceipts,
   mintPopiReceipt,
   recordPopiEvaluation,
   recordPopiImpact,
   retryPopiEvaluation,
   setPopiSettings,
+  setSn118InfraCosts,
   updatePopiTrackInstructions,
   upsertPopiCapability,
 } from './popi.service'
@@ -812,5 +818,324 @@ describe('popi.service', () => {
     expect(
       JSON.parse(String(fetchMock.mock.calls[5]?.[1]?.body)).settings.impact_thresholds,
     ).toEqual({ ...thresholds, min_gain: 0.03 })
+  })
+
+  it('fetches PoPI economics, pending candidates, infra costs, and updates infra schedule + desktop manual_local evaluations', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'test-token'
+    process.env.DITTO_PLATFORM_API_URL = 'https://platform.test'
+
+    const economicsFixture = {
+      window: 'since_popi_enforce',
+      window_start: '2026-12-20T00:00:00Z',
+      window_end: '2026-12-23T00:00:00Z',
+      window_hours: 72,
+      popi_enforced_at: '2026-12-20T00:00:00Z',
+      tao_usd: 400,
+      tao_usd_source: 'operator_override',
+      tao_usd_observed_at: '2026-12-23T00:00:00Z',
+      fee_revenue: {
+        total_fees_rao: 2_000_000_000,
+        total_fees_tao: 2,
+        total_fees_usd_micros: 800_000_000,
+        agent_uploads_count: 10,
+        agent_uploads_rao: 1_500_000_000,
+        generator_uploads_count: 2,
+        generator_uploads_rao: 400_000_000,
+        readmissions_count: 1,
+        readmissions_rao: 100_000_000,
+        other_count: 0,
+        other_rao: 0,
+        buyback_obligation_rao: 400_000_000,
+        buyback_obligation_usd_micros: 160_000_000,
+        net_retained_fees_rao: 1_600_000_000,
+        net_retained_fees_tao: 1.6,
+        net_retained_fees_usd_micros: 640_000_000,
+      },
+      variable_costs: {
+        hosted_inference: {
+          grants_count: 12,
+          chat_calls: 100,
+          chat_prompt_tokens: 10000,
+          chat_completion_tokens: 5000,
+          chat_cost_microusd: 50_000_000,
+          embedding_calls: 20,
+          embedding_tokens: 4000,
+          embedding_cost_microusd: 2_000_000,
+          decision_calls: 10,
+          decision_tokens: 2000,
+          decision_cost_microusd: 3_000_000,
+          seed_chat_platform_calls: 5,
+          seed_chat_platform_tokens: 1000,
+          seed_chat_platform_cost_microusd: 5_000_000,
+          seed_chat_miner_paid_calls: 4,
+          seed_chat_miner_paid_tokens: 800,
+          seed_chat_miner_paid_cost_microusd: 4_000_000,
+          platform_actual_cost_microusd: 60_000_000,
+          miner_paid_seed_cost_microusd: 4_000_000,
+          ledger_cost_microusd: 65_000_000,
+          by_purpose: [],
+        },
+        council_llm: {
+          evaluations_count: 3,
+          total_votes: 9,
+          metered_votes: 6,
+          unmetered_votes: 3,
+          prompt_tokens: 25000,
+          completion_tokens: 4000,
+          reasoning_tokens: 1000,
+          total_cost_microusd: 1_200_000,
+          cash_cost_microusd: 1_200_000,
+          by_billing_mode: [],
+          by_model_family: [],
+        },
+        cathedral_eval: {
+          bundles_count: 2,
+          accepted_bundles_count: 2,
+          unmetered_bundles_count: 0,
+          total_cost_microusd: 800_000,
+        },
+        total_variable_cost_actual_microusd: 62_000_000,
+        total_variable_cost_ledger_microusd: 67_000_000,
+      },
+      variable_profit: {
+        variable_profit_actual_usd_micros: 578_000_000,
+        variable_margin_actual_bps: 9031,
+        variable_profit_ledger_usd_micros: 573_000_000,
+        variable_margin_ledger_bps: 8953,
+      },
+      fixed_infra: {
+        revision: 1,
+        configured: true,
+        monthly_total_usd_micros: 1_500_000_000,
+        prorated_window_usd_micros: 150_000_000,
+        items: [
+          {
+            key: 'hetzner_screeners',
+            label: 'Hetzner screeners',
+            category: 'screener',
+            monthly_usd_micros: 1_500_000_000,
+            notes: 'AX102 fleet',
+            active: true,
+          },
+        ],
+      },
+      net_profit: {
+        excludes_unconfigured_fixed_infra: false,
+        net_profit_actual_usd_micros: 428_000_000,
+        net_margin_actual_bps: 6688,
+        net_profit_ledger_usd_micros: 423_000_000,
+        net_margin_ledger_bps: 6609,
+      },
+      deferred_liability: {
+        paid_unscored_agents_count: 2,
+        paid_unscored_generators_count: 1,
+        agent_median_cost_microusd: 5_000_000,
+        generator_median_cost_microusd: 2_000_000,
+        estimated_agent_liability_microusd: 10_000_000,
+        estimated_generator_liability_microusd: 2_000_000,
+        total_estimated_liability_microusd: 12_000_000,
+        basis_note: 'Trailing 14d median completed grant cost.',
+      },
+      pre_vs_post_popi: {
+        available: true,
+        pre_popi: {
+          window_start: '2026-12-17T00:00:00Z',
+          window_end: '2026-12-20T00:00:00Z',
+          window_hours: 72,
+          daily_fees_rao: 1_000_000_000,
+          daily_fees_usd_micros: 400_000_000,
+          daily_hosted_inference_actual_microusd: 100_000_000,
+          daily_hosted_inference_ledger_microusd: 110_000_000,
+        },
+        post_popi: {
+          window_start: '2026-12-20T00:00:00Z',
+          window_end: '2026-12-23T00:00:00Z',
+          window_hours: 72,
+          daily_fees_rao: 666_666_667,
+          daily_fees_usd_micros: 266_666_667,
+          daily_hosted_inference_actual_microusd: 20_000_000,
+          daily_hosted_inference_ledger_microusd: 21_666_667,
+        },
+        daily_fees_pct_change: -33.3,
+        daily_hosted_inference_actual_pct_change: -80.0,
+        daily_hosted_inference_ledger_pct_change: -80.3,
+      },
+      popi_context: {
+        mode: 'enforce',
+        effective_burn_bps: 4000,
+        active_agent_receipts: 3,
+        active_generator_receipts: 1,
+        active_security_receipts: 0,
+        gate_slice_active_submissions: 5,
+        council_loop_enabled: false,
+      },
+    }
+
+    const infraViewFixture = {
+      revision: 1,
+      configured: true,
+      monthly_total_usd_micros: 1_500_000_000,
+      items: [
+        {
+          key: 'hetzner_screeners',
+          label: 'Hetzner screeners',
+          category: 'screener',
+          monthly_usd_micros: 1_500_000_000,
+          notes: 'AX102 fleet',
+          active: true,
+        },
+      ],
+      updated_by: 'peyton@heyditto.ai',
+      updated_at: '2026-12-23T00:00:00Z',
+      confirmation_hint: INFRA_COST_CONFIRMATION,
+      recent_revisions: [],
+    }
+
+    const pendingFixture = {
+      as_of: '2026-12-23T00:00:00Z',
+      mode: 'enforce',
+      council_loop_enabled: false,
+      items: [
+        {
+          track: 'agent',
+          submission_id: 'sub-pending-1',
+          miner_coldkey: '5Coldkey',
+          miner_hotkey: '5Hotkey',
+          source_sha256: 'c'.repeat(64),
+          stage1_score: 0.82,
+          submitted_at: '2026-12-23T00:00:00Z',
+          finalized_at: '2026-12-23T00:30:00Z',
+          agent_name: 'memory-agent',
+          agent_version: 4,
+          generator_module: null,
+          is_retry: true,
+          prior_superseded_evaluation_ids: ['11111111-1111-4111-8111-111111111111'],
+        },
+      ],
+      count: 1,
+    }
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify(economicsFixture), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(economicsFixture), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(infraViewFixture), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ...infraViewFixture, revision: 2 }), { status: 200 }),
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify(pendingFixture), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            evaluation_id: 'ev-local-1',
+            council_status: 'accepted',
+            council_billing_mode: 'manual_local',
+            council_cost_microusd: 0,
+          }),
+          { status: 201 },
+        ),
+      )
+
+    const customEcon = await fetchPopiEconomics({
+      window: 'custom',
+      since: '2026-12-23T00:00:00Z',
+      until: '2026-12-23T12:00:00Z',
+    })
+    expect(customEcon.window).toBe('since_popi_enforce')
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
+      '/api/v1/admin/popi/economics?window=custom&since=2026-12-23T00%3A00%3A00Z&until=2026-12-23T12%3A00%3A00Z',
+    )
+
+    const econ = await fetchPopiEconomics({ window: 'since_popi_enforce', tao_usd: 400 })
+    expect(econ.variable_costs.hosted_inference.platform_actual_cost_microusd).toBe(60_000_000)
+    expect(econ.popi_context.council_loop_enabled).toBe(false)
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain(
+      '/api/v1/admin/popi/economics?window=since_popi_enforce&tao_usd=400',
+    )
+
+    const infra = await fetchSn118InfraCosts()
+    expect(infra.revision).toBe(1)
+
+    const savedInfra = await setSn118InfraCosts(
+      {
+        expectedRevision: 1,
+        items: infraViewFixture.items,
+        configured: true,
+        reason: 'Update monthly Hetzner screener server costs',
+        confirmation: INFRA_COST_CONFIRMATION,
+      },
+      'peyton@heyditto.ai',
+    )
+    expect(savedInfra.revision).toBe(2)
+    const infraPutBody = JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body))
+    expect(infraPutBody.expected_revision).toBe(1)
+    expect(infraPutBody.actor).toBe('peyton@heyditto.ai')
+
+    const pending = await listPopiPendingCandidates({
+      track: 'agent',
+      limit: 25,
+      cursor: 'abc-cursor',
+    })
+    expect(pending.count).toBe(1)
+    expect(pending.council_loop_enabled).toBe(false)
+    expect(pending.items[0]?.prior_superseded_evaluation_ids).toEqual([
+      '11111111-1111-4111-8111-111111111111',
+    ])
+    expect(String(fetchMock.mock.calls[4]?.[0])).toContain(
+      '/api/v1/admin/popi/pending-candidates?limit=25&track=agent&cursor=abc-cursor',
+    )
+
+    const manualEval = await recordPopiEvaluation(
+      {
+        track: 'agent',
+        submission_id: 'sub-pending-1',
+        miner_coldkey: '5Coldkey',
+        miner_hotkey: '5Hotkey',
+        source_sha256: 'c'.repeat(64),
+        stage1_gate_passed: true,
+        stage1_score: 0.82,
+        council_billing_mode: 'manual_local',
+        council_votes: [
+          {
+            model_family: 'openai',
+            model_id: 'gpt-5',
+            verdict: 'accept',
+            novelty: 5,
+            generalizability: 5,
+            product_fit: 4,
+            impact_tier: 'T2',
+            rationale: 'Clean generalizable retrieval improvement.',
+            prompt_tokens: 12000,
+            completion_tokens: 900,
+            cost_microusd: 0,
+            cost_source: 'manual_local',
+            billing_mode: 'manual_local',
+          },
+        ],
+      },
+      'peyton@heyditto.ai',
+    )
+    expect(manualEval.council_billing_mode).toBe('manual_local')
+    const evalPostBody = JSON.parse(String(fetchMock.mock.calls[5]?.[1]?.body))
+    expect(evalPostBody.council_billing_mode).toBe('manual_local')
+    expect(evalPostBody.council_votes[0].prompt_tokens).toBe(12000)
+
+    expect(
+      setPopiSettingsInputSchema.safeParse({
+        expectedVersion: 1,
+        settings: { council_loop_enabled: false },
+        reason: 'Pause hosted cloud council loop for desktop T3 review',
+        confirmation: 'APPLY POPI ENFORCE',
+      }).success,
+    ).toBe(true)
+
+    expect(
+      setSn118InfraCostsInputSchema.safeParse({
+        expectedRevision: 0,
+        items: [{ key: 'INVALID KEY', label: 'Bad', category: 'other', monthly_usd_micros: 100 }],
+        reason: 'Invalid slug key should fail',
+        confirmation: INFRA_COST_CONFIRMATION,
+      }).success,
+    ).toBe(false)
   })
 })

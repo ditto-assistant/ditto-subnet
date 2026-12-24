@@ -430,6 +430,11 @@ async def _all_terms(
             )
             await session.rollback()
     readmission = readmission_terms(activation, cost_basis)
+    generator_fee = _fee(
+        effective,
+        "generator",
+        competition_requires_fee=generator.upload_fee_required,
+    )
     return [
         CompetitionSubmissionTerms(
             competition="memory",
@@ -447,7 +452,8 @@ async def _all_terms(
         ),
         CompetitionSubmissionTerms(
             competition="generator",
-            accepting=generator.mode != "off",
+            accepting=generator.accepts_uploads,
+            closed_reason=generator.uploads_closed_reason,
             deliverable=_generator_deliverable(generator),
             cooldown=SubmissionCooldownTerms(
                 seconds=generator.upload_cooldown_seconds,
@@ -455,11 +461,10 @@ async def _all_terms(
                 source="setting",
                 reference="generator_competition.upload_cooldown_seconds",
             ),
-            fee=_fee(
-                effective,
-                "generator",
-                competition_requires_fee=generator.upload_fee_required,
-            ),
+            # Closed uploads charge nothing, whatever the fee switch says.
+            fee=generator_fee
+            if generator.accepts_uploads
+            else generator_fee.model_copy(update={"required": False}),
             terms_endpoint="/api/v1/generator/upload-terms",
         ),
         CompetitionSubmissionTerms(

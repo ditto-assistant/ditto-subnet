@@ -53,7 +53,7 @@ const settings = {
   lease_ttl_seconds: 7200, max_attempts: 6, retry_backoff_seconds: 3600,
   epochs_per_round: 4, counted_columns: 5, challenger_columns: 1, reference_agent_ids: [],
   privacy_window_rounds: 6, onchain_commitment: true, validator_rounds_enabled: false, min_round_validators: 3,
-  upload_fee_required: false, dueling_enabled: false, rounds_per_season: 1,
+  upload_fee_required: false, uploads_paused: false, dueling_enabled: false, rounds_per_season: 1,
   dueling_shadow_bench_version: null,
 }
 // What a Platform that predates the generator upload fee (and the round
@@ -753,6 +753,59 @@ describe('generator competition MCP tools', () => {
       expect(applied.isError).toBeFalsy()
       expect(JSON.parse(String((fetchMock.mock.calls.at(-1) as [string, RequestInit])[1].body)))
         .toMatchObject({ override_scorer_capability: true })
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
+  it('explains a refused dueling stop and passes the override through', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        settings: Record<string, unknown>, override_dueling_stop?: boolean,
+      }
+      if (body.settings.mode === 'off' && !body.override_dueling_stop) {
+        return Response.json(
+          { detail: 'this stops dueling seasons; pass override_dueling_stop' }, { status: 409 },
+        )
+      }
+      return Response.json({
+        revision: 2, parent_revision: 1, scope: '*', settings: body.settings, reason: 'close uploads',
+        actor: session.email, created_at: '2026-12-23T00:00:00Z', checksum: 'b'.repeat(64),
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
+    const write = (overrides: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+      const next: Record<string, unknown> = { ...settings, ...overrides }
+      return client.callTool({
+        name: 'set_generator_competition_settings',
+        arguments: {
+          expectedRevision: 1, settings: next, reason: 'close uploads',
+          confirmation: `APPLY GENERATOR COMPETITION ${String(next.mode).toUpperCase()}`, ...extra,
+        },
+      })
+    }
+    try {
+      const refused = await write({ mode: 'off' })
+      expect(refused.isError).toBe(true)
+      expect((refused.content as Array<{ text: string }>)[0].text).toContain('uploads_paused=true')
+      expect(json(await write({ uploads_paused: true }))).toMatchObject({ settings: { uploads_paused: true } })
+      expect((await write({ mode: 'off' }, { overrideDuelingStop: true })).isError).toBeFalsy()
+
+      // An omitted pause must never reopen uploads.
+      fetchMock.mockClear()
+      const { uploads_paused: _omitted, ...rest } = settings
+      const partial = await client.callTool({
+        name: 'set_generator_competition_settings',
+        arguments: {
+          expectedRevision: 1, settings: rest, reason: 'close uploads',
+          confirmation: 'APPLY GENERATOR COMPETITION SHADOW',
+        },
+      })
+      expect(partial.isError).toBe(true)
+      expect(fetchMock).not.toHaveBeenCalled()
     } finally {
       await client.close()
       await server.close()

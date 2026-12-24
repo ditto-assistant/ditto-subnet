@@ -1300,3 +1300,75 @@ async def test_agent_stage1_quorum_1_under_enforce_runs_parallel(
             now=NOW,
         )
         assert popi_lane.effective_agent_stage1_quorum(view.settings) == 3
+
+
+async def test_loop_disabled_by_settings_skips_cleanly_with_zero_calls(
+    app: FastAPI,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """When council_loop_enabled is False, tick skips cleanly with zero LLM calls."""
+    async with session_maker() as session, session.begin():
+        await popi_lane.apply_settings(
+            session,
+            PopiSettingsUpdate(
+                expected_version=0,
+                settings=PopiSettingsValues(
+                    mode="shadow",
+                    council_loop_enabled=False,
+                ),
+                reason="Run PoPI council manually from desktop T3 Code",
+                actor="peyton@heyditto.ai",
+                confirmation=popi_settings_confirmation("shadow"),
+            ),
+            now=NOW,
+        )
+        bench_v = await active_bench_version(session)
+
+    tar_bytes, sha = _make_tar_gz({"src/agent.py": "def run(): return 99\n"})
+    agent_id = await _seed_scored_agent(
+        session_maker, sha256=sha, composites=(0.82, 0.85, 0.88), bench_version=bench_v
+    )
+
+    storage = FakeStorage({f"{agent_id}/agent.tar.gz": tar_bytes})
+    client = FakeCouncilClient(
+        {
+            "gemini": _vote_json(decision="accept"),
+            "openai": _vote_json(decision="accept"),
+        }
+    )
+    loop = PopiCouncilLoop(
+        session_maker=session_maker,
+        storage=storage,
+        council_config=CouncilConfig(api_key="test-key", actor=COUNCIL_LOOP_ACTOR),
+        client=client,
+        now_fn=lambda: NOW,
+        starter_kit_loader=lambda: {},
+    )
+
+    counters = await loop.tick()
+    assert counters["evaluated"] == 0
+    assert storage.calls == []
+    assert client.calls == []
+    rt = loop.runtime(mode="shadow", council_loop_enabled=False)
+    assert rt.enabled is False
+    assert rt.last_skip_reason == "disabled_by_settings"
+
+    # GET /api/v1/admin/popi/status exposes council_loop_enabled=False / enabled=False.
+    async def _session() -> AsyncIterator[AsyncSession]:
+        async with session_maker() as session:
+            yield session
+
+    app.state.config = replace(app.state.config, admin_api_token=ADMIN_TOKEN)
+    app.dependency_overrides[get_session] = _session
+    app.state.popi_council_loop = loop
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(
+        transport=transport, base_url="http://testserver"
+    ) as http_cli:
+        resp = await http_cli.get("/api/v1/admin/popi/status", headers=ADMIN_HEADERS)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["settings_view"]["settings"]["council_loop_enabled"] is False
+    assert body["council_loop"]["enabled"] is False
+    assert body["council_loop"]["last_skip_reason"] == "disabled_by_settings"

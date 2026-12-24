@@ -798,3 +798,29 @@ def test_shared_flags_accepted_after_nested_subcommands() -> None:
     ):
         ns = parser.parse_args(argv)
         assert ns.network in ("test", "local")
+
+
+def test_paused_uploads_send_no_payment_and_no_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_wallet(monkeypatch, _KEY)
+    archive = tmp_path / "gen.tar.gz"
+    archive.write_bytes(b"bytes")
+    digest = hashlib.sha256(b"bytes").hexdigest()
+    monkeypatch.setattr(
+        gen_cmd, "inspect_archive", lambda *_a, **_kw: {"sha256": digest}
+    )
+    monkeypatch.setattr(gen_cmd, "load_pending_payment", lambda **_kw: None)
+
+    def _pay(**_kw: Any) -> None:
+        raise AssertionError("a paused lane must never be paid")
+
+    monkeypatch.setattr(gen_cmd, "submit_eval_payment", _pay)
+    _FakeClient.terms = {
+        "accepting": False,
+        "payment_required": False,
+        "blockers": ["new generator uploads are paused; do not send a fee"],
+    }
+    with pytest.raises(gen_cmd.MinerCliError, match="uploads are paused"):
+        gen_cmd.run(_upload_args(archive))
+    assert _FakeClient.posted == []

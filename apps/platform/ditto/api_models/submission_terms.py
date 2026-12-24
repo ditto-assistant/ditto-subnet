@@ -141,6 +141,8 @@ class CompetitionSubmissionTerms(BaseModel):
 
     competition: CompetitionId
     accepting: bool
+    closed_reason: str | None = None
+    """Why uploads are closed, in plain words, when the lane says."""
     deliverable: ArtifactContract
     cooldown: SubmissionCooldownTerms
     fee: SubmissionFeeTerms

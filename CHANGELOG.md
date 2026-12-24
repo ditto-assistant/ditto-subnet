@@ -2,6 +2,34 @@
 
 <!-- version list -->
 
+## v0.569.0 (2026-12-23)
+
+### Bug Fixes
+
+- **backroom**: Patch Hono and postcss-selector-parser
+  ([#3954](https://github.com/ditto-assistant/ditto-subnet/pull/3954),
+  [`8e7febf`](https://github.com/ditto-assistant/ditto-subnet/commit/8e7febfc0395b315e4021ab9abeca3c7e280aabd))
+
+### Features
+
+- **platform,backroom**: Add PoPI unit economics, council cost metering, and desktop council feed
+  ([#3953](https://github.com/ditto-assistant/ditto-subnet/pull/3953),
+  [`69fa868`](https://github.com/ditto-assistant/ditto-subnet/commit/69fa8686769895b8f273c4ca745acb2f6688a2b7))
+
+- **platform,backroom**: Pause generator uploads without stopping dueling seasons
+  ([#3942](https://github.com/ditto-assistant/ditto-subnet/pull/3942),
+  [`d6fc8bf`](https://github.com/ditto-assistant/ditto-subnet/commit/d6fc8bf7c2b893b352abecfcfb48d698212199f4))
+
+
+## v0.568.0 (2026-12-23)
+
+### Features
+
+- **platform,backroom**: Score new generators with a single-pass scorer
+  ([#3935](https://github.com/ditto-assistant/ditto-subnet/pull/3935),
+  [`614e0e7`](https://github.com/ditto-assistant/ditto-subnet/commit/614e0e7ba44a2e923e21538850120e2d1be53755))
+
+
 ## v0.567.6 (2026-12-23)
 
 ### Bug Fixes

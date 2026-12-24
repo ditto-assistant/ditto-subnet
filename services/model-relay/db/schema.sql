@@ -1366,6 +1366,18 @@ CREATE FUNCTION public.scores_stderr_projection_refresh() RETURNS trigger
 
 
 --
+-- Name: sn118_infra_cost_revisions_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sn118_infra_cost_revisions_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          RAISE EXCEPTION 'sn118_infra_cost_revisions is append-only';
+        END $$;
+
+
+--
 -- Name: stamp_review_deadline_activation_created_at(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -7448,9 +7460,18 @@ CREATE TABLE public.popi_evaluations (
     superseded_at timestamp with time zone,
     superseded_by text,
     superseded_reason text,
+    council_prompt_tokens bigint DEFAULT 0 NOT NULL,
+    council_completion_tokens bigint DEFAULT 0 NOT NULL,
+    council_reasoning_tokens bigint DEFAULT 0 NOT NULL,
+    council_cost_microusd bigint DEFAULT 0 NOT NULL,
+    council_billing_mode text,
+    council_metered_votes integer DEFAULT 0 NOT NULL,
+    council_unmetered_votes integer DEFAULT 0 NOT NULL,
     CONSTRAINT ck_popi_evaluations_popi_evaluations_blog_url_check CHECK (((cited_blog_url IS NULL) OR ((length(cited_blog_url) >= 1) AND (length(cited_blog_url) <= 512)))),
     CONSTRAINT ck_popi_evaluations_popi_evaluations_cited_sub_check CHECK (((cited_submission_id IS NULL) OR ((length(cited_submission_id) >= 1) AND (length(cited_submission_id) <= 128)))),
     CONSTRAINT ck_popi_evaluations_popi_evaluations_coldkey_check CHECK (((length(miner_coldkey) >= 1) AND (length(miner_coldkey) <= 128))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_council_billing_mode_check CHECK (((council_billing_mode IS NULL) OR (council_billing_mode = ANY (ARRAY['hosted_openrouter'::text, 'direct_provider_key'::text, 'manual_local'::text, 'mixed'::text])))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_council_tokens_non_3c0a CHECK (((council_prompt_tokens >= 0) AND (council_completion_tokens >= 0) AND (council_reasoning_tokens >= 0) AND (council_cost_microusd >= 0) AND (council_metered_votes >= 0) AND (council_unmetered_votes >= 0))),
     CONSTRAINT ck_popi_evaluations_popi_evaluations_disclosure_channel_check CHECK (((disclosure_channel IS NULL) OR (disclosure_channel = ANY (ARRAY['public'::text, 'private_advisory_or_encrypted_submission'::text])))),
     CONSTRAINT ck_popi_evaluations_popi_evaluations_hotkey_check CHECK (((length(miner_hotkey) >= 1) AND (length(miner_hotkey) <= 128))),
     CONSTRAINT ck_popi_evaluations_popi_evaluations_rationale_check CHECK (((public_rationale IS NULL) OR ((length(public_rationale) >= 1) AND (length(public_rationale) <= 2000)))),
@@ -7593,6 +7614,7 @@ CREATE TABLE public.popi_settings (
     agent_stage1_quorum integer DEFAULT 3 NOT NULL,
     security_target_repos jsonb,
     track_instructions jsonb,
+    council_loop_enabled boolean DEFAULT true NOT NULL,
     impact_thresholds jsonb,
     CONSTRAINT ck_popi_settings_popi_settings_agent_bps_check CHECK (((agent_popi_share_bps >= 0) AND (agent_popi_share_bps <= 10000))),
     CONSTRAINT ck_popi_settings_popi_settings_agent_floor_check CHECK (((agent_gate_quality_floor >= (0)::double precision) AND (agent_gate_quality_floor <= (1.0)::double precision))),
@@ -8963,6 +8985,64 @@ CREATE TABLE public.screening_verification_replays (
     CONSTRAINT ck_screening_verification_replays_svrp_policy_check CHECK ((policy_version = 13)),
     CONSTRAINT ck_screening_verification_replays_svrp_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'running'::text, 'reported'::text, 'failed'::text]))),
     CONSTRAINT ck_screening_verification_replays_svrp_verified_storage_e6b8 CHECK (((image_upload_id IS NOT NULL) OR (image_verified_at IS NULL) OR (image_verified_storage_key IS NOT NULL)))
+);
+
+
+--
+-- Name: sn118_infra_cost_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.sn118_infra_cost_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    configured boolean NOT NULL,
+    items_json jsonb NOT NULL,
+    monthly_total_usd_micros bigint NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_sn118_infra_cost_revisions_sn118_infra_cost_revision_0db6 CHECK ((jsonb_typeof(items_json) = 'array'::text)),
+    CONSTRAINT ck_sn118_infra_cost_revisions_sn118_infra_cost_revision_0e7c CHECK (((revision >= 1) AND (parent_revision >= 0) AND (parent_revision = (revision - 1)))),
+    CONSTRAINT ck_sn118_infra_cost_revisions_sn118_infra_cost_revision_1e9e CHECK (((length(actor) >= 1) AND (length(actor) <= 320))),
+    CONSTRAINT ck_sn118_infra_cost_revisions_sn118_infra_cost_revision_ad2a CHECK ((length(reason) >= 8)),
+    CONSTRAINT ck_sn118_infra_cost_revisions_sn118_infra_cost_revision_ceba CHECK ((monthly_total_usd_micros >= 0))
+);
+
+
+--
+-- Name: sn118_infra_cost_revisions_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.sn118_infra_cost_revisions_revision_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: sn118_infra_cost_revisions_revision_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.sn118_infra_cost_revisions_revision_seq OWNED BY public.sn118_infra_cost_revisions.revision;
+
+
+--
+-- Name: sn118_infra_cost_settings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.sn118_infra_cost_settings (
+    id smallint DEFAULT 1 NOT NULL,
+    revision integer DEFAULT 0 NOT NULL,
+    configured boolean DEFAULT false NOT NULL,
+    items_json jsonb DEFAULT '[]'::jsonb NOT NULL,
+    updated_by text,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_sn118_infra_cost_settings_sn118_infra_cost_settings__5d2e CHECK ((revision >= 0)),
+    CONSTRAINT ck_sn118_infra_cost_settings_sn118_infra_cost_settings__6851 CHECK ((id = 1)),
+    CONSTRAINT ck_sn118_infra_cost_settings_sn118_infra_cost_settings__8909 CHECK ((jsonb_typeof(items_json) = 'array'::text))
 );
 
 
@@ -10731,6 +10811,13 @@ ALTER TABLE ONLY public.screener_review_settings_revisions ALTER COLUMN revision
 --
 
 ALTER TABLE ONLY public.screening_review_deadline_activations ALTER COLUMN revision SET DEFAULT nextval('public.screening_review_deadline_activations_revision_seq'::regclass);
+
+
+--
+-- Name: sn118_infra_cost_revisions revision; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.sn118_infra_cost_revisions ALTER COLUMN revision SET DEFAULT nextval('public.sn118_infra_cost_revisions_revision_seq'::regclass);
 
 
 --
@@ -13674,6 +13761,22 @@ ALTER TABLE ONLY public.screening_verification_replays
 
 
 --
+-- Name: sn118_infra_cost_revisions pk_sn118_infra_cost_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.sn118_infra_cost_revisions
+    ADD CONSTRAINT pk_sn118_infra_cost_revisions PRIMARY KEY (revision);
+
+
+--
+-- Name: sn118_infra_cost_settings pk_sn118_infra_cost_settings; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.sn118_infra_cost_settings
+    ADD CONSTRAINT pk_sn118_infra_cost_settings PRIMARY KEY (id);
+
+
+--
 -- Name: source_emission_collector_cursors pk_source_emission_collector_cursors; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -16564,6 +16667,13 @@ CREATE INDEX popi_capabilities_track_shipped_idx ON public.popi_capabilities USI
 
 
 --
+-- Name: popi_evaluations_evaluated_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_evaluations_evaluated_at_idx ON public.popi_evaluations USING btree (evaluated_at);
+
+
+--
 -- Name: popi_evaluations_gate_slice_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -16939,6 +17049,13 @@ CREATE INDEX screening_retry_overrides_agent_created_idx ON public.screening_ret
 --
 
 CREATE INDEX screening_review_usage_recorded_idx ON public.screening_review_usage USING btree (recorded_at);
+
+
+--
+-- Name: sn118_infra_cost_revisions_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX sn118_infra_cost_revisions_created_idx ON public.sn118_infra_cost_revisions USING btree (created_at);
 
 
 --
@@ -18115,6 +18232,20 @@ CREATE TRIGGER screening_review_events_immutable BEFORE DELETE OR UPDATE ON publ
 --
 
 CREATE TRIGGER screening_verification_replay_private_receipts_immutable BEFORE DELETE OR UPDATE ON public.screening_verification_replay_private_receipts FOR EACH ROW EXECUTE FUNCTION public.reject_v13_private_generation_mutation();
+
+
+--
+-- Name: sn118_infra_cost_revisions sn118_infra_cost_revisions_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER sn118_infra_cost_revisions_immutable BEFORE DELETE OR UPDATE ON public.sn118_infra_cost_revisions FOR EACH ROW EXECUTE FUNCTION public.sn118_infra_cost_revisions_immutable();
+
+
+--
+-- Name: sn118_infra_cost_revisions sn118_infra_cost_revisions_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER sn118_infra_cost_revisions_no_truncate BEFORE TRUNCATE ON public.sn118_infra_cost_revisions FOR EACH STATEMENT EXECUTE FUNCTION public.sn118_infra_cost_revisions_immutable();
 
 
 --
