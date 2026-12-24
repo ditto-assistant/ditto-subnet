@@ -156,10 +156,20 @@ prepare_release() {
 
 cleanup_staging_on_exit() { [ -z "$STAGING_DIR" ] || rm -rf -- "$STAGING_DIR"; }
 
+# Turn TERM and INT into an exit, so the armed EXIT trap does the cleanup. The
+# newline and `)` are deliberate. bash 5.2 can run a trap while it is parsing a
+# `$(...)`, and it then parses the trap as part of that substitution: a plain
+# 'exit 143' fails there with "unexpected EOF while looking for matching `)'"
+# and the updater exits 2. The second line closes that parse. Anywhere else the
+# first line has already exited before the second is read.
+arm_signal_exits() {
+  trap $'exit 143\n)' TERM
+  trap $'exit 130\n)' INT
+}
+
 arm_staging_cleanup() {
   trap cleanup_staging_on_exit EXIT
-  trap 'exit 143' TERM
-  trap 'exit 130' INT
+  arm_signal_exits
 }
 
 # Holding the update lock means no other updater owns a staging checkout, so
@@ -433,8 +443,7 @@ restore_fleet_after_abort() {
 
 arm_fleet_restore() {
   trap restore_fleet_after_abort EXIT
-  trap 'exit 143' TERM
-  trap 'exit 130' INT
+  arm_signal_exits
 }
 
 disarm_fleet_restore() {
@@ -688,8 +697,7 @@ restore_roll_after_abort() {
 
 arm_roll_restore() {
   trap restore_roll_after_abort EXIT
-  trap 'exit 143' TERM
-  trap 'exit 130' INT
+  arm_signal_exits
 }
 
 # Rolling activation: flip the release, then let each worker move over as soon
