@@ -680,4 +680,5 @@ class SourceEmissionChain:
             ),
             (),
             (),
+            registered_hotkeys=tuple(sorted(keys.values())),
         )

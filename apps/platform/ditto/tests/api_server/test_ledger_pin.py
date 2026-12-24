@@ -595,6 +595,407 @@ class TestClassifyWithGeneratorShare:
     _EXPECTED = {_HOTKEY_A: 0.75, _HOTKEY_B: 0.25}
 
 
+class TestPopiPinExpectedShares:
+    """PoPI weight envelopes (enforce, hybrid, shadow, off) in pin matching."""
+
+    _POPI_1 = "5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy"
+    _POPI_2 = "5HGjWAeFDfFCWPsjFQdVV2Msvz2XtMktvgocEZcCj68kUMaw"
+    _POPI_3 = "5CiPPseXPECbkjWCa6MnjNokrgYjMqmKndv2rSnekmSK2DjL"
+    _BURN = "5GNJqTPyNqANBkUVMN1LPPrxXnFouWXoe2wNSmmEoLctxiZY"
+
+    def _pin(
+        self,
+        entries: list[LedgerEntry],
+        *,
+        envelope: dict[str, Any] | None = None,
+        extra_served: dict[str, Any] | None = None,
+    ) -> SimpleNamespace:
+        served: dict[str, Any] = {"crown_mode": None, "burn_share": 0.0}
+        if extra_served:
+            served.update(extra_served)
+        if envelope is not None:
+            served["popi_weight_envelope"] = envelope
+        return SimpleNamespace(
+            entries=canonical_entries(entries),
+            context={"served": served},
+            incumbent_agent_id=None,
+        )
+
+    def _legacy_entries(self) -> list[LedgerEntry]:
+        return [
+            _entry(_HOTKEY_A, 0.80, first_seen=_NOW - timedelta(days=2)),
+            _entry(_HOTKEY_B, 0.79, first_seen=_NOW - timedelta(days=1)),
+        ]
+
+    @pytest.mark.parametrize("mode", ["off", "shadow"])
+    def test_off_and_shadow_preserve_legacy_koth_shares(self, mode: str) -> None:
+        from ditto.api_server.ledger_pin import classify_vector_against_pins
+
+        pin = self._pin(
+            self._legacy_entries(),
+            envelope={
+                "mode": mode,
+                "weights": {self._POPI_1: 0.6, self._POPI_2: 0.4},
+                "burn_fraction": 0.5,
+            },
+        )
+        shares = pin_expected_shares(pin)
+        assert shares is not None
+        assert shares[_HOTKEY_A] == pytest.approx(0.65 / 0.79)
+        assert shares[_HOTKEY_B] == pytest.approx(0.14 / 0.79)
+        assert (
+            classify_vector_against_pins(
+                {_HOTKEY_A: 42598, _HOTKEY_B: 9175, self._BURN: 13762},
+                expected_current=shares,
+                expected_previous=None,
+                burn_hotkey=self._BURN,
+            )
+            == "current"
+        )
+        assert (
+            classify_vector_against_pins(
+                {self._POPI_1: 65535, self._POPI_2: 43690, self._BURN: 10000},
+                expected_current=shares,
+                expected_previous=None,
+                burn_hotkey=self._BURN,
+            )
+            == "diverged"
+        )
+
+    def test_enforce_uses_popi_envelope_and_suppresses_legacy_generator_split(
+        self,
+    ) -> None:
+        from ditto.api_server.ledger_pin import (
+            classify_vector_against_pins,
+            pin_expected_burn,
+            pin_generator_fraction,
+        )
+
+        pin = self._pin(
+            self._legacy_entries(),
+            envelope={
+                "mode": "enforce",
+                "weights": {self._POPI_1: 0.48, self._POPI_2: 0.32},
+                "burn_fraction": 0.2,
+                "effective_burn_bps": 2000,
+            },
+            extra_served={"track_shares_bps": {"memory": 9000, "generator": 1000}},
+        )
+        assert pin_generator_fraction(pin.context["served"]) == 0.0
+        shares = pin_expected_shares(pin)
+        assert shares == {
+            self._POPI_1: pytest.approx(0.48),
+            self._POPI_2: pytest.approx(0.32),
+        }
+        assert pin_expected_burn(0.0, shares) == pytest.approx(0.2)
+        # U16-quantized PoPI vector (60/40 miners + 20% burn) matches current.
+        assert (
+            classify_vector_against_pins(
+                {self._POPI_1: 65535, self._POPI_2: 43690, self._BURN: 27306},
+                expected_current=shares,
+                expected_previous=None,
+                burn_hotkey=self._BURN,
+            )
+            == "current"
+        )
+        # Legacy KOTH vector is flagged as diverged.
+        assert (
+            classify_vector_against_pins(
+                {_HOTKEY_A: 42598, _HOTKEY_B: 9175, self._BURN: 13762},
+                expected_current=shares,
+                expected_previous=None,
+                burn_hotkey=self._BURN,
+            )
+            == "diverged"
+        )
+
+    def test_enforce_filters_deregistered_popi_hotkeys_like_validators(self) -> None:
+        from ditto.api_server.ledger_pin import classify_vector_against_pins
+
+        pin = self._pin(
+            self._legacy_entries(),
+            envelope={
+                "mode": "enforce",
+                "weights": {
+                    self._POPI_1: 0.6,
+                    self._POPI_2: 0.2,
+                    self._POPI_3: 0.2,
+                },
+                "burn_fraction": 0.0,
+            },
+        )
+        # Validators drop unregistered _POPI_3 and renormalize 0.6/0.2 -> 0.75/0.25.
+        shares = pin_expected_shares(
+            pin, registered_hotkeys={self._POPI_1, self._POPI_2, self._BURN}
+        )
+        assert shares == {
+            self._POPI_1: pytest.approx(0.75),
+            self._POPI_2: pytest.approx(0.25),
+        }
+        assert (
+            classify_vector_against_pins(
+                {self._POPI_1: 65535, self._POPI_2: 21845},
+                expected_current=shares,
+                expected_previous=None,
+                burn_hotkey=self._BURN,
+            )
+            == "current"
+        )
+
+    def test_enforce_full_burn_matches_burn_only_vector_and_rejects_miners(
+        self,
+    ) -> None:
+        from ditto.api_server.ledger_pin import classify_vector_against_pins
+
+        pin = self._pin(
+            self._legacy_entries(),
+            envelope={
+                "mode": "enforce",
+                "weights": {},
+                "burn_fraction": 1.0,
+                "effective_burn_bps": 10_000,
+            },
+        )
+        shares = pin_expected_shares(pin)
+        assert shares == {}
+        assert (
+            classify_vector_against_pins(
+                {self._BURN: 65535},
+                expected_current=shares,
+                expected_previous=None,
+                burn_hotkey=self._BURN,
+            )
+            == "current"
+        )
+        assert (
+            classify_vector_against_pins(
+                {self._POPI_1: 65535},
+                expected_current=shares,
+                expected_previous=None,
+                burn_hotkey=self._BURN,
+            )
+            == "diverged"
+        )
+
+    def test_hybrid_blends_legacy_and_popi_with_dynamic_burn(self) -> None:
+        from ditto.api_server.ledger_pin import (
+            classify_vector_against_pins,
+            pin_expected_burn,
+        )
+
+        # Single legacy champion (1.0) + 50/50 hybrid with 10% PoPI util
+        # (burn_fraction=0.928 -> 0.5 legacy, 0.036 PoPI, 0.464 burn).
+        champion_only = [_entry(_HOTKEY_A, 0.80, first_seen=_NOW - timedelta(days=2))]
+        pin = self._pin(
+            champion_only,
+            envelope={
+                "mode": "hybrid",
+                "hybrid_popi_share_bps": 5000,
+                "weights": {self._POPI_1: 0.072},
+                "burn_fraction": 0.928,
+                "effective_burn_bps": 9280,
+            },
+        )
+        shares = pin_expected_shares(pin)
+        assert shares == {
+            _HOTKEY_A: pytest.approx(0.5),
+            self._POPI_1: pytest.approx(0.036),
+        }
+        assert pin_expected_burn(0.0, shares) == pytest.approx(0.464)
+        # Blended vector (50000:3600:46400) matches current.
+        assert (
+            classify_vector_against_pins(
+                {_HOTKEY_A: 50_000, self._POPI_1: 3_600, self._BURN: 46_400},
+                expected_current=shares,
+                expected_previous=None,
+                burn_hotkey=self._BURN,
+            )
+            == "current"
+        )
+        # Pure legacy or pure PoPI is diverged.
+        assert (
+            classify_vector_against_pins(
+                {_HOTKEY_A: 65_535},
+                expected_current=shares,
+                expected_previous=None,
+                burn_hotkey=self._BURN,
+            )
+            == "diverged"
+        )
+        assert (
+            classify_vector_against_pins(
+                {self._POPI_1: 65_535},
+                expected_current=shares,
+                expected_previous=None,
+                burn_hotkey=self._BURN,
+            )
+            == "diverged"
+        )
+
+    def test_enforce_composes_with_enforcing_treasury_pin(self) -> None:
+        from ditto.api_server.ledger_pin import (
+            pin_expected_treasury_vector,
+            treasury_vector_matches_pin,
+        )
+        from ditto_screening_protocol.treasury_enforcement import EnforcingTreasuryPin
+
+        fixture_path = (
+            Path(__file__).resolve().parents[5]
+            / "packages/ditto-screening-protocol/tests/fixtures"
+            / "treasury_enforcing_pin_v2.json"
+        )
+        treasury = EnforcingTreasuryPin.model_validate_json(fixture_path.read_text())
+        entries = tuple(self._legacy_entries())
+        served = {
+            "crown_mode": None,
+            "burn_share": 0.0,
+            "treasury_pin": treasury.model_dump(mode="json"),
+            "popi_weight_envelope": {
+                "mode": "enforce",
+                "weights": {self._POPI_1: 0.3, self._POPI_2: 0.2},
+                "burn_fraction": 0.5,
+                "effective_burn_bps": 5000,
+            },
+        }
+        pin = LedgerPin(
+            netuid=treasury.policy.netuid,
+            epoch_index=treasury.epoch_index,
+            last_epoch_block=treasury.first_block,
+            pinned_block=treasury.pinned_block,
+            pinned_block_hash=treasury.pinned_block_hash,
+            pinned_at=_NOW,
+            bench_version=16,
+            entries=entries,
+            context={"served": served},
+            ledger_digest=ledger_digest(canonical_entries(entries), served),
+        )
+        service = treasury.service_bps / 10_000
+        miner_total = (1.0 - service) * 0.5
+        vector = pin_expected_treasury_vector(pin, burn_hotkey=self._BURN)
+        collector = treasury.policy.collector_hotkey
+        assert vector[collector] == pytest.approx(service)
+        assert vector[self._POPI_1] == pytest.approx(miner_total * 0.6)
+        assert vector[self._POPI_2] == pytest.approx(miner_total * 0.4)
+        assert vector[self._BURN] == pytest.approx(1.0 - service - miner_total)
+        assert treasury_vector_matches_pin(vector, pin, burn_hotkey=self._BURN)
+        shares = pin_expected_shares(pin, burn_hotkey=self._BURN)
+        assert shares is not None
+        non_burn = service + miner_total
+        assert shares[collector] == pytest.approx(service / non_burn)
+        assert shares[self._POPI_1] == pytest.approx((miner_total * 0.6) / non_burn)
+        assert shares[self._POPI_2] == pytest.approx((miner_total * 0.4) / non_burn)
+
+    def test_consecutive_popi_epochs_classify_taper_as_current_and_change_as_previous(
+        self,
+    ) -> None:
+        from ditto.api_server.ledger_pin import classify_vector_against_pins
+
+        # Steady-state 72m taper delta (~0.0005) stays within PIN_SHARE_TOLERANCE.
+        prev_steady = self._pin(
+            self._legacy_entries(),
+            envelope={
+                "mode": "enforce",
+                "weights": {self._POPI_1: 0.4500, self._POPI_2: 0.3500},
+                "burn_fraction": 0.2000,
+            },
+        )
+        curr_steady = self._pin(
+            self._legacy_entries(),
+            envelope={
+                "mode": "enforce",
+                "weights": {self._POPI_1: 0.4496, self._POPI_2: 0.3500},
+                "burn_fraction": 0.2004,
+            },
+        )
+        # Epoch N-1 vector revealed during epoch N still matches current.
+        assert (
+            classify_vector_against_pins(
+                {self._POPI_1: 65_535, self._POPI_2: 50_972, self._BURN: 29_127},
+                expected_current=pin_expected_shares(curr_steady),
+                expected_previous=pin_expected_shares(prev_steady),
+                burn_hotkey=self._BURN,
+            )
+            == "current"
+        )
+        # When epoch N adds a new PoPI recipient, epoch N-1 reveals as "previous",
+        # while a genuinely stale vector remains "diverged".
+        curr_changed = self._pin(
+            self._legacy_entries(),
+            envelope={
+                "mode": "enforce",
+                "weights": {
+                    self._POPI_1: 0.40,
+                    self._POPI_2: 0.30,
+                    self._POPI_3: 0.10,
+                },
+                "burn_fraction": 0.20,
+            },
+        )
+        assert (
+            classify_vector_against_pins(
+                {self._POPI_1: 65_535, self._POPI_2: 50_972, self._BURN: 29_127},
+                expected_current=pin_expected_shares(curr_changed),
+                expected_previous=pin_expected_shares(prev_steady),
+                burn_hotkey=self._BURN,
+            )
+            == "previous"
+        )
+        assert (
+            classify_vector_against_pins(
+                {_HOTKEY_A: 65_535, _HOTKEY_B: 14_115},
+                expected_current=pin_expected_shares(curr_changed),
+                expected_previous=pin_expected_shares(prev_steady),
+                burn_hotkey=self._BURN,
+            )
+            == "diverged"
+        )
+
+    def test_empty_expected_shares_with_positive_generator_fraction_is_diverged(
+        self,
+    ) -> None:
+        from ditto.api_server.ledger_pin import (
+            classify_vector_against_pins,
+            pin_generator_fraction,
+        )
+
+        # Hybrid PoPI pin that leaves no paid memory pool while track_shares_bps
+        # still advertises a positive generator share.
+        pin = self._pin(
+            [],
+            envelope={
+                "mode": "hybrid",
+                "popi_blend_bps": 10000,
+                "weights": {},
+                "burn_fraction": 1.0,
+            },
+            extra_served={"track_shares_bps": {"memory": 7000, "generator": 3000}},
+        )
+        expected = pin_expected_shares(pin, burn_hotkey=self._BURN)
+        generator = pin_generator_fraction(pin.context["served"])
+        assert expected == {}
+        assert generator == pytest.approx(0.3)
+        assert (
+            classify_vector_against_pins(
+                {self._POPI_1: 65_535, self._BURN: 1000},
+                expected_current=expected,
+                expected_previous=None,
+                burn_hotkey=self._BURN,
+                generator_current=generator,
+            )
+            == "diverged"
+        )
+        assert (
+            classify_vector_against_pins(
+                {self._BURN: 65_535},
+                expected_current=expected,
+                expected_previous=None,
+                burn_hotkey=self._BURN,
+                generator_current=generator,
+            )
+            == "current"
+        )
+
+
 class TestPinCrownHeir:
     """#2991 review guards for public crown-heir resolution."""
 

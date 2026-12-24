@@ -1374,3 +1374,325 @@ async def test_collector_resolves_pending_payout_with_external_weight_copier(
         assert payout_row.blocked_reason == "insufficient_attributed_stake"
         assert resolution is None
         assert reveal is None or reveal.emission_confirmed_at is None
+
+
+@pytest.mark.parametrize(
+    ("schema_version", "filtered_reveal", "from_substrate"),
+    [
+        (1, True, False),
+        (1, False, False),
+        (2, True, False),
+        (2, False, False),
+        (1, True, True),
+    ],
+)
+async def test_enforce_popi_deregistered_hotkey_filtered_in_collector(
+    app,
+    client,
+    session_maker,
+    monkeypatch,
+    schema_version,
+    filtered_reveal,
+    from_substrate,
+):
+    """Enforce-mode PoPI pins with a deregistered hotkey accept the validator's
+    filtered & renormalized reveal (both V1 and V2, and when legacy rows read
+    Keys from substrate) and reject an unfiltered reveal."""
+    from ditto.api_models.weight_receipt import weight_vector_digest
+    from ditto.tests.api_server.endpoints.test_weight_receipts import (
+        _digest as dig,
+    )
+    from ditto.tests.api_server.endpoints.test_weight_receipts import (
+        _setup_enforcing,
+    )
+
+    monkeypatch.setattr(
+        "ditto.chain.source_emission_verifier.verify_finalized_weight_commit",
+        AsyncMock(),
+    )
+    if schema_version == 2:
+        raw = await _setup_enforcing(app, session_maker, empty=False)
+        collector_hotkey = raw["treasury_pin"]["policy"]["collector_hotkey"]
+    else:
+        raw = await _setup(app, session_maker)
+        collector_hotkey = None
+
+    envelope = {
+        "mode": "enforce",
+        "weights": {"miner": 0.48, "other-miner": 0.16, "deregistered": 0.16},
+        "burn_fraction": 0.2,
+    }
+    async with session_maker() as session, session.begin():
+        row = await session.get(
+            LedgerEpochSnapshot, UUID(raw["provenance"]["ledger_snapshot_id"])
+        )
+        served = {
+            **row.context["served"],
+            "burn_share": 0.1,
+            "popi_weight_envelope": envelope,
+        }
+        row.entries = canonical_entries(LedgerPin.from_row(row).entries)
+        row.context = {"served": served}
+        row.ledger_digest = ledger_digest(row.entries, served)
+        raw["provenance"]["ledger_digest"] = row.ledger_digest
+        session.add(
+            Agent(
+                agent_id=UUID(raw["provenance"]["champion_agent_id"]),
+                miner_hotkey="miner",
+                name="popi-champion",
+                sha256=raw["provenance"]["champion_artifact_sha256"],
+                size_bytes=500000,
+                status=AgentStatus.SCORED,
+            )
+        )
+        await advance_source_emission_cursor(
+            session,
+            netuid=raw["netuid"],
+            block=199,
+            block_hash=_hash(199),
+            expected_block=None,
+            expected_block_hash=None,
+            now=datetime.now(UTC),
+        )
+
+    if schema_version == 2:
+        assert collector_hotkey is not None
+        if filtered_reveal:
+            # 10% service, 90% * 90% * 80% = 64.8% paid miners split 75/25.
+            weights = {
+                collector_hotkey: 0.1,
+                "miner": 0.486,
+                "other-miner": 0.162,
+                "owner": 0.252,
+            }
+        else:
+            # Unfiltered 60/20/20 split with deregistered still present.
+            weights = {
+                collector_hotkey: 0.1,
+                "miner": 0.3888,
+                "other-miner": 0.1296,
+                "deregistered": 0.1296,
+                "owner": 0.252,
+            }
+        uids = {
+            "owner": 0,
+            "miner": 1,
+            "other-miner": 4,
+            "deregistered": 5,
+            collector_hotkey: 3,
+        }
+        registered = ("owner", "miner", "other-miner", collector_hotkey)
+    else:
+        if filtered_reveal:
+            # 10% base burn + 20% PoPI dynamic burn -> 72% paid miners split 75/25.
+            weights = {"miner": 0.54, "other-miner": 0.18, "owner": 0.28}
+        else:
+            # Unfiltered 60/20/20 split with deregistered still present.
+            weights = {
+                "miner": 0.432,
+                "other-miner": 0.144,
+                "deregistered": 0.144,
+                "owner": 0.28,
+            }
+        uids = {"owner": 0, "miner": 1, "other-miner": 4, "deregistered": 5}
+        registered = ("owner", "miner", "other-miner")
+
+    raw["weights"] = weights
+    raw["provenance"]["vector_digest"] = weight_vector_digest(weights)
+    top = max(weights.values())
+    raw["attempt"]["normalized_weights"] = [
+        [uids[hotkey], round(value / top * 65535)] for hotkey, value in weights.items()
+    ]
+    digest_fields = (
+        ("schema_version", "mechanism_id", "weights", "provenance", "treasury_pin")
+        if schema_version == 2
+        else ("schema_version", "mechanism_id", "weights", "provenance")
+    )
+    raw["request_digest"] = dig({name: raw[name] for name in digest_fields})
+
+    posted = await _post(client, _signed(raw))
+    assert posted.status_code == 200, posted.text
+
+    hotkeys_by_uid = {uid: hotkey for hotkey, uid in uids.items()}
+    payout = ChainMinerEmissionReceipt(
+        raw["netuid"],
+        201,
+        _hash(201),
+        1_789_680_000 + 201 * 12,
+        125,
+        191,
+        "owner",
+        (
+            ChainMinerEarning(1, "miner", 540),
+            ChainMinerEarning(4, "other-miner", 180),
+        ),
+        (
+            ChainWeightVector(
+                2,
+                raw["validator_hotkey"],
+                tuple(
+                    ChainWeight(uid, hotkeys_by_uid[uid], value)
+                    for uid, value in sorted(raw["attempt"]["normalized_weights"])
+                ),
+            ),
+        ),
+        (),
+        (),
+        registered_hotkeys=None if from_substrate else registered,
+    )
+
+    if from_substrate:
+
+        async def _query_map(**_kwargs):
+            async def _gen():
+                for uid, hk in enumerate(registered):
+                    yield uid, hk
+
+            return _gen()
+
+        substrate = SimpleNamespace(
+            get_block_hash=AsyncMock(return_value=_hash(200)),
+            query_map=AsyncMock(side_effect=_query_map),
+        )
+    else:
+        substrate = SimpleNamespace()
+
+    collector = _collector(app, session_maker)
+    await collector.process_block(_observed(raw, 200, reveal=True), None)
+    await collector.process_block(_observed(raw, 201, payout=True), payout)
+    confirmed = await collector.resolve_pending_payouts(substrate)
+
+    champion = UUID(raw["provenance"]["champion_agent_id"])
+    async with session_maker() as session:
+        reveal = (await get_king_reveal(session, agent_ids=[champion])).get(champion)
+
+    if filtered_reveal:
+        assert confirmed == 1
+        assert reveal is not None
+        assert reveal.emission_confirmed_at == datetime.fromtimestamp(
+            payout.block_timestamp, UTC
+        )
+        if from_substrate:
+            substrate.get_block_hash.assert_awaited_once_with(200)
+            substrate.query_map.assert_awaited_once()
+    else:
+        assert confirmed == 0
+        assert reveal is None or reveal.emission_confirmed_at is None
+
+
+@pytest.mark.parametrize("mode", ["enforce", "hybrid"])
+async def test_active_popi_payout_without_registered_hotkeys_requires_substrate_queries(
+    app,
+    client,
+    session_maker,
+    monkeypatch,
+    mode,
+):
+    """When an enforce/hybrid PoPI payout lacks receipt-supplied registered
+    hotkeys and the substrate cannot query Keys, resolution must fail closed
+    with ChainConnectionError rather than bypassing registry scoping."""
+    from ditto.api_models.weight_receipt import weight_vector_digest
+    from ditto.chain.errors import ChainConnectionError
+    from ditto.tests.api_server.endpoints.test_weight_receipts import _digest as dig
+
+    monkeypatch.setattr(
+        "ditto.chain.source_emission_verifier.verify_finalized_weight_commit",
+        AsyncMock(),
+    )
+    raw = await _setup(app, session_maker)
+    envelope = {
+        "mode": mode,
+        "weights": {"miner": 0.48, "other-miner": 0.16, "deregistered": 0.16},
+        "burn_fraction": 0.2,
+    }
+    async with session_maker() as session, session.begin():
+        row = await session.get(
+            LedgerEpochSnapshot, UUID(raw["provenance"]["ledger_snapshot_id"])
+        )
+        served = {
+            **row.context["served"],
+            "burn_share": 0.1,
+            "popi_weight_envelope": envelope,
+        }
+        row.entries = canonical_entries(LedgerPin.from_row(row).entries)
+        row.context = {"served": served}
+        row.ledger_digest = ledger_digest(row.entries, served)
+        raw["provenance"]["ledger_digest"] = row.ledger_digest
+        session.add(
+            Agent(
+                agent_id=UUID(raw["provenance"]["champion_agent_id"]),
+                miner_hotkey="miner",
+                name="popi-champion",
+                sha256=raw["provenance"]["champion_artifact_sha256"],
+                size_bytes=500000,
+                status=AgentStatus.SCORED,
+            )
+        )
+        await advance_source_emission_cursor(
+            session,
+            netuid=raw["netuid"],
+            block=199,
+            block_hash=_hash(199),
+            expected_block=None,
+            expected_block_hash=None,
+            now=datetime.now(UTC),
+        )
+
+    weights = {"miner": 0.54, "other-miner": 0.18, "owner": 0.28}
+    uids = {"owner": 0, "miner": 1, "other-miner": 4}
+    raw["weights"] = weights
+    raw["provenance"]["vector_digest"] = weight_vector_digest(weights)
+    top = max(weights.values())
+    raw["attempt"]["normalized_weights"] = [
+        [uids[hotkey], round(value / top * 65535)] for hotkey, value in weights.items()
+    ]
+    raw["request_digest"] = dig(
+        {
+            name: raw[name]
+            for name in ("schema_version", "mechanism_id", "weights", "provenance")
+        }
+    )
+    assert (await _post(client, _signed(raw))).status_code == 200
+
+    hotkeys_by_uid = {uid: hotkey for hotkey, uid in uids.items()}
+    payout = ChainMinerEmissionReceipt(
+        raw["netuid"],
+        201,
+        _hash(201),
+        1_789_680_000 + 201 * 12,
+        125,
+        191,
+        "owner",
+        (
+            ChainMinerEarning(1, "miner", 540),
+            ChainMinerEarning(4, "other-miner", 180),
+        ),
+        (
+            ChainWeightVector(
+                2,
+                raw["validator_hotkey"],
+                tuple(
+                    ChainWeight(uid, hotkeys_by_uid[uid], value)
+                    for uid, value in sorted(raw["attempt"]["normalized_weights"])
+                ),
+            ),
+        ),
+        (),
+        (),
+        registered_hotkeys=None,
+    )
+
+    collector = _collector(app, session_maker)
+    await collector.process_block(_observed(raw, 200, reveal=True), None)
+    await collector.process_block(_observed(raw, 201, payout=True), payout)
+
+    with pytest.raises(
+        ChainConnectionError,
+        match="substrate cannot read payout registered hotkeys",
+    ):
+        await collector.resolve_pending_payouts(SimpleNamespace())
+
+    champion = UUID(raw["provenance"]["champion_agent_id"])
+    async with session_maker() as session:
+        reveal = (await get_king_reveal(session, agent_ids=[champion])).get(champion)
+    assert reveal is None or reveal.emission_confirmed_at is None

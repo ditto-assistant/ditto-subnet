@@ -1299,6 +1299,7 @@ async def _seed_pin(
     tail: tuple[UUID, str],
     incumbent: UUID | None = None,
     crown_mode: str | None = None,
+    popi_weight_envelope: dict | None = None,
 ) -> None:
     """One pin whose stored entries fold to ``champion`` then ``tail``."""
     first_seen = datetime(2026, 9, 1, tzinfo=UTC)
@@ -1318,6 +1319,10 @@ async def _seed_pin(
             "bench_version": _ERA,
         }
 
+    served: dict = {"crown_mode": crown_mode, "burn_share": 0.0}
+    if popi_weight_envelope is not None:
+        served["popi_weight_envelope"] = popi_weight_envelope
+
     async with maker() as session, session.begin():
         session.add(
             LedgerEpochSnapshot(
@@ -1334,7 +1339,7 @@ async def _seed_pin(
                     entry(tail[0], tail[1], 0.79, first_seen + timedelta(hours=1)),
                 ],
                 context={
-                    "served": {"crown_mode": crown_mode, "burn_share": 0.0},
+                    "served": served,
                     "schedule": {"next_epoch_block": epoch_index * 360 + 360},
                 },
                 champion_agent_id=champion[0],
@@ -1477,6 +1482,169 @@ class TestPublicWeightsPinAgreement:
         assert body["pin_agreement"] is None
         assert body["vectors"][0]["matches_pin"] == "unknown"
         assert body["vectors"][0]["fold"] is None
+
+    async def test_popi_enforce_pins_match_popi_vectors_and_flag_stale_legacy(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install_db(app, session_maker)
+        app.state.session_maker = session_maker
+        a, b = uuid4(), uuid4()
+        popi_1 = "5" + "P" * 47
+        popi_2 = "5" + "Q" * 47
+        popi_dereg = "5" + "R" * 47
+        burn = "5" + "Z" * 47
+        # Pin 27140 and 27141 both store legacy entries alongside PoPI enforce.
+        await _seed_pin(
+            session_maker,
+            epoch_index=27_140,
+            champion=(a, _MINER_A),
+            tail=(b, _MINER_B),
+            popi_weight_envelope={
+                "mode": "enforce",
+                "weights": {popi_1: 0.45, popi_2: 0.35},
+                "burn_fraction": 0.20,
+                "effective_burn_bps": 2000,
+            },
+        )
+        await _seed_pin(
+            session_maker,
+            epoch_index=27_141,
+            champion=(a, _MINER_A),
+            tail=(b, _MINER_B),
+            popi_weight_envelope={
+                "mode": "enforce",
+                "weights": {popi_1: 0.60, popi_2: 0.20, popi_dereg: 0.10},
+                "burn_fraction": 0.10,
+                "effective_burn_bps": 1000,
+            },
+        )
+        # Registered hotkeys omit popi_dereg, so validators normalize 0.6/0.2 -> 75/25.
+        snapshot = ChainWeightsSnapshot(
+            netuid=118,
+            block=9_794_160,
+            block_hash="0x" + "ab" * 32,
+            owner_hotkey=burn,
+            registered_hotkeys=frozenset({popi_1, popi_2, _MINER_A, _MINER_B, burn}),
+            vectors=(
+                # Healthy validator on current PoPI pin (75/25 + burn).
+                ChainWeightVector(
+                    validator_uid=25,
+                    validator_hotkey=_VALIDATOR_C,
+                    weights=(
+                        ChainWeight(uid=85, hotkey=popi_1, value=65535),
+                        ChainWeight(uid=60, hotkey=popi_2, value=21845),
+                        ChainWeight(uid=0, hotkey=burn, value=9709),
+                    ),
+                ),
+                # Healthy validator one pin behind (previous PoPI pin 45/35 + burn).
+                ChainWeightVector(
+                    validator_uid=26,
+                    validator_hotkey="5" + "D" * 47,
+                    weights=(
+                        ChainWeight(uid=85, hotkey=popi_1, value=65535),
+                        ChainWeight(uid=60, hotkey=popi_2, value=50972),
+                        ChainWeight(uid=0, hotkey=burn, value=29127),
+                    ),
+                ),
+                # Genuinely stale validator still emitting legacy KOTH weights.
+                ChainWeightVector(
+                    validator_uid=70,
+                    validator_hotkey="5" + "E" * 47,
+                    weights=(
+                        ChainWeight(uid=1, hotkey=_MINER_A, value=42598),
+                        ChainWeight(uid=2, hotkey=_MINER_B, value=9175),
+                    ),
+                ),
+            ),
+        )
+        app.state.chain = SimpleNamespace(get_weights=AsyncMock(return_value=snapshot))
+
+        body = (await client.get("/api/v1/public/weights")).json()
+        by_uid = {vector["validator_uid"]: vector for vector in body["vectors"]}
+        assert by_uid[25]["matches_pin"] == "current"
+        assert by_uid[26]["matches_pin"] == "previous"
+        assert by_uid[70]["matches_pin"] == "diverged"
+        assert body["pin_agreement"] == {
+            "epoch_index": 27_141,
+            "previous_epoch_index": 27_140,
+            "matching": 1,
+            "total": 3,
+        }
+
+    async def test_popi_hybrid_pins_match_blended_vectors(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install_db(app, session_maker)
+        app.state.session_maker = session_maker
+        a, b = uuid4(), uuid4()
+        popi_1 = "5" + "P" * 47
+        burn = "5" + "Z" * 47
+        # Legacy folds to A=65/79, B=14/79; 50/50 hybrid with PoPI burn=0 ->
+        # A=0.5*(65/79), B=0.5*(14/79), popi_1=0.5.
+        await _seed_pin(
+            session_maker,
+            epoch_index=27_142,
+            champion=(a, _MINER_A),
+            tail=(b, _MINER_B),
+            popi_weight_envelope={
+                "mode": "hybrid",
+                "hybrid_popi_share_bps": 5000,
+                "weights": {popi_1: 1.0},
+                "burn_fraction": 0.0,
+            },
+        )
+        snapshot = ChainWeightsSnapshot(
+            netuid=118,
+            block=9_794_520,
+            block_hash="0x" + "cd" * 32,
+            owner_hotkey=burn,
+            registered_hotkeys=frozenset({popi_1, _MINER_A, _MINER_B, burn}),
+            vectors=(
+                ChainWeightVector(
+                    validator_uid=25,
+                    validator_hotkey=_VALIDATOR_C,
+                    weights=(
+                        ChainWeight(uid=85, hotkey=popi_1, value=65535),
+                        ChainWeight(
+                            uid=1,
+                            hotkey=_MINER_A,
+                            value=round(65535 * (65 / 79)),
+                        ),
+                        ChainWeight(
+                            uid=2,
+                            hotkey=_MINER_B,
+                            value=round(65535 * (14 / 79)),
+                        ),
+                    ),
+                ),
+                ChainWeightVector(
+                    validator_uid=70,
+                    validator_hotkey="5" + "E" * 47,
+                    weights=(
+                        ChainWeight(uid=1, hotkey=_MINER_A, value=42598),
+                        ChainWeight(uid=2, hotkey=_MINER_B, value=9175),
+                    ),
+                ),
+            ),
+        )
+        app.state.chain = SimpleNamespace(get_weights=AsyncMock(return_value=snapshot))
+
+        body = (await client.get("/api/v1/public/weights")).json()
+        by_uid = {vector["validator_uid"]: vector for vector in body["vectors"]}
+        assert by_uid[25]["matches_pin"] == "current"
+        assert by_uid[70]["matches_pin"] == "diverged"
+        assert body["pin_agreement"] == {
+            "epoch_index": 27_142,
+            "previous_epoch_index": None,
+            "matching": 1,
+            "total": 2,
+        }
 
 
 class TestPublicValidationFailureCode:

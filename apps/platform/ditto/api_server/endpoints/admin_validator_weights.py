@@ -93,6 +93,7 @@ async def validator_weight_diagnostics(
         pins=pins,
         folds=folds,
         burn_hotkey=snapshot.owner_hotkey,
+        registered_hotkeys=snapshot.registered_hotkeys,
         ignore_invalid_pins=True,
     )
     return ValidatorWeightDiagnosticsResponse(

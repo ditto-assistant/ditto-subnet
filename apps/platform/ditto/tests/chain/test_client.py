@@ -369,6 +369,9 @@ class TestGetWeights:
         assert snapshot.block == 12345
         assert snapshot.block_hash == "0x" + "ab" * 32
         assert snapshot.owner_hotkey == "5" + "B" * 47
+        assert snapshot.registered_hotkeys == frozenset(
+            {"5" + "B" * 47, validator, miner}
+        )
         assert snapshot.vectors[0].validator_uid == 25
         assert snapshot.vectors[0].validator_hotkey == validator
         assert snapshot.vectors[0].weights[0].uid == 169

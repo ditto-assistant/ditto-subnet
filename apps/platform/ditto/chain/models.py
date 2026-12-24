@@ -536,6 +536,9 @@ class ChainWeightsSnapshot:
     block_timestamp: int | None = None
     """Unix seconds of ``block``, the anchor a countdown is measured from."""
 
+    registered_hotkeys: frozenset[str] | None = None
+    """Hotkeys registered on the subnet at ``block``, or ``None`` if omitted."""
+
 
 @dataclass(frozen=True)
 class ChainMinerEarning:
@@ -567,6 +570,7 @@ class ChainMinerEmissionReceipt:
     vectors: tuple[ChainWeightVector, ...]
     validator_last_updates: tuple[tuple[int, int], ...]
     validator_last_update_timestamps: tuple[tuple[int, int], ...]
+    registered_hotkeys: tuple[str, ...] | None = None
 
 
 def _axon_info_to_dict(axon: Any) -> dict[str, Any]:
