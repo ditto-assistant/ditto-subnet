@@ -2,6 +2,61 @@
 
 <!-- version list -->
 
+## v0.575.1 (2026-12-24)
+
+### Bug Fixes
+
+- **dashboard**: Collapse mobile shell header into compact bar and drawer
+  ([#3963](https://github.com/ditto-assistant/ditto-subnet/pull/3963),
+  [`437f795`](https://github.com/ditto-assistant/ditto-subnet/commit/437f7957501c246af6f65d66c894bc4f37a00f4c))
+
+### Chores
+
+- **deps**: Bump alpine 3.25 digest in services/dittobench-api
+  ([#3947](https://github.com/ditto-assistant/ditto-subnet/pull/3947),
+  [`242330d`](https://github.com/ditto-assistant/ditto-subnet/commit/242330df689ef0c9ce20081e02cb87c86408deee))
+
+- **deps**: Bump docker cli to 29.10.2 in services/dittobench-api
+  ([#3941](https://github.com/ditto-assistant/ditto-subnet/pull/3941),
+  [`69633da`](https://github.com/ditto-assistant/ditto-subnet/commit/69633da640e5f166422a221a60838edeb1867b1f))
+
+- **deps**: Bump github actions group with 2 updates
+  ([#3952](https://github.com/ditto-assistant/ditto-subnet/pull/3952),
+  [`5daaaee`](https://github.com/ditto-assistant/ditto-subnet/commit/5daaaee38d5ec1030b65073f9efff9daf7460b8f))
+
+- **deps**: Bump golang.org/x/crypto to 0.62.0 in services/dittobench-api
+  ([#3940](https://github.com/ditto-assistant/ditto-subnet/pull/3940),
+  [`0480d3f`](https://github.com/ditto-assistant/ditto-subnet/commit/0480d3feddb5ac397788b478d5009c1049c4ac4d))
+
+- **deps**: Bump mypy to 2.5.0 in research/dittobench-coding-datagen
+  ([#3944](https://github.com/ditto-assistant/ditto-subnet/pull/3944),
+  [`2694d22`](https://github.com/ditto-assistant/ditto-subnet/commit/2694d2239e49248e504d300b0bb76bd726325bb1))
+
+- **deps**: Bump mypy to 2.5.0 in services/screener-orchestrator
+  ([#3945](https://github.com/ditto-assistant/ditto-subnet/pull/3945),
+  [`8cd314e`](https://github.com/ditto-assistant/ditto-subnet/commit/8cd314e6105ae4d0217a5045f01f4fc4c5495bb2))
+
+- **deps**: Bump python minor/patch group in services/cpm-scorer
+  ([#3849](https://github.com/ditto-assistant/ditto-subnet/pull/3849),
+  [`216f583`](https://github.com/ditto-assistant/ditto-subnet/commit/216f583166f0bb718daa43482fbac334b65ecd1e))
+
+- **deps**: Bump python minor/patch group in workers/screener
+  ([#3948](https://github.com/ditto-assistant/ditto-subnet/pull/3948),
+  [`5f8de5f`](https://github.com/ditto-assistant/ditto-subnet/commit/5f8de5f0717ed2654113b81a41413527200534b9))
+
+- **deps**: Bump tokio to 1.54.2 in miners/dittobench-coding-starter-kit
+  ([#3943](https://github.com/ditto-assistant/ditto-subnet/pull/3943),
+  [`6ed5672`](https://github.com/ditto-assistant/ditto-subnet/commit/6ed56727c6f4b60e509af2fb38847d4404466a2b))
+
+- **deps**: Bump tokio to 1.54.2 in miners/dittobench-router-starter-kit
+  ([#3938](https://github.com/ditto-assistant/ditto-subnet/pull/3938),
+  [`3050881`](https://github.com/ditto-assistant/ditto-subnet/commit/3050881480cbead3b4f1182061dfac4c7a83fbbd))
+
+- **deps**: Bump tokio to 1.54.2 in miners/dittobench-unified-starter-kit
+  ([#3939](https://github.com/ditto-assistant/ditto-subnet/pull/3939),
+  [`0e25802`](https://github.com/ditto-assistant/ditto-subnet/commit/0e25802d15fa4467a1f7d324a5e0636f83bed03d))
+
+
 ## v0.575.0 (2026-12-24)
 
 ### Bug Fixes
