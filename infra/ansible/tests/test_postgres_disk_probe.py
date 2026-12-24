@@ -74,6 +74,19 @@ class DiskProbeTest(unittest.TestCase):
             self.assertNotIn("restart postgresql", block)
             self.assertNotIn("postgres_tuning", block)
 
+    def test_clearing_the_database_removes_every_installed_file(self):
+        tasks = (ROLE / "tasks" / "disk_probe.yml").read_text()
+        removal = tasks.index("state: absent")
+        self.assertLess(tasks.rindex("state: stopped"), removal)
+        teardown = tasks[tasks.rindex("- name:", 0, removal) :]
+        for installed in (
+            "/etc/systemd/system/ditto-postgres-disk-probe.timer",
+            "/etc/systemd/system/ditto-postgres-disk-probe.service",
+            '"{{ postgres_disk_probe_bin }}"',
+        ):
+            self.assertIn(f"- {installed}", teardown)
+        self.assertIn("postgres_disk_probe_database | length == 0", teardown)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,3 +52,30 @@
   when:
     - postgres_disk_probe_database | length == 0
     - postgres_disk_probe_timer_file.stat.exists
+
+- name: Inspect an installed PostgreSQL disk probe service
+  ansible.builtin.stat:
+    path: /etc/systemd/system/ditto-postgres-disk-probe.service
+  register: postgres_disk_probe_service_file
+  when: postgres_disk_probe_database | length == 0
+
+- name: Stop a running PostgreSQL disk probe when no database is named
+  ansible.builtin.systemd:
+    name: ditto-postgres-disk-probe.service
+    state: stopped
+  when:
+    - postgres_disk_probe_database | length == 0
+    - postgres_disk_probe_service_file.stat.exists
+
+# The service unit carries the previous database name, so a leftover copy could
+# still be started by hand and write to it.
+- name: Remove the PostgreSQL disk probe when no database is named
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/ditto-postgres-disk-probe.timer
+    - /etc/systemd/system/ditto-postgres-disk-probe.service
+    - "{{ postgres_disk_probe_bin }}"
+  when: postgres_disk_probe_database | length == 0
+  notify: reload systemd (postgres)
