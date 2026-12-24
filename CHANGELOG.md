@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.575.0 (2026-12-24)
+
+### Bug Fixes
+
+- **release**: Map the removed oracle harness and plan releases on every PR
+  ([#3967](https://github.com/ditto-assistant/ditto-subnet/pull/3967),
+  [`9ab9933`](https://github.com/ditto-assistant/ditto-subnet/commit/9ab99339f1b606b6436b6bf495a6681a21f607f7))
+
+### Features
+
+- **generator**: Build the frontier oracle into the scorer
+  ([#3966](https://github.com/ditto-assistant/ditto-subnet/pull/3966),
+  [`8b4161c`](https://github.com/ditto-assistant/ditto-subnet/commit/8b4161c48fd553a882208f8bb7e6d00a64273efd))
+
+
 ## v0.574.0 (2026-12-24)
 
 ### Features
