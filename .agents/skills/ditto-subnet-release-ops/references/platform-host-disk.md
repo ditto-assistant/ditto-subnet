@@ -90,8 +90,9 @@ then failed to write init files and `current_logfiles.tmp` with ENOSPC.
 
 Run `inspect_platform_postgres.sh` first. The manual
 `Recover Platform PostgreSQL disk capacity` workflow is restricted to main and
-requires `GROW PLATFORM POSTGRES BOOT DISK TO 100GB`. Its infra-apply job validates
-the exact disk name, attachment, and current size (30 or already 100 GB), then
+requires `GROW PLATFORM POSTGRES BOOT DISK TO 200GB`. Its infra-apply job validates
+the exact disk name, attachment, and current size (100 GB, as an older
+snapshot restores, or already 200 GB), then
 grows that disk in place. Its dependent prod job verifies the guest's device,
 filesystem, cloud capacity, and cluster directory before expanding the partition
 and ext4. It restarts the exact PostgreSQL cluster only if readiness remains
