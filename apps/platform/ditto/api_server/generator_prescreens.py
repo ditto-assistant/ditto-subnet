@@ -91,11 +91,14 @@ from ditto.api_server.generator_single_pass import (
     dataset_families,
     failed_run_agents,
     full_panel_size,
+    independent_panel,
+    panel_seats,
     pick_batch,
     refill_panel,
     release_unmeasured,
     requeue_failed,
     runs_left,
+    settle_scores,
     single_pass_active,
     waiting_generators,
 )
@@ -388,6 +391,12 @@ async def open_prescreen(
     return prescreen
 
 
+async def discrimination_floor(session: AsyncSession) -> float:
+    """The score at which the PoPI council considers a generator."""
+    settings, _ = await popi_lane.load_settings(session)
+    return settings.generator_gate_discrimination_floor
+
+
 async def single_pass_blockers(
     session: AsyncSession, *, resolved: ResolvedSettings, now: datetime
 ) -> list[str]:
@@ -449,7 +458,12 @@ async def open_single_pass(
     await session.execute(
         text("SELECT pg_advisory_xact_lock(:key)"), {"key": _OPEN_LOCK_KEY}
     )
-    picked = pick_batch(await waiting_generators(session, settings), settings, now=now)
+    waiting = await waiting_generators(session, settings)
+    panel_owners, spare = await panel_seats(session, settings)
+    if not spare:
+        # Nobody can take a panel owner's own seat; let the others go ahead.
+        waiting = [w for w in waiting if w.row.owner_key not in panel_owners]
+    picked = pick_batch(waiting, settings, now=now, panel_owners=panel_owners)
     if not picked or await single_pass_blockers(session, resolved=resolved, now=now):
         return None
     contract = await choose_round_bench_version(
@@ -468,7 +482,9 @@ async def open_single_pass(
         cases_per_column=settings.cases_per_seed,
         bench_version=contract.bench_version,
         columns=[_column(index, row) for index, row in enumerate(picked)],
-        panel=(await select_round_panel(session, settings)).panel,
+        panel=await independent_panel(
+            session, settings, {row.owner_key for row in picked}
+        ),
         opened_at=now,
         expires_at=now + SINGLE_PASS_TTL,
     )
@@ -507,6 +523,14 @@ async def advance_prescreens(
     requeued = await requeue_failed(session, resolved.settings)
     if requeued:
         notes.append(f"single pass: requeued {requeued} failed in shadow")
+    notes.extend(
+        await settle_scores(
+            session,
+            resolved.settings,
+            floor=await discrimination_floor(session),
+            now=now,
+        )
+    )
     single = await open_single_pass(session, resolved=resolved, now=now)
     if single is not None:
         notes.append(
@@ -554,7 +578,8 @@ async def get_prescreen(
 ) -> GeneratorPrescreen | None:
     stmt = select(GeneratorPrescreen).where(GeneratorPrescreen.prescreen_index == index)
     if for_update:
-        stmt = stmt.with_for_update()
+        # Re-read what an earlier unlocked read of this row left in the session.
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
     return await session.scalar(stmt)
 
 
@@ -1159,7 +1184,11 @@ async def _finish_prescreen(
             failed=[UUID(column["submission_id"]) for column in failed],
         )
         # Whether scores may be written is the live switch, not the batch's.
-        await apply_scores(session, (await load_settings(session)).settings, now=now)
+        live = (await load_settings(session)).settings
+        await settle_scores(
+            session, live, floor=await discrimination_floor(session), now=now
+        )
+        await apply_scores(session, live, now=now)
         await session.flush()
 
 

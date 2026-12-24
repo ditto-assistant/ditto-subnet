@@ -5520,6 +5520,7 @@ CREATE TABLE public.generator_prescreen_attempts (
     detail text,
     issued_at timestamp with time zone NOT NULL,
     finished_at timestamp with time zone,
+    column_id text,
     CONSTRAINT ck_generator_prescreen_attempts_generator_prescreen_att_4823 CHECK ((status = ANY (ARRAY['leased'::text, 'completed'::text, 'failed'::text])))
 );
 
@@ -5569,6 +5570,7 @@ CREATE TABLE public.generator_prescreens (
     closed_at timestamp with time zone,
     void_reason text,
     kind text DEFAULT 'prescreen'::text NOT NULL,
+    oracle jsonb,
     CONSTRAINT ck_generator_prescreens_generator_prescreens_cases_check CHECK (((cases_per_column >= 8) AND (cases_per_column <= 80))),
     CONSTRAINT ck_generator_prescreens_generator_prescreens_index_check CHECK ((prescreen_index >= '1099511627776'::bigint)),
     CONSTRAINT ck_generator_prescreens_generator_prescreens_kind_check CHECK ((kind = ANY (ARRAY['prescreen'::text, 'single_pass'::text]))),
@@ -5946,6 +5948,8 @@ CREATE TABLE public.generator_submissions (
     single_pass_index bigint,
     single_pass_attempts integer DEFAULT 0 NOT NULL,
     single_pass_retry_at timestamp with time zone,
+    single_pass_first_index bigint,
+    single_pass_final_at timestamp with time zone,
     CONSTRAINT ck_generator_submissions_generator_submissions_attempts_check CHECK ((attempts >= 0)),
     CONSTRAINT ck_generator_submissions_generator_submissions_digest_check CHECK (((source_sha256 ~ '^[0-9a-f]{64}$'::text) AND (tree_sha256 ~ '^[0-9a-f]{64}$'::text))),
     CONSTRAINT ck_generator_submissions_generator_submissions_lease_check CHECK ((((lease_id IS NULL) = (lease_expires_at IS NULL)) AND ((lease_id IS NULL) = (lease_run_id IS NULL)))),

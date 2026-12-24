@@ -16533,6 +16533,11 @@ export interface components {
             batch: components["schemas"]["GeneratorPrescreenView"];
             /** Columns */
             columns: components["schemas"]["GeneratorSinglePassColumn"][];
+            /**
+             * Oracle Cost Usd
+             * @default 0
+             */
+            oracle_cost_usd: number;
             /** Panel Cost Usd */
             panel_cost_usd: number;
             /** Results */
@@ -16556,8 +16561,12 @@ export interface components {
             blockers: string[];
             /** Cases Per Generator */
             cases_per_generator: number;
+            /** Checks */
+            checks?: components["schemas"]["GeneratorSinglePassCheck"][];
             /** Failed In Shadow */
             failed_in_shadow?: string[];
+            /** Floor */
+            floor: number;
             /** Generators Per Batch */
             generators_per_batch: number;
             /**
@@ -32478,6 +32487,11 @@ export interface components {
              */
             seeds_per_run: number;
             /**
+             * Single Pass Close Margin
+             * @default 0.05
+             */
+            single_pass_close_margin: number;
+            /**
              * Single Pass Columns
              * @default 3
              */
@@ -32493,6 +32507,16 @@ export interface components {
              * @enum {string}
              */
             single_pass_mode: "off" | "shadow" | "enforce";
+            /**
+             * Single Pass Oracle Max Attempts
+             * @default 4
+             */
+            single_pass_oracle_max_attempts: number;
+            /**
+             * Single Pass Oracle Max Cases
+             * @default 80
+             */
+            single_pass_oracle_max_cases: number;
             /**
              * Skip Unchanged Rounds
              * @default true
@@ -33275,6 +33299,8 @@ export interface components {
              * Format: uuid
              */
             agent_id: string;
+            /** Column Id */
+            column_id?: string | null;
             /** Detail */
             detail: string | null;
             /** Finished At */
@@ -34325,6 +34351,30 @@ export interface components {
              */
             settings_valid: boolean;
         };
+        /**
+         * GeneratorSinglePassCheck
+         * @description A recorded score that is not a ``round_score``, and what it needs.
+         */
+        GeneratorSinglePassCheck: {
+            /** Ceiling */
+            ceiling: number;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Passes */
+            passes: components["schemas"]["GeneratorSinglePassMeasured"][];
+            /** Score */
+            score: number;
+            /**
+             * Step
+             * @enum {string}
+             */
+            step: "rerun" | "oracle" | "second_pass" | "final";
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+        };
         /** GeneratorSinglePassColumn */
         GeneratorSinglePassColumn: {
             /** Column Id */
@@ -34337,6 +34387,8 @@ export interface components {
             generated: boolean | null;
             /** Generation Error */
             generation_error: string | null;
+            /** Independent Agents */
+            independent_agents: number;
             /** Miner Hotkey */
             miner_hotkey: string;
             /** Round Score */
@@ -34379,6 +34431,38 @@ export interface components {
             unsolved: number;
         };
         /**
+         * GeneratorSinglePassMeasured
+         * @description One pass behind a generator's score, and its oracle check.
+         */
+        GeneratorSinglePassMeasured: {
+            /** Attested */
+            attested: number;
+            /** Batch Index */
+            batch_index: number;
+            /** Ceiling */
+            ceiling: number;
+            /** Column Id */
+            column_id: string;
+            /** Independent Agents */
+            independent_agents: number;
+            /** Oracle Held */
+            oracle_held: string | null;
+            /** Oracle Retry At */
+            oracle_retry_at: string | null;
+            /** Oracle Running */
+            oracle_running: boolean;
+            /** Oracle Runs */
+            oracle_runs: number;
+            /** Panel Score */
+            panel_score: number;
+            /** Score */
+            score: number;
+            /** Unanswered */
+            unanswered: number;
+            /** Unsolved */
+            unsolved: number;
+        };
+        /**
          * GeneratorSinglePassWaiting
          * @description One generator waiting for its single pass, in scoring order.
          */
@@ -34393,8 +34477,18 @@ export interface components {
             owner_key: string;
             /** Paid */
             paid: boolean;
+            /**
+             * Panel Owner
+             * @default false
+             */
+            panel_owner: boolean;
             /** Retry At */
             retry_at: string | null;
+            /**
+             * Second Pass
+             * @default false
+             */
+            second_pass: boolean;
             /**
              * Submission Id
              * Format: uuid

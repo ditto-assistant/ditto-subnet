@@ -395,6 +395,22 @@ class GeneratorCompetitionSettings(BaseModel):
     """Batches that may fail to measure a generator, through no fault of its
     own, before it waits for an operator. Raising it returns those generators
     to the queue."""
+    single_pass_close_margin: Annotated[float, Field(ge=0.0, le=0.15)] = 0.05
+    """A first pass this close to the council's floor, on either side, is
+    measured once more on a fresh seed, and the generator's score is the mean
+    of the two. Never more than two. Zero scores every generator once. A
+    revision written before this field existed reads as 0.05."""
+    single_pass_oracle_max_cases: Annotated[int, Field(ge=0, le=MAX_CASES_PER_SEED)] = (
+        MAX_CASES_PER_SEED
+    )
+    """Unsolved cases of one pass the frontier oracle (``frontier_oracle_*``)
+    may answer, and only when they decide whether the generator reaches the
+    floor. The default covers a whole pack. A lower cap never fails a
+    generator: one it leaves undecided waits, and raising the cap goes on from
+    the cases already answered. Zero runs no oracle."""
+    single_pass_oracle_max_attempts: Annotated[int, Field(ge=1, le=10)] = 4
+    """Oracle runs leased for one pass, failed ones included, before it waits
+    for an operator. Raising it resumes."""
 
     unreleased_copy_mode: GeneratorUnreleasedCopyMode = "off"
     """Generator unreleased-copy signal at qualification (SN-520 / SN-479):

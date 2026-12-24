@@ -93,6 +93,8 @@ from ditto.api_server.generator_frontier import (
 )
 from ditto.api_server.generator_prescreens import (
     RunOutcome,
+    batch_settings,
+    discrimination_floor,
     drop_ineligible_prescreen_agents,
     get_prescreen,
     is_prescreen_index,
@@ -126,7 +128,13 @@ from ditto.api_server.generator_rounds import (
 from ditto.api_server.generator_single_pass import (
     KIND_PRESCREEN,
     KIND_SINGLE_PASS,
+    OracleRejected,
+    oracle_work,
+    record_oracle_answers,
     single_pass_active,
+)
+from ditto.api_server.generator_single_pass import (
+    note_oracle_lease as note_single_pass_oracle_lease,
 )
 from ditto.api_server.inference_concurrency_settings import resolved_proxy_config
 from ditto.db.models import (
@@ -335,6 +343,16 @@ async def request_generator_round_job(
             inference_settings=inference_settings,
             slot_settings=slot_settings,
             prescreens_open=rounds_open,
+        )
+    if job is None:
+        job = await _lease_single_pass_oracle_job(
+            session,
+            request=request,
+            payload=payload,
+            now=now,
+            inference_config=inference_config,
+            inference_settings=inference_settings,
+            slot_settings=slot_settings,
         )
     if job is None:
         return _no_work()
@@ -607,10 +625,23 @@ async def _record_prescreen_score(
         raise HTTPException(409, "pre-screen results name another batch")
     row = await get_prescreen(session, found.prescreen_index, for_update=True)
     assert row is not None
-    if row.status != "running":
-        raise HTTPException(409, f"pre-screen is {row.status}; results are closed")
     if ticket.bench_version != row.bench_version:
         raise HTTPException(409, "round lease names another bench version")
+    attempt = await session.get(
+        GeneratorPrescreenAttempt,
+        (
+            row.prescreen_index,
+            agent_id,
+            payload.validator_hotkey,
+            payload.ticket_deadline,
+        ),
+    )
+    if attempt is not None and attempt.column_id is not None:
+        return await _record_single_pass_oracle(
+            session, row=row, attempt=attempt, payload=payload, ticket=ticket, now=now
+        )
+    if row.status != "running":
+        raise HTTPException(409, f"pre-screen is {row.status}; results are closed")
     if agent_id not in {UUID(slot["agent_id"]) for slot in row.panel}:
         raise HTTPException(409, "agent is not on this pre-screen's panel")
     if agent_id not in {UUID(slot["agent_id"]) for slot in seated_panel(row)}:
@@ -632,6 +663,49 @@ async def _record_prescreen_score(
         signature=payload.signature,
         now=now,
     )
+
+
+async def _record_single_pass_oracle(
+    session,  # type: ignore[no-untyped-def]
+    *,
+    row: GeneratorPrescreen,
+    attempt: GeneratorPrescreenAttempt,
+    payload: GeneratorRoundScoreRequest,
+    ticket: ValidatorTicket,
+    now: datetime,
+) -> RunOutcome:
+    """Accept the oracle's signed answers on one scored single-pass column. The
+    next tick rescores the generator with them. A run whose model calls failed
+    upstream is refused, as it is for a round."""
+    assert attempt.column_id is not None
+    if attempt.status != "leased":
+        raise HTTPException(409, "oracle lease is not open")
+    refusal = await oracle_lease_inference_refusal(
+        session, ticket, since=attempt.issued_at
+    )
+    if refusal is not None:
+        raise HTTPException(422, refusal)
+    try:
+        record_oracle_answers(
+            row,
+            attempt.column_id,
+            payload.results,
+            solve_threshold=(await batch_settings(session, row)).solve_threshold,
+            receipt={
+                "agent_id": str(attempt.agent_id),
+                "validator_hotkey": payload.validator_hotkey,
+                "run_id": payload.run_id,
+                "signature": payload.signature,
+                "recorded_at": now.isoformat(),
+            },
+        )
+    except OracleRejected as exc:
+        raise HTTPException(422, str(exc)) from exc
+    await revoke_ticket_inference(session, ticket=ticket, now=now)
+    finish_generator_round_ticket(ticket)
+    attempt.status = "completed"
+    attempt.finished_at = now
+    return "accepted"
 
 
 # Measured GLM-5.3-Flash frontier oracle runs spend ~430k-485k prompt tokens
@@ -799,6 +873,132 @@ async def _lease_oracle_job(
             benchmark_runtime=_generator_round_runtime(inference_settings),
             inference=v._inference_grant_offer(
                 request=request, grant=grant, bench_version=bench_version
+            ),
+        )
+
+
+async def _lease_single_pass_oracle_job(
+    session,  # type: ignore[no-untyped-def]
+    *,
+    request: Request,
+    payload: GeneratorRoundJobRequest,
+    now: datetime,
+    inference_config,  # type: ignore[no-untyped-def]
+    inference_settings,  # type: ignore[no-untyped-def]
+    slot_settings,  # type: ignore[no-untyped-def]
+) -> GeneratorRoundJobResponse | None:
+    """Lease the frontier oracle on one single-pass generator's unsolved cases
+    (``generator_single_pass``, "Oracle"), or None.
+
+    Tried last, so it never takes a slot a panel run needs. The job is the one
+    :func:`_lease_oracle_job` issues for a round, on one column."""
+    async with session.begin():
+        settings = (await load_settings(session)).settings
+        if not single_pass_active(settings):
+            return None
+        heartbeat = await session.get(ValidatorHeartbeat, payload.validator_hotkey)
+        if not oracle_capable(heartbeat):
+            return None
+
+        def model_for(batch: GeneratorPrescreen) -> str | None:
+            return oracle_run_model(
+                {"oracle_model": settings.frontier_oracle_model},
+                bench_version=batch.bench_version,
+            )
+
+        def runnable(batch: GeneratorPrescreen) -> bool:
+            capacity = _round_column_capacity(
+                heartbeat, now=now, bench_version=batch.bench_version
+            )
+            if capacity is None or batch.cases_per_column > capacity:
+                return False
+            model = model_for(batch)
+            return model is None or oracle_model_capable(heartbeat, model)
+
+        work = await oracle_work(
+            session,
+            settings,
+            floor=await discrimination_floor(session),
+            now=now,
+            runnable=runnable,
+        )
+        if work is None or work.batch.dataset_sha256 is None:
+            return None
+        row, dataset_sha256 = work.batch, work.batch.dataset_sha256
+        agent = await session.get(Agent, work.agent_id)
+        refusal = oracle_screened_image_refusal(
+            agent, bench_version=row.bench_version, agent_id=work.agent_id
+        )
+        if refusal is not None:
+            logger.warning("refusing a single-pass oracle job: %s", refusal)
+            return None
+        slot = await v._idle_retest_slot(
+            session,
+            heartbeat=heartbeat,
+            slot_settings=slot_settings,
+            validator_hotkey=payload.validator_hotkey,
+            now=now,
+            lane="round",
+            round_reservation_active=True,
+            requested_slot_id=payload.slot_id,
+        )
+        if slot is None:
+            return None
+        ticket = await issue_generator_round_ticket(
+            session,
+            agent_id=work.agent_id,
+            validator_hotkey=payload.validator_hotkey,
+            now=now,
+            ttl=ROUND_TICKET_TTL,
+            seed=round_ticket_seed(row),
+            dataset_sha256=dataset_sha256,
+            slot_id=slot,
+            bench_version=row.bench_version,
+        )
+        if ticket is None:
+            return None
+        assert agent is not None
+        grant = await ensure_inference_grant(
+            session,
+            ticket=ticket,
+            config=_oracle_inference_config(inference_config, len(work.cases)),
+            model=model_for(row),
+        )
+        if grant is None:
+            raise HTTPException(503, "ticket inference capability is unavailable")
+        session.add(
+            GeneratorPrescreenAttempt(
+                prescreen_index=row.prescreen_index,
+                agent_id=ticket.agent_id,
+                validator_hotkey=payload.validator_hotkey,
+                ticket_deadline=ticket.deadline,
+                slot_id=ticket.slot_id,
+                status="leased",
+                issued_at=now,
+                column_id=work.column_id,
+            )
+        )
+        note_single_pass_oracle_lease(work)
+        contract = benchmark_contract(row.bench_version)
+        return GeneratorRoundJobResponse(
+            round_index=row.prescreen_index,
+            agent_id=agent.agent_id,
+            slot_id=ticket.slot_id,
+            miner_hotkey=agent.miner_hotkey,
+            sha256=agent.sha256,
+            deadline=ticket.deadline,
+            bench_version=row.bench_version,
+            dataset_sha256=dataset_sha256,
+            dataset_mode=GENERATOR_FRONTIER_ORACLE_DATASET_MODE,
+            seed=round_ticket_seed(row),
+            run_size="full",
+            case_count=len(work.cases),
+            oracle_case_ids=work.cases,
+            minimum_screening_policy_version=contract.minimum_screening_policy_version,
+            requires_screened_image=contract.requires_screened_image,
+            benchmark_runtime=_generator_round_runtime(inference_settings),
+            inference=v._inference_grant_offer(
+                request=request, grant=grant, bench_version=row.bench_version
             ),
         )
 

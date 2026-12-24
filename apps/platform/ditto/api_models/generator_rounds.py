@@ -342,6 +342,8 @@ class GeneratorRoundAttemptView(RoundModel):
     detail: str | None
     issued_at: datetime
     finished_at: datetime | None
+    column_id: str | None = None
+    """Set on a single pass's frontier oracle run: the column it answers."""
 
 
 class GeneratorRoundResultView(RoundModel):
@@ -655,6 +657,48 @@ class GeneratorSinglePassWaiting(RoundModel):
     retry_at: datetime | None
     exhausted: bool
     """Out of attempts: raise ``single_pass_max_attempts`` to requeue it."""
+    second_pass: bool = False
+    """Its first pass was a close call, and this is its second and last."""
+    panel_owner: bool = False
+    """Its owner holds a panel seat, so it runs alone on a panel without them.
+    That needs one more ranked agent that can run than ``panel_size``."""
+
+
+class GeneratorSinglePassMeasured(RoundModel):
+    """One pass behind a generator's score, and its oracle check."""
+
+    batch_index: int
+    column_id: str
+    independent_agents: int
+    """Panel agents of other owners that measured it."""
+    panel_score: float
+    """Before any oracle answer."""
+    score: float
+    """With the oracle's attested cases credited."""
+    ceiling: float
+    """If every unanswered case were attested too."""
+    unsolved: int
+    attested: int
+    unanswered: int
+    oracle_runs: int
+    oracle_running: bool
+    oracle_retry_at: datetime | None
+    oracle_held: str | None
+    """Why its oracle check waits for an operator; it is never a fail."""
+
+
+class GeneratorSinglePassCheck(RoundModel):
+    """A recorded score that is not a ``round_score``, and what it needs."""
+
+    submission_id: UUID
+    miner_hotkey: str
+    step: Literal["rerun", "oracle", "second_pass", "final"]
+    """``rerun``: fewer than a full panel of other owners measured it.
+    ``oracle``: its unsolved cases decide it. ``second_pass``: a close call.
+    ``final``: nothing; ``enforce`` applies it."""
+    score: float
+    ceiling: float
+    passes: list[GeneratorSinglePassMeasured]
 
 
 class AdminGeneratorSinglePassStatus(RoundModel):
@@ -670,8 +714,13 @@ class AdminGeneratorSinglePassStatus(RoundModel):
     panel_size: int
     generators_per_batch: int
     waiting: list[GeneratorSinglePassWaiting]
+    floor: float
+    """``generator_gate_discrimination_floor``, which every check compares to."""
+    checks: list[GeneratorSinglePassCheck] = Field(default_factory=list)
+    """Every recorded score not applied yet. Only ``final`` ones ever are."""
     recorded: int
-    """Generators a pass has scored."""
+    """Generators a pass has scored. One waiting for a second pass is in
+    ``waiting`` instead."""
     unapplied: int
     """Of those, how many still have no ``round_score``: all of them in
     ``shadow``, and in ``enforce`` only held, superseded or rejected ones."""
@@ -710,11 +759,15 @@ class GeneratorSinglePassColumn(RoundModel):
     status: str | None
     """``scored``, ``insufficient_panel`` for a pack left unmeasured, or
     ``generation_failed``; only ``scored`` has a score."""
+    independent_agents: int
+    """Seated panel agents of other owners. The generator owner's own agent
+    never counts."""
     score: float | None
+    """This pass alone, with the oracle's attested cases credited."""
     frontier_ceiling: float | None
-    """The score if every unsolved case earned frontier credit, which a pass
-    does not measure. A score below the floor with a ceiling above it is the
-    only kind an oracle could change."""
+    """The score if every unsolved case the oracle has not answered were
+    attested. Only a score below the floor with a ceiling at or above it needs
+    the oracle."""
     round_score: float | None
     """The generator's live first score now."""
     families: list[GeneratorSinglePassFamily]
@@ -732,6 +785,8 @@ class AdminGeneratorSinglePassDetail(RoundModel):
     results: list[GeneratorRoundResultView]
     panel_cost_usd: float
     """Metered inference of every panel run so far, failed ones included."""
+    oracle_cost_usd: float = 0.0
+    """The same for the oracle runs on this batch's unsolved cases."""
 
 
 class GeneratorRoundSkipView(RoundModel):

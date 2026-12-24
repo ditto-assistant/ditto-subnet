@@ -14736,6 +14736,13 @@ class GeneratorSubmission(Base):
     )
     """Batches that failed to measure this generator through no fault of its
     own, and when it may join another."""
+    single_pass_first_index: Mapped[int | None] = mapped_column(BigInteger)
+    """The batch of its first pass, once a close call sent it for a second."""
+    single_pass_final_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True)
+    )
+    """When every check on ``single_pass_score`` was done. Until then the score
+    is provisional and never copied to ``round_score``."""
     name: Mapped[str | None] = mapped_column(Text)
     """Optional miner-chosen display name (1-64 characters), shown with the
     miner's profile on the public generator pages. ``None`` renders a short
@@ -15449,6 +15456,9 @@ class GeneratorPrescreen(Base):
     dataset_bytes: Mapped[bytes | None] = mapped_column(LargeBinary)
     column_cases: Mapped[dict | None] = mapped_column(_NULLABLE_JSON_VARIANT)
     score: Mapped[dict | None] = mapped_column(_NULLABLE_JSON_VARIANT)
+    # A single pass's oracle checks by column id: the case ids last asked, the
+    # answers so far (case id -> attested), and each accepted run's receipt.
+    oracle: Mapped[dict | None] = mapped_column(_NULLABLE_JSON_VARIANT)
     scorer_version: Mapped[str | None] = mapped_column(Text)
     closed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     void_reason: Mapped[str | None] = mapped_column(Text)
@@ -15497,6 +15507,8 @@ class GeneratorPrescreenAttempt(Base):
         TIMESTAMP(timezone=True), nullable=False
     )
     finished_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    # Set for a frontier oracle run on that column of a scored single pass.
+    column_id: Mapped[str | None] = mapped_column(Text)
 
     __table_args__ = (
         ForeignKeyConstraint(
