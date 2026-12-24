@@ -4,10 +4,10 @@ version = "0.1.0"
 description = "Scorer for the SN118 model_context (CPM) track, cpm_score_version 1"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-  "huggingface-hub==2.4.0",
-  "peft==0.21.2",
+  "huggingface-hub==2.7.0",
+  "peft==0.22.0",
   "safetensors==0.8.0",
-  "transformers==5.25.0",
+  "transformers==5.27.1",
 ]
 
 [project.optional-dependencies]
@@ -22,8 +22,8 @@ cpm-scorer = "cpm_scorer.cli:main"
 
 [dependency-groups]
 dev = [
-  "pytest==9.0.3",
-  "ruff==0.15.13",
+  "pytest==9.2.0",
+  "ruff==0.17.7",
 ]
 
 [tool.uv]
