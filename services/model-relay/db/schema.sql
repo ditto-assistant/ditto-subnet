@@ -986,6 +986,18 @@ CREATE FUNCTION public.guard_hosted_grading_insert() RETURNS trigger
 
 
 --
+-- Name: guard_popi_impact_records_append_only(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.guard_popi_impact_records_append_only() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          RAISE EXCEPTION 'popi_impact_records is append-only';
+        END $$;
+
+
+--
 -- Name: guard_validator_ticket_bench_floor(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -7579,6 +7591,49 @@ CREATE TABLE public.popi_evaluations (
 
 
 --
+-- Name: popi_impact_records; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.popi_impact_records (
+    impact_record_id uuid NOT NULL,
+    submission_id text NOT NULL,
+    source_sha256 text NOT NULL,
+    feature_slug text NOT NULL,
+    evaluation_id uuid,
+    receipt_id uuid,
+    metric text NOT NULL,
+    sample_size integer NOT NULL,
+    off_value double precision NOT NULL,
+    on_value double precision NOT NULL,
+    interval_low double precision NOT NULL,
+    interval_high double precision NOT NULL,
+    confidence_level double precision NOT NULL,
+    blind_on_preferred integer,
+    blind_off_preferred integer,
+    blind_ties integer,
+    eval_set_commitment text NOT NULL,
+    code_revision text NOT NULL,
+    outcome text NOT NULL,
+    blind_result text NOT NULL,
+    thresholds_json jsonb NOT NULL,
+    settings_version integer NOT NULL,
+    supersedes_id uuid,
+    correction_reason text,
+    recorded_by text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_blind_counts_check CHECK ((num_nonnulls(blind_on_preferred, blind_off_preferred, blind_ties) = ANY (ARRAY[0, 3]))),
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_blind_result_check CHECK ((blind_result = ANY (ARRAY['preferred'::text, 'no_clear_preference'::text, 'not_run'::text]))),
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_commitment_check CHECK ((eval_set_commitment ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_correction_check CHECK ((((supersedes_id IS NULL) AND (correction_reason IS NULL)) OR ((supersedes_id IS NOT NULL) AND (length(correction_reason) >= 8)))),
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_interval_check CHECK ((interval_low <= interval_high)),
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_outcome_check CHECK ((outcome = ANY (ARRAY['gain'::text, 'neutral'::text, 'harm'::text, 'not_measured'::text]))),
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_sample_check CHECK ((sample_size >= 1)),
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_source_sha_check CHECK ((source_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_subject_check CHECK ((num_nonnulls(evaluation_id, receipt_id) = 1))
+);
+
+
+--
 -- Name: popi_receipts; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -7604,11 +7659,14 @@ CREATE TABLE public.popi_receipts (
     disclosure_channel text,
     target_repo text,
     generator_semver text,
+    impact_record_id uuid,
+    impact_override_reason text,
     CONSTRAINT ck_popi_receipts_popi_receipts_attestation_sha_check CHECK ((private_merge_attestation_sha ~ '^[0-9a-f]{64}$'::text)),
     CONSTRAINT ck_popi_receipts_popi_receipts_coldkey_check CHECK (((length(miner_coldkey) >= 1) AND (length(miner_coldkey) <= 128))),
     CONSTRAINT ck_popi_receipts_popi_receipts_disclosure_channel_check CHECK (((disclosure_channel IS NULL) OR (disclosure_channel = ANY (ARRAY['public'::text, 'private_advisory_or_encrypted_submission'::text])))),
     CONSTRAINT ck_popi_receipts_popi_receipts_generator_semver_check CHECK (((generator_semver IS NULL) OR (generator_semver ~ '^[0-9]+\.[0-9]+\.[0-9]+$'::text))),
     CONSTRAINT ck_popi_receipts_popi_receipts_hotkey_check CHECK (((length(miner_hotkey) >= 1) AND (length(miner_hotkey) <= 128))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_impact_override_reason_check CHECK (((impact_override_reason IS NULL) OR (length(impact_override_reason) >= 8))),
     CONSTRAINT ck_popi_receipts_popi_receipts_minted_by_check CHECK (((length(minted_by) >= 1) AND (length(minted_by) <= 320))),
     CONSTRAINT ck_popi_receipts_popi_receipts_revocation_reason_check CHECK (((revocation_reason IS NULL) OR (length(revocation_reason) >= 8))),
     CONSTRAINT ck_popi_receipts_popi_receipts_slug_check CHECK ((feature_slug ~ '^[a-z0-9][a-z0-9_-]{1,95}$'::text)),
@@ -7659,6 +7717,7 @@ CREATE TABLE public.popi_settings (
     security_target_repos jsonb,
     track_instructions jsonb,
     council_loop_enabled boolean DEFAULT true NOT NULL,
+    impact_thresholds jsonb,
     CONSTRAINT ck_popi_settings_popi_settings_agent_bps_check CHECK (((agent_popi_share_bps >= 0) AND (agent_popi_share_bps <= 10000))),
     CONSTRAINT ck_popi_settings_popi_settings_agent_floor_check CHECK (((agent_gate_quality_floor >= (0)::double precision) AND (agent_gate_quality_floor <= (1.0)::double precision))),
     CONSTRAINT ck_popi_settings_popi_settings_agent_stage1_quorum_check CHECK (((agent_stage1_quorum >= 1) AND (agent_stage1_quorum <= 3))),
@@ -7671,6 +7730,7 @@ CREATE TABLE public.popi_settings (
     CONSTRAINT ck_popi_settings_popi_settings_generator_floor_check CHECK (((generator_gate_discrimination_floor >= (0)::double precision) AND (generator_gate_discrimination_floor <= (1.0)::double precision))),
     CONSTRAINT ck_popi_settings_popi_settings_generator_target_check CHECK (((generator_target_active_credits > (0)::double precision) AND (generator_target_active_credits <= (100000)::double precision))),
     CONSTRAINT ck_popi_settings_popi_settings_hybrid_bps_check CHECK (((hybrid_popi_share_bps >= 0) AND (hybrid_popi_share_bps <= 10000))),
+    CONSTRAINT ck_popi_settings_popi_settings_impact_thresholds_check CHECK (((impact_thresholds IS NULL) OR (jsonb_typeof(impact_thresholds) = 'object'::text))),
     CONSTRAINT ck_popi_settings_popi_settings_min_burn_bps_check CHECK (((min_burn_bps >= 0) AND (min_burn_bps <= 10000))),
     CONSTRAINT ck_popi_settings_popi_settings_mode_check CHECK ((mode = ANY (ARRAY['off'::text, 'shadow'::text, 'hybrid'::text, 'enforce'::text]))),
     CONSTRAINT ck_popi_settings_popi_settings_security_bps_check CHECK (((security_popi_share_bps >= 0) AND (security_popi_share_bps <= 10000))),
@@ -13562,6 +13622,14 @@ ALTER TABLE ONLY public.popi_evaluations
 
 
 --
+-- Name: popi_impact_records pk_popi_impact_records; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_impact_records
+    ADD CONSTRAINT pk_popi_impact_records PRIMARY KEY (impact_record_id);
+
+
+--
 -- Name: popi_receipts pk_popi_receipts; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -14199,6 +14267,14 @@ ALTER TABLE ONLY public.validator_weights_fold_history
 
 ALTER TABLE ONLY public.watcher_events
     ADD CONSTRAINT pk_watcher_events PRIMARY KEY (seq);
+
+
+--
+-- Name: popi_impact_records popi_impact_records_supersedes_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_impact_records
+    ADD CONSTRAINT popi_impact_records_supersedes_uq UNIQUE (supersedes_id);
 
 
 --
@@ -16774,6 +16850,20 @@ CREATE INDEX popi_evaluations_track_eval_idx ON public.popi_evaluations USING bt
 
 
 --
+-- Name: popi_impact_records_feature_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_impact_records_feature_idx ON public.popi_impact_records USING btree (submission_id, feature_slug, created_at);
+
+
+--
+-- Name: popi_impact_records_root_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX popi_impact_records_root_uq ON public.popi_impact_records USING btree (submission_id, feature_slug) WHERE (supersedes_id IS NULL);
+
+
+--
 -- Name: popi_receipts_coldkey_shipped_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -18206,6 +18296,20 @@ CREATE TRIGGER miner_github_operator_revocations_immutable BEFORE DELETE OR UPDA
 --
 
 CREATE TRIGGER miner_github_operator_revocations_no_truncate BEFORE TRUNCATE ON public.miner_github_operator_revocations FOR EACH STATEMENT EXECUTE FUNCTION public.contributor_identity_immutable();
+
+
+--
+-- Name: popi_impact_records popi_impact_records_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER popi_impact_records_immutable BEFORE DELETE OR UPDATE ON public.popi_impact_records FOR EACH ROW EXECUTE FUNCTION public.guard_popi_impact_records_append_only();
+
+
+--
+-- Name: popi_impact_records popi_impact_records_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER popi_impact_records_no_truncate BEFORE TRUNCATE ON public.popi_impact_records FOR EACH STATEMENT EXECUTE FUNCTION public.guard_popi_impact_records_append_only();
 
 
 --
@@ -20369,6 +20473,38 @@ ALTER TABLE ONLY public.miner_session_tokens
 
 ALTER TABLE ONLY public.name_claim_endorsements
     ADD CONSTRAINT name_claim_endorsements_claim_id_fkey FOREIGN KEY (claim_id) REFERENCES public.name_claims(claim_id) ON DELETE CASCADE;
+
+
+--
+-- Name: popi_impact_records popi_impact_records_evaluation_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_impact_records
+    ADD CONSTRAINT popi_impact_records_evaluation_fkey FOREIGN KEY (evaluation_id) REFERENCES public.popi_evaluations(evaluation_id);
+
+
+--
+-- Name: popi_impact_records popi_impact_records_receipt_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_impact_records
+    ADD CONSTRAINT popi_impact_records_receipt_fkey FOREIGN KEY (receipt_id) REFERENCES public.popi_receipts(receipt_id);
+
+
+--
+-- Name: popi_impact_records popi_impact_records_supersedes_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_impact_records
+    ADD CONSTRAINT popi_impact_records_supersedes_fkey FOREIGN KEY (supersedes_id) REFERENCES public.popi_impact_records(impact_record_id);
+
+
+--
+-- Name: popi_receipts popi_receipts_impact_record_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_receipts
+    ADD CONSTRAINT popi_receipts_impact_record_fkey FOREIGN KEY (impact_record_id) REFERENCES public.popi_impact_records(impact_record_id);
 
 
 --

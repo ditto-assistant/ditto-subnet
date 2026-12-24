@@ -4466,6 +4466,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/popi/impact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Popi Impact Records
+         * @description Impact records newest first, including replaced ones by default.
+         */
+        get: operations["list_popi_impact_records_api_v1_admin_popi_impact_get"];
+        put?: never;
+        /** Record Popi Impact */
+        post: operations["record_popi_impact_api_v1_admin_popi_impact_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/popi/infra-costs": {
         parameters: {
             query?: never;
@@ -42806,6 +42827,21 @@ export interface components {
             window_index: number;
         };
         /**
+         * PopiBlindComparison
+         * @description Counts from a comparison where graders did not know which side was which.
+         */
+        PopiBlindComparison: {
+            /** Off Preferred */
+            off_preferred: number;
+            /** On Preferred */
+            on_preferred: number;
+            /**
+             * Ties
+             * @default 0
+             */
+            ties: number;
+        };
+        /**
          * PopiBucketUtilization
          * @description Per-bucket active innovation load, target capacity, and burn breakdown.
          */
@@ -43366,6 +43402,8 @@ export interface components {
             fix_merged: boolean;
             /** Gate Slice Eligible */
             gate_slice_eligible: boolean;
+            /** Impact */
+            impact?: components["schemas"]["PopiImpactSummary"][];
             /** Miner Coldkey */
             miner_coldkey: string;
             /** Miner Hotkey */
@@ -43517,6 +43555,216 @@ export interface components {
             seed_chat_platform_cost_microusd: number;
             /** Seed Chat Platform Tokens */
             seed_chat_platform_tokens: number;
+        };
+        /** PopiImpactRecordPage */
+        PopiImpactRecordPage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["PopiImpactRecordRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /**
+         * PopiImpactRecordRequest
+         * @description Append one on/off result. The server decides the outcome from the numbers.
+         *
+         *     ``off_value``, ``on_value`` and the interval of ``on_value - off_value`` are
+         *     fractions where higher is better. Public endpoints show the outcome label
+         *     only. Everything else stays in Backroom.
+         */
+        PopiImpactRecordRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            blind_comparison?: components["schemas"]["PopiBlindComparison"] | null;
+            /** Code Revision */
+            code_revision: string;
+            /**
+             * Confidence Level
+             * @default 0.95
+             */
+            confidence_level: number;
+            /** Confirmation */
+            confirmation: string;
+            /** Correction Reason */
+            correction_reason?: string | null;
+            /** Eval Set Commitment */
+            eval_set_commitment: string;
+            /** Evaluation Id */
+            evaluation_id?: string | null;
+            /** Feature Slug */
+            feature_slug?: string | null;
+            /** Interval High */
+            interval_high: number;
+            /** Interval Low */
+            interval_low: number;
+            /** Metric */
+            metric: string;
+            /** Off Value */
+            off_value: number;
+            /** On Value */
+            on_value: number;
+            /** Receipt Id */
+            receipt_id?: string | null;
+            /** Sample Size */
+            sample_size: number;
+            /** Supersedes Id */
+            supersedes_id?: string | null;
+        };
+        /**
+         * PopiImpactRecordRow
+         * @description One stored on/off result with the thresholds that decided its outcome.
+         */
+        PopiImpactRecordRow: {
+            /** Blind Off Preferred */
+            blind_off_preferred?: number | null;
+            /** Blind On Preferred */
+            blind_on_preferred?: number | null;
+            /**
+             * Blind Result
+             * @enum {string}
+             */
+            blind_result: "preferred" | "no_clear_preference" | "not_run";
+            /** Blind Ties */
+            blind_ties?: number | null;
+            /** Code Revision */
+            code_revision: string;
+            /** Confidence Level */
+            confidence_level: number;
+            /** Correction Reason */
+            correction_reason?: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Effect */
+            effect: number;
+            /** Eval Set Commitment */
+            eval_set_commitment: string;
+            /** Evaluation Id */
+            evaluation_id?: string | null;
+            /** Feature Slug */
+            feature_slug: string;
+            /**
+             * Impact Record Id
+             * Format: uuid
+             */
+            impact_record_id: string;
+            /** Interval High */
+            interval_high: number;
+            /** Interval Low */
+            interval_low: number;
+            /** Label */
+            label: string;
+            /** Metric */
+            metric: string;
+            /** Mintable */
+            mintable: boolean;
+            /** Off Value */
+            off_value: number;
+            /** On Value */
+            on_value: number;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "gain" | "neutral" | "harm" | "not_measured";
+            /** Outcome Detail */
+            outcome_detail: string;
+            /** Receipt Id */
+            receipt_id?: string | null;
+            /** Recorded By */
+            recorded_by: string;
+            /** Sample Size */
+            sample_size: number;
+            /** Settings Version */
+            settings_version: number;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Submission Id */
+            submission_id: string;
+            /** Superseded By Id */
+            superseded_by_id?: string | null;
+            /** Supersedes Id */
+            supersedes_id?: string | null;
+            thresholds: components["schemas"]["PopiImpactThresholds"];
+        };
+        /**
+         * PopiImpactSummary
+         * @description Public impact label for one agent feature. Details stay in Backroom.
+         */
+        PopiImpactSummary: {
+            /** Feature Slug */
+            feature_slug?: string | null;
+            /**
+             * Label
+             * @default Impact not measured
+             */
+            label: string;
+            /**
+             * Outcome
+             * @default not_measured
+             * @enum {string}
+             */
+            outcome: "gain" | "neutral" | "harm" | "not_measured";
+        };
+        /**
+         * PopiImpactThresholds
+         * @description Thresholds for the agent receipt impact rule.
+         *
+         *     The subnet owner approved these defaults on 2026-12-23. ``owner_confirmed``
+         *     stays ``False`` until an operator records that approval in the audited
+         *     settings. Values are fractions, so ``0.02`` means 2 points.
+         */
+        PopiImpactThresholds: {
+            /**
+             * Max Neutral Drop
+             * @description Drop a neutral result must rule out.
+             * @default 0.01
+             */
+            max_neutral_drop: number;
+            /**
+             * Min Blind Comparisons
+             * @description Fewest blind comparisons.
+             * @default 100
+             */
+            min_blind_comparisons: number;
+            /**
+             * Min Blind Preference
+             * @description Share that must prefer the feature.
+             * @default 0.6
+             */
+            min_blind_preference: number;
+            /**
+             * Min Confidence Level
+             * @description Lowest accepted interval level.
+             * @default 0.95
+             */
+            min_confidence_level: number;
+            /**
+             * Min Gain
+             * @description Smallest effect called a gain.
+             * @default 0.02
+             */
+            min_gain: number;
+            /**
+             * Min Sample Size
+             * @description Fewest on/off pairs that count.
+             * @default 1000
+             */
+            min_sample_size: number;
+            /**
+             * Owner Confirmed
+             * @description The subnet owner approved these numbers.
+             * @default false
+             */
+            owner_confirmed: boolean;
         };
         /**
          * PopiMinerWeightRow
@@ -43862,6 +44110,7 @@ export interface components {
              * @default https://dittobench.ai/reviews
              */
             github_link_url: string;
+            impact_thresholds?: components["schemas"]["PopiImpactThresholds"];
             /**
              * Leaderboard Url
              * @default /api/v1/public/popi/leaderboard
@@ -43929,6 +44178,10 @@ export interface components {
             feature_title: string;
             /** Generator Semver */
             generator_semver?: string | null;
+            /** Impact Override Confirmation */
+            impact_override_confirmation?: string | null;
+            /** Impact Override Reason */
+            impact_override_reason?: string | null;
             /**
              * Impact Tier
              * @enum {string}
@@ -44007,6 +44260,16 @@ export interface components {
             feature_title: string;
             /** Generator Semver */
             generator_semver?: string | null;
+            impact?: components["schemas"]["PopiImpactSummary"] | null;
+            /**
+             * Impact Override
+             * @default false
+             */
+            impact_override: boolean;
+            /** Impact Override Reason */
+            impact_override_reason?: string | null;
+            /** Impact Record Id */
+            impact_record_id?: string | null;
             /**
              * Impact Tier
              * @enum {string}
@@ -44229,6 +44492,7 @@ export interface components {
              * @default 5000
              */
             hybrid_popi_share_bps: number;
+            impact_thresholds?: components["schemas"]["PopiImpactThresholds"];
             /**
              * Min Burn Bps
              * @default 0
@@ -44318,6 +44582,16 @@ export interface components {
              * @default 0
              */
             active_security_receipts: number;
+            /**
+             * Agent Receipts Impact Not Measured
+             * @default 0
+             */
+            agent_receipts_impact_not_measured: number;
+            /**
+             * Agent Receipts Impact Override
+             * @default 0
+             */
+            agent_receipts_impact_override: number;
             /**
              * As Of
              * Format: date-time
@@ -71836,6 +72110,78 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PopiEvaluationRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_popi_impact_records_api_v1_admin_popi_impact_get: {
+        parameters: {
+            query?: {
+                submission_id?: string | null;
+                feature_slug?: string | null;
+                include_superseded?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiImpactRecordPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_popi_impact_api_v1_admin_popi_impact_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiImpactRecordRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiImpactRecordRow"];
                 };
             };
             /** @description Validation Error */

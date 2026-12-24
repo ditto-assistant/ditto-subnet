@@ -607,6 +607,23 @@ class ApiClient:
         result: dict[str, Any] = response.json()
         return result
 
+    def get_popi_receipts(
+        self,
+        *,
+        track: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Fetch active public PoPI receipts with their impact labels."""
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        if track is not None:
+            params["track"] = track
+        response = self._request("GET", "/api/v1/public/popi/receipts", params=params)
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="popi receipts"))
+        result: dict[str, Any] = response.json()
+        return result
+
     def get_popi_evaluations(
         self,
         *,

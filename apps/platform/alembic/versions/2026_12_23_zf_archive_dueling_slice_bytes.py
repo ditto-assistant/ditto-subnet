@@ -1,7 +1,7 @@
 """Archive dueling slice bytes to private object storage; sample the DB disk.
 
 Revision ID: 08ba37f5ba93
-Revises: c05a7d3e2f96
+Revises: c3f81d7a2e96
 Create Date: 2026-12-23
 
 ``dueling_slice_preparations`` records where each archived slice is and what
@@ -18,7 +18,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "08ba37f5ba93"
-down_revision: str | Sequence[str] | None = "c05a7d3e2f96"
+down_revision: str | Sequence[str] | None = "c3f81d7a2e96"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

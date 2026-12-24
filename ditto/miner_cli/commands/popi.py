@@ -7,6 +7,8 @@ Read-only public observability commands backed by ``/api/v1/public/popi/*``:
 * ``capabilities [--track agent|generator|mac_runner_security] [--json]``:
   Public Shipped-Capabilities Catalog ("Already Shipped" map) and Mac Runner
   Security & Pentest rubric.
+* ``receipts [--track agent|generator|mac_runner_security] [--json]``: active
+  receipts with the measured-impact label and any impact override.
 * ``status <submission_id> [--json]``: Stage-1 Researchability Gate result,
   Multi-Model Council verdict, structured rejection code, disclosure metadata,
   and cited blog link.
@@ -135,6 +137,30 @@ def add_subparser(
         help="Emit the raw JSON response.",
     )
     capabilities.set_defaults(func=run)
+
+    receipts = subs.add_parser(
+        "receipts",
+        help="List active receipts with their measured-impact label.",
+        parents=sub_parents,
+    )
+    receipts.add_argument(
+        "--track",
+        choices=("agent", "generator", "mac_runner_security"),
+        default=None,
+        help="Filter receipts by track (agent, generator, or mac_runner_security).",
+    )
+    receipts.add_argument(
+        "--limit",
+        type=int,
+        default=100,
+        help="Maximum receipts to fetch (1-200, default: 100).",
+    )
+    receipts.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit the raw JSON response.",
+    )
+    receipts.set_defaults(func=run)
 
     status = subs.add_parser(
         "status",
@@ -317,6 +343,59 @@ def _run_capabilities(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_receipts(args: argparse.Namespace) -> int:
+    network = resolve_network(args.network)
+    limit = _bounded_limit(args.limit)
+    with ApiClient(base_url=network.api_url) as client:
+        data = client.get_popi_receipts(track=args.track, limit=limit)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    items: list[dict[str, Any]] = data.get("items") or []
+    track_note = f" (track={args.track})" if args.track else ""
+    print(
+        f"PoPI Receipts{track_note}: {format_int(data.get('count', len(items)))} active"
+    )
+    if not items:
+        print("(no active receipts found)")
+        return 0
+    rows = []
+    for item in items:
+        # Only agent receipts carry an impact label.
+        impact = item.get("impact") or {}
+        label = str(impact.get("label") or "-")
+        if item.get("impact_override"):
+            label += " (override)"
+        rows.append(
+            [
+                str(item.get("track") or "-"),
+                str(item.get("feature_slug") or "-"),
+                str(item.get("impact_tier") or "-"),
+                _fmt_num(item.get("current_effective_credit")),
+                label,
+                short_ts(item.get("shipped_at")),
+            ]
+        )
+    print(
+        format_table(["TRACK", "FEATURE", "TIER", "CREDIT", "IMPACT", "SHIPPED"], rows)
+    )
+    for item in items:
+        if item.get("impact_override_reason"):
+            print(
+                f"Override for {item.get('feature_slug')}: "
+                f"{item['impact_override_reason']}"
+            )
+    if any(
+        (item.get("impact") or {}).get("outcome") == "not_measured" for item in items
+    ):
+        print(
+            '"Impact not measured" means there is no on/off result yet, or too little '
+            "data to tell."
+        )
+    return 0
+
+
 def _run_status(args: argparse.Namespace) -> int:
     submission_id = str(args.submission_id).strip()
     if not submission_id:
@@ -376,6 +455,9 @@ def _run_status(args: argparse.Namespace) -> int:
             f"(score={gate_score}, gate_slice_eligible={gate_slice})"
         )
         print(f"  Council Verdict: {council} (recommended_tier={tier})")
+        if raw_track == "agent" and (council == "accepted" or ev.get("impact")):
+            labels = [str(i.get("label") or "-") for i in ev.get("impact") or []]
+            print(f"  Impact: {'; '.join(labels) or 'Impact not measured'}")
         if ev.get("rejection_code"):
             print(f"  Rejection Code: {ev['rejection_code']}")
         if ev.get("public_rationale"):
@@ -415,6 +497,8 @@ def run(args: argparse.Namespace) -> int:
         return _run_leaderboard(args)
     if command == "capabilities":
         return _run_capabilities(args)
+    if command == "receipts":
+        return _run_receipts(args)
     if command == "status":
         return _run_status(args)
     raise MinerCliError(f"unknown popi command {command!r}")

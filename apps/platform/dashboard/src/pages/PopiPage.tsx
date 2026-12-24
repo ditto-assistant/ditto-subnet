@@ -647,10 +647,33 @@ export function PopiPage(): JSX.Element {
                                                 </span>
                                               )}
                                             </Show>
+                                            <Show when={receipt.impact}>
+                                              {(impact) => (
+                                                <span
+                                                  class="popi-badge status-neutral"
+                                                  data-testid="popi-impact-label"
+                                                >
+                                                  {impact().label}
+                                                </span>
+                                              )}
+                                            </Show>
+                                            <Show when={receipt.impact_override}>
+                                              <span class="popi-badge status-warn">
+                                                Impact override
+                                              </span>
+                                            </Show>
                                             <strong>{receipt.feature_title}</strong>
                                             <code class="popi-mono">{receipt.feature_slug}</code>
                                           </div>
                                           <p class="popi-cap-summary">{receipt.feature_summary}</p>
+                                          <Show when={receipt.impact_override_reason}>
+                                            {(reason) => (
+                                              <p class="popi-note">
+                                                Minted without a qualifying test result. Reason:{" "}
+                                                {reason()}
+                                              </p>
+                                            )}
+                                          </Show>
                                           <div class="popi-receipt-meta">
                                             <span>
                                               Credit {num(receipt.current_effective_credit)} /{" "}
@@ -709,6 +732,11 @@ export function PopiPage(): JSX.Element {
             {num(boardData()?.tier_credits?.T3 ?? 8)} cr)
           </span>
         </div>
+        <p class="popi-note" data-testid="popi-impact-rule">
+          New Agent PoPI receipts need a test of the feature on and off. "Impact not measured" means
+          there is no result yet, or too little data to tell. It says nothing about whether the
+          feature helps, and existing receipts stay active.
+        </p>
         <div class="popi-tracks-grid">
           <For each={COMPETITION_TRACKS}>
             {(item) => {
