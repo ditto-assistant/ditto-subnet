@@ -4,7 +4,7 @@
 enable_fast_executor_secrets = true
 
 # Phase 2: one g6.xlarge (NVIDIA L4 24 GB / 16 GiB RAM, ~$0.80/hr) serving the
-# latest models behind Caddy: Code Mode Executor v6.2 (9B 128x128 blockwise FP8,
+# latest models behind Caddy: Code Mode Executor v6.3 (9B 128x128 blockwise FP8,
 # 10.29 GiB weights + 3 GiB KV at max_num_seqs=64 -> 14.5 GiB), DocPointer v2
 # (0.6B KL+MSE distilled) + Tools Head v2 (0.6B) sharing one embed_tokens table
 # (1.93 GiB loaded / 2.40 GiB steady, 3.5 GiB cap for concurrent 128-tool warm

@@ -7,7 +7,7 @@ backend#5375).
 
 | Server | Model (public Hippius Hub `ditto` project, or Hugging Face) | Endpoint |
 |---|---|---|
-| Code Mode executor | `ditto/qwen35-9b-codemode-executor:v6.2-fp8` (Qwen3.5-9B / Affine-I-9B merged SFT, 128×128 blockwise FP8, served as `ditto/qwen35-2b-codemode-executor-v1`) | `POST /v1/chat/completions` (vLLM, tools, `qwen3_coder` parser, thinking off, `--max-num-seqs 64`) |
+| Code Mode executor | `ditto/qwen35-9b-codemode-executor:v6.3-fp8` (Qwen3.5-9B / Affine-I-9B merged SFT, 128×128 blockwise FP8, served as `ditto/qwen35-2b-codemode-executor-v1`) | `POST /v1/chat/completions` (vLLM, tools, `qwen3_coder` parser, thinking off, `--max-num-seqs 64`) |
 | Doc pointer + Tools head v2 (two 0.6B encoders, one process) | DocPointer v2 `ditto/qwen3-emb-docpointer:v2-0.6b-distill` (served as `ditto/qwen3-emb-docpointer-v2`) and Tools Head v2 `ditto/qwen3-emb-toolshead:v2-0.6b-merged` (served as `ditto/qwen3-emb-toolshead-v2`), sharing one 0.3 GiB embedding table and tokenizer | `POST /v1/embeddings` by `"model"` (`files/docpointer_server.py`) |
 | CPM span packer, **shadow only** | `ditto/qwen35-cpm-span:v2-r16-warm` (the LoRA plus slots/count span head on public `Qwen/Qwen3.5-0.8B` at a pinned commit, recall decoding) | `POST /v1/cpm/pack` (`files/cpm_server.py`) |
 
@@ -127,7 +127,7 @@ vLLM servers run `--language-model-only` (no vision tower).
 
 | Server | Flags | Budget | Measured peak |
 |---|---|---|---|
-| executor (`v6.2-9B-FP8`) | `--max-model-len 16384`, `--max-num-seqs 64`, `--kv-cache-memory-bytes` 3 GiB (`executor_kv_cache_gib`), guard `--gpu-memory-utilization 0.65` | weights 10.29 GiB + 3 GiB KV (80,195 tokens, 4.89× full 16k concurrency) + ~1.18 GiB CUDA graphs/activations (11.6 GiB fixed budgeted) | 14.47 GiB |
+| executor (`v6.3-9B-FP8`) | `--max-model-len 16384`, `--max-num-seqs 64`, `--kv-cache-memory-bytes` 3 GiB (`executor_kv_cache_gib`), guard `--gpu-memory-utilization 0.65` | weights 10.29 GiB + 3 GiB KV (80,195 tokens, 4.89× full 16k concurrency) + ~1.18 GiB CUDA graphs/activations (11.6 GiB fixed budgeted) | 14.47 GiB |
 | doc pointer + tools head v2 | bfloat16, PyTorch cap 3.5 GiB (`docpointer_gpu_memory_gib`), plus 0.5 GiB budgeted for its CUDA context | weights 1.93 GiB (two 0.6B encoders sharing one 0.3 GiB embedding table) + concurrent 128-tool / 8,192-token batches | 2.75 GiB (3.5 GiB cap avoids 503 allocator bursts) |
 | CPM packer | bfloat16, `torch.cuda.set_per_process_memory_fraction` cap 3 GiB (`cpm_gpu_memory_gib`) | 2.45 GiB for one 8k-token document | 3.0 GiB (at the cap) |
 
