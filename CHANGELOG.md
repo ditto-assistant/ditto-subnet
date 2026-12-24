@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.571.0 (2026-12-24)
+
+### Features
+
+- **platform,backroom,infra**: Archive old dueling slice bytes and watch the database disk
+  ([#3955](https://github.com/ditto-assistant/ditto-subnet/pull/3955),
+  [`a08d8ff`](https://github.com/ditto-assistant/ditto-subnet/commit/a08d8ff4f6a167e0d420c88522962ce9fc850e98))
+
+
 ## v0.570.0 (2026-12-24)
 
 ### Features
