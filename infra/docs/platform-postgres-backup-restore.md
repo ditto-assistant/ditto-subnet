@@ -47,7 +47,8 @@ alerts when:
 While anything is wrong there is one open issue, "Platform database backup check
 failed", assigned to the owner. A new kind of failure adds a comment; an ongoing
 failure is repeated every 7 days. The issue closes itself on recovery. It is
-public, so it never says what failed. The reason goes to Slack. Without Slack,
+public, so it never says what failed. The reason goes to Slack; a message Slack
+refuses is retried on every run until it is accepted. Without Slack,
 read `get_database_backup_status` in Backroom and the workflow runs.
 
 Slack uses the existing operations webhook. It needs one owner step, because CI

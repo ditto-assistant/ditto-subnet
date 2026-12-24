@@ -34,7 +34,9 @@ KEY_MAX_DAYS = 366
 KEY_NOTICE_DAYS = (45, 14, 7, 0)
 
 ISSUE_TITLE = "Platform database backup check failed"
-MARKER = re.compile(r"<!-- platform-pg-backup-alert notified=(\S+) -->")
+MARKER = re.compile(
+    r"<!-- platform-pg-backup-alert notified=(\S+)( private=pending)? -->"
+)
 BODY = (
     "The scheduled Platform database backup check failed or needs attention.\n\n"
     "Details are not public. Operators: see the operations Slack channel, "
@@ -43,6 +45,11 @@ BODY = (
     "This issue closes itself when the check passes again.\n\n"
     "<!-- platform-pg-backup-alert notified={} -->\n"
 )
+
+
+def issue_body(notified, *, delivered=True):
+    """`private=pending` marks a notice the private channel has not accepted."""
+    return BODY.format(notified + ("" if delivered else " private=pending"))
 
 
 @dataclass(frozen=True)
@@ -189,11 +196,16 @@ def read_runs(api):
 
 def open_alerts(api):
     """Our open issues, oldest first. Only the bot's own count: this is public."""
-    rows = api(
-        "GET",
-        "issues?state=open&creator=github-actions%5Bbot%5D"
-        "&sort=created&direction=asc&per_page=100",
-    )
+    rows = []
+    for page in range(1, 11):
+        found = api(
+            "GET",
+            "issues?state=open&creator=github-actions%5Bbot%5D"
+            f"&sort=created&direction=asc&per_page=100&page={page}",
+        )
+        rows += found
+        if len(found) < 100:
+            break
     return [
         row
         for row in rows
@@ -232,17 +244,18 @@ def slack(webhook, text):
 def report(problems, api, send, now):
     """Make the issue and Slack match `problems`. Return False on a lost alert."""
     issues = open_alerts(api)
-    body = BODY.format(now.isoformat(timespec="seconds"))
+    stamp = now.isoformat(timespec="seconds")
 
     if not problems:
-        sent = True
         for issue in issues:
             path = f"issues/{issue['number']}"
             api("POST", f"{path}/comments", {"body": "The backup check passes again."})
             api("PATCH", path, {"state": "closed", "state_reason": "completed"})
         if issues:
-            sent = send("Platform database backups: recovered. All checks pass.")
-        return sent
+            # Best effort. The closed issue already says so, and failing this run
+            # would open a new alert for healthy backups.
+            send("Platform database backups: recovered. All checks pass.")
+        return True
 
     text = "Platform database backups need attention:\n" + "\n".join(
         f"- {problem.detail}" for problem in problems
@@ -253,7 +266,11 @@ def report(problems, api, send, now):
         issue = api(
             "POST",
             "issues",
-            {"title": ISSUE_TITLE, "body": body, "assignees": [OWNER]},
+            {
+                "title": ISSUE_TITLE,
+                "body": issue_body(stamp, delivered=sent),
+                "assignees": [OWNER],
+            },
         )
         # GitHub drops an assignee it does not accept without an error.
         return sent and OWNER in [user["login"] for user in issue["assignees"]]
@@ -263,14 +280,26 @@ def report(problems, api, send, now):
     for extra in duplicates:
         api("PATCH", f"issues/{extra['number']}", {"state": "closed"})
     if not due(problems, notified_at(issue), now):
-        return True
+        notified, pending = MARKER.search(issue["body"]).groups()
+        if not pending:
+            return True
+        # The owner has the issue but not the reason. Retry only the private
+        # message, on every run, without another public comment.
+        sent = send(text)
+        if sent:
+            api("PATCH", path, {"body": issue_body(notified)})
+        return sent
     sent = send(text)
     api(
         "POST",
         f"{path}/comments",
         {"body": f"@{OWNER} The backup check still needs attention."},
     )
-    updated = api("PATCH", path, {"body": body, "assignees": [OWNER]})
+    updated = api(
+        "PATCH",
+        path,
+        {"body": issue_body(stamp, delivered=sent), "assignees": [OWNER]},
+    )
     return sent and OWNER in [user["login"] for user in updated["assignees"]]
 
 

@@ -266,7 +266,8 @@ class Issues:
 
     def __call__(self, method, path, body=None):
         if method == "GET":
-            return [row for row in self.rows if row["state"] == "open"]
+            page = int(re.search(r"&page=(\d+)$", path).group(1))
+            return self.open()[(page - 1) * 100 : page * 100]
         if method == "POST" and path == "issues":
             row = self.add(body["title"], body["body"])
             row["assignees"] = self.assignees(body)
@@ -376,6 +377,33 @@ class ReportTest(unittest.TestCase):
         self.issues = refuse
         with self.assertRaises(OSError):
             self.report(failing)
+
+    def test_a_refused_private_message_is_retried_without_public_noise(self):
+        failing = [monitor.Problem("x", since=NOW - HOUR)]
+        self.assertFalse(self.report(failing, sent=False))
+        self.assertFalse(self.report(failing, NOW + 2 * HOUR, sent=False))
+        self.assertTrue(self.report(failing, NOW + 4 * HOUR))
+        self.assertTrue(self.report(failing, NOW + 6 * HOUR))
+        self.assertEqual((len(self.slack), self.issues.comments), (3, []))
+        # The retry does not postpone the weekly reminder; a refused one is
+        # retried the same way.
+        self.assertFalse(self.report(failing, NOW + 7 * DAY, sent=False))
+        self.assertTrue(self.report(failing, NOW + 7 * DAY + 2 * HOUR))
+        self.assertTrue(self.report(failing, NOW + 7 * DAY + 4 * HOUR))
+        self.assertEqual((len(self.slack), len(self.issues.comments)), (5, 1))
+
+    def test_a_refused_recovery_message_is_not_a_new_alert(self):
+        self.report([monitor.Problem("x", since=NOW)])
+        self.assertTrue(self.report([], NOW + HOUR, sent=False))
+        self.assertEqual(self.issues.open(), [])
+
+    def test_the_alert_is_found_behind_a_full_page_of_other_issues(self):
+        for number in range(150):
+            self.issues.add(f"other {number}", "")
+        failing = [monitor.Problem("x", since=NOW)]
+        self.report(failing)
+        self.report(failing, NOW + 2 * HOUR)
+        self.assertEqual(len(self.issues.open()), 151)
 
     def test_an_unconfigured_slack_channel_does_not_fail_the_alert(self):
         with contextlib.redirect_stdout(io.StringIO()):
