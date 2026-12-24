@@ -174,19 +174,19 @@ def test_generator_starter_kit_change_is_shadow_only(components, ignored_paths) 
         ignored_paths,
         "miners/dittobench-generator-starter-kit/families/families.go",
     ) == {"dittobench_generator_starter_kit"}
-    assert selected(
+
+
+def test_built_in_frontier_oracle_ships_with_the_validator_stack(
+    components, ignored_paths
+) -> None:
+    # The oracle is scorer code, so a change to it must reach validators.
+    chosen = selected(
         components,
         ignored_paths,
-        "miners/dittobench-frontier-oracle/oracle.go",
-    ) == {"dittobench_frontier_oracle"}
-    assert (
-        root_verification(
-            components,
-            ignored_paths,
-            "miners/dittobench-frontier-oracle/oracle.go",
-        )
-        == "none"
+        "services/dittobench-api/internal/frontieroracle/oracle.go",
     )
+    assert "dittobench_api" in chosen
+    assert "validator_stack" in chosen
 
 
 @pytest.mark.parametrize(

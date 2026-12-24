@@ -33,6 +33,7 @@ from ditto.api_models.benchmark_progress import (
     BenchmarkProgressStage,
 )
 from ditto.api_models.generator_round_validator import (
+    BUILTIN_ORACLE_FEATURE_PREFIX,
     GENERATOR_FRONTIER_ORACLE_DATASET_MODE,
     GENERATOR_FRONTIER_ORACLE_FEATURE,
     GENERATOR_FRONTIER_ORACLE_FULL_MEMORY_FEATURE,
@@ -160,6 +161,23 @@ def scorer_frontier_oracle_models(features: object) -> tuple[str, ...] | None:
         )
         return None
     return tuple(models) or None
+
+
+_BUILTIN_ORACLE_FEATURE = re.compile(
+    re.escape(BUILTIN_ORACLE_FEATURE_PREFIX) + r"([1-9][0-9]{0,2})"
+)
+
+
+def scorer_builtin_oracle_version(features: object) -> int | None:
+    """The version of the frontier oracle built into the scorer
+    (``generator-frontier-oracle-builtin-<n>``), or None without one."""
+    versions = [
+        int(match[1])
+        for feature in (features if isinstance(features, list) else [])
+        if isinstance(feature, str)
+        and (match := _BUILTIN_ORACLE_FEATURE.fullmatch(feature))
+    ]
+    return versions[0] if len(versions) == 1 else None
 
 
 def scorer_generator_round_max_cases(features: object) -> int | None:
@@ -1661,6 +1679,14 @@ class DittobenchClient:
                     and GENERATOR_FRONTIER_ORACLE_FULL_MEMORY_FEATURE
                     in payload["features"]
                 ),
+                generator_frontier_oracle_builtin=(
+                    scorer_builtin_oracle_version(payload.get("features"))
+                    if generator_rounds
+                    and GENERATOR_FRONTIER_ORACLE_FEATURE in payload["features"]
+                    and GENERATOR_FRONTIER_ORACLE_FULL_MEMORY_FEATURE
+                    in payload["features"]
+                    else None
+                ),
                 generator_frontier_oracle_models=(
                     scorer_frontier_oracle_models(payload.get("features"))
                     if generator_rounds
@@ -1887,7 +1913,7 @@ class DittobenchClient:
         self,
         *,
         tarball_url: str | None,
-        tarball_sha256: str,
+        tarball_sha256: str | None,
         dataset_bytes: bytes,
         dataset_sha256: str,
         seed: int,
@@ -1906,13 +1932,15 @@ class DittobenchClient:
         benchmark_runtime: BenchmarkRuntimeSettings | None = None,
         progress_callback: ProgressCallback | None = None,
         oracle_case_ids: list[str] | None = None,
+        builtin_oracle_version: int | None = None,
     ) -> tuple[str, list[dict[str, Any]]]:
         """Run a generator-round dataset against one screened image at the
         round's frozen ``bench_version`` (Platform's job carries it).
 
         With ``oracle_case_ids`` this is a frontier oracle run
-        (``generator-frontier-oracle-v1``): only those cases, each answered
-        from its bounded oracle context.
+        (``generator-frontier-oracle-v1``): the scorer's built-in oracle, at
+        ``builtin_oracle_version``, answers only those cases, and there is no
+        tarball or image.
 
         Returns the scorer run id and the raw per-case results (case ids are
         ``column/case``; faults carry the ``generator_round_fault`` category).
@@ -1931,6 +1959,7 @@ class DittobenchClient:
             ),
             private_dataset_bytes=dataset_bytes,
             oracle_case_ids=oracle_case_ids,
+            builtin_oracle_version=builtin_oracle_version,
             run_size="full",
             bench_version=bench_version,
             screened_image_url=screened_image_url,
@@ -2003,12 +2032,15 @@ class DittobenchClient:
         benchmark_runtime: BenchmarkRuntimeSettings | None = None,
         dueling_slice: DuelingSlice | None = None,
         oracle_case_ids: list[str] | None = None,
+        builtin_oracle_version: int | None = None,
     ) -> str:
         del ticket_deadline  # Manual retry policy forbids admission replay.
         if (oracle_case_ids is not None) != (
             private_dataset_mode == GENERATOR_FRONTIER_ORACLE_DATASET_MODE
         ):
             raise DittobenchError("oracle cases require the frontier oracle mode")
+        if (oracle_case_ids is not None) != (builtin_oracle_version is not None):
+            raise DittobenchError("an oracle run names its built-in oracle version")
         if bench_version is None or bench_version not in SUPPORTED_BENCH_VERSIONS:
             raise DittobenchError(f"unsupported benchmark version {bench_version!r}")
         body: dict[str, object] = {"run_size": run_size or self._config.run_size}
@@ -2025,7 +2057,15 @@ class DittobenchClient:
             screened_image_id,
             screened_image_ref,
         )
-        if any(value is not None for value in screened_image_fields):
+        if builtin_oracle_version is not None:
+            # The oracle is built into the scorer: there is no harness to fetch.
+            if any(
+                value is not None
+                for value in (tarball_url, tarball_sha256, *screened_image_fields)
+            ):
+                raise DittobenchError("a built-in oracle run takes no artifact")
+            body["builtin_oracle_version"] = builtin_oracle_version
+        elif any(value is not None for value in screened_image_fields):
             if any(value is None for value in screened_image_fields):
                 raise DittobenchError("screened image metadata must be complete")
             if not all(

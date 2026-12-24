@@ -408,7 +408,13 @@ Its report goes to Platform's round endpoint and never enters the agent score
 ledger.
 
 `generator-frontier-oracle-v1` is the frontier oracle's run on the same round
-dataset, advertised and admitted alongside the round mode. It carries
+dataset, advertised and admitted alongside the round mode. The oracle is built
+into this scorer (`internal/frontieroracle`) and answers in its process, on the
+ticket's inference session: the request carries `builtin_oracle_version` and no
+harness source, and no sandbox starts. The scorer advertises its version as
+`generator-frontier-oracle-builtin-<n>`, forwarded as
+`scorer_benchmarks.generator_frontier_oracle_builtin`, and refuses a request
+that names another. The request also carries
 `oracle_case_ids` (1 to 640 distinct `column/case` ids, the round's unsolved
 cases), which every other mode refuses. For each listed case the scorer runs
 `challengerun.ExecuteOracle`: it validates the source pack, derives
@@ -424,21 +430,15 @@ naming any other case set.
 Scorers that run oracle contract v2 also advertise
 `generator-frontier-oracle-full-memory-v1`, forwarded as
 `scorer_benchmarks.generator_frontier_oracle_full_memory`. Platform leases
-oracle and escalation jobs only to validators that forward it, so a scorer
+oracle jobs only to validators that forward it, so a scorer
 still on the retired v1 per-case window (at most 32 pairs: cited evidence,
 declared competitors, and BM25 neighbours ranked against the question and
 evidence text) never answers an oracle job. Round 26244 showed that window
 could be reimplemented by a generator and steered. See `research/dittobench-datagen/docs/generator-competition.md`,
 "Frontier cases".
 
-The scorer also checks the oracle *harness*. A harness that advertises
-`memory_only_oracle_v1` on `GET /health` must also advertise
-`full_memory_read_v1`: a promise that its model reads every seeded record,
-with no question-ranked window choosing what it sees. The earlier reference
-oracle answered over-budget memory from BM25 over the question, which a
-generator could predict, so the scorer fails such a run. The round's oracle
-attempts then run out and it settles without frontier credit. General
-(scored-path) oracle harnesses are unaffected.
+Calls still open five minutes before the ticket's deadline are given up. Their
+cases come back as faults, and the answers already given are reported.
 
 Alongside it the scorer advertises `generator-round-max-cases-<n>`, the
 largest column (cases per pack) it runs: the pack contract's

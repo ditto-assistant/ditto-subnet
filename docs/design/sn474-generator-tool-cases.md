@@ -373,11 +373,15 @@ also the one with agent-cost exposure (section 6.4).
     to look."
   - **Memory evidence** when the case has memory prerequisites, as today.
 - **Attest only at 1.0:** right answer, full coverage, no forbidden call.
-  Partial tool credit must not attest. The escalation tier (#3565) already
-  requires a full answer.
+  Partial tool credit must not attest.
 - Frontier oracle runs already share the generator-round handler (mode
   `generator-frontier-oracle-v1`, `generator_round.go:85-129`). Phase 2 must
   confirm that the tool fixture and the bounded menu reach it on that path.
+
+> **2026-12-24:** the oracle is now built into the scorer
+> (`internal/frontieroracle`) and answers memory questions only. No uploaded
+> agent can be the oracle, so tool cases need tool support in that package, not
+> the reference agent this section describes.
 
 ### 4.2 How the reference agent runs it
 

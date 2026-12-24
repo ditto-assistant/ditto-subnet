@@ -64,6 +64,7 @@ from ditto.api_server.generator_rounds import (
     round_seed,
 )
 from ditto.chain.models import EpochSchedule, NeuronInfo
+from ditto.db.builtin_oracle import BUILTIN_ORACLE_AGENT_ID
 from ditto.db.models import (
     Agent,
     BannedHotkey,
@@ -2313,13 +2314,12 @@ class TestChallengerQueue:
         oracle attestations (broken-oracle window) must not be carried forward
         as skipped_unchanged while frontier scoring is enabled."""
         _install(app, session_maker)
-        oracle = await _seed_agent(session_maker, 9)
         await _apply_settings(
             client,
             validator_rounds_enabled=True,
             skip_unchanged_rounds=True,
             frontier_weight=1.0,
-            frontier_oracle_agent_id=str(oracle),
+            frontier_oracle="builtin",
         )
         agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
         _patch_panel(monkeypatch, agents)
@@ -2341,7 +2341,7 @@ class TestChallengerQueue:
             rnd.frontier = {
                 "version": 1,
                 "state": "settled",
-                "oracle_agent_id": str(oracle),
+                "oracle_agent_id": str(BUILTIN_ORACLE_AGENT_ID),
                 "frontier_weight": 1.0,
                 "audit_cases": 3,
                 "audit_grace_hours": 24,

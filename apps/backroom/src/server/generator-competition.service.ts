@@ -60,6 +60,7 @@ import {
   reselectGeneratorFrontierAffectedInputSchema,
   rerunGeneratorFrontierInputSchema,
   ruleGeneratorFrontierAuditInputSchema,
+  ruleGeneratorOracleInputSchema,
   settleGeneratorFrontierInputSchema,
   GENERATOR_SETTINGS_SCOPE,
 } from '../lib/generator-competition.schemas'
@@ -551,7 +552,7 @@ export async function registerDefaultGenerator(rawInput: unknown, actor: string)
 
 // --- frontier cases ----------------------------------------------------------
 
-type FrontierWriteKind = 'rule' | 'settle' | 'rerun' | 'reselect'
+type FrontierWriteKind = 'rule' | 'settle' | 'rerun' | 'reselect' | 'oracle'
 
 // Keep Platform's refusal text and name what was not applied. A 409 is a
 // state conflict (already ruled or settled, no open audit, a case outside the
@@ -568,7 +569,9 @@ export function frontierRefusal(kind: FrontierWriteKind, cause: unknown) {
         ? 'Nothing was re-run'
         : kind === 'reselect'
           ? 'Nothing was re-selected'
-          : 'Nothing was settled'
+          : kind === 'oracle'
+            ? 'No oracle ruling was recorded'
+            : 'Nothing was settled'
   const recovery =
     cause.status === 422
       ? kind === 'rule'
@@ -580,7 +583,9 @@ export function frontierRefusal(kind: FrontierWriteKind, cause: unknown) {
           ? 're-read get_generator_round_frontier: only held or zero-credit settled rounds with no live oracle lease can be re-run.'
           : kind === 'reselect'
             ? 're-read preview_generator_frontier_affected_datasets: check blockers (mode, frontier_enabled, challenger_columns) and pass the exact confirmation phrase with dryRun=false.'
-            : 're-read get_generator_round_frontier: the round may already be settled or have no frontier lane.'
+            : kind === 'oracle'
+              ? 're-read get_generator_single_pass: accept needs answers from the current oracle, and rerun needs any answers and no open oracle run.'
+              : 're-read get_generator_round_frontier: the round may already be settled or have no frontier lane.'
   return new Error(`${cause.message}. ${nothing}: ${recovery}`)
 }
 
@@ -633,6 +638,27 @@ export async function ruleGeneratorFrontierAudit(rawInput: unknown, actor: strin
           body: {
             valid: input.valid,
             invalid_case_ids: input.invalidCaseIds,
+            reason: input.reason,
+            actor,
+            confirmation: input.confirmation,
+          },
+        },
+      ),
+    ),
+  )
+}
+
+export async function ruleGeneratorOracle(rawInput: unknown, actor: string) {
+  const input = ruleGeneratorOracleInputSchema.parse(rawInput)
+  return frontierWrite('oracle', async () =>
+    generatorSinglePassDetailSchema.parse(
+      await platformAdminRequest(
+        `${BASE}/single-pass/${input.batchIndex}/columns/${encodeURIComponent(input.columnId)}/oracle-ruling`,
+        {
+          method: 'POST',
+          actor,
+          body: {
+            ruling: input.ruling,
             reason: input.reason,
             actor,
             confirmation: input.confirmation,

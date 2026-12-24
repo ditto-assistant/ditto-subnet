@@ -123,57 +123,25 @@ func clientFor(ctx context.Context) *http.Client {
 	return client
 }
 
-// MemoryOnlyOracleCapability is advertised on GET /health by lean memory-only
-// frontier oracle harnesses. Only generator-frontier-oracle-v1 consults it to
-// skip building and sending the scored tool catalog and tool_endpoint; panel,
-// scored, and dueling runs always ignore it.
-const MemoryOnlyOracleCapability = "memory_only_oracle_v1"
-
-// FullMemoryReadCapability is advertised on GET /health by a memory-only
-// frontier oracle harness whose model reads every seeded record, with no
-// question-ranked window deciding what it sees (oracle contract v2). The
-// earlier reference harness answered over-budget memory from a BM25-over-
-// question window a generator could predict; a memory-only oracle harness
-// without this capability is refused (see generator_round.go).
-const FullMemoryReadCapability = "full_memory_read_v1"
-
 // Health probes <harnessURL>/health and returns nil on a 2xx response.
 func Health(ctx context.Context, harnessURL string) error {
-	_, err := HealthCapabilities(ctx, harnessURL)
-	return err
-}
-
-// HealthCapabilities probes <harnessURL>/health and returns any advertised
-// capability tokens on a 2xx JSON response. Legacy harnesses returning an empty
-// or non-JSON 2xx body succeed with a nil slice.
-func HealthCapabilities(ctx context.Context, harnessURL string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, healthTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, harnessURL+"/health", nil)
 	if err != nil {
-		return nil, fmt.Errorf("build health request: %w", err)
+		return fmt.Errorf("build health request: %w", err)
 	}
 	resp, err := clientFor(ctx).Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("harness unreachable: %w", err)
+		return fmt.Errorf("harness unreachable: %w", err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	if err != nil {
-		return nil, fmt.Errorf("read health response: %w", err)
-	}
-
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("harness health returned %d", resp.StatusCode)
+		return fmt.Errorf("harness health returned %d", resp.StatusCode)
 	}
-	var payload struct {
-		Capabilities []string `json:"capabilities"`
-	}
-	if len(bytes.TrimSpace(body)) > 0 && json.Unmarshal(body, &payload) == nil {
-		return payload.Capabilities, nil
-	}
-	return nil, nil
+	return nil
 }
 
 // WaitHealthy polls <harnessURL>/health until it returns 2xx or the deadline

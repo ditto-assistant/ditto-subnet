@@ -180,6 +180,11 @@ class PrivateBenchmarkPreparation(Base):
     )
 
 
+BUILTIN_ORACLE_HOTKEY = "ditto:builtin:generator-frontier-oracle"
+"""``agents.miner_hotkey`` of the built-in frontier oracle
+(:mod:`ditto.db.builtin_oracle`). Not an SS58 address."""
+
+
 class Agent(Base):
     """One row of the ``agents`` table.
 
@@ -437,6 +442,12 @@ class Agent(Base):
             "AND screened_image_upload_id IS NOT NULL "
             "AND screened_image_verified_at IS NOT NULL)",
             name="agents_screened_image_fields_check",
+        ),
+        CheckConstraint(
+            f"miner_hotkey <> '{BUILTIN_ORACLE_HOTKEY}' "
+            "OR (status = 'rejected' AND name = 'generator-frontier-oracle' "
+            "AND screened_image_id IS NULL)",
+            name="agents_builtin_oracle_check",
         ),
         Index("agents_miner_hotkey_idx", "miner_hotkey"),
         Index("agents_sha256_idx", "sha256"),

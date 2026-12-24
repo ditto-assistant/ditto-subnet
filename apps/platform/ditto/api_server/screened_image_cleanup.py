@@ -4,12 +4,7 @@ Retains screened images without an age limit for:
 - ``EVALUATING`` agents;
 - each miner's current best eligible scored agent (``list_eligible_ledger``);
 - active source-review quarantine holds;
-- agents pinned by ``generator_competition_settings``
-  (``frontier_oracle_agent_id``, ``frontier_escalation_agent_id``, and
-  ``reference_agent_ids``);
-- agents referenced by any non-settled ``GeneratorRound.frontier``
-  (``oracle_agent_id``, ``escalation.agent_id``, and
-  ``escalation_policy.agent_id``);
+- agents pinned by ``generator_competition_settings`` (``reference_agent_ids``);
 - agents with a live unexpired ``ISSUED`` ``ValidatorTicket``; and
 - agents with an ``issued`` ``BenchmarkCanary``.
 """
@@ -26,12 +21,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.ticket_status import TicketStatus
 from ditto.api_server.generator_competition import load_settings
-from ditto.api_server.generator_frontier import STATE_SETTLED
 from ditto.api_server.storage import S3StorageClient
 from ditto.db.models import (
     Agent,
     BenchmarkCanary,
-    GeneratorRound,
     ScreenedImageUpload,
     ScreeningQuarantine,
     ValidatorTicket,
@@ -73,10 +66,7 @@ async def _protected_agent_ids(session: AsyncSession, *, now: datetime) -> set[U
     """Agents whose screened images must never expire by age.
 
     Protects:
-    - generator competition settings pins (``frontier_oracle_agent_id``,
-      ``frontier_escalation_agent_id``, and ``reference_agent_ids``);
-    - oracle/escalation agents referenced by any non-settled scored
-      ``GeneratorRound.frontier``;
+    - generator competition settings pins (``reference_agent_ids``);
     - any agent holding an unexpired ``ISSUED`` ``ValidatorTicket``; and
     - any agent holding an ``issued`` ``BenchmarkCanary``.
     """
@@ -84,10 +74,6 @@ async def _protected_agent_ids(session: AsyncSession, *, now: datetime) -> set[U
 
     resolved = await load_settings(session)
     settings = resolved.settings
-    if settings.frontier_oracle_agent_id is not None:
-        protected.add(settings.frontier_oracle_agent_id)
-    if settings.frontier_escalation_agent_id is not None:
-        protected.add(settings.frontier_escalation_agent_id)
     protected.update(settings.reference_agent_ids)
     # Fail safe if the latest stored settings revision failed Pydantic
     # validation (load_settings falls back to DEFAULT_SETTINGS, which has no
@@ -96,43 +82,12 @@ async def _protected_agent_ids(session: AsyncSession, *, now: datetime) -> set[U
         latest_rev = await latest_generator_settings_revision(session)
         raw_settings = latest_rev.settings if latest_rev is not None else None
         if isinstance(raw_settings, dict):
-            for key in ("frontier_oracle_agent_id", "frontier_escalation_agent_id"):
-                parsed = _parse_uuid(raw_settings.get(key))
-                if parsed is not None:
-                    protected.add(parsed)
             raw_refs = raw_settings.get("reference_agent_ids")
             if isinstance(raw_refs, list):
                 for raw_ref in raw_refs:
                     parsed = _parse_uuid(raw_ref)
                     if parsed is not None:
                         protected.add(parsed)
-
-    open_frontiers = await session.scalars(
-        select(GeneratorRound.frontier).where(
-            GeneratorRound.status == "scored",
-            GeneratorRound.frontier.is_not(None),
-            GeneratorRound.frontier["state"]
-            .as_string()
-            .is_distinct_from(STATE_SETTLED),
-        )
-    )
-    for frontier in open_frontiers:
-        if not isinstance(frontier, dict):
-            continue
-        escalation = frontier.get("escalation")
-        escalation_policy = frontier.get("escalation_policy")
-        for raw_id in (
-            frontier.get("oracle_agent_id"),
-            escalation.get("agent_id") if isinstance(escalation, dict) else None,
-            (
-                escalation_policy.get("agent_id")
-                if isinstance(escalation_policy, dict)
-                else None
-            ),
-        ):
-            parsed = _parse_uuid(raw_id)
-            if parsed is not None:
-                protected.add(parsed)
 
     live_tickets = await session.scalars(
         select(ValidatorTicket.agent_id)
@@ -166,11 +121,7 @@ async def cleanup_screened_images(
     - ``EVALUATING`` agents;
     - each miner's current best eligible scored agent (``list_eligible_ledger``);
     - agents pinned in ``generator_competition_settings``
-      (``frontier_oracle_agent_id``, ``frontier_escalation_agent_id``,
-      ``reference_agent_ids``);
-    - agents referenced by any non-settled ``GeneratorRound.frontier``
-      (``oracle_agent_id``, ``escalation.agent_id``,
-      ``escalation_policy.agent_id``);
+      (``reference_agent_ids``);
     - agents with a live unexpired ``ISSUED`` ``ValidatorTicket``; and
     - agents with an ``issued`` ``BenchmarkCanary``.
 

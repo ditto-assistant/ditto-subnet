@@ -22,9 +22,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.generator import GeneratorCompetitionSettings
 from ditto.api_models.generator_round_validator import (
+    BUILTIN_ORACLE_VERSION,
     GeneratorRoundCaseResult,
     GeneratorRoundScoreRequest,
 )
+from ditto.api_models.generator_rounds import oracle_ruling_confirmation
 from ditto.api_models.popi import (
     PopiSettingsUpdate,
     PopiSettingsValues,
@@ -33,6 +35,7 @@ from ditto.api_models.popi import (
 from ditto.api_models.private_dataset import PrivateDatasetRequest
 from ditto.api_server import popi as popi_lane
 from ditto.api_server.endpoints import validator_generator_round as lane_mod
+from ditto.api_server.generator_frontier import SUSPICIOUS_ORACLE_CASES
 from ditto.api_server.generator_rounds import GeneratorRoundLoop
 from ditto.api_server.generator_single_pass import (
     MAX_RUNS_PER_AGENT,
@@ -43,8 +46,10 @@ from ditto.api_server.generator_single_pass import (
     measured_pass,
     next_step,
 )
+from ditto.db.builtin_oracle import BUILTIN_ORACLE_AGENT_ID
 from ditto.db.models import (
     DuelingSlicePreparation,
+    GeneratorOperatorAction,
     GeneratorPrescreen,
     GeneratorPrescreenAttempt,
     GeneratorRound,
@@ -727,6 +732,7 @@ def _pass(
     answers: dict[str, bool] | None = None,
     owner: str = "coldkey:gen",
     weight: float = 1.0,
+    oracle: UUID = BUILTIN_ORACLE_AGENT_ID,
 ) -> Pass:
     """A ten-case pass on a panel of three, ``unsolved`` cases of it unsolved."""
     cases = [
@@ -763,7 +769,11 @@ def _pass(
                 }
             ]
         },
-        oracle={"c0": {"answers": answers}} if answers is not None else None,
+        oracle=(
+            {"c0": {"oracle": str(oracle), "answers": answers}}
+            if answers is not None
+            else None
+        ),
     )
     policy = GeneratorCompetitionSettings(panel_size=3, cases_per_seed=10)
     return measured_pass(batch, submission, policy, frontier_weight=weight)
@@ -785,6 +795,29 @@ def test_a_pass_is_bounded_by_what_the_oracle_has_not_answered() -> None:
     # With frontier credit off nothing is credited, yet the gap still shows.
     off = _pass(8, credit=0.5, answers={"c0/k0": True}, weight=0.0)
     assert off.score == raw.score and off.ceiling > 0.15
+
+
+def test_only_the_current_oracle_can_decide_a_pass() -> None:
+    """Whatever another oracle said, passes included, is asked again."""
+    raw = _pass(8, credit=0.5)
+    for solved in (True, False):
+        answers = {f"c0/k{i}": solved for i in range(8)}
+        retired = _pass(8, credit=0.5, answers=answers, oracle=uuid4())
+        assert (retired.score, retired.ceiling) == (raw.score, raw.ceiling)
+        assert len(retired.unanswered) == 8
+        assert next_step([retired], floor=0.15, margin=0) == "oracle"
+
+
+def test_an_oracle_that_solved_none_of_many_cases_fails_nothing() -> None:
+    def failed(n: int, **answers: bool) -> Pass:
+        return _pass(9, answers={**{f"c0/k{i}": False for i in range(n)}, **answers})
+
+    many = failed(SUSPICIOUS_ORACLE_CASES)
+    assert many.unbelieved and many.ceiling == _pass(9).ceiling
+    assert next_step([many], floor=0.15, margin=0) == "oracle"
+    # Fewer cases, or one solved, is an ordinary answer.
+    assert not failed(SUSPICIOUS_ORACLE_CASES - 1).unbelieved
+    assert not failed(SUSPICIOUS_ORACLE_CASES, **{"c0/k8": True}).unbelieved
 
 
 @pytest.mark.parametrize(
@@ -827,19 +860,12 @@ async def _oracle(
     maker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     **overrides: Any,
-) -> tuple[UUID, list[UUID]]:
+) -> None:
     """The lane with a frontier oracle that every validator can run."""
-    oracle = await _seed_agent(maker, 40)
     monkeypatch.setattr(lane_mod, "oracle_capable", lambda _heartbeat: True)
-    agents = await _setup(
-        app,
-        client,
-        maker,
-        monkeypatch,
-        frontier_oracle_agent_id=str(oracle),
-        **overrides,
+    await _setup(
+        app, client, maker, monkeypatch, frontier_oracle="builtin", **overrides
     )
-    return oracle, agents
 
 
 def _hard(work: dict[str, Any], unsolved: int, *, column: int = 0) -> dict[str, Any]:
@@ -958,7 +984,7 @@ async def test_the_oracle_decides_a_hard_generator_before_it_is_scored(
     """Sixteen cases nobody solved score zero, and the ceiling is 1. The
     oracle attests twelve, so the generator passes: 0.75 of full credit on 0.75
     of the pack solvable."""
-    oracle, _ = await _oracle(app, client, session_maker, monkeypatch)
+    await _oracle(app, client, session_maker, monkeypatch)
     ids = await _generators(session_maker, "hard", "plain")
     await _tick(app, session_maker)
     await _run_batch(client, unsolved=_CASES)
@@ -974,7 +1000,8 @@ async def test_the_oracle_decides_a_hard_generator_before_it_is_scored(
     assert check["passes"][0]["unanswered"] == _CASES
 
     job = (await _job(client)).json()
-    assert job["agent_id"] == str(oracle)
+    assert job["agent_id"] == str(BUILTIN_ORACLE_AGENT_ID)
+    assert job["builtin_oracle_version"] == BUILTIN_ORACLE_VERSION
     assert job["dataset_mode"] == "generator-frontier-oracle-v1"
     assert sorted(job["oracle_case_ids"]) == sorted(f"c0/k{i}" for i in range(_CASES))
     assert (await _job(client)).status_code == 204, "one run at a time"
@@ -988,6 +1015,9 @@ async def test_the_oracle_decides_a_hard_generator_before_it_is_scored(
     [column, _] = (await _detail(client, batch))["columns"]
     assert column["score"] == pytest.approx(0.75**3)
     assert (await _job(client)).status_code == 204
+    # The receipt says which oracle answered.
+    [run] = (batch.oracle or {})["c0"]["runs"]
+    assert run["agent_id"] == str(BUILTIN_ORACLE_AGENT_ID)
 
 
 async def test_an_oracle_that_fails_or_faults_never_fails_the_generator(
@@ -1018,19 +1048,11 @@ async def test_an_oracle_that_fails_or_faults_never_fails_the_generator(
     assert failed.status_code == 200, failed.text
     assert (await _job(client)).status_code == 204, "it backs off first"
 
-    async def past_backoff() -> None:
-        async with session_maker() as session, session.begin():
-            await session.execute(
-                update(GeneratorPrescreenAttempt)
-                .where(GeneratorPrescreenAttempt.column_id.is_not(None))
-                .values(finished_at=datetime.now(UTC) - timedelta(days=1))
-            )
-
-    await past_backoff()
+    await _past_backoff(session_maker)
     job = (await _job(client)).json()
     # Four cases answered and failed, twelve faulted: it could still pass.
     assert (await _answer(client, job, passing=0, fault=12)).status_code == 200
-    await past_backoff()
+    await _past_backoff(session_maker)
     await _tick(app, session_maker)
     row = await _sub(session_maker, ids["hard"])
     assert row.round_score is None and row.single_pass_final_at is None
@@ -1056,9 +1078,191 @@ async def test_an_oracle_that_fails_or_faults_never_fails_the_generator(
     )
     job = (await _job(client)).json()
     assert len(job["oracle_case_ids"]) == 12
-    assert (await _answer(client, job, passing=0)).status_code == 200
+    assert (await _answer(client, job, passing=1)).status_code == 200
     await _tick(app, session_maker)
-    assert (await _sub(session_maker, ids["hard"])).round_score == 0.0
+    # One solved, fifteen unsolved: a fail its own answers earned.
+    assert (await _sub(session_maker, ids["hard"])).round_score == pytest.approx(
+        (1 / 16) ** 3
+    )
+
+
+async def _past_backoff(maker: async_sessionmaker[AsyncSession]) -> None:
+    async with maker() as session, session.begin():
+        await session.execute(
+            update(GeneratorPrescreenAttempt)
+            .where(GeneratorPrescreenAttempt.column_id.is_not(None))
+            .values(finished_at=datetime.now(UTC) - timedelta(days=1))
+        )
+
+
+async def _rule(
+    client: httpx.AsyncClient, batch: int, ruling: str, *, confirmation: str = ""
+) -> httpx.Response:
+    return await client.post(
+        f"{_URL}/{batch}/columns/c0/oracle-ruling",
+        headers=_ADMIN,
+        json={
+            "ruling": ruling,
+            "reason": "read the sampled questions",
+            "actor": "backroom:test",
+            "confirmation": confirmation
+            or oracle_ruling_confirmation(batch, "c0", ruling),
+        },
+    )
+
+
+async def test_an_oracle_that_solves_nothing_waits_for_an_operator(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every model call worked and every answer was wrong: nothing tells a
+    broken pack from a broken oracle, so only a person can fail it."""
+    await _oracle(app, client, session_maker, monkeypatch)
+    ids = await _generators(session_maker, "hard")
+    await _tick(app, session_maker)
+    await _run_batch(client, unsolved=_CASES)
+    [batch] = await _batches(session_maker)
+    index = batch.prescreen_index
+    assert (await _rule(client, index, "accept")).status_code == 409, "no answers"
+    job = (await _job(client)).json()
+    assert (await _rule(client, index, "rerun")).status_code == 409
+    assert (await _answer(client, job, passing=0)).status_code == 200
+    await _past_backoff(session_maker)
+
+    async def waiting() -> dict[str, Any]:
+        await _tick(app, session_maker)
+        assert (await _sub(session_maker, ids["hard"])).round_score is None
+        [measured] = (await _status(client))["checks"][0]["passes"]
+        return measured
+
+    measured = await waiting()
+    assert measured["oracle_unbelieved"] is True
+    assert measured["oracle"] == f"builtin-v{BUILTIN_ORACLE_VERSION}"
+    assert (measured["failed"], measured["unanswered"]) == (_CASES, 0)
+    assert "solved none of 16 cases" in measured["oracle_held"]
+    assert (await _job(client)).status_code == 204
+
+    # Asked again from scratch; the first answers are kept, and do not count.
+    assert (await _rule(client, index, "rerun", confirmation="x")).status_code == 409
+    assert (await _rule(client, index, "rerun")).status_code == 200
+    measured = await waiting()
+    assert (measured["oracle"], measured["unanswered"]) == (None, _CASES)
+    assert measured["retired_oracles"] == [f"builtin-v{BUILTIN_ORACLE_VERSION}"]
+    job = (await _job(client)).json()
+    assert job["case_count"] == _CASES
+    assert (await _answer(client, job, passing=0)).status_code == 200
+    assert (await waiting())["oracle_unbelieved"] is True
+
+    assert (await _rule(client, index, "accept")).status_code == 200
+    await _tick(app, session_maker)
+    row = await _sub(session_maker, ids["hard"])
+    assert row.round_score == 0.0 and row.single_pass_attempts == 0
+    async with session_maker() as session:
+        actions = await session.scalars(
+            select(GeneratorOperatorAction.action).order_by(GeneratorOperatorAction.id)
+        )
+        assert [a for a in actions if a.startswith("single_pass_oracle")] == [
+            "single_pass_oracle_rerun",
+            "single_pass_oracle_accept",
+        ]
+
+
+@pytest.mark.parametrize("solved", [False, True])
+async def test_answers_from_an_uploaded_oracle_are_asked_again(
+    solved: bool,
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The shadow trial recorded answers by a miner's agent, some of them on
+    generators that then read final. Fail or pass, they reopen by themselves,
+    cost no attempt, and shadow still writes no ``round_score``."""
+    await _oracle(app, client, session_maker, monkeypatch, single_pass_mode="shadow")
+    ids = await _generators(session_maker, "hard")
+    await _tick(app, session_maker)
+    await _run_batch(client, unsolved=_CASES)
+    uploaded = await _seed_agent(session_maker, 40)
+    now = datetime.now(UTC)
+    cases = [f"c0/k{i}" for i in range(_CASES)]
+    async with session_maker() as session, session.begin():
+        batch = await session.scalar(select(GeneratorPrescreen))
+        row = await session.get(GeneratorSubmission, ids["hard"])
+        assert batch is not None and row is not None
+        # Exactly what the previous release stored.
+        batch.oracle = {
+            "c0": {
+                "asked": cases,
+                "answers": dict.fromkeys(cases, solved),
+                "runs": [{"agent_id": str(uploaded), "run_id": "r", "results": []}],
+            }
+        }
+        row.single_pass_score = 1.0 if solved else 0.0
+        row.single_pass_final_at = now
+        for i in range(4):  # it had used up every oracle run
+            session.add(
+                GeneratorPrescreenAttempt(
+                    prescreen_index=batch.prescreen_index,
+                    agent_id=uploaded,
+                    validator_hotkey=_VALIDATOR.ss58_address,
+                    ticket_deadline=now - timedelta(minutes=i),
+                    slot_id="slot-0",
+                    status="completed",
+                    issued_at=now - timedelta(hours=1),
+                    finished_at=now,
+                    column_id="c0",
+                )
+            )
+    status = await _status(client)
+    assert (status["frontier_oracle"], status["oracle_validators"]) == ("builtin", 0)
+    # With no capable validator it waits, however long.
+    monkeypatch.setattr(lane_mod, "oracle_capable", lambda _heartbeat: False)
+    await _tick(app, session_maker)
+    assert (await _job(client)).status_code == 204
+    [check] = (await _status(client))["checks"]
+    assert check["step"] == "oracle"
+    [measured] = check["passes"]
+    assert measured["retired_oracles"] == [f"uploaded agent {uploaded}"]
+    assert (measured["oracle"], measured["oracle_runs"]) == (None, 0)
+    assert measured["attested"] == 0 and measured["oracle_held"] is None
+    assert (await _sub(session_maker, ids["hard"])).single_pass_final_at is None
+
+    monkeypatch.setattr(lane_mod, "oracle_capable", lambda _heartbeat: True)
+    job = (await _job(client)).json()
+    assert job["agent_id"] == str(BUILTIN_ORACLE_AGENT_ID)
+    assert sorted(job["oracle_case_ids"]) == sorted(cases)
+    assert (await _answer(client, job, passing=12)).status_code == 200
+    await _tick(app, session_maker)
+    row = await _sub(session_maker, ids["hard"])
+    assert row.single_pass_score == pytest.approx(0.75**3)
+    assert row.single_pass_final_at is not None
+    assert row.round_score is None and row.single_pass_attempts == 0
+    # The old receipts are kept apart from the ones that count.
+    [batch] = await _batches(session_maker)
+    record = (batch.oracle or {})["c0"]
+    assert record["retired"][0]["runs"][0]["agent_id"] == str(uploaded)
+    assert [run["agent_id"] for run in record["runs"]] == [str(BUILTIN_ORACLE_AGENT_ID)]
+
+
+async def test_an_uploaded_oracles_open_lease_cannot_answer_any_more(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lease the previous release issued may still be running at deploy."""
+    await _oracle(app, client, session_maker, monkeypatch)
+    await _generators(session_maker, "hard")
+    await _tick(app, session_maker)
+    await _run_batch(client, unsolved=_CASES)
+    with monkeypatch.context() as before:
+        uploaded = await _seed_agent(session_maker, 40)
+        before.setattr(lane_mod, "BUILTIN_ORACLE_AGENT_ID", uploaded)
+        job = (await _job(client)).json()
+        assert job["agent_id"] == str(uploaded)
+    assert (await _answer(client, job, passing=12)).status_code == 409
 
 
 async def test_a_case_cap_leaves_an_undecided_generator_waiting(

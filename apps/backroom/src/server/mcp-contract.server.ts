@@ -73,6 +73,7 @@ export const WRITE_TOOL_NAMES = new Set([
   'republish_generator_round_commitment',
   'release_generator_round_lease',
   'rule_generator_frontier_audit',
+  'rule_generator_oracle',
   'settle_generator_round_frontier',
   'rerun_generator_round_frontier',
   'reselect_generator_frontier_affected_datasets',

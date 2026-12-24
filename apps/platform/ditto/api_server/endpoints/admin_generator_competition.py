@@ -77,7 +77,6 @@ from ditto.api_server.generator_competition import (
     settings_from_row,
     submission_summary,
 )
-from ditto.api_server.generator_frontier import oracle_screened_image_refusal
 from ditto.api_server.generator_round_reservation import (
     invalidate_round_reservation,
 )
@@ -99,8 +98,8 @@ from ditto.api_server.source_inspect import (
     SourceInspectError,
     TarSourceInspector,
 )
+from ditto.db.models import GeneratorCompetitionSettingsRevision as RevisionRow
 from ditto.db.models import (
-    Agent,
     GeneratorDistinctiveItems,
     GeneratorOperatorAction,
     GeneratorProbeEpoch,
@@ -109,7 +108,6 @@ from ditto.db.models import (
     GeneratorSubmission,
     GeneratorUnreleasedCopySignal,
 )
-from ditto.db.models import GeneratorCompetitionSettingsRevision as RevisionRow
 from ditto.db.queries.artifact_fetch_audit import (
     ENDPOINT_ADMIN_GENERATOR_SOURCE_ARCHIVE,
     ENDPOINT_ADMIN_GENERATOR_SOURCE_FILE,
@@ -316,34 +314,6 @@ async def create_settings_revision(
                     "on purpose, pass override_dueling_stop"
                 ),
             )
-    round_contract = await active_round_contract(session)
-    for field_name, agent_id, active_use in (
-        (
-            "frontier_oracle_agent_id",
-            payload.settings.frontier_oracle_agent_id,
-            payload.settings.mode != "off" and payload.settings.frontier_enabled,
-        ),
-        (
-            "frontier_escalation_agent_id",
-            payload.settings.frontier_escalation_agent_id,
-            payload.settings.mode != "off"
-            and payload.settings.frontier_escalation_enabled,
-        ),
-    ):
-        if agent_id is None:
-            continue
-        changed = agent_id != getattr(current, field_name)
-        if not active_use and not changed:
-            continue
-        agent = await session.get(Agent, agent_id)
-        image_refusal = oracle_screened_image_refusal(
-            agent,
-            bench_version=round_contract,
-            agent_id=agent_id,
-            label=field_name,
-        )
-        if image_refusal is not None:
-            raise HTTPException(status_code=422, detail=image_refusal)
     if payload.settings.epochs_per_round != current.epochs_per_round:
         await _retire_rounds_for_interval_change(
             session,

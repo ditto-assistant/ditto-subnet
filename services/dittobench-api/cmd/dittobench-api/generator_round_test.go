@@ -6,10 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 
-	"github.com/ditto-assistant/dittobench-api/internal/challengerun"
+	"github.com/ditto-assistant/dittobench-api/internal/frontieroracle"
 	"github.com/ditto-assistant/dittobench-api/internal/runner"
 	"github.com/ditto-assistant/dittobench-datagen/challenge"
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
@@ -102,6 +101,7 @@ func TestGeneratorFrontierOracleAdmission(t *testing.T) {
 		ExpectedDatasetSHA256: strings.Repeat("a", 64),
 		OracleCaseIDs:         []string{"c0/a", "c1/b"},
 		InferenceSessionID:    "s-oracle",
+		BuiltinOracleVersion:  frontieroracle.Version,
 	}
 	if err := validatePrivateDatasetRequest(oracle, false, true); err != nil {
 		t.Fatalf("valid oracle request refused: %v", err)
@@ -110,7 +110,17 @@ func TestGeneratorFrontierOracleAdmission(t *testing.T) {
 		t.Fatal("an oracle run needs the round capability")
 	}
 	for name, edit := range map[string]func(*submitRequest){
-		"no cases": func(r *submitRequest) { r.OracleCaseIDs = nil },
+		"no cases":        func(r *submitRequest) { r.OracleCaseIDs = nil },
+		"a harness image": func(r *submitRequest) { r.ScreenedImageURL = "https://x.example/i.tar" },
+		"a harness url":   func(r *submitRequest) { r.HarnessURL = "http://x.example" },
+		// The caller records the version with the answers. A caller that names
+		// none is asking for the retired uploaded-agent oracle.
+		"no version":       func(r *submitRequest) { r.BuiltinOracleVersion = 0 },
+		"another version":  func(r *submitRequest) { r.BuiltinOracleVersion++ },
+		"version on panel": func(r *submitRequest) { r.PrivateDatasetMode, r.OracleCaseIDs = generatorRoundMode, nil },
+		"version on public": func(r *submitRequest) {
+			r.PrivateDatasetMode, r.PrivateDatasetBytes, r.OracleCaseIDs = "", nil, nil
+		},
 		// The oracle answers only on its ticket grant's pinned route; a
 		// sessionless run would answer on the contract model (SN-496).
 		"no session":    func(r *submitRequest) { r.InferenceSessionID = "" },
@@ -161,147 +171,6 @@ func TestPracticeRefusesOracleCaseIDs(t *testing.T) {
 	rr := submitOn(newPracticeTestServer(), `{"bench_version":15,"run_size":"small","harness_url":"http://127.0.0.1:9","oracle_case_ids":["c0/k1"]}`)
 	if rr.Code != 400 || !strings.Contains(rr.Body.String(), "not accepted on practice") {
 		t.Fatalf("practice with oracle_case_ids = %d %s", rr.Code, rr.Body.String())
-	}
-}
-
-func TestOracleChallengeOptionsEnablesSingleDateDirective(t *testing.T) {
-	base := challengerun.Options{
-		Concurrency:  4,
-		BenchVersion: protocol.BenchVersionV18,
-		Tools:        []protocol.ToolDefinition{{Name: "send_email"}},
-		ToolEndpoint: func(_, _, _ string) string { return "http://tools.invalid" },
-		ObservedCalls: func(string) []protocol.ObservedToolCall {
-			return nil
-		},
-	}
-	got := oracleChallengeOptions(base)
-	if !got.OracleSingleDateDirective {
-		t.Fatal("oracleChallengeOptions must enable OracleSingleDateDirective")
-	}
-	if len(got.Tools) != 1 || got.ToolEndpoint == nil || got.ObservedCalls == nil {
-		t.Fatal("oracleChallengeOptions must retain tools for legacy/general oracle harnesses")
-	}
-	if base.OracleSingleDateDirective {
-		t.Fatal("oracleChallengeOptions must not mutate panel options")
-	}
-
-	memOnly := oracleMemoryOnlyChallengeOptions(got)
-	if !memOnly.OracleSingleDateDirective {
-		t.Fatal("oracleMemoryOnlyChallengeOptions must preserve OracleSingleDateDirective")
-	}
-	if len(memOnly.Tools) != 0 || memOnly.ToolEndpoint != nil || memOnly.ObservedCalls != nil {
-		t.Fatalf("oracleMemoryOnlyChallengeOptions must strip tool fields: %+v", memOnly)
-	}
-	if len(base.Tools) != 1 || base.ToolEndpoint == nil || base.ObservedCalls == nil {
-		t.Fatal("oracleMemoryOnlyChallengeOptions must not mutate panel options")
-	}
-}
-
-func TestWindowedOracleHarnessIsRefused(t *testing.T) {
-	cases := []struct {
-		caps []string
-		want bool
-	}{
-		{[]string{"case_scoped_inference_v1", runner.MemoryOnlyOracleCapability}, true},
-		{[]string{runner.MemoryOnlyOracleCapability, runner.FullMemoryReadCapability}, false},
-		{[]string{"case_scoped_inference_v1"}, false}, // a general harness retrieves like the panel
-		{nil, false},
-	}
-	for _, c := range cases {
-		if got := windowedOracleHarness(c.caps); got != c.want {
-			t.Fatalf("windowedOracleHarness(%v)=%t, want %t", c.caps, got, c.want)
-		}
-	}
-}
-
-func TestExecuteOracleMemoryOnlySendsZeroToolsAndZeroToolEndpoint(t *testing.T) {
-	const hotkey = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
-	pack := challenge.ReferencePack(4, hotkey)
-	answers := map[string]string{}
-	for _, c := range pack.Cases {
-		if len(c.AnswerItems) > 0 {
-			answers[c.Question] = strings.Join(c.AnswerItems, " and ")
-		} else {
-			answers[c.Question] = c.ExpectedAnswer
-		}
-	}
-	const expectedToken = "test-oracle-auth-token"
-	var mu sync.Mutex
-	var runs []protocol.RunRequest
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/health":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"status":       "ok",
-				"capabilities": []string{"case_scoped_inference_v1", runner.MemoryOnlyOracleCapability},
-			})
-		case "/seed":
-			if r.Header.Get("Authorization") != "Bearer "+expectedToken {
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
-			var req protocol.SeedRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			_ = json.NewEncoder(w).Encode(protocol.SeedResponse{Pairs: len(req.Pairs)})
-		case "/run":
-			if r.Header.Get("Authorization") != "Bearer "+expectedToken {
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
-			var req protocol.RunRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			mu.Lock()
-			runs = append(runs, req)
-			mu.Unlock()
-			q := strings.Split(req.UserInput, "\n\nState only the requested date")[0]
-			ans := answers[q]
-			_ = json.NewEncoder(w).Encode(protocol.RunResponse{FinalText: ans, Answer: ans})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
-	ctx := runner.WithAuthToken(runner.TrustSandbox(context.Background()), expectedToken)
-	caps, err := runner.HealthCapabilities(ctx, srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(caps) != 2 || caps[1] != runner.MemoryOnlyOracleCapability {
-		t.Fatalf("caps=%v", caps)
-	}
-
-	const gateway = "http://cap.host.docker.internal:11436/v1/inference"
-	panelOpts := challengerun.Options{
-		Concurrency:  2,
-		BenchVersion: protocol.BenchVersionV18,
-		InferenceBaseURL: func(opaqueCaseID string) string {
-			return v13CaseInferenceBaseURL(protocol.BenchVersionV18, gateway, opaqueCaseID)
-		},
-		Tools:        []protocol.ToolDefinition{{Name: "send_email"}, {Name: "search_web"}},
-		ToolEndpoint: func(_, _, _ string) string { return "http://tools.invalid" },
-	}
-	oracleOpts := oracleMemoryOnlyChallengeOptions(oracleChallengeOptions(panelOpts))
-	ids := []string{pack.Cases[0].ID, pack.Cases[1].ID}
-	outcomes, err := challengerun.ExecuteOracle(ctx, srv.URL, pack, ids, oracleOpts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(outcomes) != 2 {
-		t.Fatalf("got %d outcomes, want 2", len(outcomes))
-	}
-	for _, o := range outcomes {
-		if o.Fault || o.Score != 1 {
-			t.Fatalf("memory-only oracle outcome failed: %+v", o)
-		}
-	}
-	for _, r := range runs {
-		if len(r.Tools) != 0 || r.ToolEndpoint != "" {
-			t.Fatalf("memory-only oracle /run carried tools=%d endpoint=%q, want 0 and empty", len(r.Tools), r.ToolEndpoint)
-		}
-		if !strings.HasPrefix(r.InferenceBaseURL, gateway+"/run/") {
-			t.Fatalf("expected v13 case-scoped inference_base_url under %s/run/, got %q", gateway, r.InferenceBaseURL)
-		}
 	}
 }
 

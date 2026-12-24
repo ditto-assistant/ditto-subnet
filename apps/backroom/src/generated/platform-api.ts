@@ -3092,6 +3092,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/generator-competition/single-pass/{batch_index}/columns/{column_id}/oracle-ruling": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Admin Rule Single Pass Oracle
+         * @description Believe an oracle that solved none of many cases (``accept``), or drop
+         *     its answers and ask again (``rerun``). Neither writes a score: the next
+         *     tick judges the generator on what the oracle then says.
+         */
+        post: operations["admin_rule_single_pass_oracle_api_v1_admin_generator_competition_single_pass__batch_index__columns__column_id__oracle_ruling_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/generator-competition/submissions": {
         parameters: {
             query?: never;
@@ -16567,6 +16589,11 @@ export interface components {
             failed_in_shadow?: string[];
             /** Floor */
             floor: number;
+            /**
+             * Frontier Oracle
+             * @enum {string}
+             */
+            frontier_oracle: "off" | "builtin";
             /** Generators Per Batch */
             generators_per_batch: number;
             /**
@@ -16574,6 +16601,8 @@ export interface components {
              * @enum {string}
              */
             mode: "off" | "shadow" | "enforce";
+            /** Oracle Validators */
+            oracle_validators: number;
             /** Panel Size */
             panel_size: number;
             /** Recorded */
@@ -32314,32 +32343,12 @@ export interface components {
              * @default 24
              */
             frontier_audit_grace_hours: number;
-            /** Frontier Escalation Agent Id */
-            frontier_escalation_agent_id?: string | null;
             /**
-             * Frontier Escalation Max Cases
-             * @default 8
+             * Frontier Oracle
+             * @default builtin
+             * @enum {string}
              */
-            frontier_escalation_max_cases: number;
-            /**
-             * Frontier Escalation Max Cases Per Column
-             * @default 4
-             */
-            frontier_escalation_max_cases_per_column: number;
-            /**
-             * Frontier Escalation Max Failed Fraction
-             * @default 0.25
-             */
-            frontier_escalation_max_failed_fraction: number;
-            /**
-             * Frontier Escalation Solve Threshold
-             * @default 1
-             */
-            frontier_escalation_solve_threshold: number;
-            /** Frontier Oracle Agent Id */
-            frontier_oracle_agent_id?: string | null;
-            /** Frontier Oracle Model */
-            frontier_oracle_model?: "z-ai/glm-5.3-flash" | null;
+            frontier_oracle: "off" | "builtin";
             /**
              * Frontier Oracle Timeout Hours
              * @default 12
@@ -32570,7 +32579,7 @@ export interface components {
          */
         GeneratorFrontierAffectedDatasetView: {
             /** Affected Reason */
-            affected_reason?: ("frontier_held" | "zero_credit_settled" | "no_frontier_lane") | null;
+            affected_reason?: ("frontier_held" | "zero_credit_settled" | "retired_oracle" | "no_frontier_lane") | null;
             /**
              * Column Cases
              * @default 0
@@ -32791,46 +32800,6 @@ export interface components {
             /** Visible Pairs */
             visible_pairs: number;
         };
-        /**
-         * GeneratorFrontierEscalationView
-         * @description The escalation tier's re-check of the cases the oracle failed
-         *     (``frontier_escalation_agent_id``).
-         */
-        GeneratorFrontierEscalationView: {
-            /**
-             * Agent Id
-             * Format: uuid
-             */
-            agent_id: string;
-            /** Attempts */
-            attempts: number;
-            /** Deadline */
-            deadline?: string | null;
-            /** Oracle Failed */
-            oracle_failed: number;
-            /** Outcome */
-            outcome: string;
-            /** Passed */
-            passed?: string[];
-            /** Recorded At */
-            recorded_at?: string | null;
-            /** Results */
-            results?: {
-                [key: string]: unknown;
-            }[];
-            /** Run Id */
-            run_id?: string | null;
-            /** Selected */
-            selected: string[];
-            /** Skipped Columns */
-            skipped_columns?: {
-                [key: string]: string;
-            };
-            /** Solve Threshold */
-            solve_threshold: number;
-            /** Validator Hotkey */
-            validator_hotkey?: string | null;
-        };
         /** GeneratorFrontierMemoryPair */
         GeneratorFrontierMemoryPair: {
             /** Pair Id */
@@ -32978,7 +32947,6 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
-            escalation?: components["schemas"]["GeneratorFrontierEscalationView"] | null;
             /** Frontier Weight */
             frontier_weight: number;
             /** Hold Reason */
@@ -32991,10 +32959,14 @@ export interface components {
             oracle_agent_id: string;
             /** Oracle Attempts */
             oracle_attempts: number;
+            /** Oracle Current */
+            oracle_current: boolean;
             /** Oracle Deadline */
             oracle_deadline: string | null;
             /** Oracle Model */
             oracle_model?: string | null;
+            /** Oracle Name */
+            oracle_name: string;
             /** Round Index */
             round_index: number;
             /** Settle Reason */
@@ -33736,6 +33708,8 @@ export interface components {
             benchmark_runtime?: {
                 [key: string]: unknown;
             } | null;
+            /** Builtin Oracle Version */
+            builtin_oracle_version?: number | null;
             /** Case Count */
             case_count: number;
             /**
@@ -34443,8 +34417,12 @@ export interface components {
             ceiling: number;
             /** Column Id */
             column_id: string;
+            /** Failed */
+            failed: number;
             /** Independent Agents */
             independent_agents: number;
+            /** Oracle */
+            oracle: string | null;
             /** Oracle Held */
             oracle_held: string | null;
             /** Oracle Retry At */
@@ -34453,14 +34431,38 @@ export interface components {
             oracle_running: boolean;
             /** Oracle Runs */
             oracle_runs: number;
+            /** Oracle Unbelieved */
+            oracle_unbelieved: boolean;
             /** Panel Score */
             panel_score: number;
+            /** Retired Oracles */
+            retired_oracles: string[];
             /** Score */
             score: number;
             /** Unanswered */
             unanswered: number;
             /** Unsolved */
             unsolved: number;
+        };
+        /**
+         * GeneratorSinglePassOracleRuling
+         * @description An operator's ruling on the oracle's answers for one single pass.
+         */
+        GeneratorSinglePassOracleRuling: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Reason */
+            reason: string;
+            /**
+             * Ruling
+             * @enum {string}
+             */
+            ruling: "accept" | "rerun";
         };
         /**
          * GeneratorSinglePassWaiting
@@ -54027,6 +54029,8 @@ export interface components {
              * @default false
              */
             generator_frontier_oracle: boolean;
+            /** Generator Frontier Oracle Builtin */
+            generator_frontier_oracle_builtin?: number | null;
             /**
              * Generator Frontier Oracle Full Memory
              * @default false
@@ -69654,6 +69658,44 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorSinglePassDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_rule_single_pass_oracle_api_v1_admin_generator_competition_single_pass__batch_index__columns__column_id__oracle_ruling_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                batch_index: number;
+                column_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GeneratorSinglePassOracleRuling"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

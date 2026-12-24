@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from pydantic import ValidationError
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -24,7 +24,9 @@ from ditto.api_models.benchmark_progress import (
 )
 from ditto.api_models.ticket_status import TicketStatus
 from ditto.api_models.validator_capabilities import ValidatorCapabilities
+from ditto.db.builtin_oracle import is_submission
 from ditto.db.models import (
+    BUILTIN_ORACLE_HOTKEY,
     Agent,
     ScreenerHeartbeat,
     ValidatorHeartbeat,
@@ -580,7 +582,7 @@ async def list_active_validator_work(
                 ValidatorTicket.validator_hotkey.in_(hotkeys),
                 ValidatorTicket.status == TicketStatus.ISSUED,
                 ValidatorTicket.deadline > now,
-                Agent.status.in_(SCOREABLE_AGENT_STATUSES),
+                or_(Agent.status.in_(SCOREABLE_AGENT_STATUSES), ~is_submission()),
             )
         )
         if agent_id is not None:
@@ -599,7 +601,10 @@ async def list_active_validator_work(
             if assignment.ticket.validator_hotkey in hotkey_set
             and assignment.ticket.status == TicketStatus.ISSUED
             and _aware(assignment.ticket.deadline) > now
-            and assignment.agent.status in SCOREABLE_AGENT_STATUSES
+            and (
+                assignment.agent.status in SCOREABLE_AGENT_STATUSES
+                or assignment.agent.miner_hotkey == BUILTIN_ORACLE_HOTKEY
+            )
             and (agent_id is None or assignment.agent.agent_id == agent_id)
         ]
     assignments_by_identity = {

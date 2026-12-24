@@ -39,6 +39,7 @@ from ditto.api_server.competition_improvement import (
 from ditto.api_server.distinctive_content import ITEMS_VERSION
 from ditto.api_server.unreleased_copy import canonical_owners
 from ditto.db.models import (
+    BUILTIN_ORACLE_HOTKEY,
     Agent,
     AgentDistinctiveItems,
     ArtifactFetchAudit,
@@ -799,12 +800,13 @@ async def index_coverage(session: AsyncSession) -> dict[str, int]:
             text(
                 """
                 SELECT
-                  (SELECT count(*) FROM agents) AS agents,
+                  (SELECT count(*) FROM agents
+                    WHERE miner_hotkey <> :builtin) AS agents,
                   (SELECT count(*) FROM agent_distinctive_items
                     WHERE items_version = :iv AND error IS NULL) AS indexed
                 """
             ),
-            {"iv": ITEMS_VERSION},
+            {"iv": ITEMS_VERSION, "builtin": BUILTIN_ORACLE_HOTKEY},
         )
     ).one()
     return {"agents": int(row.agents), "indexed": int(row.indexed)}

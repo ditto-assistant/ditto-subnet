@@ -172,6 +172,7 @@ from ditto.api_server.storage import (
     S3StorageClient,
 )
 from ditto.api_server.submission_status import public_statuses
+from ditto.db.builtin_oracle import is_submission
 from ditto.db.models import (
     Agent,
     BenchmarkDataset,
@@ -2957,7 +2958,7 @@ async def list_screening_submissions(
             status_code=422, detail="submitted_after must be before submitted_before"
         )
     active_version = await active_bench_version(session)
-    where: list[ColumnElement[bool]] = []
+    where: list[ColumnElement[bool]] = [is_submission()]
     if agent_name is not None:
         where.append(Agent.name == agent_name)
     if agent_name_prefix is not None:

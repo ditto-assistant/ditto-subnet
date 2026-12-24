@@ -29,6 +29,7 @@ from sqlalchemy.exc import IntegrityError as SAIntegrityError
 from sqlalchemy.orm import aliased, undefer_group
 
 from ditto.api_models.agent_status import AgentStatus
+from ditto.db.builtin_oracle import is_submission
 from ditto.db.errors import IntegrityError as DbIntegrityError
 from ditto.db.models import (
     Agent,
@@ -431,7 +432,7 @@ async def get_latest_agent_by_hotkey(
     """
     stmt = (
         select(Agent)
-        .where(Agent.miner_hotkey == miner_hotkey)
+        .where(Agent.miner_hotkey == miner_hotkey, is_submission())
         .order_by(Agent.created_at.desc())
         .limit(1)
     )
@@ -738,6 +739,7 @@ async def query_public_activity_page(
             score_counts.c.last_scored_at,
         )
         .outerjoin(score_counts, score_counts.c.agent_id == Agent.agent_id)
+        .where(is_submission())
         .cte("public_activity_projected")
     )
 
@@ -1018,7 +1020,7 @@ async def get_public_activity_by_id(
             (ScreeningAttempt.agent_id == Agent.agent_id)
             & (ScreeningAttempt.status == "running"),
         )
-        .where(Agent.agent_id == agent_id)
+        .where(Agent.agent_id == agent_id, is_submission())
     )
     values = result.first()
     if values is None:
@@ -1069,7 +1071,10 @@ async def list_public_activity(
     count, provisional composite, continuation-floor projection, and queue
     rank pinned to the same active version used by validator tickets.
     """
-    total = int(await session.scalar(select(func.count(Agent.agent_id))) or 0)
+    total = int(
+        await session.scalar(select(func.count(Agent.agent_id)).where(is_submission()))
+        or 0
+    )
     score_counts = (
         select(
             Score.agent_id,
@@ -1116,6 +1121,7 @@ async def list_public_activity(
             EvaluationPayment,
             EvaluationPayment.agent_id == Agent.agent_id,
         )
+        .where(is_submission())
         .order_by(Agent.created_at.desc(), Agent.agent_id.desc())
     )
     if offset:

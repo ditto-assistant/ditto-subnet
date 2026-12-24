@@ -38,7 +38,9 @@ from ditto.api_server.unreleased_copy import (
     IndexedAgent,
     canonical_owners,
 )
+from ditto.db.builtin_oracle import is_submission
 from ditto.db.models import (
+    BUILTIN_ORACLE_HOTKEY,
     Agent,
     AgentDistinctiveItems,
     AgentKingship,
@@ -121,7 +123,7 @@ async def agents_missing_items(session: AsyncSession, *, limit: int) -> list[Age
                 AgentDistinctiveItems.items_version == ITEMS_VERSION,
             ),
         )
-        .where(AgentDistinctiveItems.agent_id.is_(None))
+        .where(AgentDistinctiveItems.agent_id.is_(None), is_submission())
         .order_by(Agent.created_at.asc(), Agent.agent_id.asc())
         .limit(limit)
     )
@@ -152,7 +154,7 @@ async def pending_candidates(
                 AgentDistinctiveItems.items_version == ITEMS_VERSION,
             ),
         )
-        .where(AgentDistinctiveItems.agent_id.is_(None))
+        .where(AgentDistinctiveItems.agent_id.is_(None), is_submission())
     )
     statement = (
         select(Agent)
@@ -536,7 +538,8 @@ async def index_coverage(
             text(
                 """
                 SELECT
-                  (SELECT count(*) FROM agents) AS agents,
+                  (SELECT count(*) FROM agents
+                    WHERE miner_hotkey <> :builtin) AS agents,
                   (SELECT count(*) FROM agent_distinctive_items
                     WHERE items_version = :iv) AS indexed,
                   (SELECT count(*) FROM agent_distinctive_items
@@ -544,14 +547,19 @@ async def index_coverage(
                   (SELECT min(a.created_at) FROM agents a
                     LEFT JOIN agent_distinctive_items d
                       ON d.agent_id = a.agent_id AND d.items_version = :iv
-                    WHERE d.agent_id IS NULL) AS oldest_unindexed_at,
+                    WHERE d.agent_id IS NULL
+                      AND a.miner_hotkey <> :builtin) AS oldest_unindexed_at,
                   (SELECT count(*) FROM unreleased_copy_signals
                     WHERE signal_version = :sv) AS evaluated,
                   (SELECT count(*) FROM unreleased_copy_signals
                     WHERE signal_version = :sv AND flagged) AS flagged
                 """
             ),
-            {"iv": ITEMS_VERSION, "sv": signal_version},
+            {
+                "iv": ITEMS_VERSION,
+                "sv": signal_version,
+                "builtin": BUILTIN_ORACLE_HOTKEY,
+            },
         )
     ).one()
     return dict(row._mapping)

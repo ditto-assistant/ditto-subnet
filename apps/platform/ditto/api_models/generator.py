@@ -35,7 +35,10 @@ from ditto.api_models.admin_quarantine import (
     AdminSourceLine,
     AdminSourceSearchMatch,
 )
-from ditto.api_models.generator_round_validator import MAX_ROUND_COLUMNS
+from ditto.api_models.generator_round_validator import (
+    BUILTIN_ORACLE_VERSION,
+    MAX_ROUND_COLUMNS,
+)
 from ditto.api_models.name_claim import PublicNameHandle
 
 GENERATOR_SETTINGS_SCOPE = "*"
@@ -122,16 +125,10 @@ class GeneratorModel(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
 
-# The models the frontier oracle may answer on instead of the bench contract's
-# harness model: exactly the routes the scorer pins (dittobench-api
-# ``llm.FrontierOracleModel``). One today.
+# The model the built-in frontier oracle answers on: exactly the route the scorer
+# pins (dittobench-api ``llm.FrontierOracleModel``). It is part of what an oracle
+# version is, so it is not a setting.
 FRONTIER_ORACLE_MODEL = "z-ai/glm-5.3-flash"
-FrontierOracleModel = Literal["z-ai/glm-5.3-flash"]
-# Below this bench version the scorer pins no oracle route, so a round keeps
-# the contract model whatever ``frontier_oracle_model`` says. Generator rounds
-# run at v13 and later today; this keeps the setting's signature and its
-# effect on one gate all the same.
-FRONTIER_ORACLE_MIN_BENCH_VERSION = 9
 
 
 class GeneratorCompetitionSettings(BaseModel):
@@ -297,15 +294,17 @@ class GeneratorCompetitionSettings(BaseModel):
     frontier_weight: Annotated[float, Field(ge=0.0, le=1.0)] = 1.0
     """Share of full credit a frontier case earns: a case no two independent
     panel owners solved that the frontier oracle answered and no failed audit
-    voided. Zero turns frontier scoring off. Takes effect only with
-    ``frontier_oracle_agent_id`` set. A revision written before this field
-    existed reads as 1.0."""
-    frontier_oracle_agent_id: Annotated[UUID | None, Field(strict=False)] = None
-    """The subnet-run reference agent that runs as the frontier oracle on a
-    scored round's unsolved cases, seeded with the column's whole memory
-    exactly as the panel was (oracle contract v2, ``challenge.OraclePack``).
-    Unset (the default) runs no oracle, so no
-    case is ever attested and frontier scoring stays inert."""
+    voided. Zero turns frontier scoring off. Takes effect only while
+    ``frontier_oracle`` is on. A revision written before this field existed
+    reads as 1.0."""
+    frontier_oracle: Literal["off", "builtin"] = "builtin"
+    """Who answers the cases the panel left unsolved. ``builtin`` is the oracle
+    that ships in the scorer (``ditto.db.builtin_oracle``), leased only to
+    validators whose scorer has the version Platform counts. With none online,
+    or ``off``, nothing is answered and a generator that depends on it waits.
+    No uploaded agent can be the oracle. On for a new policy; a revision
+    written before this field existed reads as off, so an operator turns it
+    on."""
     frontier_audit_cases: Annotated[int, Field(ge=0, le=16)] = 3
     """Oracle-attested cases per column an operator audits, drawn with
     ``challenge.FrontierAuditSample`` from the secret round seed. One invalid
@@ -317,44 +316,7 @@ class GeneratorCompetitionSettings(BaseModel):
     frontier_oracle_timeout_hours: Annotated[int, Field(ge=1, le=168)] = 12
     """Hours a scored round waits for its oracle run before holding the
     frontier lane for operator action (``frontier_hold_reason``) rather than
-    auto-settling to zero credit; in the escalation phase, reaching this
-    timeout still falls back to opening audits on the oracle's own
-    attestations."""
-    frontier_oracle_model: FrontierOracleModel | None = None
-    """The model the frontier oracle (and the escalation agent) answers on,
-    instead of the bench contract's harness model. A witness no stronger than
-    the panel attests little, and gpt-oss-20b's 131072-token window
-    overflowed on whole rounds (SN-496). Unset (the default, and the reading
-    of a revision that predates the field) keeps the contract model. Set, an
-    oracle job is leased only to a validator whose scorer advertises the
-    model (``generator_frontier_oracle_models``), and Platform's inference
-    config must allow it."""
-    frontier_escalation_agent_id: Annotated[UUID | None, Field(strict=False)] = None
-    """A second, stronger subnet-run reference agent that re-checks the cases
-    the frontier oracle failed (:mod:`ditto.api_server.generator_frontier`,
-    "Escalation"). It runs only on a capped, secret-seed sample of the
-    oracle-failed candidates, on the same bounded oracle contexts, and a case
-    it passes is attested exactly like an oracle pass (same audit, same
-    frontier credit). Unset (the default) runs no escalation, so frontier
-    scoring and spend are unchanged. Must differ from the frontier oracle and
-    from every reference agent, and takes effect only while frontier scoring
-    runs."""
-    frontier_escalation_solve_threshold: Annotated[float, Field(gt=0.0, le=1.0)] = 1.0
-    """Score the escalation agent needs on a case to attest it. 1.0, the
-    default, requires a full answer (every list item), never a partial."""
-    frontier_escalation_max_cases: Annotated[int, Field(ge=1, le=64)] = 8
-    """At most this many oracle-failed cases per round go to the escalation
-    agent, across all columns: the round's spend ceiling."""
-    frontier_escalation_max_cases_per_column: Annotated[int, Field(ge=1, le=16)] = 4
-    """At most this many oracle-failed cases per column go to the escalation
-    agent."""
-    frontier_escalation_max_failed_fraction: Annotated[float, Field(gt=0.0, le=1.0)] = (
-        0.25
-    )
-    """A column whose oracle-failed cases exceed this share of its scored
-    (non-duplicate) cases is not escalated at all: a column that mostly
-    beats the oracle looks broken, not hard, and flooding a pack with
-    unsolvable cases must not buy escalation."""
+    auto-settling to zero credit."""
 
     prescreen_enabled: bool = False
     """Pre-screen never-scored generators before they take a challenger
@@ -403,8 +365,8 @@ class GeneratorCompetitionSettings(BaseModel):
     single_pass_oracle_max_cases: Annotated[int, Field(ge=0, le=MAX_CASES_PER_SEED)] = (
         MAX_CASES_PER_SEED
     )
-    """Unsolved cases of one pass the frontier oracle (``frontier_oracle_*``)
-    may answer, and only when they decide whether the generator reaches the
+    """Unsolved cases of one pass the frontier oracle (``frontier_oracle``) may
+    answer, and only when they decide whether the generator reaches the
     floor. The default covers a whole pack. A lower cap never fails a
     generator: one it leaves undecided waits, and raising the cap goes on from
     the cases already answered. Zero runs no oracle."""
@@ -464,19 +426,6 @@ class GeneratorCompetitionSettings(BaseModel):
             raise ValueError("reference_agent_ids must be unique")
         if self.counted_columns + self.challenger_columns > MAX_ROUND_COLUMNS:
             raise ValueError(f"a round holds at most {MAX_ROUND_COLUMNS} columns")
-        escalation = self.frontier_escalation_agent_id
-        if escalation is not None:
-            if escalation == self.frontier_oracle_agent_id:
-                raise ValueError(
-                    "frontier_escalation_agent_id must differ from "
-                    "frontier_oracle_agent_id"
-                )
-            if escalation in self.reference_agent_ids:
-                # A panel agent already failed these cases on the panel; it
-                # must not re-roll its own attempt into an attestation.
-                raise ValueError(
-                    "frontier_escalation_agent_id must not be a reference agent"
-                )
         return self
 
     @property
@@ -524,13 +473,8 @@ class GeneratorCompetitionSettings(BaseModel):
 
     @property
     def frontier_enabled(self) -> bool:
-        """Frontier scoring runs: a positive weight and an oracle agent."""
-        return self.frontier_weight > 0 and self.frontier_oracle_agent_id is not None
-
-    @property
-    def frontier_escalation_enabled(self) -> bool:
-        """Oracle-failed cases are re-checked by the escalation agent."""
-        return self.frontier_enabled and self.frontier_escalation_agent_id is not None
+        """Frontier scoring runs: a positive weight and an oracle."""
+        return self.frontier_weight > 0 and self.frontier_oracle != "off"
 
     def measurement_params(
         self, *, bench_version: int | None = None
@@ -540,40 +484,16 @@ class GeneratorCompetitionSettings(BaseModel):
         With frontier off this is exactly ``score_params()``, so a policy
         that predates frontier scoring keeps its unchanged-round signature.
 
-        ``bench_version`` is the round's. The oracle model counts only where
-        it takes effect (``FRONTIER_ORACLE_MIN_BENCH_VERSION`` and later,
-        the same gate ``generator_frontier.oracle_run_model`` applies), so
-        setting it never changes the signature of a round it cannot change."""
+        ``bench_version`` is the round's."""
         params: dict[str, float | int | str] = dict(self.score_params())
         if self.frontier_enabled:
             params["frontier_weight"] = self.frontier_weight
-            params["frontier_oracle_agent_id"] = str(self.frontier_oracle_agent_id)
+            params["frontier_oracle"] = (
+                f"{self.frontier_oracle}-v{BUILTIN_ORACLE_VERSION}"
+            )
             params["frontier_audit_cases"] = self.frontier_audit_cases
             params["frontier_audit_grace_hours"] = self.frontier_audit_grace_hours
             params["frontier_oracle_timeout_hours"] = self.frontier_oracle_timeout_hours
-            if self.frontier_oracle_model is not None and (
-                bench_version is None
-                or bench_version >= FRONTIER_ORACLE_MIN_BENCH_VERSION
-            ):
-                # Only while set and in effect, so a policy without it keeps
-                # its unchanged-round signature.
-                params["frontier_oracle_model"] = self.frontier_oracle_model
-        if self.frontier_escalation_enabled:
-            # Only while escalation runs, so a policy without it keeps its
-            # unchanged-round signature.
-            params["frontier_escalation_agent_id"] = str(
-                self.frontier_escalation_agent_id
-            )
-            params["frontier_escalation_solve_threshold"] = (
-                self.frontier_escalation_solve_threshold
-            )
-            params["frontier_escalation_max_cases"] = self.frontier_escalation_max_cases
-            params["frontier_escalation_max_cases_per_column"] = (
-                self.frontier_escalation_max_cases_per_column
-            )
-            params["frontier_escalation_max_failed_fraction"] = (
-                self.frontier_escalation_max_failed_fraction
-            )
         if self.realizer_posture != "off" and (
             bench_version is None or bench_version >= 20
         ):

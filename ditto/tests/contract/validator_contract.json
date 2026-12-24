@@ -9026,6 +9026,19 @@
             "default": false,
             "type": "boolean"
           },
+          "generator_frontier_oracle_builtin": {
+            "anyOf": [
+              {
+                "maximum": 1000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "generator_frontier_oracle_full_memory": {
             "default": false,
             "type": "boolean"
