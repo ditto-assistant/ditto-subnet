@@ -39,13 +39,13 @@ variable "enable_fast_executor" {
 }
 
 variable "enable_executor" {
-  description = "Run the vLLM Code Mode executor container (about 14.5 GiB on the L4 for v6.2-9B-FP8 with 3 GiB KV cache). Disable when the L4 hosts only embedding/CPM models."
+  description = "Run the vLLM Code Mode executor container (about 14.5 GiB on the L4 for v6.3-9B-FP8 with 3 GiB KV cache). Disable when the L4 hosts only embedding/CPM models."
   type        = bool
   default     = true
 }
 
 variable "enable_docpointer_v1" {
-  description = "Serve the retired v1 doc pointer encoders (Qwen3-Embedding-0.6B base and q1-merged query). Keep false when running DocPointer v2 + Tools Head v2 alongside Executor v6.2-9B-FP8 on one L4 (gpu-l4)."
+  description = "Serve the retired v1 doc pointer encoders (Qwen3-Embedding-0.6B base and q1-merged query). Keep false when running DocPointer v2 + Tools Head v2 alongside Executor v6.3-9B-FP8 on one L4 (gpu-l4)."
   type        = bool
   default     = false
 }
@@ -153,9 +153,9 @@ variable "executor_model_repository" {
 }
 
 variable "executor_model_revision" {
-  description = "Hippius Hub tag of the executor. v6.2-fp8: Qwen3.5-9B (Affine-I-9B) merged SFT on clean multi-user real & grounded Code Mode episodes (with anti-loop, forced-stop wrap-up, and mcp.search_tools discovery), quantized to 128x128 blockwise FP8. A change on a running host needs a replacement (README)."
+  description = "Hippius Hub tag of the executor. v6.3-fp8: Qwen3.5-9B (Affine-I-9B) merged SFT trained at 12,288 ctx with real Ditto harness parity (native bash/jq workspace, DocPointer v2 <likely_docs>, CPM v2 / afcompact microcompaction, anti-loop, and forced-stop wrap-up), quantized to 128x128 blockwise FP8. A change on a running host needs a replacement (README)."
   type        = string
-  default     = "v6.2-fp8"
+  default     = "v6.3-fp8"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", var.executor_model_revision))
@@ -171,9 +171,9 @@ variable "executor_model_sha256" {
     "config.json"                      = "9e67229ff30f164d9bafc1b66f1dc00b6dcba7a52bd6188d1f61ab259e16af20"
     "generation_config.json"           = "aaed5b26f1cae55c1ceb58fc483c3cd65ee8d386b61daec3d7a9df82432d9205"
     "merges.txt"                       = "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d"
-    "model-00001-of-00003.safetensors" = "6da771f581d07605fc7ddad47c7488319511b57f83b8243e7887ec84c8fdadc4"
-    "model-00002-of-00003.safetensors" = "3446406e39c4c200531d8fa34c056f623663bbf4fb1e4bc69a41a8f499eb749e"
-    "model-00003-of-00003.safetensors" = "71eb0a45fd8fee7e7bc28bb9fdb5b4005172abc116b3a755cc4ea4cc83a6f831"
+    "model-00001-of-00003.safetensors" = "efcd6515a7f2ce647cd837c73ab985f9059a8fc8fa547e75d40f49ec754f6ae3"
+    "model-00002-of-00003.safetensors" = "d51bcb90440b8f5b41ec7fe4c0b4f647aeaebfaa0c09749ebc8b551ee152b468"
+    "model-00003-of-00003.safetensors" = "d379766f9de6770e4862207cc24ca1dcf8c2e0c488f2f494d89821c87b1d3c8c"
     "model.safetensors.index.json"     = "8793f2af7f0fcea6cd497fbe9711f6429a4f6c3f86b98350a170176db731def0"
     "preprocessor_config.json"         = "3a159dfec9978a186a72ba085e0ad6a050f3968d8b364218d7bd13f5c89381f2"
     "processor_config.json"            = "d89ef49ce9cd37fbf510158e13c1ef063d9286411c1ec9049932dbe0487143b1"
@@ -551,7 +551,7 @@ locals {
   gpu_budget = {
     usable_gib = var.size == "gpu-l40s" ? 44 : 22
     # Measured peak minus its KV cache: weights, activations, CUDA graphs and
-    # the CUDA context. Executor v6.2-9B-FP8 (vLLM v0.32.0, --max-num-seqs 64):
+    # the CUDA context. Executor v6.3-9B-FP8 (vLLM v0.32.0, --max-num-seqs 64):
     # 10.29 GiB weights + ~1.18 GiB graphs/activations (14.47 GiB total with
     # 3 GiB KV -> 11.47 GiB fixed, budgeted at 11.6 GiB). Retired tools head v1:
     # 3.1 - 0.5 = 2.6 GiB.
@@ -570,7 +570,7 @@ locals {
 }
 
 variable "executor_gpu_memory_utilization" {
-  description = "Executor vLLM --gpu-memory-utilization start guard (fraction of GPU memory that must be free when vLLM boots). KV cache size is pinned separately by executor_kv_cache_gib; 0.65 fits Executor v6.2-9B-FP8 (14.5 GiB) beside DocPointer v2 0.6B (3.5 GiB) + CPM (3 GiB) on gpu-l4."
+  description = "Executor vLLM --gpu-memory-utilization start guard (fraction of GPU memory that must be free when vLLM boots). KV cache size is pinned separately by executor_kv_cache_gib; 0.65 fits Executor v6.3-9B-FP8 (14.5 GiB) beside DocPointer v2 0.6B (3.5 GiB) + CPM (3 GiB) on gpu-l4."
   type        = number
   default     = 0.65
 
