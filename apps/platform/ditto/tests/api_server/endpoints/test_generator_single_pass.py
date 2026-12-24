@@ -1040,8 +1040,13 @@ async def test_an_oracle_that_fails_or_faults_never_fails_the_generator(
     assert measured["oracle_held"] == "single_pass_oracle_max_attempts is used up"
     assert (measured["oracle_runs"], measured["unanswered"]) == (2, 12)
 
-    # Raising the setting resumes with only the unanswered cases.
+    # With frontier credit off no answer could lift it: that is the hold.
     current = (await client.get(_SETTINGS_URL, headers=_ADMIN)).json()["effective"]
+    await _apply_settings(client, **{**current["settings"], "frontier_weight": 0.0})
+    [measured] = (await _status(client))["checks"][0]["passes"]
+    assert measured["oracle_held"] == "frontier_weight is 0"
+
+    # Raising the setting resumes with only the unanswered cases.
     await _apply_settings(
         client,
         **{

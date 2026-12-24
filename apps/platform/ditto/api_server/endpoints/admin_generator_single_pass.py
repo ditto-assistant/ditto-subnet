@@ -71,7 +71,7 @@ async def _measured_view(
     needed: bool,
 ) -> GeneratorSinglePassMeasured:
     state = await oracle_state(session, measured, settings, now=now)
-    needed = needed and bool(measured.unanswered)
+    needed = needed and measured.ceiling > measured.score
     held = state.held if needed else None
     if needed and held is None and settings.frontier_oracle_agent_id is not None:
         held = oracle_screened_image_refusal(
