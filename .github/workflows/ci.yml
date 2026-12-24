@@ -54,6 +54,24 @@ jobs:
             >/tmp/resolved-compose.json
           python3 scripts/check_netns_incompatible.py /tmp/resolved-compose.json
 
+  # The release plans every changed path, deleted ones included, and stops when
+  # one has no owner. #3966 removed a component together with its files, passed
+  # every check here, and blocked all releases.
+  release-plan:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          fetch-depth: 2 # the merge commit and the base it merges into
+          persist-credentials: false
+
+      - name: Every changed path has a release owner or an ignore rule
+        run: python3 scripts/release-plan.py --base HEAD^1 --head HEAD
+
   validator-stack-runtime-e2e:
     runs-on: ubuntu-24.04
     permissions:

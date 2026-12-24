@@ -187,6 +187,16 @@ def test_built_in_frontier_oracle_ships_with_the_validator_stack(
     )
     assert "dittobench_api" in chosen
     assert "validator_stack" in chosen
+    # A release also plans the paths it deletes. The retired upload harness must
+    # stay mapped, or every release after its removal stops at the plan.
+    assert (
+        selected(
+            components,
+            ignored_paths,
+            "miners/dittobench-frontier-oracle/oracle.go",
+        )
+        == set()
+    )
 
 
 @pytest.mark.parametrize(
