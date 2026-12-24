@@ -377,9 +377,13 @@ opens, once it is scored or void.
   - `get_generator_single_pass` reads the single-pass scorer, which gives a
     never-scored generator its first `round_score` while
     `popi_settings.single_pass_generator_gate` pauses rounds: mode, blockers,
-    the queue in scoring order (paid first, then oldest), and its batches.
+    the queue in scoring order (paid first, then oldest), its batches, and
+    `checks`: every recorded score not applied yet, with the step it still
+    needs (`rerun`, `oracle`, `second_pass`, or `final`), the independent
+    agents behind it, and why an oracle check is held.
     With `batchIndex` it returns one batch's evidence: panel, runs, seed once
-    closed, scores, the families each generator emitted, and metered cost. The
+    closed, scores, the families each generator emitted, and metered panel and
+    oracle cost. The
     scorer ships off (`single_pass_mode`) because it spends inference, and it
     does not read `mode`. Do not set `mode=off` for it: that also stops dueling
     seasons, and with them agent scoring. `uploads_paused` closes uploads

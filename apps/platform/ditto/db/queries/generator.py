@@ -649,6 +649,7 @@ async def claimed_fingerprints(
 
 
 # A single-pass batch keeps its verdicts on its own row, not in a verdict table.
+# A pass that was set aside to be measured again claims nothing from its rerun.
 _SINGLE_PASS_CLAIMS = text(
     """
     SELECT DISTINCT kase->>'fingerprint'
@@ -659,6 +660,8 @@ _SINGLE_PASS_CLAIMS = text(
     JOIN generator_submissions sub
       ON sub.submission_id = (held->>'submission_id')::uuid
       AND sub.status <> 'rejected'
+      AND batch.prescreen_index
+        IN (sub.single_pass_index, sub.single_pass_first_index)
     CROSS JOIN LATERAL jsonb_array_elements(scored->'pack'->'cases') kase
     WHERE batch.kind = 'single_pass' AND batch.status = 'scored'
       AND jsonb_typeof(batch.score) = 'object'

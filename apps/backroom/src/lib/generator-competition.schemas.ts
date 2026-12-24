@@ -190,6 +190,12 @@ export const generatorCompetitionSettingsSchema = z.object({
   single_pass_mode: z.enum(GENERATOR_MODES).default('off'),
   single_pass_columns: z.number().int().min(1).max(8).default(3),
   single_pass_max_attempts: z.number().int().min(1).max(10).default(3),
+  // Checks before a pass score is final: a second pass when the floor is
+  // within the margin, and the frontier oracle on the unsolved cases that
+  // decide a generator, bounded in cases and runs per pass.
+  single_pass_close_margin: z.number().min(0).max(0.15).default(0.05),
+  single_pass_oracle_max_cases: z.number().int().min(0).max(80).default(80),
+  single_pass_oracle_max_attempts: z.number().int().min(1).max(10).default(4),
   // Generator unreleased-copy hold (SN-520 / SN-479): off skips evaluation,
   // shadow records signals only, enforce places an operator review hold (never
   // an auto-reject) on flagged cross-owner copies of earlier unreleased
@@ -1058,7 +1064,32 @@ export const generatorSinglePassStatusSchema = z.object({
     attempts: z.number().int(),
     retry_at: z.string().nullable(),
     exhausted: z.boolean(),
+    second_pass: z.boolean().default(false),
+    panel_owner: z.boolean().default(false),
   })),
+  floor: z.number().nullable().default(null),
+  checks: z.array(z.object({
+    submission_id: uuid,
+    miner_hotkey: z.string(),
+    step: z.enum(['rerun', 'oracle', 'second_pass', 'final']),
+    score: z.number(),
+    ceiling: z.number(),
+    passes: z.array(z.object({
+      batch_index: z.number().int(),
+      column_id: z.string(),
+      independent_agents: z.number().int(),
+      panel_score: z.number(),
+      score: z.number(),
+      ceiling: z.number(),
+      unsolved: z.number().int(),
+      attested: z.number().int(),
+      unanswered: z.number().int(),
+      oracle_runs: z.number().int(),
+      oracle_running: z.boolean(),
+      oracle_retry_at: z.string().nullable(),
+      oracle_held: z.string().nullable(),
+    })),
+  })).default([]),
   recorded: z.number().int(),
   unapplied: z.number().int(),
   failed_in_shadow: z.array(uuid).default([]),
@@ -1077,6 +1108,7 @@ export const generatorSinglePassDetailSchema = z.object({
     generated: z.boolean().nullable(),
     generation_error: z.string().nullable(),
     status: z.string().nullable(),
+    independent_agents: z.number().int().nullable().default(null),
     score: z.number().nullable(),
     frontier_ceiling: z.number().nullable(),
     round_score: z.number().nullable(),
@@ -1100,6 +1132,7 @@ export const generatorSinglePassDetailSchema = z.object({
     detail: z.string().nullable(),
     issued_at: z.string(),
     finished_at: z.string().nullable(),
+    column_id: z.string().nullable().default(null),
   })),
   results: z.array(z.object({
     agent_id: uuid,
@@ -1112,6 +1145,7 @@ export const generatorSinglePassDetailSchema = z.object({
     excluded_reason: z.string().nullable().optional().default(null),
   })),
   panel_cost_usd: z.number(),
+  oracle_cost_usd: z.number().default(0),
 })
 
 export const generatorRoundIndexInputSchema = z.object({

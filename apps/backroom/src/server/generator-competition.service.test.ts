@@ -485,11 +485,19 @@ describe('generator competition MCP tools', () => {
             submission_id: SUBMISSION, miner_hotkey: '5Miner', owner_key: 'coldkey:abc', paid: true,
             submitted_at: '2026-12-19T20:16:51Z', attempts: 0, retry_at: null, exhausted: false,
           }],
-          recorded: 1, unapplied: 1, failed_in_shadow: [SUBMISSION], batches: [batch],
+          recorded: 1, unapplied: 1, failed_in_shadow: [SUBMISSION], batches: [batch], floor: 0.15,
+          checks: [{
+            submission_id: SUBMISSION, miner_hotkey: '5Miner', step: 'oracle', score: 0.12, ceiling: 0.3,
+            passes: [{
+              batch_index: 1099511627777, column_id: 'c0', independent_agents: 5, panel_score: 0.12, score: 0.12, ceiling: 0.3,
+              unsolved: 20, attested: 0, unanswered: 20, oracle_runs: 4, oracle_running: false, oracle_retry_at: null,
+              oracle_held: 'single_pass_oracle_max_attempts is used up',
+            }],
+          }],
         })
       }
       return Response.json({
-        batch, seed: 'ab'.repeat(32), score_params: { min_panel: 3 }, attempts: [], results: [], panel_cost_usd: 2.1,
+        batch, seed: 'ab'.repeat(32), score_params: { min_panel: 3 }, attempts: [], results: [], panel_cost_usd: 2.1, oracle_cost_usd: 0.2,
         columns: [{
           column_id: 'c0', submission_id: SUBMISSION, miner_hotkey: '5Miner', source_sha256: 'cd'.repeat(32),
           generated: true, generation_error: null, status: 'scored', score: 0.12, frontier_ceiling: 0.3, round_score: null,
@@ -500,9 +508,9 @@ describe('generator competition MCP tools', () => {
     const { client, server } = await connect([BACKROOM_READ_SCOPE])
     try {
       expect(json(await client.callTool({ name: 'get_generator_single_pass', arguments: {} })))
-        .toMatchObject({ waiting: [{ paid: true }], failed_in_shadow: [SUBMISSION], batches: [{ kind: 'single_pass', panel: [{ replacement: true }] }] })
+        .toMatchObject({ waiting: [{ paid: true, panel_owner: false }], checks: [{ step: 'oracle', passes: [{ oracle_held: 'single_pass_oracle_max_attempts is used up' }] }], failed_in_shadow: [SUBMISSION], batches: [{ kind: 'single_pass', panel: [{ replacement: true }] }] })
       expect(json(await client.callTool({ name: 'get_generator_single_pass', arguments: { batchIndex: 1099511627777 } })))
-        .toMatchObject({ columns: [{ frontier_ceiling: 0.3, families: [{ family: 'rota-pair' }] }] })
+        .toMatchObject({ oracle_cost_usd: 0.2, columns: [{ frontier_ceiling: 0.3, families: [{ family: 'rota-pair' }] }] })
       expect(paths).toEqual(['/single-pass?limit=10&offset=0', '/single-pass/1099511627777'])
     } finally {
       await client.close()

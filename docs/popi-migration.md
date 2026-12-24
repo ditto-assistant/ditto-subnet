@@ -359,24 +359,47 @@ While `single_pass_generator_gate` is `true`, rounds are paused and no generator
 
 #### Step 4.3.1 — Score waiting generators with the single-pass scorer
 
-The council reads `round_score`. The single-pass scorer writes it for each never-scored generator from one panel run (`apps/platform/ditto/api_server/generator_single_pass.py`). It ships off (`single_pass_mode`, a generator competition setting) and spends inference, so turn it on only with explicit approval.
+The council reads `round_score`. The single-pass scorer writes it for each never-scored generator from one panel run, or two for a close call (`apps/platform/ditto/api_server/generator_single_pass.py`). It ships off (`single_pass_mode`, a generator competition setting) and spends inference, so turn it on only with explicit approval.
 
 1. Read `get_generator_single_pass` (`{}`). `waiting` is the queue, paid first, then oldest. The only blocker should be `single_pass_mode is off`.
 2. Read `get_generator_competition_settings` and send every effective field back with `set_generator_competition_settings`, changing only `single_pass_mode` to `"shadow"`. Keep `mode` as it is, normally `enforce`, so the confirmation is `APPLY GENERATOR COMPETITION ENFORCE`. **To close uploads while the scorer works through the queue, set `uploads_paused` to `true` in the same write.** New uploads are then refused and charged nothing, while the scorer, dueling seasons and pay keep running. Do not use `mode=off` for that: it also stops dueling seasons, and bench v16+ agent runs lease only with a ready dueling slice, so agent scoring stalls. Platform refuses such a write unless it carries `overrideDuelingStop`.
 3. A batch opens within a minute. Read `get_generator_single_pass` with its `batchIndex`: panel, runs, scores, live families, `frontier_ceiling`, and metered cost.
-4. When the evidence looks right, repeat step 2 with `"enforce"`. The next tick copies the shadow scores to `round_score` without running anyone again, and the council picks up each generator at or above `generator_gate_discrimination_floor`.
+   Without `batchIndex`, `checks` lists every recorded score and what it still
+   needs (see **Checks** below).
+4. When the evidence looks right, repeat step 2 with `"enforce"`. The next tick copies the `final` shadow scores to `round_score` without running anyone again. The others follow as their checks finish, so you can switch while `checks` still shows `oracle` or `second_pass`. Then the council picks up each generator at or above `generator_gate_discrimination_floor`.
 5. To stop, set `single_pass_mode` to `"off"`. Recorded scores stay. An open batch leases nothing more and is void when it expires, which returns its generators to the queue.
 
 A generator whose own build or pack fails gets no score. A batch is judged by the mode it opened under, so a shadow batch rejects nobody, even if you switch to `enforce` while it runs. Its failures appear in `failed_in_shadow`. After the switch each gets one more pass on a fresh seed, and only failing that one rejects it, with the reason in the submission's `status_reason`. Review `failed_in_shadow` before step 4 if you want to warn those miners first.
 
 An infrastructure failure never scores a generator: it returns to the queue after `retry_backoff_seconds`, up to `single_pass_max_attempts`. Raise that setting to requeue one shown as `exhausted`.
 
+**Checks.** A recorded score is provisional until these are done, in `shadow` and in `enforce`. Only a `final` one is ever applied, including scores recorded before the checks existed.
+
+- **Five independent agents (`rerun`).** An owner's own agent never counts for their generator. A generator whose owner holds a panel seat therefore runs alone, with the next ranked owner in that seat, which needs one more runnable ranked owner than `panel_size`. A pass that had fewer is set aside and run again. The setting-aside costs the generator nothing, and its old cases are not claimed against it.
+- **Oracle (`oracle`).** A generator below the floor that would reach it if its unsolved cases were valid is not failed. The frontier oracle (`frontier_oracle_agent_id`, on `frontier_oracle_model`) answers those cases and the score is recomputed with `frontier_weight`. All of them are asked by default. With a lower `single_pass_oracle_max_cases` nothing is extrapolated: the generator is decided only when the unanswered cases can no longer change the result, and waits otherwise. A failed, faulted or missing run also leaves it waiting. `oracle_held` says what to change: raise `single_pass_oracle_max_cases` or `single_pass_oracle_max_attempts`, or set the oracle agent. Unlike in a round there is no operator audit, because this score pays nothing and the council reads the generator next.
+- **Close call (`second_pass`).** When the floor is within `single_pass_close_margin` (0.05) of the first pass, one more pass runs on a fresh seed and the score is the mean of the two. There is never a third. As within any run, cases repeated from the first pass count as duplicates.
+
+`apps/platform/scripts/simulate_single_pass_margin.py` compares the options with noise fitted to the past rounds described under **Scale** (71% on the same side, 0.069 apart):
+
+| Rule | Wrong side of the floor | Run twice |
+| --- | --- | --- |
+| One pass | 21.8% | 0% |
+| Mean, margin 0.03 | 18.2% | 23% |
+| Mean, margin 0.05 (default) | 17.3% | 37% |
+| Mean, margin 0.10 | 16.6% | 67% |
+| Everyone twice | 16.5% | 100% |
+| Second pass only, 0.05 | 17.8% | 37% |
+| Either passes, 0.05 | 19.8% | 37% |
+| Both must pass, 0.05 | 19.7% | 37% |
+
+A margin of 0.05 gets most of what running everyone twice would. The mean has the fewest errors, split evenly between wrong passes and wrong fails; "either passes" and "both must pass" each trade one kind for the other. The model is simple (normal noise), and a second pass reduces the noise without removing it.
+
 **Uploads.** Set `uploads_paused` to close them (step 2), and back to `false` to reopen. While uploads are open, new generators join the queue and are scored too, at about $0.50 each. Paid ones always go first, and unpaid ones go last. A miner who uploads again replaces their waiting generator, so a paid place is lost if the replacement is unpaid.
 
 **Sharing with dueling and agent scoring.** A batch does not starve either:
 
 - Dueling slices have their own workers and leases on the challenge scorer. The scorer host runs four generators at a time across all its work, and a default batch uses at most three (`single_pass_columns`), so it always leaves one place for a slice. At 4 or more a slice can wait for one of the batch's generators to finish. Season batteries take turns with batches, as they did with rounds.
-- On validators, a panel run takes the slot `generator_round_reserved_slots` already holds back for rounds. Each validator runs one at a time, and canonical agent work keeps its other slots. Slots are reserved for as long as the scorer is on or `mode` is not `off`, whether or not a batch is running.
+- On validators, a panel run, or an oracle run when no panel run is waiting, takes the slot `generator_round_reserved_slots` already holds back for rounds. Each validator runs one at a time, and canonical agent work keeps its other slots. Slots are reserved for as long as the scorer is on or `mode` is not `off`, whether or not a batch is running.
 
 **Scale.** A pass uses a round column's cases, panel and formula, so the 0.15 floor keeps its meaning. Replaying the 589 miner columns of the v19 and v20 rounds (76 rounds, 197 generators) reproduced every pre-frontier column score to within 0.00001, and showed what a cheaper pass would change:
 
@@ -387,7 +410,7 @@ An infrastructure failure never scores a generator: it returns to the queue afte
 | 70 cases, 4 agents | -0.032 | 0.035 | 86.7% |
 | 70 cases, 3 agents | -0.068 | 0.070 | 68.8% |
 
-Two limits. The same generator in two successive rounds, on new seeds and a changed panel, differed by 0.069 on average and landed on the same side of the floor 71% of the time, so one pass near 0.15 is as noisy as one round. And a pass measures no frontier credit: 44 of those 589 columns (7.5%) passed 0.15 only because an oracle later attested their unsolved cases. `frontier_ceiling` marks the scores that could apply to.
+Two limits. The same generator in two successive rounds, on new seeds and a changed panel, differed by 0.069 on average and landed on the same side of the floor 71% of the time, so one pass near 0.15 is as noisy as one round. That is why a close call runs twice. And 44 of those 589 columns (7.5%) passed 0.15 only because an oracle later attested their unsolved cases, which is why the oracle checks such a generator here too.
 
 ### Step 4.4 — `hybrid → enforce` (100% PoPI / PoBI + dynamic burn)
 

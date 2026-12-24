@@ -17,26 +17,36 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ditto.api_models.generator import GeneratorCompetitionSettings
+from ditto.api_models.generator_round_validator import (
+    GeneratorRoundCaseResult,
+    GeneratorRoundScoreRequest,
+)
 from ditto.api_models.popi import (
     PopiSettingsUpdate,
     PopiSettingsValues,
     popi_settings_confirmation,
 )
+from ditto.api_models.private_dataset import PrivateDatasetRequest
 from ditto.api_server import popi as popi_lane
+from ditto.api_server.endpoints import validator_generator_round as lane_mod
 from ditto.api_server.generator_rounds import GeneratorRoundLoop
 from ditto.api_server.generator_single_pass import (
     MAX_RUNS_PER_AGENT,
     SINGLE_PASS_TTL,
+    Pass,
     dataset_families,
-    frontier_ceiling,
     live_families,
+    measured_pass,
+    next_step,
 )
 from ditto.db.models import (
     DuelingSlicePreparation,
     GeneratorPrescreen,
+    GeneratorPrescreenAttempt,
     GeneratorRound,
     GeneratorSubmission,
     GeneratorSubmissionPayment,
@@ -53,6 +63,8 @@ from ditto.tests.api_server.endpoints.test_generator_prescreens import (
     _run_next,
 )
 from ditto.tests.api_server.endpoints.test_generator_rounds import (  # noqa: F401
+    _SETTINGS_URL,
+    _VALIDATOR,
     _apply_settings,
     _ban_agent,
     _generation,
@@ -102,6 +114,8 @@ async def _setup(
         "single_pass_mode": "enforce",
         "single_pass_columns": 2,
         "cases_per_seed": _CASES,
+        # The close-call tests set a margin; the others score once.
+        "single_pass_close_margin": 0.0,
         **overrides,
     }
     await _apply_settings(client, **settings)
@@ -348,6 +362,7 @@ async def test_shadow_scores_are_kept_apart_and_enforce_applies_them(
         mode="off",
         validator_rounds_enabled=True,
         single_pass_mode="enforce",
+        single_pass_close_margin=0.0,
         cases_per_seed=_CASES,
     )
     await _tick(app, session_maker)
@@ -420,6 +435,7 @@ async def _enforce(client: httpx.AsyncClient) -> None:
         validator_rounds_enabled=True,
         single_pass_mode="enforce",
         single_pass_columns=2,
+        single_pass_close_margin=0.0,
         cases_per_seed=_CASES,
     )
 
@@ -704,28 +720,535 @@ def test_families_come_from_the_emitted_cases() -> None:
     assert dataset_families(b"not json") == {}
 
 
-def test_the_frontier_ceiling_credits_every_unsolved_case() -> None:
-    def case(name: str, status: str, mean: float, credit: float) -> dict[str, Any]:
-        return {
-            "case_id": name,
-            "fingerprint": name,
-            "status": status,
-            "mean_score": mean,
-            "champion_failed": status == "unsolved",
-            "credit": credit,
+def _pass(
+    unsolved: int,
+    *,
+    credit: float = 0.0,
+    answers: dict[str, bool] | None = None,
+    owner: str = "coldkey:gen",
+    weight: float = 1.0,
+) -> Pass:
+    """A ten-case pass on a panel of three, ``unsolved`` cases of it unsolved."""
+    cases = [
+        {
+            "case_id": f"c0/k{i}",
+            "fingerprint": f"f{i}",
+            "status": "unsolved" if i < unsolved else "discriminating",
+            "mean_score": 0.0,
+            "champion_failed": True,
+            "credit": 0.0 if i < unsolved else credit,
         }
+        for i in range(10)
+    ]
+    raw = sum(c["credit"] for c in cases)  # type: ignore[misc]
+    submission = uuid4()
+    batch = GeneratorPrescreen(
+        prescreen_index=1,
+        columns=[
+            {"column_id": "c0", "submission_id": str(submission), "owner_key": owner}
+        ],
+        panel=[{"owner_key": f"coldkey:{i}"} for i in range(3)],
+        score={
+            "columns": [
+                {
+                    "column_id": "c0",
+                    "pack": {
+                        "status": "scored",
+                        "score": raw / 15 * (1 - unsolved / 10) ** 2,
+                        "raw_credit": raw,
+                        "duplicate": 0,
+                        "unsolved_rate": unsolved / 10,
+                        "cases": cases,
+                    },
+                }
+            ]
+        },
+        oracle={"c0": {"answers": answers}} if answers is not None else None,
+    )
+    policy = GeneratorCompetitionSettings(panel_size=3, cases_per_seed=10)
+    return measured_pass(batch, submission, policy, frontier_weight=weight)
 
-    pack = {
-        "status": "scored",
-        "score": 0.5 / (1.5 * 2) * 0.25,
-        "raw_credit": 0.5,
-        "duplicate": 0,
-        "unsolved_rate": 0.5,
+
+def test_a_pass_is_bounded_by_what_the_oracle_has_not_answered() -> None:
+    raw = _pass(8, credit=0.5)
+    assert raw.score == pytest.approx(1 / 15 * 0.04)
+    assert raw.ceiling == pytest.approx((1 + 8 * 1.5) / 15)
+    # Three attested, one failed for good, four never answered.
+    part = _pass(
+        8,
+        credit=0.5,
+        answers={"c0/k0": True, "c0/k1": True, "c0/k2": True, "c0/k3": False},
+    )
+    assert part.score == pytest.approx((1 + 3 * 1.5) / 15 * 0.5**2)
+    assert part.ceiling == pytest.approx((1 + 7 * 1.5) / 15 * 0.9**2)
+    assert (len(part.attested), len(part.failed), len(part.unanswered)) == (3, 1, 4)
+    # With frontier credit off nothing is credited, yet the gap still shows.
+    off = _pass(8, credit=0.5, answers={"c0/k0": True}, weight=0.0)
+    assert off.score == raw.score and off.ceiling > 0.15
+
+
+@pytest.mark.parametrize(
+    ("passes", "step"),
+    [
+        # Clear of the floor on either side, ceiling included.
+        ([(0, 0.5)], "final"),
+        ([(0, 0.05)], "final"),
+        # Within the margin, above and below.
+        ([(0, 0.18)], "second_pass"),
+        ([(0, 0.12)], "second_pass"),
+        # Two passes decide, however close.
+        ([(0, 0.18), (0, 0.16)], "final"),
+        # Unsolved cases could lift it over the floor, alone or in a mean.
+        ([(8, 0.0)], "oracle"),
+        ([(8, 0.0), (0, 0.0)], "oracle"),
+        # It passes without them: no oracle spend.
+        ([(1, 0.8)], "final"),
+    ],
+)
+def test_what_a_measured_generator_still_needs(
+    passes: list[tuple[int, float]], step: str
+) -> None:
+    measured = [_pass(n, credit=credit * 1.5) for n, credit in passes]
+    assert next_step(measured, floor=0.15, margin=0.05) == step
+
+
+def test_a_pass_four_agents_measured_is_run_again() -> None:
+    short = _pass(0, credit=0.75, owner="coldkey:1")
+    assert (short.seats, short.seats_needed) == (2, 3)
+    assert next_step([short], floor=0.15, margin=0.05) == "rerun"
+
+
+# --- the checks, end to end --------------------------------------------------
+
+
+async def _oracle(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    **overrides: Any,
+) -> tuple[UUID, list[UUID]]:
+    """The lane with a frontier oracle that every validator can run."""
+    oracle = await _seed_agent(maker, 40)
+    monkeypatch.setattr(lane_mod, "oracle_capable", lambda _heartbeat: True)
+    agents = await _setup(
+        app,
+        client,
+        maker,
+        monkeypatch,
+        frontier_oracle_agent_id=str(oracle),
+        **overrides,
+    )
+    return oracle, agents
+
+
+def _hard(work: dict[str, Any], unsolved: int, *, column: int = 0) -> dict[str, Any]:
+    """The overrides for a pack whose first ``unsolved`` cases nobody solved
+    and whose others earned nothing."""
+    refs = work["matrix"]["columns"][column]["cases"]
+    return {
+        "score": 0.0,
+        "raw_credit": 0.0,
+        "discriminating": 0,
+        "trivial": len(refs) - unsolved,
+        "unsolved": unsolved,
+        "unsolved_rate": unsolved / len(refs),
         "cases": [
-            case("a", "discriminating", 0.5, 0.5),
-            case("b", "unsolved", 0.0, 0.0),
+            {
+                "case_id": ref["case_id"],
+                "fingerprint": ref["fingerprint"],
+                "status": "unsolved" if i < unsolved else "trivial",
+                "panel_size": 3,
+                "solvers": 0 if i < unsolved else 3,
+                "solver_owners": 0 if i < unsolved else 3,
+                "mean_score": 0.0 if i < unsolved else 1.0,
+                "champion_failed": i < unsolved,
+                "credit": 0.0,
+            }
+            for i, ref in enumerate(refs)
         ],
     }
-    params = {"champion_bonus": 0.5, "target_cases": 2}
-    assert frontier_ceiling(pack, params) == pytest.approx((0.5 + 1.5) / 3)
-    assert pack["score"] == pytest.approx(0.0416667, abs=1e-6)
+
+
+async def _run_batch(client: httpx.AsyncClient, unsolved: int | None = None) -> None:
+    """Generate, run and score the open batch."""
+    case_ids = await _generate(client)
+    for _ in range(3):
+        await _run_next(client, case_ids)
+    work = await _lease(client)
+    assert work is not None and work["kind"] == "score"
+    body = _matrix_score(work)
+    if unsolved is not None:
+        body["score"]["columns"][0]["pack"].update(_hard(work, unsolved))
+    resp = await client.post(
+        "/api/v1/generator-scorer/round-score", headers=_SCORER, json=body
+    )
+    assert resp.status_code == 200, resp.text
+
+
+async def _answer(
+    client: httpx.AsyncClient, job: dict[str, Any], passing: int, *, fault: int = 0
+) -> httpx.Response:
+    """The oracle passes the first ``passing`` cases it was asked, faults the
+    next ``fault`` and fails the rest."""
+    asked = job["oracle_case_ids"]
+    body = GeneratorRoundScoreRequest(
+        validator_hotkey=_VALIDATOR.ss58_address,
+        round_index=job["round_index"],
+        ticket_deadline=datetime.fromisoformat(job["deadline"]),
+        dataset_sha256=job["dataset_sha256"],
+        run_id="oracle-run",
+        results=[
+            GeneratorRoundCaseResult(
+                case_id=case_id,
+                score=1.0 if i < passing else 0.0,
+                fault=passing <= i < passing + fault,
+            )
+            for i, case_id in enumerate(asked)
+        ],
+    )
+    body.signature = _VALIDATOR.sign(body.signing_message(UUID(job["agent_id"]))).hex()
+    return await client.post(
+        f"/api/v1/validator/agent/{job['agent_id']}/generator-round-score",
+        json=body.model_dump(mode="json"),
+    )
+
+
+async def _status(client: httpx.AsyncClient) -> dict[str, Any]:
+    resp = await client.get(_URL, headers=_ADMIN)
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+async def _dataset(client: httpx.AsyncClient, job: dict[str, Any]) -> int:
+    request = PrivateDatasetRequest(
+        validator_hotkey=_VALIDATOR.ss58_address,
+        deadline=datetime.fromisoformat(job["deadline"]),
+        dataset_sha256=job["dataset_sha256"],
+        nonce=uuid4(),
+        requested_at=datetime.now(UTC),
+        signature="00" * 64,
+    )
+    request.signature = _VALIDATOR.sign(
+        request.signing_message(UUID(job["agent_id"]))
+    ).hex()
+    resp = await client.post(
+        f"/api/v1/validator/agent/{job['agent_id']}/private-dataset",
+        json=request.model_dump(mode="json"),
+    )
+    return resp.status_code
+
+
+async def _legacy(maker: async_sessionmaker[AsyncSession]) -> None:
+    """Make every recorded score look like one from before the checks."""
+    async with maker() as session, session.begin():
+        await session.execute(
+            update(GeneratorSubmission).values(
+                single_pass_final_at=None, single_pass_first_index=None
+            )
+        )
+
+
+async def test_the_oracle_decides_a_hard_generator_before_it_is_scored(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sixteen cases nobody solved score zero, and the ceiling is 1. The
+    oracle attests twelve, so the generator passes: 0.75 of full credit on 0.75
+    of the pack solvable."""
+    oracle, _ = await _oracle(app, client, session_maker, monkeypatch)
+    ids = await _generators(session_maker, "hard", "plain")
+    await _tick(app, session_maker)
+    await _run_batch(client, unsolved=_CASES)
+    assert (await _sub(session_maker, ids["plain"])).round_score is not None
+    row = await _sub(session_maker, ids["hard"])
+    assert row.round_score is None and row.single_pass_final_at is None
+    [check] = [
+        c
+        for c in (await _status(client))["checks"]
+        if c["submission_id"] == str(ids["hard"])
+    ]
+    assert check["step"] == "oracle" and check["ceiling"] == pytest.approx(1.0)
+    assert check["passes"][0]["unanswered"] == _CASES
+
+    job = (await _job(client)).json()
+    assert job["agent_id"] == str(oracle)
+    assert job["dataset_mode"] == "generator-frontier-oracle-v1"
+    assert sorted(job["oracle_case_ids"]) == sorted(f"c0/k{i}" for i in range(_CASES))
+    assert (await _job(client)).status_code == 204, "one run at a time"
+    assert await _dataset(client, job) == 200
+    assert (await _answer(client, job, passing=12)).json()["accepted"] is True
+    assert await _dataset(client, job) == 409
+    await _tick(app, session_maker)
+    row = await _sub(session_maker, ids["hard"])
+    assert row.round_score == pytest.approx(0.75**3)
+    [batch] = await _batches(session_maker)
+    [column, _] = (await _detail(client, batch))["columns"]
+    assert column["score"] == pytest.approx(0.75**3)
+    assert (await _job(client)).status_code == 204
+
+
+async def test_an_oracle_that_fails_or_faults_never_fails_the_generator(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed run, an all-faulted one and a partly faulted one leave it
+    waiting, even out of runs. Only answered cases can fail it."""
+    await _oracle(
+        app, client, session_maker, monkeypatch, single_pass_oracle_max_attempts=2
+    )
+    ids = await _generators(session_maker, "hard")
+    await _tick(app, session_maker)
+    await _run_batch(client, unsolved=_CASES)
+    job = (await _job(client)).json()
+    assert (await _answer(client, job, passing=0, fault=_CASES)).status_code == 422
+    with monkeypatch.context() as blind:
+        # Its model calls failed upstream, so its zeros are not answers.
+        refusal = AsyncMock(return_value="oracle inference failed upstream")
+        blind.setattr(lane_mod, "oracle_lease_inference_refusal", refusal)
+        assert (await _answer(client, job, passing=0)).status_code == 422
+    failed = await client.post(
+        f"/api/v1/validator/agent/{job['agent_id']}/generator-round-fail",
+        json=_signed_fail(job),
+    )
+    assert failed.status_code == 200, failed.text
+    assert (await _job(client)).status_code == 204, "it backs off first"
+
+    async def past_backoff() -> None:
+        async with session_maker() as session, session.begin():
+            await session.execute(
+                update(GeneratorPrescreenAttempt)
+                .where(GeneratorPrescreenAttempt.column_id.is_not(None))
+                .values(finished_at=datetime.now(UTC) - timedelta(days=1))
+            )
+
+    await past_backoff()
+    job = (await _job(client)).json()
+    # Four cases answered and failed, twelve faulted: it could still pass.
+    assert (await _answer(client, job, passing=0, fault=12)).status_code == 200
+    await past_backoff()
+    await _tick(app, session_maker)
+    row = await _sub(session_maker, ids["hard"])
+    assert row.round_score is None and row.single_pass_final_at is None
+    assert row.single_pass_attempts == 0
+    assert (await _job(client)).status_code == 204
+    [measured] = (await _status(client))["checks"][0]["passes"]
+    assert measured["oracle_held"] == "single_pass_oracle_max_attempts is used up"
+    assert (measured["oracle_runs"], measured["unanswered"]) == (2, 12)
+
+    # With frontier credit off no answer could lift it: that is the hold.
+    current = (await client.get(_SETTINGS_URL, headers=_ADMIN)).json()["effective"]
+    await _apply_settings(client, **{**current["settings"], "frontier_weight": 0.0})
+    [measured] = (await _status(client))["checks"][0]["passes"]
+    assert measured["oracle_held"] == "frontier_weight is 0"
+
+    # Raising the setting resumes with only the unanswered cases.
+    await _apply_settings(
+        client,
+        **{
+            **current["settings"],
+            "single_pass_oracle_max_attempts": 3,
+        },
+    )
+    job = (await _job(client)).json()
+    assert len(job["oracle_case_ids"]) == 12
+    assert (await _answer(client, job, passing=0)).status_code == 200
+    await _tick(app, session_maker)
+    assert (await _sub(session_maker, ids["hard"])).round_score == 0.0
+
+
+async def test_a_case_cap_leaves_an_undecided_generator_waiting(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _oracle(
+        app, client, session_maker, monkeypatch, single_pass_oracle_max_cases=4
+    )
+    ids = await _generators(session_maker, "hard")
+    await _tick(app, session_maker)
+    await _run_batch(client, unsolved=_CASES)
+    job = (await _job(client)).json()
+    assert job["case_count"] == 4
+    await _answer(client, job, passing=0)
+    await _tick(app, session_maker)
+    assert (await _sub(session_maker, ids["hard"])).round_score is None
+    [measured] = (await _status(client))["checks"][0]["passes"]
+    assert measured["oracle_held"] == "single_pass_oracle_max_cases is used up"
+
+
+async def test_a_close_call_is_scored_twice_and_averaged_once(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """0.1 is a close call. A void second batch costs nothing; the next one
+    also scores 0.1, and there is no third."""
+    await _setup(
+        app,
+        client,
+        session_maker,
+        monkeypatch,
+        single_pass_mode="shadow",
+        single_pass_close_margin=0.06,
+    )
+    ids = await _generators(session_maker, "close", "clear")
+    await _tick(app, session_maker)
+    case_ids = await _generate(client)
+    for _ in range(3):
+        await _run_next(client, case_ids)
+    work = await _lease(client)
+    assert work is not None
+    body = _matrix_score(work)
+    body["score"]["columns"][1]["pack"]["score"] = 0.4
+    await client.post(
+        "/api/v1/generator-scorer/round-score", headers=_SCORER, json=body
+    )
+    assert (await _sub(session_maker, ids["clear"])).single_pass_final_at is not None
+    [first] = await _batches(session_maker)
+    row = await _sub(session_maker, ids["close"])
+    assert row.single_pass_final_at is None
+    assert row.single_pass_first_index == first.prescreen_index
+    [waiting] = (await _status(client))["waiting"]
+    assert waiting["second_pass"] is True and waiting["attempts"] == 0
+
+    now = datetime.now(UTC)
+    await _tick(app, session_maker, now)
+    await _tick(app, session_maker, now + SINGLE_PASS_TTL + timedelta(minutes=1))
+    row = await _sub(session_maker, ids["close"])
+    assert row.single_pass_first_index == first.prescreen_index
+    await _tick(app, session_maker, now + 2 * SINGLE_PASS_TTL)
+    *_, second = await _batches(session_maker)
+    assert second.status == "generating" and second.seed != first.seed
+    await _run_batch(client)
+    row = await _sub(session_maker, ids["close"])
+    assert row.single_pass_final_at is not None and row.round_score is None
+    assert row.single_pass_score == pytest.approx(0.1)
+    count = len(await _batches(session_maker))
+    await _tick(app, session_maker)
+    assert len(await _batches(session_maker)) == count
+
+
+async def test_a_panel_owner_is_scored_alone_by_a_full_panel_of_others(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its seat goes to the next ranked owner, and the others keep the usual
+    panel. A replacement seat never goes to an owner in the batch either."""
+    agents = await _setup(app, client, session_maker, monkeypatch, agents=6)
+    ids = await _generators(session_maker, "a", "holder", "c")
+    async with session_maker() as session, session.begin():
+        for name, owner in (("holder", "coldkey:1"), ("c", "coldkey:3")):
+            row = await session.get(GeneratorSubmission, ids[name])
+            assert row is not None
+            row.owner_key = owner
+    assert [w["panel_owner"] for w in (await _status(client))["waiting"]] == [
+        False,
+        True,
+        False,
+    ]
+    await _tick(app, session_maker)
+    [batch] = await _batches(session_maker)
+    assert [c["submission_id"] for c in batch.columns] == [str(ids["a"]), str(ids["c"])]
+    assert [p["agent_id"] for p in batch.panel] == [str(a) for a in agents[:3]]
+    case_ids = await _generate(client)
+    await _ban_agent(session_maker, agents[0])
+    ran = {await _run_next(client, case_ids) for _ in range(3)}
+    assert ran == {str(agents[1]), str(agents[2]), str(agents[4])}
+    await _score(client)
+
+    await _tick(app, session_maker)
+    *_, alone = await _batches(session_maker)
+    assert [c["submission_id"] for c in alone.columns] == [str(ids["holder"])]
+    assert [p["agent_id"] for p in alone.panel] == [str(agents[i]) for i in (2, 3, 4)]
+    [column] = (await _detail(client, alone))["columns"]
+    assert column["independent_agents"] == 3
+
+
+async def test_a_panel_owner_waits_for_a_spare_agent_without_blocking_others(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _setup(app, client, session_maker, monkeypatch, agents=3)
+    ids = await _generators(session_maker, "holder", "b")
+    async with session_maker() as session, session.begin():
+        row = await session.get(GeneratorSubmission, ids["holder"])
+        assert row is not None
+        row.owner_key = "coldkey:1"
+    await _tick(app, session_maker)
+    [batch] = await _batches(session_maker)
+    assert [c["submission_id"] for c in batch.columns] == [str(ids["b"])]
+
+
+async def test_scores_from_before_the_checks_are_checked_before_enforce(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stored shadow score that stands is applied without another run. One
+    measured beside its owner's own agent is measured again first, and its set
+    aside pass claims none of its cases."""
+    await _setup(app, client, session_maker, monkeypatch, single_pass_mode="shadow")
+    ids = await _generators(session_maker, "stands", "holder")
+    await _tick(app, session_maker)
+    case_ids = await _generate(client)
+    for _ in range(3):
+        await _run_next(client, case_ids)
+    work = await _score(client)
+    async with session_maker() as session, session.begin():
+        row = await session.get(GeneratorSubmission, ids["holder"])
+        batch = await session.scalar(select(GeneratorPrescreen))
+        assert row is not None and batch is not None
+        row.owner_key = "coldkey:1"
+        batch.columns = [
+            batch.columns[0],
+            {**batch.columns[1], "owner_key": "coldkey:1"},
+        ]
+    await _legacy(session_maker)
+    await _enforce(client)
+    await _tick(app, session_maker)
+    assert (await _sub(session_maker, ids["stands"])).round_score == pytest.approx(0.1)
+    holder = await _sub(session_maker, ids["holder"])
+    assert holder.round_score is None and holder.single_pass_score is None
+    assert holder.single_pass_attempts == 0
+    first, again = await _batches(session_maker)
+    assert [c["submission_id"] for c in again.columns] == [str(ids["holder"])]
+    refs = [column["cases"][0]["fingerprint"] for column in work["matrix"]["columns"]]
+    async with session_maker() as session:
+        assert await claimed_fingerprints(session, fingerprints=refs) == [refs[0]]
+
+
+async def test_a_moved_floor_checks_unapplied_scores_again(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A score that was final for one margin is not applied under another."""
+    await _setup(app, client, session_maker, monkeypatch, single_pass_mode="shadow")
+    ids = await _generators(session_maker, "a")
+    await _tick(app, session_maker)
+    await _run_batch(client)
+    assert (await _sub(session_maker, ids["a"])).single_pass_final_at is not None
+    await _apply_settings(
+        client,
+        mode="off",
+        validator_rounds_enabled=True,
+        single_pass_mode="enforce",
+        single_pass_close_margin=0.06,
+        cases_per_seed=_CASES,
+    )
+    await _tick(app, session_maker)
+    row = await _sub(session_maker, ids["a"])
+    assert row.round_score is None and row.single_pass_first_index is not None

@@ -18,10 +18,37 @@ a short panel. An agent that is dropped, or whose runs keep failing, is
 replaced by the next ranked owner (:func:`refill_panel`), and a batch that
 cannot fill its panel is void.
 
-**Frontier credit is not measured.** No oracle runs here, so a case no two
-owners solved stays unsolved. :func:`frontier_ceiling` reports the score a
-column would reach if every one of those were attested, so an operator can see
-which low scores that could change.
+**Always five agents of other owners.** The scorer never counts an agent of the
+generator's own owner, so a miner who holds a panel seat used to be scored by
+four. Such a generator runs alone, and the next ranked owner takes that seat
+(:func:`independent_panel`). A sixth seat in a shared batch would cost one more
+run of every column in it; running alone costs none. No replacement seat ever
+goes to an owner of a generator in the batch.
+
+**A score is provisional until its checks are done** (:func:`next_step`,
+advanced by :func:`settle_scores`; ``single_pass_final_at``). Only a final
+score is ever applied. The checks also run on scores recorded before they
+existed. In order:
+
+1. *Seats.* A pass that fewer than a full panel of other owners measured is set
+   aside and run again. It spends no attempt.
+2. *Oracle.* A case fewer than ``min_solver_owners`` owners solved is unsolved:
+   too hard, or broken. If the generator is below the floor and would reach it
+   with those cases attested (:attr:`Pass.ceiling`), the frontier oracle
+   answers them, as it does for a round
+   (:mod:`ditto.api_server.generator_frontier`), and the score is recomputed.
+   A case it fails stays unsolved. One it has not answered (over
+   ``single_pass_oracle_max_cases``, or faulted) counts as unsolved in the
+   score and as attested in the ceiling. Nothing is extrapolated from a sample:
+   the generator passes once the score alone reaches the floor, fails once the
+   ceiling is below it, and otherwise waits. So neither a cap nor an outage can
+   fail it. No operator audit follows, unlike a round: this score pays nothing,
+   and the council reads the generator next.
+3. *Close call.* If the floor is within ``single_pass_close_margin`` of the
+   first pass's score or ceiling, a second one runs on a fresh seed, in the
+   normal queue and batches, and the score is the mean of the two. There is
+   never a third.
+   See ``docs/popi-migration.md`` for how the margin and the mean were chosen.
 
 **Batches.** A pass is a ``generator_prescreens`` batch of kind
 ``single_pass`` and uses that lane's leases, tickets, integrity checks and
@@ -29,7 +56,7 @@ wire protocol (:mod:`ditto.api_server.generator_prescreens`); the scorer and
 validators need no release. What differs is here.
 
 **Order and retries.** Paid generators go first, then the oldest upload
-(:func:`waiting_generators`). Each is scored once: a recorded score is final.
+(:func:`waiting_generators`).
 An infrastructure failure (a void batch, or a case too few agents answered)
 records no score. It returns the generator to the queue after
 ``retry_backoff_seconds``, alone in its next batch so that it cannot void
@@ -45,21 +72,23 @@ status and wait; ``enforce`` gives each one more pass, on a fresh seed
 **Frozen and live policy.** A batch is judged by the settings revision it opened
 under: panel, params, run limits, and whether it rejects. The live settings
 decide only what happens next: whether anything is leased or opened (the kill
-switch), who still has attempts left, and whether recorded scores may be
-written to ``round_score``.
+switch), who still has attempts left, which checks a score still needs, and
+whether final scores may be written to ``round_score``.
 
 **Modes.** ``single_pass_mode`` is ``off`` (shipped), ``shadow`` (scores are
-recorded on ``single_pass_score`` only) or ``enforce`` (they are also copied
-to ``round_score``, :func:`apply_scores`, including those shadow recorded, so
-no generator is run twice). It is the lane's only switch: the competition's
-``mode`` is not read. Leave that on, since ``mode=off`` also stops dueling
-seasons, and bench v16+ agent runs need a dueling slice.
+recorded on ``single_pass_score`` only) or ``enforce`` (final ones are also
+copied to ``round_score``, :func:`apply_scores`, including those shadow
+recorded, so none is measured again). Every check runs in both. It is the
+lane's only switch: the competition's ``mode`` is not read. Leave that on, since
+``mode=off`` also stops dueling seasons, and bench v16+ agent runs need a
+dueling slice.
 
 **Beside dueling.** Slices have their own scorer workers and leases, so a batch
 never holds one up beyond the scorer host's four shared build places
 (``single_pass_columns``). On validators a panel run takes the slot already
 reserved for rounds, one at a time per host, and canonical agent work keeps
-the rest.
+the rest. An oracle run takes the same slot, and only when no panel run needs
+it.
 """
 
 from __future__ import annotations
@@ -67,15 +96,17 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import defer
 
+from ditto.api_server.generator_competition import settings_at
+from ditto.api_server.generator_frontier import apply_frontier, frontier_audit_sample
 from ditto.api_server.generator_rounds import select_round_panel
 from ditto.db.models import (
     GeneratorPrescreen,
@@ -89,6 +120,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from ditto.api_models.generator import GeneratorCompetitionSettings
+    from ditto.api_models.generator_round_validator import GeneratorRoundCaseResult
 
 logger = logging.getLogger(__name__)
 
@@ -175,9 +207,15 @@ def pick_batch(
     settings: GeneratorCompetitionSettings,
     *,
     now: datetime,
+    panel_owners: Collection[str] = (),
 ) -> list[GeneratorSubmission]:
     """The next batch, one generator per owner. A generator an earlier batch
-    failed to measure runs alone."""
+    failed to measure runs alone, and so does one whose owner holds a panel
+    seat: it needs another panel."""
+
+    def alone(row: GeneratorSubmission) -> bool:
+        return row.single_pass_attempts > 0 or row.owner_key in panel_owners
+
     ready = [
         entry.row
         for entry in waiting
@@ -187,13 +225,13 @@ def pick_batch(
             or entry.row.single_pass_retry_at <= now
         )
     ]
-    if ready and ready[0].single_pass_attempts > 0:
+    if ready and alone(ready[0]):
         return ready[:1]
     picked: dict[str, GeneratorSubmission] = {}
     for row in ready:
         if len(picked) >= settings.single_pass_columns:
             break
-        if row.single_pass_attempts == 0:
+        if not alone(row):
             picked.setdefault(row.owner_key, row)
     return list(picked.values())
 
@@ -268,8 +306,9 @@ async def requeue_failed(
 async def apply_scores(
     session: AsyncSession, settings: GeneratorCompetitionSettings, *, now: datetime
 ) -> int:
-    """In ``enforce``, copy every recorded pass score that is not yet a
-    generator's first score to ``round_score`` (caller commits).
+    """In ``enforce``, copy every final pass score that is not yet a
+    generator's first score to ``round_score`` (caller commits). A provisional
+    one, however old, waits for :func:`settle_scores`.
 
     ``round_scored_index`` stays null: no round scored it. A generator held as
     a copy, superseded or rejected since its pass is skipped; it is applied if
@@ -286,6 +325,7 @@ async def apply_scores(
                 GeneratorSubmission.public_default.is_(False),
                 GeneratorSubmission.round_score.is_(None),
                 GeneratorSubmission.single_pass_score.is_not(None),
+                GeneratorSubmission.single_pass_final_at.is_not(None),
             )
             .order_by(GeneratorSubmission.submitted_at)
             .with_for_update()
@@ -307,6 +347,45 @@ def seated(panel: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
 def full_panel_size(settings: GeneratorCompetitionSettings) -> int:
     """Seats a pass must fill: a round's ranked agents plus its references."""
     return settings.panel_size + len(settings.reference_agent_ids)
+
+
+async def independent_panel(
+    session: AsyncSession,
+    settings: GeneratorCompetitionSettings,
+    owners: Collection[str] = (),
+) -> list[dict[str, Any]]:
+    """The round panel with no seat for ``owners``: each goes to the next
+    ranked runnable owner. Nobody takes over a champion's title with its seat:
+    the bonus is for beating the actual champion."""
+    ranked = (
+        await select_round_panel(
+            session,
+            settings.model_copy(
+                update={"panel_size": settings.panel_size + len(owners)}
+            ),
+        )
+    ).panel
+    seats = [
+        slot
+        for slot in ranked
+        if not slot.get("reference") and slot["owner_key"] not in owners
+    ]
+    return [
+        *seats[: settings.panel_size],
+        *(slot for slot in ranked if slot.get("reference")),
+    ]
+
+
+async def panel_seats(
+    session: AsyncSession, settings: GeneratorCompetitionSettings
+) -> tuple[set[str], bool]:
+    """The owners who hold a ranked panel seat now, and whether another ranked
+    agent can run in place of one of them."""
+    wider = await independent_panel(
+        session, settings.model_copy(update={"panel_size": settings.panel_size + 1})
+    )
+    ranked = [slot["owner_key"] for slot in wider if not slot.get("reference")]
+    return set(ranked[: settings.panel_size]), len(ranked) > settings.panel_size
 
 
 async def failed_run_agents(
@@ -368,14 +447,16 @@ async def refill_panel(
 ) -> list[str]:
     """Seat the next ranked runnable owners in the batch's empty seats and
     return their agent ids. The dataset is the same for every seat, so a late
-    one measures the same cases. Nobody takes over a dropped champion's title:
-    the bonus is for beating the actual champion."""
+    one measures the same cases. An owner of a generator in the batch is passed
+    over, since their agent would not count for it."""
     missing = full_panel_size(settings) - len(seated(row.panel))
     if missing <= 0:
         return []
     known_agents = {slot["agent_id"] for slot in row.panel}
-    known_owners = {slot["owner_key"] for slot in row.panel}
-    ranked = await select_round_panel(
+    known_owners = {
+        entry["owner_key"] for entries in (row.panel, row.columns) for entry in entries
+    }
+    ranked = await independent_panel(
         session,
         settings.model_copy(
             update={
@@ -383,12 +464,12 @@ async def refill_panel(
                 "reference_agent_ids": [],
             }
         ),
+        known_owners,
     )
     added = [
         {**slot, "champion": False, "replacement": True}
-        for slot in ranked.panel
+        for slot in ranked
         if slot["agent_id"] not in known_agents
-        and slot["owner_key"] not in known_owners
     ][:missing]
     if added:
         row.panel = [*row.panel, *added]
@@ -456,20 +537,439 @@ def live_families(
     return sorted(out.values(), key=lambda e: (-e["cases"], e["family"]))[:MAX_FAMILIES]
 
 
-def frontier_ceiling(
-    pack: Mapping[str, Any], params: Mapping[str, float | int]
-) -> float:
-    """The score ``pack`` would reach if every unsolved case earned full
-    frontier credit. A score already above the floor cannot need it."""
-    from ditto.api_server.generator_frontier import apply_frontier
+# --- checks -----------------------------------------------------------------
 
-    unsolved = [
-        (case["case_id"], case["fingerprint"])
+
+@dataclass(frozen=True)
+class Pass:
+    """One measured pass of a generator, with the oracle's answers so far."""
+
+    batch: GeneratorPrescreen
+    column_id: str
+    seats: int
+    """Panel agents of other owners that measured it."""
+    seats_needed: int
+    base_score: float
+    """The panel's score, before any oracle answer."""
+    score: float
+    """With the attested cases credited; an unanswered case is unsolved."""
+    ceiling: float
+    """If every case the oracle has not answered were attested as well."""
+    attested: list[str]
+    failed: list[str]
+    unanswered: list[str]
+
+
+def independent_seats(batch: GeneratorPrescreen, owner_key: str) -> int:
+    """Seated panel agents of owners other than ``owner_key``."""
+    return sum(1 for slot in seated(batch.panel) if slot["owner_key"] != owner_key)
+
+
+def measured_pass(
+    batch: GeneratorPrescreen,
+    submission_id: UUID,
+    settings: GeneratorCompetitionSettings,
+    *,
+    frontier_weight: float,
+) -> Pass:
+    """``settings`` is the batch's own revision. ``frontier_weight`` is the live
+    one: like every check, it is decided when the check runs. At zero no answer
+    earns credit, and the ceiling still says what one could have changed."""
+    column = next(
+        c for c in batch.columns if UUID(str(c["submission_id"])) == submission_id
+    )
+    column_id = column["column_id"]
+    pack = next(
+        c["pack"] for c in (batch.score or {})["columns"] if c["column_id"] == column_id
+    )
+    answers = ((batch.oracle or {}).get(column_id) or {}).get("answers") or {}
+    unsolved = {
+        case["case_id"]: case["fingerprint"]
         for case in pack["cases"]
         if case["status"] == "unsolved"
+    }
+    attested = [case_id for case_id in unsolved if answers.get(case_id) is True]
+    unanswered = [case_id for case_id in unsolved if case_id not in answers]
+
+    def credited(case_ids: list[str], weight: float) -> float:
+        refs = [(case_id, unsolved[case_id]) for case_id in case_ids]
+        params = {**settings.score_params(), "frontier_weight": weight}
+        return float(apply_frontier(pack, refs, params)["score"]) if refs else base
+
+    base = float(pack["score"])
+
+    return Pass(
+        batch=batch,
+        column_id=column_id,
+        seats=independent_seats(batch, column["owner_key"]),
+        seats_needed=full_panel_size(settings),
+        base_score=base,
+        score=credited(attested, frontier_weight),
+        ceiling=credited([*attested, *unanswered], frontier_weight or 1.0),
+        attested=attested,
+        failed=[case_id for case_id in unsolved if answers.get(case_id) is False],
+        unanswered=unanswered,
+    )
+
+
+Step = Literal["rerun", "oracle", "second_pass", "final"]
+
+
+def next_step(passes: Sequence[Pass], *, floor: float, margin: float) -> Step:
+    """What a generator's measured passes still need."""
+    if any(p.seats < p.seats_needed for p in passes):
+        return "rerun"
+    score, ceiling = mean_score(passes)
+    if score < floor <= ceiling:
+        return "oracle"
+    if len(passes) == 1 and margin > 0 and score - margin <= floor <= ceiling + margin:
+        return "second_pass"
+    return "final"
+
+
+def mean_score(passes: Sequence[Pass]) -> tuple[float, float]:
+    """The score and the ceiling of a generator's passes."""
+    n = len(passes)
+    return sum(p.score for p in passes) / n, sum(p.ceiling for p in passes) / n
+
+
+@dataclass(frozen=True)
+class OpenCheck:
+    """A generator with a recorded score that has not been applied."""
+
+    row: GeneratorSubmission
+    passes: list[Pass]
+    step: Step
+
+
+async def open_checks(
+    session: AsyncSession,
+    settings: GeneratorCompetitionSettings,
+    *,
+    floor: float,
+    final: bool = True,
+    for_update: bool = False,
+) -> list[OpenCheck]:
+    """Every generator with a score not yet applied, oldest upload first, and
+    what it still needs now. A final one is judged again too, since the floor or
+    the margin may have moved; ``final=False`` leaves those out.
+
+    Batches are read unlocked: more oracle answers only narrow the gap between
+    score and ceiling, so an answer that lands meanwhile cannot undo a step."""
+    stmt = (
+        select(GeneratorSubmission)
+        .options(defer(GeneratorSubmission.source_bytes, raiseload=True))
+        .where(
+            GeneratorSubmission.status == "active",
+            GeneratorSubmission.copy_held_at.is_(None),
+            GeneratorSubmission.public_default.is_(False),
+            GeneratorSubmission.round_score.is_(None),
+            GeneratorSubmission.single_pass_score.is_not(None),
+        )
+        .order_by(GeneratorSubmission.submitted_at, GeneratorSubmission.submission_id)
+    )
+    if not final:
+        stmt = stmt.where(GeneratorSubmission.single_pass_final_at.is_(None))
+    if for_update:
+        stmt = stmt.with_for_update()
+    rows = list(await session.scalars(stmt))
+    passes = await _passes(session, rows, frontier_weight=settings.frontier_weight)
+    return [
+        OpenCheck(
+            row=row,
+            passes=passes[row.submission_id],
+            step=next_step(
+                passes[row.submission_id],
+                floor=floor,
+                margin=settings.single_pass_close_margin,
+            ),
+        )
+        for row in rows
     ]
-    return float(
-        apply_frontier(dict(pack), unsolved, {**params, "frontier_weight": 1.0})[
-            "score"
+
+
+async def _passes(
+    session: AsyncSession,
+    rows: Sequence[GeneratorSubmission],
+    *,
+    frontier_weight: float,
+) -> dict[UUID, list[Pass]]:
+    indexes = {
+        row.submission_id: [
+            index
+            for index in (row.single_pass_first_index, row.single_pass_index)
+            if index is not None
         ]
+        for row in rows
+    }
+    batches = {
+        batch.prescreen_index: batch
+        for batch in await session.scalars(
+            select(GeneratorPrescreen)
+            .options(
+                defer(GeneratorPrescreen.dataset_bytes),
+                defer(GeneratorPrescreen.column_cases),
+                defer(GeneratorPrescreen.generation),
+            )
+            .where(
+                GeneratorPrescreen.prescreen_index.in_(
+                    {index for wanted in indexes.values() for index in wanted}
+                )
+            )
+        )
+    }
+    policies = {
+        revision: await settings_at(session, revision)
+        for revision in {batch.settings_revision for batch in batches.values()}
+    }
+    return {
+        submission_id: [
+            measured_pass(
+                batches[index],
+                submission_id,
+                policies[batches[index].settings_revision],
+                frontier_weight=frontier_weight,
+            )
+            for index in wanted
+        ]
+        for submission_id, wanted in indexes.items()
+    }
+
+
+async def settle_scores(
+    session: AsyncSession,
+    settings: GeneratorCompetitionSettings,
+    *,
+    floor: float,
+    now: datetime,
+) -> list[str]:
+    """Advance every unapplied score one step (caller commits): finalize it,
+    or queue the pass it still needs. Oracle checks wait for a validator
+    (:func:`oracle_work`). Nothing moves while the lane is off."""
+    if settings.single_pass_mode == "off":
+        return []
+    await _close_expired_oracle_runs(session, now=now)
+    notes: list[str] = []
+    for check in await open_checks(session, settings, floor=floor, for_update=True):
+        row = check.row
+        if check.step == "final":
+            row.single_pass_score = mean_score(check.passes)[0]
+            if row.single_pass_final_at is not None:
+                continue
+            row.single_pass_final_at = now
+        elif check.step == "oracle":
+            row.single_pass_final_at = None
+            continue
+        else:
+            row.single_pass_first_index = (
+                row.single_pass_index if check.step == "second_pass" else None
+            )
+            row.single_pass_index = None
+            row.single_pass_score = None
+            row.single_pass_final_at = None
+            row.single_pass_attempts = 0
+            row.single_pass_retry_at = None
+        notes.append(f"single pass: {row.submission_id} {check.step}")
+    await session.flush()
+    return notes
+
+
+# --- oracle -----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class OracleState:
+    """Where one pass's oracle check stands."""
+
+    runs: int
+    running: bool
+    retry_at: datetime | None
+    held: str | None
+    """Why it waits for an operator, or None."""
+    cases: list[str]
+    """What the next run asks, drawn in an order set by the secret seed."""
+
+
+async def oracle_state(
+    session: AsyncSession,
+    measured: Pass,
+    settings: GeneratorCompetitionSettings,
+    *,
+    now: datetime,
+) -> OracleState:
+    attempts = list(
+        await session.scalars(
+            select(GeneratorPrescreenAttempt).where(
+                GeneratorPrescreenAttempt.prescreen_index
+                == measured.batch.prescreen_index,
+                GeneratorPrescreenAttempt.column_id == measured.column_id,
+            )
+        )
+    )
+    running = any(a.status == "leased" and a.ticket_deadline > now for a in attempts)
+    ended = max(
+        (a.finished_at or a.ticket_deadline for a in attempts),
+        default=None,
+    )
+    retry_at = (
+        ended + timedelta(seconds=settings.retry_backoff_seconds)
+        if ended is not None and not running
+        else None
+    )
+    allowed = settings.single_pass_oracle_max_cases - (
+        len(measured.attested) + len(measured.failed)
+    )
+    held = None
+    if not running:
+        if settings.frontier_oracle_agent_id is None:
+            held = "frontier_oracle_agent_id is not set"
+        elif settings.frontier_weight <= 0:
+            held = "frontier_weight is 0"
+        elif allowed <= 0:
+            held = "single_pass_oracle_max_cases is used up"
+        elif len(attempts) >= settings.single_pass_oracle_max_attempts:
+            held = "single_pass_oracle_max_attempts is used up"
+    return OracleState(
+        runs=len(attempts),
+        running=running,
+        retry_at=retry_at,
+        held=held,
+        cases=frontier_audit_sample(
+            measured.batch.seed, measured.column_id, measured.unanswered, allowed
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class OracleWork:
+    batch: GeneratorPrescreen
+    column_id: str
+    agent_id: UUID
+    cases: list[str]
+
+
+async def oracle_work(
+    session: AsyncSession,
+    settings: GeneratorCompetitionSettings,
+    *,
+    floor: float,
+    now: datetime,
+    runnable: Callable[[GeneratorPrescreen], bool],
+) -> OracleWork | None:
+    """The oldest generator's oracle check that can run now, its batch locked,
+    so two validators never take the same one. ``runnable`` is whether the
+    polling validator can run the batch's packs."""
+    if settings.frontier_oracle_agent_id is None:
+        return None
+    for check in await open_checks(session, settings, floor=floor, final=False):
+        if check.step != "oracle":
+            continue
+        for measured in check.passes:
+            if not measured.unanswered or not runnable(measured.batch):
+                continue
+            locked = await session.scalar(
+                select(GeneratorPrescreen.prescreen_index)
+                .where(
+                    GeneratorPrescreen.prescreen_index == measured.batch.prescreen_index
+                )
+                .with_for_update(skip_locked=True)
+            )
+            if locked is None:
+                continue
+            state = await oracle_state(session, measured, settings, now=now)
+            if (
+                state.running
+                or state.held is not None
+                or (state.retry_at is not None and state.retry_at > now)
+            ):
+                continue
+            # An answer that landed since the read above started this backoff
+            # again, so ``state.cases`` is still what is unanswered.
+            await session.refresh(measured.batch, ["oracle"])
+            return OracleWork(
+                batch=measured.batch,
+                column_id=measured.column_id,
+                agent_id=settings.frontier_oracle_agent_id,
+                cases=state.cases,
+            )
+    return None
+
+
+def note_oracle_lease(work: OracleWork) -> None:
+    """Pin the cases a run was asked: its report must name exactly these."""
+    oracle = dict(work.batch.oracle or {})
+    oracle[work.column_id] = {
+        **(oracle.get(work.column_id) or {}),
+        "asked": work.cases,
+    }
+    work.batch.oracle = oracle
+
+
+class OracleRejected(ValueError):
+    """An oracle report that cannot stand as a witness."""
+
+
+def record_oracle_answers(
+    batch: GeneratorPrescreen,
+    column_id: str,
+    results: Sequence[GeneratorRoundCaseResult],
+    *,
+    solve_threshold: float,
+    receipt: Mapping[str, Any],
+) -> None:
+    """Keep a run's answers (caller holds the batch lock and commits). A
+    faulted case was not answered, so it is asked again."""
+    oracle = dict(batch.oracle or {})
+    check = dict(oracle.get(column_id) or {})
+    got = [r.case_id for r in results]
+    if len(got) != len(set(got)) or set(got) != set(check.get("asked") or ()):
+        raise OracleRejected("oracle results must cover exactly the leased cases")
+    if all(r.fault for r in results):
+        raise OracleRejected(
+            "every oracle case faulted; hand the lease back as an infrastructure "
+            "failure"
+        )
+    check["answers"] = {
+        **(check.get("answers") or {}),
+        **{r.case_id: r.score >= solve_threshold for r in results if not r.fault},
+    }
+    check["runs"] = [
+        *(check.get("runs") or ()),
+        {**receipt, "results": [r.model_dump(mode="json") for r in results]},
+    ]
+    oracle[column_id] = check
+    batch.oracle = oracle
+
+
+async def oracle_reading(
+    session: AsyncSession,
+    batch: GeneratorPrescreen,
+    *,
+    agent_id: UUID,
+    validator_hotkey: str,
+    deadline: datetime,
+) -> bool:
+    """Whether this lease is an open oracle run, which may read the dataset of
+    a scored batch."""
+    attempt = await session.get(
+        GeneratorPrescreenAttempt,
+        (batch.prescreen_index, agent_id, validator_hotkey, deadline),
+    )
+    return bool(attempt and attempt.column_id and attempt.status == "leased")
+
+
+async def _close_expired_oracle_runs(session: AsyncSession, *, now: datetime) -> None:
+    await session.execute(
+        update(GeneratorPrescreenAttempt)
+        .where(
+            GeneratorPrescreenAttempt.column_id.is_not(None),
+            GeneratorPrescreenAttempt.status == "leased",
+            GeneratorPrescreenAttempt.ticket_deadline <= now,
+        )
+        .values(
+            status="failed",
+            detail="oracle lease expired",
+            finished_at=GeneratorPrescreenAttempt.ticket_deadline,
+        )
+        .execution_options(synchronize_session=False)
     )
