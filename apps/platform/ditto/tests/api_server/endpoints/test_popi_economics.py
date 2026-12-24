@@ -11,7 +11,8 @@ from collections.abc import AsyncIterator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from uuid import uuid4
+from typing import Any
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -27,11 +28,16 @@ from ditto.api_models.popi import (
     popi_settings_confirmation,
 )
 from ditto.api_models.popi_economics import INFRA_COST_CONFIRMATION
+from ditto.api_models.screener import SCREENING_POLICY_VERSION
 from ditto.api_models.ticket_status import TicketStatus
 from ditto.api_server import popi as popi_lane
 from ditto.api_server.dependencies import get_price_oracle, get_session
+from ditto.api_server.popi_economics import _load_deferred_liability
 from ditto.db.models import (
     Agent,
+    AthReview,
+    BenchmarkDataset,
+    BenchmarkRollout,
     CathedralEvalAttestation,
     CathedralEvalLease,
     EvaluationPayment,
@@ -41,10 +47,14 @@ from ditto.db.models import (
     PopiEvaluation,
     ReadmissionPayment,
     Score,
+    ScreeningAttempt,
+    ScreeningQuarantine,
     SubmissionFeeBuybackRevision,
+    ValidatorQueueWithdrawal,
     ValidatorTicket,
 )
 from ditto.db.queries.benchmark_rollout import active_bench_version
+from ditto.db.queries.queue_order import unleased_queue_backlog
 
 pytestmark = pytest.mark.asyncio
 
@@ -100,6 +110,149 @@ def _make_tar_gz(files: Mapping[str, str]) -> tuple[bytes, str]:
             tar.addfile(info, io.BytesIO(raw))
     data = buf.getvalue()
     return data, hashlib.sha256(data).hexdigest()
+
+
+# The verified screened image a validator needs before it can lease a row.
+_SCREENED: dict[str, Any] = {
+    "screening_policy_version": SCREENING_POLICY_VERSION,
+    "screened_image_sha256": "12" * 32,
+    "screened_image_size_bytes": 123,
+    "screened_image_id": "sha256:" + "34" * 32,
+    "screened_image_ref": "ditto-screen/test:latest",
+    "screened_image_upload_id": UUID(int=1),
+    "screened_image_verified_at": datetime(2026, 1, 1, tzinfo=UTC),
+}
+
+
+def _dataset(agent_id: UUID, bench_version: int) -> BenchmarkDataset:
+    return BenchmarkDataset(
+        agent_id=agent_id,
+        bench_version=bench_version,
+        seed=1,
+        sha256="cd" * 32,
+        run_size="full",
+    )
+
+
+def _agent_payment(agent: Agent) -> EvaluationPayment:
+    return EvaluationPayment(
+        block_hash="0x" + uuid4().hex * 2,
+        extrinsic_index=1,
+        agent_id=agent.agent_id,
+        miner_hotkey=agent.miner_hotkey,
+        miner_coldkey="ck",
+        amount_rao=500_000_000,
+        dest_address="5Treasury",
+        timestamp=agent.created_at,
+    )
+
+
+async def _paid_agent(
+    session: AsyncSession,
+    name: str,
+    *,
+    status: AgentStatus,
+    created_at: datetime,
+    bench_version: int,
+) -> UUID:
+    """A paid submission; ``evaluating`` rows carry everything a lease needs."""
+    leasable = status == AgentStatus.EVALUATING
+    agent = Agent(
+        agent_id=uuid4(),
+        miner_hotkey=f"hk-{name}",
+        name=name,
+        version=1,
+        sha256=uuid4().hex * 2,
+        status=status,
+        created_at=created_at,
+        **(_SCREENED if leasable else {}),
+    )
+    session.add(agent)
+    await session.flush()
+    session.add(_agent_payment(agent))
+    if leasable:
+        session.add(_dataset(agent.agent_id, bench_version))
+    await session.flush()
+    return agent.agent_id
+
+
+async def _generator(
+    session: AsyncSession, name: str, *, now: datetime, paid: bool = True, **fields: Any
+) -> None:
+    data, sha = _make_tar_gz({"gen.go": f"package {name}\n"})
+    submission_id = uuid4()
+    session.add(
+        GeneratorSubmission(
+            **{
+                "submission_id": submission_id,
+                "miner_hotkey": f"hk-gen-{name}",
+                "owner_key": f"coldkey:ck-gen-{name}",
+                "source_sha256": sha,
+                "tree_sha256": hashlib.sha256(name.encode()).hexdigest(),
+                "source_bytes": data,
+                "size_bytes": len(data),
+                "module": f"example.com/gen/{name}",
+                "go_version": "1.23",
+                "file_count": 1,
+                "status": "active",
+                "next_run_at": now,
+                "submitted_at": now,
+                "updated_at": now,
+                **fields,
+            }
+        )
+    )
+    await session.flush()
+    if paid:
+        session.add(
+            GeneratorSubmissionPayment(
+                block_hash="0x" + uuid4().hex * 2,
+                extrinsic_index=1,
+                submission_id=submission_id,
+                miner_hotkey=f"hk-gen-{name}",
+                miner_coldkey="ck-gen",
+                amount_rao=250_000_000,
+                dest_address="5Treasury",
+                timestamp=now,
+            )
+        )
+
+
+def _ticket(
+    agent_id: UUID,
+    index: int,
+    *,
+    status: TicketStatus,
+    now: datetime,
+    bench_version: int,
+) -> ValidatorTicket:
+    return ValidatorTicket(
+        agent_id=agent_id,
+        validator_hotkey=f"val-{index}",
+        slot_id="slot-0",
+        status=status,
+        issued_at=now - timedelta(hours=1),
+        deadline=now + timedelta(hours=1),
+        bench_version=bench_version,
+        attempt_count=1,
+    )
+
+
+async def _activate_bench(
+    session: AsyncSession, *, bench_version: int, opened_at: datetime
+) -> BenchmarkRollout:
+    rollout = BenchmarkRollout(
+        rollout_id=uuid4(),
+        from_version=bench_version - 1,
+        desired_version=bench_version,
+        status="activated",
+        cohort_size=5,
+        created_at=opened_at,
+        activated_at=opened_at + timedelta(hours=1),
+    )
+    session.add(rollout)
+    await session.flush()
+    return rollout
 
 
 # ---------------------------------------------------------------------------
@@ -288,6 +441,7 @@ async def test_popi_economics_end_to_end_math_and_graceful_fallbacks(
             sha256=SHA_B,
             status=AgentStatus.EVALUATING,
             created_at=enforced_at + timedelta(hours=2),
+            **_SCREENED,
         )
         # Pre-PoPI historical scored agent (for pre-vs-post daily comparison)
         agent_pre = Agent(
@@ -301,6 +455,7 @@ async def test_popi_economics_end_to_end_math_and_graceful_fallbacks(
         )
         session.add_all([agent_scored, agent_inflight, agent_pre])
         await session.flush()
+        session.add(_dataset(agent_inflight.agent_id, bench_v))
 
         # Generator unscored submission (paid 0.25 TAO -> deferred liability)
         gen_unscored_id = uuid4()
@@ -1307,3 +1462,203 @@ async def test_pending_candidates_cursor_pagination_and_bounded_superseded_histo
         headers=ADMIN_HEADERS,
     )
     assert bad.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# Deferred scoring liability
+# ---------------------------------------------------------------------------
+
+_ACTIVE_BENCH = 20
+
+
+async def test_deferred_liability_counts_only_active_bench_work_validators_will_score(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    _install(app, session_maker)
+    now = datetime.now(UTC)
+    opened_at = now - timedelta(days=3)
+    before, after = opened_at - timedelta(days=5), opened_at + timedelta(days=1)
+
+    async with session_maker() as session, session.begin():
+        rollout = await _activate_bench(
+            session, bench_version=_ACTIVE_BENCH, opened_at=opened_at
+        )
+
+        async def paid(name: str, status: AgentStatus, at: datetime = after) -> UUID:
+            return await _paid_agent(
+                session,
+                name,
+                status=status,
+                created_at=at,
+                bench_version=_ACTIVE_BENCH,
+            )
+
+        # Owed: queued, leased, and still in screening.
+        await paid("queued", AgentStatus.EVALUATING)
+        leased = await paid("leased", AgentStatus.EVALUATING)
+        session.add(
+            _ticket(
+                leased,
+                0,
+                status=TicketStatus.ISSUED,
+                now=now,
+                bench_version=_ACTIVE_BENCH,
+            )
+        )
+        await paid("uploaded", AgentStatus.UPLOADED)
+        await paid("screening", AgentStatus.SCREENING)
+
+        # Prior-bench rows. The evaluating one even has an active-bench dataset
+        # (a policy rescreen regenerates it), which does not admit it.
+        await paid("old-uploaded", AgentStatus.UPLOADED, before)
+        await paid("old-evaluating", AgentStatus.EVALUATING, before)
+
+        # Held rows, by status and by an open hold record.
+        await paid("quarantined", AgentStatus.QUARANTINED)
+        await paid("copy-held", AgentStatus.ATH_PENDING_REVIEW)
+        await paid("rejected", AgentStatus.REJECTED)
+        open_quarantine = await paid("open-quarantine", AgentStatus.UPLOADED)
+        attempt_id = uuid4()
+        session.add(
+            ScreeningAttempt(
+                attempt_id=attempt_id,
+                agent_id=open_quarantine,
+                screener_hotkey="screener",
+                policy_version=SCREENING_POLICY_VERSION,
+                status="quarantined",
+                started_at=after,
+                deadline=after + timedelta(minutes=15),
+                finished_at=after + timedelta(minutes=10),
+            )
+        )
+        await session.flush()
+        session.add(
+            ScreeningQuarantine(
+                quarantine_id=uuid4(),
+                agent_id=open_quarantine,
+                attempt_id=attempt_id,
+                screener_hotkey="screener",
+                policy_version=SCREENING_POLICY_VERSION,
+                manifest_digest="ab" * 32,
+                reason_code="source-review",
+                status="active",
+            )
+        )
+        open_review = await paid("open-copy-review", AgentStatus.EVALUATING)
+        session.add(
+            AthReview(
+                review_id=uuid4(),
+                agent_id=open_review,
+                status="pending",
+                original_policy_version=SCREENING_POLICY_VERSION,
+                original_evidence={},
+                algorithm_provenance={},
+            )
+        )
+
+        # Withdrawn from the queue, and quorum already spent.
+        withdrawn = await paid("withdrawn", AgentStatus.EVALUATING)
+        session.add(
+            ValidatorQueueWithdrawal(
+                withdrawal_id=uuid4(),
+                agent_id=withdrawn,
+                bench_version=_ACTIVE_BENCH,
+                actor="operator@example.com",
+                reason="terminal artifact failure",
+                expected_snapshot="ab" * 32,
+                score_count=0,
+                ticket_snapshot=[],
+            )
+        )
+        full_quorum = await paid("full-quorum", AgentStatus.EVALUATING)
+        session.add_all(
+            _ticket(
+                full_quorum,
+                index,
+                status=TicketStatus.SCORED,
+                now=now,
+                bench_version=_ACTIVE_BENCH,
+            )
+            for index in range(1, 4)
+        )
+
+        await _generator(session, "waiting", now=now)
+        await _generator(session, "unpaid", now=now, paid=False)
+        await _generator(session, "scored", now=now, round_score=0.5)
+        await _generator(session, "held", now=now, copy_held_at=now)
+        await _generator(session, "superseded", now=now, status="superseded")
+
+    resp = await client.get(
+        "/api/v1/admin/popi/economics?window=24h", headers=ADMIN_HEADERS
+    )
+    assert resp.status_code == 200, resp.text
+    liability = resp.json()["deferred_liability"]
+    assert liability["paid_unscored_agents_count"] == 4
+    assert liability["paid_unscored_generators_count"] == 1
+    assert (
+        "active bench v20 in-flight paid submissions awaiting scoring "
+        "(excluding prior-bench/quarantined rows)" in liability["basis_note"]
+    )
+
+    # get_validator_capacity's eligible_unleased_count. It ignores the copy
+    # review row because the allocator reads that hold from the agent's status.
+    async with session_maker() as session:
+        unleased, _ = await unleased_queue_backlog(
+            session, bench_version=_ACTIVE_BENCH, now=now, rollout=rollout
+        )
+    assert unleased == 2
+
+
+async def test_deferred_liability_is_zero_when_only_prior_bench_rows_remain(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    now = datetime.now(UTC)
+    opened_at = now - timedelta(days=3)
+    async with session_maker() as session, session.begin():
+        await _activate_bench(session, bench_version=_ACTIVE_BENCH, opened_at=opened_at)
+        for index, status in enumerate(
+            (AgentStatus.UPLOADED, AgentStatus.SCREENING, AgentStatus.EVALUATING)
+        ):
+            await _paid_agent(
+                session,
+                f"old-{index}",
+                status=status,
+                created_at=opened_at - timedelta(days=1),
+                bench_version=_ACTIVE_BENCH - 1,
+            )
+        liability = await _load_deferred_liability(session, now=now)
+    assert liability.paid_unscored_agents_count == 0
+    assert liability.total_estimated_liability_microusd == 0
+
+
+async def test_deferred_liability_counts_an_agent_once_across_payment_rows(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    now = datetime.now(UTC)
+    async with session_maker() as session:
+        await _activate_bench(
+            session, bench_version=_ACTIVE_BENCH, opened_at=now - timedelta(days=3)
+        )
+        agent_id = await _paid_agent(
+            session,
+            "twice-paid",
+            status=AgentStatus.EVALUATING,
+            created_at=now - timedelta(days=1),
+            bench_version=_ACTIVE_BENCH,
+        )
+        # The schema allows one payment per agent today. Drop that inside this
+        # transaction only, so the count does not depend on it.
+        await session.execute(
+            text(
+                "ALTER TABLE evaluation_payments "
+                "DROP CONSTRAINT evaluation_payments_agent_id_key"
+            )
+        )
+        agent = await session.get_one(Agent, agent_id)
+        session.add(_agent_payment(agent))
+        await session.flush()
+        liability = await _load_deferred_liability(session, now=now)
+        await session.rollback()
+    assert liability.paid_unscored_agents_count == 1

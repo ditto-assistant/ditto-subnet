@@ -85,11 +85,13 @@ from ditto.api_models.ticket_status import (
 )
 from ditto.db.models import (
     Agent,
+    AthReview,
     BenchmarkDataset,
     BenchmarkRollout,
     EvaluationPayment,
     OwnerAttestation,
     Score,
+    ScreeningQuarantine,
     ValidatorHeartbeat,
     ValidatorTicket,
 )
@@ -1793,6 +1795,72 @@ async def unleased_queue_backlog(
         )
     ).one()
     return int(count), earliest
+
+
+def awaiting_scoring_predicates(
+    *,
+    bench_version: int,
+    now: datetime,
+    rollout: BenchmarkRollout | None,
+) -> list[ColumnElement[bool]]:
+    """In-flight agents this bench still owes scoring work.
+
+    The caller restricts ``Agent.status`` to the in-flight statuses. Every row
+    must be admitted to the active era, not withdrawn or retired from its
+    queue, and carry no open quarantine or copy review. An ``evaluating`` row
+    must also pass the allocator's own :func:`queue_candidate_predicate` and
+    have quorum work left: an open slot, or a live lease still running. So its
+    unleased ``evaluating`` rows are always a subset of
+    :func:`unleased_queue_backlog`; rows still in screening are additional,
+    because they are not in the queue yet.
+
+    A submission uploaded before the rollout and still in screening counts only
+    once it passes, which is when the era admits it.
+    """
+    from ditto.db.queries.retirement import retirement_admission_predicate
+    from ditto.db.queries.scores import SCORING_QUORUM
+
+    open_quarantine = (
+        select(ScreeningQuarantine.quarantine_id)
+        .where(
+            ScreeningQuarantine.agent_id == Agent.agent_id,
+            ScreeningQuarantine.status == "active",
+        )
+        .correlate(Agent)
+        .exists()
+    )
+    open_copy_review = (
+        select(AthReview.review_id)
+        .where(AthReview.agent_id == Agent.agent_id, AthReview.status == "pending")
+        .correlate(Agent)
+        .exists()
+    )
+    predicates: list[ColumnElement[bool]] = [
+        validator_queue_admission_predicate(bench_version=bench_version),
+        retirement_admission_predicate(bench_version=bench_version),
+        ~open_quarantine,
+        ~open_copy_review,
+        or_(
+            Agent.status != AgentStatus.EVALUATING,
+            and_(
+                *queue_candidate_predicate(
+                    bench_version=bench_version,
+                    artifact_mode=preview_artifact_mode(bench_version),
+                    rollout=rollout,
+                ),
+                or_(
+                    _occupied_quorum_slots(bench_version=bench_version, now=now)
+                    < SCORING_QUORUM,
+                    _live_assignment_count(bench_version=bench_version, now=now) > 0,
+                ),
+            ),
+        ),
+    ]
+    if rollout is not None:
+        predicates.append(
+            benchmark_admission_predicate(rollout=rollout, bench_version=bench_version)
+        )
+    return predicates
 
 
 def _similarity_detail(
