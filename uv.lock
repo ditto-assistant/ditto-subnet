@@ -581,7 +581,7 @@ wheels = [
 
 [[package]]
 name = "ditto"
-version = "0.572.0"
+version = "0.573.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },

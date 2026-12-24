@@ -2,6 +2,35 @@
 
 <!-- version list -->
 
+## v0.573.0 (2026-12-24)
+
+### Bug Fixes
+
+- **infra**: Raise docpointer GPU memory cap to 3.5 GiB on L4
+  ([#3917](https://github.com/ditto-assistant/ditto-subnet/pull/3917),
+  [`24abe8e`](https://github.com/ditto-assistant/ditto-subnet/commit/24abe8e5780bb8a82ec5756aaa9aad22602a4fd5))
+
+- **infra**: Separate privileged IAM changes from routine Terraform applies
+  ([#3962](https://github.com/ditto-assistant/ditto-subnet/pull/3962),
+  [`8fe70ff`](https://github.com/ditto-assistant/ditto-subnet/commit/8fe70ffa3a5f477e248cb7718a78093a471e6c60))
+
+### Chores
+
+- **infra**: Pin the Platform database disk at 200 GB
+  ([#3959](https://github.com/ditto-assistant/ditto-subnet/pull/3959),
+  [`b89f29e`](https://github.com/ditto-assistant/ditto-subnet/commit/b89f29ec961fd3570ab8c03f79ec527cc88ac7b8))
+
+### Features
+
+- **infra**: Serve Executor v6.3-9B-FP8 on aws-fast-executor L4
+  ([#3960](https://github.com/ditto-assistant/ditto-subnet/pull/3960),
+  [`17b3edb`](https://github.com/ditto-assistant/ditto-subnet/commit/17b3edb61468969d5215573383ccee440d89bdcc))
+
+- **platform,backroom**: Check single-pass generator scores before they are final
+  ([#3961](https://github.com/ditto-assistant/ditto-subnet/pull/3961),
+  [`25643aa`](https://github.com/ditto-assistant/ditto-subnet/commit/25643aaa9596f7725a5e9a0b677970f5317d50e0))
+
+
 ## v0.572.0 (2026-12-24)
 
 ### Bug Fixes
