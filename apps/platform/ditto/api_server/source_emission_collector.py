@@ -974,7 +974,9 @@ class SourceEmissionCollector:
         get_block_hash = getattr(substrate, "get_block_hash", None)
         query_map = getattr(substrate, "query_map", None)
         if not callable(get_block_hash) or not callable(query_map):
-            return None
+            raise ChainConnectionError(
+                "substrate cannot read payout registered hotkeys"
+            )
         parent_block = payout.block - 1
         if parent_block < 0:
             return None
