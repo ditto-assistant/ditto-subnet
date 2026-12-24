@@ -413,11 +413,12 @@ const DEFAULT_TARGET_REPO = "ditto-assistant/mac-runner";
 function SecurityPolicy(): JSX.Element {
   const { board } = useLive();
   const policy = () => read(board)?.security_track_policy;
-  const repos = () => {
+  const liveRepos = () => {
     const live = policy();
     if (live?.target_repos?.length) return live.target_repos;
-    return [live?.target_repo ?? DEFAULT_TARGET_REPO];
+    return live?.target_repo ? [live.target_repo] : [];
   };
+  const repos = () => (liveRepos().length ? liveRepos() : [DEFAULT_TARGET_REPO]);
   return (
     <div class="docs-live">
       <p>Repositories in scope:</p>
@@ -433,6 +434,10 @@ function SecurityPolicy(): JSX.Element {
               >
                 private report form
               </a>
+              <Show when={!liveRepos().length}>
+                {" "}
+                <small>default</small>
+              </Show>
             </li>
           )}
         </For>

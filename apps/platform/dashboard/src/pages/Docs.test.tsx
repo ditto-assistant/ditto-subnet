@@ -295,6 +295,7 @@ describe("security disclosure", () => {
     // The live allowlist adds a form per repository.
     const repos = await screen.findByTestId("docs-security-repos");
     await waitFor(() => expect(within(repos).getAllByRole("link")).toHaveLength(2));
+    expect(repos).not.toHaveTextContent("default");
     expect(within(repos).getAllByRole("link")[1]).toHaveAttribute(
       "href",
       "https://github.com/ditto-assistant/second-target/security/advisories/new",
@@ -309,9 +310,9 @@ describe("security disclosure", () => {
       "href",
       MAC_RUNNER_PVR_URL,
     );
-    expect(screen.getByTestId("docs-security-repos")).toHaveTextContent(
-      "ditto-assistant/mac-runner",
-    );
+    const repos = screen.getByTestId("docs-security-repos");
+    expect(repos).toHaveTextContent("ditto-assistant/mac-runner");
+    expect(repos).toHaveTextContent("default");
   });
 
   it("asks for every required advisory field", () => {

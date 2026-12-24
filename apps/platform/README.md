@@ -151,7 +151,7 @@ In another terminal:
 
 ```sh
 make smoke-api         # curl /health
-open http://localhost:8000/docs   # interactive API docs
+open http://localhost:8000/api/docs   # interactive API docs
 ```
 
 `make stack-down` stops the Docker services. Postgres state persists in a named

@@ -8,10 +8,12 @@ export function pct(x: number): string {
   return (x * 100).toFixed(1) + "%";
 }
 
-/** Basis points as a percent, with a decimal only when it carries one:
- * 6400 → "64%", 1229 → "12.3%". */
+/** Basis points as a percent, with decimals only when they carry something:
+ * 6400 → "64%", 1229 → "12.3%". Under 0.1% it keeps two, so a small nonzero
+ * share never reads as zero: 4 → "0.04%". */
 export function fmtBpsPct(bps: number): string {
-  return (bps / 100).toFixed(bps % 100 === 0 ? 0 : 1) + "%";
+  const decimals = bps % 100 === 0 ? 0 : Math.abs(bps) < 10 ? 2 : 1;
+  return (bps / 100).toFixed(decimals) + "%";
 }
 
 /** Fixed three decimals: 0.4917 → "0.492". */
