@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.570.0 (2026-12-24)
+
+### Features
+
+- **platform,backroom**: Require measured impact before minting agent PoPI receipts
+  ([#3933](https://github.com/ditto-assistant/ditto-subnet/pull/3933),
+  [`84e7ad0`](https://github.com/ditto-assistant/ditto-subnet/commit/84e7ad0f1c89244885c9d04a5e95e16dc409e0f7))
+
+
 ## v0.569.0 (2026-12-23)
 
 ### Bug Fixes
