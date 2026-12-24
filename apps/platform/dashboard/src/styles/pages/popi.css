@@ -110,6 +110,11 @@
   margin-top: 10px;
 }
 
+.popi-note a {
+  color: var(--accent);
+  text-underline-offset: 3px;
+}
+
 .popi-stats {
   display: flex;
   flex-wrap: wrap;

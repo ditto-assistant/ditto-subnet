@@ -153,7 +153,7 @@ class TestCreateApiServer:
     def test_redoc_disabled(self):
         app = create_api_server(make_api_server_config())
         assert app.redoc_url is None
-        assert app.docs_url == "/docs"
+        assert app.docs_url == "/api/docs"
         assert app.openapi_url == "/openapi.json"
 
     def test_health_and_metrics_excluded_from_schema(self):

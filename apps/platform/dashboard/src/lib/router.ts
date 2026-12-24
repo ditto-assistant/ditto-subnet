@@ -23,10 +23,25 @@ export type PageName =
   | "generators"
   | "context-models"
   | "popi"
+  | "docs"
   | "mac-compute"
   | "benchmark";
 
 export type OperationsView = "validators" | "screeners" | "builds";
+
+// Documentation sections in reading order. `overview` is the landing section
+// and lives at `/docs`. The server serves the same list (DOCS_PAGES in
+// api_server/dashboard_seo.py) with per-section titles.
+export const DOCS_SECTIONS = [
+  "overview",
+  "agent-popi",
+  "generator-pobi",
+  "security-popi",
+  "attribution-and-appeals",
+  "validators-and-api",
+] as const;
+
+export type DocsSection = (typeof DOCS_SECTIONS)[number];
 
 const OPERATIONS_VIEW_SET = new Set<OperationsView>(["validators", "screeners", "builds"]);
 
@@ -83,6 +98,10 @@ export const PAGES: Record<PageName, { title: string; sub: string }> = {
     title: "PoPI",
     sub: "Proof of Product Improvement · dynamic burn, shipped receipts, capabilities, security pentest rubric, and council verdicts",
   },
+  docs: {
+    title: "Docs",
+    sub: "How SN118 works for miners and validators · tracks, rules, security reports, and appeals",
+  },
   "mac-compute": {
     title: "Mac Compute (Shadow)",
     sub: "Apple Silicon Sub-IM · Secure Enclave Tier 2 attestation, VM slots, Metal GFLOPS, and simulated shadow weights (0% live emissions)",
@@ -128,6 +147,31 @@ function recognizedOperationsPathname(pathname: string): string | null {
   if (normalized === "/operations") return normalized;
   const view = normalized.slice("/operations/".length);
   return OPERATIONS_VIEW_SET.has(view as OperationsView) ? normalized : null;
+}
+
+export function isDocsSection(value: string): value is DocsSection {
+  return (DOCS_SECTIONS as readonly string[]).includes(value);
+}
+
+/** The section named by `/docs/{section}`; anything else reads as overview. */
+export function docsSectionFromPathname(pathname?: string): DocsSection {
+  const raw = (pathname ?? location.pathname).replace(/^\/+|\/+$/g, "");
+  const [page, section, extra] = raw.split("/");
+  if (page !== "docs" || extra || !section) return "overview";
+  return isDocsSection(section) ? section : "overview";
+}
+
+export function docsPathname(section: DocsSection): string {
+  return section === "overview" ? "/docs" : "/docs/" + section;
+}
+
+/** Keep a named section (including `/docs/overview`) when the URL is rebuilt;
+ * null sends an unknown section back to `/docs`. */
+function recognizedDocsPathname(pathname: string): string | null {
+  const normalized = "/" + pathname.replace(/^\/+|\/+$/g, "");
+  return isDocsSection(normalized.slice("/docs/".length)) && normalized.startsWith("/docs/")
+    ? normalized
+    : null;
 }
 
 export type EntityKind = "agent" | "miner" | "validator" | "screener";
@@ -283,9 +327,17 @@ function spaHrefAtPath(pathname: string, query?: URLSearchParams): string {
 }
 
 export function spaHref(page: string, query?: URLSearchParams): string {
-  const operationsPath =
-    page === "operations" ? recognizedOperationsPathname(location.pathname) : null;
-  return spaHrefAtPath(operationsPath || pagePathname(page), query);
+  const childPath =
+    page === "operations"
+      ? recognizedOperationsPathname(location.pathname)
+      : page === "docs"
+        ? recognizedDocsPathname(location.pathname)
+        : null;
+  return spaHrefAtPath(childPath || pagePathname(page), query);
+}
+
+export function docsHref(section: DocsSection): string {
+  return spaHrefAtPath(docsPathname(section));
 }
 
 export function operationsHref(view: OperationsView, query?: URLSearchParams): string {

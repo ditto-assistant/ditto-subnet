@@ -1310,6 +1310,10 @@ class PopiPublicTracksResponse(BaseModel):
     impact_thresholds: PopiImpactThresholds = Field(
         default_factory=PopiImpactThresholds
     )
+    # Live Stage-1 gate policy, so miners read the floors instead of asking.
+    agent_gate_quality_floor: Annotated[float, Field(ge=0.0, le=1.0)]
+    generator_gate_discrimination_floor: Annotated[float, Field(ge=0.0, le=1.0)]
+    gate_window_days: Annotated[int, Field(ge=1, le=365)]
     evaluations_url_template: str = "/api/v1/public/popi/evaluations/{submission_id}"
     security_policy_url: str = "/api/v1/public/popi/security-policy"
     github_link_url: str = "https://dittobench.ai/reviews"

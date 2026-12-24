@@ -83,6 +83,16 @@ export interface PopiPublicTrackManifest {
   instructions_markdown: string;
 }
 
+export interface PopiImpactThresholds {
+  owner_confirmed: boolean;
+  min_sample_size: number;
+  min_confidence_level: number;
+  min_gain: number;
+  max_neutral_drop: number;
+  min_blind_comparisons: number;
+  min_blind_preference: number;
+}
+
 export interface PopiPublicTracksResponse {
   mode: PopiMode;
   as_of: string;
@@ -93,6 +103,10 @@ export interface PopiPublicTracksResponse {
   burn_fraction: number;
   effective_burn_bps: number;
   tier_credits: Record<string, number>;
+  impact_thresholds?: PopiImpactThresholds;
+  agent_gate_quality_floor?: number;
+  generator_gate_discrimination_floor?: number;
+  gate_window_days?: number;
   already_shipped_capabilities_url: string;
   leaderboard_url: string;
   receipts_url: string;

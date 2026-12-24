@@ -38,7 +38,12 @@ import { PAGES } from "./lib/router";
 import { installScrollMemory } from "./lib/scroll";
 import { benchmarkDisplayVersion, leaderboardBenchState } from "./lib/bench-state";
 import { isFinalized, isOlderRun, rankEntries, rolloutSettledView } from "./lib/scoring";
-import { currentPage, initRouteListeners, syncFromLocation } from "./stores/routeStore";
+import {
+  currentPage,
+  docsSectionRoute,
+  initRouteListeners,
+  syncFromLocation,
+} from "./stores/routeStore";
 import type { BenchConfigPayload, GlossaryPayload, TimelinePayload } from "./types/bench";
 import type { FleetReport, HealthPayload, ValidatorNamesPayload } from "./types/fleet";
 import type {
@@ -62,6 +67,8 @@ import { GeneratorsPage } from "./pages/GeneratorsPage";
 import { ContextModelsPage } from "./pages/ContextModelsPage";
 import { MacComputePage } from "./pages/MacComputePage";
 import { PopiPage } from "./pages/PopiPage";
+import { DocsPage } from "./pages/DocsPage";
+import { docsSection } from "./lib/docs-content";
 import { ReviewsPage } from "./pages/ReviewsPage";
 import { SubmissionsPage } from "./pages/SubmissionsPage";
 
@@ -305,7 +312,11 @@ export default function App(): JSX.Element {
   });
 
   createEffect(() => {
-    document.title = "Ditto SN118 · " + PAGES[currentPage()].title;
+    const page = currentPage();
+    // A docs section is what gets shared, so the tab names the section.
+    const title =
+      page === "docs" ? docsSection(docsSectionRoute()).title + " · Docs" : PAGES[page].title;
+    document.title = "Ditto SN118 · " + title;
   });
 
   // These app-level resources exist for the pages that consume them; the
@@ -402,6 +413,9 @@ export default function App(): JSX.Element {
               </Match>
               <Match when={currentPage() === "popi"}>
                 <PopiPage />
+              </Match>
+              <Match when={currentPage() === "docs"}>
+                <DocsPage />
               </Match>
               <Match when={currentPage() === "mac-compute"}>
                 <MacComputePage />

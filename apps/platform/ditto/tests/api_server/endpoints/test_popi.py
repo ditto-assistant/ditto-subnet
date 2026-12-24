@@ -1677,6 +1677,11 @@ async def test_popi_public_tracks_skills_and_configurable_security_repos(
     assert tracks_body["leaderboard_url"] == "/api/v1/public/popi/leaderboard"
     assert tracks_body["receipts_url"] == "/api/v1/public/popi/receipts"
     assert tracks_body["github_link_url"] == "https://dittobench.ai/reviews"
+    # The Stage-1 floors and gate window are public, so /docs can show the live
+    # numbers instead of a copy that drifts.
+    assert tracks_body["agent_gate_quality_floor"] == 0.70
+    assert tracks_body["generator_gate_discrimination_floor"] == 0.15
+    assert tracks_body["gate_window_days"] == 14
     assert [t["track"] for t in tracks_body["tracks"]] == [
         "agent",
         "generator",

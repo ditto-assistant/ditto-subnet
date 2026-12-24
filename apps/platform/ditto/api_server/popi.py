@@ -1589,6 +1589,9 @@ async def build_public_tracks(
         effective_burn_bps=computed.effective_burn_bps,
         tier_credits=dict(values.tier_credits),
         impact_thresholds=values.impact_thresholds,
+        agent_gate_quality_floor=values.agent_gate_quality_floor,
+        generator_gate_discrimination_floor=values.generator_gate_discrimination_floor,
+        gate_window_days=values.gate_window_days,
         tracks=tracks_list,
         tracks_by_id=tracks_by_id,
     )

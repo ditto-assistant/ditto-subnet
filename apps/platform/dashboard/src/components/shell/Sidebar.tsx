@@ -157,6 +157,17 @@ const NAV_ITEMS: NavItem[] = [
     ),
   },
   {
+    page: "docs",
+    label: "Docs",
+    desc: () => "Miner & validator guide",
+    icon: () => (
+      <svg class="ic" viewBox="0 0 24 24">
+        <path d="M4 19.5V5a2 2 0 0 1 2-2h14v18H6a2 2 0 0 1-2-1.5Z" />
+        <path d="M8 7h8M8 11h8" />
+      </svg>
+    ),
+  },
+  {
     page: "mac-compute",
     label: "Mac Compute (Shadow)",
     desc: () => "Apple Silicon Tier 2 · 0% live",

@@ -800,7 +800,10 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
         title="Ditto API",
         version=ditto.__version__,
         openapi_url="/openapi.json",
-        docs_url="/docs",
+        # `/docs` is the public subnet documentation page, so the generated API
+        # explorer lives beside the API it describes.
+        docs_url="/api/docs",
+        swagger_ui_oauth2_redirect_url="/api/docs/oauth2-redirect",
         redoc_url=None,
         lifespan=_lifespan,
     )
@@ -1298,6 +1301,17 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
                     response_class=HTMLResponse,
                     name=f"dashboard_{page_path.strip('/').replace('/', '_')}",
                 )
+            # Documentation sections are named above. Any other path below /docs
+            # still gets the shell, which canonicalizes it onto /docs, so an old
+            # or mistyped deep link opens the docs rather than a JSON 404.
+            app.add_api_route(
+                "/docs/{section:path}",
+                public_dashboard_response,
+                methods=["GET", "HEAD"],
+                include_in_schema=False,
+                response_class=HTMLResponse,
+                name="dashboard_docs_section",
+            )
             app.add_api_route(
                 "/reviews",
                 dashboard_response,

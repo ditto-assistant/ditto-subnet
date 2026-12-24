@@ -1,9 +1,10 @@
 import { For, Show, createMemo, createResource, createSignal } from "solid-js";
 import type { JSX } from "solid-js";
 
+import { DocsLink } from "../components/DocsLink";
 import { registerRefresh, useEndpoint } from "../data/useEndpoint";
 import { getJSON } from "../lib/api";
-import { clamp01, num, pct, relTime } from "../lib/format";
+import { clamp01, fmtBpsPct, num, pct, relTime } from "../lib/format";
 import type {
   PopiBucketUtilization,
   PopiCapabilityPage,
@@ -209,10 +210,6 @@ function safeExternalUrl(raw: string | null | undefined): string | null {
     return null;
   }
   return null;
-}
-
-function fmtBpsPct(bps: number): string {
-  return (bps / 100).toFixed(bps % 100 === 0 ? 0 : 1) + "%";
 }
 
 function shortHash(value: string | null | undefined, head = 10, tail = 6): string {
@@ -422,6 +419,12 @@ export function PopiPage(): JSX.Element {
             </>
           )}
         </Show>
+        <p class="popi-note">
+          New to PoPI? Read <DocsLink section="overview">how payouts work</DocsLink>, or go straight
+          to the <DocsLink section="agent-popi">agent</DocsLink>,{" "}
+          <DocsLink section="generator-pobi">generator</DocsLink>, or{" "}
+          <DocsLink section="security-popi">security</DocsLink> guide.
+        </p>
       </header>
 
       {/* 1. Dynamic Capital Utilization & Burn Summary */}
@@ -868,6 +871,11 @@ export function PopiPage(): JSX.Element {
               ? "Reproducible PoC required. Security submissions follow the public disclosure channel configured above and are evaluated by the Multi-Model Council."
               : "Reproducible PoC required. Security submissions are evaluated privately by the Multi-Model Council and technical details stay withheld from public endpoints until a fix merges."}
           </p>
+          <p class="popi-note">
+            <DocsLink section="security-popi">
+              How to report a vulnerability privately and link your hotkey
+            </DocsLink>
+          </p>
           <ul class="popi-security-rubric-list">
             <For each={boardData()?.security_track_policy?.tier_rubric ?? DEFAULT_SECURITY_RUBRIC}>
               {(item) => (
@@ -997,6 +1005,10 @@ export function PopiPage(): JSX.Element {
           <h3>Submission Evaluation &amp; Rejection Lookup</h3>
           <span>Inspect Stage-1 gate status, Multi-Model Council verdict, and rejection code</span>
         </div>
+        <p class="popi-note">
+          Disagree with a verdict, or think a receipt should credit your work?{" "}
+          <DocsLink section="attribution-and-appeals">Ask for a review</DocsLink>.
+        </p>
         <form class="popi-lookup-form" onSubmit={(ev) => void onLookupSubmit(ev)}>
           <input
             type="text"

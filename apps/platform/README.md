@@ -37,7 +37,7 @@ protected operational data, and it does not grant access to admin endpoints.
 - **This repo** is the platform/API only. It is intentionally split out so it can
   be deployed and scaled independently of the miner/validator code.
 
-The miner/validator contract is the **OpenAPI schema** served at `/docs`
+The miner/validator contract is the **OpenAPI schema** served at `/api/docs`
 (Swagger) and `/openapi.json`. The screener additionally shares only the
 dependency-light `ditto-screening-protocol` package, pinned to an exact commit.
 
@@ -151,7 +151,7 @@ In another terminal:
 
 ```sh
 make smoke-api         # curl /health
-open http://localhost:8000/docs   # interactive API docs
+open http://localhost:8000/api/docs   # interactive API docs
 ```
 
 `make stack-down` stops the Docker services. Postgres state persists in a named
