@@ -13,7 +13,14 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 PopiMode = Literal["off", "shadow", "hybrid", "enforce"]
 PopiTrack = Literal["agent", "generator", "mac_runner_security"]
@@ -53,6 +60,8 @@ PopiRejectionCode = Literal[
     "NO_MATERIAL_NOVELTY",
     "HARNESS_ONLY_OPTIMIZATION",
 ]
+PopiImpactOutcome = Literal["gain", "neutral", "harm", "not_measured"]
+PopiBlindResult = Literal["preferred", "no_clear_preference", "not_run"]
 
 BASIS_POINT_SCALE = 10_000
 HEX64_PATTERN = r"^[0-9a-f]{64}$"
@@ -131,6 +140,11 @@ DEFAULT_TRACK_INSTRUCTIONS: dict[PopiTrack, PopiTrackInstruction] = {
                 "rejection code via "
                 "GET /api/v1/public/popi/evaluations/{submission_id}."
             ),
+            (
+                "After an accepted feature merges, Ditto tests it on and off. A new "
+                "receipt needs that result. Its label appears on the evaluation and "
+                "the receipt."
+            ),
         ],
         focus_areas=[
             (
@@ -165,6 +179,18 @@ DEFAULT_TRACK_INSTRUCTIONS: dict[PopiTrack, PopiTrackInstruction] = {
             "receive a signed PoPI receipt (`T1`/`T2`/`T3`) backed by a public "
             "writeup and opaque private-merge attestation SHA, earning lifetime "
             "tapered royalties from the Agent PoPI bucket.\n\n"
+            "### Measured Impact\n"
+            "Before a new agent receipt is minted, Ditto answers the same questions "
+            "with the feature on and off.\n"
+            "- **Gain:** the main metric improves and the interval excludes zero. "
+            "The receipt can be minted.\n"
+            "- **No measurable drop:** the receipt can be minted if a blind "
+            "side-by-side comparison clearly prefers the feature.\n"
+            "- **Drop:** the feature needs a fix and a new measurement first.\n"
+            "- **Not measured:** there is no result yet, or too little data to "
+            "tell. This says nothing about whether the feature helps.\n\n"
+            "Receipts minted before this rule stay active and are labelled "
+            '"Impact not measured" until they are tested.\n\n'
             "### Common Rejection Codes to Avoid\n"
             "- `ALREADY_SHIPPED_IN_PRODUCT`: Duplicates an entry in "
             "`/api/v1/public/popi/capabilities?track=agent`.\n"
@@ -435,6 +461,43 @@ _TargetRepo = Annotated[str, Field(pattern=TARGET_REPO_PATTERN, max_length=200)]
 _Bps = Annotated[int, Field(ge=0, le=BASIS_POINT_SCALE)]
 
 
+class PopiImpactThresholds(BaseModel):
+    """Thresholds for the agent receipt impact rule.
+
+    The subnet owner approved these defaults on 2026-12-23. ``owner_confirmed``
+    stays ``False`` until an operator records that approval in the audited
+    settings. Values are fractions, so ``0.02`` means 2 points.
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    owner_confirmed: Annotated[
+        bool, Field(description="The subnet owner approved these numbers.")
+    ] = False
+
+    min_sample_size: Annotated[
+        int,
+        Field(ge=1, le=1_000_000, description="Fewest on/off pairs that count."),
+    ] = 1000
+    min_confidence_level: Annotated[
+        float, Field(ge=0.8, lt=1.0, description="Lowest accepted interval level.")
+    ] = 0.95
+    min_gain: Annotated[
+        float, Field(ge=0.0, le=1.0, description="Smallest effect called a gain.")
+    ] = 0.02
+    max_neutral_drop: Annotated[
+        float,
+        Field(gt=0.0, le=1.0, description="Drop a neutral result must rule out."),
+    ] = 0.01
+    min_blind_comparisons: Annotated[
+        int, Field(ge=1, le=1_000_000, description="Fewest blind comparisons.")
+    ] = 100
+    min_blind_preference: Annotated[
+        float,
+        Field(gt=0.5, le=1.0, description="Share that must prefer the feature."),
+    ] = 0.60
+
+
 def popi_settings_confirmation(mode: PopiMode) -> str:
     """Exact confirmation phrase required to mutate PoPI settings."""
     return f"APPLY POPI {mode.upper()}"
@@ -479,6 +542,9 @@ class PopiSettingsValues(BaseModel):
     )
     track_instructions: dict[PopiTrack, PopiTrackInstruction] = Field(
         default_factory=default_track_instructions
+    )
+    impact_thresholds: PopiImpactThresholds = Field(
+        default_factory=PopiImpactThresholds
     )
 
     @field_validator("security_target_repos")
@@ -654,6 +720,124 @@ class PopiCapabilityPage(BaseModel):
     offset: int
 
 
+_OperatorReason = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=8, max_length=2000)
+]
+
+
+class PopiImpactSummary(BaseModel):
+    """Public impact label for one agent feature. Details stay in Backroom."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    outcome: PopiImpactOutcome = "not_measured"
+    label: str = "Impact not measured"
+    feature_slug: str | None = None
+
+
+class PopiBlindComparison(BaseModel):
+    """Counts from a comparison where graders did not know which side was which."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    on_preferred: Annotated[int, Field(ge=0, le=1_000_000)]
+    off_preferred: Annotated[int, Field(ge=0, le=1_000_000)]
+    ties: Annotated[int, Field(ge=0, le=1_000_000)] = 0
+
+
+class PopiImpactRecordRequest(BaseModel):
+    """Append one on/off result. The server decides the outcome from the numbers.
+
+    ``off_value``, ``on_value`` and the interval of ``on_value - off_value`` are
+    fractions where higher is better. Public endpoints show the outcome label
+    only. Everything else stays in Backroom.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    evaluation_id: UUID | None = None
+    receipt_id: UUID | None = None
+    feature_slug: _Slug | None = None
+    metric: _Slug
+    sample_size: Annotated[int, Field(ge=1, le=100_000_000)]
+    off_value: Annotated[float, Field(ge=0.0, le=1.0)]
+    on_value: Annotated[float, Field(ge=0.0, le=1.0)]
+    interval_low: Annotated[float, Field(ge=-1.0, le=1.0)]
+    interval_high: Annotated[float, Field(ge=-1.0, le=1.0)]
+    confidence_level: Annotated[float, Field(gt=0.0, lt=1.0)] = 0.95
+    blind_comparison: PopiBlindComparison | None = None
+    eval_set_commitment: _Hex64
+    code_revision: Annotated[str, Field(pattern=r"^([0-9a-f]{40}|[0-9a-f]{64})$")]
+    supersedes_id: UUID | None = None
+    correction_reason: _OperatorReason | None = None
+    actor: Annotated[str, Field(min_length=1, max_length=320)] = "admin_api"
+    confirmation: Annotated[str, Field(min_length=1, max_length=128)]
+
+    @model_validator(mode="after")
+    def _check_consistency(self) -> PopiImpactRecordRequest:
+        if (self.evaluation_id is None) == (self.receipt_id is None):
+            raise ValueError("set exactly one of evaluation_id or receipt_id")
+        if self.evaluation_id is not None and self.feature_slug is None:
+            raise ValueError("feature_slug is required with evaluation_id")
+        if self.interval_low > self.interval_high:
+            raise ValueError("interval_low must not be above interval_high")
+        effect = self.on_value - self.off_value
+        if not self.interval_low - 1e-6 <= effect <= self.interval_high + 1e-6:
+            raise ValueError(
+                "interval_low and interval_high must contain on_value - off_value"
+            )
+        if (self.supersedes_id is None) != (self.correction_reason is None):
+            raise ValueError("supersedes_id and correction_reason go together")
+        return self
+
+
+class PopiImpactRecordRow(BaseModel):
+    """One stored on/off result with the thresholds that decided its outcome."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    impact_record_id: UUID
+    submission_id: str
+    source_sha256: str
+    feature_slug: str
+    evaluation_id: UUID | None = None
+    receipt_id: UUID | None = None
+    metric: str
+    sample_size: int
+    off_value: float
+    on_value: float
+    effect: float
+    interval_low: float
+    interval_high: float
+    confidence_level: float
+    blind_on_preferred: int | None = None
+    blind_off_preferred: int | None = None
+    blind_ties: int | None = None
+    blind_result: PopiBlindResult
+    eval_set_commitment: str
+    code_revision: str
+    outcome: PopiImpactOutcome
+    outcome_detail: str
+    label: str
+    mintable: bool
+    thresholds: PopiImpactThresholds
+    settings_version: int
+    supersedes_id: UUID | None = None
+    superseded_by_id: UUID | None = None
+    correction_reason: str | None = None
+    recorded_by: str
+    created_at: datetime
+
+
+class PopiImpactRecordPage(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    items: list[PopiImpactRecordRow]
+    count: int
+    limit: int
+    offset: int
+
+
 class PopiReceiptRow(BaseModel):
     """Verifiable PoPI / PoBI receipt (public proof, opaque private merge hash)."""
 
@@ -681,6 +865,11 @@ class PopiReceiptRow(BaseModel):
     disclosure_channel: PopiDisclosureChannel | None = None
     target_repo: str | None = None
     generator_semver: str | None = None
+    # Agent receipts only; ``None`` on tracks the impact rule does not cover.
+    impact: PopiImpactSummary | None = None
+    impact_record_id: UUID | None = None
+    impact_override: bool = False
+    impact_override_reason: str | None = None
     minted_by: str
     created_at: datetime
 
@@ -708,8 +897,22 @@ class PopiReceiptMintRequest(BaseModel):
         str | None, Field(default=None, min_length=1, max_length=200)
     ] = None
     generator_semver: _Semver | None = None
+    # Agent track only: mint without a qualifying impact record. Public.
+    impact_override_reason: _OperatorReason | None = None
+    impact_override_confirmation: Annotated[
+        str | None, Field(default=None, max_length=128)
+    ] = None
     actor: Annotated[str, Field(min_length=1, max_length=320)] = "admin_api"
     confirmation: Annotated[str, Field(min_length=1, max_length=128)]
+
+    @model_validator(mode="after")
+    def _impact_override_is_agent_only(self) -> PopiReceiptMintRequest:
+        if self.track != "agent" and (
+            self.impact_override_reason is not None
+            or self.impact_override_confirmation is not None
+        ):
+            raise ValueError("impact overrides apply to the agent track only")
+        return self
 
     @model_validator(mode="after")
     def _enforce_security_disclosure(self) -> PopiReceiptMintRequest:
@@ -856,6 +1059,8 @@ class PopiEvaluationRow(BaseModel):
     council_billing_mode: PopiCouncilEvalBillingMode | None = None
     council_metered_votes: int = 0
     council_unmetered_votes: int = 0
+    # Current impact label per measured feature. Empty means none recorded.
+    impact: list[PopiImpactSummary] = Field(default_factory=list)
 
 
 class PopiEvaluationPage(BaseModel):
@@ -1001,6 +1206,8 @@ class PopiStatusResponse(BaseModel):
     active_agent_receipts: int
     active_generator_receipts: int
     active_security_receipts: int = 0
+    agent_receipts_impact_not_measured: int = 0
+    agent_receipts_impact_override: int = 0
     revoked_receipts: int
     capabilities_count: int
     gate_slice_active_submissions: int
@@ -1100,6 +1307,9 @@ class PopiPublicTracksResponse(BaseModel):
     already_shipped_capabilities_url: str = "/api/v1/public/popi/capabilities"
     leaderboard_url: str = "/api/v1/public/popi/leaderboard"
     receipts_url: str = "/api/v1/public/popi/receipts"
+    impact_thresholds: PopiImpactThresholds = Field(
+        default_factory=PopiImpactThresholds
+    )
     evaluations_url_template: str = "/api/v1/public/popi/evaluations/{submission_id}"
     security_policy_url: str = "/api/v1/public/popi/security-policy"
     github_link_url: str = "https://dittobench.ai/reviews"

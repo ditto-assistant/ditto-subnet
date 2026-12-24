@@ -91,10 +91,12 @@ import {
   fetchSn118InfraCosts,
   listPopiCapabilities,
   listPopiEvaluations,
+  listPopiImpact,
   listPopiPendingCandidates,
   listPopiReceipts,
   mintPopiReceipt,
   recordPopiEvaluation,
+  recordPopiImpact,
   retryPopiEvaluation,
   setPopiSettings,
   setSn118InfraCosts,
@@ -120,12 +122,14 @@ import {
   getSn118InfraCostsInputSchema,
   listPopiCapabilitiesInputSchema,
   listPopiEvaluationsInputSchema,
+  listPopiImpactInputSchema,
   listPopiPendingCandidatesInputSchema,
   listPopiReceiptsInputSchema,
   mintPopiReceiptInputSchema,
   popiStatusInputSchema,
   popiTracksInputSchema,
   recordPopiEvaluationInputSchema,
+  recordPopiImpactInputSchema,
   retryPopiEvaluationInputSchema,
   setPopiSettingsInputSchema,
   setSn118InfraCostsInputSchema,
@@ -1059,6 +1063,8 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   update_popi_track_instructions: 'Update track guide. Write.',
   record_popi_evaluation: 'Record PoPI verdict. Write.',
   retry_popi_evaluation: 'Retry PoPI eval. Write.',
+  list_popi_impact: 'PoPI impact records.',
+  record_popi_impact: 'Add PoPI impact record. Write.',
   mint_popi_receipt: 'Mint PoPI receipt. Write.',
   get_mac_compute_status: 'Mac Compute Sub-IM mode, Tier 2 nodes, VM slots, shadow weights.',
   get_mac_compute_settings: 'Mac Compute IM v2 settings, scoring_params & audit history.',
@@ -4181,7 +4187,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'List PoPI / PoBI receipts',
       description:
-        'List PoPI/PoBI/security receipts newest first, filtered by track (agent|generator|mac_runner_security), minerColdkey, and includeRevoked. Returns tier credit, live time-based taper, effective credit, blog_post_url, and opaque private_merge_attestation_sha. Requires backroom:read.',
+        'List PoPI/PoBI/security receipts newest first, filtered by track (agent|generator|mac_runner_security), minerColdkey, and includeRevoked. Returns tier credit, live time-based taper, effective credit, blog_post_url, opaque private_merge_attestation_sha, and on agent receipts the public impact label and any impact override with its reason. Requires backroom:read.',
       inputSchema: listPopiReceiptsInputSchema,
       annotations: toolAnnotations('read'),
     },
@@ -4234,7 +4240,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Set PoPI policy settings',
       description:
-        'Mutate SN118 PoPI policy with CAS (expectedVersion from get_popi_status), partial settings patch (mode off|shadow|hybrid|enforce, taper curve/tau/p/half_life, 4-bucket bps summing to 10000, capacity targets, min_burn_bps, Phase-1 cost-cut toggles, council_loop_enabled, agent_stage1_quorum 1..3, security_target_repos, track_instructions), reason (>=8 chars), and confirmation "APPLY POPI <MODE>". Requires backroom:write.',
+        'Mutate SN118 PoPI policy with CAS (expectedVersion from get_popi_status), partial settings patch (mode off|shadow|hybrid|enforce, taper curve/tau/p/half_life, 4-bucket bps summing to 10000, capacity targets, min_burn_bps, Phase-1 cost-cut toggles, council_loop_enabled, agent_stage1_quorum 1..3, security_target_repos, track_instructions, impact_thresholds), reason (>=8 chars), and confirmation "APPLY POPI <MODE>". impact_thresholds (sample size, confidence level, smallest gain, largest drop a neutral result must rule out, blind comparison minimums) count as proposed until owner_confirmed is true; set it only when the subnet owner approved the exact numbers. Any impact_thresholds patch that omits it resets it to false. Requires backroom:write.',
       inputSchema: setPopiSettingsInputSchema,
       annotations: toolAnnotations('write', true),
     },
@@ -4278,11 +4284,38 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   )
 
   registerTool(
+    'list_popi_impact',
+    {
+      title: 'List PoPI impact records',
+      description:
+        'List append-only on/off results for agent features, newest first, filtered by submissionId and featureSlug. Each row has the metric, sample size, off/on values, interval, blind comparison, eval set commitment, code revision, recorder, outcome (gain|neutral|harm|not_measured) with the thresholds that decided it, mintable, and correction links. Replaced rows are included unless includeSuperseded is false. These numbers are not on public endpoints, which show the label only. Requires backroom:read.',
+      inputSchema: listPopiImpactInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) =>
+      result(
+        compacted(await listPopiImpact(input), { items: { pin: ['impact_record_id'] } }),
+      ),
+  )
+
+  registerTool(
+    'record_popi_impact',
+    {
+      title: 'Record PoPI impact result',
+      description:
+        'Append one on/off result for an agent feature. Give exactly one of evaluation_id or receipt_id, plus feature_slug. off_value, on_value and the interval of on_value - off_value are fractions where higher is better (0.02 = 2 points). Platform decides the outcome from the numbers and the live impact_thresholds. Nothing is overwritten: when the feature already has a record, set supersedes_id to the current one and give correction_reason. The outcome label becomes public; it changes no payout. Requires exact confirmation "RECORD POPI IMPACT <feature_slug>" and backroom:write.',
+      inputSchema: recordPopiImpactInputSchema,
+      annotations: toolAnnotations('write', false),
+    },
+    async (input) => write(() => recordPopiImpact(input, props.session.email)),
+  )
+
+  registerTool(
     'mint_popi_receipt',
     {
       title: 'Mint PoPI / PoBI receipt',
       description:
-        'Mint a verifiable PoPI/PoBI/mac_runner_security receipt (blog_post_url + opaque private_merge_attestation_sha + sanitized council_verdict + optional generator_semver) and auto-upsert the Public Shipped-Capabilities Catalog. Requires exact confirmation "MINT POPI RECEIPT <feature_slug>" and backroom:write.',
+        'Mint a verifiable PoPI/PoBI/mac_runner_security receipt. An agent receipt needs a current impact record for the same submission_id, source_sha256 and feature_slug (record_popi_impact): a gain, or a neutral result with a clear blind preference. Anything else returns 409. To mint anyway, give impact_override_reason (shown publicly) and impact_override_confirmation "OVERRIDE POPI IMPACT <feature_slug>". Generator and security receipts have no impact rule. Takes blog_post_url + opaque private_merge_attestation_sha + sanitized council_verdict + optional generator_semver, and auto-upserts the Public Shipped-Capabilities Catalog. Requires exact confirmation "MINT POPI RECEIPT <feature_slug>" and backroom:write.',
       inputSchema: mintPopiReceiptInputSchema,
       annotations: toolAnnotations('write', true),
     },

@@ -147,6 +147,14 @@ export interface PopiCouncilVote {
   rationale: string;
 }
 
+export type PopiImpactOutcome = "gain" | "neutral" | "harm" | "not_measured";
+
+export interface PopiImpactSummary {
+  outcome: PopiImpactOutcome;
+  label: string;
+  feature_slug: string | null;
+}
+
 export interface PopiReceiptRow {
   receipt_id: string;
   track: PopiTrack;
@@ -170,6 +178,9 @@ export interface PopiReceiptRow {
   disclosure_channel?: PopiDisclosureChannel | null;
   target_repo?: string | null;
   generator_semver?: string | null;
+  impact?: PopiImpactSummary | null;
+  impact_override?: boolean;
+  impact_override_reason?: string | null;
   minted_by: string;
   created_at: string;
 }
@@ -227,6 +238,7 @@ export interface PopiEvaluationRow {
   superseded_at?: string | null;
   superseded_by?: string | null;
   superseded_reason?: string | null;
+  impact?: PopiImpactSummary[];
 }
 
 export interface PopiEvaluationPage {

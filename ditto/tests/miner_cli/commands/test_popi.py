@@ -163,6 +163,36 @@ class _FakePopiClient:
         )
         return _FakePopiClient.capabilities_payload
 
+    def get_popi_receipts(
+        self, *, track: str | None = None, limit: int = 100, offset: int = 0
+    ) -> dict[str, Any]:
+        _FakePopiClient.calls.append(
+            ("receipts", {"track": track, "limit": limit, "offset": offset})
+        )
+        return {
+            "items": [
+                {
+                    "track": "agent",
+                    "feature_slug": "feature-a",
+                    "impact_tier": "T2",
+                    "current_effective_credit": 1.5,
+                    "impact": {
+                        "outcome": "not_measured",
+                        "label": "Impact not measured",
+                    },
+                    "impact_override": True,
+                    "impact_override_reason": "Owner approved early",
+                },
+                {
+                    "track": "generator",
+                    "feature_slug": "pack-b",
+                    "impact_tier": "T1",
+                    "impact": None,
+                },
+            ],
+            "count": 2,
+        }
+
     def get_popi_evaluations(
         self, *, submission_id: str, limit: int = 50, offset: int = 0
     ) -> dict[str, Any]:
@@ -369,3 +399,30 @@ def test_popi_cli_mac_runner_security_capabilities_and_status(
     assert "private_advisory_or_encrypted_submission" in st_out
     assert "ditto-assistant/mac-runner" in st_out
     assert "withheld until a fix merges" in st_out
+
+
+def test_popi_receipts_show_impact_label_and_override(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli_main(["popi", "receipts", "--track", "agent"]) == 0
+    out = capsys.readouterr().out
+    assert _FakePopiClient.calls == [
+        ("receipts", {"track": "agent", "limit": 100, "offset": 0})
+    ]
+    assert "Impact not measured (override)" in out
+    assert "Override for feature-a: Owner approved early" in out
+    generator_line = next(line for line in out.splitlines() if "pack-b" in line)
+    assert "measured" not in generator_line
+
+
+def test_popi_status_shows_impact_for_accepted_agent_work(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    accepted = {**_SAMPLE_EVALUATIONS["items"][0], "council_status": "accepted"}
+    _FakePopiClient.evaluations_payload = {"items": [accepted]}
+    assert cli_main(["popi", "status", "sub-42"]) == 0
+    assert "Impact: Impact not measured" in capsys.readouterr().out
+
+    accepted["impact"] = [{"outcome": "gain", "label": "Measured gain"}]
+    assert cli_main(["popi", "status", "sub-42"]) == 0
+    assert "Impact: Measured gain" in capsys.readouterr().out

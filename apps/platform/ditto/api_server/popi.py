@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Final
@@ -47,6 +47,9 @@ from ditto.api_models.popi import (
     PopiEvaluationRecordRequest,
     PopiEvaluationRetryRequest,
     PopiEvaluationRow,
+    PopiImpactRecordRequest,
+    PopiImpactRecordRow,
+    PopiImpactThresholds,
     PopiImpactTier,
     PopiMinerWeightRow,
     PopiPublicTrackManifest,
@@ -67,11 +70,13 @@ from ditto.api_models.popi import (
     default_track_instructions,
     popi_settings_confirmation,
 )
+from ditto.api_server import popi_impact
 from ditto.db.models import (
     Agent,
     GeneratorSubmission,
     PopiCapability,
     PopiEvaluation,
+    PopiImpactRecord,
     PopiReceipt,
     PopiSettings,
     PopiSettingsAudit,
@@ -488,6 +493,9 @@ def _row_to_settings_values(row: PopiSettings | None) -> PopiSettingsValues:
         agent_stage1_quorum=row.agent_stage1_quorum,
         security_target_repos=repos,
         track_instructions=_parse_track_instructions_json(row.track_instructions),
+        impact_thresholds=PopiImpactThresholds.model_validate(
+            row.impact_thresholds or {}
+        ),
     )
 
 
@@ -558,6 +566,9 @@ async def apply_settings(
     before_values = _row_to_settings_values(row)
     before_dict = before_values.model_dump(mode="json")
     s = payload.settings
+    if "impact_thresholds" not in s.model_fields_set:
+        # A client that predates the impact rule must not reset its thresholds.
+        s = s.model_copy(update={"impact_thresholds": before_values.impact_thresholds})
     if (
         s.mode != "enforce"
         and s.agent_stage1_quorum < 3
@@ -600,6 +611,7 @@ async def apply_settings(
         track: instruction.model_dump(mode="json")
         for track, instruction in s.track_instructions.items()
     }
+    row.impact_thresholds = s.impact_thresholds.model_dump(mode="json")
     row.version = row.version + 1
     row.updated_by = payload.actor
     row.updated_at = ts
@@ -624,7 +636,9 @@ def receipt_to_row(
     *,
     settings: PopiSettingsValues,
     as_of: datetime,
+    impact: Mapping[popi_impact.FeatureKey, PopiImpactRecord],
 ) -> PopiReceiptRow:
+    """Render a receipt with the current impact label from ``impact``."""
     now_utc = as_of.astimezone(UTC) if as_of.tzinfo else as_of.replace(tzinfo=UTC)
     shipped = (
         receipt.shipped_at.astimezone(UTC)
@@ -658,6 +672,14 @@ def receipt_to_row(
         disclosure_channel=receipt.disclosure_channel,  # type: ignore[arg-type]
         target_repo=receipt.target_repo,
         generator_semver=receipt.generator_semver,
+        impact=(
+            popi_impact.receipt_impact_summary(receipt, impact)
+            if receipt.track == "agent"
+            else None
+        ),
+        impact_record_id=receipt.impact_record_id,
+        impact_override=receipt.impact_override_reason is not None,
+        impact_override_reason=receipt.impact_override_reason,
         minted_by=receipt.minted_by,
         created_at=receipt.created_at,
     )
@@ -681,7 +703,10 @@ def validate_security_target_repo(
 
 
 def evaluation_to_row(
-    ev: PopiEvaluation, *, public_view: bool = False
+    ev: PopiEvaluation,
+    *,
+    public_view: bool = False,
+    impact: Collection[PopiImpactRecord] = (),
 ) -> PopiEvaluationRow:
     votes = [PopiCouncilVote.model_validate(v) for v in (ev.council_votes_json or [])]
     redact = (
@@ -734,6 +759,38 @@ def evaluation_to_row(
         council_billing_mode=ev.council_billing_mode,  # type: ignore[arg-type]
         council_metered_votes=int(ev.council_metered_votes or 0),
         council_unmetered_votes=int(ev.council_unmetered_votes or 0),
+        impact=[
+            popi_impact.impact_summary(record, show_slug=not public_view)
+            for record in impact
+            if ev.track == "agent"
+            and record.submission_id == ev.submission_id
+            and record.source_sha256 == ev.source_sha256
+        ],
+    )
+
+
+async def load_current_impact(
+    session: AsyncSession, rows: Sequence[PopiReceipt] | Sequence[PopiEvaluation]
+) -> dict[popi_impact.FeatureKey, PopiImpactRecord]:
+    """Current impact records for a page of receipts or evaluations."""
+    return await popi_impact.load_current_records(
+        session, {row.submission_id for row in rows if row.track == "agent"}
+    )
+
+
+async def record_impact(
+    session: AsyncSession,
+    payload: PopiImpactRecordRequest,
+    *,
+    now: datetime | None = None,
+) -> PopiImpactRecordRow:
+    values, row = await load_settings(session)
+    return await popi_impact.record_impact(
+        session,
+        payload,
+        thresholds=values.impact_thresholds,
+        settings_version=row.version if row is not None else 0,
+        now=now,
     )
 
 
@@ -792,7 +849,11 @@ async def mint_receipt(
     *,
     now: datetime | None = None,
 ) -> PopiReceiptRow:
-    """Mint a PoPI / PoBI receipt and automatically upsert ``popi_capabilities``."""
+    """Mint a PoPI / PoBI receipt and automatically upsert ``popi_capabilities``.
+
+    Agent receipts need a qualifying impact record or an explicit public override.
+    The council's ``human_override`` consensus does not satisfy the impact rule.
+    """
     expected_phrase = f"MINT POPI RECEIPT {payload.feature_slug}"
     if payload.confirmation != expected_phrase:
         raise HTTPException(
@@ -803,6 +864,17 @@ async def mint_receipt(
     target_repo = payload.target_repo
     if payload.track == "mac_runner_security":
         target_repo = validate_security_target_repo(payload.target_repo, values)
+    impact_record: PopiImpactRecord | None = None
+    if payload.track == "agent":
+        impact_record = await popi_impact.require_mintable_impact(
+            session,
+            submission_id=payload.submission_id,
+            source_sha256=payload.source_sha256,
+            feature_slug=payload.feature_slug,
+            override_reason=payload.impact_override_reason,
+            override_confirmation=payload.impact_override_confirmation,
+            thresholds=values.impact_thresholds,
+        )
     ts = now or datetime.now(UTC)
     shipped_at = payload.shipped_at or ts
     receipt = PopiReceipt(
@@ -823,6 +895,10 @@ async def mint_receipt(
         disclosure_channel=payload.disclosure_channel,
         target_repo=target_repo,
         generator_semver=payload.generator_semver,
+        impact_record_id=(
+            impact_record.impact_record_id if impact_record is not None else None
+        ),
+        impact_override_reason=payload.impact_override_reason,
         minted_by=payload.actor,
         created_at=ts,
     )
@@ -856,7 +932,12 @@ async def mint_receipt(
         now=ts,
     )
 
-    return receipt_to_row(receipt, settings=values, as_of=ts)
+    return receipt_to_row(
+        receipt,
+        settings=values,
+        as_of=ts,
+        impact=await load_current_impact(session, [receipt]),
+    )
 
 
 async def revoke_receipt(
@@ -882,7 +963,12 @@ async def revoke_receipt(
     receipt.revocation_reason = payload.reason
     await session.flush()
     values, _ = await load_settings(session)
-    return receipt_to_row(receipt, settings=values, as_of=ts)
+    return receipt_to_row(
+        receipt,
+        settings=values,
+        as_of=ts,
+        impact=await load_current_impact(session, [receipt]),
+    )
 
 
 def _normalize_and_rollup_council_votes(
@@ -1353,12 +1439,24 @@ async def build_status(
         )
     ).all()
 
+    agent_receipts = [r for r in active_receipts if r.track == "agent"]
+    impact = await load_current_impact(session, agent_receipts)
+    not_measured = sum(
+        1
+        for r in agent_receipts
+        if popi_impact.receipt_impact_summary(r, impact).outcome == "not_measured"
+    )
+
     diff_entries, l1 = compute_shadow_diff(computed.weights, live_weights or {})
 
     return PopiStatusResponse(
         settings_view=settings_view(values, row),
         as_of=ts,
-        active_agent_receipts=sum(1 for r in active_receipts if r.track == "agent"),
+        active_agent_receipts=len(agent_receipts),
+        agent_receipts_impact_not_measured=not_measured,
+        agent_receipts_impact_override=sum(
+            1 for r in agent_receipts if r.impact_override_reason is not None
+        ),
         active_generator_receipts=sum(
             1 for r in active_receipts if r.track == "generator"
         ),
@@ -1490,6 +1588,7 @@ async def build_public_tracks(
         burn_fraction=computed.burn_fraction,
         effective_burn_bps=computed.effective_burn_bps,
         tier_credits=dict(values.tier_credits),
+        impact_thresholds=values.impact_thresholds,
         tracks=tracks_list,
         tracks_by_id=tracks_by_id,
     )
@@ -1620,6 +1719,30 @@ def render_track_skill_markdown(
             f"- **T3 ({manifest.tier_credits['T3']:g} credits):** "
             "Breakthrough architectural capability."
         )
+
+    if manifest.track == "agent":
+        t = settings.impact_thresholds
+        body_lines.extend(
+            [
+                "",
+                "## Measured Impact Before a Receipt",
+                "",
+                "A new agent receipt needs an on/off test of the feature. Current "
+                "thresholds:",
+                "",
+                f"- **Gain:** at least {t.min_gain * 100:g} points better, and the "
+                "interval excludes zero.",
+                f"- **No measurable drop:** a drop of more than "
+                f"{t.max_neutral_drop * 100:g} points is ruled out, and at least "
+                f"{t.min_blind_preference * 100:g}% prefer the feature across "
+                f"{t.min_blind_comparisons} or more blind comparisons.",
+                f"- **Enough data:** at least {t.min_sample_size} questions, with "
+                f"{t.min_confidence_level * 100:g}% intervals or stricter. A smaller "
+                "test counts as not measured.",
+            ]
+        )
+        if not t.owner_confirmed:
+            body_lines.extend(["", "These thresholds are proposed and may change."])
 
     if manifest.focus_areas:
         body_lines.extend(["", "## Active Focus Areas", ""])

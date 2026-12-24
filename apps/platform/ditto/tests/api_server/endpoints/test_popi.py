@@ -713,6 +713,10 @@ async def test_popi_end_to_end_lifecycle(
                 },
                 "actor": "peyton@heyditto.ai",
                 "confirmation": "MINT POPI RECEIPT temporal-graph-recall",
+                "impact_override_reason": "Lifecycle test without a measurement",
+                "impact_override_confirmation": (
+                    "OVERRIDE POPI IMPACT temporal-graph-recall"
+                ),
             },
         )
         assert mint.status_code == 201
@@ -1506,6 +1510,8 @@ async def test_popi_generator_semver_receipts_and_capabilities(
             },
             "actor": "peyton@heyditto.ai",
             "confirmation": "MINT POPI RECEIPT agent-no-semver",
+            "impact_override_reason": "Semver test without a measurement",
+            "impact_override_confirmation": "OVERRIDE POPI IMPACT agent-no-semver",
         },
     )
     assert mint_agent.status_code == 201
