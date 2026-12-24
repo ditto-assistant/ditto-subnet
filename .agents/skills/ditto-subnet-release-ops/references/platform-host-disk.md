@@ -90,14 +90,16 @@ then failed to write init files and `current_logfiles.tmp` with ENOSPC.
 
 Run `inspect_platform_postgres.sh` first. The manual
 `Recover Platform PostgreSQL disk capacity` workflow is restricted to main and
-requires `GROW PLATFORM POSTGRES BOOT DISK TO 100GB`. Its infra-apply job validates
-the exact disk name, attachment, and current size (30 or already 100 GB), then
+requires `GROW PLATFORM POSTGRES BOOT DISK TO 200GB`. Its infra-apply job validates
+the exact disk name, attachment, and current size (100 GB, as an older
+snapshot restores, or already 200 GB), then
 grows that disk in place. Its dependent prod job verifies the guest's device,
 filesystem, cloud capacity, and cluster directory before expanding the partition
 and ext4. It restarts the exact PostgreSQL cluster only if readiness remains
 unavailable after restoring disk headroom. No log, database, or WAL file is deleted.
 
-`pg_boot_disk_gb=100` pins this capacity in Terraform. Refresh and review the
+`pg_boot_disk_gb` pins the live capacity in Terraform (200 GB since
+2026-12-24). Refresh and review the
 protected Terraform plan after the live grow; never apply a plan that replaces
 the database VM. This workflow does not migrate the cluster to the attached data
 disk or change persistent IAM.
@@ -145,6 +147,9 @@ converge with `-e postgres_log_gc_dry_run=true` first and read the plan in the
 journal.
 
 ### Measured 2026-12-23: the timer above was never installed
+
+Installed on 2026-12-24 with the disk probe. The first run removed 37 GB, and
+the disk was grown to 200 GB the same day.
 
 The database disk was 82% used (18.7 GB free). PostgreSQL text logs held
 37 GB in 115 files back to 2026-08-31, more than any table, because
