@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.572.0 (2026-12-24)
+
+### Bug Fixes
+
+- **platform**: Count only active-bench work in PoPI deferred liability
+  ([#3956](https://github.com/ditto-assistant/ditto-subnet/pull/3956),
+  [`462cd8c`](https://github.com/ditto-assistant/ditto-subnet/commit/462cd8c39d162e05771d0fc8d5f4ec2e948890b3))
+
+### Features
+
+- **platform**: Add the public SN118 documentation hub at /docs
+  ([#3957](https://github.com/ditto-assistant/ditto-subnet/pull/3957),
+  [`4683c46`](https://github.com/ditto-assistant/ditto-subnet/commit/4683c4618d01b737ef2bbb337b075a0475fb91fb))
+
+
 ## v0.571.1 (2026-12-24)
 
 ### Bug Fixes
