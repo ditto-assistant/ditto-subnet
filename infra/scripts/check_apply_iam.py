@@ -22,7 +22,9 @@ def check(plan):
     if plan.get("deferred_changes"):
         raise ValueError("Incomplete plan requires operator review")
     if any(requires_operator(item) for item in plan["resource_changes"]):
-        raise ValueError("IAM changes require an operator. See infra/docs/ci-bootstrap.md")
+        raise ValueError(
+            "IAM changes require an operator. See infra/docs/ci-bootstrap.md"
+        )
 
 
 if __name__ == "__main__":
