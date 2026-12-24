@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.574.0 (2026-12-24)
+
+### Features
+
+- **datagen**: Stage bench v21, the everyday-use contract
+  ([#3934](https://github.com/ditto-assistant/ditto-subnet/pull/3934),
+  [`e85187e`](https://github.com/ditto-assistant/ditto-subnet/commit/e85187ee0a8f749a54f7e1a3d00ceb06e11706e5))
+
+
 ## v0.573.0 (2026-12-24)
 
 ### Bug Fixes
