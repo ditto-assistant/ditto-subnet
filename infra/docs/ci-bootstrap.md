@@ -42,6 +42,30 @@ owner bootstrap documented in
 containers and the restore identity then use protected `gcp-subnet-recovery`
 plan/apply. The owner bootstrap is not a public workflow root choice.
 
+## Privileged changes in ditto-app-dev
+
+For gcp-platform, gcp-preview and gcp-collector-custody the routine job rejects
+the whole saved plan if it changes a Google IAM binding, service account,
+custom role or federation resource. This includes mixed plans. CI can inspect
+roles, accounts and pools and attach the specific runtime accounts managed in
+the infra repository under terraform/envs/gcp-apply-identity. Add new runtimes
+there before using them. Do not restore project-wide administrator grants.
+
+For privileged changes have another reviewer check the proposed access and
+record approval on the PR. An authorized operator uses their own audited
+identity on a trusted host with the matching Terraform platform and version.
+Verify current main, protected plan run, root and checksum as in the apply job.
+Review the exact private binary locally and run all applicable workflow checks
+including custody and snapshot checks. Stop on stale state or a failed check.
+Apply only that reviewed binary with the operator identity. Verify the resulting
+policies, run a follow-up plan, record the commit, approver, operator, plan run
+and audit event in the change record, and remove the consumed plan and checksum
+as in CI. Never post raw plans or state. For rollback use a fresh reviewed plan.
+
+This split does not remove workload-specific admin privileges such as Secret
+Manager and Storage Admin. Resource policy changes are screened in CI, while
+project IAM, role, service account and pool writes are also restricted in GCP.
+
 ## `infra-apply`
 
 - deployment branches: protected `main` only

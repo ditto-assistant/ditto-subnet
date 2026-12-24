@@ -49,11 +49,11 @@ resource "google_iam_workload_identity_pool" "screener_aws" {
   description               = "The on-demand EC2 screener's instance role; reads only the screener review keys and its registration grant."
 
   lifecycle {
-    # Pool administration comes from the shared grant in screener-fleet-x509.tf,
+    # Pool visibility comes from the shared grant in screener-fleet-x509.tf,
     # which exists while the X.509 or generator-scorer AWS pool is enabled.
     precondition {
       condition     = var.enable_screener_fleet_x509_identity || var.generator_scorer_aws_account_id != ""
-      error_message = "The screener-aws pool needs the shared workloadIdentityPoolAdmin grant (screener_fleet_x509_pool_admin)."
+      error_message = "The screener-aws pool needs the shared workloadIdentityPoolViewer grant (screener_fleet_x509_pool_viewer)."
     }
     precondition {
       condition     = var.enable_screener_fleet
@@ -61,7 +61,7 @@ resource "google_iam_workload_identity_pool" "screener_aws" {
     }
   }
 
-  depends_on = [google_project_iam_member.screener_fleet_x509_pool_admin]
+  depends_on = [google_project_iam_member.screener_fleet_x509_pool_viewer]
 }
 
 resource "google_iam_workload_identity_pool_provider" "screener_aws" {
