@@ -440,20 +440,7 @@ async def test_scorer_frontier_oracle_mode_is_forwarded(features, oracle) -> Non
 _FULL_MEMORY = "generator-frontier-oracle-full-memory-v1"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "features,full_memory",
-    [
-        # A scorer on the retired v1 oracle window forwards no full-memory flag,
-        # so Platform leases it no oracle job.
-        (["generator-round-v1", "generator-frontier-oracle-v1"], False),
-        (["generator-round-v1", "generator-frontier-oracle-v1", _FULL_MEMORY], True),
-        # The flag means nothing without the oracle mode and the round mode.
-        (["generator-round-v1", _FULL_MEMORY], False),
-        (["generator-frontier-oracle-v1", _FULL_MEMORY], False),
-    ],
-)
-async def test_scorer_full_memory_oracle_is_forwarded(features, full_memory) -> None:
+async def _observed_capability(features):  # type: ignore[no-untyped-def]
     def handler(_: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
@@ -473,8 +460,49 @@ async def test_scorer_full_memory_oracle_is_forwarded(features, full_memory) -> 
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         client = DittobenchClient(config, http)  # type: ignore[arg-type]
-        observed = await client.scorer_benchmark_capability(_stack())
+        return await client.scorer_benchmark_capability(_stack())
 
+
+_ORACLE = ["generator-round-v1", "generator-frontier-oracle-v1", _FULL_MEMORY]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "features,version",
+    [
+        # A scorer from before the built-in oracle signs what it always did,
+        # and Platform leases it no oracle job.
+        (_ORACLE, None),
+        ([*_ORACLE, "generator-frontier-oracle-builtin-1"], 1),
+        ([*_ORACLE, "generator-frontier-oracle-builtin-12"], 12),
+        # Two versions, a malformed one, or one without the oracle mode: none.
+        ([*_ORACLE, *(f"generator-frontier-oracle-builtin-{n}" for n in (1, 2))], None),
+        ([*_ORACLE, "generator-frontier-oracle-builtin-01"], None),
+        (["generator-round-v1", "generator-frontier-oracle-builtin-1"], None),
+    ],
+)
+async def test_scorer_builtin_oracle_version_is_forwarded(features, version) -> None:
+    observed = await _observed_capability(features)
+    assert observed.generator_frontier_oracle_builtin == version
+    dumped = observed.model_dump(mode="json")
+    assert ("generator_frontier_oracle_builtin" in dumped) is (version is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "features,full_memory",
+    [
+        # A scorer on the retired v1 oracle window forwards no full-memory flag,
+        # so Platform leases it no oracle job.
+        (["generator-round-v1", "generator-frontier-oracle-v1"], False),
+        (["generator-round-v1", "generator-frontier-oracle-v1", _FULL_MEMORY], True),
+        # The flag means nothing without the oracle mode and the round mode.
+        (["generator-round-v1", _FULL_MEMORY], False),
+        (["generator-frontier-oracle-v1", _FULL_MEMORY], False),
+    ],
+)
+async def test_scorer_full_memory_oracle_is_forwarded(features, full_memory) -> None:
+    observed = await _observed_capability(features)
     assert observed.generator_frontier_oracle_full_memory is full_memory
     dumped = observed.model_dump(mode="json")
     assert ("generator_frontier_oracle_full_memory" in dumped) is full_memory

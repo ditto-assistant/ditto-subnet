@@ -676,10 +676,22 @@ class GeneratorSinglePassMeasured(RoundModel):
     score: float
     """With the oracle's attested cases credited."""
     ceiling: float
-    """If every unanswered case were attested too."""
+    """If every unanswered case were attested too, and every answer that is not
+    believed yet."""
     unsolved: int
     attested: int
     unanswered: int
+    oracle: str | None
+    """The oracle behind ``attested`` and ``failed``: ``builtin-v<n>``. Null
+    before its first run."""
+    failed: int
+    """Unsolved cases the oracle answered wrongly."""
+    oracle_unbelieved: bool
+    """The oracle answered many cases and solved none, so its answers fail
+    nothing until an operator rules on them (``oracle-ruling``)."""
+    retired_oracles: list[str]
+    """Oracles whose stored answers no longer count, and were or will be asked
+    again."""
     oracle_runs: int
     oracle_running: bool
     oracle_retry_at: datetime | None
@@ -710,6 +722,10 @@ class AdminGeneratorSinglePassStatus(RoundModel):
     blockers: list[str]
     """Why no batch can open now. Empty with a queue means the next tick
     opens one."""
+    frontier_oracle: Literal["off", "builtin"]
+    oracle_validators: int
+    """Online validators whose scorer has the oracle Platform counts. At zero
+    an ``oracle`` check waits."""
     cases_per_generator: int
     panel_size: int
     generators_per_batch: int
@@ -966,6 +982,12 @@ def frontier_audit_confirmation(round_index: int, column_id: str, valid: bool) -
     return f"RULE FRONTIER AUDIT {round_index} {column_id} {verdict}"
 
 
+def oracle_ruling_confirmation(batch_index: int, column_id: str, ruling: str) -> str:
+    """The exact confirmation an operator types to rule on a single pass's
+    oracle answers."""
+    return f"RULE ORACLE {batch_index} {column_id} {ruling.upper()}"
+
+
 def frontier_settle_confirmation(round_index: int) -> str:
     """The exact confirmation an operator types to settle a round's frontier."""
     return f"SETTLE GENERATOR FRONTIER {round_index}"
@@ -996,39 +1018,6 @@ class GeneratorFrontierOracleView(RoundModel):
     """Per-case ``{case_id, score, fault}`` exactly as the validator signed."""
 
 
-class GeneratorFrontierEscalationView(RoundModel):
-    """The escalation tier's re-check of the cases the oracle failed
-    (``frontier_escalation_agent_id``)."""
-
-    agent_id: UUID
-    solve_threshold: float
-    """Score the escalation agent needed on a case to attest it."""
-    oracle_failed: int
-    """Candidates the oracle answered and failed (faulted ones excluded)."""
-    selected: list[str]
-    """Round case ids the escalation agent re-checks: a capped sample drawn
-    from the secret round seed."""
-    skipped_columns: dict[str, str] = Field(default_factory=dict)
-    """Columns with oracle failures that were not escalated, with the reason
-    (for example too high a share of oracle failures)."""
-    attempts: int
-    deadline: datetime | None = None
-    """When the escalation is given up if it has not reported (while
-    running)."""
-    outcome: str
-    """``pending``, ``reported``, ``nothing selected``, ``escalation agent
-    sat on the round panel``, ``escalation timed out`` or ``escalation
-    attempts exhausted``."""
-    validator_hotkey: str | None = None
-    run_id: str | None = None
-    recorded_at: datetime | None = None
-    passed: list[str] = Field(default_factory=list)
-    """Selected cases the escalation agent passed: attested, then audited
-    like oracle passes."""
-    results: list[dict] = Field(default_factory=list)
-    """Per-case ``{case_id, score, fault}`` exactly as the validator signed."""
-
-
 class GeneratorFrontierAuditView(RoundModel):
     """One column's sampled operator audit of its oracle-attested cases."""
 
@@ -1055,10 +1044,13 @@ class GeneratorFrontierView(RoundModel):
     round_index: int
     state: FrontierState
     oracle_agent_id: UUID
+    oracle_name: str
+    """``builtin-v<n>``, or ``uploaded agent <id>`` for a lane from before the
+    oracle was built in."""
+    oracle_current: bool
+    """Platform counts this oracle's answers. False holds an open lane and
+    marks a settled one ``retired_oracle``; re-run either."""
     oracle_model: str | None = None
-    """The model the oracle and escalation runs answer on, frozen from the
-    round's ``frontier_oracle_model``; null runs them on the bench contract's
-    harness model."""
     frontier_weight: float
     audit_cases: int
     candidates: list[str]
@@ -1068,9 +1060,6 @@ class GeneratorFrontierView(RoundModel):
     """When the round stops leasing and holds for operator action if the oracle
     never reports (while ``oracle_pending``)."""
     oracle: GeneratorFrontierOracleView | None
-    escalation: GeneratorFrontierEscalationView | None = None
-    """The escalation tier, when the round's policy ran one after the
-    oracle reported; null with escalation off."""
     attested: dict[str, list[str]]
     audits: list[GeneratorFrontierAuditView]
     applied: dict[str, list[str]] | None = None
@@ -1084,8 +1073,8 @@ class GeneratorFrontierView(RoundModel):
     settle_reason: str | None = None
     hold_reason: str | None = None
     """Why auto-settlement is holding this lane for operator action (oracle
-    timeout/exhaustion, unavailable oracle screened image, zero oracle
-    attestations, or a skipped audit stage)."""
+    timeout/exhaustion, a retired oracle, zero oracle attestations overall or on
+    a column with many cases, or a skipped audit stage)."""
 
 
 class GeneratorFrontierAuditListResponse(RoundModel):
@@ -1158,6 +1147,20 @@ class GeneratorFrontierAuditRuling(BaseModel):
     """``RULE FRONTIER AUDIT {round} {column} VALID|INVALID``."""
 
 
+class GeneratorSinglePassOracleRuling(BaseModel):
+    """An operator's ruling on the oracle's answers for one single pass."""
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    ruling: Literal["accept", "rerun"]
+    """``accept`` believes an oracle that solved none of many cases, so its
+    answers may fail the generator. ``rerun`` drops every answer and asks
+    again."""
+    reason: Annotated[str, Field(min_length=8)]
+    actor: Annotated[str, Field(min_length=1, max_length=120)] = "admin_api"
+    confirmation: str
+
+
 class GeneratorFrontierSettleRequest(BaseModel):
     """Settle a round's frontier lane now, applying what has survived."""
 
@@ -1193,6 +1196,7 @@ DEFAULT_FRONTIER_RESELECT_DATASETS = 5
 FrontierAffectedReason = Literal[
     "frontier_held",
     "zero_credit_settled",
+    "retired_oracle",
     "no_frontier_lane",
 ]
 FrontierReselectDisposition = Literal[

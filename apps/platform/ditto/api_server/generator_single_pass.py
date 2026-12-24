@@ -42,8 +42,13 @@ existed. In order:
    score and as attested in the ceiling. Nothing is extrapolated from a sample:
    the generator passes once the score alone reaches the floor, fails once the
    ceiling is below it, and otherwise waits. So neither a cap nor an outage can
-   fail it. No operator audit follows, unlike a round: this score pays nothing,
-   and the council reads the generator next.
+   fail it. Nor can an oracle nobody should trust. Answers count only from the
+   current built-in oracle (``ditto.db.builtin_oracle``): those of any other,
+   an uploaded agent or an earlier version, are set aside, and the case is
+   asked again. And an oracle that solved none of
+   ``SUSPICIOUS_ORACLE_CASES`` or more fails nothing until an operator rules on
+   it (:func:`rule_oracle`). No operator audit follows, unlike a round: this
+   score pays nothing, and the council reads the generator next.
 3. *Close call.* If the floor is within ``single_pass_close_margin`` of the
    first pass's score or ceiling, a second one runs on a fresh seed, in the
    normal queue and batches, and the score is the mean of the two. There is
@@ -106,8 +111,13 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import defer
 
 from ditto.api_server.generator_competition import settings_at
-from ditto.api_server.generator_frontier import apply_frontier, frontier_audit_sample
+from ditto.api_server.generator_frontier import (
+    SUSPICIOUS_ORACLE_CASES,
+    apply_frontier,
+    frontier_audit_sample,
+)
 from ditto.api_server.generator_rounds import select_round_panel
+from ditto.db.builtin_oracle import BUILTIN_ORACLE_AGENT_ID, oracle_name
 from ditto.db.models import (
     GeneratorPrescreen,
     GeneratorPrescreenAttempt,
@@ -554,10 +564,13 @@ class Pass:
     score: float
     """With the attested cases credited; an unanswered case is unsolved."""
     ceiling: float
-    """If every case the oracle has not answered were attested as well."""
+    """If every case the oracle has not answered were attested as well, and
+    every one it failed too while it is ``unbelieved``."""
     attested: list[str]
     failed: list[str]
     unanswered: list[str]
+    unbelieved: bool
+    """The oracle solved none of many cases and no operator has accepted it."""
 
 
 def independent_seats(batch: GeneratorPrescreen, owner_key: str) -> int:
@@ -582,7 +595,8 @@ def measured_pass(
     pack = next(
         c["pack"] for c in (batch.score or {})["columns"] if c["column_id"] == column_id
     )
-    answers = ((batch.oracle or {}).get(column_id) or {}).get("answers") or {}
+    check = current_check(batch, column_id)
+    answers = check.get("answers") or {}
     unsolved = {
         case["case_id"]: case["fingerprint"]
         for case in pack["cases"]
@@ -590,6 +604,13 @@ def measured_pass(
     }
     attested = [case_id for case_id in unsolved if answers.get(case_id) is True]
     unanswered = [case_id for case_id in unsolved if case_id not in answers]
+    failed = [case_id for case_id in unsolved if answers.get(case_id) is False]
+    unbelieved = (
+        not attested
+        and len(failed) >= SUSPICIOUS_ORACLE_CASES
+        and "accepted" not in check
+    )
+    open_cases = [*unanswered, *(failed if unbelieved else ())]
 
     def credited(case_ids: list[str], weight: float) -> float:
         refs = [(case_id, unsolved[case_id]) for case_id in case_ids]
@@ -605,10 +626,11 @@ def measured_pass(
         seats_needed=full_panel_size(settings),
         base_score=base,
         score=credited(attested, frontier_weight),
-        ceiling=credited([*attested, *unanswered], frontier_weight or 1.0),
+        ceiling=credited([*attested, *open_cases], frontier_weight or 1.0),
         attested=attested,
-        failed=[case_id for case_id in unsolved if answers.get(case_id) is False],
+        failed=failed,
         unanswered=unanswered,
+        unbelieved=unbelieved,
     )
 
 
@@ -777,6 +799,46 @@ async def settle_scores(
 # --- oracle -----------------------------------------------------------------
 
 
+def current_check(batch: GeneratorPrescreen, column_id: str) -> dict[str, Any]:
+    """The current oracle's record on one column (what it was ``asked``, its
+    ``answers``, its ``runs``), or nothing. A record by any other oracle does
+    not count; :func:`_fresh_check` sets it aside once this one is asked."""
+    check = (batch.oracle or {}).get(column_id) or {}
+    return dict(check) if check.get("oracle") == str(BUILTIN_ORACLE_AGENT_ID) else {}
+
+
+def _record_oracles(check: Mapping[str, Any]) -> list[str]:
+    return list(dict.fromkeys(oracle_name(r["agent_id"]) for r in check["runs"]))
+
+
+def retired_oracles(batch: GeneratorPrescreen, column_id: str) -> list[str]:
+    """Oracles whose stored answers on one column do not count."""
+    check = (batch.oracle or {}).get(column_id) or {}
+    records = list(check.get("retired") or ())
+    if check.get("runs") and not current_check(batch, column_id):
+        records.append(check)
+    return list(dict.fromkeys(name for rec in records for name in _record_oracles(rec)))
+
+
+def _fresh_check(batch: GeneratorPrescreen, column_id: str) -> dict[str, Any]:
+    """An empty record for the current oracle that keeps the one it replaces,
+    receipts included, under ``retired``."""
+    old = dict((batch.oracle or {}).get(column_id) or {})
+    retired = list(old.pop("retired", None) or ())
+    if old.get("runs"):
+        retired.append(old)
+    return {
+        "oracle": str(BUILTIN_ORACLE_AGENT_ID),
+        **({"retired": retired} if retired else {}),
+    }
+
+
+def _store_check(
+    batch: GeneratorPrescreen, column_id: str, check: dict[str, Any]
+) -> None:
+    batch.oracle = {**(batch.oracle or {}), column_id: check}
+
+
 @dataclass(frozen=True)
 class OracleState:
     """Where one pass's oracle check stands."""
@@ -807,6 +869,8 @@ async def oracle_state(
         )
     )
     running = any(a.status == "leased" and a.ticket_deadline > now for a in attempts)
+    # A retired oracle's runs use up nothing.
+    attempts = [a for a in attempts if a.agent_id == BUILTIN_ORACLE_AGENT_ID]
     ended = max(
         (a.finished_at or a.ticket_deadline for a in attempts),
         default=None,
@@ -821,10 +885,15 @@ async def oracle_state(
     )
     held = None
     if not running:
-        if settings.frontier_oracle_agent_id is None:
-            held = "frontier_oracle_agent_id is not set"
+        if settings.frontier_oracle == "off":
+            held = "frontier_oracle is off"
         elif settings.frontier_weight <= 0:
             held = "frontier_weight is 0"
+        elif measured.unbelieved and not measured.unanswered:
+            held = (
+                f"the oracle solved none of {len(measured.failed)} cases; "
+                "accept that or rerun it"
+            )
         elif allowed <= 0:
             held = "single_pass_oracle_max_cases is used up"
         elif len(attempts) >= settings.single_pass_oracle_max_attempts:
@@ -844,7 +913,6 @@ async def oracle_state(
 class OracleWork:
     batch: GeneratorPrescreen
     column_id: str
-    agent_id: UUID
     cases: list[str]
 
 
@@ -859,7 +927,7 @@ async def oracle_work(
     """The oldest generator's oracle check that can run now, its batch locked,
     so two validators never take the same one. ``runnable`` is whether the
     polling validator can run the batch's packs."""
-    if settings.frontier_oracle_agent_id is None:
+    if settings.frontier_oracle == "off":
         return None
     for check in await open_checks(session, settings, floor=floor, final=False):
         if check.step != "oracle":
@@ -889,7 +957,6 @@ async def oracle_work(
             return OracleWork(
                 batch=measured.batch,
                 column_id=measured.column_id,
-                agent_id=settings.frontier_oracle_agent_id,
                 cases=state.cases,
             )
     return None
@@ -897,12 +964,10 @@ async def oracle_work(
 
 def note_oracle_lease(work: OracleWork) -> None:
     """Pin the cases a run was asked: its report must name exactly these."""
-    oracle = dict(work.batch.oracle or {})
-    oracle[work.column_id] = {
-        **(oracle.get(work.column_id) or {}),
-        "asked": work.cases,
-    }
-    work.batch.oracle = oracle
+    check = current_check(work.batch, work.column_id) or _fresh_check(
+        work.batch, work.column_id
+    )
+    _store_check(work.batch, work.column_id, {**check, "asked": work.cases})
 
 
 class OracleRejected(ValueError):
@@ -919,8 +984,7 @@ def record_oracle_answers(
 ) -> None:
     """Keep a run's answers (caller holds the batch lock and commits). A
     faulted case was not answered, so it is asked again."""
-    oracle = dict(batch.oracle or {})
-    check = dict(oracle.get(column_id) or {})
+    check = current_check(batch, column_id)
     got = [r.case_id for r in results]
     if len(got) != len(set(got)) or set(got) != set(check.get("asked") or ()):
         raise OracleRejected("oracle results must cover exactly the leased cases")
@@ -937,8 +1001,45 @@ def record_oracle_answers(
         *(check.get("runs") or ()),
         {**receipt, "results": [r.model_dump(mode="json") for r in results]},
     ]
-    oracle[column_id] = check
-    batch.oracle = oracle
+    _store_check(batch, column_id, check)
+
+
+async def rule_oracle(
+    session: AsyncSession,
+    batch: GeneratorPrescreen,
+    column_id: str,
+    *,
+    ruling: Literal["accept", "rerun"],
+    actor: str,
+    now: datetime,
+) -> list[str]:
+    """Apply an operator's ruling on the oracle's answers to one column, and
+    return the oracles whose answers it dropped (caller holds the batch lock and
+    commits). ``accept`` lets answers that solved nothing fail the generator.
+    ``rerun`` sets every stored answer aside, so the cases are asked again. The
+    next tick applies either."""
+    if ruling == "accept":
+        check = current_check(batch, column_id)
+        if not check.get("answers"):
+            raise OracleRejected("the current oracle has no answers to accept")
+        check["accepted"] = {"actor": actor, "at": now.isoformat()}
+        _store_check(batch, column_id, check)
+        return []
+    check = (batch.oracle or {}).get(column_id) or {}
+    if not check.get("runs"):
+        raise OracleRejected("no oracle answered this column")
+    if await session.scalar(
+        select(GeneratorPrescreenAttempt.agent_id).where(
+            GeneratorPrescreenAttempt.prescreen_index == batch.prescreen_index,
+            GeneratorPrescreenAttempt.column_id == column_id,
+            GeneratorPrescreenAttempt.status == "leased",
+            GeneratorPrescreenAttempt.ticket_deadline > now,
+        )
+    ):
+        raise OracleRejected("an oracle run is open on this column")
+    dropped = _record_oracles(check)
+    _store_check(batch, column_id, _fresh_check(batch, column_id))
+    return dropped
 
 
 async def oracle_reading(

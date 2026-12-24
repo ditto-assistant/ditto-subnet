@@ -10,13 +10,16 @@ the agent is never charged an attempt.
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from ditto.api_models.generator_round_validator import (
+    BUILTIN_ORACLE_VERSION,
     GeneratorRoundCaseResult,
     GeneratorRoundJobRequest,
     GeneratorRoundJobResponse,
@@ -304,8 +307,11 @@ async def test_dittobench_round_submission_uses_the_round_mode(
 def _oracle_job(**overrides: object) -> GeneratorRoundJobResponse:
     return _job(
         dataset_mode="generator-frontier-oracle-v1",
-        oracle_case_ids=["c0/a", "c1/b"],
-        **overrides,
+        **{
+            "oracle_case_ids": ["c0/a", "c1/b"],
+            "builtin_oracle_version": BUILTIN_ORACLE_VERSION,
+            **overrides,
+        },
     )
 
 
@@ -317,10 +323,11 @@ def test_oracle_cases_bind_to_the_oracle_mode() -> None:
     with pytest.raises(ValueError):
         _oracle_job(case_count=3)  # case_count is the oracle case count
     with pytest.raises(ValueError):
-        _job(
-            dataset_mode="generator-frontier-oracle-v1",
-            oracle_case_ids=["c0/a", "c0/a"],
-        )
+        _oracle_job(oracle_case_ids=["c0/a", "c0/a"])
+    with pytest.raises(ValueError):
+        _oracle_job(builtin_oracle_version=None)  # no uploaded agent is an oracle
+    with pytest.raises(ValueError):
+        _job(builtin_oracle_version=BUILTIN_ORACLE_VERSION)
 
 
 async def test_an_oracle_run_answers_exactly_its_cases() -> None:
@@ -336,12 +343,16 @@ async def test_an_oracle_run_answers_exactly_its_cases() -> None:
         )
     )
     worker, platform = _worker(job, dittobench)
-    worker._scorer_runs_frontier_oracle = True
+    worker._scorer_builtin_oracle = BUILTIN_ORACLE_VERSION
 
     assert await worker._run_generator_round_lane() is True
 
     kwargs = dittobench.run_generator_round.await_args.kwargs
     assert kwargs["oracle_case_ids"] == ["c0/a", "c1/b"]
+    # The oracle is in the scorer: no artifact is ever asked for.
+    assert kwargs["builtin_oracle_version"] == BUILTIN_ORACLE_VERSION
+    assert kwargs["tarball_url"] is kwargs["screened_image_url"] is None
+    platform.get_artifact.assert_not_awaited()
     platform.submit_generator_round_score.assert_awaited_once()
     platform.fail_generator_round_job.assert_not_awaited()
 
@@ -361,7 +372,7 @@ async def test_an_oracle_run_answering_other_cases_is_never_posted() -> None:
         )
     )
     worker, platform = _worker(job, dittobench)
-    worker._scorer_runs_frontier_oracle = True
+    worker._scorer_builtin_oracle = BUILTIN_ORACLE_VERSION
 
     assert await worker._run_generator_round_lane() is True
 
@@ -372,11 +383,15 @@ async def test_an_oracle_run_answering_other_cases_is_never_posted() -> None:
     )
 
 
-async def test_an_oracle_job_without_the_scorer_mode_is_handed_back() -> None:
+@pytest.mark.parametrize("scorer", [None, BUILTIN_ORACLE_VERSION + 1])
+async def test_an_oracle_job_the_scorer_has_no_oracle_for_is_handed_back(
+    scorer: int | None,
+) -> None:
     job = _oracle_job()
     dittobench = MagicMock()
     dittobench.run_generator_round = AsyncMock()
     worker, platform = _worker(job, dittobench)
+    worker._scorer_builtin_oracle = scorer
 
     assert await worker._run_generator_round_lane() is True
 
@@ -386,40 +401,60 @@ async def test_an_oracle_job_without_the_scorer_mode_is_handed_back() -> None:
     )
 
 
-async def test_dittobench_oracle_submission_uses_the_oracle_mode(
+async def test_dittobench_oracle_submission_names_the_oracle_and_no_artifact(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    client = DittobenchClient.__new__(DittobenchClient)
-    client._config = MagicMock(dittobench_mock=False)  # type: ignore[attr-defined]
-    submitted: dict[str, object] = {}
+    sent: dict[str, object] = {}
 
-    async def _submit(**kwargs: object) -> str:
-        submitted.update(kwargs)
-        return "run-o"
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.update(json.loads(request.content))
+        return httpx.Response(202, json={"run_id": "run-o"})
 
     async def _poll_run(*_args: object, **_kwargs: object) -> dict[str, object]:
         return {"run_id": "run-o", "per_case": [{"case_id": "c0/a", "score": 1.0}]}
 
-    monkeypatch.setattr(client, "_submit", _submit)
-    monkeypatch.setattr(client, "_poll_run", _poll_run)
-    await client.run_generator_round(
-        tarball_url=None,
-        tarball_sha256="ab" * 32,
-        dataset_bytes=_DATASET,
-        dataset_sha256=hashlib.sha256(_DATASET).hexdigest(),
-        seed=5,
-        screened_image_url="https://i",
-        screened_image_sha256="12" * 32,
-        screened_image_size_bytes=1,
-        screened_image_id="sha256:" + "34" * 32,
-        screened_image_ref="r",
-        inference_session_id=None,
-        inference_grant_id=None,
-        inference_agent_id=None,
-        inference_slot_id=None,
-        inference_ticket_deadline=None,
-        ticket_deadline=datetime.now(UTC) + timedelta(minutes=30),
-        oracle_case_ids=["c0/a"],
-    )
-    assert submitted["private_dataset_mode"] == "generator-frontier-oracle-v1"
-    assert submitted["oracle_case_ids"] == ["c0/a"]
+    async def run(**overrides: object) -> None:
+        artifact = dict.fromkeys(
+            (
+                "tarball_url",
+                "tarball_sha256",
+                "screened_image_url",
+                "screened_image_sha256",
+                "screened_image_size_bytes",
+                "screened_image_id",
+                "screened_image_ref",
+            )
+        )
+        await client.run_generator_round(
+            **{
+                **artifact,
+                "dataset_bytes": _DATASET,
+                "dataset_sha256": hashlib.sha256(_DATASET).hexdigest(),
+                "seed": 5,
+                "inference_session_id": "s",
+                "inference_grant_id": uuid4(),
+                "inference_agent_id": uuid4(),
+                "inference_slot_id": "slot-0",
+                "inference_ticket_deadline": datetime.now(UTC) + timedelta(minutes=30),
+                "ticket_deadline": datetime.now(UTC) + timedelta(minutes=30),
+                "oracle_case_ids": ["c0/a"],
+                "builtin_oracle_version": BUILTIN_ORACLE_VERSION,
+                **overrides,
+            }  # type: ignore[arg-type]
+        )
+
+    config = _config()
+    config.dittobench_mock = False
+    config.dittobench_api_url = "http://dittobench.test"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DittobenchClient(config, http)
+        monkeypatch.setattr(client, "_poll_run", _poll_run)
+        await run()
+        assert sent["private_dataset_mode"] == "generator-frontier-oracle-v1"
+        assert sent["oracle_case_ids"] == ["c0/a"]
+        assert sent["builtin_oracle_version"] == BUILTIN_ORACLE_VERSION
+        assert not {k for k in sent if k.startswith(("screened_image", "tarball"))}
+        with pytest.raises(DittobenchError):
+            await run(builtin_oracle_version=None)
+        with pytest.raises(DittobenchError):
+            await run(screened_image_url="https://i")

@@ -281,6 +281,7 @@ from ditto.api_server.validator_slot_settings import (
     validator_issuance_paused,
 )
 from ditto.chain import ChainError
+from ditto.db.builtin_oracle import BUILTIN_ORACLE_AGENT_ID
 from ditto.db.models import (
     Agent,
     AthReview,
@@ -1641,6 +1642,14 @@ async def _backfill_structural_fingerprint(
 _SCOREABLE_STATUSES = SCOREABLE_AGENT_STATUSES
 
 
+def _runs_on_validators(agent: Agent | None) -> bool:
+    """A live lease on ``agent`` is real work a validator may report on: a
+    submission in a scoreable state, or the built-in frontier oracle."""
+    return agent is not None and (
+        agent.status in _SCOREABLE_STATUSES or agent.agent_id == BUILTIN_ORACLE_AGENT_ID
+    )
+
+
 async def _refresh_qualification_if_due(
     session: AsyncSession,
     *,
@@ -2950,9 +2959,7 @@ async def _validated_heartbeat_work(
         valid_identities = {
             identity
             for identity, ticket in tickets_by_slot.items()
-            if ticket is not None
-            and (agent := agents_by_id.get(identity[1])) is not None
-            and agent.status in _SCOREABLE_STATUSES
+            if ticket is not None and _runs_on_validators(agents_by_id.get(identity[1]))
         }
         stampable = await list_live_slot_tickets(
             session,
@@ -2971,11 +2978,7 @@ async def _validated_heartbeat_work(
             # the stored capacity: its progress vanished from the fleet view and
             # the revoker then read the absence as proof the slot was idle.
             slot_ticket = tickets_by_slot.get((slot.slot_id, slot.agent_id))
-            if (
-                slot_ticket is not None
-                and agent is not None
-                and agent.status in _SCOREABLE_STATUSES
-            ):
+            if slot_ticket is not None and _runs_on_validators(agent):
                 previous_slot = previous_slots.get(slot.slot_id)
                 if previous_slot is not None:
                     try:
@@ -3040,7 +3043,7 @@ async def _validated_heartbeat_work(
             deadline=request_body.benchmark_progress.ticket_deadline,
             bench_version=None,
         )
-        if ticket is None or agent is None or agent.status not in _SCOREABLE_STATUSES:
+        if ticket is None or not _runs_on_validators(agent):
             # Ticket-bound progress is optional decoration. A benchmark can
             # outlive or lose its lease, but that must not discard an
             # otherwise valid signed liveness/health report. Persist the

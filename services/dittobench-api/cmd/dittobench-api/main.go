@@ -841,6 +841,11 @@ type submitRequest struct {
 	// generator-frontier-oracle-v1 run answers; required in that mode and
 	// refused in every other.
 	OracleCaseIDs []string `json:"oracle_case_ids,omitempty"`
+	// BuiltinOracleVersion is the version of the scorer's built-in frontier
+	// oracle the caller expects (frontieroracle.Version). Required in the
+	// generator-frontier-oracle-v1 mode, which takes no harness source, and
+	// refused in every other.
+	BuiltinOracleVersion int `json:"builtin_oracle_version,omitempty"`
 	// Bench >= 16 (dueling) generator slice, dueling-slice-v1. A canonical run
 	// at a dueling version must carry all four; any other request must carry
 	// none (validateDuelingSliceRequest). The bytes are base64 on this trusted
@@ -968,6 +973,10 @@ func (r *benchmarkRuntimeSettings) delayConfig() delayFingerprintConfig {
 		minMS: r.RelayDelayFingerprintMinMS,
 		maxMS: r.RelayDelayFingerprintMaxMS,
 	}
+}
+
+func (req submitRequest) hasHarnessSource() bool {
+	return req.HarnessURL != "" || req.GitURL != "" || req.TarballURL != "" || req.ScreenedImageURL != ""
 }
 
 func inferenceTicketIdentity(req submitRequest) brokerTicketIdentity {
@@ -1362,6 +1371,12 @@ func (s *server) handleScoreRequest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "run_size is required (small|medium|full) for canonical scoring")
 		return
 	}
+	if req.PrivateDatasetMode == generatorFrontierOracleMode {
+		// The oracle is built into this scorer: there is no harness source
+		// (validateGeneratorRoundRequest refused one).
+		s.submitRunSize(w, r, req)
+		return
+	}
 	// Exactly one harness source; SSRF-guard any caller-supplied URL (same rules
 	// as /v1/submit).
 	sources := 0
@@ -1484,7 +1499,7 @@ func (s *server) submitRunSize(w http.ResponseWriter, r *http.Request, req submi
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if req.GitURL == "" && req.HarnessURL == "" && req.TarballURL == "" && req.ScreenedImageURL == "" {
+	if !req.hasHarnessSource() && req.PrivateDatasetMode != generatorFrontierOracleMode {
 		writeError(w, http.StatusBadRequest, "run_size requires git_url / tarball_url (build in Docker) or harness_url (point at an already-running harness, for local dev)")
 		return
 	}

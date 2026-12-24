@@ -8,15 +8,17 @@ case a second witness (``research/dittobench-datagen/docs/
 generator-competition.md``, "Frontier cases"):
 
 1. **Score.** A round scores exactly as before. If frontier scoring is on
-   (``frontier_weight > 0`` and ``frontier_oracle_agent_id`` set) and a miner
-   column has unsolved cases, :func:`begin_frontier` records them as the
-   round's frontier candidates (``generator_rounds.frontier``).
-2. **Oracle.** A validator whose scorer runs ``generator-frontier-oracle-v1``
-   leases one oracle run of the configured reference agent on the candidates
-   (``endpoints/validator_generator_round.py``). Each case is answered from
-   only its bounded ``challenge.OracleContext`` and graded like a panel case.
-   A case the oracle passes (score >= ``solve_threshold``, not faulted) is
-   attested.
+   (``frontier_weight > 0`` and ``frontier_oracle`` on) and a miner column has
+   unsolved cases, :func:`begin_frontier` records them as the round's frontier
+   candidates (``generator_rounds.frontier``).
+2. **Oracle.** The oracle is built into the scorer and is nobody's upload
+   (``ditto.db.builtin_oracle``). A validator whose scorer has the version
+   Platform counts leases one run of it on the candidates
+   (``endpoints/validator_generator_round.py``). It reads the column's whole
+   memory and is graded like a panel agent. A case it passes (score >=
+   ``solve_threshold``, not faulted) is attested. A lane opened for any other
+   oracle, an uploaded agent or an earlier version, is held: its answers
+   never settle, and an operator re-runs it.
 3. **Audit.** For each column with attested cases, Platform draws
    :func:`frontier_audit_sample` (``challenge.FrontierAuditSample``) from the
    secret round seed, so a generator cannot tell which cases are read and
@@ -27,28 +29,9 @@ generator-competition.md``, "Frontier cases"):
    verdicts: attested unsolved cases become ``frontier``, and the column
    score, verdict rows, and the generator's ``round_score`` are rewritten.
    The pre-frontier column scores stay on the round. Rounds whose oracle
-   times out or exhausts its attempts, whose oracle credits zero cases across
-   every column, or whose audit stage was skipped are held for operator action
-   (:func:`frontier_hold_reason`) instead of auto-settling to zero.
-
-**Escalation** (``frontier_escalation_agent_id``, off by default). A case the
-panel and the oracle both fail stays unsolved, so a hard but valid case
-scores like a broken one. With escalation on, the oracle's report does not
-open the audits yet: :func:`select_escalation` takes a capped sample of the
-oracle-failed candidates (at most ``frontier_escalation_max_cases_per_column``
-per column and ``frontier_escalation_max_cases`` per round, lowest
-``sha256(domain ‖ round_seed ‖ column ‖ case)`` first, so the secret round
-seed decides and a generator cannot), skipping every column whose oracle
-failures exceed ``frontier_escalation_max_failed_fraction`` of its cases (a
-column that mostly beats the oracle looks broken, not hard). The lane stays
-``oracle_pending`` in its ``escalation`` phase while one lease runs the
-stronger escalation agent on exactly those cases, on the same bounded
-contexts and dataset mode. A case it passes at
-``frontier_escalation_solve_threshold`` (default 1.0, a full answer) joins the
-round's attestations, and the audits open over every attested case, so an
-escalated case is audited and credited exactly like an oracle pass. An
-escalation that never reports (timeout or attempt cap) only adds nothing:
-the oracle's own attestations still go to audit.
+   times out or exhausts its attempts, solved none of a column's many cases or
+   credited none across every column, or whose audit stage was skipped are held
+   for operator action (:func:`frontier_hold_reason`) instead of auto-settling.
 
 Until a round settles it pays its unattested score, so frontier credit never
 reaches the ledger before its audit. :func:`apply_frontier` and
@@ -74,13 +57,12 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
-from ditto.api_models.benchmark_contract import benchmark_contract
 from ditto.api_models.generator import (
-    FRONTIER_ORACLE_MIN_BENCH_VERSION,
+    FRONTIER_ORACLE_MODEL,
     GeneratorCompetitionSettings,
 )
 from ditto.api_models.generator_round_validator import (
-    LEGACY_ROUND_BENCH_VERSION,
+    BUILTIN_ORACLE_VERSION,
     GeneratorRoundCaseResult,
 )
 from ditto.api_models.generator_rounds import (
@@ -91,15 +73,14 @@ from ditto.api_models.generator_rounds import (
     GeneratorFrontierAffectedReport,
     GeneratorFrontierAuditView,
     GeneratorFrontierCaseView,
-    GeneratorFrontierEscalationView,
     GeneratorFrontierMemoryPair,
     GeneratorFrontierOracleView,
     GeneratorFrontierView,
 )
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
 from ditto.api_models.validator_capabilities import ValidatorCapabilities
+from ditto.db.builtin_oracle import BUILTIN_ORACLE_AGENT_ID, oracle_name
 from ditto.db.models import (
-    Agent,
     GeneratorOperatorAction,
     GeneratorRound,
     GeneratorRoundAttempt,
@@ -114,16 +95,23 @@ from ditto.db.queries.canonical_outage_voids import GrantOutage, grant_outage
 logger = logging.getLogger(__name__)
 
 FRONTIER_AUDIT_DOMAIN = b"dittobench-frontier-audit/v1"
-FRONTIER_ESCALATION_DOMAIN = b"dittobench-frontier-escalation/v1"
 FRONTIER_DOCUMENT_VERSION = 1
 # Oracle leases a round issues before holding the frontier lane for operator
-# action (or, in the escalation phase, falling back to auditing the oracle's
-# own attestations), so a broken oracle cannot retry indefinitely. A lease
-# still running is always allowed to finish (its ticket TTL bounds it), so the
-# last attempt can still deliver.
+# action, so a broken oracle cannot retry indefinitely. A lease still running is
+# always allowed to finish (its ticket TTL bounds it), so the last attempt can
+# still deliver.
 MAX_ORACLE_ATTEMPTS = 4
-ORACLE_SCREENED_IMAGE_UNAVAILABLE = "oracle screened image unavailable"
-# Share of an oracle (or escalation) run's chat calls that may fail upstream
+ORACLE_RETIRED = (
+    "answers would come from a retired oracle; re-run with the built-in one"
+)
+# An oracle that answered at least this many of a column's cases and solved none
+# is not believed until an operator looks. Panel-unsolved cases are often broken,
+# so a low count proves little: with fewer than 8 answered, 68 of 256 columns in
+# rounds 26162-26314 had no solve. With 8 or more, 3 of 228 did, and the one
+# oracle that was wrong (it answered questions badly on model calls that all
+# succeeded, so no outage check saw it) solved none in 5 of its 12 runs.
+SUSPICIOUS_ORACLE_CASES = 8
+# Share of an oracle run's chat calls that may fail upstream
 # before its answers are refused as an infrastructure failure. A harness whose
 # model calls are refused (context overflow, provider 400, timeout) still
 # answers /run, so every case it could not reason about grades as an honest
@@ -142,11 +130,6 @@ MIN_ORACLE_FAILED_CALLS = 5
 STATE_ORACLE_PENDING = "oracle_pending"
 STATE_AUDIT_PENDING = "audit_pending"
 STATE_SETTLED = "settled"
-
-# Phases of an ``oracle_pending`` lane: the oracle's run, then (with
-# escalation on and oracle-failed cases selected) the escalation agent's run.
-PHASE_ORACLE = "oracle"
-PHASE_ESCALATION = "escalation"
 
 AUDIT_PENDING = "pending"
 AUDIT_PASSED = "passed"
@@ -207,65 +190,6 @@ def frontier_audit_sample(
             + case_id.encode()
         ).hexdigest()
     return [case_id for case_id, _ in sorted(keyed.items(), key=lambda kv: kv[1])][:n]
-
-
-def _escalation_key(round_seed: str, case_id: str) -> str:
-    column_id, _, local = case_id.partition("/")
-    return hashlib.sha256(
-        FRONTIER_ESCALATION_DOMAIN
-        + b"\x00"
-        + round_seed.encode()
-        + b"\x00"
-        + column_id.encode()
-        + b"\x00"
-        + local.encode()
-    ).hexdigest()
-
-
-def select_escalation(
-    *,
-    round_seed: str,
-    failed: Sequence[str],
-    column_sizes: dict[str, int],
-    max_cases: int,
-    max_cases_per_column: int,
-    max_failed_fraction: float,
-) -> tuple[list[str], dict[str, str]]:
-    """The oracle-failed round case ids the escalation agent re-checks, and
-    the columns skipped with their reason.
-
-    ``failed`` are round case ids (``column/case``) the oracle answered and
-    failed (never faulted ones); ``column_sizes`` is each column's scored,
-    non-duplicate case count. A column whose failures exceed
-    ``max_failed_fraction`` of its cases is skipped whole, so a pack flooded
-    with unsolvable cases buys no escalation. From each remaining column the
-    ``max_cases_per_column`` cases with the lowest
-    ``sha256(domain ‖ 0 ‖ round_seed ‖ 0 ‖ column ‖ 0 ‖ case)`` are taken, then
-    the ``max_cases`` lowest of those across the round. The round seed is
-    secret until reveal, so a generator cannot steer which cases are picked,
-    and the result is returned in key order (deterministic)."""
-    by_column: dict[str, list[str]] = {}
-    for case_id in dict.fromkeys(failed):
-        by_column.setdefault(case_id.split("/", 1)[0], []).append(case_id)
-    skipped: dict[str, str] = {}
-    pool: list[tuple[str, str]] = []
-    for column_id in sorted(by_column):
-        case_ids = by_column[column_id]
-        size = column_sizes.get(column_id, 0)
-        if size <= 0:
-            skipped[column_id] = "column has no scored cases"
-            continue
-        share = len(case_ids) / size
-        if share > max_failed_fraction:
-            skipped[column_id] = (
-                f"oracle failed {len(case_ids)}/{size} cases "
-                f"({share:.0%} > {max_failed_fraction:.0%})"
-            )
-            continue
-        keyed = sorted((_escalation_key(round_seed, c), c) for c in case_ids)
-        pool.extend(keyed[: max(0, max_cases_per_column)])
-    pool.sort()
-    return [case_id for _, case_id in pool[: max(0, max_cases)]], skipped
 
 
 def apply_frontier(
@@ -375,13 +299,12 @@ def begin_frontier(
     row.frontier = {
         "version": FRONTIER_DOCUMENT_VERSION,
         "state": STATE_ORACLE_PENDING,
-        "oracle_agent_id": str(settings.frontier_oracle_agent_id),
+        "oracle_agent_id": str(BUILTIN_ORACLE_AGENT_ID),
         "frontier_weight": settings.frontier_weight,
         "audit_cases": settings.frontier_audit_cases,
         "audit_grace_hours": settings.frontier_audit_grace_hours,
         "oracle_timeout_hours": settings.frontier_oracle_timeout_hours,
-        # None runs the oracle on the bench contract's harness model.
-        "oracle_model": settings.frontier_oracle_model,
+        "oracle_model": FRONTIER_ORACLE_MODEL,
         "solve_threshold": settings.solve_threshold,
         "candidates": candidates,
         "created_at": _iso(now),
@@ -389,158 +312,25 @@ def begin_frontier(
         "oracle": None,
         "attested": {},
         "audits": {},
-        "phase": PHASE_ORACLE,
-        # Frozen like the rest of the policy; None runs no escalation.
-        "escalation_policy": (
-            {
-                "agent_id": str(settings.frontier_escalation_agent_id),
-                "solve_threshold": settings.frontier_escalation_solve_threshold,
-                "max_cases": settings.frontier_escalation_max_cases,
-                "max_cases_per_column": (
-                    settings.frontier_escalation_max_cases_per_column
-                ),
-                "max_failed_fraction": settings.frontier_escalation_max_failed_fraction,
-            }
-            if settings.frontier_escalation_enabled
-            else None
-        ),
-        "escalation": None,
     }
     return True
 
 
-def in_escalation(frontier: dict[str, Any] | None) -> bool:
-    """The lane is waiting on its escalation run, not the oracle's."""
-    frontier = frontier or {}
-    return (
-        frontier.get("state") == STATE_ORACLE_PENDING
-        and frontier.get("phase") == PHASE_ESCALATION
-        and bool(frontier.get("escalation"))
-    )
-
-
-def oracle_run_agent(frontier: dict[str, Any]) -> str:
-    """The agent the lane's open run leases: the oracle, or in the
-    escalation phase the escalation agent."""
-    if in_escalation(frontier):
-        return str(frontier["escalation"]["agent_id"])
-    return str(frontier["oracle_agent_id"])
+def oracle_is_current(frontier: dict[str, Any] | None) -> bool:
+    """The lane's oracle is the one Platform counts answers of."""
+    return (frontier or {}).get("oracle_agent_id") == str(BUILTIN_ORACLE_AGENT_ID)
 
 
 def oracle_run_cases(frontier: dict[str, Any]) -> list[str]:
-    """The round case ids the lane's open run answers: every candidate, or in
-    the escalation phase only the selected oracle-failed cases."""
-    if in_escalation(frontier):
-        return list(frontier["escalation"]["selected"])
+    """The round case ids the lane's oracle run answers: every candidate."""
     return list(frontier.get("candidates") or ())
 
 
-def oracle_run_model(
-    frontier: dict[str, Any] | None, *, bench_version: int
-) -> str | None:
-    """The model the lane's open run (oracle or escalation) answers on: the
-    round's frozen ``frontier_oracle_model``, or None for the bench
-    contract's harness model. A lane that predates the field, or a round below
-    bench v9 (where the scorer pins no oracle route), keeps the contract
-    model."""
-    model = (frontier or {}).get("oracle_model")
-    if not model or bench_version < FRONTIER_ORACLE_MIN_BENCH_VERSION:
-        return None
-    return str(model)
-
-
-def has_complete_screened_image(agent: Agent) -> bool:
-    """Whether ``agent`` has every verified screened-image column populated."""
-    return (
-        agent.screened_image_sha256 is not None
-        and agent.screened_image_size_bytes is not None
-        and agent.screened_image_id is not None
-        and agent.screened_image_ref is not None
-        and agent.screened_image_upload_id is not None
-        and agent.screened_image_verified_at is not None
-    )
-
-
-def oracle_screened_image_refusal(
-    agent: Agent | None,
-    *,
-    bench_version: int,
-    agent_id: UUID | None = None,
-    label: str = "oracle agent",
-) -> str | None:
-    """Why ``agent`` cannot run an oracle or escalation job under
-    ``bench_version``'s screened-image contract, or None when eligible."""
-    contract = benchmark_contract(bench_version)
-    if not contract.requires_screened_image:
-        return None
-    ident = agent.agent_id if agent is not None else agent_id
-    if agent is None:
-        return f"{label} {ident} not found"
-    if not has_complete_screened_image(agent):
-        return (
-            f"{label} {agent.agent_id} lacks a complete verified screened "
-            f"image required by bench v{bench_version}"
-        )
-    if agent.screening_policy_version < contract.minimum_screening_policy_version:
-        return (
-            f"{label} {agent.agent_id} screening policy "
-            f"v{agent.screening_policy_version} is below bench v{bench_version} "
-            f"minimum v{contract.minimum_screening_policy_version}"
-        )
-    return None
-
-
-async def oracle_agent_image_refusal(
-    session: AsyncSession, row: GeneratorRound
-) -> str | None:
-    """Why ``row``'s currently targeted oracle or escalation agent cannot
-    satisfy the round's screened-image contract, or None."""
-    frontier = row.frontier or {}
-    if frontier.get("state") != STATE_ORACLE_PENDING:
-        return None
-    bench_version = (
-        LEGACY_ROUND_BENCH_VERSION
-        if row.bench_version is None
-        else int(row.bench_version)
-    )
-    if not benchmark_contract(bench_version).requires_screened_image:
-        return None
-    raw_agent_id = oracle_run_agent(frontier)
-    try:
-        agent_id = UUID(raw_agent_id)
-    except ValueError:
-        return f"oracle agent id {raw_agent_id!r} is invalid"
-    agent = await session.get(Agent, agent_id)
-    label = "escalation agent" if in_escalation(frontier) else "oracle agent"
-    return oracle_screened_image_refusal(
-        agent, bench_version=bench_version, agent_id=agent_id, label=label
-    )
-
-
-def oracle_model_capable(heartbeat: ValidatorHeartbeat | None, model: str) -> bool:
-    """The validator's scorer lets an oracle run answer on ``model``
-    (its ``generator-frontier-oracle-model:<model>`` feature)."""
-    if heartbeat is None:
-        return False
-    try:
-        capabilities = ValidatorCapabilities.model_validate(heartbeat.capabilities)
-    except ValidationError:
-        return False
-    scorer = capabilities.scorer_benchmarks
-    return bool(
-        scorer is not None
-        and scorer.generator_frontier_oracle_models is not None
-        and model in scorer.generator_frontier_oracle_models
-    )
-
-
 def oracle_capable(heartbeat: ValidatorHeartbeat | None) -> bool:
-    """The validator's scorer runs the frontier oracle mode on oracle contract
-    v2: the oracle seeds the column's whole memory, exactly what the panel
-    saw. A scorer still on the retired v1 window (a per-case context a
-    generator could reimplement and steer, round 26244) is never leased an
-    oracle or escalation job. The round column capacity check (version,
-    freshness, inference) is applied separately."""
+    """The validator's scorer has the version of the built-in oracle Platform
+    counts answers of. Any other scorer is never leased an oracle job. The round
+    column capacity check (version, freshness, inference) is applied
+    separately."""
     if heartbeat is None:
         return False
     try:
@@ -552,8 +342,7 @@ def oracle_capable(heartbeat: ValidatorHeartbeat | None) -> bool:
         scorer is not None
         and scorer.status == "fresh_verified"
         and scorer.generator_rounds
-        and scorer.generator_frontier_oracle
-        and scorer.generator_frontier_oracle_full_memory
+        and scorer.generator_frontier_oracle_builtin == BUILTIN_ORACLE_VERSION
     )
 
 
@@ -652,9 +441,7 @@ async def oracle_round(
     Candidates are read unlocked and only the chosen round is locked: a
     result submission locks its ticket and then its round, so locking every
     pending round here (before the lease locks tickets) could deadlock with
-    it. A round whose oracle timed out, exhausted its attempts, or lacks a
-    contract-compliant screened image is left held for operator action rather
-    than leased again."""
+    it. A held round is left for an operator rather than leased again."""
     candidates = list(
         await session.scalars(
             select(GeneratorRound)
@@ -681,18 +468,9 @@ async def oracle_round(
         )
         if row is None or await live_oracle_lease(session, row, now=now) is not None:
             continue
-        image_refusal = await oracle_agent_image_refusal(session, row)
-        if image_refusal is not None:
-            logger.warning(
-                "skipping frontier oracle lease for round=%s: %s",
-                row.round_index,
-                image_refusal,
-            )
-            continue
         if (
             frontier_hold_reason(row, now=now) is not None
             or settle_reason(row, now=now) is not None
-            or escalation_expired(row, now=now) is not None
         ):
             continue
         await close_stale_oracle_attempts(session, row, now=now)
@@ -715,24 +493,19 @@ def oracle_column_cases(row: GeneratorRound) -> int:
 
 def is_oracle_run(row: GeneratorRound, agent_id: UUID) -> bool:
     """A result or dataset read on ``row`` from ``agent_id`` is the frontier
-    oracle's (or, in the escalation phase, the escalation agent's): the round
-    is scored and waiting on that run."""
+    oracle's: the round is scored and waiting on the current oracle."""
     frontier = row.frontier or {}
     return (
         row.status == "scored"
         and frontier.get("state") == STATE_ORACLE_PENDING
-        and oracle_run_agent(frontier) == str(agent_id)
+        and oracle_is_current(frontier)
+        and agent_id == BUILTIN_ORACLE_AGENT_ID
     )
 
 
 def note_oracle_lease(row: GeneratorRound) -> None:
     frontier = dict(row.frontier or {})
-    if in_escalation(frontier):
-        escalation = dict(frontier["escalation"])
-        escalation["attempts"] = int(escalation.get("attempts") or 0) + 1
-        frontier["escalation"] = escalation
-    else:
-        frontier["oracle_attempts"] = int(frontier.get("oracle_attempts") or 0) + 1
+    frontier["oracle_attempts"] = int(frontier.get("oracle_attempts") or 0) + 1
     row.frontier = frontier
 
 
@@ -744,8 +517,6 @@ def validate_oracle_results(
     if len(got) != len(set(got)) or set(got) != set(expected):
         raise FrontierRejected(
             "oracle results must cover exactly the round's frontier candidates"
-            if not in_escalation(row.frontier)
-            else "escalation results must cover exactly the selected cases"
         )
     if all(r.fault for r in results):
         # Like a panel run that faulted every case, this is an infrastructure
@@ -768,8 +539,8 @@ def oracle_inference_refusal(outage: GrantOutage | None) -> str | None:
     (``OUTAGE_FAILURE_CODES``: 402, 429, 503) that the miner-score gates use.
     Those gates decide whether a *miner's* score was ours to void, and a
     miner harness's context overflow is its own fault. The oracle is the
-    subnet's own reference harness, and the generator it judges is someone
-    else. A refused call of any kind leaves that generator's case unjudged.
+    subnet's own, and the generator it judges is someone else's. A refused call
+    of any kind leaves that generator's case unjudged.
     SN-496's blind runs failed with ``provider_context_length_exceeded``,
     ``upstream_http_400`` and timeouts: zero outage-class failures."""
     if outage is None or outage.chat_requests == 0:
@@ -839,19 +610,6 @@ def _case_fingerprints(row: GeneratorRound) -> dict[str, str]:
     }
 
 
-def _column_sizes(row: GeneratorRound) -> dict[str, int]:
-    """Each scored column's non-duplicate case count."""
-    out: dict[str, int] = {}
-    for column in (row.score or {}).get("columns", ()):
-        pack = column["pack"]
-        if pack.get("status") != "scored":
-            continue
-        out[column["column_id"]] = len(pack.get("cases") or ()) - int(
-            pack.get("duplicate") or 0
-        )
-    return out
-
-
 def _open_audits(row: GeneratorRound, frontier: dict[str, Any], now: datetime) -> None:
     """Draw each attested column's audit sample and move to ``audit_pending``
     (settle-ready when there is nothing to audit)."""
@@ -877,15 +635,6 @@ def _open_audits(row: GeneratorRound, frontier: dict[str, Any], now: datetime) -
     )
 
 
-def _attest(frontier: dict[str, Any], passed: Iterable[str]) -> dict[str, list[str]]:
-    """Every attested case so far plus ``passed``, per column, in candidate
-    order."""
-    order = {case_id: i for i, case_id in enumerate(frontier["candidates"])}
-    already = [c for ids in (frontier.get("attested") or {}).values() for c in ids]
-    merged = set(already) | set(passed)
-    return _columns_of(sorted(merged, key=order.__getitem__))
-
-
 def record_oracle_results(
     row: GeneratorRound,
     results: Sequence[GeneratorRoundCaseResult],
@@ -895,124 +644,36 @@ def record_oracle_results(
     signature: str,
     now: datetime,
 ) -> None:
-    """Store the open run's results and attest the cases it passed.
-
-    The oracle's run attests at the round's ``solve_threshold``. With
-    escalation on and oracle-failed cases selected (:func:`select_escalation`)
-    the lane then waits on the escalation run; otherwise, and after the
-    escalation run, the sampled audits open over every attested case (or the
-    lane is settle-ready when there is nothing to audit)."""
+    """Store the oracle's results, attest the cases it passed at the round's
+    ``solve_threshold``, and open the sampled audits over them (the lane is
+    settle-ready when there is nothing to audit)."""
     validate_oracle_results(row, results)
-    run = {
-        "validator_hotkey": validator_hotkey,
-        "run_id": run_id,
-        "signature": signature,
-        "recorded_at": _iso(now),
-        "results": [r.model_dump(mode="json") for r in results],
-    }
     frontier = dict(row.frontier or {})
     frontier.pop("held_reason", None)
     frontier.pop("held_at", None)
     fingerprints = _case_fingerprints(row)
-    if in_escalation(frontier):
-        escalation = dict(frontier["escalation"])
-        threshold = float(escalation["solve_threshold"])
-        passed = [
-            r.case_id for r in results if not r.fault and float(r.score) >= threshold
-        ]
-        escalation.update({**run, "passed": passed, "outcome": "reported"})
-        frontier["escalation"] = escalation
-        frontier["attested"] = _attest(frontier, passed)
-        frontier["attested_fingerprints"] = {
-            **(frontier.get("attested_fingerprints") or {}),
-            **{case_id: fingerprints[case_id] for case_id in passed},
-        }
-        _open_audits(row, frontier, now)
-        row.frontier = frontier
-        return
-
+    order = {case_id: i for i, case_id in enumerate(frontier["candidates"])}
     threshold = float(frontier.get("solve_threshold") or 0.5)
-    passed = [r.case_id for r in results if not r.fault and float(r.score) >= threshold]
+    passed = sorted(
+        (r.case_id for r in results if not r.fault and float(r.score) >= threshold),
+        key=order.__getitem__,
+    )
     frontier.update(
         {
-            "oracle": run,
-            "attested": _attest({**frontier, "attested": {}}, passed),
+            "oracle": {
+                "agent_id": frontier["oracle_agent_id"],
+                "validator_hotkey": validator_hotkey,
+                "run_id": run_id,
+                "signature": signature,
+                "recorded_at": _iso(now),
+                "results": [r.model_dump(mode="json") for r in results],
+            },
+            "attested": _columns_of(passed),
             "attested_fingerprints": {
                 case_id: fingerprints[case_id] for case_id in passed
             },
         }
     )
-    policy = frontier.get("escalation_policy")
-    if policy:
-        # A faulted case is the scorer's failure, not the oracle's answer:
-        # only answered-and-failed cases are escalated.
-        failed = [
-            r.case_id for r in results if not r.fault and float(r.score) < threshold
-        ]
-        seated = {str(slot.get("agent_id")) for slot in row.panel or ()}
-        selected: list[str]
-        skipped: dict[str, str]
-        if policy["agent_id"] in seated:
-            # It already answered these cases on the panel; a second run
-            # would only re-roll its own failed attempt.
-            outcome = "escalation agent sat on the round panel"
-            selected = []
-            skipped = dict.fromkeys(_columns_of(failed), outcome)
-        else:
-            selected, skipped = select_escalation(
-                round_seed=row.seed or "",
-                failed=failed,
-                column_sizes=_column_sizes(row),
-                max_cases=int(policy["max_cases"]),
-                max_cases_per_column=int(policy["max_cases_per_column"]),
-                max_failed_fraction=float(policy["max_failed_fraction"]),
-            )
-            outcome = "pending" if selected else "nothing selected"
-        frontier["escalation"] = {
-            "agent_id": policy["agent_id"],
-            "solve_threshold": float(policy["solve_threshold"]),
-            "oracle_failed": len(failed),
-            "selected": selected,
-            "skipped_columns": skipped,
-            "attempts": 0,
-            "created_at": _iso(now),
-            "passed": [],
-            "outcome": outcome,
-        }
-        if selected:
-            frontier["phase"] = PHASE_ESCALATION
-            row.frontier = frontier
-            return
-    _open_audits(row, frontier, now)
-    row.frontier = frontier
-
-
-def escalation_expired(row: GeneratorRound, *, now: datetime) -> str | None:
-    """Why the lane's escalation run should be given up, or None. It gets the
-    oracle's own budget: ``frontier_oracle_timeout_hours`` from its start and
-    ``MAX_ORACLE_ATTEMPTS`` leases."""
-    frontier = row.frontier or {}
-    if not in_escalation(frontier):
-        return None
-    escalation = frontier["escalation"]
-    created = _parse(escalation.get("created_at")) or now
-    timeout = timedelta(hours=int(frontier.get("oracle_timeout_hours") or 12))
-    if now - created >= timeout:
-        return "escalation timed out"
-    if int(escalation.get("attempts") or 0) >= MAX_ORACLE_ATTEMPTS:
-        return "escalation attempts exhausted"
-    return None
-
-
-def close_escalation(row: GeneratorRound, *, reason: str, now: datetime) -> None:
-    """Give up an escalation run that never reported. It adds nothing, and the
-    oracle's own attestations go to audit as if escalation were off."""
-    frontier = dict(row.frontier or {})
-    if not in_escalation(frontier):
-        return
-    escalation = dict(frontier["escalation"])
-    escalation["outcome"] = reason
-    frontier["escalation"] = escalation
     _open_audits(row, frontier, now)
     row.frontier = frontier
 
@@ -1071,12 +732,26 @@ def _attested_columns(frontier: dict[str, Any]) -> set[str]:
     }
 
 
+def _unbelieved_column(frontier: dict[str, Any]) -> tuple[str, int] | None:
+    """A column whose answers the oracle all got wrong, over
+    ``SUSPICIOUS_ORACLE_CASES`` of them, and how many."""
+    attested = _attested_columns(frontier)
+    answered = _columns_of(
+        r["case_id"]
+        for r in (frontier.get("oracle") or {}).get("results", ())
+        if not r["fault"]
+    )
+    for column_id, case_ids in sorted(answered.items()):
+        if len(case_ids) >= SUSPICIOUS_ORACLE_CASES and column_id not in attested:
+            return column_id, len(case_ids)
+    return None
+
+
 def frontier_hold_reason(
     row: GeneratorRound,
     *,
     now: datetime,
     oracle_running: bool = False,
-    oracle_image_unavailable: bool = False,
 ) -> str | None:
     """Why the round's frontier lane is held for operator action instead of
     auto-settling or re-leasing, or None.
@@ -1088,12 +763,12 @@ def frontier_hold_reason(
     Once no lease is running, a lane is held (never auto-settled to zero credit
     or with its audit stage skipped) when:
 
-    * ``oracle_pending`` (oracle phase) cannot lease because the oracle agent
-      lacks a contract-compliant verified screened image;
-    * ``oracle_pending`` (oracle phase) reached ``oracle_timeout_hours`` or
+    * the lane was opened for another oracle than the current built-in one;
+    * ``oracle_pending`` reached ``oracle_timeout_hours`` or
       ``MAX_ORACLE_ATTEMPTS`` without a valid oracle report;
     * ``audit_pending`` has frontier candidates but zero attested cases across
-      every column; or
+      every column, or none on a column where the oracle answered
+      ``SUSPICIOUS_ORACLE_CASES`` or more; or
     * ``audit_pending`` has ``audit_cases > 0`` yet one or more attested
       columns (or the whole lane) has no audit entry.
     """
@@ -1101,16 +776,11 @@ def frontier_hold_reason(
     state = frontier.get("state")
     if state == STATE_SETTLED:
         return None
-    if in_escalation(frontier):
-        # The oracle reported: an escalation that never reports opens the
-        # audits (close_escalation, escalation_expired), where the checks below
-        # apply to the oracle's own attestations.
+    if state == STATE_ORACLE_PENDING and oracle_running:
         return None
+    if not oracle_is_current(frontier):
+        return ORACLE_RETIRED
     if state == STATE_ORACLE_PENDING:
-        if oracle_running:
-            return None
-        if oracle_image_unavailable:
-            return ORACLE_SCREENED_IMAGE_UNAVAILABLE
         created = _parse(frontier.get("created_at")) or now
         timeout = timedelta(hours=int(frontier.get("oracle_timeout_hours") or 12))
         if now - created >= timeout:
@@ -1124,6 +794,9 @@ def frontier_hold_reason(
         attested_columns = _attested_columns(frontier)
         if not attested_columns:
             return "oracle credited zero cases across every column"
+        if unbelieved := _unbelieved_column(frontier):
+            column_id, answered = unbelieved
+            return f"oracle solved none of {answered} cases on column {column_id}"
         audit_cases = int(frontier.get("audit_cases") or 0)
         audits = frontier.get("audits") or {}
         if audit_cases > 0 and not (attested_columns <= set(audits)):
@@ -1136,9 +809,8 @@ def settle_reason(
 ) -> str | None:
     """Why the round's frontier lane should auto-settle now, or None to wait.
 
-    Lanes held by :func:`frontier_hold_reason` (oracle timeout/exhaustion, zero
-    oracle attestations across every column, or a skipped audit stage) never
-    auto-settle; they wait for explicit operator action.
+    Lanes held by :func:`frontier_hold_reason` never auto-settle; they wait for
+    explicit operator action.
     """
     frontier = row.frontier or {}
     if frontier_hold_reason(row, now=now, oracle_running=oracle_running) is not None:
@@ -1208,16 +880,9 @@ async def settle_frontier(
         await expire_round_tickets(
             session, row, now=now, detail=f"frontier settled: {reason}"[:500]
         )
-    if in_escalation(frontier):
-        # An operator settle during the escalation run gives it up as a
-        # timeout would: the oracle's own attestations draw their audit
-        # samples first, so none is credited without one, and then settle as
-        # a settle with audits still pending does.
-        close_escalation(row, reason=f"frontier settled: {reason}"[:500], now=now)
-        frontier = dict(row.frontier or {})
     attested: dict[str, list[str]] = (
         frontier.get("attested") or {}
-        if frontier.get("state") == STATE_AUDIT_PENDING
+        if frontier.get("state") == STATE_AUDIT_PENDING and oracle_is_current(frontier)
         else {}
     )
     audits = frontier.get("audits") or {}
@@ -1315,21 +980,6 @@ async def rerun_frontier_oracle(
         raise FrontierRejected(
             "frontier scoring is not enabled in current generator competition settings"
         )
-    bench_version = (
-        LEGACY_ROUND_BENCH_VERSION
-        if row.bench_version is None
-        else int(row.bench_version)
-    )
-    if settings.frontier_oracle_agent_id is not None:
-        target_oracle = await session.get(Agent, settings.frontier_oracle_agent_id)
-        oracle_refusal = oracle_screened_image_refusal(
-            target_oracle,
-            bench_version=bench_version,
-            agent_id=settings.frontier_oracle_agent_id,
-            label="frontier_oracle_agent_id",
-        )
-        if oracle_refusal is not None:
-            raise FrontierRejected(oracle_refusal)
     frontier = dict(row.frontier)
     candidates = list(frontier.get("candidates") or ())
     if not candidates:
@@ -1378,16 +1028,8 @@ async def rerun_frontier_oracle(
             revert_base_columns = copy.deepcopy(base_columns)
             prior_applied = copy.deepcopy(applied)
     else:
-        image_unavailable = (
-            state == STATE_ORACLE_PENDING
-            and not in_escalation(frontier)
-            and await oracle_agent_image_refusal(session, row) is not None
-        )
         hold = frontier.get("held_reason") or frontier_hold_reason(
-            row,
-            now=now,
-            oracle_running=False,
-            oracle_image_unavailable=image_unavailable,
+            row, now=now, oracle_running=False
         )
         if hold is None:
             raise FrontierRejected(
@@ -1454,6 +1096,7 @@ async def rerun_frontier_oracle(
 
     prior_run: dict[str, Any] = {
         "state": state,
+        "oracle_agent_id": frontier.get("oracle_agent_id"),
         "oracle_model": frontier.get("oracle_model"),
         "oracle_attempts": int(frontier.get("oracle_attempts") or 0),
         "settle_reason": frontier.get("settle_reason"),
@@ -1474,7 +1117,7 @@ async def rerun_frontier_oracle(
     reopened: dict[str, Any] = {
         "version": int(frontier.get("version") or FRONTIER_DOCUMENT_VERSION),
         "state": STATE_ORACLE_PENDING,
-        "oracle_agent_id": str(settings.frontier_oracle_agent_id),
+        "oracle_agent_id": str(BUILTIN_ORACLE_AGENT_ID),
         "frontier_weight": (
             float(frontier["frontier_weight"])
             if frontier.get("frontier_weight") is not None
@@ -1483,7 +1126,7 @@ async def rerun_frontier_oracle(
         "audit_cases": settings.frontier_audit_cases,
         "audit_grace_hours": settings.frontier_audit_grace_hours,
         "oracle_timeout_hours": settings.frontier_oracle_timeout_hours,
-        "oracle_model": settings.frontier_oracle_model,
+        "oracle_model": FRONTIER_ORACLE_MODEL,
         "solve_threshold": float(frontier.get("solve_threshold") or 0.5),
         "candidates": candidates,
         "created_at": _iso(now),
@@ -1491,21 +1134,6 @@ async def rerun_frontier_oracle(
         "oracle": None,
         "attested": {},
         "audits": {},
-        "phase": PHASE_ORACLE,
-        "escalation_policy": (
-            {
-                "agent_id": str(settings.frontier_escalation_agent_id),
-                "solve_threshold": settings.frontier_escalation_solve_threshold,
-                "max_cases": settings.frontier_escalation_max_cases,
-                "max_cases_per_column": (
-                    settings.frontier_escalation_max_cases_per_column
-                ),
-                "max_failed_fraction": settings.frontier_escalation_max_failed_fraction,
-            }
-            if settings.frontier_escalation_enabled
-            else None
-        ),
-        "escalation": None,
         "prior_runs": prior_runs,
         **(
             {"base_columns": frontier["base_columns"]}
@@ -1557,23 +1185,8 @@ async def advance_frontier_rounds(
         running = (row.frontier or {}).get("state") == STATE_ORACLE_PENDING and (
             await live_oracle_lease(session, row, now=now) is not None
         )
-        if not running and (expired := escalation_expired(row, now=now)):
-            await close_stale_oracle_attempts(session, row, now=now)
-            close_escalation(row, reason=expired, now=now)
-            notes.append(f"round {row.round_index} frontier {expired}")
-        image_unavailable = (
-            not running
-            and (row.frontier or {}).get("state") == STATE_ORACLE_PENDING
-            and not in_escalation(row.frontier)
-            and await oracle_agent_image_refusal(session, row) is not None
-        )
         if not running and (
-            held := frontier_hold_reason(
-                row,
-                now=now,
-                oracle_running=running,
-                oracle_image_unavailable=image_unavailable,
-            )
+            held := frontier_hold_reason(row, now=now, oracle_running=running)
         ):
             frontier = dict(row.frontier or {})
             if frontier.get("held_reason") != held:
@@ -1609,25 +1222,6 @@ async def advance_frontier_rounds(
                 )
                 notes.append(f"round {row.round_index} frontier held ({held})")
             continue
-        if (
-            not running
-            and (row.frontier or {}).get("held_reason")
-            == ORACLE_SCREENED_IMAGE_UNAVAILABLE
-        ):
-            try:
-                async with session.begin_nested():
-                    frontier = dict(row.frontier or {})
-                    frontier.pop("held_reason", None)
-                    frontier.pop("held_at", None)
-                    row.frontier = frontier
-                    await session.flush()
-            except Exception as exc:  # noqa: BLE001 - isolate one round
-                logger.exception("frontier hold clear failed for round %s", index)
-                notes.append(
-                    f"round {index} frontier hold clear failed: "
-                    f"{type(exc).__name__}: {exc}"[:300]
-                )
-                continue
         reason = settle_reason(row, now=now, oracle_running=running)
         if reason is None:
             continue
@@ -1659,6 +1253,7 @@ async def advance_frontier_rounds(
 BROKEN_ORACLE_RESELECT_ACTION = "broken_oracle_reselect"
 AFFECTED_REASON_FRONTIER_HELD: FrontierAffectedReason = "frontier_held"
 AFFECTED_REASON_ZERO_CREDIT_SETTLED: FrontierAffectedReason = "zero_credit_settled"
+AFFECTED_REASON_RETIRED_ORACLE: FrontierAffectedReason = "retired_oracle"
 AFFECTED_REASON_NO_FRONTIER_LANE: FrontierAffectedReason = "no_frontier_lane"
 
 
@@ -1766,6 +1361,9 @@ def round_frontier_broken_reason(
       pre-hold broken-oracle / context-window-overflow auto-settle signature).
       A round whose oracle did attest cases that failed operator audits is
       **not** considered broken.
+    * ``"retired_oracle"`` when a settled lane's answers came from another
+      oracle than the current built-in one: whatever it credited or refused
+      must be asked again before it decides anything.
     * ``"no_frontier_lane"`` (only when ``include_no_frontier_lane`` is true,
       intended for use with an explicit round window) when the scored round has
       no frontier document at all.
@@ -1785,6 +1383,8 @@ def round_frontier_broken_reason(
         if oracle_running and state == STATE_ORACLE_PENDING:
             return None
         return AFFECTED_REASON_FRONTIER_HELD if held is not None else None
+    if not oracle_is_current(frontier):
+        return AFFECTED_REASON_RETIRED_ORACLE
     applied = frontier.get("applied") or {}
     if any(bool(ids) for ids in applied.values()):
         return None
@@ -2101,7 +1701,11 @@ async def plan_frontier_affected_reselection(
             rnd.dataset_sha256 is not None
             and rnd.frontier is not None
             and affected_reason
-            in (AFFECTED_REASON_FRONTIER_HELD, AFFECTED_REASON_ZERO_CREDIT_SETTLED)
+            in (
+                AFFECTED_REASON_FRONTIER_HELD,
+                AFFECTED_REASON_ZERO_CREDIT_SETTLED,
+                AFFECTED_REASON_RETIRED_ORACLE,
+            )
             and rnd.scored_at is not None
             and _aware_utc(rnd.scored_at) >= since
         )
@@ -2422,38 +2026,9 @@ def _column_scores(columns: Iterable[dict[str, Any]]) -> dict[str, float]:
     return {column["column_id"]: float(column["pack"]["score"]) for column in columns}
 
 
-def _escalation_view(
-    frontier: dict[str, Any], timeout: timedelta
-) -> GeneratorFrontierEscalationView | None:
-    escalation = frontier.get("escalation")
-    if not escalation:
-        return None
-    created = _parse(escalation.get("created_at"))
-    return GeneratorFrontierEscalationView(
-        agent_id=UUID(escalation["agent_id"]),
-        solve_threshold=float(escalation["solve_threshold"]),
-        oracle_failed=int(escalation.get("oracle_failed") or 0),
-        selected=list(escalation.get("selected") or ()),
-        skipped_columns=dict(escalation.get("skipped_columns") or {}),
-        attempts=int(escalation.get("attempts") or 0),
-        deadline=(
-            created + timeout
-            if created is not None and in_escalation(frontier)
-            else None
-        ),
-        outcome=str(escalation.get("outcome") or "pending"),
-        validator_hotkey=escalation.get("validator_hotkey"),
-        run_id=escalation.get("run_id"),
-        recorded_at=_parse(escalation.get("recorded_at")),
-        passed=list(escalation.get("passed") or ()),
-        results=list(escalation.get("results") or ()),
-    )
-
-
 def frontier_view(
     row: GeneratorRound,
     *,
-    oracle_image_unavailable: bool | None = None,
     oracle_running: bool = False,
 ) -> GeneratorFrontierView | None:
     frontier = row.frontier
@@ -2477,47 +2052,31 @@ def frontier_view(
         )
     created = datetime.fromisoformat(frontier["created_at"])
     timeout = timedelta(hours=int(frontier.get("oracle_timeout_hours") or 12))
-    pending = frontier.get("state") == STATE_ORACLE_PENDING and not in_escalation(
-        frontier
-    )
+    pending = frontier.get("state") == STATE_ORACLE_PENDING
     base = frontier.get("base_columns")
     state = frontier["state"]
     hold_reason: str | None = None
     if state != STATE_SETTLED:
         hold_reason = frontier.get("held_reason")
-        if (
-            hold_reason == ORACLE_SCREENED_IMAGE_UNAVAILABLE
-            and oracle_image_unavailable is False
-        ):
-            hold_reason = None
         if hold_reason is None and (
-            state == STATE_AUDIT_PENDING or bool(oracle_image_unavailable)
+            state == STATE_AUDIT_PENDING or not oracle_is_current(frontier)
         ):
             hold_reason = frontier_hold_reason(
-                row,
-                now=datetime.now(UTC),
-                oracle_running=oracle_running,
-                oracle_image_unavailable=bool(oracle_image_unavailable),
+                row, now=datetime.now(UTC), oracle_running=oracle_running
             )
     return GeneratorFrontierView(
         round_index=row.round_index,
         state=state,
         oracle_agent_id=UUID(frontier["oracle_agent_id"]),
-        oracle_model=oracle_run_model(
-            frontier,
-            bench_version=(
-                LEGACY_ROUND_BENCH_VERSION
-                if row.bench_version is None
-                else int(row.bench_version)
-            ),
-        ),
+        oracle_name=oracle_name(frontier["oracle_agent_id"]),
+        oracle_current=oracle_is_current(frontier),
+        oracle_model=frontier.get("oracle_model"),
         frontier_weight=float(frontier["frontier_weight"]),
         audit_cases=int(frontier.get("audit_cases") or 0),
         candidates=list(frontier.get("candidates") or ()),
         oracle_attempts=int(frontier.get("oracle_attempts") or 0),
         oracle_deadline=created + timeout if pending else None,
         oracle=oracle_view,
-        escalation=_escalation_view(frontier, timeout),
         attested=dict(frontier.get("attested") or {}),
         audits=audit_views(row),
         applied=frontier.get("applied"),

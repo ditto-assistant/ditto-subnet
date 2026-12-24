@@ -42,7 +42,6 @@ from ditto.api_models.confirmation_progress import (
 )
 from ditto.api_models.generator_ledger import GeneratorLedgerResponse
 from ditto.api_models.generator_round_validator import (
-    GENERATOR_FRONTIER_ORACLE_DATASET_MODE,
     GENERATOR_ROUND_BENCH_VERSIONS,
     LEGACY_SCORER_ROUND_BENCH_VERSIONS,
     GeneratorRoundCaseResult,
@@ -1325,7 +1324,7 @@ class ValidatorWorker:
         self._scorer_narrowing_logged: tuple[int, int] | None = None
         self._scorer_runs_generator_rounds = False
         self._last_generator_round_succeeded = True
-        self._scorer_runs_frontier_oracle = False
+        self._scorer_builtin_oracle: int | None = None
         self._scorer_round_bench_versions = LEGACY_SCORER_ROUND_BENCH_VERSIONS
         # Re-zeroed at the top of every sweep; seeded here so a hand-back from
         # outside a sweep (a drain, or a test driving the method directly)
@@ -2642,9 +2641,10 @@ class ValidatorWorker:
                 scorer_benchmarks.status == "fresh_verified"
                 and scorer_benchmarks.generator_rounds
             )
-            self._scorer_runs_frontier_oracle = bool(
-                self._scorer_runs_generator_rounds
-                and scorer_benchmarks.generator_frontier_oracle
+            self._scorer_builtin_oracle = (
+                scorer_benchmarks.generator_frontier_oracle_builtin
+                if self._scorer_runs_generator_rounds
+                else None
             )
             self._scorer_round_bench_versions = (
                 scorer_benchmarks.generator_round_bench_versions
@@ -4615,8 +4615,8 @@ class ValidatorWorker:
                 job.bench_version, self._scorer_round_bench_versions
             )
             or (
-                job.dataset_mode == GENERATOR_FRONTIER_ORACLE_DATASET_MODE
-                and not self._scorer_runs_frontier_oracle
+                job.builtin_oracle_version is not None
+                and job.builtin_oracle_version != self._scorer_builtin_oracle
             )
         ):
             self._last_generator_round_succeeded = False
@@ -4751,36 +4751,45 @@ class ValidatorWorker:
     async def _execute_generator_round(
         self, job: GeneratorRoundJobResponse, lease: JobResponse
     ) -> tuple[str, list[dict[str, Any]]]:
-        """Fetch the artifact and round dataset, then run them in the scorer."""
-        artifact = await self._platform.get_artifact(job.agent_id)
-        if (
-            artifact.sha256.lower() != job.sha256.lower()
-            or artifact.bench_version != job.bench_version
-        ):
-            raise PlatformError(
-                f"generator round artifact identity mismatch for agent {job.agent_id}"
-            )
-        if artifact.screened_image_url is None:
-            raise PlatformError(
-                f"generator round agent {job.agent_id} has no verified screened image"
-            )
+        """Fetch the artifact and round dataset, then run them in the scorer.
+        A frontier oracle run has no artifact: the oracle is in the scorer."""
+        artifact = None
+        if job.builtin_oracle_version is None:
+            artifact = await self._platform.get_artifact(job.agent_id)
+            if (
+                artifact.sha256.lower() != job.sha256.lower()
+                or artifact.bench_version != job.bench_version
+            ):
+                raise PlatformError(
+                    "generator round artifact identity mismatch for agent "
+                    f"{job.agent_id}"
+                )
+            if artifact.screened_image_url is None:
+                raise PlatformError(
+                    f"generator round agent {job.agent_id} has no verified "
+                    "screened image"
+                )
         dataset = await self._platform.get_private_dataset(
             job.agent_id, dataset_sha256=job.dataset_sha256, deadline=job.deadline
         )
         broker = await self._activate_ticket_inference(lease)
         try:
             return await self._dittobench.run_generator_round(
-                tarball_url=artifact.download_url,
-                tarball_sha256=artifact.sha256,
+                tarball_url=artifact.download_url if artifact else None,
+                tarball_sha256=artifact.sha256 if artifact else None,
                 dataset_bytes=dataset,
                 dataset_sha256=job.dataset_sha256,
                 seed=job.seed,
                 bench_version=job.bench_version,
-                screened_image_url=artifact.screened_image_url,
-                screened_image_sha256=artifact.screened_image_sha256,
-                screened_image_size_bytes=artifact.screened_image_size_bytes,
-                screened_image_id=artifact.screened_image_id,
-                screened_image_ref=artifact.screened_image_ref,
+                screened_image_url=artifact.screened_image_url if artifact else None,
+                screened_image_sha256=(
+                    artifact.screened_image_sha256 if artifact else None
+                ),
+                screened_image_size_bytes=(
+                    artifact.screened_image_size_bytes if artifact else None
+                ),
+                screened_image_id=artifact.screened_image_id if artifact else None,
+                screened_image_ref=artifact.screened_image_ref if artifact else None,
                 inference_session_id=broker.session_id if broker else None,
                 inference_grant_id=(
                     job.inference.grant_id if broker and job.inference else None
@@ -4796,6 +4805,7 @@ class ValidatorWorker:
                 # reports ``running`` with per-column case counts like any run.
                 progress_callback=self._on_dittobench_progress,
                 oracle_case_ids=job.oracle_case_ids,
+                builtin_oracle_version=job.builtin_oracle_version,
             )
         finally:
             if broker is not None:

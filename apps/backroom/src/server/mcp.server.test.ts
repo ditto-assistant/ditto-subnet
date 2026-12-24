@@ -700,6 +700,7 @@ describe('Backroom MCP tools', () => {
         'get_generator_round_frontier',
         'get_generator_frontier_audit',
         'rule_generator_frontier_audit',
+        'rule_generator_oracle',
         'settle_generator_round_frontier',
         'rerun_generator_round_frontier',
         'preview_generator_frontier_affected_datasets',

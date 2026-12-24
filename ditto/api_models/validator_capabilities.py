@@ -281,6 +281,14 @@ class ScorerBenchmarkCapability(BaseModel):
     generator_frontier_oracle_full_memory: bool = Field(
         default=False, exclude_if=lambda value: not value
     )
+    # The version of the frontier oracle built into the scorer, read from its
+    # ``generator-frontier-oracle-builtin-<n>`` feature. Absent unless
+    # advertised, so validators without it sign exactly the bytes they always
+    # did; Platform leases an oracle job only to a validator that forwards the
+    # version it counts answers of.
+    generator_frontier_oracle_builtin: int | None = Field(
+        default=None, ge=1, le=1000, exclude_if=lambda value: value is None
+    )
     # The models the scorer lets a frontier oracle run answer on instead of the
     # bench contract's harness model, read from its
     # ``generator-frontier-oracle-model:<model>`` features. Absent unless
@@ -337,6 +345,13 @@ class ScorerBenchmarkCapability(BaseModel):
         ):
             raise ValueError(
                 "the full-memory frontier oracle requires the frontier oracle mode"
+            )
+        if (
+            self.generator_frontier_oracle_builtin is not None
+            and not self.generator_frontier_oracle_full_memory
+        ):
+            raise ValueError(
+                "the built-in frontier oracle requires the full-memory oracle mode"
             )
         if (
             self.generator_frontier_oracle_models is not None

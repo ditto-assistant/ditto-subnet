@@ -380,7 +380,10 @@ opens, once it is scored or void.
     the queue in scoring order (paid first, then oldest), its batches, and
     `checks`: every recorded score not applied yet, with the step it still
     needs (`rerun`, `oracle`, `second_pass`, or `final`), the independent
-    agents behind it, and why an oracle check is held.
+    agents behind it, which oracle answered (`oracle`, with earlier ones whose
+    answers no longer count in `retired_oracles`), and why an oracle check is
+    held. `oracle_validators` counts the online validators that can run the
+    current one.
     With `batchIndex` it returns one batch's evidence: panel, runs, seed once
     closed, scores, the families each generator emitted, and metered panel and
     oracle cost. The
@@ -388,6 +391,11 @@ opens, once it is scored or void.
     does not read `mode`. Do not set `mode=off` for it: that also stops dueling
     seasons, and with them agent scoring. `uploads_paused` closes uploads
     without stopping it. See `docs/popi-migration.md`, Step 4.3.1.
+  - `rule_generator_oracle` (`RULE ORACLE {batch} {column} ACCEPT|RERUN`,
+    audited reason) rules on the oracle's answers for one single pass. An
+    oracle that solved none of 8 or more cases (`oracle_unbelieved`) fails
+    nobody until `accept`; `rerun` drops the stored answers, keeps their
+    receipts and asks again. It writes no score.
   - `get_generator_scorer` returns what each generator scorer advertised on
     its last work poll (version, min/max cases, grading versions, build
     revision, last seen) and whether the live one accepts the governing
@@ -499,16 +507,18 @@ opens, once it is scored or void.
     quiet validator's round lease.
   - Frontier cases. A round case no two independent panel owners solved is
     `unsolved`, but every agent failing a case does not prove it broken.
-    With `frontier_weight > 0` and `frontier_oracle_agent_id` set, a scored
-    round's unsolved miner-column cases go to the frontier oracle (that
-    reference agent, seeded with the column's whole memory exactly as the
-    panel was) on a validator whose scorer runs
-    `generator-frontier-oracle-v1` with the full-memory oracle contract
-    (`generator_frontier_oracle_full_memory`). Cases it passes are attested, and each
+    With `frontier_weight > 0` and `frontier_oracle` set to `builtin`, a scored
+    round's unsolved miner-column cases go to the oracle built into the scorer,
+    seeded with the column's whole memory exactly as the panel was, on a
+    validator whose scorer has the version Platform counts
+    (`generator_frontier_oracle_builtin`). With none online the round waits. No
+    uploaded agent can be the oracle. Cases it passes are attested, and each
     column's secret-seed audit sample waits for a ruling.
     `list_generator_frontier_audits` is the queue and
     `get_generator_round_frontier` the round's lane (candidates, oracle
     results, attestations, audits, applied credit, pre-frontier scores).
+    `oracle_name` says which oracle answered; an open lane whose oracle is not
+    `oracle_current` is held until it is re-run.
     `get_generator_frontier_audit` (`backroom:artifact:read`, private case
     content) shows each sampled case's question, gold, declared competitors,
     cited evidence, panel and oracle scores, and the user's visible memory
@@ -516,7 +526,8 @@ opens, once it is scored or void.
     (`RULE FRONTIER AUDIT {round} {column} VALID|INVALID`) keeps the
     column's attestations or, naming the invalid sampled cases, voids all of
     its frontier credit for the round; the round settles once every audit is
-    ruled, after `frontier_audit_grace_hours`, or when the oracle times out.
+    ruled, after `frontier_audit_grace_hours`, and is held when the oracle times out or solves none of a
+    column's 8 or more cases.
     `settle_generator_round_frontier` (`SETTLE GENERATOR FRONTIER {round}`)
     settles it now. `rerun_generator_round_frontier`
     (`RERUN GENERATOR FRONTIER {round}`) re-runs a held or zero-credit settled
@@ -526,7 +537,7 @@ opens, once it is scored or void.
     snapshot and re-runs it. `preview_generator_frontier_affected_datasets`
     (`backroom:read`) produces a dry-run report of active qualified non-top-N
     datasets whose latest scored round had unsolved cases in a broken-oracle
-    window (held or zero-credit settled; pair `includeNoFrontierLane: true`
+    window (held, zero-credit settled, or settled by a retired oracle; pair `includeNoFrontierLane: true`
     with an explicit `minRoundIndex`/`maxRoundIndex` window);
     `reselect_generator_frontier_affected_datasets` (`dryRun: true` by default;
     `RESELECT FRONTIER AFFECTED DATASETS` when `dryRun: false`) records an
@@ -535,13 +546,6 @@ opens, once it is scored or void.
     clearing `round_score`, overtaking genuinely new waiting miners, or
     altering live ledger verdicts or top-N counted columns. Until a round
     settles it pays its unattested score.
-    With `frontier_escalation_agent_id` set (off by default), the oracle's
-    report does not open the audits yet: a stronger escalation agent
-    re-checks a capped, secret-seed sample of the cases the oracle failed,
-    and its passes join the attestations and the same audit.
-    `get_generator_round_frontier` shows it as `escalation` (selected cases,
-    skipped columns and why, outcome, results); the knobs are in
-    `get_generator_competition_settings`.
   - `rotate_dueling_season` (`ROTATE DUELING SEASON`, audited reason) closes
     the open dueling season at the next round boundary, or on the next
     round-driver tick with `immediate: true`; the next season opens at the

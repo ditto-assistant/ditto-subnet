@@ -353,6 +353,7 @@ from ditto.api_server.validator_slot_settings import (
 from ditto.chain import ChainError
 from ditto.chain.models import ChainWeightsSnapshot
 from ditto.db.models import (
+    BUILTIN_ORACLE_HOTKEY,
     Agent,
     AthReview,
     AthReviewAction,
@@ -9193,7 +9194,7 @@ async def agent_pipeline(
             request.app.state, session, efficiency_config, now=now
         )
     agent = await session.get(Agent, agent_id)
-    if agent is None:
+    if agent is None or agent.miner_hotkey == BUILTIN_ORACLE_HOTKEY:
         raise HTTPException(status_code=404, detail="submission not found")
 
     attempts = await list_screening_attempts(session, agent_id=agent_id)

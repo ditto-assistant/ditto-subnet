@@ -103,11 +103,19 @@ def settings_checksum(settings: GeneratorCompetitionSettings) -> str:
 def settings_from_row(
     row: GeneratorCompetitionSettingsRevision | None,
 ) -> tuple[GeneratorCompetitionSettings, bool]:
-    """Decode a revision; a corrupt payload falls back to the closed default."""
+    """Decode a revision; a corrupt payload falls back to the closed default.
+
+    ``frontier_oracle`` is on for a new policy, but a revision that predates it
+    never chose it: it reads as off, so no release turns the oracle on."""
     if row is None:
         return DEFAULT_SETTINGS, True
     try:
-        return GeneratorCompetitionSettings.model_validate(row.settings), True
+        stored = (
+            {"frontier_oracle": "off", **row.settings}
+            if isinstance(row.settings, dict)
+            else row.settings
+        )
+        return GeneratorCompetitionSettings.model_validate(stored), True
     except ValidationError:
         logger.warning(
             "generator competition settings revision %s is invalid; lane closed",

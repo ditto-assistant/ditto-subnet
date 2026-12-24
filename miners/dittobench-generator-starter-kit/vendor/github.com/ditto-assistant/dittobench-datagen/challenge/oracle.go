@@ -35,15 +35,15 @@ import (
 // (round 26244). Under v2 the oracle's seeded memory is the pack itself, so a
 // generator cannot change it without changing the panel's.
 //
-// The contract fixes what the oracle seeds, not how its harness reads it. The
-// reference harness (miners/dittobench-frontier-oracle) reads all of it: a
-// memory over its prompt budget is cut into chronological chunks and the model
-// reads every chunk, so no record is ranked or dropped before a model has seen
-// it. An oracle harness that answered from a deterministic question-ranked
-// window (BM25 over the question, say) would hand a generator a predictable
-// view again: decoys worded to share no term with the question would reach
-// the panel and never the oracle. Operators must not configure one. What
-// remains is the oracle's model, which is the panel's locked model too; tuning
+// The contract fixes what the oracle seeds, not how it reads it. The oracle is
+// built into the scorer (services/dittobench-api/internal/frontieroracle) and
+// reads all of it: a memory over its prompt budget is cut into chronological
+// chunks and the model reads every chunk, so no record is ranked or dropped
+// before a model has seen it. An oracle that answered from a deterministic
+// question-ranked window (BM25 over the question, say) would hand a generator
+// a predictable view again: decoys worded to share no term with the question
+// would reach the panel and never the oracle. No uploaded agent can be the
+// oracle. What remains is the oracle's model, which is the panel's locked model too; tuning
 // pack wording against it is covered by the "modelling the oracle" rule in
 // generator-competition.md.
 const (

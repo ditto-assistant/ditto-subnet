@@ -11,7 +11,6 @@ import {
 import { PlatformAdminError } from './ditto.server'
 import { frontierRefusal } from './generator-competition.service'
 import {
-  generatorFrontierSchema,
   generatorCompetitionSettingsSchema,
   generatorRunDetailSchema,
 } from '../lib/generator-competition.schemas'
@@ -508,7 +507,7 @@ describe('generator competition MCP tools', () => {
     const { client, server } = await connect([BACKROOM_READ_SCOPE])
     try {
       expect(json(await client.callTool({ name: 'get_generator_single_pass', arguments: {} })))
-        .toMatchObject({ waiting: [{ paid: true, panel_owner: false }], checks: [{ step: 'oracle', passes: [{ oracle_held: 'single_pass_oracle_max_attempts is used up' }] }], failed_in_shadow: [SUBMISSION], batches: [{ kind: 'single_pass', panel: [{ replacement: true }] }] })
+        .toMatchObject({ waiting: [{ paid: true, panel_owner: false }], checks: [{ step: 'oracle', passes: [{ oracle_held: 'single_pass_oracle_max_attempts is used up', retired_oracles: [] }] }], failed_in_shadow: [SUBMISSION], batches: [{ kind: 'single_pass', panel: [{ replacement: true }] }] })
       expect(json(await client.callTool({ name: 'get_generator_single_pass', arguments: { batchIndex: 1099511627777 } })))
         .toMatchObject({ oracle_cost_usd: 0.2, columns: [{ frontier_ceiling: 0.3, families: [{ family: 'rota-pair' }] }] })
       expect(paths).toEqual(['/single-pass?limit=10&offset=0', '/single-pass/1099511627777'])
@@ -1530,42 +1529,41 @@ describe('generator competition MCP tools', () => {
     }
   })
 
-  it('defaults the frontier escalation tier off and bounds its caps', () => {
-    const parsed = generatorCompetitionSettingsSchema.parse(settings)
-    // Ships off: a Platform or revision that predates the tier reads as off.
-    expect(parsed).toMatchObject({
-      frontier_escalation_agent_id: null, frontier_escalation_solve_threshold: 1,
-      frontier_escalation_max_cases: 8, frontier_escalation_max_cases_per_column: 4,
-      frontier_escalation_max_failed_fraction: 0.25,
-    })
-    for (const bad of [
-      { frontier_escalation_max_cases: 0 }, { frontier_escalation_max_cases: 65 },
-      { frontier_escalation_max_cases_per_column: 17 }, { frontier_escalation_solve_threshold: 0 },
-      { frontier_escalation_max_failed_fraction: 0 }, { frontier_escalation_max_failed_fraction: 1.5 },
-    ]) {
-      expect(() => generatorCompetitionSettingsSchema.parse({ ...settings, ...bad })).toThrow()
-    }
+  it('keeps the frontier oracle off unless a write turns on the built-in one', () => {
+    expect(generatorCompetitionSettingsSchema.parse(settings).frontier_oracle).toBe('off')
+    expect(generatorCompetitionSettingsSchema.parse({ ...settings, frontier_oracle: 'builtin' }).frontier_oracle).toBe('builtin')
+    // No uploaded agent can be named as the oracle.
+    expect(() => generatorCompetitionSettingsSchema.parse({ ...settings, frontier_oracle: SUBMISSION })).toThrow()
+    expect(generatorCompetitionSettingsSchema.parse({ ...settings, frontier_oracle_agent_id: SUBMISSION }))
+      .not.toHaveProperty('frontier_oracle_agent_id')
   })
 
-  it('reads a round frontier with or without its escalation tier', () => {
-    const AGENT = '9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d'
-    const ESCALATION = '1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d'
-    const base = {
-      round_index: 7, state: 'oracle_pending', oracle_agent_id: AGENT, frontier_weight: 1, audit_cases: 2,
-      candidates: ['c1/k0', 'c1/k2'], oracle_attempts: 1, oracle_deadline: null, oracle: null,
-      attested: { c1: ['c1/k2'] }, audits: [], column_scores: { c1: 0 }, created_at: '2026-11-09T09:00:00Z',
-    }
-    // An older Platform sends no escalation: it reads as null.
-    expect(generatorFrontierSchema.parse(base).escalation).toBeNull()
-    const escalation = {
-      agent_id: ESCALATION, solve_threshold: 1, oracle_failed: 1, selected: ['c1/k0'],
-      skipped_columns: { c3: 'oracle failed 40/70 cases (57% > 25%)' }, attempts: 1,
-      deadline: '2026-11-09T21:00:00Z', outcome: 'pending',
-    }
-    expect(generatorFrontierSchema.parse({ ...base, escalation }).escalation).toMatchObject({
-      agent_id: ESCALATION, selected: ['c1/k0'], outcome: 'pending', passed: [], results: [],
-      skipped_columns: { c3: 'oracle failed 40/70 cases (57% > 25%)' },
+  it('rules on single-pass oracle answers only with the exact confirmation', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
+    const calls: Array<[string, unknown]> = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push([new URL(String(input)).pathname, JSON.parse(String(init?.body))])
+      return Response.json({ detail: 'the current oracle has no answers to accept' }, { status: 409 })
+    }))
+    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
+    const rule = (confirmation: string) => client.callTool({
+      name: 'rule_generator_oracle',
+      arguments: { batchIndex: 9, columnId: 'c0', ruling: 'accept', reason: 'read eight of the questions', confirmation },
     })
+    try {
+      expect((await rule('RULE ORACLE 9 c0 RERUN')).isError).toBe(true)
+      expect(calls).toEqual([])
+      const refused = await rule('RULE ORACLE 9 c0 ACCEPT')
+      expect(refused.isError).toBe(true)
+      expect(JSON.stringify(refused.content)).toContain('No oracle ruling was recorded')
+      expect(calls).toEqual([[
+        '/api/v1/admin/generator-competition/single-pass/9/columns/c0/oracle-ruling',
+        { ruling: 'accept', reason: 'read eight of the questions', actor: session.email, confirmation: 'RULE ORACLE 9 c0 ACCEPT' },
+      ]])
+    } finally {
+      await client.close()
+      await server.close()
+    }
   })
 
   it('defaults the season catch-up settings a write omits and bounds the cap', () => {

@@ -26,7 +26,6 @@ from ditto.db.models import (
     Agent,
     BenchmarkCanary,
     GeneratorCompetitionSettingsRevision,
-    GeneratorRound,
     ScreenedImageUpload,
     ScreeningAttempt,
     ScreeningQuarantine,
@@ -211,44 +210,31 @@ async def test_cleanup_retains_verified_image_for_active_source_hold(
     storage.delete_object.assert_awaited_once_with(key=orphan_key)
 
 
-async def test_cleanup_protects_pinned_generator_frontier_tickets_and_canaries(
+async def test_cleanup_protects_pinned_references_tickets_and_canaries(
     session_maker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Agents older than 30 days are retained when pinned by generator settings,
-    referenced by an unsettled frontier round, holding a live validator ticket,
-    or holding an issued benchmark canary — while unpinned old agents, expired
-    tickets, settled-only rounds, and completed canaries are still cleaned up."""
+    """Agents older than 30 days are retained when pinned as a round reference,
+    holding a live validator ticket, or holding an issued benchmark canary, while
+    unpinned old agents, expired tickets and completed canaries are cleaned up."""
     now = datetime.now(UTC)
     old = now - timedelta(days=45)
 
-    oracle_pinned = _agent(status=AgentStatus.SCORED, created_at=old)
-    escalation_pinned = _agent(status=AgentStatus.SCORED, created_at=old)
     reference_pinned = _agent(status=AgentStatus.SCORED, created_at=old)
-    unsettled_round_oracle = _agent(status=AgentStatus.SCORED, created_at=old)
-    unsettled_round_escalation = _agent(status=AgentStatus.SCORED, created_at=old)
-    unsettled_round_policy_esc = _agent(status=AgentStatus.SCORED, created_at=old)
     live_ticket_agent = _agent(status=AgentStatus.SCORED, created_at=old)
     issued_canary_agent = _agent(status=AgentStatus.SCORED, created_at=old)
 
     expired_ticket_agent = _agent(status=AgentStatus.SCORED, created_at=old)
-    settled_round_oracle = _agent(status=AgentStatus.SCORED, created_at=old)
     completed_canary_agent = _agent(status=AgentStatus.SCORED, created_at=old)
     unpinned_old = _agent(status=AgentStatus.SCORED, created_at=old)
 
     protected_agents = [
-        oracle_pinned,
-        escalation_pinned,
         reference_pinned,
-        unsettled_round_oracle,
-        unsettled_round_escalation,
-        unsettled_round_policy_esc,
         live_ticket_agent,
         issued_canary_agent,
     ]
     removable_agents = [
         expired_ticket_agent,
-        settled_round_oracle,
         completed_canary_agent,
         unpinned_old,
     ]
@@ -256,27 +242,8 @@ async def test_cleanup_protects_pinned_generator_frontier_tickets_and_canaries(
 
     settings = GeneratorCompetitionSettings(
         mode="enforce",
-        frontier_weight=1.0,
-        frontier_oracle_agent_id=oracle_pinned.agent_id,
-        frontier_escalation_agent_id=escalation_pinned.agent_id,
         reference_agent_ids=[reference_pinned.agent_id],
     )
-
-    def _round_row(round_index: int, frontier: dict) -> GeneratorRound:
-        return GeneratorRound(
-            round_index=round_index,
-            status="scored",
-            epochs_per_round=4,
-            first_epoch_index=round_index * 4,
-            secret=b"\x01" * 32,
-            commitment="aa" * 32,
-            seed="bb" * 32,
-            committed_at=old,
-            committed_epoch_index=round_index * 4 - 1,
-            commitment_publication="disabled",
-            lease_attempts=0,
-            frontier=frontier,
-        )
 
     async with session_maker() as session, session.begin():
         session.add_all(all_agents)
@@ -287,42 +254,10 @@ async def test_cleanup_protects_pinned_generator_frontier_tickets_and_canaries(
                 scope="*",
                 settings=settings.model_dump(mode="json"),
                 checksum=settings_checksum(settings),
-                reason="pin oracle, escalation, and reference agents",
+                reason="pin reference agents",
                 actor="backroom:test",
                 created_at=old,
             )
-        )
-        session.add_all(
-            [
-                _round_row(
-                    100,
-                    {
-                        "state": "oracle_pending",
-                        "oracle_agent_id": str(unsettled_round_oracle.agent_id),
-                        "escalation_policy": {
-                            "agent_id": str(unsettled_round_policy_esc.agent_id)
-                        },
-                    },
-                ),
-                _round_row(
-                    101,
-                    {
-                        "state": "oracle_pending",
-                        "phase": "escalation",
-                        "oracle_agent_id": str(unsettled_round_oracle.agent_id),
-                        "escalation": {
-                            "agent_id": str(unsettled_round_escalation.agent_id)
-                        },
-                    },
-                ),
-                _round_row(
-                    102,
-                    {
-                        "state": "settled",
-                        "oracle_agent_id": str(settled_round_oracle.agent_id),
-                    },
-                ),
-            ]
         )
         session.add_all(
             [

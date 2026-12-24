@@ -45,6 +45,11 @@ export function frontierAuditConfirmation(roundIndex: number, columnId: string, 
   return `RULE FRONTIER AUDIT ${roundIndex} ${columnId} ${valid ? 'VALID' : 'INVALID'}`
 }
 
+// Platform oracle_ruling_confirmation.
+export function oracleRulingConfirmation(batchIndex: number, columnId: string, ruling: string) {
+  return `RULE ORACLE ${batchIndex} ${columnId} ${ruling.toUpperCase()}`
+}
+
 export function frontierSettleConfirmation(roundIndex: number) {
   return `SETTLE GENERATOR FRONTIER ${roundIndex}`
 }
@@ -145,36 +150,15 @@ export const generatorCompetitionSettingsSchema = z.object({
   season_catchup_budget_usd: z.number().min(0).max(200).default(10),
   season_catchup_run_cost_usd: z.number().gt(0).max(20).default(0.5),
   // Frontier cases: a case no two panel owners solved that the frontier
-  // oracle (frontier_oracle_agent_id, a subnet-run reference agent reading
-  // the panel's full memory) passed and no failed sampled audit voided earns
-  // frontier_weight of full credit instead of the unsolved penalty. Off while
-  // frontier_oracle_agent_id is null (the default); a write that omits these
-  // keeps the shipped defaults.
+  // oracle, built into the scorer, passed and no failed sampled audit voided
+  // earns frontier_weight of full credit instead of the unsolved penalty. Off
+  // for a Platform or revision that predates frontier_oracle; a write that
+  // omits it keeps it off.
   frontier_weight: z.number().min(0).max(1).default(1),
-  frontier_oracle_agent_id: uuid.nullable().default(null),
+  frontier_oracle: z.enum(['off', 'builtin']).default('off'),
   frontier_audit_cases: z.number().int().min(0).max(16).default(3),
   frontier_audit_grace_hours: z.number().int().min(1).max(336).default(24),
   frontier_oracle_timeout_hours: z.number().int().min(1).max(168).default(12),
-  // The model the frontier oracle (and the escalation agent) answers on
-  // instead of the bench contract's harness model: exactly the route the
-  // scorer pins. Null (the default, and the reading of a revision that
-  // predates it) keeps the contract model. Set, an oracle job leases only to
-  // validators whose scorer advertises the model (SN-496).
-  frontier_oracle_model: z.enum(['z-ai/glm-5.3-flash']).nullable().default(null),
-  // Frontier escalation (ships off: inference spend): a stronger reference
-  // agent re-checks a capped, secret-seed sample of the cases the oracle
-  // failed (at most frontier_escalation_max_cases per round and
-  // frontier_escalation_max_cases_per_column per column, none from a column
-  // whose oracle failures exceed frontier_escalation_max_failed_fraction of
-  // its cases). A pass at frontier_escalation_solve_threshold (default 1.0, a
-  // full answer) is attested and audited like an oracle pass. Off while
-  // frontier_escalation_agent_id is null; a Platform or revision that
-  // predates the tier reads as off.
-  frontier_escalation_agent_id: uuid.nullable().default(null),
-  frontier_escalation_solve_threshold: z.number().gt(0).max(1).default(1),
-  frontier_escalation_max_cases: z.number().int().min(1).max(64).default(8),
-  frontier_escalation_max_cases_per_column: z.number().int().min(1).max(16).default(4),
-  frontier_escalation_max_failed_fraction: z.number().gt(0).max(1).default(0.25),
   // Pre-screens (ships off: inference spend): batches of up to
   // prescreen_columns never-scored generators, prescreen_cases cases each, on
   // the top prescreen_panel_size runnable owners while no round needs the
@@ -1041,6 +1025,25 @@ export const generatorPrescreenListSchema = z.object({
   counts_by_status: z.record(z.string(), z.number().int()),
 })
 
+export const ruleGeneratorOracleInputSchema = z
+  .object({
+    batchIndex: z.number().int().positive(),
+    columnId: z.string().min(1).max(32),
+    ruling: z.enum(['accept', 'rerun']),
+    reason: auditReasonSchema(8),
+    confirmation: z.string(),
+  })
+  .superRefine((input, context) => {
+    const expected = oracleRulingConfirmation(input.batchIndex, input.columnId, input.ruling)
+    if (input.confirmation !== expected) {
+      context.addIssue({
+        code: 'custom',
+        message: `confirmation must be exactly ${expected}`,
+        path: ['confirmation'],
+      })
+    }
+  })
+
 // batchIndex reads one batch's evidence; without it, the lane's status.
 export const generatorSinglePassInputSchema = z.object({
   batchIndex: z.number().int().positive().optional(),
@@ -1052,6 +1055,9 @@ export const generatorSinglePassStatusSchema = z.object({
   mode: z.enum(GENERATOR_MODES),
   single_pass_generator_gate: z.boolean(),
   blockers: z.array(z.string()),
+  // Online validators whose scorer has the oracle Platform counts.
+  frontier_oracle: z.enum(['off', 'builtin']).default('off'),
+  oracle_validators: z.number().int().default(0),
   cases_per_generator: z.number().int(),
   panel_size: z.number().int(),
   generators_per_batch: z.number().int(),
@@ -1084,6 +1090,12 @@ export const generatorSinglePassStatusSchema = z.object({
       unsolved: z.number().int(),
       attested: z.number().int(),
       unanswered: z.number().int(),
+      // Which oracle answered (builtin-v<n>), and the ones whose stored
+      // answers no longer count.
+      oracle: z.string().nullable().default(null),
+      failed: z.number().int().default(0),
+      oracle_unbelieved: z.boolean().default(false),
+      retired_oracles: z.array(z.string()).default([]),
       oracle_runs: z.number().int(),
       oracle_running: z.boolean(),
       oracle_retry_at: z.string().nullable(),
@@ -1245,8 +1257,10 @@ export const generatorFrontierSchema = z.object({
   round_index: z.number().int(),
   state: frontierState,
   oracle_agent_id: uuid,
-  // The model the oracle and escalation runs answer on (SN-496); null is the
-  // bench contract's harness model, as is a Platform that predates the field.
+  // builtin-v<n>, or the uploaded agent an older lane had. A lane whose oracle
+  // is not current is held; re-run it.
+  oracle_name: z.string().nullable().default(null),
+  oracle_current: z.boolean().default(true),
   oracle_model: z.string().nullable().default(null),
   frontier_weight: z.number(),
   audit_cases: z.number().int(),
@@ -1266,29 +1280,6 @@ export const generatorFrontierSchema = z.object({
       ),
     })
     .nullable(),
-  // The escalation tier's re-check of oracle-failed cases; null with
-  // escalation off (and from a Platform that predates it).
-  escalation: z
-    .object({
-      agent_id: uuid,
-      solve_threshold: z.number(),
-      oracle_failed: z.number().int(),
-      selected: z.array(z.string()),
-      skipped_columns: z.record(z.string(), z.string()).default({}),
-      attempts: z.number().int(),
-      deadline: z.string().nullable().optional().default(null),
-      outcome: z.string(),
-      validator_hotkey: z.string().nullable().optional().default(null),
-      run_id: z.string().nullable().optional().default(null),
-      recorded_at: z.string().nullable().optional().default(null),
-      passed: z.array(z.string()).default([]),
-      results: z
-        .array(z.object({ case_id: z.string(), score: z.number(), fault: z.boolean() }))
-        .default([]),
-    })
-    .nullable()
-    .optional()
-    .default(null),
   attested: z.record(z.string(), z.array(z.string())),
   audits: z.array(generatorFrontierAuditSchema),
   applied: z.record(z.string(), z.array(z.string())).nullable().optional(),
@@ -1430,6 +1421,7 @@ export const rerunGeneratorFrontierInputSchema = z
 const frontierAffectedReasonSchema = z.enum([
   'frontier_held',
   'zero_credit_settled',
+  'retired_oracle',
   'no_frontier_lane',
 ])
 

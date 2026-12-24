@@ -31,6 +31,7 @@ from ditto.api_models.ticket_status import (
     TicketPurpose,
     TicketStatus,
 )
+from ditto.db.builtin_oracle import BUILTIN_ORACLE_AGENT_ID
 from ditto.db.models import (
     Agent,
     InferenceGrant,
@@ -1480,7 +1481,8 @@ async def issue_generator_round_ticket(
     slot_id: str,
     bench_version: int,
 ) -> ValidatorTicket | None:
-    """Lease a generator-round panel run on the agent's existing ticket row.
+    """Lease a generator-round panel run, or a run of the built-in frontier
+    oracle, on the agent's own ticket row.
 
     ``bench_version`` is the round's frozen contract; the lease uses the
     agent's ``(agent, bench_version, validator)`` row. Same rails as
@@ -1488,7 +1490,8 @@ async def issue_generator_round_ticket(
     slot)``, the immutable V13 scorer pin for a v13 round (as every other v13
     lane applies it), never repurposing an operator-authorized replacement,
     and only finalized (scored or live) agents, whose canonical quorum is
-    already complete. The purpose is
+    already complete, or the built-in oracle's reserved row
+    (:mod:`ditto.db.builtin_oracle`), which no other lane leases. The purpose is
     ``generator_round``, so no agent-score endpoint will accept the lease.
     ``attempt_count`` and the retry grants are left untouched: a round run is
     not a scoring attempt and must never consume the agent's retry budget. A
@@ -1517,7 +1520,10 @@ async def issue_generator_round_ticket(
     agent = await session.scalar(
         select(Agent).where(Agent.agent_id == agent_id).with_for_update()
     )
-    if agent is None or agent.status not in {AgentStatus.SCORED, AgentStatus.LIVE}:
+    if agent is None or (
+        agent.status not in {AgentStatus.SCORED, AgentStatus.LIVE}
+        and agent.agent_id != BUILTIN_ORACLE_AGENT_ID
+    ):
         return None
     # Checked under the agent lock: two requests for this agent on different
     # slots both pass an earlier check, and the second would then overwrite

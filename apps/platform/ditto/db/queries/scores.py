@@ -51,6 +51,7 @@ from ditto.api_models.confirmation_bundles import (
     confirmation_capable,
     supports_confirmation,
 )
+from ditto.db.builtin_oracle import is_submission
 from ditto.db.errors import IntegrityError as DbIntegrityError
 from ditto.db.models import (
     Agent,
@@ -887,7 +888,9 @@ async def get_public_health(session: AsyncSession, *, now: datetime) -> HealthRo
     row per agent per validator).
     """
     total_miners = (
-        await session.execute(select(func.count(func.distinct(Agent.miner_hotkey))))
+        await session.execute(
+            select(func.count(func.distinct(Agent.miner_hotkey))).where(is_submission())
+        )
     ).scalar_one()
 
     # Scored counts require an actual ``scores`` row (INNER JOIN), so they can

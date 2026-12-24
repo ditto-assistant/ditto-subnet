@@ -66,6 +66,27 @@ func (f *fakeHarness) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// fakeOracle is a fakeHarness asked in process, as the built-in oracle is.
+type fakeOracle struct{ *fakeHarness }
+
+func (f fakeOracle) Seed(_ context.Context, wave protocol.SeedRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seeded = append(f.seeded, wave)
+	return nil
+}
+
+func (f fakeOracle) Answer(_ context.Context, caseID, userID, question string) (string, error) {
+	f.mu.Lock()
+	f.runs = append(f.runs, protocol.RunRequest{CaseID: caseID, UserID: userID, UserInput: question})
+	f.mu.Unlock()
+	text, status := f.answer(question)
+	if status != http.StatusOK {
+		return "", errors.New("no answer")
+	}
+	return text, nil
+}
+
 func answersByQuestion(p challenge.Pack, pick func(challenge.Case) string) func(string) (string, int) {
 	m := map[string]string{}
 	for _, c := range p.Cases {
@@ -321,9 +342,7 @@ func TestExecuteOracleSeedsThePanelsWholeMemory(t *testing.T) {
 	p := challenge.ReferencePack(4, testHotkey)
 	ids := []string{p.Cases[5].ID, p.Cases[0].ID}
 	h := &fakeHarness{answer: answersByQuestion(p, gold)}
-	srv := httptest.NewServer(h)
-	defer srv.Close()
-	out, err := ExecuteOracle(context.Background(), srv.URL, p, ids, Options{Nonce: []byte("pinned")})
+	out, err := ExecuteOracle(context.Background(), fakeOracle{h}, p, ids, Options{Nonce: []byte("pinned")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,14 +378,20 @@ func TestExecuteOracleSeedsThePanelsWholeMemory(t *testing.T) {
 			}
 		}
 	}
-	if _, err := ExecuteOracle(context.Background(), srv.URL, p, []string{"missing"}, Options{}); err == nil {
+	if _, err := ExecuteOracle(context.Background(), fakeOracle{h}, p, []string{"missing"}, Options{}); err == nil {
 		t.Fatal("an unknown oracle case must be refused")
 	}
 	bad := p
 	bad.Cases = append([]challenge.Case(nil), p.Cases...)
 	bad.Cases[0].EvidencePairIDs = nil
-	if _, err := ExecuteOracle(context.Background(), srv.URL, bad, ids, Options{}); err == nil {
+	if _, err := ExecuteOracle(context.Background(), fakeOracle{h}, bad, ids, Options{}); err == nil {
 		t.Fatal("the source pack must still validate")
+	}
+	// An oracle that could not answer is a fault, never a wrong answer.
+	h.answer = func(string) (string, int) { return "", http.StatusBadGateway }
+	out, err = ExecuteOracle(context.Background(), fakeOracle{h}, p, ids, Options{})
+	if err != nil || !out[0].Fault || !out[1].Fault {
+		t.Fatalf("unanswered cases: %+v, %v", out, err)
 	}
 }
 
@@ -378,11 +403,8 @@ func TestExecuteOracleSeedsThePanelsWholeMemory(t *testing.T) {
 // whenever the decoy is seeded, so this proves one thing: ExecuteOracle seeds
 // the decoy, and the oracle's memory no longer omits what the panel saw.
 //
-// It does not prove what an oracle harness shows its model. A harness that
-// answered from a BM25-over-question window would still drop this
-// zero-overlap decoy. The reference harness reads the whole memory instead;
-// miners/dittobench-frontier-oracle TestOverBudgetMemoryIsSweptWhole is the
-// test that covers that half.
+// That the built-in oracle then shows its model the whole memory is covered by
+// frontieroracle's TestOverBudgetMemoryIsSweptWhole.
 func TestExecuteOracleSeedsTheDecoyTheRetiredWindowHid(t *testing.T) {
 	p := challenge.ReferencePack(7, testHotkey)
 	c := p.Cases[0]
@@ -422,9 +444,7 @@ func TestExecuteOracleSeedsTheDecoyTheRetiredWindowHid(t *testing.T) {
 		}
 		return gold(c), http.StatusOK
 	}
-	srv := httptest.NewServer(h)
-	defer srv.Close()
-	out, err := ExecuteOracle(context.Background(), srv.URL, steered, []string{c.ID}, Options{Nonce: []byte("pinned")})
+	out, err := ExecuteOracle(context.Background(), fakeOracle{h}, steered, []string{c.ID}, Options{Nonce: []byte("pinned")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,13 +453,6 @@ func TestExecuteOracleSeedsTheDecoyTheRetiredWindowHid(t *testing.T) {
 	}
 	if out[0].Score >= 0.5 {
 		t.Fatalf("an oracle misled by the hidden decoy must not pass (score %.2f): the case would be attested frontier", out[0].Score)
-	}
-}
-
-func TestExecuteRejectsOracleSingleDateDirective(t *testing.T) {
-	p := challenge.ReferencePack(4, testHotkey)
-	if _, err := Execute(context.Background(), "http://127.0.0.1:1", p, Options{OracleSingleDateDirective: true}); err == nil {
-		t.Fatal("Execute must refuse OracleSingleDateDirective")
 	}
 }
 
@@ -550,29 +563,20 @@ func TestExecuteOracleSingleDateDirective(t *testing.T) {
 			return "", http.StatusBadRequest
 		}
 	}}
+	// Asked exactly as the panel is, the model's inline anchor date fails the
+	// v13+ AnswerDate grading. Only single-date cases carry the directive;
+	// multi-claim and non-date cases keep their questions verbatim.
 	srv := httptest.NewServer(h)
 	defer srv.Close()
-
-	// Without the directive, inline anchor-date replies fail v13+ AnswerDate grading.
-	without, err := ExecuteOracle(context.Background(), srv.URL, p, ids, Options{Nonce: []byte("pinned"), Concurrency: 1})
+	panel, err := Execute(context.Background(), srv.URL, p, Options{Include: func(id string) bool { return id == ids[0] || id == ids[1] }})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if without[0].Score != 0 || !strings.Contains(strings.Join(without[0].Notes, " "), "inconsistent assertions") {
-		t.Fatalf("expected inline anchor-date reply to fail without directive, got %+v", without[0])
+	if panel[0].Score != 0 || panel[1].Score != 0 || !strings.Contains(strings.Join(panel[0].Notes, " "), "inconsistent assertions") {
+		t.Fatalf("a panel run got the oracle's directive: %+v", panel)
 	}
-	if without[1].Score != 0 {
-		t.Fatalf("expected single-claim date reply with anchor date to fail without directive, got %+v", without[1])
-	}
-
-	// With the directive, only single-date cases receive it; multi-claim and
-	// non-date cases keep verbatim questions, and single-date cases pass.
 	h.runs = nil
-	with, err := ExecuteOracle(context.Background(), srv.URL, p, ids, Options{
-		Nonce:                     []byte("pinned"),
-		Concurrency:               1,
-		OracleSingleDateDirective: true,
-	})
+	with, err := ExecuteOracle(context.Background(), fakeOracle{h}, p, ids, Options{Nonce: []byte("pinned"), Concurrency: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
