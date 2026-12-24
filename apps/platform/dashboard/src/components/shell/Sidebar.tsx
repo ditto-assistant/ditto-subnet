@@ -5,7 +5,7 @@
 // renders on the benchmark page; it lives here because the shell owns the
 // public-source-repositories contract (platform link appears exactly twice:
 // #github-link in the sidebar and "Platform source" in the footer).
-import { For } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import type { JSX } from "solid-js";
 
 import { WANDB_URL } from "../../lib/config";
@@ -230,7 +230,7 @@ export interface SidebarProps {
 
 // Plain left clicks route through the store; modified clicks keep native
 // anchor behavior (new tab etc.) on the crawlable pathname href.
-function onNavClick(ev: MouseEvent, page: PageName): void {
+function onNavClick(ev: MouseEvent, page: PageName, onNavigate?: () => void): void {
   if (
     ev.defaultPrevented ||
     ev.button !== 0 ||
@@ -243,6 +243,7 @@ function onNavClick(ev: MouseEvent, page: PageName): void {
   }
   ev.preventDefault();
   navigateToPage(page);
+  onNavigate?.();
 }
 
 /**
@@ -278,89 +279,154 @@ export function Wordmark(): JSX.Element {
 }
 
 export function Sidebar(props: SidebarProps): JSX.Element {
+  const [mobileOpen, setMobileOpen] = createSignal(false);
+
+  const currentLabel = createMemo(() => {
+    const active = NAV_ITEMS.find((item) => item.page === currentPage());
+    if (!active) return "";
+    return typeof active.label === "function" ? active.label() : active.label;
+  });
+
+  // Close the mobile navigation drawer when the active page changes.
+  createEffect(() => {
+    currentPage();
+    setMobileOpen(false);
+  });
+
+  // Dismiss the mobile drawer on Escape.
+  createEffect(() => {
+    if (!mobileOpen()) return;
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") setMobileOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    onCleanup(() => window.removeEventListener("keydown", onKeyDown));
+  });
+
   return (
-    <aside class="sidebar" aria-label="Site sections">
-      <div class="brand">
-        <Wordmark />
-        <div class="sub">
-          Subnet&nbsp;118
-          <BenchBadge {...props.bench} />
+    <>
+      <aside class="sidebar" classList={{ "mobile-open": mobileOpen() }} aria-label="Site sections">
+        <div class="brand">
+          <Wordmark />
+          <div class="sub">
+            Subnet&nbsp;118
+            <BenchBadge {...props.bench} />
+          </div>
         </div>
-      </div>
-      <EpochClock epoch={props.epoch} pin={props.pin} />
-      <nav class="nav" id="site-nav" aria-label="Sections">
-        <For each={NAV_ITEMS}>
-          {(item) => (
-            <a
-              class="nav-item"
-              classList={{ active: currentPage() === item.page }}
-              href={dashboardHref(item.page)}
-              data-page={item.page}
-              aria-current={currentPage() === item.page ? "page" : undefined}
-              onClick={(ev) => onNavClick(ev, item.page)}
+        <span class="mobile-current-page" aria-hidden="true">
+          {currentLabel()}
+        </span>
+        <button
+          type="button"
+          class="mobile-menu-toggle"
+          aria-expanded={mobileOpen()}
+          aria-controls="site-nav"
+          aria-label={mobileOpen() ? "Close navigation menu" : "Open navigation menu"}
+          onClick={() => setMobileOpen((open) => !open)}
+        >
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+            <Show
+              when={mobileOpen()}
+              fallback={
+                <>
+                  <path d="M4 7h16" />
+                  <path d="M4 12h16" />
+                  <path d="M4 17h16" />
+                </>
+              }
             >
-              <span class="ni-icon" aria-hidden="true">
-                {item.icon()}
-              </span>
-              <span class="ni-text">
-                <span class="ni-label">
-                  {typeof item.label === "function" ? item.label() : item.label}
-                </span>
-                <span class="ni-desc">{item.desc(props.displayVersion)}</span>
-              </span>
-            </a>
-          )}
-        </For>
-      </nav>
-      <ThemeSwitcher />
-      <div class="side-foot">
-        <a
-          id="wandb-link"
-          class="btn ghost"
-          href={WANDB_URL}
-          target="_blank"
-          rel="noopener"
-          aria-label="Full telemetry (wandb)"
-          title="Full telemetry (wandb)"
-        >
-          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
-            <polyline points="22 7 13.5 15.5 8.5 10.5 2 17" />
-            <polyline points="16 7 22 7 22 13" />
+              <path d="M6 6 18 18" />
+              <path d="M18 6 6 18" />
+            </Show>
           </svg>
-          <span class="btn-label">
-            {" Full telemetry "}
-            <svg class="ic ext" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M15 3h6v6" />
-              <path d="M10 14 21 3" />
-              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h6" />
-            </svg>
-          </span>
-        </a>
-        <a
-          id="github-link"
-          class="btn ghost"
-          href="https://github.com/ditto-assistant/ditto-subnet/tree/main/apps/platform"
-          target="_blank"
-          rel="noopener"
-          aria-label="Platform source on GitHub"
-          title="Platform source on GitHub"
-        >
-          <svg class="ic github-mark" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M12 .7a11.5 11.5 0 0 0-3.64 22.41c.58.11.79-.25.79-.56v-2.23c-3.22.7-3.9-1.37-3.9-1.37-.52-1.34-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.57-.29-5.27-1.28-5.27-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.16 1.18a10.96 10.96 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.71 5.38-5.29 5.67.42.36.79 1.07.79 2.16v3.2c0 .31.21.68.8.56A11.5 11.5 0 0 0 12 .7Z" />
-          </svg>
-          <span class="btn-label"> GitHub</span>
-        </a>
-        <button id="refresh" class="btn" title="Refresh now" onClick={() => props.onRefresh()}>
-          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
-            <path d="M21 3v5h-5" />
-            <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
-            <path d="M8 16H3v5" />
-          </svg>{" "}
-          Refresh
+          <span class="mobile-menu-label">{mobileOpen() ? "Close" : "Menu"}</span>
         </button>
-      </div>
-    </aside>
+        <EpochClock epoch={props.epoch} pin={props.pin} />
+        <nav class="nav" id="site-nav" aria-label="Sections">
+          <For each={NAV_ITEMS}>
+            {(item) => (
+              <a
+                class="nav-item"
+                classList={{ active: currentPage() === item.page }}
+                href={dashboardHref(item.page)}
+                data-page={item.page}
+                aria-current={currentPage() === item.page ? "page" : undefined}
+                onClick={(ev) => onNavClick(ev, item.page, () => setMobileOpen(false))}
+              >
+                <span class="ni-icon" aria-hidden="true">
+                  {item.icon()}
+                </span>
+                <span class="ni-text">
+                  <span class="ni-label">
+                    {typeof item.label === "function" ? item.label() : item.label}
+                  </span>
+                  <span class="ni-desc">{item.desc(props.displayVersion)}</span>
+                </span>
+              </a>
+            )}
+          </For>
+        </nav>
+        <ThemeSwitcher />
+        <div class="side-foot">
+          <a
+            id="wandb-link"
+            class="btn ghost"
+            href={WANDB_URL}
+            target="_blank"
+            rel="noopener"
+            aria-label="Full telemetry (wandb)"
+            title="Full telemetry (wandb)"
+          >
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+              <polyline points="22 7 13.5 15.5 8.5 10.5 2 17" />
+              <polyline points="16 7 22 7 22 13" />
+            </svg>
+            <span class="btn-label">
+              {" Full telemetry "}
+              <svg class="ic ext" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M15 3h6v6" />
+                <path d="M10 14 21 3" />
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h6" />
+              </svg>
+            </span>
+          </a>
+          <a
+            id="github-link"
+            class="btn ghost"
+            href="https://github.com/ditto-assistant/ditto-subnet/tree/main/apps/platform"
+            target="_blank"
+            rel="noopener"
+            aria-label="Platform source on GitHub"
+            title="Platform source on GitHub"
+          >
+            <svg class="ic github-mark" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 .7a11.5 11.5 0 0 0-3.64 22.41c.58.11.79-.25.79-.56v-2.23c-3.22.7-3.9-1.37-3.9-1.37-.52-1.34-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.57-.29-5.27-1.28-5.27-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.16 1.18a10.96 10.96 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.71 5.38-5.29 5.67.42.36.79 1.07.79 2.16v3.2c0 .31.21.68.8.56A11.5 11.5 0 0 0 12 .7Z" />
+            </svg>
+            <span class="btn-label"> GitHub</span>
+          </a>
+          <button
+            id="refresh"
+            class="btn"
+            title="Refresh now"
+            onClick={() => {
+              props.onRefresh();
+              setMobileOpen(false);
+            }}
+          >
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+              <path d="M21 3v5h-5" />
+              <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+              <path d="M8 16H3v5" />
+            </svg>{" "}
+            Refresh
+          </button>
+        </div>
+      </aside>
+      <Show when={mobileOpen()}>
+        <div class="sidebar-backdrop" aria-hidden="true" onClick={() => setMobileOpen(false)} />
+      </Show>
+    </>
   );
 }
 
