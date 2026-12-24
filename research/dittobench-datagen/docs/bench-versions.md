@@ -1903,6 +1903,13 @@ only as decoys, the fonts `Swanky and Moo Moo`, `Black And White Picture`,
 `Stick No Bills` and `Playwrite NO`. The audit bank is `v15-1`
 (`grade.AuditBankV15`).
 
+## Bench v21 everyday use (staged)
+
+v21 is generatable but not scored. It keeps v20's run size and gives 40 of the
+125 memory cases and 12 of the 50 tool cases to short, plain requests like the
+ones people send Ditto. See [bench-v21-everyday-use.md](bench-v21-everyday-use.md)
+for the design, the pinned vector and what must happen before activation.
+
 ## Generator PoBI Semantic Versioning (`20.1.0`)
 
 Generator PoBI (Proof of Benchmark Improvement) releases of

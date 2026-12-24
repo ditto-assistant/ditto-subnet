@@ -77,6 +77,18 @@ const v13RegenerationCanarySalt = "v13-regeneration-canary"
 // so it is not a safelist.
 const v13TypoSurfaceBps = 7_000
 
+// v21TypoSurfaceBps is the v21 share. Seventy percent is well above how often
+// a short real message contains a misspelling, so v21 keeps typos as a normal
+// part of the text instead of a property of most of it.
+const v21TypoSurfaceBps = 3_000
+
+func typoSurfaceBps(benchVersion int) int {
+	if benchVersion >= protocol.BenchVersionV21 {
+		return v21TypoSurfaceBps
+	}
+	return v13TypoSurfaceBps
+}
+
 // v13TypoTokenBudget is the number of tokens the pass edits in one surface:
 // one per twelve words, at least one, at most four.
 func v13TypoTokenBudget(text string) int {
@@ -146,9 +158,9 @@ func V13ApplyArtifactSurfacePass(seed int64, benchVersion int, artifact *Dataset
 			pairIDs = append(pairIDs, pair.PairID)
 		}
 	}
-	selectedTools := textnoise.Select(seed, selectDomain+"tool", toolIDs, v13TypoSurfaceBps)
-	selectedCases := textnoise.Select(seed, selectDomain+"case", caseIDs, v13TypoSurfaceBps)
-	selectedPairs := textnoise.Select(seed, selectDomain+"pair", pairIDs, v13TypoSurfaceBps)
+	selectedTools := textnoise.Select(seed, selectDomain+"tool", toolIDs, typoSurfaceBps(benchVersion))
+	selectedCases := textnoise.Select(seed, selectDomain+"case", caseIDs, typoSurfaceBps(benchVersion))
+	selectedPairs := textnoise.Select(seed, selectDomain+"pair", pairIDs, typoSurfaceBps(benchVersion))
 	project := func(location, text string, protected []string) string {
 		projected, _ := textnoise.ProjectV2(text, seed, opts.Salt, location, textnoise.OptionsV2{Layout: layout, Protected: protected, Shared: shared, MaxTokens: v13TypoTokenBudget(text)})
 		if opts.ObserveTypo != nil {

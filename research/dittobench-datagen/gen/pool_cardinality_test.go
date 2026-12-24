@@ -164,6 +164,7 @@ func TestPoolCardinalityCanary(t *testing.T) {
 			"knownAnswerKinds":         poolcanary.Internal, // mix-audit tooling
 			"v19BreakerMix":            poolcanary.Internal, // mix-audit classification of the v19 breaker families
 			"v20BreakerMix":            poolcanary.Internal, // mix-audit classification of the v20 breaker families
+			"v21EverydayMix":           poolcanary.Internal, // mix-audit classification of the v21 everyday families
 
 			// Tables keyed by a closed enum. Each value is a grammar or form bank.
 			"v13DeclarativeAckGrammars": poolcanary.Keyed, // keyed by the three appearance settings
