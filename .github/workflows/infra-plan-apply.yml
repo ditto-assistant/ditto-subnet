@@ -446,6 +446,13 @@ jobs:
           cd "${{ steps.root.outputs.path }}"
           sha256sum -c tfplan.sha256
 
+      - name: Require an operator for IAM writes in ditto-app-dev
+        if: inputs.root == 'gcp-platform' || inputs.root == 'gcp-preview' || inputs.root == 'gcp-collector-custody'
+        run: |
+          set -euo pipefail
+          terraform -chdir=${{ steps.root.outputs.path }} show -json tfplan |
+            python3 infra/scripts/check_apply_iam.py
+
       - name: Fence additive custody backend bootstrap apply
         if: inputs.root == 'gcp-preview'
         run: |

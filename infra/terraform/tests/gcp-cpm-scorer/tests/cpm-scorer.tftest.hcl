@@ -95,8 +95,8 @@ run "federation_reads_one_secret_for_one_role" {
     error_message = "the AWS principal only reads the bearer"
   }
   assert {
-    condition     = length(google_project_iam_member.screener_fleet_x509_pool_admin) == 1
-    error_message = "the CI apply identity needs the shared pool-admin grant to create the pool"
+    condition     = length(google_project_iam_member.screener_fleet_x509_pool_viewer) == 1
+    error_message = "the CI apply identity needs the shared pool-viewer grant to inspect the pool"
   }
 }
 

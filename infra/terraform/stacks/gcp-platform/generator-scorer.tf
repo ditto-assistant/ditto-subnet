@@ -149,7 +149,7 @@ resource "google_iam_workload_identity_pool" "generator_scorer_aws" {
   display_name              = "Generator scorer on AWS"
   description               = "The AWS-hosted generator scorer's instance role; reads only its Platform bearer."
 
-  depends_on = [google_project_iam_member.screener_fleet_x509_pool_admin]
+  depends_on = [google_project_iam_member.screener_fleet_x509_pool_viewer]
 }
 
 resource "google_iam_workload_identity_pool_provider" "generator_scorer_aws" {
