@@ -2381,6 +2381,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/generator-competition/dueling/slice-archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Slice Archive */
+        get: operations["get_slice_archive_api_v1_admin_generator_competition_dueling_slice_archive_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/dueling/slice-archive/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Set Slice Archive Settings */
+        post: operations["set_slice_archive_settings_api_v1_admin_generator_competition_dueling_slice_archive_settings_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/dueling/slice-archive/{preparation_id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Restore Slice */
+        post: operations["restore_slice_api_v1_admin_generator_competition_dueling_slice_archive__preparation_id__restore_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/generator-competition/dueling/slices": {
         parameters: {
             query?: never;
@@ -28718,6 +28769,32 @@ export interface components {
              */
             snapshot_status: "unavailable" | "missing" | "present";
         };
+        /** DatabaseDiskStatus */
+        DatabaseDiskStatus: {
+            /** Available Bytes */
+            available_bytes: number | null;
+            /** Days Until Full */
+            days_until_full: number | null;
+            /** Detail */
+            detail: string;
+            /** Growth Bytes Per Day */
+            growth_bytes_per_day: number | null;
+            /**
+             * Level
+             * @enum {string}
+             */
+            level: "ok" | "warning" | "critical" | "unknown";
+            /** Log Bytes */
+            log_bytes: number | null;
+            /** Observed At */
+            observed_at: string | null;
+            /** Total Bytes */
+            total_bytes: number | null;
+            /** Used Percent */
+            used_percent: number | null;
+            /** Wal Bytes */
+            wal_bytes: number | null;
+        };
         /** DatabaseSnapshot */
         DatabaseSnapshot: {
             /**
@@ -29853,10 +29930,17 @@ export interface components {
         };
         /** DuelingSliceView */
         DuelingSliceView: {
+            /** Archive Verified At */
+            archive_verified_at?: string | null;
             /** Attempts */
             attempts: number;
             /** Bench Version */
             bench_version: number;
+            /**
+             * Bytes Archived
+             * @default false
+             */
+            bytes_archived: boolean;
             /** Bytes Pruned */
             bytes_pruned: boolean;
             /** Columns */
@@ -56426,6 +56510,213 @@ export interface components {
              */
             jaccard_threshold: number;
         };
+        /** SliceArchiveFailure */
+        SliceArchiveFailure: {
+            /** Attempts */
+            attempts: number;
+            /** Error */
+            error: string | null;
+            /**
+             * Preparation Id
+             * Format: uuid
+             */
+            preparation_id: string;
+            /** Retry At */
+            retry_at: string | null;
+            /**
+             * Season Id
+             * Format: uuid
+             */
+            season_id: string;
+        };
+        /** SliceArchiveSettings */
+        SliceArchiveSettings: {
+            /**
+             * Max Slices Per Tick
+             * @default 10
+             */
+            max_slices_per_tick: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "dry_run" | "copy" | "archive";
+        };
+        /** SliceArchiveSettingsRequest */
+        SliceArchiveSettingsRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Reason */
+            reason: string;
+            settings: components["schemas"]["SliceArchiveSettings"];
+        };
+        /** SliceArchiveSettingsRevisionView */
+        SliceArchiveSettingsRevisionView: {
+            /** Actor */
+            actor: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Max Slices Per Tick
+             * @default 10
+             */
+            max_slices_per_tick: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "dry_run" | "copy" | "archive";
+            /** Parent Revision */
+            parent_revision: number;
+            /** Reason */
+            reason: string;
+            /** Revision */
+            revision: number;
+        };
+        /** SliceArchiveStatusResponse */
+        SliceArchiveStatusResponse: {
+            /** Archived Raw Bytes */
+            archived_raw_bytes: number;
+            /** Archived Rows */
+            archived_rows: number;
+            /** Archived Stored Bytes */
+            archived_stored_bytes: number;
+            /** Bytes In Database */
+            bytes_in_database: number;
+            /** Copied Rows */
+            copied_rows: number;
+            /** Database Bytes */
+            database_bytes: number;
+            disk: components["schemas"]["DatabaseDiskStatus"];
+            /** Eligible Bytes */
+            eligible_bytes: number;
+            /** Eligible Rows */
+            eligible_rows: number;
+            /** Failed Rows */
+            failed_rows: number;
+            /** Failures */
+            failures: components["schemas"]["SliceArchiveFailure"][];
+            /** History */
+            history: components["schemas"]["SliceArchiveSettingsRevisionView"][];
+            /** Hold Days After Reveal */
+            hold_days_after_reveal: number;
+            last_tick: components["schemas"]["SliceArchiveTick"] | null;
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            /** Reusable Bytes */
+            reusable_bytes: number;
+            /** Rows In Database */
+            rows_in_database: number;
+            settings: components["schemas"]["SliceArchiveSettings"];
+            /** Settings Revision */
+            settings_revision: number;
+            /** Slice Growth Bytes Per Day */
+            slice_growth_bytes_per_day: number;
+            /** Table Bytes */
+            table_bytes: number;
+            verification?: components["schemas"]["SliceArchiveVerification"] | null;
+        };
+        /** SliceArchiveTick */
+        SliceArchiveTick: {
+            /** Cleared */
+            cleared: number;
+            /** Copied */
+            copied: number;
+            /** Failed */
+            failed: number;
+            /** Last Error */
+            last_error: string | null;
+            /**
+             * Last Tick At
+             * Format: date-time
+             */
+            last_tick_at: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "dry_run" | "copy" | "archive";
+            /** Raw Bytes */
+            raw_bytes: number;
+            /** Selected */
+            selected: number;
+            /** Settings Revision */
+            settings_revision: number;
+            /** Skipped */
+            skipped: number;
+            /** Stored Bytes */
+            stored_bytes: number;
+        };
+        /** SliceArchiveVerification */
+        SliceArchiveVerification: {
+            /** Detail */
+            detail: string | null;
+            /**
+             * Location
+             * @enum {string}
+             */
+            location: "archive" | "none";
+            /**
+             * Preparation Id
+             * Format: uuid
+             */
+            preparation_id: string;
+            /** Raw Bytes */
+            raw_bytes: number | null;
+            /** Slice Sha256 */
+            slice_sha256: string;
+            /** Verified */
+            verified: boolean;
+        };
+        /** SliceRestoreRequest */
+        SliceRestoreRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Reason */
+            reason: string;
+        };
+        /** SliceRestoreResponse */
+        SliceRestoreResponse: {
+            /**
+             * Keep Until
+             * Format: date-time
+             */
+            keep_until: string;
+            /**
+             * Preparation Id
+             * Format: uuid
+             */
+            preparation_id: string;
+            /** Raw Bytes */
+            raw_bytes: number;
+            /**
+             * Restored At
+             * Format: date-time
+             */
+            restored_at: string;
+            /** Slice Sha256 */
+            slice_sha256: string;
+        };
         /**
          * Sn118InfraCostRevisionRow
          * @description Audit history row for ``sn118_infra_cost_revisions``.
@@ -68061,6 +68352,111 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DuelingSeasonView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_slice_archive_api_v1_admin_generator_competition_dueling_slice_archive_get: {
+        parameters: {
+            query?: {
+                verify_preparation_id?: string | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SliceArchiveStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_slice_archive_settings_api_v1_admin_generator_competition_dueling_slice_archive_settings_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SliceArchiveSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SliceArchiveSettingsRevisionView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    restore_slice_api_v1_admin_generator_competition_dueling_slice_archive__preparation_id__restore_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                preparation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SliceRestoreRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SliceRestoreResponse"];
                 };
             };
             /** @description Validation Error */

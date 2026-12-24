@@ -682,6 +682,9 @@ describe('Backroom MCP tools', () => {
         'get_generator_scorer',
         'get_dueling_season',
         'list_dueling_slices',
+        'get_dueling_slice_archive',
+        'set_dueling_slice_archive',
+        'restore_dueling_slice',
         'list_generator_source_releases',
         'rotate_dueling_season',
         'republish_dueling_season_commitment',
@@ -1270,8 +1273,10 @@ describe('Backroom MCP tools', () => {
     // telemetry fields brings the catalog to 266,023 bytes.
     // The PoPI impact rule (list_popi_impact, record_popi_impact, impact_thresholds
     // on set_popi_settings, and the override fields on mint_popi_receipt) brings it
-    // to 270,455 bytes; keep ~1 KB headroom.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(271_500)
+    // to 270,455 bytes.
+    // The dueling slice archive trio (one read, two guarded writes) brings it to
+    // 272,464 bytes; keep ~1 KB headroom.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(273_500)
     const retiredTools = [
       'get_l2_report_canary',
       'get_l2_report_canary_preflight',

@@ -15778,6 +15778,8 @@ class DuelingSlicePreparation(Base):
     SHA-256. ``slice_bytes`` stay in Platform-private storage until every
     contributing generator's source is released and the dispute window has
     passed; after that only ``slice_sha256`` is kept (``bytes_pruned_at``).
+    Bytes no longer needed for live scoring may instead move to private object
+    storage (``archive_key``, :mod:`ditto.api_server.dueling_slice_archive`).
     """
 
     __tablename__ = "dueling_slice_preparations"
@@ -15808,6 +15810,25 @@ class DuelingSlicePreparation(Base):
     last_retry_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     last_retry_actor: Mapped[str | None] = mapped_column(Text)
     last_retry_reason: Mapped[str | None] = mapped_column(Text)
+    archive_key: Mapped[str | None] = mapped_column(Text)
+    """Private object holding the verified gzip copy; None until one was read
+    back and matched ``slice_sha256``."""
+    archive_raw_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    archive_stored_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    archive_verified_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True)
+    )
+    bytes_archived_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    """When ``slice_bytes`` was cleared because the archive copy verified."""
+    archive_restored_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True)
+    )
+    archive_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    """Consecutive failed archive attempts; 0 after a success."""
+    archive_error: Mapped[str | None] = mapped_column(Text)
+    archive_retry_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
 
     __table_args__ = (
         UniqueConstraint(
@@ -15831,8 +15852,16 @@ class DuelingSlicePreparation(Base):
         CheckConstraint(
             "(status = 'ready') = (slice_sha256 IS NOT NULL) AND "
             "(status <> 'ready' OR slice_bytes IS NOT NULL "
-            "OR bytes_pruned_at IS NOT NULL)",
+            "OR bytes_pruned_at IS NOT NULL OR bytes_archived_at IS NOT NULL)",
             name="dueling_slice_preparations_ready_check",
+        ),
+        CheckConstraint(
+            "(archive_key IS NULL) = (archive_verified_at IS NULL) AND "
+            "(archive_key IS NULL) = (archive_raw_bytes IS NULL) AND "
+            "(archive_key IS NULL) = (archive_stored_bytes IS NULL) AND "
+            "(bytes_archived_at IS NULL OR "
+            "(archive_key IS NOT NULL AND slice_bytes IS NULL))",
+            name="dueling_slice_preparations_archive_check",
         ),
         CheckConstraint(
             "slice_sha256 IS NULL OR slice_sha256 ~ '^[0-9a-f]{64}$'",
@@ -15847,6 +15876,105 @@ class DuelingSlicePreparation(Base):
             "attempts >= 0", name="dueling_slice_preparations_attempts_check"
         ),
         Index("dueling_slice_preparations_status_idx", "status", "created_at"),
+    )
+
+
+class DuelingSliceArchiveSettingsRevision(Base):
+    """Append-only operator policy for moving old slice bytes out of Postgres."""
+
+    __tablename__ = "dueling_slice_archive_settings_revisions"
+
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    parent_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    mode: Mapped[str] = mapped_column(Text, nullable=False)
+    max_slices_per_tick: Mapped[int] = mapped_column(Integer, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "mode IN ('off', 'dry_run', 'copy', 'archive')",
+            name="dueling_slice_archive_settings_mode_check",
+        ),
+        CheckConstraint(
+            "max_slices_per_tick BETWEEN 1 AND 200",
+            name="dueling_slice_archive_settings_batch_check",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) >= 8",
+            name="dueling_slice_archive_settings_reason_check",
+        ),
+        CheckConstraint(
+            "length(trim(actor)) BETWEEN 1 AND 120",
+            name="dueling_slice_archive_settings_actor_check",
+        ),
+        UniqueConstraint(
+            "parent_revision", name="dueling_slice_archive_settings_parent_key"
+        ),
+    )
+
+
+class DuelingSliceArchiveState(Base):
+    """The archiver's last tick (one row), readable from any API process."""
+
+    __tablename__ = "dueling_slice_archive_state"
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, autoincrement=False)
+    last_tick_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    settings_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    mode: Mapped[str] = mapped_column(Text, nullable=False)
+    selected: Mapped[int] = mapped_column(Integer, nullable=False)
+    copied: Mapped[int] = mapped_column(Integer, nullable=False)
+    cleared: Mapped[int] = mapped_column(Integer, nullable=False)
+    skipped: Mapped[int] = mapped_column(Integer, nullable=False)
+    failed: Mapped[int] = mapped_column(Integer, nullable=False)
+    raw_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    stored_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (
+        CheckConstraint("id = 1", name="dueling_slice_archive_state_singleton"),
+    )
+
+
+class DatabaseDiskSample(Base):
+    """Database size over time, and the database host's real free space.
+
+    SQL cannot see the filesystem, so ``host`` rows come from a timer on the
+    database VM (``roles/postgres``); Platform adds ``platform`` rows, which
+    know only the database size.
+    """
+
+    __tablename__ = "database_disk_samples"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    observed_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    database_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    filesystem_total_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    filesystem_available_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    wal_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    log_bytes: Mapped[int | None] = mapped_column(BigInteger)
+
+    __table_args__ = (
+        CheckConstraint(
+            "source IN ('host', 'platform')", name="database_disk_samples_source_check"
+        ),
+        CheckConstraint(
+            "source <> 'host' OR (filesystem_total_bytes > 0 AND "
+            "filesystem_available_bytes BETWEEN 0 AND filesystem_total_bytes "
+            "AND filesystem_total_bytes IS NOT NULL "
+            "AND filesystem_available_bytes IS NOT NULL)",
+            name="database_disk_samples_host_check",
+        ),
+        Index("database_disk_samples_source_idx", "source", "observed_at"),
     )
 
 

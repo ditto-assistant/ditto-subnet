@@ -52,6 +52,7 @@ from ditto.api_server.dashboard_seo import (
 )
 from ditto.api_server.datapipeline import create_generator
 from ditto.api_server.ditto_link import DittoLinkClient
+from ditto.api_server.dueling_slice_archive import DuelingSliceArchiver
 from ditto.api_server.edge_lane import ObjectBytesCache
 from ditto.api_server.edge_lane_settings import EdgeLaneSettingsResolver
 from ditto.api_server.efficiency import EfficiencyStateMaterializer
@@ -83,6 +84,7 @@ from ditto.api_server.endpoints import (
     admin_database_backup_router,
     admin_ditto_links_router,
     admin_dueling_router,
+    admin_dueling_slice_archive_router,
     admin_edge_lane_settings_router,
     admin_efficiency_bonus_settings_router,
     admin_emission_allocation_router,
@@ -625,6 +627,16 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             if run_background_tasks:
                 await unreleased_copy.start()
             app.state.unreleased_copy_sentinel = unreleased_copy
+            # Old dueling slice bytes to private object storage. Off by default:
+            # without a settings revision a tick is one settings read, plus an
+            # hourly database size sample.
+            slice_archiver = DuelingSliceArchiver(
+                session_maker=app.state.session_maker,
+                storage=getattr(app.state, "storage", None),
+            )
+            stack.push_async_callback(slice_archiver.aclose)
+            if run_background_tasks:
+                await slice_archiver.start()
             # Signed periodic Merkle root checkpoints for the first-seen log
             # (SN-521). Default OFF: inert until DITTO_FIRST_SEEN_LOG_ENABLED=true.
             first_seen_publisher = FirstSeenCheckpointPublisher(
@@ -1139,6 +1151,7 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(admin_burn_settings_router, prefix="/api/v1")
     app.include_router(admin_gamma_route_router, prefix="/api/v1")
     app.include_router(admin_clean_board_settings_router, prefix="/api/v1")
+    app.include_router(admin_dueling_slice_archive_router, prefix="/api/v1")
     app.include_router(admin_edge_lane_settings_router, prefix="/api/v1")
     app.include_router(admin_edge_lane_router, prefix="/api/v1")
     app.include_router(edge_router, prefix="/api/v1")

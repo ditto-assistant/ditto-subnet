@@ -1,0 +1,81 @@
+---
+# Report the host's free disk space to Platform (database_disk_samples), where
+# Backroom shows it with an estimated days until full. Only a host that names a
+# database to report to gets the timer.
+
+- name: Install the PostgreSQL disk probe
+  ansible.builtin.copy:
+    src: ditto-postgres-disk-probe.sh
+    dest: "{{ postgres_disk_probe_bin }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when: postgres_disk_probe_database | length > 0
+
+- name: Install the PostgreSQL disk probe service and timer
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - ditto-postgres-disk-probe.service
+    - ditto-postgres-disk-probe.timer
+  when: postgres_disk_probe_database | length > 0
+  notify: reload systemd (postgres)
+
+# The unit may not exist yet in check mode; that is not a failure.
+- name: Enable and start the PostgreSQL disk probe timer
+  ansible.builtin.systemd:
+    name: ditto-postgres-disk-probe.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+  register: postgres_disk_probe_timer
+  failed_when:
+    - postgres_disk_probe_timer.failed | default(false)
+    - not (ansible_check_mode and 'Could not find' in (postgres_disk_probe_timer.msg | default('')))
+  when: postgres_disk_probe_database | length > 0
+
+- name: Inspect an installed PostgreSQL disk probe timer
+  ansible.builtin.stat:
+    path: /etc/systemd/system/ditto-postgres-disk-probe.timer
+  register: postgres_disk_probe_timer_file
+  when: postgres_disk_probe_database | length == 0
+
+- name: Stop and disable the PostgreSQL disk probe timer when no database is named
+  ansible.builtin.systemd:
+    name: ditto-postgres-disk-probe.timer
+    enabled: false
+    state: stopped
+  when:
+    - postgres_disk_probe_database | length == 0
+    - postgres_disk_probe_timer_file.stat.exists
+
+- name: Inspect an installed PostgreSQL disk probe service
+  ansible.builtin.stat:
+    path: /etc/systemd/system/ditto-postgres-disk-probe.service
+  register: postgres_disk_probe_service_file
+  when: postgres_disk_probe_database | length == 0
+
+- name: Stop a running PostgreSQL disk probe when no database is named
+  ansible.builtin.systemd:
+    name: ditto-postgres-disk-probe.service
+    state: stopped
+  when:
+    - postgres_disk_probe_database | length == 0
+    - postgres_disk_probe_service_file.stat.exists
+
+# The service unit carries the previous database name, so a leftover copy could
+# still be started by hand and write to it.
+- name: Remove the PostgreSQL disk probe when no database is named
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/ditto-postgres-disk-probe.timer
+    - /etc/systemd/system/ditto-postgres-disk-probe.service
+    - "{{ postgres_disk_probe_bin }}"
+  when: postgres_disk_probe_database | length == 0
+  notify: reload systemd (postgres)

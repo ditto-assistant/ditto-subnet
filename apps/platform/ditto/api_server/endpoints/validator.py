@@ -1905,6 +1905,7 @@ async def _dueling_lease_fields(
             now=now,
             priority=priority,
             season_duel=season_duel,
+            storage=getattr(request.app.state, "storage", None),
         )
     except DuelingSliceUnavailable as exc:
         raise HTTPException(

@@ -144,11 +144,14 @@ import {
 } from '../lib/mac-compute.schemas'
 import {
   fetchDuelingSeason,
+  fetchDuelingSliceArchive,
   listDuelingSlices,
   listGeneratorSourceReleases,
   republishDuelingSeasonCommitment,
+  restoreDuelingSlice,
   retryDuelingSlicePreparation,
   rotateDuelingSeason,
+  setDuelingSliceArchive,
 } from './dueling.service'
 import {
   fetchGeneratorBoard,
@@ -195,11 +198,14 @@ import {
 } from './generator-competition.service'
 import {
   getDuelingSeasonInputSchema,
+  getDuelingSliceArchiveInputSchema,
   listDuelingSlicesInputSchema,
   listGeneratorSourceReleasesInputSchema,
   republishDuelingCommitmentInputSchema,
+  restoreDuelingSliceInputSchema,
   retryDuelingSliceInputSchema,
   rotateDuelingSeasonInputSchema,
+  setDuelingSliceArchiveInputSchema,
 } from '../lib/dueling.schemas'
 import {
   closeGeneratorRoundInputSchema,
@@ -928,11 +934,14 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   preview_generator_round: 'What a round opened now would freeze + blockers.',
   get_generator_round_loop: 'Round driver last tick, actions, errors, skips.',
   get_generator_scorer: 'Generator scorer versions, case bounds, grading versions, last poll.',
-  get_dueling_season: 'Dueling seasons: target, current, next, columns, batteries, means.',
-  list_dueling_slices: 'Dueling slice preps: status, attempts, latency, digests.',
-  list_generator_source_releases: 'Paid/pinned generator source release clocks and status.',
+  get_dueling_season: 'Dueling seasons: columns, batteries, means.',
+  list_dueling_slices: 'Dueling slice preps: status, latency, digests.',
+  get_dueling_slice_archive: 'Slice archive and DB disk status.',
+  set_dueling_slice_archive: 'Set slice archive mode. Write.',
+  restore_dueling_slice: 'Restore one archived slice. Write.',
+  list_generator_source_releases: 'Generator source release clocks and status.',
   rotate_dueling_season: 'Rotate dueling season; confirm ROTATE DUELING SEASON. Write.',
-  republish_dueling_season_commitment: 'Re-elect validators to publish dds1 season commitment. Write.',
+  republish_dueling_season_commitment: 'Re-elect season commitment publishers. Write.',
   retry_dueling_slice_preparation: 'Re-queue failed dueling slice; RETRY DUELING SLICE {id}. Write.',
   tick_generator_rounds: 'Run one idempotent round-driver tick. Write.',
   get_generator_round_dataset: 'Page closed round dataset bytes by offset. Artifact.',
@@ -2067,9 +2076,27 @@ export function createBackroomMcpServer(props: McpGrantProps) {
 
   registerTool('list_dueling_slices', {
     title: 'List dueling slices',
-    description: 'Dueling slice preparations, newest first: one per (season, run_seed), reserved when a bench v16+ lease finds no ready slice (the lease answers 503 with Retry-After meanwhile) and built by the trusted generator scorer. Each row has status (pending, leased, ready, failed), requested_by (priority tier: season_duel, lease_priority, lease, prewarm), lease_expires_at (in-flight scorer lease deadline), attempts, error, scorer version, slice_sha256 and size (never the bytes; bytes_pruned once retention dropped them), per-column results (substituted when a pinned generator failed on that seed and the public default filled it), and latency from reservation to ready or failed; latency_p50/p95 summarize the page and counts covers the whole filter. For a failed preparation it also shows retries, the last retry actor, time and reason, retryable and retry_refusal (see retry_dueling_slice_preparation). Filter by seasonId, status, or one preparationId. Requires backroom:read.',
+    description: 'Dueling slice preparations, newest first: one per (season, run_seed), reserved when a bench v16+ lease finds no ready slice (the lease answers 503 with Retry-After meanwhile) and built by the trusted generator scorer. Each row has status (pending, leased, ready, failed), requested_by (priority tier: season_duel, lease_priority, lease, prewarm), lease_expires_at (in-flight scorer lease deadline), attempts, error, scorer version, slice_sha256 and size (never the bytes; bytes_pruned once retention dropped them, bytes_archived once they moved to private storage, where leases still read them), per-column results (substituted when a pinned generator failed on that seed and the public default filled it), and latency from reservation to ready or failed; latency_p50/p95 summarize the page and counts covers the whole filter. For a failed preparation it also shows retries, the last retry actor, time and reason, retryable and retry_refusal (see retry_dueling_slice_preparation). Filter by seasonId, status, or one preparationId. Requires backroom:read.',
     inputSchema: listDuelingSlicesInputSchema, annotations: toolAnnotations('read'),
   }, async (input) => result(await listDuelingSlices(input)))
+
+  registerTool('get_dueling_slice_archive', {
+    title: 'Get dueling slice archive',
+    description: 'Old dueling slice bytes leaving Postgres for private object storage, and the database host\'s disk. settings.mode: off, dry_run (compresses one batch per revision in memory, writes no object and no slice), copy (uploads and verifies, keeps the database bytes), archive (also clears them, only after reading the stored copy back against slice_sha256). bytes_in_database, eligible_* (what archive would clear now: season revealed at least hold_days_after_reveal ago, no live or recently expired ticket, no running Cathedral lease, not recently restored), copied_rows, archived_*, failures with retry_at, slice_growth_bytes_per_day, last_tick. reusable_bytes is free space inside the table file: new slices reuse it; clearing bytes does not shrink the disk. disk comes from the database host\'s own 30-minute probe (unknown until its Ansible role is converged): level is warning at 80% used or 14 days left, critical at 90% or 5 days; log_bytes are PostgreSQL text logs on the same disk. verifyPreparationId also reads that slice\'s archived object and reports whether its digest matches. Never returns slice bytes. Requires backroom:read.',
+    inputSchema: getDuelingSliceArchiveInputSchema, annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchDuelingSliceArchive(input)))
+
+  registerTool('set_dueling_slice_archive', {
+    title: 'Set dueling slice archive',
+    description: 'Append one audited slice archive settings revision. Go off, dry_run, copy, archive in that order and read get_dueling_slice_archive after each: move on only with failed_rows 0. off stops it within a minute; slices already archived stay archived and readable. expectedRevision is settings_revision from that read. Confirmation: APPLY DUELING SLICE ARCHIVE SETTINGS. Requires backroom:write.',
+    inputSchema: setDuelingSliceArchiveInputSchema, annotations: toolAnnotations('write', true),
+  }, async (input) => write(() => setDuelingSliceArchive(input, props.session.email)))
+
+  registerTool('restore_dueling_slice', {
+    title: 'Restore dueling slice',
+    description: 'Put one archived slice\'s verified bytes back in Postgres, for example to reproduce a disputed score. Refused unless the slice is archived and its object matches slice_sha256. The archiver leaves it alone until keep_until. Leases do not need this: they read the archive themselves. Confirmation: RESTORE DUELING SLICE {preparationId}. The reason is audited. Requires backroom:write.',
+    inputSchema: restoreDuelingSliceInputSchema, annotations: toolAnnotations('write', false),
+  }, async (input) => write(() => restoreDuelingSlice(input, props.session.email)))
 
   registerTool('list_generator_source_releases', {
     title: 'List generator source releases',

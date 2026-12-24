@@ -62,6 +62,9 @@ from ditto.api_server.endpoints.admin_ditto_links import (
 from ditto.api_server.endpoints.admin_dueling import (
     router as admin_dueling_router,
 )
+from ditto.api_server.endpoints.admin_dueling_slice_archive import (
+    router as admin_dueling_slice_archive_router,
+)
 from ditto.api_server.endpoints.admin_edge_lane_settings import (
     router as admin_edge_lane_settings_router,
 )
@@ -305,6 +308,7 @@ __all__ = [
     "admin_burn_settings_router",
     "admin_gamma_route_router",
     "admin_clean_board_settings_router",
+    "admin_dueling_slice_archive_router",
     "admin_edge_lane_settings_router",
     "admin_track_share_settings_router",
     "admin_emission_allocation_router",

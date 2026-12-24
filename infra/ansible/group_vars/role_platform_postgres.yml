@@ -125,6 +125,9 @@ postgres_log_gc_enabled: true
 postgres_log_gc_retention_days: 7
 postgres_log_gc_max_total_mb: 6144
 
+# --- Host disk probe: feeds Backroom get_dueling_slice_archive ---
+postgres_disk_probe_database: ditto_platform_prod
+
 # --- Attached 50 GB data disk: still NOT mounted (deliberate) ---
 # ditto-pg-platform-data is attached by Terraform with no filesystem, so PGDATA,
 # WAL, and the logs all remain on the boot disk. Mounting it is safe and

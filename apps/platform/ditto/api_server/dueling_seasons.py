@@ -108,6 +108,11 @@ from ditto.api_models.generator_round_validator import accepted_grading_versions
 from ditto.api_server.dueling_season_commitments import (
     settle_season_commitment_publications,
 )
+from ditto.api_server.dueling_slice_archive import (
+    SliceArchiveError,
+    SliceArchiveUnavailable,
+    load_archived_slice,
+)
 from ditto.api_server.generator_source_releases import (
     prune_released_slice_bytes,
     sync_generator_source_releases,
@@ -142,6 +147,7 @@ if TYPE_CHECKING:
     )
     from ditto.api_server.generator_competition import ResolvedSettings
     from ditto.api_server.generator_rounds import ChainPosition, RoundClock
+    from ditto.api_server.storage import S3StorageClient
     from ditto.db.queries.dueling_season_window import DuelingSeasonWindow
 
 logger = logging.getLogger(__name__)
@@ -3594,6 +3600,7 @@ async def resolve_dueling_slice(
     now: datetime,
     priority: bool = False,
     season_duel: bool = False,
+    storage: S3StorageClient | None = None,
 ) -> DuelingLeaseSlice:
     """The ready slice for ``(season, run_seed)``, or reserve one and refuse.
 
@@ -3602,8 +3609,71 @@ async def resolve_dueling_slice(
     A ticket that already holds a slice for this seed keeps it, even after its
     season closed, so quorum re-leases and retries run the same bytes;
     otherwise the open season of ``bench_version`` serves. Concurrent leases
-    of one seed share one preparation row; existing pinned bytes win.
+    of one seed share one preparation row; existing pinned bytes win. Bytes
+    moved to the archive are read back from ``storage`` and checked against
+    the same digest, after this transaction ends so it holds no connection
+    while object storage answers.
     """
+    resolved = await _resolve_slice_row(
+        sessions,
+        bench_version=bench_version,
+        run_seed=run_seed,
+        pinned_season_id=pinned_season_id,
+        pinned_slice_sha256=pinned_slice_sha256,
+        now=now,
+        priority=priority,
+        season_duel=season_duel,
+    )
+    if isinstance(resolved, DuelingLeaseSlice):
+        return resolved
+    try:
+        raw = await load_archived_slice(
+            storage, key=resolved.key, slice_sha256=resolved.slice_sha256
+        )
+    except SliceArchiveError as error:
+        logger.error(
+            "dueling slice archive read failed season=%s sha=%s: %s",
+            resolved.season_id,
+            resolved.slice_sha256,
+            error,
+        )
+        raise DuelingSliceUnavailable(
+            f"archived dueling slice is not readable: {error}",
+            retry_after=60 if isinstance(error, SliceArchiveUnavailable) else 300,
+        ) from error
+    return DuelingLeaseSlice(resolved.season_id, raw, resolved.slice_sha256)
+
+
+@dataclass(frozen=True)
+class _ArchivedSlice:
+    season_id: UUID
+    key: str
+    slice_sha256: str
+
+
+def _ready_slice(
+    row: DuelingSlicePreparation,
+) -> DuelingLeaseSlice | _ArchivedSlice | None:
+    """Where a ready row's bytes are, or None once they were pruned."""
+    assert row.slice_sha256 is not None
+    if row.slice_bytes is not None:
+        return DuelingLeaseSlice(row.season_id, row.slice_bytes, row.slice_sha256)
+    if row.archive_key is not None:
+        return _ArchivedSlice(row.season_id, row.archive_key, row.slice_sha256)
+    return None
+
+
+async def _resolve_slice_row(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    bench_version: int,
+    run_seed: int,
+    pinned_season_id: UUID | None,
+    pinned_slice_sha256: str | None,
+    now: datetime,
+    priority: bool,
+    season_duel: bool,
+) -> DuelingLeaseSlice | _ArchivedSlice:
     target_requested_by = (
         "season_duel" if season_duel else ("lease_priority" if priority else "lease")
     )
@@ -3623,10 +3693,9 @@ async def resolve_dueling_slice(
             # one the ticket was served (its digest); any other row is a new
             # seed's preparation and resolves through the open season below.
             if pinned is not None and pinned.slice_sha256 == pinned_slice_sha256:
-                if pinned.status == "ready" and pinned.slice_bytes is not None:
-                    return DuelingLeaseSlice(
-                        pinned_season_id, pinned.slice_bytes, pinned_slice_sha256
-                    )
+                served = _ready_slice(pinned) if pinned.status == "ready" else None
+                if served is not None:
+                    return served
                 raise DuelingSliceUnavailable(
                     "the ticket's pinned dueling slice is no longer servable; "
                     "operator review required (list_dueling_slices)",
@@ -3646,14 +3715,14 @@ async def resolve_dueling_slice(
             )
         )
         if row is not None and row.status == "ready":
-            if row.slice_bytes is None:
+            served = _ready_slice(row)
+            if served is None:
                 raise DuelingSliceUnavailable(
                     "dueling slice bytes were pruned; operator review required "
                     "(list_dueling_slices)",
                     retry_after=300,
                 )
-            assert row.slice_sha256 is not None
-            return DuelingLeaseSlice(season.id, row.slice_bytes, row.slice_sha256)
+            return served
         if row is None:
             await _lock_slice_admission(session)
             row = await session.scalar(
@@ -3664,16 +3733,14 @@ async def resolve_dueling_slice(
             )
             if row is not None:
                 if row.status == "ready":
-                    if row.slice_bytes is None:
+                    served = _ready_slice(row)
+                    if served is None:
                         raise DuelingSliceUnavailable(
                             "dueling slice bytes were pruned; operator review required "
                             "(list_dueling_slices)",
                             retry_after=300,
                         )
-                    assert row.slice_sha256 is not None
-                    return DuelingLeaseSlice(
-                        season.id, row.slice_bytes, row.slice_sha256
-                    )
+                    return served
                 await _promote_slice_request(session, row, target_requested_by)
                 status = row.status
             else:

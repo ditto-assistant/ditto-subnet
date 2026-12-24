@@ -281,6 +281,73 @@ describe('dueling season tools', () => {
     }
   })
 
+  it('reads the slice archive and guards its settings and restore', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
+    const status = {
+      observed_at: '2026-12-23T12:00:00Z',
+      settings: { mode: 'copy', max_slices_per_tick: 10 }, settings_revision: 2, history: [],
+      hold_days_after_reveal: 7, rows_in_database: 5, bytes_in_database: 500, eligible_rows: 2,
+      eligible_bytes: 200, copied_rows: 2, archived_rows: 0, archived_raw_bytes: 0,
+      archived_stored_bytes: 0, failed_rows: 0, failures: [], slice_growth_bytes_per_day: 70,
+      table_bytes: 900, reusable_bytes: 100, database_bytes: 4000, last_tick: null,
+      disk: {
+        level: 'warning', detail: '82.0% used', observed_at: '2026-12-23T11:45:00Z',
+        total_bytes: 100, available_bytes: 18, used_percent: 82, wal_bytes: 2, log_bytes: 35,
+        growth_bytes_per_day: 1, days_until_full: 18,
+      },
+      verification: null,
+    }
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method !== 'POST') return Response.json(status)
+      if (url.endsWith('/slice-archive/settings')) {
+        return Response.json({
+          revision: 3, parent_revision: 2, mode: 'archive', max_slices_per_tick: 20,
+          reason: 'copies verified', actor: session.email, created_at: '2026-12-23T12:00:00Z',
+        })
+      }
+      return Response.json({
+        preparation_id: PREP, slice_sha256: 'ab'.repeat(32), raw_bytes: 9,
+        restored_at: '2026-12-23T12:00:00Z', keep_until: '2026-12-30T12:00:00Z',
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
+    try {
+      expect(json(await client.callTool({
+        name: 'get_dueling_slice_archive', arguments: { verifyPreparationId: PREP },
+      }))).toMatchObject({ disk: { level: 'warning', days_until_full: 18 } })
+      expect(fetchMock.mock.calls[0][0]).toContain(`verify_preparation_id=${PREP}`)
+
+      const change = {
+        expectedRevision: 2, mode: 'archive', maxSlicesPerTick: 20, reason: 'copies verified',
+      }
+      const refused = await client.callTool({
+        name: 'set_dueling_slice_archive', arguments: { ...change, confirmation: 'yes' },
+      })
+      expect(refused.isError).toBe(true)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      await client.callTool({
+        name: 'set_dueling_slice_archive',
+        arguments: { ...change, confirmation: 'APPLY DUELING SLICE ARCHIVE SETTINGS' },
+      })
+      expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({
+        expected_revision: 2, settings: { mode: 'archive', max_slices_per_tick: 20 },
+        reason: 'copies verified', actor: session.email,
+        confirmation: 'APPLY DUELING SLICE ARCHIVE SETTINGS',
+      })
+      expect(json(await client.callTool({
+        name: 'restore_dueling_slice',
+        arguments: {
+          preparationId: PREP, reason: 'reproduce a dispute',
+          confirmation: `RESTORE DUELING SLICE ${PREP}`,
+        },
+      }))).toMatchObject({ raw_bytes: 9 })
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
   it('shows the on-chain commitment and guards its republish', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
     const committed = {
