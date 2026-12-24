@@ -1,8 +1,7 @@
-// Decide, per pm2 app, whether a deploy can reload in place or must recreate.
+// Decide, per pm2 app, whether a deploy starts it or replaces it, and say why.
 //
 // WHY THIS EXISTS: `pm2 reload <ecosystem.config.js>` does NOT reconcile the
-// fields that determine how a process is launched. It rewrites `args`, env, and
-// most tunables, but the already-saved `script`, `interpreter`,
+// fields that determine how a process is launched. The already-saved `script`, `interpreter`,
 // `interpreter_args`, `exec_mode`, and `cwd` are kept from pm2's dump. Change
 // `script` and reload, and pm2 relaunches the OLD binary with the NEW args.
 //
@@ -13,14 +12,21 @@
 // `waiting restart` with pid 0 and the site served 502 until an operator ran
 // `pm2 delete` + a fresh `pm2 start`.
 //
+// It does not reconcile the environment of an online app either, even with
+// `--update-env` (reproduced with pm2 7.0.3): a changed .env was ignored by two
+// deploys in December 2026. `pm2 restart <name> --update-env` does load it, but
+// it lets .env override the app's own `env` block, so the standby would take the
+// primary's database pool size. Only delete + start applies both correctly, and
+// in fork mode it stops the port exactly as a reload does. So a deploy never
+// reloads; a known app is always recreated.
+//
 // Usage:  pm2 jlist | node scripts/pm2_deploy_plan.js scripts/ecosystem.config.js
 //
 // Emits one TAB-separated line per app in the ecosystem file:
 //   <action>\t<name>\t<role>\t<err_log>\t<script>\t<reason>
 //
 //   action  start    -- not known to pm2; needs a first `pm2 start`
-//           recreate -- launch identity drifted; needs `pm2 delete` + `pm2 start`
-//           reload   -- launch identity matches; `pm2 reload` is safe
+//           recreate -- known to pm2; needs `pm2 delete` + `pm2 start`
 //   role    service  -- long-lived (autorestart on); must end up `online`
 //           oneshot  -- autorestart:false; `stopped` is a correct terminal state
 //
@@ -96,7 +102,7 @@ try {
  * pm2 prints a "Spawning PM2 daemon" banner on stdout ahead of the JSON when the
  * daemon is not already running (observed on a cold host), so slice from the
  * first `[`. An unparseable or empty list means "pm2 knows nothing", which
- * degrades to planning a fresh `start` -- never to a silent `reload`.
+ * degrades to planning a fresh `start`.
  */
 function parseJlist(raw) {
   const start = raw.indexOf("[");
@@ -172,16 +178,8 @@ for (const app of apps) {
   );
   compare(reasons, "cwd", canonical(appCwd), canonical(env.pm_cwd));
 
-  // `args` is deliberately NOT compared: pm2 reload *does* reconcile it, so a
-  // changed arg list is not a reason to give up an in-place reload.
-
-  if (reasons.length > 0) {
-    console.log(
-      ["recreate", name, role, errLog, wantScript, reasons.join("; ")].join("\t"),
-    );
-  } else {
-    console.log(
-      ["reload", name, role, errLog, wantScript, "launch identity matches"].join("\t"),
-    );
-  }
+  // The reasons only explain drift to the operator; the action does not depend
+  // on them, because an app with no drift still has to load current settings.
+  const reason = reasons.length > 0 ? reasons.join("; ") : "load current settings";
+  console.log(["recreate", name, role, errLog, wantScript, reason].join("\t"));
 }

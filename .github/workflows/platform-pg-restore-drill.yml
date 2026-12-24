@@ -1,21 +1,98 @@
 name: Platform PostgreSQL restore drill
 
+# Two tasks share this file because the backup reader identity is bound to this
+# exact workflow. platform-pg-backup-monitor.yml reads the two run names to tell
+# them apart and alerts the owner; keep the names in step with monitor.py.
+run-name: >-
+  ${{ (github.event.schedule == '40 1,7,13,19 * * *' || inputs.task == 'check')
+  && 'Platform PostgreSQL backup check' || 'Platform PostgreSQL restore drill' }}
+
 on:
   schedule:
     - cron: "17 8 * * 0"
-  workflow_dispatch: {}
+    # 19:40 is just after a missed 06:30 backup makes the last one 36 hours old.
+    - cron: "40 1,7,13,19 * * *"
+  workflow_dispatch:
+    inputs:
+      task:
+        description: Restore the newest backup, or only check that it is recent and complete
+        type: choice
+        options: [restore, check]
+        default: restore
 
 permissions:
   contents: read
   id-token: write
 
-concurrency:
-  group: platform-pg-restore-drill
-  cancel-in-progress: false
-
 jobs:
+  check:
+    if: >-
+      github.repository == 'ditto-assistant/ditto-subnet' && github.ref == 'refs/heads/main'
+      && (github.event.schedule == '40 1,7,13,19 * * *' || inputs.task == 'check')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: prod
+    concurrency:
+      group: platform-pg-backup-check
+      cancel-in-progress: false
+    steps:
+      - name: Set the private runner staging directory
+        run: echo "PG_RESTORE_DIRECTORY=$RUNNER_TEMP/platform-pg-check" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_PG_RESTORE_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_PG_RESTORE_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Install only hash-locked dependencies
+        run: |
+          set -euo pipefail
+          umask 077
+          uv --no-config venv --python 3.12 "$RUNNER_TEMP/platform-pg-check-venv"
+          uv --no-config pip install \
+            --python "$RUNNER_TEMP/platform-pg-check-venv/bin/python" \
+            --only-binary=:all: --require-hashes \
+            -r infra/scripts/pg-restore/requirements.txt
+
+      - name: Consume only the backup reader credentials
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 "$PG_RESTORE_DIRECTORY"
+          gcloud secrets versions access latest --project=ditto-subnet \
+            --secret=platform-pg-backup-reader-access-key-id > "$PG_RESTORE_DIRECTORY/access-key-id"
+          gcloud secrets versions access latest --project=ditto-subnet \
+            --secret=platform-pg-backup-reader-secret-access-key > "$PG_RESTORE_DIRECTORY/secret-access-key"
+
+      - name: Check that the newest backup is recent and complete
+        run: >-
+          "$RUNNER_TEMP/platform-pg-check-venv/bin/python" -I
+          infra/scripts/pg-restore/check-backup.py
+
+      - name: Remove runner copies
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -d "$PG_RESTORE_DIRECTORY" ]; then
+            find "$PG_RESTORE_DIRECTORY" -type f -exec shred -u -- {} +
+            rm -rf -- "$PG_RESTORE_DIRECTORY"
+          fi
+
   restore:
-    if: github.repository == 'ditto-assistant/ditto-subnet' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'ditto-assistant/ditto-subnet' && github.ref == 'refs/heads/main'
+      && github.event.schedule != '40 1,7,13,19 * * *' && inputs.task != 'check'
+    concurrency:
+      group: platform-pg-restore-drill
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     environment: prod

@@ -1,0 +1,6 @@
+{
+  "keys": [
+    { "name": "backup writer", "created": "2026-12-24", "expires": "2027-12-24" },
+    { "name": "backup reader", "created": "2026-12-24", "expires": "2027-12-24" }
+  ]
+}

@@ -172,7 +172,7 @@ npm install -g pm2           # one-time, if not present
 ./scripts/start.sh           # infra up + migrate + start API under pm2
 pm2 logs ditto-api           # tail logs
 pm2 status                   # process state
-./scripts/update.sh          # git pull + uv sync + migrate + pm2 reload + health gate
+./scripts/update.sh          # git pull + uv sync + migrate + pm2 recreate + health and settings gate
 ./scripts/stop.sh            # stop the API process
 ./scripts/profile-python.sh --seconds 30  # bounded py-spy capture on a deployed VM
 ```
@@ -183,22 +183,22 @@ pm2 status                   # process state
   [`docs/PERFORMANCE-PROFILING.md`](../../docs/PERFORMANCE-PROFILING.md).
 - `pm2 startup` + `pm2 save` will resurrect the process across host reboots.
 - **Updates are not zero-downtime.** The app runs as a single `fork`-mode pm2
-  process, so `pm2 reload` has no second instance to shift traffic onto and
-  degrades to a stop/start: expect ~6s of refused connections per deploy
+  process, so replacing it is a stop/start: expect ~6s of refused connections per deploy
   (measured). Cluster mode would close that gap and is an open operator
-  decision, not something the reload command papers over today.
-- **`pm2 reload` does not reconcile how a process is launched.** `script`,
-  `interpreter`, `interpreter_args`, `exec_mode`, and `cwd` are kept from pm2's
-  saved dump even when `ecosystem.config.js` changes them; `args` and env *are*
-  reconciled. Changing `script` and reloading therefore runs the OLD program
-  with the NEW args, which is how a deploy once left the API in `waiting
-  restart` with pid 0 while the site served 502. `scripts/update.sh` now diffs
-  the running launch identity against the config
-  ([`scripts/pm2_deploy_plan.js`](scripts/pm2_deploy_plan.js)) and does
-  `pm2 delete` + `pm2 start` for that app when they differ, so this is handled;
-  if you ever bypass `update.sh`, recreate the app rather than reloading it.
+  decision. When the standby is enabled it serves while the primary restarts.
+- **A deploy never uses `pm2 reload`.** Reload keeps the old `script`,
+  `interpreter`, `interpreter_args`, `exec_mode` and `cwd`, and it keeps the old
+  environment of an online app even with `--update-env`. `pm2 restart <app>
+  --update-env` loads `.env` but lets it override the app's own `env` block in
+  `ecosystem.config.js`. `scripts/update.sh` therefore always does `pm2 delete` +
+  `pm2 start`, standby first. If you bypass `update.sh`, do the same.
+- **A deploy only passes when the process has the settings on disk.** After the
+  health and commit checks, [`scripts/pm2_env_check.js`](scripts/pm2_env_check.js)
+  compares a digest of every setting in `.env` and `.env.deploy` with the running
+  process's own environment. It prints the names of settings that differ, never
+  values or digests. If the standby fails this check the primary is not touched.
 - **`update.sh` fails the deploy if the app does not come back.** After
-  starting or reloading it polls `/health` on the local port and exits non-zero
+  starting it, it polls `/health` on the local port and exits non-zero
   with the tail of `logs/ditto-api.err.log` if the API is not serving within
   `DITTO_HEALTH_TIMEOUT` (default 120s). The one-shot image-cleanup job is
   cron-driven with `autorestart: false`, so `stopped` is its correct state and
