@@ -42,14 +42,25 @@ owner bootstrap documented in
 containers and the restore identity then use protected `gcp-subnet-recovery`
 plan/apply. The owner bootstrap is not a public workflow root choice.
 
-## Privileged changes in ditto-app-dev
+## Privileged changes in ditto-app-dev and sn118-gamma-custody
 
-For gcp-platform, gcp-preview and gcp-collector-custody the routine job rejects
+For gcp-platform, gcp-preview, gcp-collector-custody and gcp-gamma-custody
+the routine job rejects
 the whole saved plan if it changes a Google IAM binding, service account,
 custom role or federation resource. This includes mixed plans. CI can inspect
-roles, accounts and pools and attach the specific runtime accounts managed in
+roles, accounts and pools and attach the specific ditto-app-dev runtime accounts managed in
 the infra repository under terraform/envs/gcp-apply-identity. Add new runtimes
 there before using them. Do not restore project-wide administrator grants.
+
+Gamma uses its own operator and bootstrap state. For existing registration
+and transfer signers, first apply only google_service_account_iam_member.apply_signer
+and the two new viewer bindings in gcp-gamma-custody-bootstrap. Verify both
+account policies before removing the three project grants with a fresh plan.
+For a new environment, provision the signer identities with an authorized
+custody operator before adding attachment bindings. Remove bindings before
+retiring a signer. Run the existing --gamma-project custody scope check on
+every Gamma workload plan, including operator plans. Never mix state buckets.
+Compute, IAP, mailbox and secret policy administration remain sensitive powers.
 
 For privileged changes have another reviewer check the proposed access and
 record approval on the PR. An authorized operator uses their own audited

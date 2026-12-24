@@ -12,8 +12,11 @@ terraform {
 }
 
 provider "google" {
-  project = "sn118-gamma-custody"
-  region  = "us-central1"
+  # Org Policy requires a quota project for operator ADC.
+  user_project_override = true
+  billing_project       = "sn118-gamma-custody"
+  project               = "sn118-gamma-custody"
+  region                = "us-central1"
 }
 
 resource "google_project" "custody" {
@@ -111,9 +114,18 @@ resource "google_project_iam_custom_role" "manual_mailbox" {
 locals {
   deployment_roles = {
     plan  = ["roles/compute.viewer", "roles/iam.serviceAccountViewer", "roles/iam.roleViewer", "roles/iap.viewer", "roles/browser", "projects/sn118-gamma-custody/roles/gammaSecretMetadataPlan", "projects/sn118-gamma-custody/roles/gammaManualMailboxPlan"]
-    apply = ["roles/compute.admin", "roles/iam.serviceAccountAdmin", "roles/iam.serviceAccountUser", "roles/iam.roleAdmin", "roles/iap.admin", "roles/browser", "projects/sn118-gamma-custody/roles/gammaSecretMetadataApply", "projects/sn118-gamma-custody/roles/gammaManualMailboxApply"]
+    apply = ["roles/compute.admin", "roles/iam.serviceAccountViewer", "roles/iam.roleViewer", "roles/iap.admin", "roles/browser", "projects/sn118-gamma-custody/roles/gammaSecretMetadataApply", "projects/sn118-gamma-custody/roles/gammaManualMailboxApply"]
   }
   grants = merge([for purpose, roles in local.deployment_roles : { for role in roles : "${purpose}:${role}" => { purpose = purpose, role = role } }]...)
+}
+
+# Existing signer accounts are owned by the isolated custody state. Bootstrap
+# only manages the additive attachment policy for the routine apply identity.
+resource "google_service_account_iam_member" "apply_signer" {
+  for_each           = toset(["registration", "transfer"])
+  service_account_id = "projects/sn118-gamma-custody/serviceAccounts/sn118-collector-${each.key}@sn118-gamma-custody.iam.gserviceaccount.com"
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${google_service_account.terraform["apply"].email}"
 }
 
 resource "google_project_iam_member" "deployment" {

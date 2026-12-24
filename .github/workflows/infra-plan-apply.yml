@@ -446,8 +446,8 @@ jobs:
           cd "${{ steps.root.outputs.path }}"
           sha256sum -c tfplan.sha256
 
-      - name: Require an operator for IAM writes in ditto-app-dev
-        if: inputs.root == 'gcp-platform' || inputs.root == 'gcp-preview' || inputs.root == 'gcp-collector-custody'
+      - name: Require an operator for platform and custody IAM writes
+        if: inputs.root == 'gcp-platform' || inputs.root == 'gcp-preview' || inputs.root == 'gcp-collector-custody' || inputs.root == 'gcp-gamma-custody'
         run: |
           set -euo pipefail
           terraform -chdir=${{ steps.root.outputs.path }} show -json tfplan |
