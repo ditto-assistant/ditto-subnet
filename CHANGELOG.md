@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.571.1 (2026-12-24)
+
+### Bug Fixes
+
+- **infra**: Isolate the hosted DittoBench runtime from default Compute
+  ([#3958](https://github.com/ditto-assistant/ditto-subnet/pull/3958),
+  [`bed29ca`](https://github.com/ditto-assistant/ditto-subnet/commit/bed29ca564de9aa5cdec76e141cb2df3a3eec5d6))
+
+
 ## v0.571.0 (2026-12-24)
 
 ### Features
