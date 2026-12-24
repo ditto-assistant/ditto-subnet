@@ -44080,6 +44080,8 @@ export interface components {
          * @description Agent- and human-friendly discovery manifest across all SN118 PoPI tracks.
          */
         PopiPublicTracksResponse: {
+            /** Agent Gate Quality Floor */
+            agent_gate_quality_floor: number;
             /**
              * Already Shipped Capabilities Url
              * @default /api/v1/public/popi/capabilities
@@ -44105,6 +44107,10 @@ export interface components {
              * @default /api/v1/public/popi/evaluations/{submission_id}
              */
             evaluations_url_template: string;
+            /** Gate Window Days */
+            gate_window_days: number;
+            /** Generator Gate Discrimination Floor */
+            generator_gate_discrimination_floor: number;
             /**
              * Github Link Url
              * @default https://dittobench.ai/reviews

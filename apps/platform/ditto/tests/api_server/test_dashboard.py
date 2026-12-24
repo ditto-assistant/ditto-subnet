@@ -228,6 +228,33 @@ class TestDashboard:
         assert response.headers["content-type"].startswith("text/html")
         assert '<div id="root">' in response.text
 
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/docs",
+            "/docs/",
+            "/docs/overview",
+            "/docs/security-popi",
+            "/docs/attribution-and-appeals",
+            "/docs/not-a-section",
+            "/docs/security-popi/extra",
+        ],
+    )
+    async def test_docs_direct_load_serves_the_dashboard(self, path: str) -> None:
+        # /docs used to be Swagger UI; the documentation page owns it now.
+        app = create_api_server(make_api_server_config(dashboard_enabled=True))
+        response = await _get(app, path)
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/html")
+        assert '<div id="root">' in response.text
+        assert "swagger" not in response.text.lower()
+
+    async def test_api_explorer_is_served_beside_the_api(self) -> None:
+        app = create_api_server(make_api_server_config(dashboard_enabled=True))
+        response = await _get(app, "/api/docs")
+        assert response.status_code == 200
+        assert "swagger" in response.text.lower()
+
     async def test_served_at_root_with_injected_wandb_url(self) -> None:
         url = "https://wandb.ai/ditto/ditto-sn118"
         app = create_api_server(

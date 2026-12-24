@@ -255,6 +255,9 @@ class TestSeoRoutes:
         assert resp.headers["Cache-Control"] == DOC_CACHE_CONTROL
         assert resp.headers["content-type"].startswith("application/xml")
         assert "<loc>http://test/leaderboard</loc>" in resp.text
+        assert "<loc>http://test/docs</loc>" in resp.text
+        assert "<loc>http://test/docs/security-popi</loc>" in resp.text
+        assert "<loc>http://test/docs/overview</loc>" not in resp.text
         assert "/reviews" not in resp.text
 
     async def test_crawlable_page_paths_serve_the_spa_shell(self) -> None:
@@ -263,6 +266,28 @@ class TestSeoRoutes:
         assert resp.status_code == 200
         assert resp.headers["Cache-Control"] == HTML_CACHE_CONTROL
         assert '<div id="root">' in resp.text
+
+    @pytest.mark.parametrize(
+        ("path", "canonical", "title"),
+        [
+            ("/docs", "/docs", "Subnet documentation"),
+            ("/docs/overview", "/docs", "Subnet documentation"),
+            (
+                "/docs/security-popi",
+                "/docs/security-popi",
+                "Report a mac-runner vulnerability",
+            ),
+            ("/docs/not-a-section", "/docs", "Subnet documentation"),
+        ],
+    )
+    async def test_docs_paths_carry_their_own_metadata(
+        self, path: str, canonical: str, title: str
+    ) -> None:
+        app = create_api_server(make_api_server_config(dashboard_enabled=True))
+        resp = await _get(app, path)
+        assert resp.status_code == 200
+        assert f'<link rel="canonical" href="http://test{canonical}" />' in resp.text
+        assert f"<title>{title} ·" in resp.text
 
 
 @pytest.mark.usefixtures("seo_dist")
