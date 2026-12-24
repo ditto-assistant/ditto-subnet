@@ -43,7 +43,7 @@ variables {
   executor_kv_cache_gib           = 3
   executor_gpu_memory_utilization = 0.65
   executor_max_num_seqs           = 64
-  docpointer_gpu_memory_gib       = 2.5
+  docpointer_gpu_memory_gib       = 3.5
   docpointer_host_memory_gib      = 2.5
   cpm_gpu_memory_gib              = 3
 }
@@ -221,7 +221,7 @@ run "user_data_serves_the_contract" {
       "--kv-cache-memory-bytes '3221225472'", "--gpu-memory-utilization '0.65'",
       "--model-name 'ditto/qwen35-cpm-span-v2-r16-warm'", "--gpu-memory-gib '3'",
       "--model 'ditto/qwen3-emb-docpointer-v2=/models/v2'", "--model 'ditto/qwen3-emb-toolshead-v2=/models/toolshead_v2'",
-      "--gpu-memory-gib '2.5'", "--memory '2560m' --memory-swap '2560m'",
+      "--gpu-memory-gib '3.5'", "--memory '2560m' --memory-swap '2560m'",
       "export VLLM_API_KEY=\"$(cat /run/secrets/executor-api-key)\"",
     ] : strcontains(local.user_data, flag)])
     error_message = "The active servers get their contract flags, the memory split, and a file-sourced key."
@@ -300,7 +300,7 @@ run "rejects_a_cpm_cap_out_of_range" {
   expect_failures = [var.cpm_gpu_memory_gib]
 }
 
-# The defaults, stated: 21.0 of 22 GiB at peak, and the executor start guard holds.
+# The defaults, stated: 22.0 of 22 GiB at peak, and the executor start guard holds (7.4 <= 7.7).
 run "accepts_the_default_memory_split" {
   command = plan
   variables {
@@ -309,21 +309,22 @@ run "accepts_the_default_memory_split" {
     executor_kv_cache_gib           = 3
     executor_gpu_memory_utilization = 0.65
     cpm_gpu_memory_gib              = 3
-    docpointer_gpu_memory_gib       = 2.5
+    docpointer_gpu_memory_gib       = 3.5
   }
 
   assert {
-    condition     = strcontains(local.user_data, "--kv-cache-memory-bytes '3221225472'") && strcontains(local.user_data, "--max-num-seqs '64'") && strcontains(local.user_data, "--gpu-memory-gib '3'") && strcontains(local.user_data, "--gpu-memory-gib '2.5'")
+    condition     = strcontains(local.user_data, "--kv-cache-memory-bytes '3221225472'") && strcontains(local.user_data, "--max-num-seqs '64'") && strcontains(local.user_data, "--gpu-memory-gib '3'") && strcontains(local.user_data, "--gpu-memory-gib '3.5'")
     error_message = "The default split reaches the servers."
   }
 }
 
-# A slightly larger executor cache still fits: 22.0 of 22 GiB, executor start 6.4 <= 7.7.
+# A slightly larger executor cache still fits when docpointer cap is 2.5: 22.0 of 22 GiB, executor start 6.4 <= 7.7.
 run "accepts_a_larger_split_that_fits" {
   command = plan
   variables {
-    executor_kv_cache_gib = 4
-    cpm_gpu_memory_gib    = 3
+    executor_kv_cache_gib     = 4
+    cpm_gpu_memory_gib        = 3
+    docpointer_gpu_memory_gib = 2.5
   }
 }
 
@@ -432,8 +433,9 @@ run "rejects_caches_that_crowd_out_the_weights" {
 run "rejects_a_split_the_executor_cannot_start_into" {
   command = plan
   variables {
-    executor_kv_cache_gib = 1
-    cpm_gpu_memory_gib    = 5
+    executor_kv_cache_gib     = 1
+    cpm_gpu_memory_gib        = 5
+    docpointer_gpu_memory_gib = 2.5
   }
   expect_failures = [var.cpm_gpu_memory_gib]
 }
@@ -566,7 +568,7 @@ run "latest_only_models_fit_on_l4" {
     executor_kv_cache_gib           = 3
     executor_gpu_memory_utilization = 0.65
     executor_max_num_seqs           = 64
-    docpointer_gpu_memory_gib       = 2.5
+    docpointer_gpu_memory_gib       = 3.5
     docpointer_host_memory_gib      = 2.5
     cpm_gpu_memory_gib              = 3
   }

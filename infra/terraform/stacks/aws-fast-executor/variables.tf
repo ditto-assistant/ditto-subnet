@@ -570,7 +570,7 @@ locals {
 }
 
 variable "executor_gpu_memory_utilization" {
-  description = "Executor vLLM --gpu-memory-utilization start guard (fraction of GPU memory that must be free when vLLM boots). KV cache size is pinned separately by executor_kv_cache_gib; 0.65 fits Executor v6.2-9B-FP8 (14.5 GiB) beside DocPointer v2 0.6B (2.5 GiB) + CPM (3 GiB) on gpu-l4."
+  description = "Executor vLLM --gpu-memory-utilization start guard (fraction of GPU memory that must be free when vLLM boots). KV cache size is pinned separately by executor_kv_cache_gib; 0.65 fits Executor v6.2-9B-FP8 (14.5 GiB) beside DocPointer v2 0.6B (3.5 GiB) + CPM (3 GiB) on gpu-l4."
   type        = number
   default     = 0.65
 
@@ -603,9 +603,9 @@ variable "embed_kv_cache_gib" {
 }
 
 variable "docpointer_gpu_memory_gib" {
-  description = "Hard PyTorch cap for the doc pointer server (GiB): bfloat16 weights (about 1.93 GiB loaded / 2.40 GiB peak for DocPointer v2 0.6B distilled + Tools Head v2 sharing one 0.3 GiB embedding table, or 8.7 GiB for the 4B checkpoint) plus one batch of at most 8,192 tokens. Over the cap a request gets 503, never another server's memory."
+  description = "Hard PyTorch cap for the doc pointer server (GiB): bfloat16 weights (about 1.93 GiB loaded for DocPointer v2 0.6B distilled + Tools Head v2 sharing one 0.3 GiB embedding table, or 8.7 GiB for the 4B checkpoint) plus concurrent 128-tool warm / 8,192-token batches (3.5 GiB prevents 503 allocator OOMs on L4). Over the cap a request gets 503, never another server's memory."
   type        = number
-  default     = 2.5
+  default     = 3.5
 
   validation {
     condition = var.docpointer_gpu_memory_gib >= 2 && var.docpointer_gpu_memory_gib <= (
