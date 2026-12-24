@@ -879,6 +879,44 @@ def test_timeout_sigterm_during_drain_restores_signed_workers(
     assert "interrupted-review" not in log.read_text()
 
 
+@pytest.mark.parametrize(("name", "code"), [("TERM", 143), ("INT", 130)])
+def test_signal_while_parsing_a_substitution_keeps_its_exit_code(
+    name: str, code: int
+) -> None:
+    """bash 5.2 parses a trap inside the `$(...)` the signal interrupted (#2823).
+
+    The first substitution signals the shell, so the trap is already pending
+    when bash parses the second one. Timing plays no part. bash 5.1 and 5.3 do
+    not have the defect and pass either way.
+    """
+    updater = UPDATER.read_text()
+    helper = re.search(
+        r"^arm_signal_exits\(\) \{\n.*?^\}", updater, re.MULTILINE | re.DOTALL
+    )
+    assert helper is not None
+    # Every armed cleanup must go through the helper.
+    assert updater.count("  arm_signal_exits\n") == 3
+    assert "trap 'exit" not in updater
+    harness = (
+        "set -euo pipefail\n"
+        + helper.group()
+        + "\ntrap 'echo \"cleanup $?\"' EXIT\narm_signal_exits\n"
+        + f': "$(kill -{name} $$)$(true)"\n'
+        + "echo survived\n"
+    )
+    result = subprocess.run(
+        ["bash", "-c", harness],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+
+    assert result.returncode == code, result.stderr
+    assert result.stdout == f"cleanup {code}\n"
+    assert result.stderr == ""
+
+
 # Release preparation doubles. FAKE_FAIL names the one step that fails:
 # clone, fetch, cat-file, merge-base, checkout, rev-parse (reports another
 # commit), sync, or verify.
