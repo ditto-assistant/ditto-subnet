@@ -55,7 +55,10 @@ from ditto.db.models import (
     Sn118InfraCostSettings,
     SubmissionFeeBuybackRevision,
 )
+from ditto.db.queries.benchmark_admission import admission_rollout_for_active_version
+from ditto.db.queries.benchmark_rollout import active_bench_version
 from ditto.db.queries.inference_costs import load_inference_grant_costs
+from ditto.db.queries.queue_order import awaiting_scoring_predicates
 
 logger = logging.getLogger(__name__)
 
@@ -819,21 +822,32 @@ async def _load_deferred_liability(
     *,
     now: datetime,
 ) -> PopiDeferredScoringLiability:
+    bench_version = await active_bench_version(session)
+    rollout = await admission_rollout_for_active_version(
+        session, bench_version=bench_version
+    )
     paid_unscored_agents = int(
         await session.scalar(
-            select(func.count(EvaluationPayment.agent_id))
-            .join(Agent, Agent.agent_id == EvaluationPayment.agent_id)
-            .where(Agent.status.in_(_IN_FLIGHT_AGENT_STATUSES))
+            select(func.count(func.distinct(Agent.agent_id)))
+            .join(EvaluationPayment, EvaluationPayment.agent_id == Agent.agent_id)
+            .where(
+                Agent.status.in_(_IN_FLIGHT_AGENT_STATUSES),
+                *awaiting_scoring_predicates(
+                    bench_version=bench_version, now=now, rollout=rollout
+                ),
+            )
         )
         or 0
     )
+    # Generator submissions carry no bench version: an active one is scored by
+    # whichever bench is live when it gets a round column.
     paid_unscored_generators = int(
         await session.scalar(
-            select(func.count(GeneratorSubmissionPayment.submission_id))
+            select(func.count(func.distinct(GeneratorSubmission.submission_id)))
             .join(
-                GeneratorSubmission,
-                GeneratorSubmission.submission_id
-                == GeneratorSubmissionPayment.submission_id,
+                GeneratorSubmissionPayment,
+                GeneratorSubmissionPayment.submission_id
+                == GeneratorSubmission.submission_id,
             )
             .where(
                 GeneratorSubmission.status == "active",
@@ -862,8 +876,9 @@ async def _load_deferred_liability(
         total_estimated_liability_microusd=est_agent + est_gen,
         basis_note=(
             f"Trailing {_TRAILING_MEDIAN_DAYS}d median platform-actual grant cost per "
-            "scored agent and per generator round column multiplied by in-flight paid "
-            "submissions awaiting scoring."
+            "scored agent and per generator round column multiplied by active bench "
+            f"v{bench_version} in-flight paid submissions awaiting scoring "
+            "(excluding prior-bench/quarantined rows)."
         ),
     )
 
