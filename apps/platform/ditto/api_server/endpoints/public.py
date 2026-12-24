@@ -898,6 +898,7 @@ def _decorate_vectors_with_pins(
     pins: list[LedgerEpochSnapshot],
     folds: dict[str, PublicWeightsFold],
     burn_hotkey: str | None,
+    registered_hotkeys: Collection[str] | None = None,
     ignore_invalid_pins: bool = False,
 ) -> tuple[list[PublicValidatorWeightVector], PublicPinAgreement | None]:
     current = pins[0] if pins else None
@@ -909,7 +910,14 @@ def _decorate_vectors_with_pins(
         if pin is None:
             return None, False
         try:
-            return pin_expected_shares(pin), False
+            return (
+                pin_expected_shares(
+                    pin,
+                    registered_hotkeys=registered_hotkeys,
+                    burn_hotkey=burn_hotkey,
+                ),
+                False,
+            )
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             if not ignore_invalid_pins:
                 raise
@@ -1004,6 +1012,7 @@ async def _refresh_chain_weights(request: Request) -> _ChainWeightsSnapshot | No
         pins=pins,
         folds=folds,
         burn_hotkey=snapshot.owner_hotkey,
+        registered_hotkeys=snapshot.registered_hotkeys,
     )
     refreshed = _ChainWeightsSnapshot(
         payload=PublicChainWeightsResponse(

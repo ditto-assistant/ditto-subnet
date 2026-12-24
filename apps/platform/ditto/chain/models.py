@@ -536,6 +536,9 @@ class ChainWeightsSnapshot:
     block_timestamp: int | None = None
     """Unix seconds of ``block``, the anchor a countdown is measured from."""
 
+    registered_hotkeys: frozenset[str] | None = None
+    """Hotkeys registered on the subnet at ``block``, or ``None`` if omitted."""
+
 
 @dataclass(frozen=True)
 class ChainMinerEarning:

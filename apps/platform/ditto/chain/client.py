@@ -1401,6 +1401,7 @@ class ChainClient:
             vectors=tuple(vectors),
             epoch=epoch,
             block_timestamp=block_timestamp,
+            registered_hotkeys=frozenset(hotkeys.values()),
         )
 
     async def get_miner_emission_receipt(
