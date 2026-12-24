@@ -2275,6 +2275,7 @@ jobs:
             --image "$DITTOBENCH_HOSTED_REPOSITORY@$IMAGE_DIGEST" \
             --project ditto-app-dev \
             --region us-central1 \
+            --service-account=dittobench-runtime@ditto-app-dev.iam.gserviceaccount.com \
             --allow-unauthenticated \
             --memory 1Gi \
             --cpu 1 \
