@@ -46,6 +46,7 @@ from ditto.api_models.confirmation_progress import (
     ConfirmationProgress,
     confirmation_progress_signing_token,
 )
+from ditto.api_models.generator import GeneratorCompetitionSettings
 from ditto.api_models.popi import PopiMode
 from ditto.api_models.queue_policy_settings import (
     PrevGenCarryoverSettings,
@@ -95,6 +96,7 @@ from ditto.api_server.endpoints.validator import (
     _heartbeat_signing_message,
     _issue_source_backfill_ticket,
 )
+from ditto.api_server.generator_competition import settings_checksum
 from ditto.api_server.middleware.error_envelope import (
     ERROR_CODE_AGENT_NOT_EVALUATABLE,
     ERROR_CODE_BENCH_VERSION_RETIRED,
@@ -115,6 +117,7 @@ from ditto.db.models import (
     ConfirmationBundleTicket,
     ConfirmationScore,
     ContinualRetestSettingsRevision,
+    GeneratorCompetitionSettingsRevision,
     HarnessMemoryObservation,
     InferenceGrant,
     InferenceProviderRoute,
@@ -8799,3 +8802,307 @@ async def test_v30_treasury_capability_is_signed_and_cannot_be_retrofitted(
         assert row.protocol_version == 30
         assert row.capabilities is not None
         assert row.capabilities["treasury_weights"] == treasury
+
+
+async def _seed_three_slot_round_reserved_validator(
+    app: FastAPI,
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    now: datetime,
+    active_slots: list[dict[str, object]] | None = None,
+) -> None:
+    """Configure a 3-memory-admitted-slot validator with 1 reserved round slot."""
+    capabilities = _scorer_capable_capabilities(now=now, versions=(_BENCH_VERSION,))
+    scorer = capabilities["scorer_benchmarks"]
+    assert isinstance(scorer, dict)
+    scorer["generator_rounds"] = True
+    await _seed_validator_heartbeat(
+        session_maker,
+        protocol_version=32,
+        capabilities=capabilities,
+        stack=_V7_STACK,
+        benchmark_capacity={
+            "configured_slots": 8,
+            "healthy_slots": ["slot-0", "slot-1", "slot-2"],
+            "admission": "accepting",
+            "active": active_slots or [],
+        },
+    )
+    gen_settings = GeneratorCompetitionSettings(
+        mode="shadow", validator_rounds_enabled=True
+    )
+    async with session_maker() as session, session.begin():
+        session.add(
+            ValidatorSlotSettingsRevision(
+                parent_revision=0,
+                scope="*",
+                settings={
+                    "max_concurrent_slots": 3,
+                    "generator_round_reserved_slots": 1,
+                    "disk_percent_ceiling": 90,
+                    "memory_percent_ceiling": 90,
+                    "cpu_percent_ceiling": 0,
+                    "resource_block_percent_ceiling": 95,
+                    "paused_validator_hotkeys": [],
+                },
+                checksum="8" * 64,
+                reason="3-slot validator with 1 reserved round slot",
+                actor="backroom:test",
+            )
+        )
+        session.add(
+            GeneratorCompetitionSettingsRevision(
+                parent_revision=0,
+                scope="*",
+                settings=gen_settings.model_dump(mode="json"),
+                checksum=settings_checksum(gen_settings),
+                reason="enable generator rounds for stranded retest regression",
+                actor="backroom:test",
+            )
+        )
+    app.state.session_maker = session_maker
+    app.state.validator_slot_settings.invalidate()
+    app.state.generator_round_reservation.invalidate()
+    await _install_ticket_inference(app, session_maker)
+
+
+async def _seed_stranded_admin_replacement_job(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    slot_id: str,
+    now: datetime,
+    first_reported_at: datetime | None = None,
+) -> UUID:
+    from ditto.db.queries.audit import EVENT_SCORE_RETEST_REQUESTED, append_audit_entry
+
+    agent_id = await _seed_agent(
+        session_maker,
+        status=AgentStatus.SCORED,
+        name="logan-v44",
+        sha256="cc" * 32,
+    )
+    deadline = now + timedelta(minutes=90)
+    async with session_maker() as session, session.begin():
+        session.add(
+            ValidatorTicket(
+                agent_id=agent_id,
+                validator_hotkey=_VALIDATOR_HOTKEY,
+                bench_version=_BENCH_VERSION,
+                slot_id=slot_id,
+                status=TicketStatus.ISSUED,
+                purpose=TicketPurpose.CANONICAL_QUORUM,
+                purpose_revision=2,
+                issued_at=now - timedelta(minutes=30),
+                deadline=deadline,
+                attempt_count=2,
+                manual_retry_grants=0,
+                infra_retry_grants=0,
+                first_reported_at=first_reported_at,
+            )
+        )
+        await append_audit_entry(
+            session,
+            agent_id=agent_id,
+            validator_hotkey=_VALIDATOR_HOTKEY,
+            event=EVENT_SCORE_RETEST_REQUESTED,
+            payload={
+                "request_id": str(uuid4()),
+                "actor": "operator",
+                "reason": "replace validator score after infra failure",
+                "bench_version": _BENCH_VERSION,
+                "run_id": "run-orig",
+                "replacement_deadline": deadline.isoformat(),
+            },
+            recorded_at=now - timedelta(minutes=30),
+        )
+    return agent_id
+
+
+class TestStrandedScoreReplacementRecovery:
+    async def test_slot_0_adopts_stranded_replacement_under_round_reservation(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        now = datetime.now(UTC)
+        _install_db(app, session_maker)
+        _install_chain(app)
+        # Reproduce 2026-12-25: folio runs on slot-1, logan v44 is an unstarted
+        # replacement ticket stranded on reserved slot-2, and another canonical
+        # submission waits in the queue.
+        folio_id = await _seed_agent(
+            session_maker,
+            status=AgentStatus.EVALUATING,
+            name="folio",
+            sha256="11" * 32,
+        )
+        await _seed_ticket(
+            session_maker,
+            folio_id,
+            slot_id="slot-1",
+            deadline=now + timedelta(minutes=60),
+            issued_at=now - timedelta(minutes=10),
+        )
+        async with session_maker() as session, session.begin():
+            folio_ticket = await session.get(
+                ValidatorTicket, (folio_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
+            )
+            assert folio_ticket is not None
+            folio_ticket.first_reported_at = now - timedelta(minutes=9)
+
+        logan_id = await _seed_stranded_admin_replacement_job(
+            session_maker, slot_id="slot-2", now=now, first_reported_at=None
+        )
+        queued_id = await _seed_agent(
+            session_maker,
+            status=AgentStatus.EVALUATING,
+            name="waiting-canonical",
+            sha256="22" * 32,
+        )
+        assert queued_id != logan_id
+        await _seed_three_slot_round_reserved_validator(
+            app,
+            session_maker,
+            now=now,
+            active_slots=[
+                {
+                    "slot_id": "slot-1",
+                    "agent_id": str(folio_id),
+                    "bench_version": _BENCH_VERSION,
+                }
+            ],
+        )
+
+        # slot-0 polls: must adopt logan v44 off reserved slot-2 instead of
+        # declining 204 round_reservation or leasing waiting-canonical.
+        resp = await client.post(
+            "/api/v1/validator/job",
+            headers=_AUTH_HEADER,
+            json=_job_payload(slot_id="slot-0"),
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["agent_id"] == str(logan_id)
+
+        async with session_maker() as session:
+            logan_ticket = await session.get(
+                ValidatorTicket, (logan_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
+            )
+            grant = await session.scalar(
+                select(InferenceGrant).where(
+                    InferenceGrant.agent_id == logan_id,
+                    InferenceGrant.bench_version == _BENCH_VERSION,
+                    InferenceGrant.validator_hotkey == _VALIDATOR_HOTKEY,
+                )
+            )
+        assert logan_ticket is not None
+        assert logan_ticket.slot_id == "slot-0"
+        assert grant is not None
+        assert grant.slot_id == "slot-0"
+
+        # With slot-0 (logan) and slot-1 (folio) holding the two non-round
+        # slots, reserved slot-2 must still be held back from non-round work.
+        reserved_poll = await client.post(
+            "/api/v1/validator/job",
+            headers=_AUTH_HEADER,
+            json=_job_payload(slot_id="slot-2"),
+        )
+        assert reserved_poll.status_code == 204, reserved_poll.text
+
+    async def test_slot_0_adopts_stranded_replacement_ahead_of_queued_canonical(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        now = datetime.now(UTC)
+        _install_db(app, session_maker)
+        _install_chain(app)
+        logan_id = await _seed_stranded_admin_replacement_job(
+            session_maker, slot_id="slot-2", now=now, first_reported_at=None
+        )
+        queued_id = await _seed_agent(
+            session_maker,
+            status=AgentStatus.EVALUATING,
+            name="waiting-canonical",
+            sha256="33" * 32,
+        )
+        await _seed_three_slot_round_reserved_validator(app, session_maker, now=now)
+
+        # slot-0 adopts stranded logan v44 before ordinary EVALUATING work.
+        first = await client.post(
+            "/api/v1/validator/job",
+            headers=_AUTH_HEADER,
+            json=_job_payload(slot_id="slot-0"),
+        )
+        assert first.status_code == 200, first.text
+        assert first.json()["agent_id"] == str(logan_id)
+
+        # slot-1 then claims the ordinary queued submission and must NOT steal
+        # logan v44 from slot-0.
+        second = await client.post(
+            "/api/v1/validator/job",
+            headers=_AUTH_HEADER,
+            json=_job_payload(slot_id="slot-1"),
+        )
+        assert second.status_code == 200, second.text
+        assert second.json()["agent_id"] == str(queued_id)
+
+        # slot-2 stays reserved for generator rounds.
+        third = await client.post(
+            "/api/v1/validator/job",
+            headers=_AUTH_HEADER,
+            json=_job_payload(slot_id="slot-2"),
+        )
+        assert third.status_code == 204, third.text
+
+    async def test_round_reservation_still_blocks_slot_0_when_slot_2_retest_started(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        now = datetime.now(UTC)
+        _install_db(app, session_maker)
+        _install_chain(app)
+        folio_id = await _seed_agent(
+            session_maker,
+            status=AgentStatus.EVALUATING,
+            name="folio",
+            sha256="44" * 32,
+        )
+        await _seed_ticket(
+            session_maker,
+            folio_id,
+            slot_id="slot-1",
+            deadline=now + timedelta(minutes=60),
+            issued_at=now - timedelta(minutes=10),
+        )
+        # Unlike a stranded unstarted ticket, this replacement on slot-2 has
+        # already reported progress (first_reported_at is set).
+        logan_id = await _seed_stranded_admin_replacement_job(
+            session_maker,
+            slot_id="slot-2",
+            now=now,
+            first_reported_at=now - timedelta(minutes=5),
+        )
+        await _seed_agent(
+            session_maker,
+            status=AgentStatus.EVALUATING,
+            name="waiting-canonical",
+            sha256="55" * 32,
+        )
+        await _seed_three_slot_round_reserved_validator(app, session_maker, now=now)
+
+        resp = await client.post(
+            "/api/v1/validator/job",
+            headers=_AUTH_HEADER,
+            json=_job_payload(slot_id="slot-0"),
+        )
+        assert resp.status_code == 204, resp.text
+        async with session_maker() as session:
+            logan_ticket = await session.get(
+                ValidatorTicket, (logan_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
+            )
+        assert logan_ticket is not None
+        assert logan_ticket.slot_id == "slot-2"

@@ -2,9 +2,9 @@
 #
 # Scripted update for the Ditto Platform API:
 #   fetch -> reset -> preflight -> uv sync -> build dashboard -> set deploy
-#   config -> ensure Pylon -> migrate -> pm2 start/reload/recreate -> verify
-#   the app is serving the commit that was checked out.
-# Each fork-mode reload still stops its process for about 6s. When the
+#   config -> ensure Pylon -> migrate -> pm2 start/recreate -> verify the app
+#   is serving the commit that was checked out with the settings on disk.
+# Each fork-mode replacement still stops its process for about 6s. When the
 # Ansible-owned standby is enabled, Caddy serves from the other process and
 # this script refuses to restart primary until standby serves the target SHA.
 # This script exits non-zero if the API does not come back up; see the
@@ -463,28 +463,26 @@ echo "==> applying migrations (head $migration_head)"
 uv run alembic upgrade head
 
 # --------------------------------------------------------------------------
-# Start / reload / recreate.
+# Start / recreate. A deploy never uses `pm2 reload`.
 #
-# `pm2 reload <ecosystem.config.js>` does NOT reconcile the fields that decide
-# how a process is launched: `script`, `interpreter`, `interpreter_args`,
-# `exec_mode`, and `cwd` are kept from pm2's saved dump even when the ecosystem
-# file changes them. `args` and env ARE reconciled. Changing `script` and
-# reloading therefore relaunches the OLD program with the NEW args.
+# `pm2 reload <ecosystem.config.js>` keeps, from pm2's saved definition, the
+# fields that decide how a process is launched (`script`, `interpreter`,
+# `interpreter_args`, `exec_mode`, `cwd`). Changing `script` and reloading once
+# relaunched the OLD program with the NEW args, and the site served 502 while
+# this script exited 0.
 #
-# That is exactly how the API went down in prod: the app moved from
-# `script: "uv"` to `script: ".venv/bin/python"` with `args: "-m
-# ditto.api_server"`, pm2 reloaded into `/usr/local/bin/uv -m ditto.api_server`,
-# uv exited on `unexpected argument '-m' found`, pm2 parked the app in `waiting
-# restart` with pid 0, and the site served 502 -- while this script exited 0.
+# With `--only <app> --update-env` it also keeps the OLD environment of an online
+# app. In December 2026 .env changed and two deploys left the API running with
+# the previous value. `pm2 restart <name> --update-env` does load .env, but lets
+# it override the app's own `env` block in the ecosystem file (the standby's
+# smaller database pool, for example) and keeps settings that were removed.
 #
-# scripts/pm2_deploy_plan.js diffs each app's running launch identity against
-# what the ecosystem file resolves to and picks per app:
+# `pm2 delete` + `pm2 start <ecosystem.config.js>` applies launch fields, .env
+# and the `env` block correctly. These are single fork-mode processes, so it
+# stops the port exactly as a reload did; the standby keeps the API reachable
+# while it happens. scripts/pm2_deploy_plan.js picks per app:
 #   start    -- pm2 does not know it yet (first deploy on a fresh host)
-#   recreate -- launch identity drifted; `pm2 delete` + `pm2 start`
-#   reload   -- identity matches; in-place `pm2 reload` (the ordinary path)
-#
-# Reload stays the default for ordinary code-only deploys. Fork-mode reload
-# stops one port; the standby keeps the API reachable while it happens.
+#   recreate -- pm2 knows it; `pm2 delete` + `pm2 start`
 deploy_stage="pm2-plan"
 echo "==> planning pm2 actions"
 if [ "${DITTO_PLATFORM_STANDBY_PORT:-0}" != 0 ]; then
@@ -518,7 +516,6 @@ fi
 # whitespace, and this keeps the script working on bash 3.2 as well as the
 # host's bash 5.
 fresh_apps=""
-reload_apps=""
 service_apps=""
 oneshot_apps=""
 primary_action=""
@@ -536,7 +533,7 @@ while IFS=$'\t' read -r action name role err_log _ reason; do
   esac
   if [ "$name" = ditto-api ]; then
     # The primary owns singleton loops. Keep it serving while the standby is
-    # changed and verified; a fork-mode pm2 reload stops this port outright.
+    # changed and verified; replacing a fork-mode process stops this port outright.
     primary_action="$action"
     echo "    $name: $action ($reason; after standby is healthy)"
     continue
@@ -544,8 +541,10 @@ while IFS=$'\t' read -r action name role err_log _ reason; do
   case "$action" in
     recreate)
       echo "    $name: recreate ($reason)"
-      # Drift is only fixable by dropping pm2's saved definition. `|| true`:
-      # a delete race must not abort a deploy that is about to re-start it.
+      # Dropping pm2's saved definition is what makes the start below use the
+      # current launch fields and settings. `|| true`: a delete race must not
+      # abort a deploy that is about to re-start it; if the delete really
+      # failed, the settings check after the start fails the deploy.
       # From here on the old process is gone, so the EXIT trap must not rewind
       # the checkout underneath whatever pm2 brings up.
       deploy_stage="pm2-apply"
@@ -558,8 +557,8 @@ while IFS=$'\t' read -r action name role err_log _ reason; do
       fresh_apps="$fresh_apps $name"
       ;;
     *)
-      echo "    $name: reload ($reason)"
-      reload_apps="$reload_apps $name"
+      echo "ERROR: unknown pm2 action '$action' for $name" >&2
+      exit 1
       ;;
   esac
 done <<<"$pm2_plan"
@@ -572,11 +571,20 @@ if [ -n "${fresh_apps// /}" ]; then
   deploy_pm2_touched=1
   pm2 start scripts/ecosystem.config.js --only "$(join_csv "$fresh_apps")" --update-env
 fi
-if [ -n "${reload_apps// /}" ]; then
-  echo "==> reloading:$reload_apps"
-  deploy_pm2_touched=1
-  pm2 reload scripts/ecosystem.config.js --only "$(join_csv "$reload_apps")" --update-env
-fi
+
+# Does this app's running process have the settings that are on disk now? The
+# files are read again here, not taken from the start of the deploy, so a
+# converge that rewrote .env in between is caught too. Prints setting names at
+# most, never values or digests.
+app_settings_are_current() {
+  pm2 jlist 2>/dev/null | (
+    set -a
+    . ./.env
+    . ./.env.deploy
+    set +a
+    node scripts/pm2_env_check.js scripts/ecosystem.config.js "$1" .env .env.deploy
+  )
+}
 
 if [ -n "$primary_action" ]; then
   standby_port="${DITTO_PLATFORM_STANDBY_PORT:-0}"
@@ -596,6 +604,10 @@ if [ -n "$primary_action" ]; then
       sleep 3
     done
     echo "    standby is healthy on commit $standby_commit"
+    if ! app_settings_are_current ditto-api-standby; then
+      echo "ERROR: standby does not have the current settings; primary was not touched" >&2
+      exit 1
+    fi
   fi
   deploy_pm2_touched=1
   case "$primary_action" in
@@ -604,8 +616,9 @@ if [ -n "$primary_action" ]; then
       pm2 start scripts/ecosystem.config.js --only ditto-api --update-env ;;
     start)
       pm2 start scripts/ecosystem.config.js --only ditto-api --update-env ;;
-    reload)
-      pm2 reload scripts/ecosystem.config.js --only ditto-api --update-env ;;
+    *)
+      echo "ERROR: unknown pm2 action '$primary_action' for ditto-api" >&2
+      exit 1 ;;
   esac
 fi
 pm2 save
@@ -623,9 +636,12 @@ pm2 save
 # in effect are different facts, and only the process can report the second one.
 # `/health` carries the commit resolved at ITS boot, so the gate below also
 # requires that commit to equal the one this deploy checked out. Any path that
-# leaves old code in service -- a skipped reload, a reload that silently kept
+# leaves old code in service -- a skipped restart, a restart that silently kept
 # the old process, an operator's stale pm2 dump -- now fails the deploy instead
 # of passing it.
+#
+# The third is the December 2026 settings gap: alive, on the right commit, and
+# still running with replaced settings. app_settings_are_current closes it.
 deploy_stage="verify"
 DITTO_HEALTH_TIMEOUT="${DITTO_HEALTH_TIMEOUT:-120}"
 # Root `/health` is the purpose-built liveness probe (cheap DB + chain reachability
@@ -735,6 +751,8 @@ for app in $service_apps; do
     fi
     sleep 3
   done
+  app_settings_are_current "$app" ||
+    fail_deploy "$app" "is not proven to be running with the current .env and .env.deploy"
 done
 
 # One-shots (ditto-screened-image-cleanup) are cron-triggered with

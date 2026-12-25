@@ -968,15 +968,9 @@ async def _load_popi_context(
         )
     ).all()
     gate_window_start = now - timedelta(days=settings.gate_window_days)
-    gate_evals = (
-        await session.scalars(
-            select(PopiEvaluation).where(
-                PopiEvaluation.gate_slice_eligible.is_(True),
-                PopiEvaluation.evaluated_at >= gate_window_start,
-                PopiEvaluation.superseded_at.is_(None),
-            )
-        )
-    ).all()
+    gate_evals = await popi_lane.load_active_gate_evaluations(
+        session, window_start=gate_window_start
+    )
     computed = popi_lane.compute_popi_weights(
         receipts=active_receipts,
         gate_evaluations=gate_evals,

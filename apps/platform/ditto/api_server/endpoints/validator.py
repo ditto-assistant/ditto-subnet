@@ -276,6 +276,9 @@ from ditto.api_server.validator_slot_settings import (
 from ditto.api_server.validator_slot_settings import (
     HostResourceSample,
     allowed_slot_count,
+    funded_and_non_reserved_slots,
+    heartbeat_active_identities,
+    heartbeat_resource_sample,
     reserved_round_slots,
     resolve_slot_settings,
     validator_issuance_paused,
@@ -399,8 +402,10 @@ from ditto.db.queries.score_retests import (
     OUTAGE_VOID_RETEST_BASIS,
     V9_CONTRACT_RETEST_BASIS,
     activate_next_score_retest,
+    adopt_stranded_score_retest,
     latest_retest_events_for_validator,
     retest_probe_may_enter_lock,
+    slot_can_adopt_retest,
 )
 from ditto.db.queries.scores import (
     SCORING_QUORUM,
@@ -815,6 +820,11 @@ class _LiveSlotLeases:
     """Slots holding a live lease that is not generator-round work: what the
     round reservation charges against ``allowed - reserved``."""
 
+    unstarted_retest_slots: frozenset[str] = frozenset()
+    """Slots holding an unstarted canonical re-test candidate (``purpose_revision > 0``
+    and ``first_reported_at is None``). Used to detect stranded admin replacement
+    tickets with zero extra queries on ordinary polls."""
+
 
 async def _live_slot_leases(
     session: AsyncSession, *, validator_hotkey: str, now: datetime
@@ -822,7 +832,12 @@ async def _live_slot_leases(
     """Live leases by slot and purpose, read like :func:`_held_lease_slots`."""
     rows = (
         await session.execute(
-            select(ValidatorTicket.slot_id, ValidatorTicket.purpose).where(
+            select(
+                ValidatorTicket.slot_id,
+                ValidatorTicket.purpose,
+                ValidatorTicket.purpose_revision,
+                ValidatorTicket.first_reported_at,
+            ).where(
                 ValidatorTicket.validator_hotkey == validator_hotkey,
                 ValidatorTicket.status == TicketStatus.ISSUED,
                 ValidatorTicket.deadline > now,
@@ -830,11 +845,23 @@ async def _live_slot_leases(
         )
     ).all()
     return _LiveSlotLeases(
-        slots=frozenset(slot for slot, _ in rows),
+        slots=frozenset(slot for slot, _, _, _ in rows),
         non_round_slots=frozenset(
-            slot for slot, purpose in rows if purpose != TicketPurpose.GENERATOR_ROUND
+            slot
+            for slot, purpose, _, _ in rows
+            if purpose != TicketPurpose.GENERATOR_ROUND
+        ),
+        unstarted_retest_slots=frozenset(
+            slot
+            for slot, purpose, purpose_revision, first_reported_at in rows
+            if purpose == TicketPurpose.CANONICAL_QUORUM
+            and purpose_revision > 0
+            and first_reported_at is None
         ),
     )
+
+
+_heartbeat_active_identities = heartbeat_active_identities
 
 
 def _round_reservation_declines(
@@ -1117,32 +1144,7 @@ async def _idle_retest_slot(
     return min(free, key=_slot_ordinal)
 
 
-def _heartbeat_percent(metrics: object, key: str) -> int | None:
-    """Read one coarse percentage out of the stored metrics blob."""
-    if not isinstance(metrics, dict):
-        return None
-    value = metrics.get(key)
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value
-
-
-def _heartbeat_resource_sample(
-    heartbeat: ValidatorHeartbeat | None,
-) -> HostResourceSample:
-    """Read the last reported host utilisation, per resource.
-
-    Unknown is deliberately not treated as a tripped breaker: a validator that
-    reports no metrics must not lose the slots it already had.
-    """
-    if heartbeat is None:
-        return HostResourceSample()
-    metrics = heartbeat.system_metrics
-    return HostResourceSample(
-        cpu_percent=_heartbeat_percent(metrics, "cpu_percent"),
-        memory_percent=_heartbeat_percent(metrics, "memory_percent"),
-        disk_percent=_heartbeat_percent(metrics, "disk_percent"),
-    )
+_heartbeat_resource_sample = heartbeat_resource_sample
 
 
 async def _validator_slot_settings(request: Request) -> ValidatorSlotSettings:
@@ -3755,6 +3757,12 @@ async def request_job(
             )
             return Response(status_code=204, headers={"Cache-Control": "no-store"})
         slot_running_benchmark = validator_state == "running_benchmark"
+        funded_slots: tuple[str, ...] | None = None
+        eligible_non_reserved_slots: tuple[str, ...] | None = None
+        heartbeat_active_slots: frozenset[str] = frozenset()
+        heartbeat_active_agents: frozenset[UUID] = frozenset()
+        has_stranded_unstarted_retest = False
+        adopt_only_decline_reason: DispatchDeclineReason | None = None
         if heartbeat is not None and heartbeat.protocol_version >= 10:
             if payload.slot_id is None:
                 raise HTTPException(
@@ -3817,52 +3825,114 @@ async def request_job(
                 validator_hotkey=payload.validator_hotkey,
                 now=now,
             )
-            if _slot_cap_declines(
+            reserved_slots = reserved_round_slots(
+                slot_settings,
+                validator_hotkey=payload.validator_hotkey,
+                allowed_slots=allowed_slots,
+                rounds_active=(
+                    rounds_reserved_now and validator_advertises_rounds(heartbeat)
+                ),
+                healthy_slots=len(capacity.healthy_slots),
+            )
+            funded_slots, eligible_non_reserved_slots = funded_and_non_reserved_slots(
+                healthy_slots=capacity.healthy_slots,
+                allowed_slots=allowed_slots,
+                reserved_slots=reserved_slots,
+            )
+            heartbeat_active_slots, heartbeat_active_agents = (
+                _heartbeat_active_identities(heartbeat, capacity)
+            )
+            if live_leases.unstarted_retest_slots:
+                confirmation_slots = set(
+                    (
+                        await session.scalars(
+                            select(ConfirmationBundleTicket.slot_id).where(
+                                ConfirmationBundleTicket.validator_hotkey
+                                == payload.validator_hotkey,
+                                ConfirmationBundleTicket.status == "issued",
+                                ConfirmationBundleTicket.deadline > now,
+                            )
+                        )
+                    ).all()
+                )
+                if confirmation_slots:
+                    eligible_non_reserved_slots = tuple(
+                        slot
+                        for slot in eligible_non_reserved_slots
+                        if slot not in confirmation_slots
+                    )
+                    funded_slots = tuple(
+                        slot for slot in funded_slots if slot not in confirmation_slots
+                    )
+                has_stranded_unstarted_retest = any(
+                    slot_can_adopt_retest(
+                        polling_slot_id=slot_id,
+                        ticket_slot_id=held_slot,
+                        eligible_non_reserved_slots=eligible_non_reserved_slots,
+                        funded_slots=funded_slots,
+                    )
+                    for held_slot in live_leases.unstarted_retest_slots
+                )
+            cap_declines = _slot_cap_declines(
                 slot_id=slot_id,
                 slot_running_benchmark=slot_running_benchmark,
                 allowed_slots=allowed_slots,
                 held_slots=live_leases.slots,
-            ):
-                # Same disk sample the decision used, so the label can never
-                # describe a different heartbeat than the refusal did.
-                _record_dispatch_decline(
+            )
+            # Generator-round reservation: hold ``reserved`` of this
+            # validator's allowed slots for round panel runs, so canonical work
+            # and continual retests can never starve a round. Every lane below
+            # issues non-round work, so the gate sits here, once, ahead of all
+            # of them. Nothing is reserved while rounds are disabled.
+            round_declines = (
+                False
+                if cap_declines
+                else _round_reservation_declines(
+                    slot_id=slot_id,
+                    slot_running_benchmark=slot_running_benchmark,
+                    allowed_slots=allowed_slots,
+                    reserved_slots=reserved_slots,
+                    non_round_slots=live_leases.non_round_slots,
+                )
+            )
+            if cap_declines or round_declines:
+                decline_reason: DispatchDeclineReason = (
                     _slot_cap_decline_reason(
                         slot_id=slot_id,
                         settings=slot_settings,
                         advertised_slots=capacity.configured_slots,
                         sample=resource_sample,
                         validator_hotkey=payload.validator_hotkey,
-                    ),
-                    validator_hotkey=payload.validator_hotkey,
-                    slot_id=slot_id,
+                    )
+                    if cap_declines
+                    else "round_reservation"
                 )
-                return Response(status_code=204)
-            # Generator-round reservation: hold ``reserved`` of this
-            # validator's allowed slots for round panel runs, so canonical work
-            # and continual retests can never starve a round. Every lane below
-            # issues non-round work, so the gate sits here, once, ahead of all
-            # of them. Nothing is reserved while rounds are disabled.
-            if _round_reservation_declines(
-                slot_id=slot_id,
-                slot_running_benchmark=slot_running_benchmark,
-                allowed_slots=allowed_slots,
-                reserved_slots=reserved_round_slots(
-                    slot_settings,
-                    validator_hotkey=payload.validator_hotkey,
-                    allowed_slots=allowed_slots,
-                    rounds_active=(
-                        rounds_reserved_now and validator_advertises_rounds(heartbeat)
-                    ),
-                    healthy_slots=len(capacity.healthy_slots),
-                ),
-                non_round_slots=live_leases.non_round_slots,
-            ):
-                _record_dispatch_decline(
-                    "round_reservation",
-                    validator_hotkey=payload.validator_hotkey,
-                    slot_id=slot_id,
+                # Adopting an already-issued, unstarted replacement ticket from
+                # a reserved/unusable slot onto this free polling slot moves one
+                # existing non-round lease without increasing concurrent lease
+                # count. Allow ONLY that adoption when total/non-round leases
+                # remain within cap; otherwise decline immediately as usual.
+                can_adopt_under_caps = (
+                    has_stranded_unstarted_retest
+                    and not slot_running_benchmark
+                    and rollout is None
+                    and slot_id not in live_leases.slots
+                    and _slot_ordinal(slot_id) < HARD_SLOT_CEILING
+                    and len(live_leases.slots) <= allowed_slots
+                    and (
+                        reserved_slots <= 0
+                        or len(live_leases.non_round_slots)
+                        <= allowed_slots - reserved_slots
+                    )
                 )
-                return Response(status_code=204)
+                if not can_adopt_under_caps:
+                    _record_dispatch_decline(
+                        decline_reason,
+                        validator_hotkey=payload.validator_hotkey,
+                        slot_id=slot_id,
+                    )
+                    return Response(status_code=204)
+                adopt_only_decline_reason = decline_reason
             if target_version >= 7 and _inference_stage_cap_declines(
                 slot_id=slot_id,
                 slot_running_benchmark=slot_running_benchmark,
@@ -4000,7 +4070,43 @@ async def request_job(
                 )
             return retest_latest_cache
 
-        if rollout is not None:
+        def _adoption_supports_version(version: int) -> bool:
+            if heartbeat is None or not heartbeat_supports_version(
+                heartbeat, now=now, version=version
+            ):
+                return False
+            return not (
+                version == canonical_version
+                and inference_required
+                and not target_inference_ready
+            )
+
+        ticket: ValidatorTicket | None = None
+        prefetched_dueling_fields: dict[str, Any] | None = None
+        if adopt_only_decline_reason is not None:
+            if eligible_non_reserved_slots is not None:
+                adopt_probe = await _shared_retest_latest()
+                ticket = await adopt_stranded_score_retest(
+                    session,
+                    validator_hotkey=payload.validator_hotkey,
+                    now=now,
+                    supports_version=_adoption_supports_version,
+                    slot_id=slot_id,
+                    eligible_non_reserved_slots=eligible_non_reserved_slots,
+                    funded_slots=funded_slots,
+                    active_slots=heartbeat_active_slots,
+                    active_agent_ids=heartbeat_active_agents,
+                    require_screened_image=(artifact_mode == "screened_only"),
+                    prefetched_latest=adopt_probe,
+                )
+            if ticket is None:
+                _record_dispatch_decline(
+                    adopt_only_decline_reason,
+                    validator_hotkey=payload.validator_hotkey,
+                    slot_id=slot_id,
+                )
+                return Response(status_code=204)
+        elif rollout is not None:
             # A shadow/mismatched v9 score cannot satisfy rollout activation,
             # so its operator-authorized replacement is rollout work rather
             # than idle backfill. Dispatch only that typed basis here;
@@ -4199,9 +4305,6 @@ async def request_job(
                     ticket_ttl=ticket_ttl,
                     deferred_dueling_slices=deferred_dueling_slices,
                 )
-        else:
-            ticket = None
-        prefetched_dueling_fields: dict[str, Any] | None = None
         if ticket is None and rollout is None:
             # Resume only the active benchmark when there is no open rollout.
             # An open rollout is an exclusive desired-era transition: the v9
@@ -4515,6 +4618,33 @@ async def request_job(
                         outage_probe, required_basis=OUTAGE_VOID_RETEST_BASIS
                     ):
                         retest_latest_cache = None
+                if (
+                    ticket is None
+                    and has_stranded_unstarted_retest
+                    and eligible_non_reserved_slots is not None
+                ):
+                    # An already-issued, unstarted replacement ticket stranded on
+                    # a reserved/unusable slot already consumes one of this
+                    # validator's non-round leases. Rebind it to this free
+                    # polling slot ahead of ordinary ``issue_ticket`` (matching
+                    # same-slot resume inside ``issue_ticket``) so ordinary work
+                    # cannot starve it until deadline expiry.
+                    adopt_probe = await _shared_retest_latest()
+                    ticket = await adopt_stranded_score_retest(
+                        session,
+                        validator_hotkey=payload.validator_hotkey,
+                        now=now,
+                        supports_version=_adoption_supports_version,
+                        slot_id=slot_id,
+                        eligible_non_reserved_slots=eligible_non_reserved_slots,
+                        funded_slots=funded_slots,
+                        active_slots=heartbeat_active_slots,
+                        active_agent_ids=heartbeat_active_agents,
+                        require_screened_image=(artifact_mode == "screened_only"),
+                        prefetched_latest=adopt_probe,
+                    )
+                    if ticket is not None:
+                        retest_latest_cache = None
                 ticket = (
                     ticket
                     if gated or ticket is not None
@@ -4561,6 +4691,11 @@ async def request_job(
                     slot_id=slot_id,
                     ttl=ticket_ttl,
                     prefetched_latest=operator_probe,
+                    eligible_non_reserved_slots=eligible_non_reserved_slots,
+                    funded_slots=funded_slots,
+                    active_slots=heartbeat_active_slots,
+                    active_agent_ids=heartbeat_active_agents,
+                    require_screened_image=(artifact_mode == "screened_only"),
                 )
             if ticket is None and source_backfill_rollout is not None:
                 # Once the inherited top ten is fully established on the new

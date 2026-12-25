@@ -13,11 +13,14 @@ import {
   fleetStatusFor,
   fleetWindowLabel,
   fleetWork,
+  formatRunSeconds,
   fundedSlotCount,
   groupScreenerHosts,
   isInoperativeFleetEntry,
   offlineAwareFleetStatusFor,
   orphanedSlotView,
+  runHealthTooltip,
+  runHealthWarningParts,
   slotCapacityTitle,
   sortFleetEntries,
   screenerHostId,
@@ -441,5 +444,53 @@ describe("transient validator telemetry uses a bounded grace", () => {
       cache,
     );
     expect(cache["hk-1"]).toBeUndefined();
+  });
+});
+
+describe("validator 48h run health helpers", () => {
+  it("formats run durations cleanly", () => {
+    expect(formatRunSeconds(null)).toBe("–");
+    expect(formatRunSeconds(42)).toBe("42s");
+    expect(formatRunSeconds(600)).toBe("10m");
+    expect(formatRunSeconds(635)).toBe("10m 35s");
+    expect(formatRunSeconds(4200)).toBe("1h 10m");
+  });
+
+  it("stays empty for healthy or absent run_health", () => {
+    expect(runHealthWarningParts(null)).toEqual([]);
+    expect(
+      runHealthWarningParts({
+        scored_runs: 15,
+        shared_agent_runs: 12,
+        median_run_seconds: 500,
+        median_peer_run_ratio: 1.02,
+        dropped_leases: 0,
+        drop_rate: 0,
+        seed_deadline_expiries: 0,
+        reasons: [],
+      }),
+    ).toEqual([]);
+  });
+
+  it("builds compact warning parts and tooltip detail for flagged validators", () => {
+    const flagged = {
+      scored_runs: 15,
+      shared_agent_runs: 10,
+      median_run_seconds: 1200,
+      median_peer_run_ratio: 2.04,
+      dropped_leases: 8,
+      drop_rate: 0.3478,
+      seed_deadline_expiries: 2,
+      reasons: ["peer_scored_expiries", "slow_runs", "seed_deadline_expiries"] as const,
+    };
+    expect(runHealthWarningParts({ ...flagged, reasons: [...flagged.reasons] }, 48)).toEqual([
+      "35% drops (8/23 · 48h)",
+      "2.0x slower",
+      "2 seed stalls",
+    ]);
+    const tip = runHealthTooltip({ ...flagged, reasons: [...flagged.reasons] }, 48);
+    expect(tip).toContain("Run health (48h): 15 scored, 8 dropped (34.8% of 23)");
+    expect(tip).toContain("Median run: 20m (2.04x peer median over 10 shared)");
+    expect(tip).toContain("/seed deadline expiries: 2");
   });
 });

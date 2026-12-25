@@ -43,6 +43,7 @@ from ditto.api_models.public import (
     PublicSystemMetrics,
     PublicV9BaseEvidence,
     PublicValidatorScore,
+    ValidatorRunHealth,
     public_validation_failure_code,
 )
 from ditto.api_models.screener import (
@@ -3190,6 +3191,61 @@ class TestPublicFleet:
             stack_health=None,
             scorer_reasons=[],
         ) == ["host metrics not reported"]
+        # Multi-slot stalls and 48h run_health reasons are surfaced even when
+        # slot-0 is healthy.
+        healthy_metrics = PublicSystemMetrics(
+            cpu_percent=10,
+            memory_percent=20,
+            disk_percent=30,
+            docker_status="healthy",
+            running_containers=2,
+            unhealthy_containers=0,
+        )
+        now = datetime.now(UTC)
+        slot0 = PublicBenchmarkProgress(
+            agent_id=uuid4(),
+            agent_name="ok-run",
+            bench_version=8,
+            slot_id="slot-0",
+            started_at=now,
+            stalled=False,
+        )
+        slot2 = PublicBenchmarkProgress(
+            agent_id=uuid4(),
+            agent_name="wedged-run",
+            bench_version=8,
+            slot_id="slot-2",
+            started_at=now,
+            stalled=True,
+        )
+        assert public_endpoint._health_reasons(
+            state="running_benchmark",
+            metrics=healthy_metrics,
+            active_benchmark=slot0,
+            active_benchmarks=[slot0, slot2],
+            stack_health=_stack(),
+            scorer_reasons=[],
+            run_health=ValidatorRunHealth(
+                scored_runs=15,
+                shared_agent_runs=10,
+                median_run_seconds=1200.0,
+                median_peer_run_ratio=2.04,
+                dropped_leases=8,
+                drop_rate=round(8 / 23, 4),
+                seed_deadline_expiries=2,
+                reasons=[
+                    "slow_runs",
+                    "peer_scored_expiries",
+                    "seed_deadline_expiries",
+                ],
+            ),
+            run_health_window_hours=48,
+        ) == [
+            "benchmark stalled (slot-2)",
+            "slow runs (2.04x peer median over 10 shared in 48h)",
+            "34.8% lease drops (8/23 in 48h)",
+            "2 /seed deadline stalls in 48h",
+        ]
 
     async def test_validator_name_response_is_allowlisted_to_reporters(
         self,

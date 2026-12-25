@@ -28,6 +28,8 @@ from ditto.api_server.payment_verifier.verifier import _to_ss58
 from ditto.chain.errors import ExtrinsicNotFoundError
 
 QUOTE_RAO = 40_000_000
+_BLOCK_HASH = "0x" + "ab" * 32
+_OTHER_BLOCK_HASH = "0x" + "cd" * 32
 
 # Alice's well-known account: ss58 <-> 32-byte public key. Some chains' Pylon
 # decodes extrinsic addresses as hex pubkeys, so the verifier must normalize.
@@ -44,7 +46,7 @@ class TestToSs58:
 
 def _make_proof(**overrides: Any) -> PaymentProof:
     defaults: dict[str, Any] = {
-        "block_hash": "0xblock",
+        "block_hash": _BLOCK_HASH,
         "block_number": 100,
         "extrinsic_index": 7,
     }
@@ -73,7 +75,7 @@ def _make_extrinsic_info(
 
 def _make_verifier(
     *,
-    canonical_block_hash: str = "0xblock",
+    canonical_block_hash: str = _BLOCK_HASH,
     block_hash_side_effect: Exception | None = None,
     extrinsic_info: MagicMock | None = None,
     extrinsic_side_effect: Exception | None = None,
@@ -145,18 +147,93 @@ class TestVerifyPaymentHappyPath:
         assert result.tao_usd_rate is None
 
 
+def _assert_no_downstream_chain_reads(verifier: PaymentVerifier) -> None:
+    chain: Any = verifier._chain
+    chain.get_extrinsic.assert_not_awaited()
+    chain.get_extrinsic_at_block_hash.assert_not_awaited()
+    chain.check_extrinsic_success.assert_not_awaited()
+    chain.get_block_timestamp.assert_not_awaited()
+    chain.get_coldkey_for_hotkey.assert_not_awaited()
+
+
 class TestExtrinsicLookup:
     async def test_block_number_hash_mismatch_is_rejected(self):
-        verifier = _make_verifier(canonical_block_hash="0xcanonical")
+        verifier = _make_verifier(canonical_block_hash=_BLOCK_HASH)
 
         with pytest.raises(PaymentNotFoundOnChain):
             await verifier.verify_payment(
-                _make_proof(block_hash="0xsupplied"),
+                _make_proof(block_hash=_OTHER_BLOCK_HASH),
                 expected_hotkey="5Hotkey",
                 expected_amount_rao=QUOTE_RAO,
             )
 
-        verifier._chain.get_extrinsic.assert_not_awaited()
+        _assert_no_downstream_chain_reads(verifier)
+
+    async def test_block_hash_is_canonicalized_before_storage_reads(self):
+        canonical_hash = "0x" + "ab12" * 16
+        mixed_case_hash = "0x" + "Ab12" * 16
+        verifier = _make_verifier(
+            canonical_block_hash=canonical_hash,
+            extrinsic_side_effect=ExtrinsicNotFoundError("pylon lag"),
+        )
+
+        result = await verifier.verify_payment(
+            _make_proof(block_hash=mixed_case_hash),
+            expected_hotkey="5Hotkey",
+            expected_amount_rao=QUOTE_RAO,
+        )
+
+        chain: Any = verifier._chain
+        assert result.block_hash == canonical_hash
+        chain.get_extrinsic_at_block_hash.assert_awaited_once_with(
+            100, canonical_hash, 7
+        )
+        chain.check_extrinsic_success.assert_awaited_once_with(canonical_hash, 7)
+        chain.get_block_timestamp.assert_awaited_once_with(canonical_hash)
+        chain.get_coldkey_for_hotkey.assert_awaited_once_with("5Hotkey", canonical_hash)
+
+    async def test_missing_block_number_raises_not_found(self):
+        verifier = _make_verifier(
+            block_hash_side_effect=ExtrinsicNotFoundError("no block hash")
+        )
+
+        with pytest.raises(PaymentNotFoundOnChain):
+            await verifier.verify_payment(
+                _make_proof(),
+                expected_hotkey="5Hotkey",
+                expected_amount_rao=QUOTE_RAO,
+            )
+
+        _assert_no_downstream_chain_reads(verifier)
+
+    @pytest.mark.parametrize(
+        ("canonical_block_hash", "supplied_block_hash"),
+        [
+            ("", _BLOCK_HASH),
+            ("0x", _BLOCK_HASH),
+            ("0xblock", _BLOCK_HASH),
+            ("0x" + "zz" * 32, _BLOCK_HASH),
+            (_BLOCK_HASH, ""),
+            (_BLOCK_HASH, "0x"),
+            (_BLOCK_HASH, "0xblock"),
+            (_BLOCK_HASH, "ab" * 32),
+            (_BLOCK_HASH, "0x" + "ab" * 31),
+            (_BLOCK_HASH, "0x" + "zz" * 32),
+        ],
+    )
+    async def test_empty_or_malformed_block_hash_rejected(
+        self, canonical_block_hash: str, supplied_block_hash: str
+    ):
+        verifier = _make_verifier(canonical_block_hash=canonical_block_hash)
+
+        with pytest.raises(PaymentNotFoundOnChain):
+            await verifier.verify_payment(
+                _make_proof(block_hash=supplied_block_hash),
+                expected_hotkey="5Hotkey",
+                expected_amount_rao=QUOTE_RAO,
+            )
+
+        _assert_no_downstream_chain_reads(verifier)
 
     async def test_not_found_on_pylon_and_archive_raises_typed(self):
         verifier = _make_verifier(

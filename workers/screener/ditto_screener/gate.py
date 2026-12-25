@@ -515,7 +515,57 @@ class _ScreenedImageExportError(RuntimeError):
 
 
 _VOLUMES_DETAIL_PREFIX = "image declares writable volumes"
+_NONROOT_USER_DETAIL_PREFIX = "image does not declare a non-root USER"
 _IMAGE_TOO_LARGE_PREFIX = "[image too large] "
+
+
+def _is_zero_id(part: str) -> bool:
+    """Return True when ``part`` is an integer representation of UID/GID 0."""
+    try:
+        return int(part, 10) == 0
+    except ValueError:
+        return False
+
+
+def _validate_image_user_config(raw_user: str) -> str | None:
+    """Validate Docker image ``Config.User`` is an explicit non-root user.
+
+    Accepts non-zero numeric IDs (``65532:65532``, ``10001``) and named
+    non-root users (``dittobench:dittobench``, ``nonroot``) so existing starter-kit
+    forks remain compatible, while rejecting empty, root, or zero UID/GID configs.
+    Returns ``None`` when valid, or an actionable rejection detail otherwise.
+    """
+    spec = raw_user.strip()
+    if not spec or any(ch.isspace() for ch in spec):
+        return (
+            f"{_NONROOT_USER_DETAIL_PREFIX} (found {raw_user.strip()!r}); "
+            "add a non-root USER (for example 'USER 65532:65532') to the "
+            "runtime stage of your Dockerfile"
+        )
+    parts = spec.split(":")
+    if len(parts) > 2 or any(not part for part in parts):
+        return (
+            f"{_NONROOT_USER_DETAIL_PREFIX} (invalid USER {spec!r}); "
+            "add a non-root USER (for example 'USER 65532:65532') to the "
+            "runtime stage of your Dockerfile"
+        )
+    user_part = parts[0]
+    group_part = parts[1] if len(parts) == 2 else None
+    if user_part.lower() == "root" or _is_zero_id(user_part):
+        return (
+            f"{_NONROOT_USER_DETAIL_PREFIX} (found {spec!r}); "
+            "add a non-root USER (for example 'USER 65532:65532') to the "
+            "runtime stage of your Dockerfile"
+        )
+    if group_part is not None and (
+        group_part.lower() == "root" or _is_zero_id(group_part)
+    ):
+        return (
+            f"{_NONROOT_USER_DETAIL_PREFIX} (found {spec!r}); "
+            "add a non-root USER (for example 'USER 65532:65532') to the "
+            "runtime stage of your Dockerfile"
+        )
+    return None
 
 
 class _LeaseDeadlineError(TimeoutError):
@@ -3572,31 +3622,11 @@ class BuildGate:
                     )
                 if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
                     return False, "docker image inspect returned invalid image id", None
-                inspect_code, volumes = await self._run(
-                    [
-                        "image",
-                        "inspect",
-                        "--format",
-                        "{{if .Config.Volumes}}declared{{end}}",
-                        image_id,
-                    ],
-                    timeout=min(timeout, 30.0),
+                policy_ok, policy_detail = await self._inspect_image_policy(
+                    image_id, timeout=min(timeout, 30.0)
                 )
-                if inspect_code != 0:
-                    return (
-                        False,
-                        f"docker image inspect failed: {_log_tail(volumes)}",
-                        None,
-                    )
-                if volumes.strip() == "declared":
-                    return (
-                        False,
-                        "image declares writable volumes; harness images must use "
-                        "only the validator-owned bounded /tmp tmpfs",
-                        None,
-                    )
-                if volumes.strip():
-                    return False, "docker image inspect returned invalid output", None
+                if not policy_ok:
+                    return False, policy_detail, None
                 return True, "", image_id
         finally:
             with contextlib.suppress(OSError):
@@ -3701,7 +3731,9 @@ class BuildGate:
                 tag_as=build_tag,
             )
             if not loaded:
-                if detail.startswith(_VOLUMES_DETAIL_PREFIX):
+                if detail.startswith(
+                    (_VOLUMES_DETAIL_PREFIX, _NONROOT_USER_DETAIL_PREFIX)
+                ):
                     # The miner's image, same reject as a local build.
                     return False, detail, None
                 return infra(detail)
@@ -3767,6 +3799,23 @@ class BuildGate:
             )
             if tag_code != 0:
                 return False, f"docker image tag failed: {_log_tail(tag_output)}", None
+        policy_ok, policy_detail = await self._inspect_image_policy(
+            image_id,
+            timeout=min(timeout, 30.0),
+            error_suffix=" after remote load",
+        )
+        if not policy_ok:
+            return False, policy_detail, None
+        return True, "", image_id
+
+    async def _inspect_image_policy(
+        self,
+        image_id: str,
+        *,
+        timeout: float,
+        error_suffix: str = "",
+    ) -> tuple[bool, str]:
+        """Verify built/loaded image metadata satisfies admission policy."""
         inspect_code, volumes = await self._run(
             [
                 "image",
@@ -3775,20 +3824,39 @@ class BuildGate:
                 "{{if .Config.Volumes}}declared{{end}}",
                 image_id,
             ],
-            timeout=min(timeout, 30.0),
+            timeout=timeout,
         )
         if inspect_code != 0:
-            return False, "docker image inspect failed after remote load", None
+            if error_suffix:
+                return False, f"docker image inspect failed{error_suffix}"
+            return False, f"docker image inspect failed: {_log_tail(volumes)}"
         if volumes.strip() == "declared":
             return (
                 False,
                 _VOLUMES_DETAIL_PREFIX + "; harness images must use only "
                 "the validator-owned bounded /tmp tmpfs",
-                None,
             )
         if volumes.strip():
-            return False, "docker image inspect returned invalid output", None
-        return True, "", image_id
+            return False, "docker image inspect returned invalid output"
+
+        user_code, user_out = await self._run(
+            [
+                "image",
+                "inspect",
+                "--format",
+                "{{.Config.User}}",
+                image_id,
+            ],
+            timeout=timeout,
+        )
+        if user_code != 0:
+            if error_suffix:
+                return False, f"docker image inspect failed{error_suffix}"
+            return False, f"docker image inspect failed: {_log_tail(user_out)}"
+        user_error = _validate_image_user_config(user_out)
+        if user_error is not None:
+            return False, user_error
+        return True, ""
 
     @staticmethod
     def _replay_image_config_matches(path: str, expected_image_id: str) -> bool:

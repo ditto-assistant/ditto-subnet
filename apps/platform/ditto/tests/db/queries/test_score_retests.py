@@ -45,6 +45,10 @@ from ditto.db.models import (
     Agent,
     BenchmarkRollout,
     BenchmarkRolloutMember,
+    ConfirmationBundle,
+    ConfirmationBundleSettingsRevision,
+    ConfirmationBundleTicket,
+    InferenceGrant,
     Score,
     ScoreAuditEntry,
     ValidatorTicket,
@@ -64,8 +68,10 @@ from ditto.db.queries.score_retests import (
     REPLACEMENT_TICKET_TTL,
     V9_CONTRACT_RETEST_BASIS,
     activate_next_score_retest,
+    adopt_stranded_score_retest,
     latest_retest_events_for_validator,
     score_retest_queue_positions,
+    slot_can_adopt_retest,
 )
 from ditto.db.queries.tickets import expire_overdue_tickets, issue_confirmation_ticket
 
@@ -1150,3 +1156,263 @@ class TestIdleRetestFastExitAndIndex:
             )
             assert "Index Scan" in generic_types, generic_nodes
             assert "Sort" not in generic_types, generic_nodes
+
+
+async def _seed_stranded_replacement(
+    session: AsyncSession,
+    *,
+    slot_id: str,
+    first_reported_at: datetime | None = None,
+    bench_version: int = 16,
+    with_grant: bool = False,
+) -> tuple[UUID, ValidatorTicket]:
+    agent_id = uuid4()
+    deadline = _NOW + timedelta(minutes=90)
+    async with session.begin():
+        session.add(
+            Agent(
+                agent_id=agent_id,
+                miner_hotkey=f"miner-{agent_id}",
+                name="logan-v44",
+                sha256="cd" * 32,
+                status=AgentStatus.SCORED,
+                screening_policy_version=SCREENING_POLICY_VERSION,
+                created_at=_NOW - timedelta(days=1),
+            )
+        )
+        ticket = ValidatorTicket(
+            agent_id=agent_id,
+            validator_hotkey=_HOTKEY,
+            bench_version=bench_version,
+            slot_id=slot_id,
+            status=TicketStatus.ISSUED,
+            purpose=TicketPurpose.CANONICAL_QUORUM,
+            purpose_revision=2,
+            issued_at=_NOW - timedelta(minutes=30),
+            deadline=deadline,
+            attempt_count=2,
+            manual_retry_grants=0,
+            infra_retry_grants=0,
+            first_reported_at=first_reported_at,
+        )
+        session.add(ticket)
+        await append_audit_entry(
+            session,
+            agent_id=agent_id,
+            validator_hotkey=_HOTKEY,
+            event=EVENT_SCORE_RETEST_REQUESTED,
+            payload={
+                "request_id": str(uuid4()),
+                "actor": "operator",
+                "reason": "infra replacement",
+                "bench_version": bench_version,
+                "run_id": "run-orig",
+                "replacement_deadline": deadline.isoformat(),
+            },
+            recorded_at=_NOW - timedelta(minutes=30),
+        )
+        if with_grant:
+            session.add(
+                InferenceGrant(
+                    grant_id=uuid4(),
+                    agent_id=agent_id,
+                    bench_version=bench_version,
+                    validator_hotkey=_HOTKEY,
+                    slot_id=slot_id,
+                    ticket_deadline=deadline,
+                    expires_at=deadline,
+                    status="active",
+                    generation=0,
+                    allowed_models=["qwen/qwen3-32b"],
+                    request_budget=100,
+                    token_budget=100_000,
+                    request_count=0,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    usage_accounting_version=1,
+                    embedding_model="test-embed",
+                    embedding_profile="test-embed-v1",
+                    embedding_provider="test",
+                    embedding_dimensions=768,
+                    embedding_request_budget=1000,
+                    embedding_token_budget=1_000_000,
+                )
+            )
+    return agent_id, ticket
+
+
+class TestStrandedScoreRetestAdoption:
+    def test_slot_can_adopt_retest_rules(self) -> None:
+        non_reserved = ("slot-0", "slot-1")
+        funded = ("slot-0", "slot-1", "slot-2")
+        # Ticket on reserved slot-2 can be adopted by non-reserved slot-0/slot-1.
+        assert slot_can_adopt_retest(
+            polling_slot_id="slot-0",
+            ticket_slot_id="slot-2",
+            eligible_non_reserved_slots=non_reserved,
+            funded_slots=funded,
+        )
+        # Ticket already on eligible slot-0 cannot be stolen by sibling slot-1.
+        assert not slot_can_adopt_retest(
+            polling_slot_id="slot-1",
+            ticket_slot_id="slot-0",
+            eligible_non_reserved_slots=non_reserved,
+            funded_slots=funded,
+        )
+        # Unusable slot-5 can be rescued by non-reserved slot-0 or funded slot-2.
+        assert slot_can_adopt_retest(
+            polling_slot_id="slot-0",
+            ticket_slot_id="slot-5",
+            eligible_non_reserved_slots=non_reserved,
+            funded_slots=funded,
+        )
+        assert slot_can_adopt_retest(
+            polling_slot_id="slot-2",
+            ticket_slot_id="slot-5",
+            eligible_non_reserved_slots=non_reserved,
+            funded_slots=funded,
+        )
+        # Reserved slot-2 cannot adopt a ticket already sitting on slot-2.
+        assert not slot_can_adopt_retest(
+            polling_slot_id="slot-2",
+            ticket_slot_id="slot-2",
+            eligible_non_reserved_slots=non_reserved,
+            funded_slots=funded,
+        )
+
+    async def test_adopts_from_reserved_slot_and_prevents_sibling_steal(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        async with session_maker() as session:
+            agent_id, _ = await _seed_stranded_replacement(session, slot_id="slot-2")
+
+            async with session.begin():
+                adopted = await adopt_stranded_score_retest(
+                    session,
+                    validator_hotkey=_HOTKEY,
+                    now=_NOW,
+                    supports_version=lambda v: v == 16,
+                    slot_id="slot-0",
+                    eligible_non_reserved_slots=("slot-0", "slot-1"),
+                    funded_slots=("slot-0", "slot-1", "slot-2"),
+                )
+            assert adopted is not None
+            assert adopted.agent_id == agent_id
+            assert adopted.slot_id == "slot-0"
+
+            # Once rebound onto eligible slot-0, sibling slot-1 must never steal it.
+            async with session.begin():
+                stolen = await adopt_stranded_score_retest(
+                    session,
+                    validator_hotkey=_HOTKEY,
+                    now=_NOW,
+                    supports_version=lambda v: v == 16,
+                    slot_id="slot-1",
+                    eligible_non_reserved_slots=("slot-0", "slot-1"),
+                    funded_slots=("slot-0", "slot-1", "slot-2"),
+                )
+            assert stolen is None
+
+    async def test_never_adopts_started_granted_or_heartbeat_active_ticket(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        async with session_maker() as session:
+            started_id, _ = await _seed_stranded_replacement(
+                session,
+                slot_id="slot-2",
+                first_reported_at=_NOW - timedelta(minutes=5),
+            )
+            granted_id, _ = await _seed_stranded_replacement(
+                session,
+                slot_id="slot-5",
+                with_grant=True,
+            )
+            active_id, _ = await _seed_stranded_replacement(
+                session,
+                slot_id="slot-6",
+            )
+            assert len({started_id, granted_id, active_id}) == 3
+
+            async with session.begin():
+                result = await adopt_stranded_score_retest(
+                    session,
+                    validator_hotkey=_HOTKEY,
+                    now=_NOW,
+                    supports_version=lambda v: v == 16,
+                    slot_id="slot-0",
+                    eligible_non_reserved_slots=("slot-0", "slot-1"),
+                    funded_slots=("slot-0", "slot-1", "slot-2"),
+                    active_slots=("slot-6",),
+                )
+            assert result is None
+
+    async def test_never_adopts_into_slot_occupied_by_confirmation_bundle(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        async with session_maker() as session:
+            await _seed_stranded_replacement(session, slot_id="slot-2")
+            bundle_id = uuid4()
+            async with session.begin():
+                revision = ConfirmationBundleSettingsRevision(
+                    parent_revision=0,
+                    scope="*",
+                    settings={},
+                    checksum="a" * 64,
+                    reason="test confirmation slot collision",
+                    actor="pytest@example.com",
+                )
+                session.add(revision)
+                await session.flush()
+                session.add(
+                    ConfirmationBundle(
+                        bundle_id=bundle_id,
+                        artifact_sha256="ef" * 32,
+                        bench_version=16,
+                        profile_revision="longmemeval-s-native-memory-tools-v2",
+                        profile_checksum="b" * 64,
+                        settings_revision=revision.revision,
+                        settings_checksum=revision.checksum,
+                        state="leased",
+                    )
+                )
+                await session.flush()
+                session.add(
+                    ConfirmationBundleTicket(
+                        ticket_id=uuid4(),
+                        bundle_id=bundle_id,
+                        validator_hotkey=_HOTKEY,
+                        slot_id="slot-0",
+                        status="issued",
+                        attempt=1,
+                        issued_at=_NOW - timedelta(minutes=5),
+                        deadline=_NOW + timedelta(minutes=60),
+                    )
+                )
+
+            async with session.begin():
+                blocked = await adopt_stranded_score_retest(
+                    session,
+                    validator_hotkey=_HOTKEY,
+                    now=_NOW,
+                    supports_version=lambda v: v == 16,
+                    slot_id="slot-0",
+                    eligible_non_reserved_slots=("slot-0", "slot-1"),
+                    funded_slots=("slot-0", "slot-1", "slot-2"),
+                )
+            assert blocked is None
+
+            async with session.begin():
+                adopted = await activate_next_score_retest(
+                    session,
+                    validator_hotkey=_HOTKEY,
+                    now=_NOW,
+                    supports_version=lambda v: v == 16,
+                    slot_id="slot-1",
+                    eligible_non_reserved_slots=("slot-0", "slot-1"),
+                    funded_slots=("slot-0", "slot-1", "slot-2"),
+                )
+            assert adopted is not None
+            assert adopted.slot_id == "slot-1"

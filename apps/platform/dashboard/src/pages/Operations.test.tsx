@@ -1277,3 +1277,77 @@ describe("fleet on-chain weights", () => {
     }
   });
 });
+
+describe("validator 48h run health warning badge", () => {
+  it("shows a compact run-health badge on flagged validators (including paused) and leaves healthy rows uncluttered", async () => {
+    const base = globalThis.fetch;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (raw.includes("/public/operations")) {
+        const body = structuredClone(operations);
+        body.validators.run_health_window_hours = 48;
+        const rows = body.validators.validators ?? [];
+        const flagged = rows.find((v) => v.validator_hotkey === DITTO);
+        if (flagged) {
+          flagged.health = "warning";
+          flagged.issuance_paused = true;
+          flagged.health_reasons = [
+            "34.8% lease drops (8/23 in 48h)",
+            "slow runs (2.04x peer median over 10 shared in 48h)",
+            "2 /seed deadline stalls in 48h",
+          ];
+          flagged.run_health = {
+            scored_runs: 15,
+            shared_agent_runs: 10,
+            median_run_seconds: 1200,
+            median_peer_run_ratio: 2.04,
+            dropped_leases: 8,
+            drop_rate: 0.3478,
+            seed_deadline_expiries: 2,
+            reasons: ["peer_scored_expiries", "slow_runs", "seed_deadline_expiries"],
+          };
+        }
+        const healthy = rows.find((v) => v.validator_hotkey === hotkeyOf("5CFtzzb4"));
+        if (healthy) {
+          healthy.run_health = {
+            scored_runs: 18,
+            shared_agent_runs: 14,
+            median_run_seconds: 580,
+            median_peer_run_ratio: 1.0,
+            dropped_leases: 0,
+            drop_rate: 0,
+            seed_deadline_expiries: 0,
+            reasons: [],
+          };
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      return base(input);
+    }) as typeof fetch;
+    try {
+      await renderPage();
+      const flaggedRow = document.querySelector(
+        `#fleet-rows tr[data-entity-id="${DITTO}"]`,
+      ) as HTMLElement;
+      const warn = flaggedRow.querySelector(".fleet-run-health-warn") as HTMLElement | null;
+      expect(warn).toBeTruthy();
+      expect(warn?.textContent).toBe("35% drops (8/23 · 48h) · 2.0x slower · 2 seed stalls");
+      expect(warn?.getAttribute("title")).toContain("Run health (48h):");
+      expect(warn?.getAttribute("title")).toContain("34.8% of 23");
+      expect(warn?.getAttribute("title")).toContain("34.8% lease drops (8/23 in 48h)");
+
+      const healthyRow = document.querySelector(
+        `#fleet-rows tr[data-entity-id="${hotkeyOf("5CFtzzb4")}"]`,
+      ) as HTMLElement;
+      expect(healthyRow).toBeTruthy();
+      expect(healthyRow.querySelector(".fleet-run-health-warn")).toBeNull();
+    } finally {
+      globalThis.fetch = base;
+    }
+  });
+});

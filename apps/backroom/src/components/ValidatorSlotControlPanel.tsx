@@ -18,6 +18,7 @@ import {
   validatorSlotConfirmation,
   validatorSlotSettingsSchema,
   type ValidatorFleet,
+  type ValidatorRunHealth,
   type ValidatorSlotSettingsControl,
 } from '../lib/admin.schemas'
 import {
@@ -80,6 +81,49 @@ function updaterDetail(updater: ValidatorFleet['validators'][number]['updater_st
 
 function shortHotkey(hotkey: string) {
   return hotkey.length > 14 ? `${hotkey.slice(0, 8)}…${hotkey.slice(-4)}` : hotkey
+}
+
+const RUN_HEALTH_REASON_LABELS: Record<ValidatorRunHealth['reasons'][number], string> = {
+  peer_scored_expiries: 'high drops',
+  slow_runs: 'slow runs',
+  seed_deadline_expiries: '/seed stalls',
+}
+
+function formatRunSeconds(seconds: number | null) {
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) return null
+  const rounded = Math.round(seconds)
+  if (rounded < 60) return `${rounded}s`
+  const hours = Math.floor(rounded / 3600)
+  const minutes = Math.floor((rounded % 3600) / 60)
+  const rem = rounded % 60
+  if (hours > 0) return `${hours}h ${minutes}m`
+  return rem > 0 ? `${minutes}m ${rem}s` : `${minutes}m`
+}
+
+function runHealthDetail(runHealth: ValidatorRunHealth, windowHours: number | undefined) {
+  const attempts = runHealth.scored_runs + runHealth.dropped_leases
+  const lines = [
+    ...(windowHours !== undefined ? [`Window: ${windowHours}h`] : []),
+    `Scored runs: ${runHealth.scored_runs}${runHealth.shared_agent_runs > 0 ? ` (${runHealth.shared_agent_runs} shared with peers)` : ''}`,
+    `Dropped leases: ${runHealth.dropped_leases}${runHealth.drop_rate !== null && attempts > 0 ? ` (${(runHealth.drop_rate * 100).toFixed(1)}% of ${attempts})` : ''}`,
+  ]
+  const median = formatRunSeconds(runHealth.median_run_seconds)
+  if (median !== null || runHealth.median_peer_run_ratio !== null) {
+    const parts = [
+      median,
+      runHealth.median_peer_run_ratio !== null
+        ? `${runHealth.median_peer_run_ratio.toFixed(2)}x peer median`
+        : null,
+    ].filter(Boolean)
+    lines.push(`Median run: ${parts.join(' · ')}`)
+  }
+  if (runHealth.seed_deadline_expiries > 0) {
+    lines.push(`/seed deadline expiries: ${runHealth.seed_deadline_expiries}`)
+  }
+  if (runHealth.reasons.length > 0) {
+    lines.push(`Flags: ${runHealth.reasons.join(', ')}`)
+  }
+  return lines.join('\n')
 }
 
 /** A ceiling of zero is off, not "gate at 0%"; never render it as a percentage. */
@@ -698,7 +742,7 @@ function FleetContext({
         </p>
       ) : (
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[44rem] text-left text-xs">
+          <table className="w-full min-w-[52rem] text-left text-xs">
             <thead className="text-[var(--muted)]">
               <tr className="border-b border-[var(--line)]">
                 <th scope="col" className="px-4 py-2 font-medium">Validator</th>
@@ -707,6 +751,11 @@ function FleetContext({
                 <th scope="col" className="px-4 py-2 font-medium">Disk</th>
                 <th scope="col" className="px-4 py-2 font-medium">Updater</th>
                 <th scope="col" className="px-4 py-2 font-medium">Slots filled</th>
+                <th scope="col" className="px-4 py-2 font-medium">
+                  {fleet.run_health_window_hours !== undefined
+                    ? `Run health (${fleet.run_health_window_hours}h)`
+                    : 'Run health'}
+                </th>
                 <th scope="col" className="px-4 py-2 font-medium">Issuance</th>
               </tr>
             </thead>
@@ -719,6 +768,12 @@ function FleetContext({
                 const notServing = validator.bench_serviceability !== 'serving'
                 const orphanedCount = validator.orphaned_slots.length
                 const issuancePaused = pausedHotkeys.has(validator.validator_hotkey)
+                const runHealth = validator.run_health
+                const windowHours = fleet.run_health_window_hours
+                const runAttempts = runHealth
+                  ? runHealth.scored_runs + runHealth.dropped_leases
+                  : 0
+                const runHealthFlagged = (runHealth?.reasons.length ?? 0) > 0
                 return (
                   <tr key={validator.validator_hotkey}>
                     <td className="px-4 py-2.5">
@@ -796,6 +851,51 @@ function FleetContext({
                       {!issuancePaused && next !== now ? (
                         <span className="ml-1 text-[var(--acid)]">→ {next}</span>
                       ) : null}
+                    </td>
+                    <td
+                      className="px-4 py-2.5"
+                      title={runHealth ? runHealthDetail(runHealth, windowHours) : undefined}
+                    >
+                      {runHealth === null ? (
+                        <span className="text-[var(--muted)]">—</span>
+                      ) : (
+                        <>
+                          <span
+                            className={`font-medium ${
+                              runHealth.reasons.includes('peer_scored_expiries')
+                                ? 'text-[var(--amber)]'
+                                : ''
+                            }`}
+                          >
+                            {runHealth.drop_rate !== null && runAttempts > 0
+                              ? `${(runHealth.drop_rate * 100).toFixed(1)}% drops (${runHealth.dropped_leases}/${runAttempts})`
+                              : `${runHealth.scored_runs} scored`}
+                          </span>
+                          {runHealth.median_peer_run_ratio !== null ||
+                          runHealth.seed_deadline_expiries > 0 ? (
+                            <span className="mt-0.5 block text-[10px] text-[var(--muted)]">
+                              {[
+                                runHealth.median_peer_run_ratio !== null
+                                  ? `${runHealth.median_peer_run_ratio.toFixed(2)}x peer`
+                                  : null,
+                                runHealth.seed_deadline_expiries > 0
+                                  ? `${runHealth.seed_deadline_expiries} /seed ${runHealth.seed_deadline_expiries === 1 ? 'stall' : 'stalls'}`
+                                  : null,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </span>
+                          ) : null}
+                          {runHealthFlagged ? (
+                            <span className="mt-1 inline-flex items-center gap-1 rounded-full border border-[var(--amber)]/40 bg-[var(--amber)]/10 px-2 py-0.5 text-[10px] font-medium text-[var(--amber)]">
+                              <AlertTriangle className="h-3 w-3 shrink-0" />
+                              {runHealth.reasons
+                                .map((item) => RUN_HEALTH_REASON_LABELS[item])
+                                .join(' · ')}
+                            </span>
+                          ) : null}
+                        </>
+                      )}
                     </td>
                     <td className="px-4 py-2.5">
                       <button

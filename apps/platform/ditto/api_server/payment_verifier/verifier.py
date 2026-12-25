@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
+import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -30,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 _EXPECTED_CALL_MODULE = "Balances"
 _EXPECTED_CALL_FUNCTION = "transfer_keep_alive"
+_BLOCK_HASH_RE = re.compile(r"^0x[0-9a-f]{64}$")
 
 
 class PaymentVerifier:
@@ -91,10 +94,26 @@ class PaymentVerifier:
         """Verify a payment proof end-to-end. See class docstring for flow."""
         # 1. Bind the miner-supplied number/hash pair before combining Pylon's
         # number-keyed extrinsic data with hash-keyed Substrate events/storage.
-        canonical_block_hash = (
-            await self._chain.get_block_hash(proof.block_number)
-        ).lower()
-        if canonical_block_hash != proof.block_hash.lower():
+        supplied_block_hash = _normalize_block_hash(proof.block_hash)
+        if supplied_block_hash is None:
+            raise PaymentNotFoundOnChain(
+                f"malformed payment block hash {proof.block_hash!r}"
+            )
+        try:
+            raw_canonical_block_hash = await self._chain.get_block_hash(
+                proof.block_number
+            )
+        except ExtrinsicNotFoundError as e:
+            raise PaymentNotFoundOnChain(
+                f"block number {proof.block_number} not found on chain"
+            ) from e
+        canonical_block_hash = _normalize_block_hash(raw_canonical_block_hash)
+        if canonical_block_hash is None:
+            raise PaymentNotFoundOnChain(
+                f"block number {proof.block_number} resolved to malformed "
+                f"block hash {raw_canonical_block_hash!r}"
+            )
+        if not hmac.compare_digest(canonical_block_hash, supplied_block_hash):
             raise PaymentNotFoundOnChain(
                 f"block number {proof.block_number} resolves to "
                 f"{canonical_block_hash}, not {proof.block_hash}"
@@ -229,6 +248,16 @@ class PaymentVerifier:
             f"block_hash={canonical_block_hash} idx={proof.extrinsic_index}"
         )
         return verified
+
+
+def _normalize_block_hash(raw: object) -> str | None:
+    """Return a canonical lowercase ``0x``-prefixed 32-byte hex hash, or None."""
+    if not isinstance(raw, str):
+        return None
+    normalized = raw.lower()
+    if not _BLOCK_HASH_RE.fullmatch(normalized):
+        return None
+    return normalized
 
 
 def _to_ss58(raw: Any) -> str:

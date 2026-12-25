@@ -161,7 +161,7 @@ The owner selected their password manager and requested a pause to save the
 private key. Generate into a protected file outside disposable workspaces;
 pause for confirmation before storing its private Secret Manager version or
 activating production. Never return the private bytes in tool output or chat.
-Capture the owner-approved 30-day Hippius single-bucket writer and reader
+Capture the owner-approved one-year Hippius single-bucket writer and reader
 tokens directly into Secret Manager, then prove their scopes. Follow
 [`platform-postgres-backup-restore.md`](platform-postgres-backup-restore.md)
 for secret capture, host convergence, snapshot activation and actual restore.

@@ -473,14 +473,20 @@ async def test_exec_poll_that_keeps_dropping_is_infra(
 
 
 def _docker_run(
-    image_id: str, calls: list[list[str]], *, volumes: str = ""
+    image_id: str,
+    calls: list[list[str]],
+    *,
+    volumes: str = "",
+    user: str = "65532:65532",
 ) -> Callable[..., Any]:
-    """A docker stub that answers load, inspect (id and volumes) and tag."""
+    """A docker stub that answers load, inspect (id, volumes, user) and tag."""
 
     async def run(args: list[str], **_: Any) -> tuple[int, str]:
         calls.append(args)
         if args[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
             return 0, image_id
+        if args[:4] == ["image", "inspect", "--format", "{{.Config.User}}"]:
+            return 0, user
         if args[:3] == ["image", "inspect", "--format"]:
             return 0, volumes
         return 0, ""
@@ -516,6 +522,25 @@ async def test_oci_archive_is_normalized_and_really_loaded(
     tag = next(c for c in calls if c[:2] == ["image", "tag"])
     assert tag[2] == fake.image_id
     assert tag[3] == calls_tag(calls)
+
+
+async def test_cathedral_image_without_nonroot_user_is_deterministic_reject(
+    make_config: Callable[..., ScreenerConfig], tmp_path: Path
+) -> None:
+    tarball = _valid_tar()
+    fake = FakeCathedral(tarball)
+    calls: list[list[str]] = []
+    gate = _gate_with(
+        _config(make_config, tmp_path),
+        _docker_run(fake.image_id, calls, user=""),
+        tarball=tarball,
+    )
+    _wire_client(gate, fake)
+    async with gate._client:
+        result = await _screen(gate, fake.source_sha256, build_only=True)
+    assert result.outcome == ScreeningOutcome.DETERMINISTIC_REJECT
+    assert "non-root USER" in result.detail
+    assert "USER 65532:65532" in result.detail
 
 
 def test_real_config_check_accepts_normalized_and_refuses_raw_oci(

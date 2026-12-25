@@ -599,10 +599,14 @@ frequent harder versions, is the main defence against overfitting.
   tempos — roughly 2.5 to 4.5 hours — from your first score to visible
   incentive.** See "When will I see incentive on chain?" below.
 
-Scores, signatures, and each run's graded transcript are published so results
-can be independently checked: regenerate the dataset from the published seed,
-re-run the public grader over the transcript, and the numbers must match the
-signed composite.
+Signed scores, dataset seeds, and sanitized per-run transcript telemetry at
+`/api/v1/public/bench/transcript/{sha256}/telemetry` are published, alongside
+owner-visible per-case gate notes. Full graded transcripts are not mirrored
+publicly by default (`transcript_mirror_enabled` defaults to `false`, so
+`public_transcript_url_template` is `null`). When an operator enables full
+transcript mirroring, anyone can regenerate the dataset from the published seed
+and re-run the public grader over the mirrored transcript to check the signed
+composite.
 
 ## Board review and pay
 

@@ -51446,6 +51446,8 @@ export interface components {
              * @default 0
              */
             reserved_round_slots: number;
+            /** @description Aggregate run time and dropped leases against peers on the same agents over the response's `run_health_window_hours`. Null when the validator has no counted lease in the window. */
+            run_health?: components["schemas"]["ValidatorRunHealth"] | null;
             /**
              * Scorer Benchmarks Status
              * @description The `capabilities.scorer_benchmarks.status` reported on the latest signed heartbeat (e.g. `fresh_verified`), or null when absent. `source_free_screened_images` depends on this being `fresh_verified`.
@@ -51513,6 +51515,12 @@ export interface components {
              * @default false
              */
             require_source_free_screened_images: boolean;
+            /**
+             * Run Health Window Hours
+             * @description The window every validator's `run_health` covers.
+             * @default 48
+             */
+            run_health_window_hours: number;
             /**
              * Sandbox Memory Limit Mib
              * @description The live per-harness memory cap each validator's `memory_admitted_slots` is judged at.
