@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.576.0 (2026-12-25)
+
+### Features
+
+- **platform**: Expose validator 48h run health and multi-slot stalls
+  ([#3984](https://github.com/ditto-assistant/ditto-subnet/pull/3984),
+  [`66d4832`](https://github.com/ditto-assistant/ditto-subnet/commit/66d4832ce693f499054507e6c4b5f41fa98c5ffa))
+
+
 ## v0.575.4 (2026-12-25)
 
 ### Bug Fixes
