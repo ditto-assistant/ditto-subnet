@@ -62,6 +62,7 @@ from ditto.validator.errors import (
     PlatformHeartbeatRequiredError,
     PlatformInfrastructureError,
     PlatformRetryLaterError,
+    PlatformTransientError,
     SandboxOomError,
     ValidatorInfrastructureError,
 )
@@ -3934,7 +3935,7 @@ class TestJobRetryLater:
     ) -> None:
         platform = _platform_with_ledger(jobs=[], ledger=[])
         platform.request_job = AsyncMock(
-            side_effect=PlatformError("job request rejected (503): unavailable")
+            side_effect=PlatformError("job request rejected (403): not permitted")
         )
         worker = _heartbeat_worker(platform)
         waits = self._recording_sleep(worker, monkeypatch)
@@ -4451,6 +4452,69 @@ class TestJobRetryLater:
         assert slot1_polls == op_cap + 1
         assert score_mock.await_count == 1
         assert waits.count(120.0) == op_cap
+
+    async def test_unanswered_claim_beside_a_running_sibling_is_never_stranded(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A Platform restart must not cost an idle slot the rest of the sweep.
+
+        2026-12-25: one API restart stopped every idle slot on three hosts from
+        polling ``/validator/job`` until each host's running benchmark ended.
+        """
+        cap = worker_mod._JOB_TRANSIENT_MAX_CONSECUTIVE
+        job_a = _job("5MinerTrnA" + "x" * 38, slot_id="slot-0")
+        job_b = _job("5MinerTrnB" + "x" * 38, slot_id="slot-1")
+        sibling_started = asyncio.Event()
+        release_sibling = asyncio.Event()
+        slot1_polls = 0
+
+        async def request_job(*, slot_id: str) -> JobResponse | None:
+            nonlocal slot1_polls
+            if slot_id == "slot-0":
+                return None if sibling_started.is_set() else job_a
+            await sibling_started.wait()
+            slot1_polls += 1
+            if slot1_polls <= cap + 2:
+                raise PlatformTransientError("job request failed: ConnectError")
+            return job_b if slot1_polls == cap + 3 else None
+
+        async def score_job(job: JobResponse) -> ScoreReport:
+            if job.agent_id == job_a.agent_id:
+                sibling_started.set()
+                await asyncio.wait_for(release_sibling.wait(), timeout=5)
+            else:
+                release_sibling.set()
+            return _report(f"run-{job.slot_id}", 0.7)
+
+        platform = _platform_with_ledger(jobs=[], ledger=[])
+        platform.request_job = AsyncMock(side_effect=request_job)
+        worker = _heartbeat_worker(platform, slots=2)
+        monkeypatch.setattr(worker, "_report_heartbeat", AsyncMock())
+        score_mock = AsyncMock(side_effect=score_job)
+        monkeypatch.setattr(worker, "_score_job", score_mock)
+        self._recording_sleep(worker, monkeypatch)
+
+        await asyncio.wait_for(worker.run_once(set_weights=False), timeout=5)
+
+        assert release_sibling.is_set()
+        assert score_mock.await_count == 2
+
+    async def test_unanswered_claims_end_an_idle_sweep_after_the_bound(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cap = worker_mod._JOB_TRANSIENT_MAX_CONSECUTIVE
+        platform = _platform_with_ledger(jobs=[], ledger=[])
+        platform.request_job = AsyncMock(
+            side_effect=PlatformTransientError("job request rejected (502): bad")
+        )
+        worker = _heartbeat_worker(platform)
+        monkeypatch.setattr(worker_mod, "_jittered", lambda seconds: seconds)
+        waits = self._recording_sleep(worker, monkeypatch)
+
+        await asyncio.wait_for(worker.run_once(set_weights=False), timeout=5)
+
+        assert platform.request_job.await_count == cap + 1
+        assert waits == [2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
 
 
 def _raise_retry_later() -> None:

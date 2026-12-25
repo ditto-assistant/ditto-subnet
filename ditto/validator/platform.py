@@ -155,6 +155,7 @@ from ditto.validator.errors import (
     PlatformHeartbeatRequiredError,
     PlatformInfrastructureError,
     PlatformRetryLaterError,
+    PlatformTransientError,
     WeightReceiptConflictError,
 )
 from ditto.validator.signing import (
@@ -588,7 +589,7 @@ class PlatformClient:
                 url, headers=self._headers, json=payload.model_dump(mode="json")
             )
         except httpx.HTTPError as e:
-            raise PlatformError(f"job request failed: {e}") from e
+            raise PlatformTransientError(f"job request failed: {e!r}") from e
         if resp.status_code == 204:
             _JOB_DECLINE_REASON.set(_decline_reason(resp))
             return None
@@ -612,9 +613,10 @@ class PlatformClient:
                     raw_retry_after_seconds=raw_retry_after,
                 )
         if resp.status_code != 200:
-            raise PlatformError(
-                f"job request rejected ({resp.status_code}): {resp.text[:200]}"
-            )
+            detail = f"job request rejected ({resp.status_code}): {resp.text[:200]}"
+            if _is_transient_platform_status(resp.status_code):
+                raise PlatformTransientError(detail)
+            raise PlatformError(detail)
         return JobResponse.model_validate(resp.json())
 
     async def request_coding_authoring_lease(

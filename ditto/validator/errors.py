@@ -157,6 +157,15 @@ class PlatformInfrastructureError(PlatformError):
     """A platform dependency failure unrelated to the submission."""
 
 
+class PlatformTransientError(PlatformError):
+    """Platform did not answer a work claim: it says nothing about the slot.
+
+    A transport failure, or a 408/429/5xx without a usable ``Retry-After``: what
+    every claim sees for a few seconds while Platform restarts for a deploy. The
+    slot backs off and asks again instead of isolating itself.
+    """
+
+
 class PlatformHeartbeatRequiredError(PlatformError):
     """Platform refused a work claim (428) until it sees a fresh heartbeat."""
 
@@ -170,7 +179,7 @@ class PlatformRetryLaterError(PlatformError):
     ``raw_retry_after_seconds`` preserves Platform's unclamped delta so the
     worker can distinguish short transient preparation waits (e.g. 15s) from
     long operator-review refusals (e.g. 300s). A 503 without a usable
-    ``Retry-After`` stays a plain :class:`PlatformError`.
+    ``Retry-After`` is a :class:`PlatformTransientError`.
     """
 
     def __init__(
