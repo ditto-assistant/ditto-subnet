@@ -87,6 +87,7 @@ from ditto.api_models.confirmation_progress import (
     confirmation_progress_signing_token,
 )
 from ditto.api_models.continual_retest_settings import ContinualRetestSettings
+from ditto.api_models.http_errors import HttpErrorEnvelope
 from ditto.api_models.inference import InferenceGrantOffer
 from ditto.api_models.queue_policy_settings import (
     PrevGenCarryoverSettings,
@@ -10011,17 +10012,33 @@ async def _read_bounded_transcript_body(request: Request) -> bytes:
     "/agent/{agent_id}/transcript/{run_id}",
     response_model=SubmitTranscriptResponse,
     responses={
-        400: {"description": "Invalid Content-Length or empty transcript body."},
-        401: {"description": "Missing/invalid validator auth."},
+        400: {
+            "model": HttpErrorEnvelope,
+            "description": "Invalid Content-Length or empty transcript body.",
+        },
+        401: {
+            "model": HttpErrorEnvelope,
+            "description": "Missing/invalid validator auth.",
+        },
         409: {
+            "model": HttpErrorEnvelope,
             "description": (
                 "Stale or replayed transcript proof, or no matching recorded "
                 "score for these bytes."
-            )
+            ),
         },
-        413: {"description": "Transcript exceeds size cap."},
-        422: {"description": "Malformed UUID path parameter."},
-        503: {"description": "Chain unavailable for the permit check."},
+        413: {
+            "model": HttpErrorEnvelope,
+            "description": "Transcript exceeds size cap.",
+        },
+        422: {
+            "model": HttpErrorEnvelope,
+            "description": "Malformed UUID path parameter.",
+        },
+        503: {
+            "model": HttpErrorEnvelope,
+            "description": "Chain unavailable for the permit check.",
+        },
     },
 )
 async def submit_transcript(
@@ -10116,7 +10133,7 @@ async def submit_transcript(
         if not _verify_signature(
             x_validator_hotkey, signed, x_validator_transcript_signature
         ):
-            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="stale_signature").inc()
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_signature").inc()
             raise ValidatorAuthError("transcript request signature did not verify")
         now = datetime.now(UTC)
         if abs(now - requested_at.astimezone(UTC)) > _JOB_REQUEST_MAX_AGE:

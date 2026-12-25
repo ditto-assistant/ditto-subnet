@@ -87697,42 +87697,54 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
             };
             /** @description Missing/invalid validator auth. */
             401: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
             };
             /** @description Stale or replayed transcript proof, or no matching recorded score for these bytes. */
             409: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
             };
             /** @description Transcript exceeds size cap. */
             413: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
             };
             /** @description Malformed UUID path parameter. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
             };
             /** @description Chain unavailable for the permit check. */
             503: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
             };
         };
     };

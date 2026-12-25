@@ -33,6 +33,7 @@ from ditto.db.models import (
     TranscriptMirrorSettingsRevision,
     ValidatorRequestNonce,
 )
+from ditto.metrics import VALIDATOR_TRANSCRIPT_UPLOADS
 
 _ALICE = bittensor.Keypair.create_from_uri("//Alice")
 _BOB = bittensor.Keypair.create_from_uri("//Bob")
@@ -213,6 +214,21 @@ def test_transcript_signing_message_canonical_parity() -> None:
     assert message == expected
 
 
+def _upload_outcome(outcome: str) -> float:
+    return VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome=outcome)._value.get()
+
+
+def test_transcript_error_responses_declare_the_json_envelope(app: FastAPI) -> None:
+    """Every declared error is the shared envelope, including the 422."""
+    responses = app.openapi()["paths"][
+        "/api/v1/validator/agent/{agent_id}/transcript/{run_id}"
+    ]["put"]["responses"]
+    for status in ("400", "401", "409", "413", "422", "503"):
+        assert responses[status]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/HttpErrorEnvelope"
+        }
+
+
 class TestTranscriptAuthEnforcement:
     async def test_valid_signed_put_stores_object_records_nonce_and_mirrors(
         self,
@@ -370,6 +386,9 @@ class TestTranscriptAuthEnforcement:
         storage, _ = _install_storage(app)
         agent_id = await _seed_scored_agent(session_maker)
 
+        invalid_before = _upload_outcome("invalid_signature")
+        stale_before = _upload_outcome("stale_signature")
+
         # Signed by Bob, claiming Alice's hotkey.
         spoofed = _signed_headers(
             agent_id,
@@ -394,6 +413,8 @@ class TestTranscriptAuthEnforcement:
             headers=corrupted,
         )
         assert r_corrupted.status_code == 401
+        assert _upload_outcome("invalid_signature") == invalid_before + 2
+        assert _upload_outcome("stale_signature") == stale_before
 
         # Valid signature from unpermitted validator.
         unpermitted = _signed_headers(
@@ -420,6 +441,8 @@ class TestTranscriptAuthEnforcement:
         storage, _ = _install_storage(app)
         agent_id = await _seed_scored_agent(session_maker)
         ts = datetime.now(UTC) + timedelta(seconds=delta_seconds)
+        invalid_before = _upload_outcome("invalid_signature")
+        stale_before = _upload_outcome("stale_signature")
 
         response = await client.put(
             f"/api/v1/validator/agent/{agent_id}/transcript/run_auth_0",
@@ -431,6 +454,8 @@ class TestTranscriptAuthEnforcement:
 
         assert response.status_code == 409
         assert "stale" in response.json()["message"]
+        assert _upload_outcome("stale_signature") == stale_before + 1
+        assert _upload_outcome("invalid_signature") == invalid_before
         storage.put_object.assert_not_awaited()
 
     async def test_replayed_nonce_rejected_409(
