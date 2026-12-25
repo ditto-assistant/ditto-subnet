@@ -2551,8 +2551,53 @@ def _heartbeat_signing_message(
     updater_status: ValidatorUpdaterStatus | None = None,
     weights_fold: WeightsFold | None = None,
     host_specs: HostSpecs | None = None,
+    nonce: UUID | None = None,
 ) -> bytes:
     """Canonical heartbeat payload, mirrored by ``ditto-subnet``."""
+    base = _heartbeat_signing_message_base(
+        validator_hotkey=validator_hotkey,
+        software_version=software_version,
+        protocol_version=protocol_version,
+        code_digest=code_digest,
+        state=state,
+        timestamp=timestamp,
+        active_agent_id=active_agent_id,
+        system_metrics=system_metrics,
+        benchmark_progress=benchmark_progress,
+        capabilities=capabilities,
+        stack=stack,
+        stack_health=stack_health,
+        benchmark_capacity=benchmark_capacity,
+        confirmation_progress=confirmation_progress,
+        updater_status=updater_status,
+        weights_fold=weights_fold,
+        host_specs=host_specs,
+    )
+    if nonce is not None:
+        return base + f":nonce={nonce}".encode()
+    return base
+
+
+def _heartbeat_signing_message_base(
+    *,
+    validator_hotkey: str,
+    software_version: str,
+    protocol_version: int,
+    code_digest: str,
+    state: str,
+    timestamp: int,
+    active_agent_id: UUID | None = None,
+    system_metrics: SystemMetrics | None = None,
+    benchmark_progress: BenchmarkProgress | None = None,
+    capabilities: ValidatorCapabilities | None = None,
+    stack: ValidatorStackIdentity | None = None,
+    stack_health: ValidatorStackHealth | None = None,
+    benchmark_capacity: BenchmarkCapacity | None = None,
+    confirmation_progress: list[ConfirmationProgress] | None = None,
+    updater_status: ValidatorUpdaterStatus | None = None,
+    weights_fold: WeightsFold | None = None,
+    host_specs: HostSpecs | None = None,
+) -> bytes:
     if weights_fold is not None and protocol_version < 27:
         raise ValueError("weights fold requires heartbeat protocol v27")
     if host_specs is not None and protocol_version < 32:
@@ -3174,6 +3219,7 @@ async def submit_weight_receipt(
     response_model=ValidatorHeartbeatResponse,
     responses={
         401: {"description": "Invalid permit, identity, signature, or timestamp."},
+        409: {"description": "Heartbeat nonce has already been used."},
         503: {"description": "Chain unavailable for the permit check."},
     },
 )
@@ -3196,6 +3242,8 @@ async def heartbeat(
         raise HTTPException(status_code=413, detail="heartbeat payload too large")
     if request_body.validator_hotkey != validator_hotkey:
         raise ValidatorAuthError("heartbeat body hotkey does not match header")
+    if request.app.state.config.heartbeat_require_nonce and request_body.nonce is None:
+        raise ValidatorAuthError("heartbeat nonce is required")
 
     now = datetime.now(UTC)
     if abs(int(now.timestamp()) - request_body.timestamp) > _HEARTBEAT_MAX_SKEW_SECONDS:
@@ -3281,12 +3329,30 @@ async def heartbeat(
         updater_status=request_body.updater_status,
         weights_fold=request_body.weights_fold,
         host_specs=request_body.host_specs,
+        nonce=request_body.nonce,
     )
     if not _verify_signature(validator_hotkey, payload, request_body.signature):
         raise ValidatorAuthError("heartbeat signature verification failed")
 
     reported_at = datetime.fromtimestamp(request_body.timestamp, tz=UTC)
     async with session.begin():
+        if request_body.nonce is not None:
+            try:
+                await consume_validator_nonce(
+                    session,
+                    nonce=request_body.nonce,
+                    validator_hotkey=validator_hotkey,
+                    now=now,
+                    expires_at=nonce_expires_at(
+                        now=now,
+                        requested_at=reported_at,
+                        max_age=timedelta(seconds=_HEARTBEAT_MAX_SKEW_SECONDS),
+                    ),
+                )
+            except ValidatorRequestReplayError as exc:
+                raise HTTPException(
+                    status_code=409, detail="heartbeat nonce has already been used"
+                ) from exc
         try:
             # SAVEPOINT, not a bare try: a database-level failure while deriving
             # the optional work payload would otherwise poison the surrounding

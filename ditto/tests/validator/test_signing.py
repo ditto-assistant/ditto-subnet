@@ -932,3 +932,44 @@ def test_protocol_v32_heartbeat_binds_host_specs_only_when_present() -> None:
         heartbeat_signing_message(
             **{**common, "protocol_version": 31}, host_specs=specs
         )
+
+
+def test_heartbeat_signing_binds_optional_nonce_and_preserves_legacy_bytes() -> None:
+    from uuid import uuid4
+
+    import bittensor
+
+    from ditto.validator.signing import sign_heartbeat
+
+    keypair = bittensor.Keypair.create_from_uri("//Alice")
+    kwargs: dict[str, Any] = {
+        "validator_hotkey": keypair.ss58_address,
+        "software_version": "0.1.0",
+        "protocol_version": 1,
+        "code_digest": "ab" * 32,
+        "state": "polling",
+        "timestamp": 1_784_020_800,
+    }
+    legacy = heartbeat_signing_message(**kwargs)
+    assert (
+        legacy
+        == (
+            f"ditto-validator-heartbeat:v1:{keypair.ss58_address}:0.1.0:1:"
+            f"{'ab' * 32}:polling:1784020800"
+        ).encode()
+    )
+    assert heartbeat_signing_message(**kwargs, nonce=None) == legacy
+
+    nonce_a = uuid4()
+    nonce_b = uuid4()
+    with_nonce = heartbeat_signing_message(**kwargs, nonce=nonce_a)
+    assert with_nonce == legacy + f":nonce={nonce_a}".encode()
+    assert with_nonce != heartbeat_signing_message(**kwargs, nonce=nonce_b)
+
+    signature = sign_heartbeat(keypair, **kwargs, nonce=nonce_a)
+    assert keypair.verify(with_nonce, bytes.fromhex(signature))
+    assert not keypair.verify(
+        heartbeat_signing_message(**kwargs, nonce=nonce_b),
+        bytes.fromhex(signature),
+    )
+    assert not keypair.verify(legacy, bytes.fromhex(signature))

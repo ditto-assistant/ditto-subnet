@@ -257,6 +257,11 @@ from ditto.db.queries.screening import (
 )
 from ditto.db.queries.screening_infra_retry import INFRA_AUTO_RETRY_REASON_CODES
 from ditto.db.queries.screening_review_events import append_automated_review_event
+from ditto.db.queries.validator_auth import (
+    ValidatorRequestReplayError,
+    consume_validator_nonce,
+    nonce_expires_at,
+)
 from ditto_screening_protocol import (
     SCREENING_POLICY_VERSION,
     AdjudicationCompletionReceipt,
@@ -3663,8 +3668,20 @@ def _fanout_response_model_matches(
     }
 
 
-def _heartbeat_signing_message(payload: ScreenerHeartbeatRequest) -> bytes:
+def _heartbeat_signing_message(
+    payload: ScreenerHeartbeatRequest,
+    *,
+    nonce: UUID | None = None,
+) -> bytes:
     """Canonical versioned heartbeat bytes mirrored by ``ditto-screener``."""
+    base = _heartbeat_signing_message_base(payload)
+    effective_nonce = nonce if nonce is not None else payload.nonce
+    if effective_nonce is not None:
+        return base + f":nonce={effective_nonce}".encode()
+    return base
+
+
+def _heartbeat_signing_message_base(payload: ScreenerHeartbeatRequest) -> bytes:
     if payload.protocol_version == 1:
         return (
             "ditto-screener-heartbeat:v1:"
@@ -3766,6 +3783,7 @@ async def _screening_attempt_lifetime_cap(
     response_model=ScreenerHeartbeatResponse,
     responses={
         401: {"description": "Invalid screener credentials, signature, or timestamp."},
+        409: {"description": "Heartbeat nonce has already been used."},
         413: {"description": "Heartbeat payload exceeds the bounded contract."},
     },
 )
@@ -3788,6 +3806,8 @@ async def heartbeat(
         raise HTTPException(status_code=413, detail="heartbeat payload too large")
     if request_body.screener_hotkey != screener_hotkey:
         raise ScreenerAuthError("heartbeat body hotkey does not match header")
+    if request.app.state.config.heartbeat_require_nonce and request_body.nonce is None:
+        raise ScreenerAuthError("heartbeat nonce is required")
     enrolled_node_id = getattr(request.state, "screener_node_id", None)
     if enrolled_node_id is not None and not _is_enrolled_node_heartbeat_instance(
         node_id=enrolled_node_id, instance_id=request_body.instance_id
@@ -3817,6 +3837,23 @@ async def heartbeat(
     instance_id = request_body.instance_id or _LEGACY_INSTANCE_ID
     renewed_lease_deadline: datetime | None = None
     async with session.begin():
+        if request_body.nonce is not None:
+            try:
+                await consume_validator_nonce(
+                    session,
+                    nonce=request_body.nonce,
+                    validator_hotkey=screener_hotkey,
+                    now=now,
+                    expires_at=nonce_expires_at(
+                        now=now,
+                        requested_at=reported_at,
+                        max_age=timedelta(seconds=_HEARTBEAT_MAX_SKEW_SECONDS),
+                    ),
+                )
+            except ValidatorRequestReplayError as exc:
+                raise HTTPException(
+                    status_code=409, detail="heartbeat nonce has already been used"
+                ) from exc
         replay_process: dict | None = None
         if enrolled_node_id == "subnet-screener-2" and request.headers.get(
             "x-replay-process-proof"

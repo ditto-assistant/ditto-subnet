@@ -286,3 +286,57 @@ def test_load_screener_keypair_from_node_credential_file(
     kp = load_screener_keypair(cfg)
     assert kp.ss58_address == _MNEMONIC_HOTKEY
     assert "SCREENER_MNEMONIC" not in os.environ
+
+
+def test_heartbeat_signing_binds_optional_nonce_and_preserves_legacy_bytes() -> None:
+    from typing import Any
+    from uuid import uuid4
+
+    from bittensor_wallet import Keypair
+
+    from ditto_screener.signing import sign_heartbeat
+
+    keypair = Keypair.create_from_uri("//Alice")
+    kwargs: dict[str, Any] = {
+        "screener_hotkey": keypair.ss58_address,
+        "software_version": "0.14.1",
+        "protocol_version": 4,
+        "policy_version": 9,
+        "state": "polling",
+        "active_agent_id": None,
+        "instance_id": "ditto-screener-prod",
+        "progress": None,
+        "system_metrics": None,
+        "review_settings": ReviewSettingsStatus(
+            revision=42,
+            scope="ditto-screener-prod",
+            mode="shadow",
+            checksum="ab" * 32,
+            source="platform",
+        ),
+        "timestamp": 456,
+    }
+    legacy = heartbeat_signing_message(**kwargs)
+    assert (
+        legacy
+        == (
+            "ditto-screener-heartbeat:v4:"
+            f"{keypair.ss58_address}:0.14.1:4:9:polling::ditto-screener-prod:-:-:"
+            f"42,ditto-screener-prod,shadow,{'ab' * 32},platform:456"
+        ).encode()
+    )
+    assert heartbeat_signing_message(**kwargs, nonce=None) == legacy
+
+    nonce_a = uuid4()
+    nonce_b = uuid4()
+    with_nonce = heartbeat_signing_message(**kwargs, nonce=nonce_a)
+    assert with_nonce == legacy + f":nonce={nonce_a}".encode()
+    assert with_nonce != heartbeat_signing_message(**kwargs, nonce=nonce_b)
+
+    signature = sign_heartbeat(keypair, **kwargs, nonce=nonce_a)
+    assert keypair.verify(with_nonce, bytes.fromhex(signature))
+    assert not keypair.verify(
+        heartbeat_signing_message(**kwargs, nonce=nonce_b),
+        bytes.fromhex(signature),
+    )
+    assert not keypair.verify(legacy, bytes.fromhex(signature))

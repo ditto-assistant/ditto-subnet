@@ -377,3 +377,15 @@ def test_collect_fleet_release_never_fails_the_heartbeat(tmp_path) -> None:
         module_path="/srv/ditto/ditto_screener/heartbeat.py",
     )
     assert release == FleetRelease(builtin_policy_version=12, source_fixture_v1=True)
+
+
+def test_heartbeat_nonce_is_optional_and_accepts_uuid() -> None:
+    from uuid import UUID, uuid4
+
+    legacy = ScreenerHeartbeatRequest.model_validate(_v7_payload())
+    assert legacy.nonce is None
+
+    nonce = uuid4()
+    with_nonce = ScreenerHeartbeatRequest.model_validate(_v7_payload(nonce=str(nonce)))
+    assert with_nonce.nonce == nonce
+    assert isinstance(with_nonce.nonce, UUID)

@@ -224,8 +224,45 @@ def heartbeat_signing_message(
     host_specs: HostSpecs | None = None,
     release: FleetRelease | None = None,
     timestamp: int,
+    nonce: UUID | None = None,
 ) -> bytes:
     """Build the versioned heartbeat payload mirrored by the platform."""
+    base = _heartbeat_signing_message_base(
+        screener_hotkey=screener_hotkey,
+        software_version=software_version,
+        protocol_version=protocol_version,
+        policy_version=policy_version,
+        state=state,
+        active_agent_id=active_agent_id,
+        instance_id=instance_id,
+        progress=progress,
+        system_metrics=system_metrics,
+        review_settings=review_settings,
+        host_specs=host_specs,
+        release=release,
+        timestamp=timestamp,
+    )
+    if nonce is not None:
+        return base + f":nonce={nonce}".encode()
+    return base
+
+
+def _heartbeat_signing_message_base(
+    *,
+    screener_hotkey: str,
+    software_version: str,
+    protocol_version: int,
+    policy_version: int,
+    state: str,
+    active_agent_id: UUID | None,
+    instance_id: str | None = None,
+    progress: ScreenerProgress | None = None,
+    system_metrics: SystemMetrics | None,
+    review_settings: ReviewSettingsStatus | None = None,
+    host_specs: HostSpecs | None = None,
+    release: FleetRelease | None = None,
+    timestamp: int,
+) -> bytes:
     if protocol_version == 1:
         if progress is not None:
             raise ValueError("heartbeat protocol v1 cannot sign progress")
@@ -309,6 +346,7 @@ def sign_heartbeat(
     host_specs: HostSpecs | None = None,
     release: FleetRelease | None = None,
     timestamp: int,
+    nonce: UUID | None = None,
 ) -> str:
     message = heartbeat_signing_message(
         screener_hotkey=screener_hotkey,
@@ -324,6 +362,7 @@ def sign_heartbeat(
         host_specs=host_specs,
         release=release,
         timestamp=timestamp,
+        nonce=nonce,
     )
     signature: bytes = keypair.sign(message)
     return signature.hex()

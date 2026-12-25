@@ -10175,6 +10175,18 @@
         ],
         "default": null
       },
+      "nonce": {
+        "anyOf": [
+          {
+            "format": "uuid",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
       "protocol_version": {
         "maximum": 2147483647,
         "minimum": 1,

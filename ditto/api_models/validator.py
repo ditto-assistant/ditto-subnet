@@ -778,6 +778,13 @@ class ValidatorHeartbeatRequest(BaseModel):
             ),
         ),
     ] = None
+    nonce: Annotated[
+        UUID | None,
+        Field(
+            default=None,
+            description="Optional one-time replay protection nonce.",
+        ),
+    ] = None
     timestamp: Annotated[
         int, Field(ge=0, description="Validator-reported Unix timestamp (UTC).")
     ]

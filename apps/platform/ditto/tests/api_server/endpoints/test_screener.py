@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -553,6 +554,7 @@ def _heartbeat_payload(
     review_settings: dict[str, object] | None = None,
     host_specs: dict[str, object] | None = None,
     release: dict[str, object] | None = None,
+    nonce: UUID | None = None,
 ) -> dict[str, object]:
     ts = timestamp if timestamp is not None else int(datetime.now(UTC).timestamp())
     metrics = (
@@ -637,6 +639,8 @@ def _heartbeat_payload(
             f"{SCREENING_POLICY_VERSION}:{state}:{active_agent_id or ''}:"
             f"{progress_token}:{system_metrics_signing_token(metrics)}:{ts}"
         ).encode()
+    if nonce is not None:
+        message = message + f":nonce={nonce}".encode()
     payload: dict[str, object] = {
         "screener_hotkey": _SCREENER_HOTKEY,
         "software_version": "0.4.2",
@@ -646,6 +650,8 @@ def _heartbeat_payload(
         "timestamp": ts,
         "signature": _sign(message),
     }
+    if nonce is not None:
+        payload["nonce"] = str(nonce)
     if active_agent_id is not None:
         payload["active_agent_id"] = str(active_agent_id)
     if instance_id is not None:
@@ -2444,6 +2450,44 @@ class TestHeartbeat:
         }
         refused = await client.post("/api/v1/screener/heartbeat", json=tampered)
         assert refused.status_code == 401, refused.text
+
+    async def test_nonce_heartbeat_verifies_on_the_production_protocol(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install_db(app, session_maker)
+        now = int(datetime.now(UTC).timestamp())
+        common: dict[str, Any] = {
+            "protocol_version": 8,
+            "instance_id": "subnet-screener-1-worker-1",
+            "review_settings": _V5_REVIEW_SETTINGS,
+            "host_specs": {
+                "cpu_count": 4,
+                "memory_total_mib": 8000,
+                "disk_total_gib": 80,
+                "architecture": "x86_64",
+            },
+            "release": {
+                "builtin_policy_version": SCREENING_POLICY_VERSION,
+                "source_fixture_v1": True,
+            },
+        }
+
+        async def post(payload: dict[str, object]) -> httpx.Response:
+            return await client.post("/api/v1/screener/heartbeat", json=payload)
+
+        # A screener that has not upgraded yet still heartbeats without a nonce.
+        legacy = await post(_heartbeat_payload(**common, timestamp=now - 2))
+        assert legacy.status_code == 200, legacy.text
+
+        signed = _heartbeat_payload(**common, timestamp=now - 1, nonce=uuid4())
+        stripped = {k: v for k, v in signed.items() if k != "nonce"}
+        assert (await post(stripped)).status_code == 401
+        accepted = await post(signed)
+        assert accepted.status_code == 200, accepted.text
+        assert (await post(signed)).status_code == 409
 
     async def test_a_screener_that_announced_nothing_stays_null_publicly(
         self,
@@ -9964,3 +10008,67 @@ class TestReviewUsage:
             headers=_ADMIN_HEADERS,
         )
         assert missing.status_code == 404
+
+
+class TestScreenerHeartbeatNonce:
+    async def test_heartbeat_nonce_accepted_once_and_replay_rejected_with_409(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install_db(app, session_maker)
+        nonce = uuid4()
+        payload = _heartbeat_payload(nonce=nonce)
+        first = await client.post("/api/v1/screener/heartbeat", json=payload)
+        assert first.status_code == 200, first.text
+        assert first.json()["accepted"] is True
+
+        replay = await client.post("/api/v1/screener/heartbeat", json=payload)
+        assert replay.status_code == 409, replay.text
+        assert "nonce" in replay.text.lower()
+
+        fresh = await client.post(
+            "/api/v1/screener/heartbeat",
+            json=_heartbeat_payload(nonce=uuid4()),
+        )
+        assert fresh.status_code == 200, fresh.text
+
+    async def test_heartbeat_tampered_nonce_fails_signature_with_401(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install_db(app, session_maker)
+        payload = _heartbeat_payload(nonce=uuid4())
+        payload["nonce"] = str(uuid4())
+        response = await client.post("/api/v1/screener/heartbeat", json=payload)
+        assert response.status_code == 401, response.text
+
+    async def test_heartbeat_legacy_without_nonce_respects_require_nonce_setting(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install_db(app, session_maker)
+        app.state.config = replace(app.state.config, heartbeat_require_nonce=False)
+        legacy_allowed = await client.post(
+            "/api/v1/screener/heartbeat",
+            json=_heartbeat_payload(),
+        )
+        assert legacy_allowed.status_code == 200, legacy_allowed.text
+
+        app.state.config = replace(app.state.config, heartbeat_require_nonce=True)
+        legacy_rejected = await client.post(
+            "/api/v1/screener/heartbeat",
+            json=_heartbeat_payload(),
+        )
+        assert legacy_rejected.status_code == 401, legacy_rejected.text
+
+        with_nonce = await client.post(
+            "/api/v1/screener/heartbeat",
+            json=_heartbeat_payload(nonce=uuid4()),
+        )
+        assert with_nonce.status_code == 200, with_nonce.text

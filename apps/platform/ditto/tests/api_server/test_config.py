@@ -732,3 +732,18 @@ def test_transcript_auth_mode_defaults_to_enforce_and_validates_values(
         check_config(
             replace(make_api_server_config(), transcript_auth_mode="off")  # type: ignore[arg-type]
         )
+
+
+def test_heartbeat_require_nonce_defaults_off_and_parses_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_minimum_env(monkeypatch)
+    monkeypatch.delenv("DITTO_HEARTBEAT_REQUIRE_NONCE", raising=False)
+    default_config = parse_api_server_config_from_env("c")
+    assert default_config.heartbeat_require_nonce is False
+    check_config(default_config)
+
+    monkeypatch.setenv("DITTO_HEARTBEAT_REQUIRE_NONCE", "true")
+    enforced_config = parse_api_server_config_from_env("c")
+    assert enforced_config.heartbeat_require_nonce is True
+    check_config(enforced_config)

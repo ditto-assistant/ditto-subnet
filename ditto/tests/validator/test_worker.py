@@ -3810,6 +3810,52 @@ class TestJobHeartbeatFreshness:
 
         assert platform.submit_heartbeat.await_count == sent + 1
 
+    async def test_heartbeats_emit_fresh_unique_signed_nonces(self) -> None:
+        from uuid import UUID
+
+        from ditto.validator.signing import heartbeat_signing_message
+
+        platform = _platform_with_ledger(jobs=[], ledger=[])
+        signed_messages: list[bytes] = []
+
+        class _RecordingKeypair:
+            def sign(self, message: bytes) -> bytes:
+                signed_messages.append(message)
+                return b"\xab" * 64
+
+        worker = _heartbeat_worker(platform)
+        worker._keypair = _RecordingKeypair()
+
+        assert await worker._report_heartbeat("polling") is True
+        assert await worker._report_heartbeat("polling") is True
+
+        first = platform.submit_heartbeat.await_args_list[-2].args[0]
+        second = platform.submit_heartbeat.await_args_list[-1].args[0]
+        assert isinstance(first.nonce, UUID)
+        assert isinstance(second.nonce, UUID)
+        assert first.nonce != second.nonce
+        assert signed_messages[-2] == heartbeat_signing_message(
+            validator_hotkey=first.validator_hotkey,
+            software_version=first.software_version,
+            protocol_version=first.protocol_version,
+            code_digest=first.code_digest,
+            state=first.state,
+            active_agent_id=first.active_agent_id,
+            system_metrics=first.system_metrics,
+            benchmark_progress=first.benchmark_progress,
+            capabilities=first.capabilities,
+            stack=first.stack,
+            stack_health=first.stack_health,
+            benchmark_capacity=first.benchmark_capacity,
+            confirmation_progress=first.confirmation_progress,
+            updater_status=first.updater_status,
+            weights_fold=first.weights_fold,
+            host_specs=first.host_specs,
+            timestamp=first.timestamp,
+            nonce=first.nonce,
+        )
+        assert signed_messages[-2].endswith(f":nonce={first.nonce}".encode())
+
     async def test_stale_gate_refreshes_once_and_retries_the_claim(self) -> None:
         platform = _platform_with_ledger(jobs=[], ledger=[])
         job = _job("5MinerA" + "x" * 41, slot_id="slot-0")
