@@ -383,7 +383,10 @@ rate-limited, `Cache-Control: public, max-age=30`. Read-only, aggregate-only.
   payload, prev_hash, entry_hash, recorded_at } ] }`.
   The **append-only, hash-chained audit log** (task #51): every scoring event in
   order — each validator's signed `score` and each `agent_finalized` (quorum
-  reached, the median + scoring validators). `entry_hash` is SHA-256 over the
+  reached, the median + scoring validators). An `agent_quorum_reopened` entry
+  means the quorum was raised after an agent finalized below it: the agent went
+  back to the validator queue and finalizes again at the full quorum.
+  `entry_hash` is SHA-256 over the
   entry's canonical content (which embeds `prev_hash`); `prev_hash` links to the
   previous `entry_hash`, rooted at `genesis_hash` (64 zeros). A consumer replays
   from `since_seq=0`, re-requests with the last `seq` seen, and recomputes each

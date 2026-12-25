@@ -59,6 +59,9 @@ EVENT_AUDIT = "transform_audit"
 # miner who did nothing wrong. Payload carries the same aggregate similarity
 # scalars a hold reason already publishes, never a sketch, hash or path.
 EVENT_COPY_NO_OPPORTUNITY = "anti_copy_no_opportunity"
+# An agent finalized under a lowered quorum went back to the validator queue
+# because the quorum was raised. It explains a second ``agent_finalized`` entry.
+EVENT_QUORUM_REOPENED = "agent_quorum_reopened"
 EVENT_SCORE_INVALIDATED = "score_invalidated"
 EVENT_SCORE_RETEST_QUEUED = "score_retest_queued"
 EVENT_SCORE_RETEST_REQUESTED = "score_retest_requested"

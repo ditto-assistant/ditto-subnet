@@ -46,6 +46,7 @@ from ditto.api_models.confirmation_progress import (
     ConfirmationProgress,
     confirmation_progress_signing_token,
 )
+from ditto.api_models.popi import PopiMode
 from ditto.api_models.queue_policy_settings import (
     PrevGenCarryoverSettings,
     QueuePolicySettings,
@@ -104,6 +105,7 @@ from ditto.db.models import (
     Agent,
     ArtifactFetchAudit,
     AthReview,
+    AthReviewAction,
     BenchmarkDataset,
     BenchmarkRollout,
     BenchmarkRolloutMember,
@@ -150,6 +152,7 @@ from ditto.db.queries.scoring_lease_settings import (
 )
 from ditto.db.queries.tickets import (
     issue_confirmation_ticket,
+    issue_ticket,
 )
 from ditto.metrics import (
     VALIDATOR_QUORUM_EXTREME_SPREAD,
@@ -6295,6 +6298,289 @@ class TestQuorumSpreadTelemetry:
             assert audit_rows[0].payload["quorum"] == 1
             assert audit_rows[0].payload["score_count"] == 1
             assert audit_rows[0].payload["median_composite"] == pytest.approx(0.81)
+
+
+class TestQuorumRaisedAfterFinalization:
+    """An agent finalized at 1/3 under PoPI enforce, after the quorum returns to 3.
+
+    ``scored`` is never leased, so without a reopen it could not collect the
+    two scores the raised quorum asks for.
+    """
+
+    @pytest.fixture(autouse=True)
+    async def _current_era(
+        self, app: FastAPI, session_maker: async_sessionmaker[AsyncSession]
+    ) -> None:
+        await _seed_activated_era(session_maker)
+        _install_db(app, session_maker)
+        _install_chain(app)
+        _install_storage(app)
+
+    async def _set_mode(
+        self, maker: async_sessionmaker[AsyncSession], mode: PopiMode
+    ) -> None:
+        from ditto.api_models.popi import (
+            PopiSettingsUpdate,
+            PopiSettingsValues,
+            popi_settings_confirmation,
+        )
+        from ditto.api_server import popi as popi_lane
+
+        async with maker() as session, session.begin():
+            _, row = await popi_lane.load_settings(session)
+            await popi_lane.apply_settings(
+                session,
+                PopiSettingsUpdate(
+                    expected_version=row.version if row is not None else 0,
+                    settings=PopiSettingsValues(mode=mode, agent_stage1_quorum=1),
+                    reason=f"Switch PoPI to {mode}",
+                    actor="ops@test",
+                    confirmation=popi_settings_confirmation(mode),
+                ),
+            )
+
+    async def _lease_and_score(
+        self,
+        client: httpx.AsyncClient,
+        maker: async_sessionmaker[AsyncSession],
+        agent_id: UUID,
+        *,
+        keypair: bittensor.Keypair,
+        composite: float,
+    ) -> str:
+        """One real allocator lease, then its score; returns the agent status."""
+        async with maker() as session, session.begin():
+            ticket = await issue_ticket(
+                session,
+                validator_hotkey=keypair.ss58_address,
+                now=datetime.now(UTC),
+                ttl=timedelta(hours=1),
+                bench_version=_BENCH_VERSION,
+            )
+            assert ticket is not None
+            assert ticket.agent_id == agent_id
+            deadline = ticket.deadline
+        resp = await client.post(
+            f"/api/v1/validator/agent/{agent_id}/score",
+            json=_score_payload(
+                agent_id,
+                run_id=f"run_{keypair.ss58_address[:8]}",
+                keypair=keypair,
+                composite=composite,
+                n=114,
+                ticket_deadline=deadline,
+            ),
+        )
+        assert resp.status_code == 200, resp.text
+        return resp.json()["status"]
+
+    async def _events(
+        self, maker: async_sessionmaker[AsyncSession], agent_id: UUID
+    ) -> list[tuple[str, int, int]]:
+        async with maker() as session:
+            rows = await session.scalars(
+                select(ScoreAuditEntry)
+                .where(
+                    ScoreAuditEntry.agent_id == agent_id,
+                    ScoreAuditEntry.event != "score",
+                )
+                .order_by(ScoreAuditEntry.seq)
+            )
+            return [
+                (row.event, row.payload["quorum"], row.payload["score_count"])
+                for row in rows
+            ]
+
+    async def _pending(self, maker: async_sessionmaker[AsyncSession]) -> list[str]:
+        from ditto.api_server.popi_council_loop import build_pending_candidates_page
+
+        async with maker() as session:
+            page = await build_pending_candidates_page(session, track="agent")
+        return [item.submission_id for item in page.items]
+
+    async def _ranked(self, maker: async_sessionmaker[AsyncSession]) -> list[UUID]:
+        from ditto.db.queries.scores import list_eligible_ledger
+
+        async with maker() as session:
+            rows = await list_eligible_ledger(session, bench_version=_BENCH_VERSION)
+        return [row.agent_id for row in rows]
+
+    async def _status(
+        self, maker: async_sessionmaker[AsyncSession], agent_id: UUID
+    ) -> AgentStatus:
+        async with maker() as session:
+            agent = await session.get(Agent, agent_id)
+            assert agent is not None
+            return agent.status
+
+    @pytest.mark.parametrize("already_stranded", [False, True])
+    @pytest.mark.parametrize("mode", ["hybrid", "shadow", "off"])
+    async def test_agent_collects_the_missing_scores_and_finalizes_at_three(
+        self,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+        already_stranded: bool,
+        mode: PopiMode,
+    ) -> None:
+        from ditto.db.queries import quorum_reopen
+
+        await self._set_mode(session_maker, "enforce")
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        status = await self._lease_and_score(
+            client, session_maker, agent_id, keypair=_KEYPAIRS[0], composite=0.90
+        )
+        assert status == AgentStatus.SCORED
+        assert await self._pending(session_maker) == [str(agent_id)]
+
+        if already_stranded:
+            # The production rows: the mode changed before the settings write
+            # reopened anything, and only the periodic sweep can recover them.
+            with monkeypatch.context() as patched:
+                patched.setattr(
+                    quorum_reopen, "reopen_below_quorum_agents", AsyncMock()
+                )
+                await self._set_mode(session_maker, mode)
+            assert await self._status(session_maker, agent_id) == AgentStatus.SCORED
+            assert await quorum_reopen.sweep_below_quorum_agents(session_maker) == 1
+        else:
+            await self._set_mode(session_maker, mode)
+        assert await self._status(session_maker, agent_id) == AgentStatus.EVALUATING
+        assert await quorum_reopen.sweep_below_quorum_agents(session_maker) == 0
+        assert await self._pending(session_maker) == []
+        assert await self._ranked(session_maker) == []
+
+        # The validator that already scored is not leased the agent again.
+        async with session_maker() as session, session.begin():
+            assert (
+                await issue_ticket(
+                    session,
+                    validator_hotkey=_KEYPAIRS[0].ss58_address,
+                    now=datetime.now(UTC),
+                    ttl=timedelta(hours=1),
+                    bench_version=_BENCH_VERSION,
+                )
+                is None
+            )
+
+        status = await self._lease_and_score(
+            client, session_maker, agent_id, keypair=_KEYPAIRS[1], composite=0.80
+        )
+        assert status == AgentStatus.EVALUATING
+        assert await self._pending(session_maker) == []
+        status = await self._lease_and_score(
+            client, session_maker, agent_id, keypair=_KEYPAIRS[2], composite=0.84
+        )
+        assert status == AgentStatus.SCORED
+
+        assert await self._events(session_maker, agent_id) == [
+            ("agent_finalized", 1, 1),
+            ("agent_quorum_reopened", 3, 1),
+            ("agent_finalized", 3, 3),
+        ]
+        record = (await client.get(f"/api/v1/public/agent/{agent_id}/scores")).json()
+        assert record["score_count"] == 3
+        assert record["median_composite"] == pytest.approx(0.84)
+        assert await self._ranked(session_maker) == [agent_id]
+        assert await self._pending(session_maker) == [str(agent_id)]
+        assert await quorum_reopen.sweep_below_quorum_agents(session_maker) == 0
+
+    async def _cleared_copy(
+        self,
+        client: httpx.AsyncClient,
+        maker: async_sessionmaker[AsyncSession],
+        *,
+        reviewed_reference: UUID | None,
+    ) -> tuple[UUID, UUID]:
+        """A copy whose review was cleared at 1/1, then reopened at quorum 3."""
+        incumbent = await _seed_agent(
+            maker,
+            status=AgentStatus.EVALUATING,
+            sha256="cd" * 32,
+            created_at=datetime.now(UTC) - timedelta(minutes=30),
+        )
+        await _score_to_quorum(client, incumbent, maker=maker, run_id="run_incumbent")
+        await self._set_mode(maker, "enforce")
+        copy = await _seed_agent(
+            maker,
+            status=AgentStatus.EVALUATING,
+            miner_hotkey=_MINER_B,
+            sha256="cd" * 32,
+        )
+        status = await self._lease_and_score(
+            client, maker, copy, keypair=_KEYPAIRS[0], composite=0.82
+        )
+        assert status == AgentStatus.ATH_PENDING_REVIEW
+        await self._set_mode(maker, "hybrid")
+        assert await self._status(maker, copy) == AgentStatus.ATH_PENDING_REVIEW
+        async with maker() as session, session.begin():
+            agent = await session.get(Agent, copy)
+            review = await session.scalar(
+                select(AthReview).where(AthReview.agent_id == copy)
+            )
+            assert agent is not None and review is not None
+            assert review.original_duplicate_of == incumbent
+            review.original_duplicate_of = reviewed_reference or incumbent
+            review.status = "resolved"
+            review.resolution = "clear"
+            review.resolution_reason = "Independent work"
+            review.resolved_by = "ops@test"
+            review.resolved_at = datetime.now(UTC)
+            agent.status = AgentStatus.SCORED
+        return incumbent, copy
+
+    async def test_operator_clear_against_the_same_reference_stands(
+        self,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        from ditto.db.queries.quorum_reopen import sweep_below_quorum_agents
+
+        _, copy = await self._cleared_copy(
+            client, session_maker, reviewed_reference=None
+        )
+        assert await sweep_below_quorum_agents(session_maker) == 1
+        for keypair in _KEYPAIRS[1:]:
+            status = await self._lease_and_score(
+                client, session_maker, copy, keypair=keypair, composite=0.82
+            )
+        assert status == AgentStatus.SCORED
+
+    async def test_unruled_copy_signal_reopens_the_one_review(
+        self,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """A clear that never ruled on this reference does not excuse the match."""
+        from ditto.db.queries.quorum_reopen import sweep_below_quorum_agents
+
+        other = await _seed_agent(
+            session_maker, status=AgentStatus.REJECTED, sha256="ef" * 32
+        )
+        incumbent, copy = await self._cleared_copy(
+            client, session_maker, reviewed_reference=other
+        )
+        assert await sweep_below_quorum_agents(session_maker) == 1
+        for keypair in _KEYPAIRS[1:]:
+            status = await self._lease_and_score(
+                client, session_maker, copy, keypair=keypair, composite=0.82
+            )
+        assert status == AgentStatus.ATH_PENDING_REVIEW
+        async with session_maker() as session:
+            reviews = list(
+                await session.scalars(
+                    select(AthReview).where(AthReview.agent_id == copy)
+                )
+            )
+            assert [review.status for review in reviews] == ["pending"]
+            action = await session.scalar(
+                select(AthReviewAction).where(
+                    AthReviewAction.review_id == reviews[0].review_id
+                )
+            )
+            assert action is not None
+            assert action.action == "reopen"
+            assert action.evidence["duplicate_of"] == str(incumbent)
 
 
 class TestMultiValidatorConsensus:

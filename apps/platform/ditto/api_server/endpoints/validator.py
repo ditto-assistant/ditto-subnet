@@ -285,6 +285,7 @@ from ditto.db.builtin_oracle import BUILTIN_ORACLE_AGENT_ID
 from ditto.db.models import (
     Agent,
     AthReview,
+    AthReviewAction,
     BenchmarkDataset,
     BenchmarkRollout,
     ConfirmationBundleSubject,
@@ -8182,6 +8183,17 @@ async def agent_artifact(
     )
 
 
+def _already_cleared(review: AthReview | None, decision: ReviewDecision) -> bool:
+    """Whether an operator already cleared this artifact against this match."""
+    return (
+        decision.held
+        and review is not None
+        and review.resolution == "clear"
+        and review.original_duplicate_of is not None
+        and review.original_duplicate_of == decision.duplicate_of
+    )
+
+
 @router.post(
     "/agent/{agent_id}/score",
     response_model=SubmitScoreResponse,
@@ -8931,6 +8943,15 @@ async def submit_score(
                     owner_history=owner_history,
                     public_release_candidates=released_kings_outside_pool,
                 )
+                # A second finalization (a raised quorum, or a clear back to the
+                # queue) can meet the agent's earlier review. Each gate honors a
+                # clear against its own match, so a cleared reference never
+                # hides a different one that a later gate would name.
+                prior_review = await session.scalar(
+                    select(AthReview).where(AthReview.agent_id == agent_id)
+                )
+                if _already_cleared(prior_review, decision):
+                    decision = ReviewDecision(held=False)
                 if not decision.held:
                     # An artifact an operator already rejected, re-uploaded as a
                     # fresh agent row. This is deliberately a *second* gate
@@ -8953,7 +8974,9 @@ async def submit_score(
                     # `no_copy_opportunity` withdrawal, which the `else` branch
                     # below writes to the immutable audit chain; overwriting it
                     # with a bare not-held would silently drop that record.
-                    if resubmission.held:
+                    if resubmission.held and not _already_cleared(
+                        prior_review, resubmission
+                    ):
                         decision = resubmission
                 unreleased_copy_hold = False
                 if not decision.held:
@@ -8963,11 +8986,53 @@ async def submit_score(
                     # replaces only a not-held verdict and never rejects.
                     held_for = await unreleased_copy_finalization_hold(session, agent)
                     if held_for is not None:
-                        decision = ReviewDecision(
+                        unreleased = ReviewDecision(
                             held=True, duplicate_of=held_for[0], reason=held_for[1]
                         )
-                        unreleased_copy_hold = True
-                if decision.held:
+                        if not _already_cleared(prior_review, unreleased):
+                            decision = unreleased
+                            unreleased_copy_hold = True
+                if decision.held and prior_review is not None:
+                    # One review row per agent. A signal the operator has not
+                    # ruled on reopens it, the way a manual reopen does: the
+                    # original evidence stays and the action names the new
+                    # match. Inserting a second row would fail the whole score.
+                    await preserve_desired_authority(session, now=audit_now)
+                    prior_review.status = "pending"
+                    prior_review.reopened_at = audit_now
+                    prior_review.resolved_at = None
+                    prior_review.resolved_by = None
+                    prior_review.resolution = None
+                    prior_review.resolution_reason = None
+                    agent.status = AgentStatus.ATH_PENDING_REVIEW
+                    agent.duplicate_of = prior_review.original_duplicate_of
+                    agent.review_reason = prior_review.original_reason
+                    session.add(
+                        AthReviewAction(
+                            action_id=uuid4(),
+                            review_id=prior_review.review_id,
+                            action="reopen",
+                            reason=decision.reason or "Held again at finalization",
+                            actor="platform:score-finalization",
+                            evidence={
+                                "sha256": agent.sha256,
+                                "score_count": len(agent_scores),
+                                "previous_status": AgentStatus.SCORED.value,
+                                "duplicate_of": (
+                                    str(decision.duplicate_of)
+                                    if decision.duplicate_of is not None
+                                    else None
+                                ),
+                            },
+                            created_at=audit_now,
+                        )
+                    )
+                    logger.warning(
+                        "agent %s review reopened at finalization: %s",
+                        agent_id,
+                        decision.reason,
+                    )
+                elif decision.held:
                     await preserve_desired_authority(session, now=audit_now)
                     reference_provenance = reference_corpus_provenance()
                     # SN-499: record whether the matched agent was already
