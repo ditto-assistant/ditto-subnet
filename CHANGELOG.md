@@ -2,6 +2,29 @@
 
 <!-- version list -->
 
+## v0.577.0 (2026-12-25)
+
+### Bug Fixes
+
+- **platform**: Exclude mac_runner_security from PoPI gate slice
+  ([#3981](https://github.com/ditto-assistant/ditto-subnet/pull/3981),
+  [`edc63fa`](https://github.com/ditto-assistant/ditto-subnet/commit/edc63fa3451ff6f02c4004090446295acfda7d99))
+
+- **platform**: Harden payment block-hash binding and missing-block handling
+  ([#3894](https://github.com/ditto-assistant/ditto-subnet/pull/3894),
+  [`8b1033a`](https://github.com/ditto-assistant/ditto-subnet/commit/8b1033af13a72788fc39cc8fce4c9c57b0404767))
+
+- **screener**: Require non-root USER in screened miner images
+  ([#3898](https://github.com/ditto-assistant/ditto-subnet/pull/3898),
+  [`8502b16`](https://github.com/ditto-assistant/ditto-subnet/commit/8502b1653087235a49ad9fe7069e7668dc0e1137))
+
+### Features
+
+- **infra,platform**: Alert the owner when database backups, drills or keys fail
+  ([#3965](https://github.com/ditto-assistant/ditto-subnet/pull/3965),
+  [`239fad9`](https://github.com/ditto-assistant/ditto-subnet/commit/239fad982b54fb2c8f4080a05f8cfbf0d61cf6f5))
+
+
 ## v0.576.0 (2026-12-25)
 
 ### Features
