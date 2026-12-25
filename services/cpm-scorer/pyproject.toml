@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Scorer for the SN118 model_context (CPM) track, cpm_score_version 1"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-  "huggingface-hub==2.7.0",
+  "huggingface-hub==2.8.0",
   "peft==0.22.0",
   "safetensors==0.8.0",
   "transformers==5.27.1",
@@ -14,8 +14,8 @@ dependencies = [
 # torch comes from exactly one extra. `cpu` resolves the small CPU build on
 # Linux (CI, laptops); `gpu` resolves the default PyPI build, which is the CUDA
 # build on Linux (the scorer host). macOS uses the PyPI wheel for both.
-cpu = ["torch==2.15.0"]
-gpu = ["torch==2.15.0"]
+cpu = ["torch==2.16.0"]
+gpu = ["torch==2.16.0"]
 
 [project.scripts]
 cpm-scorer = "cpm_scorer.cli:main"
@@ -23,7 +23,7 @@ cpm-scorer = "cpm_scorer.cli:main"
 [dependency-groups]
 dev = [
   "pytest==9.2.0",
-  "ruff==0.17.7",
+  "ruff==0.17.8",
 ]
 
 [tool.uv]
