@@ -450,6 +450,9 @@ class CouncilEvaluationResult:
             rejection_code=self.rejection_code,
             public_rationale=self.public_rationale,
             cited_blog_url=self.cited_blog_url,
+            gate_slice_eligible=(
+                False if artifact.track == "mac_runner_security" else None
+            ),
             disclosure_channel=(
                 PRIVATE_DISCLOSURE_CHANNEL
                 if artifact.track == "mac_runner_security"

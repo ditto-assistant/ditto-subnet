@@ -15,10 +15,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.popi import (
     PopiCouncilVote,
+    PopiEvaluationRecordRequest,
     PopiSettingsValues,
     popi_settings_confirmation,
 )
 from ditto.api_server import popi as popi_lane
+from ditto.api_server import popi_economics
 from ditto.api_server.dependencies import get_session
 from ditto.db.models import Agent, GeneratorSubmission, PopiEvaluation, PopiReceipt
 
@@ -401,6 +403,80 @@ def test_gate_slice_excludes_known_work(code: str) -> None:
     )
 
     assert comp.weights == pytest.approx({"hk_novel": 0.12})
+
+
+def test_gate_slice_excludes_mac_runner_security_even_if_stored_eligible() -> None:
+    """Legacy mac_runner_security rows stored eligible still earn no gate slot."""
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    settings = PopiSettingsValues(
+        agent_popi_share_bps=6400,
+        generator_pobi_share_bps=1600,
+        security_popi_share_bps=800,
+        gate_slice_share_bps=1200,
+        security_target_active_credits=3.0,
+        gate_target_active_submissions=2,
+        gate_window_days=14,
+    )
+    agent_owner = _make_gate_eval(
+        submission_id="agent-sub-1",
+        coldkey="ck_agent_owner",
+        hotkey="hk_agent_owner",
+        track="agent",
+        evaluated_at=now - timedelta(days=2),
+    )
+    gen_owner = _make_gate_eval(
+        submission_id="gen-sub-1",
+        coldkey="ck_gen_owner",
+        hotkey="hk_gen_owner",
+        track="generator",
+        evaluated_at=now - timedelta(days=1),
+    )
+    # Newer security eval by the same owner must not displace their agent gate slot.
+    sec_same_owner = _make_gate_eval(
+        submission_id="sec-sub-same",
+        coldkey="ck_agent_owner",
+        hotkey="hk_sec_alt",
+        track="mac_runner_security",
+        evaluated_at=now,
+    )
+    # Standalone security reporter with gate_slice_eligible=True and a minted receipt.
+    sec_other_owner = _make_gate_eval(
+        submission_id="sec-sub-other",
+        coldkey="ck_sec_reporter",
+        hotkey="hk_sec_reporter",
+        track="mac_runner_security",
+        evaluated_at=now,
+    )
+    sec_receipt = _make_receipt(
+        hotkey="hk_sec_reporter",
+        coldkey="ck_sec_reporter",
+        track="mac_runner_security",
+        tier="T2",
+        shipped_at=now,
+        slug="sec-fix-existing",
+    )
+
+    comp = popi_lane.compute_popi_weights(
+        receipts=[sec_receipt],
+        gate_evaluations=[agent_owner, gen_owner, sec_same_owner, sec_other_owner],
+        settings=settings,
+        as_of=now,
+    )
+
+    assert comp.bucket_utilization["gate_slice"].active_load == pytest.approx(2.0)
+    assert comp.bucket_utilization["gate_slice"].utilization == pytest.approx(1.0)
+    assert comp.weights["hk_agent_owner"] == pytest.approx(0.06)
+    assert comp.weights["hk_gen_owner"] == pytest.approx(0.06)
+    assert comp.weights["hk_sec_reporter"] == pytest.approx(0.08)
+    assert "hk_sec_alt" not in comp.weights
+
+    rows = {r.miner_hotkey: r for r in comp.rows}
+    assert rows["hk_agent_owner"].gate_slice_submissions == 1
+    assert rows["hk_gen_owner"].gate_slice_submissions == 1
+    assert rows["hk_sec_reporter"].gate_slice_submissions == 0
+    assert rows["hk_sec_reporter"].gate_slice_weight == pytest.approx(0.0)
+    assert rows["hk_sec_reporter"].security_popi_weight == pytest.approx(0.08)
+    assert rows["hk_sec_reporter"].active_security_receipts == 1
 
 
 def test_dynamic_innovation_scaled_burn_math() -> None:
@@ -944,6 +1020,7 @@ async def test_popi_mac_runner_security_track_tiers_and_private_disclosure_guard
     assert ev_priv_body["reproducible_poc_required"] is True
     assert ev_priv_body["target_repo"] == "ditto-assistant/mac-runner"
     assert ev_priv_body["fix_merged"] is False
+    assert ev_priv_body["gate_slice_eligible"] is False
 
     # Public endpoint must redact sensitive 0-day details until fix_merged=True
     pub_sec_ev = await client.get("/api/v1/public/popi/evaluations/sec-0day-001")
@@ -1029,7 +1106,11 @@ async def test_popi_mac_runner_security_track_tiers_and_private_disclosure_guard
     assert lb_body["bucket_utilization"]["security_popi"][
         "utilization"
     ] == pytest.approx(1.0)
+    assert lb_body["bucket_utilization"]["gate_slice"]["active_load"] == pytest.approx(
+        0.0
+    )
     entries = {e["miner_hotkey"]: e for e in lb_body["entries"]}
+    assert "hk_sec" not in entries
     assert entries["hk_T3"]["active_security_receipts"] == 1
     assert entries["hk_T3"]["agent_popi_weight"] == pytest.approx(0.0)
     assert entries["hk_T3"]["security_popi_weight"] == pytest.approx(
@@ -1948,3 +2029,268 @@ async def test_popi_public_tracks_skills_and_configurable_security_repos(
         )
     assert skill_snap.status_code == 200
     assert load_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_mac_runner_security_excluded_from_gate_slice_read_and_write(
+    popi_client: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Verify read-time exclusion of legacy rows + write-time default-false guard."""
+    client = popi_client
+    now = datetime.now(UTC)
+
+    # Enable shadow mode so build_weight_envelope computes weights.
+    st0 = (await client.get("/api/v1/admin/popi/status", headers=ADMIN_HEADERS)).json()
+    ver0 = st0["settings_view"]["version"]
+    shadow_settings = dict(st0["settings_view"]["settings"])
+    shadow_settings["mode"] = "shadow"
+    upd = await client.put(
+        "/api/v1/admin/popi/settings",
+        headers=ADMIN_HEADERS,
+        json={
+            "expected_version": ver0,
+            "settings": shadow_settings,
+            "reason": "Enable shadow mode for security gate-slice exclusion test.",
+            "actor": "peyton@heyditto.ai",
+            "confirmation": popi_settings_confirmation("shadow"),
+        },
+    )
+    assert upd.status_code == 200, upd.text
+
+    # Seed legacy DB state directly (no mutation of existing rows):
+    # - 2 mac_runner_security evals stored with gate_slice_eligible=True
+    # - 1 mac_runner_security receipt (must keep earning security_popi weight)
+    # - 1 qualifying agent evaluation (should hold the sole gate_slice slot)
+    legacy_sec_eval_id = uuid4()
+    async with session_maker() as session, session.begin():
+        session.add_all(
+            [
+                PopiEvaluation(
+                    evaluation_id=legacy_sec_eval_id,
+                    track="mac_runner_security",
+                    submission_id="legacy-sec-1",
+                    miner_coldkey="ck_sec_1",
+                    miner_hotkey="hk_sec_1",
+                    source_sha256=SHA_A,
+                    stage1_gate_passed=True,
+                    stage1_score=1.0,
+                    council_status="accepted",
+                    recommended_tier="T2",
+                    council_votes_json=[],
+                    gate_slice_eligible=True,
+                    disclosure_channel="private_advisory_or_encrypted_submission",
+                    reproducible_poc_required=True,
+                    target_repo="ditto-assistant/mac-runner",
+                    fix_merged=True,
+                    recorded_by="admin_api",
+                    evaluated_at=now - timedelta(days=1),
+                ),
+                PopiEvaluation(
+                    evaluation_id=uuid4(),
+                    track="mac_runner_security",
+                    submission_id="legacy-sec-2",
+                    miner_coldkey="ck_sec_2",
+                    miner_hotkey="hk_sec_2",
+                    source_sha256=SHA_B,
+                    stage1_gate_passed=True,
+                    stage1_score=1.0,
+                    council_status="accepted",
+                    recommended_tier="T1",
+                    council_votes_json=[],
+                    gate_slice_eligible=True,
+                    disclosure_channel="private_advisory_or_encrypted_submission",
+                    reproducible_poc_required=True,
+                    target_repo="ditto-assistant/mac-runner",
+                    fix_merged=True,
+                    recorded_by="admin_api",
+                    evaluated_at=now - timedelta(hours=12),
+                ),
+                _make_receipt(
+                    hotkey="hk_sec_1",
+                    coldkey="ck_sec_1",
+                    track="mac_runner_security",
+                    tier="T2",
+                    shipped_at=now - timedelta(days=1),
+                    slug="legacy-sec-receipt-1",
+                ),
+                PopiEvaluation(
+                    evaluation_id=uuid4(),
+                    track="agent",
+                    submission_id="agent-novel-1",
+                    miner_coldkey="ck_agent_1",
+                    miner_hotkey="hk_agent_1",
+                    source_sha256=SHA_C,
+                    stage1_gate_passed=True,
+                    stage1_score=0.84,
+                    council_status="gate_only",
+                    recommended_tier=None,
+                    council_votes_json=[],
+                    gate_slice_eligible=True,
+                    recorded_by="admin_api",
+                    evaluated_at=now - timedelta(days=2),
+                ),
+            ]
+        )
+
+    # 1. Admin status excludes legacy mac_runner_security rows from gate_slice
+    st = (await client.get("/api/v1/admin/popi/status", headers=ADMIN_HEADERS)).json()
+    assert st["gate_slice_active_submissions"] == 1
+    assert st["active_security_receipts"] == 1
+    assert st["bucket_utilization"]["gate_slice"]["active_load"] == pytest.approx(1.0)
+    miners_by_hk = {m["miner_hotkey"]: m for m in st["top_miners"]}
+    assert miners_by_hk["hk_agent_1"]["gate_slice_submissions"] == 1
+    assert miners_by_hk["hk_agent_1"]["gate_slice_weight"] > 0.0
+    assert miners_by_hk["hk_sec_1"]["gate_slice_submissions"] == 0
+    assert miners_by_hk["hk_sec_1"]["gate_slice_weight"] == pytest.approx(0.0)
+    assert miners_by_hk["hk_sec_1"]["active_security_receipts"] == 1
+    assert miners_by_hk["hk_sec_1"]["security_popi_weight"] > 0.0
+    assert "hk_sec_2" not in miners_by_hk
+
+    # 2. Public leaderboard, weight envelope, and economics context agree
+    lb = (await client.get("/api/v1/public/popi/leaderboard")).json()
+    assert lb["bucket_utilization"]["gate_slice"]["active_load"] == pytest.approx(1.0)
+    lb_by_hk = {e["miner_hotkey"]: e for e in lb["entries"]}
+    assert lb_by_hk["hk_sec_1"]["gate_slice_submissions"] == 0
+    assert lb_by_hk["hk_sec_1"]["gate_slice_weight"] == pytest.approx(0.0)
+    assert lb_by_hk["hk_sec_1"]["security_popi_weight"] > 0.0
+    assert "hk_sec_2" not in lb_by_hk
+
+    async with session_maker() as session:
+        envelope = await popi_lane.build_weight_envelope(session, as_of=now)
+        assert envelope is not None
+        assert envelope.bucket_utilization["gate_slice"].active_load == pytest.approx(
+            1.0
+        )
+        assert "hk_sec_2" not in envelope.weights
+        assert envelope.weights["hk_agent_1"] > 0.0
+        assert envelope.weights["hk_sec_1"] > 0.0
+
+        econ_ctx = await popi_economics._load_popi_context(session, now=now)
+        assert econ_ctx.gate_slice_active_submissions == 1
+        assert econ_ctx.active_security_receipts == 1
+
+        # Legacy DB row itself was never mutated.
+        raw_row = await session.get(PopiEvaluation, legacy_sec_eval_id)
+        assert raw_row is not None
+        assert raw_row.gate_slice_eligible is True
+
+    # 3. Evaluation read endpoints report gate_slice_eligible=False for security rows
+    adm_evals = (
+        await client.get(
+            "/api/v1/admin/popi/evaluations",
+            headers=ADMIN_HEADERS,
+            params={"submission_id": "legacy-sec-1"},
+        )
+    ).json()
+    assert adm_evals["items"][0]["gate_slice_eligible"] is False
+    pub_evals = (
+        await client.get("/api/v1/public/popi/evaluations/legacy-sec-1")
+    ).json()
+    assert pub_evals["items"][0]["gate_slice_eligible"] is False
+
+    # 4. Write-time enforcement via POST /api/v1/admin/popi/evaluations:
+    # (a) Omitting gate_slice_eligible defaults to False for mac_runner_security
+    ev_omitted = await client.post(
+        "/api/v1/admin/popi/evaluations",
+        headers=ADMIN_HEADERS,
+        json={
+            "track": "mac_runner_security",
+            "submission_id": "sec-new-omitted",
+            "miner_coldkey": "ck_sec_3",
+            "miner_hotkey": "hk_sec_3",
+            "source_sha256": SHA_A,
+            "stage1_gate_passed": True,
+            "fix_merged": True,
+            "actor": "admin@heyditto.ai",
+        },
+    )
+    assert ev_omitted.status_code == 201, ev_omitted.text
+    assert ev_omitted.json()["gate_slice_eligible"] is False
+
+    # (b) Explicitly passing gate_slice_eligible=True is forced to False
+    ev_explicit_true = await client.post(
+        "/api/v1/admin/popi/evaluations",
+        headers=ADMIN_HEADERS,
+        json={
+            "track": "mac_runner_security",
+            "submission_id": "sec-new-explicit-true",
+            "miner_coldkey": "ck_sec_4",
+            "miner_hotkey": "hk_sec_4",
+            "source_sha256": SHA_B,
+            "stage1_gate_passed": True,
+            "gate_slice_eligible": True,
+            "fix_merged": True,
+            "actor": "admin@heyditto.ai",
+        },
+    )
+    assert ev_explicit_true.status_code == 201, ev_explicit_true.text
+    assert ev_explicit_true.json()["gate_slice_eligible"] is False
+
+    # (c) Direct record_evaluation call bypassing model validation still persists False
+    unvalidated = PopiEvaluationRecordRequest.model_construct(
+        track="mac_runner_security",
+        submission_id="sec-new-bypass",
+        miner_coldkey="ck_sec_5",
+        miner_hotkey="hk_sec_5",
+        source_sha256=SHA_C,
+        stage1_gate_passed=True,
+        stage1_score=1.0,
+        council_votes=[],
+        override_status=None,
+        override_tier=None,
+        rejection_code=None,
+        public_rationale=None,
+        cited_blog_url=None,
+        cited_submission_id=None,
+        gate_slice_eligible=True,
+        disclosure_channel="private_advisory_or_encrypted_submission",
+        reproducible_poc_required=True,
+        target_repo="ditto-assistant/mac-runner",
+        fix_merged=True,
+        council_billing_mode=None,
+        actor="admin@heyditto.ai",
+    )
+    async with session_maker() as session, session.begin():
+        persisted_bypass = await popi_lane.record_evaluation(
+            session, unvalidated, now=now
+        )
+        assert persisted_bypass.gate_slice_eligible is False
+
+    # Verify DB rows for all three newly recorded security evals have eligible=False
+    async with session_maker() as session:
+        for ev_id in (
+            ev_omitted.json()["evaluation_id"],
+            ev_explicit_true.json()["evaluation_id"],
+            str(persisted_bypass.evaluation_id),
+        ):
+            db_ev = await session.get(PopiEvaluation, ev_id)
+            assert db_ev is not None
+            assert db_ev.gate_slice_eligible is False
+
+    # (d) Agent evaluations still default to gate_slice_eligible=True when gate-passing
+    ev_agent = await client.post(
+        "/api/v1/admin/popi/evaluations",
+        headers=ADMIN_HEADERS,
+        json={
+            "track": "agent",
+            "submission_id": "agent-new-default",
+            "miner_coldkey": "ck_agent_2",
+            "miner_hotkey": "hk_agent_2",
+            "source_sha256": SHA_A,
+            "stage1_gate_passed": True,
+            "stage1_score": 0.85,
+            "actor": "admin@heyditto.ai",
+        },
+    )
+    assert ev_agent.status_code == 201, ev_agent.text
+    assert ev_agent.json()["gate_slice_eligible"] is True
+
+    # Status now reflects 2 gate_slice owners (ck_agent_1 + ck_agent_2), 0 security
+    st_final = (
+        await client.get("/api/v1/admin/popi/status", headers=ADMIN_HEADERS)
+    ).json()
+    assert st_final["gate_slice_active_submissions"] == 2
+    assert st_final["bucket_utilization"]["gate_slice"]["active_load"] == pytest.approx(
+        2.0
+    )

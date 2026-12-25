@@ -1007,6 +1007,10 @@ class PopiEvaluationRecordRequest(BaseModel):
             self.reproducible_poc_required = True
             if self.target_repo is None:
                 self.target_repo = MAC_RUNNER_SECURITY_TARGET_REPO
+            # Security advisories are recorded for patched/shipped vulnerabilities
+            # and earn solely from the security_popi receipt bucket, never from the
+            # Stage-1 Researchability Gate slice.
+            self.gate_slice_eligible = False
         else:
             if self.reproducible_poc_required is None:
                 self.reproducible_poc_required = False

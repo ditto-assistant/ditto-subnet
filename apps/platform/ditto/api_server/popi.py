@@ -88,6 +88,10 @@ SETTINGS_ID: Final = 1
 TIER_ORDER: Final[tuple[PopiImpactTier, ...]] = ("T1", "T2", "T3")
 _RETRYABLE_COUNCIL_TRACKS: Final[frozenset[str]] = frozenset({"agent", "generator"})
 DEFAULT_SETTINGS: Final = PopiSettingsValues()
+# Tracks excluded from the Stage-1 Researchability Gate engagement slice.
+# Security advisories are manually recorded for patched/shipped vulnerabilities
+# and earn exclusively from the dedicated security_popi receipt bucket.
+GATE_SLICE_INELIGIBLE_TRACKS: Final[frozenset[str]] = frozenset({"mac_runner_security"})
 # Outcomes that never earn the researchability gate slice. Work that is already
 # shipped or not novel is excluded alongside gate failures and overfitting, so
 # re-uploading variants of a known submission cannot farm the slice.
@@ -226,7 +230,9 @@ def compute_popi_weights(
     Gate-slice-eligible evaluations inside the rolling ``gate_window_days`` window
     split the gate engagement bucket equally per owner coldkey: each coldkey holds
     one slot, paid to the hotkey of its newest qualifying submission, however many
-    submissions, hotkeys, or tracks it uses.
+    submissions, hotkeys, or tracks it uses. Evaluations on
+    ``GATE_SLICE_INELIGIBLE_TRACKS`` (``mac_runner_security``) never hold
+    gate-slice slots.
 
     Dynamic innovation-scaled emission burn: each bucket unlocks
     ``utilization_b = min(1.0, active_load_b / target_b)`` of its configured
@@ -277,6 +283,8 @@ def compute_popi_weights(
     gate_slots: dict[str, tuple[datetime, str, str]] = {}
     for ev in gate_evaluations:
         if ev.superseded_at is not None:
+            continue
+        if ev.track in GATE_SLICE_INELIGIBLE_TRACKS:
             continue
         if not ev.gate_slice_eligible or not ev.stage1_gate_passed:
             continue
@@ -750,7 +758,10 @@ def evaluation_to_row(
         public_rationale=public_rationale,
         cited_blog_url=ev.cited_blog_url,
         cited_submission_id=ev.cited_submission_id,
-        gate_slice_eligible=ev.gate_slice_eligible,
+        gate_slice_eligible=(
+            bool(ev.gate_slice_eligible)
+            and ev.track not in GATE_SLICE_INELIGIBLE_TRACKS
+        ),
         disclosure_channel=ev.disclosure_channel,  # type: ignore[arg-type]
         reproducible_poc_required=bool(ev.reproducible_poc_required),
         target_repo=ev.target_repo,
@@ -1093,7 +1104,9 @@ async def record_evaluation(
     if not payload.stage1_gate_passed and rejection_code is None:
         rejection_code = "BELOW_RESEARCHABILITY_GATE"
 
-    if payload.gate_slice_eligible is not None:
+    if payload.track in GATE_SLICE_INELIGIBLE_TRACKS:
+        gate_eligible = False
+    elif payload.gate_slice_eligible is not None:
         gate_eligible = payload.gate_slice_eligible
     else:
         gate_eligible = (
@@ -1305,6 +1318,29 @@ async def retry_evaluation(
     return evaluation_to_row(ev)
 
 
+async def load_active_gate_evaluations(
+    session: AsyncSession,
+    *,
+    window_start: datetime,
+) -> Sequence[PopiEvaluation]:
+    """Load non-superseded, gate-slice-eligible evaluations in the rolling window.
+
+    Excludes tracks in ``GATE_SLICE_INELIGIBLE_TRACKS`` (such as
+    ``mac_runner_security``) at query time in addition to the read-time guard in
+    :func:`compute_popi_weights`.
+    """
+    return (
+        await session.scalars(
+            select(PopiEvaluation).where(
+                PopiEvaluation.gate_slice_eligible.is_(True),
+                PopiEvaluation.track.notin_(GATE_SLICE_INELIGIBLE_TRACKS),
+                PopiEvaluation.evaluated_at >= window_start,
+                PopiEvaluation.superseded_at.is_(None),
+            )
+        )
+    ).all()
+
+
 async def build_weight_envelope(
     session: AsyncSession,
     *,
@@ -1337,15 +1373,7 @@ async def build_weight_envelope(
             )
         ).all()
         window_start = ts - timedelta(days=values.gate_window_days)
-        evals = (
-            await session.scalars(
-                select(PopiEvaluation).where(
-                    PopiEvaluation.gate_slice_eligible.is_(True),
-                    PopiEvaluation.evaluated_at >= window_start,
-                    PopiEvaluation.superseded_at.is_(None),
-                )
-            )
-        ).all()
+        evals = await load_active_gate_evaluations(session, window_start=window_start)
         computed = compute_popi_weights(
             receipts=receipts,
             gate_evaluations=evals,
@@ -1387,15 +1415,7 @@ async def build_status(
     revoked_count = len(all_receipts) - len(active_receipts)
 
     window_start = ts - timedelta(days=values.gate_window_days)
-    gate_evals = (
-        await session.scalars(
-            select(PopiEvaluation).where(
-                PopiEvaluation.gate_slice_eligible.is_(True),
-                PopiEvaluation.evaluated_at >= window_start,
-                PopiEvaluation.superseded_at.is_(None),
-            )
-        )
-    ).all()
+    gate_evals = await load_active_gate_evaluations(session, window_start=window_start)
 
     computed = compute_popi_weights(
         receipts=active_receipts,
@@ -1527,15 +1547,7 @@ async def build_public_tracks(
         )
     ).all()
     window_start = ts - timedelta(days=values.gate_window_days)
-    gate_evals = (
-        await session.scalars(
-            select(PopiEvaluation).where(
-                PopiEvaluation.gate_slice_eligible.is_(True),
-                PopiEvaluation.evaluated_at >= window_start,
-                PopiEvaluation.superseded_at.is_(None),
-            )
-        )
-    ).all()
+    gate_evals = await load_active_gate_evaluations(session, window_start=window_start)
     computed = compute_popi_weights(
         receipts=active_receipts,
         gate_evaluations=gate_evals,
