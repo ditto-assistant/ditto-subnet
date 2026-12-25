@@ -24,7 +24,7 @@ import logging
 import os
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Literal
 
@@ -266,12 +266,19 @@ async def eval_pricing(request: Request, session: SessionDep) -> EvalPricingResp
 
 
 async def _cla_check_message(
-    session: AsyncSession, *, body: UploadCheckRequest, netuid: int
+    session: AsyncSession,
+    *,
+    body: UploadCheckRequest,
+    netuid: int,
+    block_hash: str | None = None,
 ) -> str | None:
     cla = await evaluate_cla_gate(session, netuid=netuid, hotkey=body.hotkey)
     if cla.allowed:
         return None
-    if body.payment_block_hash is None or body.payment_extrinsic_index is None:
+    effective_block_hash = (
+        block_hash if block_hash is not None else body.payment_block_hash
+    )
+    if effective_block_hash is None or body.payment_extrinsic_index is None:
         return cla.message
     # Mirror the multipart commit, which settles the proof itself before its
     # CLA gate: an exact retry returns the original artifact, while another
@@ -281,13 +288,13 @@ async def _cla_check_message(
     # answer for such a proof.
     if await get_agent_for_payment_proof(
         session,
-        block_hash=body.payment_block_hash,
+        block_hash=effective_block_hash,
         extrinsic_index=body.payment_extrinsic_index,
     ):
         return None
     credit = await get_evaluation_payment_for_proof(
         session,
-        block_hash=body.payment_block_hash,
+        block_hash=effective_block_hash,
         extrinsic_index=body.payment_extrinsic_index,
     )
     if credit and (
@@ -298,7 +305,7 @@ async def _cla_check_message(
         return None
     if credit is None and await get_readmission_payment_for_proof(
         session,
-        block_hash=body.payment_block_hash,
+        block_hash=effective_block_hash,
         extrinsic_index=body.payment_extrinsic_index,
     ):
         return None
@@ -479,6 +486,7 @@ async def check(
         else settings.payment_address
     )
     recovery_payment_verified = False
+    verified_block_hash: str | None = None
     if (
         not codes
         and body.payment_block_hash is not None
@@ -552,6 +560,7 @@ async def check(
                     status_code=503, detail="chain unavailable; retry shortly"
                 ) from e
             _ensure_payment_recovery_fresh(verified.block_timestamp)
+            verified_block_hash = verified.block_hash.lower()
             recovery_payment_verified = True
             if verified.miner_coldkey != owner_coldkey:
                 raise PaymentReplayedError(
@@ -593,7 +602,10 @@ async def check(
                 # effect while this check waited applies to it.
                 await lock_upload_admission_coldkey(session, owner_coldkey)
                 cla_message = await _cla_check_message(
-                    session, body=body, netuid=netuid
+                    session,
+                    body=body,
+                    netuid=netuid,
+                    block_hash=verified_block_hash,
                 )
                 if cla_message is not None:
                     raise ClaConsentRequired(cla_message)
@@ -885,6 +897,7 @@ async def upload_agent(
     # a 503 to match the shipped /upload/check pattern around
     # chain.get_hotkey_registration.
     verified = None
+    effective_block_hash = payment_block_hash.lower()
     if using_credit:
         assert credit_owner_coldkey is not None
         owner_coldkey = credit_owner_coldkey
@@ -908,6 +921,10 @@ async def upload_agent(
             ) from e
         _ensure_payment_recovery_fresh(verified.block_timestamp)
         owner_coldkey = verified.miner_coldkey
+        effective_block_hash = verified.block_hash.lower()
+        retry_identity = replace(
+            retry_identity, payment_block_hash=effective_block_hash
+        )
 
     duplicate = await get_same_owner_agent_by_sha(
         session, miner_coldkey=owner_coldkey, sha256=sha256
@@ -941,7 +958,7 @@ async def upload_agent(
                     return recovered
                 raced = await get_evaluation_payment_for_proof(
                     session,
-                    block_hash=payment_block_hash,
+                    block_hash=effective_block_hash,
                     extrinsic_index=payment_extrinsic_index,
                 )
                 if not (
@@ -1116,7 +1133,7 @@ async def upload_agent(
             if using_credit:
                 locked_credit = await get_evaluation_payment_for_proof(
                     session,
-                    block_hash=payment_block_hash,
+                    block_hash=effective_block_hash,
                     extrinsic_index=payment_extrinsic_index,
                     for_update=True,
                 )
@@ -1211,7 +1228,7 @@ async def upload_agent(
     logger.info(
         f"upload accepted hotkey={hotkey} agent_id={agent_id} version={version} "
         f"payment={'credit' if using_credit else 'fresh'} "
-        f"block_hash={payment_block_hash}"
+        f"block_hash={effective_block_hash}"
     )
     return UploadAgentResponse(
         agent_id=agent_id,
