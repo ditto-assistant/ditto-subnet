@@ -2066,6 +2066,13 @@ async def test_replace_score_reassigns_historical_reserved_or_unusable_slot(
                 code_digest="a" * 64,
                 state="idle",
                 capabilities={
+                    "screened_images": True,
+                    "require_screened_image": True,
+                    "source_build_fallback": False,
+                    "full_stack_managed": True,
+                    "stack_updater": True,
+                    "sandbox_egress_restricted": True,
+                    "executor_isolation": "rootless_dind",
                     "scorer_benchmarks": {
                         "status": "fresh_verified",
                         "supported_bench_versions": [_BENCH_VERSION],
@@ -2073,7 +2080,7 @@ async def test_replace_score_reassigns_historical_reserved_or_unusable_slot(
                         "software_version": "1.2.3",
                         "source_revision": "a" * 40,
                         "generator_rounds": True,
-                    }
+                    },
                 },
                 system_metrics={
                     "cpu_percent": 20,
@@ -2156,3 +2163,213 @@ async def test_replace_score_reassigns_historical_reserved_or_unusable_slot(
     assert reissued.status == TicketStatus.ISSUED
     assert reissued.first_reported_at is None
     assert reissued.slot_id == expected_slot
+
+
+async def test_replace_score_refuses_reserved_slot_when_non_reserved_slots_occupied(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    retry_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    agent_id = await _seed(retry_maker, score_count=3, composites=[0.81, 0.12, 0.83])
+    _install(app, retry_maker)
+    app.state.session_maker = retry_maker
+    now = datetime.now(UTC)
+    gen_settings = GeneratorCompetitionSettings(
+        mode="shadow", validator_rounds_enabled=True
+    )
+
+    async with retry_maker() as session, session.begin():
+        agent = await session.get(Agent, agent_id)
+        assert agent is not None
+        agent.status = AgentStatus.SCORED
+        session.add(
+            ValidatorSlotSettingsRevision(
+                parent_revision=0,
+                scope="*",
+                settings={
+                    "max_concurrent_slots": 3,
+                    "generator_round_reserved_slots": 1,
+                    "disk_percent_ceiling": 90,
+                    "memory_percent_ceiling": 90,
+                    "cpu_percent_ceiling": 0,
+                    "resource_block_percent_ceiling": 95,
+                    "paused_validator_hotkeys": [],
+                },
+                checksum="4" * 64,
+                reason="3-slot validator with 1 reserved round slot",
+                actor="backroom:test",
+            )
+        )
+        session.add(
+            GeneratorCompetitionSettingsRevision(
+                parent_revision=0,
+                scope="*",
+                settings=gen_settings.model_dump(mode="json"),
+                checksum=settings_checksum(gen_settings),
+                reason="enable generator rounds",
+                actor="backroom:test",
+            )
+        )
+        session.add(
+            ValidatorHeartbeat(
+                validator_hotkey="validator-1",
+                software_version="0.40.0",
+                protocol_version=32,
+                code_digest="a" * 64,
+                state="idle",
+                capabilities={
+                    "screened_images": True,
+                    "require_screened_image": True,
+                    "source_build_fallback": False,
+                    "full_stack_managed": True,
+                    "stack_updater": True,
+                    "sandbox_egress_restricted": True,
+                    "executor_isolation": "rootless_dind",
+                    "scorer_benchmarks": {
+                        "status": "fresh_verified",
+                        "supported_bench_versions": [_BENCH_VERSION],
+                        "observed_at": 1,
+                        "software_version": "1.2.3",
+                        "source_revision": "a" * 40,
+                        "generator_rounds": True,
+                    },
+                },
+                system_metrics={
+                    "cpu_percent": 20,
+                    "memory_percent": 30,
+                    "disk_percent": 25,
+                },
+                benchmark_capacity={
+                    "configured_slots": 8,
+                    "healthy_slots": ["slot-0", "slot-1", "slot-2"],
+                    "admission": "accepting",
+                    "active": [],
+                },
+                reported_at=now,
+                seen_at=now,
+                signature="b" * 128,
+            )
+        )
+        rev = ConfirmationBundleSettingsRevision(
+            parent_revision=0,
+            scope="*",
+            settings={},
+            checksum="e" * 64,
+            reason="occupy both non-reserved slots",
+            actor="backroom:test",
+        )
+        session.add(rev)
+        await session.flush()
+        for occupied_slot in ("slot-0", "slot-1"):
+            bundle_id = uuid4()
+            session.add(
+                ConfirmationBundle(
+                    bundle_id=bundle_id,
+                    artifact_sha256=(
+                        "11" * 32 if occupied_slot == "slot-0" else "22" * 32
+                    ),
+                    bench_version=9,
+                    profile_revision="longmemeval-s-native-memory-tools-v2",
+                    profile_checksum="d" * 64,
+                    settings_revision=rev.revision,
+                    settings_checksum=rev.checksum,
+                    state="leased",
+                )
+            )
+            await session.flush()
+            session.add(
+                ConfirmationBundleTicket(
+                    ticket_id=uuid4(),
+                    bundle_id=bundle_id,
+                    validator_hotkey="validator-1",
+                    slot_id=occupied_slot,
+                    status="issued",
+                    attempt=1,
+                    issued_at=now - timedelta(minutes=2),
+                    deadline=now + timedelta(minutes=60),
+                )
+            )
+    app.state.validator_slot_settings.invalidate()
+    app.state.generator_round_reservation.invalidate()
+
+    detail = await client.get(
+        f"/api/v1/admin/validation-retries/{agent_id}/validators/validator-1",
+        headers=_HEADERS,
+    )
+    assert detail.status_code == 200, detail.text
+    # Even though reserved slot-2 is free, replace-score must return 409 rather
+    # than consuming the reserved round slot or colliding with an occupied slot.
+    conflict = await client.post(
+        f"/api/v1/admin/validation-retries/{agent_id}/validators/validator-1/replace-score",
+        headers=_HEADERS,
+        json={
+            "request_id": str(uuid4()),
+            "expected_snapshot": detail.json()["snapshot"],
+            "expected_run_id": "run-1",
+            "reason": (
+                "Must not steal reserved round slot when non-reserved slots are full"
+            ),
+        },
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert "no free non-reserved slot" in conflict.json()["message"]
+
+    # Queueing leaves the retest queued instead of activating onto slot-2 or
+    # an occupied slot.
+    queued = await client.post(
+        "/api/v1/admin/validation-retries/validators/validator-1/queue-score-retests",
+        headers=_HEADERS,
+        json={
+            "reason": "Queue while both non-reserved slots are busy",
+            "items": [
+                {
+                    "agent_id": str(agent_id),
+                    "request_id": str(uuid4()),
+                    "expected_snapshot": detail.json()["snapshot"],
+                    "expected_run_id": "run-1",
+                }
+            ],
+        },
+    )
+    assert queued.status_code == 200, queued.text
+    assert queued.json()["activated"] == 0
+    assert queued.json()["queued"] == 1
+
+
+async def test_replace_score_fails_closed_when_slot_lock_is_contended(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    retry_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent_id = await _seed(retry_maker, score_count=3)
+    _install(app, retry_maker)
+    async with retry_maker() as session, session.begin():
+        agent = await session.get(Agent, agent_id)
+        assert agent is not None
+        agent.status = AgentStatus.SCORED
+
+    async def _always_contended(*_args: Any, **_kwargs: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(
+        "ditto.api_server.endpoints.admin_validation_retry.try_lock_validator_slot",
+        _always_contended,
+    )
+    detail = await client.get(
+        f"/api/v1/admin/validation-retries/{agent_id}/validators/validator-1",
+        headers=_HEADERS,
+    )
+    assert detail.status_code == 200, detail.text
+    conflict = await client.post(
+        f"/api/v1/admin/validation-retries/{agent_id}/validators/validator-1/replace-score",
+        headers=_HEADERS,
+        json={
+            "request_id": str(uuid4()),
+            "expected_snapshot": detail.json()["snapshot"],
+            "expected_run_id": "run-1",
+            "reason": "Must fail closed when slot lock cannot be acquired",
+        },
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert "no free non-reserved slot" in conflict.json()["message"]

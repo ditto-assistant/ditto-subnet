@@ -8,6 +8,7 @@ failures. This route requires an operator decision until that contract exists.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -1693,8 +1694,8 @@ async def _select_replacement_slot_id(
     slot_settings: ValidatorSlotSettings,
     now: datetime,
     heartbeat: ValidatorHeartbeat | None = None,
-) -> str:
-    """Choose a healthy, non-reserved, unoccupied slot for a replacement ticket.
+) -> str | None:
+    """Choose and lock a healthy, non-reserved, unoccupied replacement slot.
 
     Admin score replacement re-issues a historical ``ValidatorTicket`` row
     whose ``slot_id`` may now be reserved for generator rounds or excluded by
@@ -1704,53 +1705,65 @@ async def _select_replacement_slot_id(
     while non-blocking slot locking avoids colliding with a concurrent
     ``request_job`` without risking lock-order inversion after ``FOR UPDATE``
     row locks.
+
+    Returns ``None`` when every eligible non-reserved slot is occupied or
+    lock-contended so callers can fail closed (``409``) or leave queued work
+    waiting rather than consuming a generator-round reserved slot or hitting
+    ``validator_tickets_one_issued_per_validator_slot_idx``.
     """
     if heartbeat is None:
         heartbeat = await session.get(ValidatorHeartbeat, validator_hotkey)
-    if (
-        heartbeat is None
-        or heartbeat.protocol_version < 10
-        or heartbeat.benchmark_capacity is None
-    ):
-        return "slot-0"
-    try:
-        capacity = BenchmarkCapacity.model_validate(heartbeat.benchmark_capacity)
-    except ValidationError:
-        return "slot-0"
 
-    sample = heartbeat_resource_sample(heartbeat)
-    allowed = allowed_slot_count(
-        slot_settings,
-        advertised_slots=capacity.configured_slots,
-        sample=sample,
-        validator_hotkey=validator_hotkey,
-    )
-    rounds_active = await round_reservation_active(app_state, session)
-    reserved = reserved_round_slots(
-        slot_settings,
-        validator_hotkey=validator_hotkey,
-        allowed_slots=allowed,
-        rounds_active=rounds_active and validator_advertises_rounds(heartbeat),
-        healthy_slots=len(capacity.healthy_slots),
-    )
-    funded, non_reserved = funded_and_non_reserved_slots(
-        healthy_slots=capacity.healthy_slots,
-        allowed_slots=allowed,
-        reserved_slots=reserved,
-    )
-    ordered_healthy = tuple(
-        sorted(
-            {
-                slot
-                for slot in capacity.healthy_slots
-                if slot_ordinal(slot) < HARD_SLOT_CEILING
-            },
-            key=slot_ordinal,
+    capacity: BenchmarkCapacity | None = None
+    if (
+        heartbeat is not None
+        and heartbeat.protocol_version >= 10
+        and heartbeat.benchmark_capacity is not None
+    ):
+        with contextlib.suppress(ValidationError):
+            capacity = BenchmarkCapacity.model_validate(heartbeat.benchmark_capacity)
+
+    if capacity is None:
+        candidates: tuple[str, ...] = ("slot-0",)
+    else:
+        assert heartbeat is not None
+        sample = heartbeat_resource_sample(heartbeat)
+        allowed = allowed_slot_count(
+            slot_settings,
+            advertised_slots=capacity.configured_slots,
+            sample=sample,
+            validator_hotkey=validator_hotkey,
         )
-    )
-    candidates = tuple(dict.fromkeys((*non_reserved, *funded, *ordered_healthy)))
-    if not candidates:
-        return "slot-0"
+        rounds_active = await round_reservation_active(app_state, session)
+        reserved = reserved_round_slots(
+            slot_settings,
+            validator_hotkey=validator_hotkey,
+            allowed_slots=allowed,
+            rounds_active=rounds_active and validator_advertises_rounds(heartbeat),
+            healthy_slots=len(capacity.healthy_slots),
+        )
+        funded, non_reserved = funded_and_non_reserved_slots(
+            healthy_slots=capacity.healthy_slots,
+            allowed_slots=allowed,
+            reserved_slots=reserved,
+        )
+        ordered_healthy = tuple(
+            sorted(
+                {
+                    slot
+                    for slot in capacity.healthy_slots
+                    if slot_ordinal(slot) < HARD_SLOT_CEILING
+                },
+                key=slot_ordinal,
+            )
+        )
+        reserved_slots_set = set(funded) - set(non_reserved)
+        if reserved_slots_set:
+            candidates = non_reserved
+        else:
+            candidates = tuple(dict.fromkeys((*non_reserved, *ordered_healthy)))
+        if not candidates:
+            return None
 
     issued_slots = set(
         (
@@ -1776,12 +1789,9 @@ async def _select_replacement_slot_id(
     active_slots, _ = heartbeat_active_identities(heartbeat, capacity)
     occupied = issued_slots | confirmation_slots | active_slots
 
-    first_unoccupied: str | None = None
     for slot in candidates:
         if slot in occupied:
             continue
-        if first_unoccupied is None:
-            first_unoccupied = slot
         if not await try_lock_validator_slot(
             session, validator_hotkey=validator_hotkey, slot_id=slot
         ):
@@ -1814,9 +1824,7 @@ async def _select_replacement_slot_id(
         ):
             continue
         return slot
-    if first_unoccupied is not None:
-        return first_unoccupied
-    return candidates[0]
+    return None
 
 
 def _open_retest_reason(entry: ScoreAuditEntry | None) -> str | None:
@@ -2458,17 +2466,18 @@ async def queue_validator_score_retests(
             now=now,
             heartbeat=heartbeat,
         )
-        await activate_next_score_retest(
-            session,
-            validator_hotkey=validator_hotkey,
-            now=now,
-            supports_version=lambda version: (
-                heartbeat is not None
-                and heartbeat_supports_version(heartbeat, now=now, version=version)
-            ),
-            slot_id=preferred_slot,
-            ttl=replacement_ttl,
-        )
+        if preferred_slot is not None:
+            await activate_next_score_retest(
+                session,
+                validator_hotkey=validator_hotkey,
+                now=now,
+                supports_version=lambda version: (
+                    heartbeat is not None
+                    and heartbeat_supports_version(heartbeat, now=now, version=version)
+                ),
+                slot_id=preferred_slot,
+                ttl=replacement_ttl,
+            )
         latest_by_agent = await latest_retest_events_for_validator(
             session, validator_hotkey=validator_hotkey
         )
@@ -2633,6 +2642,11 @@ async def replace_validator_score_after_infrastructure_failure(
             raise HTTPException(
                 status_code=409,
                 detail="validator is currently assigned to another submission",
+            )
+        if chosen_slot is None:
+            raise HTTPException(
+                status_code=409,
+                detail="validator has no free non-reserved slot for replacement",
             )
         release_foreign_dataset_pin(ticket)
         ticket.status = TicketStatus.ISSUED
@@ -2799,17 +2813,18 @@ async def release_validator_score_retest_ticket(
             now=now,
             heartbeat=heartbeat,
         )
-        await activate_next_score_retest(
-            session,
-            validator_hotkey=validator_hotkey,
-            now=now,
-            supports_version=lambda version: (
-                heartbeat is not None
-                and heartbeat_supports_version(heartbeat, now=now, version=version)
-            ),
-            slot_id=preferred_slot,
-            ttl=replacement_ttl,
-        )
+        if preferred_slot is not None:
+            await activate_next_score_retest(
+                session,
+                validator_hotkey=validator_hotkey,
+                now=now,
+                supports_version=lambda version: (
+                    heartbeat is not None
+                    and heartbeat_supports_version(heartbeat, now=now, version=version)
+                ),
+                slot_id=preferred_slot,
+                ttl=replacement_ttl,
+            )
         await session.flush()
     return AdminValidatorScoreRetestReleaseResponse(
         request_id=payload.request_id,
