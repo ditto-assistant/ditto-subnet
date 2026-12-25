@@ -41,6 +41,7 @@ from ditto.validator.errors import (
     PlatformHeartbeatRequiredError,
     PlatformInfrastructureError,
     PlatformRetryLaterError,
+    PlatformTransientError,
 )
 from ditto.validator.platform import PlatformClient
 from ditto.validator.signing import (
@@ -222,7 +223,7 @@ async def test_job_claim_types_a_retry_later_refusal(
         with pytest.raises(PlatformError) as raised:
             await platform.request_job(slot_id="slot-0")
     if expected_seconds is None:
-        assert type(raised.value) is PlatformError
+        assert type(raised.value) is PlatformTransientError
     else:
         assert isinstance(raised.value, PlatformRetryLaterError)
         assert raised.value.retry_after_seconds == expected_seconds
@@ -274,6 +275,41 @@ async def test_job_claim_preserves_raw_retry_after_when_clamped() -> None:
             await platform.request_job(slot_id="slot-0")
     assert raised.value.retry_after_seconds == 120.0
     assert raised.value.raw_retry_after_seconds == 300.0
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        (httpx.ConnectError("refused"), PlatformTransientError),
+        (httpx.ReadTimeout("slow"), PlatformTransientError),
+        (429, PlatformTransientError),
+        (500, PlatformTransientError),
+        (502, PlatformTransientError),
+        (401, PlatformError),
+        (403, PlatformError),
+        (426, PlatformError),
+    ],
+)
+async def test_job_claim_types_an_unanswered_claim_as_transient(
+    answer: int | httpx.HTTPError, expected: type[PlatformError]
+) -> None:
+    """A restarting Platform is transient; a refusal of this validator is not."""
+    keypair = bittensor.Keypair.create_from_uri("//Alice")
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        if isinstance(answer, httpx.HTTPError):
+            raise answer
+        return httpx.Response(answer, json={"detail": "no"})
+
+    config = SimpleNamespace(
+        platform_api_url="https://platform.test",
+        validator_hotkey=keypair.ss58_address,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        platform = PlatformClient(config, http, keypair)  # type: ignore[arg-type]
+        with pytest.raises(PlatformError) as raised:
+            await platform.request_job(slot_id="slot-0")
+    assert type(raised.value) is expected
 
 
 async def test_job_claim_conflict_is_not_a_retry_later() -> None:

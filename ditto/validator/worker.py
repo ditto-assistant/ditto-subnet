@@ -105,6 +105,7 @@ from ditto.validator.errors import (
     PlatformHeartbeatRequiredError,
     PlatformInfrastructureError,
     PlatformRetryLaterError,
+    PlatformTransientError,
     SandboxOomError,
     ScoreSubmissionUnresolvedError,
     ValidatorInfrastructureError,
@@ -776,6 +777,14 @@ _JOB_RETRY_LATER_OPERATOR_REVIEW_MARKERS = (
 # drop into a bounded cooldown woken on sibling lease changes instead of
 # permanently isolating the free slot for the rest of the sweep.
 _DEFERRED_SLOT_COOLDOWN_SECONDS = 60.0
+# A claim Platform never answered (connection refused, 502) is what every slot
+# sees while Platform restarts for a deploy. Isolating on it stranded all idle
+# slots until the longest sibling benchmark finished, so back off and re-poll:
+# 2, 4, 8, 16, 30, 30s (about 90s) covers a rollout. Past that an idle sweep
+# ends as before, while a slot beside a running sibling keeps asking at the cap.
+_JOB_TRANSIENT_BACKOFF_BASE_SECONDS = 2.0
+_JOB_TRANSIENT_BACKOFF_MAX_SECONDS = 30.0
+_JOB_TRANSIENT_MAX_CONSECUTIVE = 6
 
 
 def _is_operator_review_retry_later(error: PlatformRetryLaterError) -> bool:
@@ -814,6 +823,16 @@ _ALLOCATOR_BUSY_BACKOFF_MAX_SECONDS = 15.0
 # so a host's idle slots do not reach Platform's one dispatch fence together.
 _IDLE_REPOLL_JITTER_FRACTION = 0.25
 _WAKE_STAGGER_FRACTION = 1 / 15
+
+
+def _job_transient_backoff_seconds(streak: int) -> float:
+    """Exponential backoff for the ``streak``-th unanswered claim in a row."""
+    # Capped before exponentiation, like the allocator backoff below.
+    exponent = min(max(0, streak - 1), 32)
+    return min(
+        _JOB_TRANSIENT_BACKOFF_MAX_SECONDS,
+        _JOB_TRANSIENT_BACKOFF_BASE_SECONDS * 2**exponent,
+    )
 
 
 def _allocator_busy_backoff_seconds(streak: int) -> float:
@@ -1718,6 +1737,7 @@ class ValidatorWorker:
                 slot_claimed = 0
                 retry_laters = 0
                 allocator_busy_streak = 0
+                transient_failures = 0
                 token = _CURRENT_SLOT.set(slot_id)
                 try:
                     while not self._new_work_blocked(stop_requested, drain_requested):
@@ -1728,7 +1748,48 @@ class ValidatorWorker:
                             pending_claims += 1
                         try:
                             job = await self._request_job_with_fresh_heartbeat(slot_id)
+                        except PlatformTransientError as error:
+                            transient_failures += 1
+                            async with budget_lock:
+                                claimed -= 1
+                                pending_claims -= 1
+                                siblings_active = bool(
+                                    running or retest_dispatching or round_dispatching
+                                )
+                                if not (siblings_active or pending_claims):
+                                    # Let a sibling waiting on this last claim
+                                    # settle and decide whether to retire.
+                                    lease_state_changed.set()
+                            if (
+                                transient_failures > _JOB_TRANSIENT_MAX_CONSECUTIVE
+                                and not siblings_active
+                            ):
+                                logger.warning(
+                                    "job request for %s went unanswered %d times in "
+                                    "a row; slot is isolated: %s",
+                                    slot_id,
+                                    transient_failures,
+                                    error,
+                                )
+                                slot_failed += 1
+                                break
+                            backoff = _jittered(
+                                _job_transient_backoff_seconds(transient_failures)
+                            )
+                            logger.warning(
+                                "job request for %s went unanswered (%d in a row); "
+                                "retrying in %.1fs: %s",
+                                slot_id,
+                                transient_failures,
+                                backoff,
+                                error,
+                            )
+                            await self._sleep_or_interrupt(
+                                backoff, stop_requested, drain_requested
+                            )
+                            continue
                         except PlatformRetryLaterError as error:
+                            transient_failures = 0
                             blocked = self._new_work_blocked(
                                 stop_requested, drain_requested
                             )
@@ -1880,6 +1941,7 @@ class ValidatorWorker:
                             slot_failed += 1
                             break
                         retry_laters = 0
+                        transient_failures = 0
                         if (
                             job is None
                             and last_job_decline_reason() == "allocator_busy"
