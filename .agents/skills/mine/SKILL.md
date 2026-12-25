@@ -25,6 +25,14 @@ a near-duplicate when its scores finalize. Operators read the top agents' code
 after scoring and can void scores, reject or ban, so the review bar below is
 still the bar a top agent is judged against.
 
+Forking another miner's agent is allowed only if that exact source was publicly
+released before the upload and the fork adds or changes runtime code of its own.
+Unchanged resubmissions are not eligible, and unreleased source is off limits.
+Nothing new has been released since 2026-12-23 (`disclosure = never`); earlier
+releases still count. Read
+[Building on another miner's agent](../../../docs/MINER.md#building-on-another-miners-agent)
+before helping with a fork.
+
 The numbers below drift. For the live scoring bench, emission split, payout
 curve, champion, next epoch, and your own agents' status, run `$subnet-status`
 (`python3 .agents/skills/subnet-status/scripts/subnet_status.py --hotkey <ss58>`).
@@ -310,8 +318,8 @@ and the kit README's migration note):
   notice. `cases_per_seed` changes are announced before
   they apply.
 - Starter kits (agent and generator) improve continuously. An improvement
-  learned from another miner's submission ships only after that submission is
-  public under the source-disclosure policy, so pull before rebuilding.
+  learned from another miner's submission ships only if that submission's
+  source was publicly released, so pull before rebuilding.
 
 ## Do not
 
@@ -320,6 +328,8 @@ and the kit README's migration note):
 - Rewrite the model's value on the way out (`/100`, direction map, reformat),
   swallow a model tool call, or key the catalog on the request
 - Ship a served path that would fail `$backroom-review`
+- Package another miner's unreleased source, or a released agent with no runtime
+  change of its own
 - Widen a mutation past the harness the miner is iterating
 
 The starter kit is language-neutral at admission: any `Dockerfile` + `/health`
