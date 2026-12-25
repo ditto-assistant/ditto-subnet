@@ -564,6 +564,7 @@ async def apply_settings(
         )
 
     before_values = _row_to_settings_values(row)
+    before_quorum = effective_agent_stage1_quorum(before_values)
     before_dict = before_values.model_dump(mode="json")
     s = payload.settings
     if "impact_thresholds" not in s.model_fields_set:
@@ -628,6 +629,14 @@ async def apply_settings(
         )
     )
     await session.flush()
+    after_quorum = effective_agent_stage1_quorum(s)
+    if after_quorum > before_quorum:
+        # Agents finalized under the lower quorum are ``scored``, which the
+        # ticket allocator never leases: without this they could never collect
+        # the scores the raised quorum now asks for.
+        from ditto.db.queries.quorum_reopen import reopen_below_quorum_agents
+
+        await reopen_below_quorum_agents(session, required_quorum=after_quorum, now=ts)
     return settings_view(s, row)
 
 
