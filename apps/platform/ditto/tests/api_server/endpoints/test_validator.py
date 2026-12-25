@@ -511,6 +511,37 @@ def _artifact_headers(
     }
 
 
+def _transcript_headers(
+    agent_id: UUID,
+    run_id: str,
+    body: bytes,
+    keypair: bittensor.Keypair = _KEYPAIR,
+    *,
+    transcript_sha256: str | None = None,
+    nonce: UUID | None = None,
+    requested_at: datetime | None = None,
+) -> dict[str, str]:
+    nonce = nonce or uuid4()
+    requested_at = requested_at or datetime.now(UTC)
+    digest = (
+        transcript_sha256
+        if transcript_sha256 is not None
+        else hashlib.sha256(body).hexdigest()
+    )
+    requested = requested_at.astimezone(UTC).isoformat(timespec="microseconds")
+    signed = (
+        f"validator-transcript:v1:{keypair.ss58_address}:{agent_id}:{run_id}:"
+        f"{digest}:{nonce}:{requested}"
+    ).encode()
+    return {
+        "X-Validator-Hotkey": keypair.ss58_address,
+        "X-Validator-Transcript-Sha256": digest,
+        "X-Validator-Transcript-Nonce": str(nonce),
+        "X-Validator-Transcript-Requested-At": requested_at.isoformat(),
+        "X-Validator-Transcript-Signature": keypair.sign(signed).hex(),
+    }
+
+
 def _heartbeat_payload(
     *,
     keypair: bittensor.Keypair = _KEYPAIR,
@@ -5680,7 +5711,7 @@ class TestTranscriptPublication:
         response = await client.put(
             f"/api/v1/validator/agent/{agent_id}/transcript/run_t_0",
             content=self._TRANSCRIPT,
-            headers={"X-Validator-Hotkey": _VALIDATOR_HOTKEY},
+            headers=_transcript_headers(agent_id, "run_t_0", self._TRANSCRIPT),
         )
         assert response.status_code == 200, response.text
         assert objects[None, key] == self._TRANSCRIPT
@@ -5727,7 +5758,7 @@ class TestTranscriptPublication:
             response = await client.put(
                 f"/api/v1/validator/agent/{agent_id}/transcript/run_t_0",
                 content=self._TRANSCRIPT,
-                headers={"X-Validator-Hotkey": _VALIDATOR_HOTKEY},
+                headers=_transcript_headers(agent_id, "run_t_0", self._TRANSCRIPT),
             )
             assert response.status_code == 200, response.text
         assert objects[None, key] == self._TRANSCRIPT
@@ -5809,7 +5840,7 @@ class TestTranscriptPublication:
         response = await client.put(
             f"/api/v1/validator/agent/{agent_id}/transcript/run_t_0",
             content=self._TRANSCRIPT,
-            headers={"X-Validator-Hotkey": _VALIDATOR_HOTKEY},
+            headers=_transcript_headers(agent_id, "run_t_0", self._TRANSCRIPT),
         )
         assert response.status_code == 200, response.text
         key = f"transcripts/{self._digest}.json"
@@ -5876,7 +5907,7 @@ class TestTranscriptPublication:
         response = await client.put(
             f"/api/v1/validator/agent/{agent_id}/transcript/run_t_0",
             content=self._TRANSCRIPT,
-            headers={"X-Validator-Hotkey": _VALIDATOR_HOTKEY},
+            headers=_transcript_headers(agent_id, "run_t_0", self._TRANSCRIPT),
         )
 
         assert response.status_code == 200
