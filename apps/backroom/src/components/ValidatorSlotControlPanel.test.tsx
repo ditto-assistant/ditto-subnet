@@ -412,4 +412,16 @@ describe('ValidatorSlotControlPanel', () => {
     expect(screen.getByText('high drops · slow runs · /seed stalls')).toBeTruthy()
     expect(screen.getAllByRole('button', { name: 'Pause' })).toHaveLength(2)
   })
+
+  it('omits the hour window from the Run health header when Platform does not report it', () => {
+    render(
+      <ValidatorSlotControlPanel
+        initialState={control()}
+        initialFleet={fleet()}
+        readOnly={false}
+      />,
+    )
+    expect(screen.getByRole('columnheader', { name: 'Run health' })).toBeTruthy()
+    expect(screen.queryByRole('columnheader', { name: /Run health \(\d+h\)/ })).toBeNull()
+  })
 })

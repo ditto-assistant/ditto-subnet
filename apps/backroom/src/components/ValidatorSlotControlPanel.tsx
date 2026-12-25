@@ -100,10 +100,10 @@ function formatRunSeconds(seconds: number | null) {
   return rem > 0 ? `${minutes}m ${rem}s` : `${minutes}m`
 }
 
-function runHealthDetail(runHealth: ValidatorRunHealth, windowHours: number) {
+function runHealthDetail(runHealth: ValidatorRunHealth, windowHours: number | undefined) {
   const attempts = runHealth.scored_runs + runHealth.dropped_leases
   const lines = [
-    `Window: ${windowHours}h`,
+    ...(windowHours !== undefined ? [`Window: ${windowHours}h`] : []),
     `Scored runs: ${runHealth.scored_runs}${runHealth.shared_agent_runs > 0 ? ` (${runHealth.shared_agent_runs} shared with peers)` : ''}`,
     `Dropped leases: ${runHealth.dropped_leases}${runHealth.drop_rate !== null && attempts > 0 ? ` (${(runHealth.drop_rate * 100).toFixed(1)}% of ${attempts})` : ''}`,
   ]
@@ -752,7 +752,9 @@ function FleetContext({
                 <th scope="col" className="px-4 py-2 font-medium">Updater</th>
                 <th scope="col" className="px-4 py-2 font-medium">Slots filled</th>
                 <th scope="col" className="px-4 py-2 font-medium">
-                  Run health ({fleet.run_health_window_hours ?? 48}h)
+                  {fleet.run_health_window_hours !== undefined
+                    ? `Run health (${fleet.run_health_window_hours}h)`
+                    : 'Run health'}
                 </th>
                 <th scope="col" className="px-4 py-2 font-medium">Issuance</th>
               </tr>
@@ -767,7 +769,7 @@ function FleetContext({
                 const orphanedCount = validator.orphaned_slots.length
                 const issuancePaused = pausedHotkeys.has(validator.validator_hotkey)
                 const runHealth = validator.run_health
-                const windowHours = fleet.run_health_window_hours ?? 48
+                const windowHours = fleet.run_health_window_hours
                 const runAttempts = runHealth
                   ? runHealth.scored_runs + runHealth.dropped_leases
                   : 0
