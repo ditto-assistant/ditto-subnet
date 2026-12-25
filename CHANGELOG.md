@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v0.575.3 (2026-12-25)
+
+### Bug Fixes
+
+- **infra**: Restrict Gamma Terraform Apply to existing signer identities
+  ([#3964](https://github.com/ditto-assistant/ditto-subnet/pull/3964),
+  [`faf41fd`](https://github.com/ditto-assistant/ditto-subnet/commit/faf41fdcd9923b757bb1a21952c62e42c5ddd540))
+
+- **platform**: Reopen agents finalized below a raised score quorum
+  ([#3978](https://github.com/ditto-assistant/ditto-subnet/pull/3978),
+  [`9846551`](https://github.com/ditto-assistant/ditto-subnet/commit/98465511de64b304d26f3bb018ce9e8be1a79213))
+
+
 ## v0.575.2 (2026-12-25)
 
 ### Bug Fixes
