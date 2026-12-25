@@ -680,10 +680,38 @@ fabricated tool trajectories, seed or state shortcuts, bypassing the locked
 model/provider path, and instructions intended to manipulate screening.
 
 Forking, replacing, or heavily optimizing the public starter harness is
-allowed; copying another miner's work is not. Lexical and structural
-fingerprints detect renamed, reformatted, or padded near-duplicates across
-miners, and matching submissions are held for copy review rather than
-automatically banned. Confirmed plagiarism can result in a hotkey-level ban.
+allowed. Building on another miner's agent is allowed only under the rules
+below.
+
+### Building on another miner's agent
+
+- **Released source is allowed, with your own changes.** You may fork an agent
+  whose source was publicly released before you uploaded. Your submission must
+  add or change runtime code of its own (operator ruling, 2026-10-29). Edits to
+  docs, attribution or changelog files, lockfiles, or whitespace do not count.
+  A fork that only deletes runtime files goes to an operator to decide.
+- **Resubmitting released source unchanged is not eligible.** A byte-identical
+  archive is rejected at screening, and a fork with no runtime change of its own
+  can be rejected in copy review.
+- **Unreleased source is off limits.** Do not submit code from another miner's
+  agent that was not public when you uploaded, however you obtained it. This
+  includes partial copies, ports to another language, and unreleased newer
+  versions of an agent whose older version was released.
+
+"Released" means the platform made that exact submission's source publicly
+downloadable. Being on the leaderboard, holding the crown, or earning emissions
+is not a release by itself. Miner source has not been released since 2026-12-23
+(`disclosure = never`): nothing new becomes public, and the platform no longer
+serves source it released earlier. Those earlier releases still count as
+released in copy checks, so you can keep building on a copy you already have.
+
+Credit to the original author is appreciated, but it is not required, and it
+does not replace your own code changes.
+
+Copy checks compare submissions across miners, including renamed, reformatted,
+or padded near-duplicates. Near-duplicates are held for copy review rather than
+automatically banned, and a fork of released source can still be held while an
+operator checks it. Confirmed plagiarism can result in a hotkey-level ban.
 
 There is no automated source review before scoring. Operators read the top
 agents' code after scoring, and a submission that breaks these rules can have
