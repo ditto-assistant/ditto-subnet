@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.575.4 (2026-12-25)
+
+### Bug Fixes
+
+- **platform**: Rebind stranded replacement tickets off reserved slots
+  ([#3982](https://github.com/ditto-assistant/ditto-subnet/pull/3982),
+  [`3d2096d`](https://github.com/ditto-assistant/ditto-subnet/commit/3d2096dbf614734c245e79dbe6ea950e1221c5e8))
+
+### Documentation
+
+- Clarify public transcript telemetry publication
+  ([#3980](https://github.com/ditto-assistant/ditto-subnet/pull/3980),
+  [`ab59670`](https://github.com/ditto-assistant/ditto-subnet/commit/ab596707fd9e03bd61c06bff87702a497673ce3e))
+
+
 ## v0.575.3 (2026-12-25)
 
 ### Bug Fixes
