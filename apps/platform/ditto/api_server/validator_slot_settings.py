@@ -23,10 +23,13 @@ path. See the comment on the read's ``except`` arm for why it is broad.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import UUID
 
 from pydantic import ValidationError
 
@@ -40,7 +43,8 @@ from ditto.api_models.validator_slot_settings import (
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import async_sessionmaker
 
-    from ditto.db.models import ValidatorSlotSettingsRevision
+    from ditto.api_models.validator import BenchmarkCapacity
+    from ditto.db.models import ValidatorHeartbeat, ValidatorSlotSettingsRevision
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +105,59 @@ class HostResourceSample:
     cpu_percent: int | None = None
     memory_percent: int | None = None
     disk_percent: int | None = None
+
+
+def _heartbeat_percent(metrics: object, key: str) -> int | None:
+    """Read one coarse percentage out of a stored heartbeat metrics blob."""
+    if not isinstance(metrics, dict):
+        return None
+    value = metrics.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def heartbeat_resource_sample(
+    heartbeat: ValidatorHeartbeat | None,
+) -> HostResourceSample:
+    """Read the last reported host utilisation, per resource.
+
+    Unknown is deliberately not treated as a tripped breaker: a validator that
+    reports no metrics must not lose the slots it already had.
+    """
+    if heartbeat is None:
+        return HostResourceSample()
+    metrics = heartbeat.system_metrics
+    return HostResourceSample(
+        cpu_percent=_heartbeat_percent(metrics, "cpu_percent"),
+        memory_percent=_heartbeat_percent(metrics, "memory_percent"),
+        disk_percent=_heartbeat_percent(metrics, "disk_percent"),
+    )
+
+
+def heartbeat_active_identities(
+    heartbeat: ValidatorHeartbeat | None, capacity: BenchmarkCapacity | None
+) -> tuple[frozenset[str], frozenset[UUID]]:
+    """Slots and agents the validator's stored heartbeat already claims."""
+    active_slots: set[str] = set()
+    active_agents: set[UUID] = set()
+    if capacity is not None:
+        for slot in capacity.active:
+            active_slots.add(slot.slot_id)
+            active_agents.add(slot.agent_id)
+    claimed = None if heartbeat is None else heartbeat.claimed_slots
+    if isinstance(claimed, list):
+        for entry in claimed:
+            if not isinstance(entry, dict):
+                continue
+            entry_slot = entry.get("slot_id")
+            if isinstance(entry_slot, str):
+                active_slots.add(entry_slot)
+            entry_agent = entry.get("agent_id")
+            if isinstance(entry_agent, str):
+                with contextlib.suppress(ValueError, TypeError):
+                    active_agents.add(UUID(entry_agent))
+    return frozenset(active_slots), frozenset(active_agents)
 
 
 def _ceilings(
@@ -214,6 +271,38 @@ def reserved_round_slots(
         configured_reserved_round_slots(settings, validator_hotkey=validator_hotkey),
         usable - 1,
     )
+
+
+def slot_ordinal(slot_id: str) -> int:
+    """Return the ordinal N of a ``slot-N`` id, or a sentinel above every cap."""
+    prefix, _, suffix = slot_id.partition("-")
+    if prefix != "slot" or not suffix.isdigit():
+        return 1 << 16
+    return int(suffix)
+
+
+def funded_and_non_reserved_slots(
+    *,
+    healthy_slots: Collection[str],
+    allowed_slots: int,
+    reserved_slots: int,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return ``(funded, non_reserved)`` healthy slots in ordinal order.
+
+    Mirrors ``admin_validator_capacity._slot_breakdown``: Platform funds at
+    most ``allowed_slots`` of the healthy slots (bounded to ``slot-0``..
+    ``slot-{HARD_SLOT_CEILING - 1}``) and holds the trailing ``reserved_slots``
+    of those funded slots back for generator-competition rounds.
+    """
+    ordered_healthy = sorted(
+        {slot for slot in healthy_slots if slot_ordinal(slot) < HARD_SLOT_CEILING},
+        key=slot_ordinal,
+    )
+    funded_count = min(max(allowed_slots, 0), len(ordered_healthy))
+    funded = tuple(ordered_healthy[:funded_count])
+    reserved_count = min(max(reserved_slots, 0), len(funded))
+    non_reserved = funded[: len(funded) - reserved_count]
+    return funded, non_reserved
 
 
 def allowed_slot_count(
