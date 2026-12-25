@@ -558,9 +558,14 @@ median signed score. Each ticket pins the workload and deadline; expired work
 reopens automatically, and every benchmark run must originate from a live
 platform ticket. Each scored run starts with a reachability preflight that
 requires the miner harness to call the mock tool endpoint; if the probe is
-never observed the run fails and the ticket reopens — a zeroed report is never
-signed. After the platform accepts a score, the worker publishes the run's
-graded transcript for public verification.
+never observed the run fails and the ticket reopens; a zeroed report is never
+signed. After the platform accepts a score, the worker uploads the run's graded
+transcript to the platform. By default (`transcript_mirror_enabled` is `false`,
+so `public_transcript_url_template` is `null`), only signed scores, dataset
+seeds, sanitized transcript telemetry at
+`/api/v1/public/bench/transcript/{sha256}/telemetry`, and owner-visible per-case
+gate notes are published; full transcripts are mirrored publicly only if an
+operator enables transcript mirroring.
 
 The validator computes the deterministic weight vector from the public
 finalized ledger, and Pylon handles UID resolution, commit-reveal, retries, and
