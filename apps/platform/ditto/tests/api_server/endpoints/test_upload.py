@@ -1542,6 +1542,42 @@ class TestUploadAgentSn455PylonMiss:
 
         assert response.status_code == 503
 
+    @pytest.mark.parametrize(
+        ("finalized_block", "status_code"),
+        [
+            # Ours finalizes a block behind the miner's node: retry, not 3201.
+            (13578, 503),
+            # A height an hour past our finalized head is no real payment.
+            (13579 - 301, 402),
+        ],
+    )
+    async def test_payment_block_height_not_visible_yet(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        monkeypatch: pytest.MonkeyPatch,
+        finalized_block: int,
+        status_code: int,
+    ):
+        from ditto.chain.errors import ExtrinsicNotFoundError
+        from ditto.chain.models import BlockInfo
+
+        chain = self._wire(app, monkeypatch, archive=None)
+        chain.get_block_hash = AsyncMock(
+            side_effect=ExtrinsicNotFoundError("no block hash found")
+        )
+        chain.get_finalized_block = AsyncMock(
+            return_value=BlockInfo(number=finalized_block, hash="0x" + "ef" * 32)
+        )
+        data, files = _upload_agent_form()
+
+        response = await client.post("/api/v1/upload/agent", data=data, files=files)
+
+        assert response.status_code == status_code, response.text
+        if status_code == 402:
+            assert response.json()["error_code"] == ERROR_CODE_PAYMENT_NOT_FOUND
+        chain.get_extrinsic.assert_not_awaited()
+
 
 class TestUploadAgentReplayHandling:
     async def test_exact_retry_returns_original_without_reprocessing(

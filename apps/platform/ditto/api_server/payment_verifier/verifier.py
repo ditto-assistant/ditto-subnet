@@ -6,7 +6,7 @@ import hmac
 import logging
 import re
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 from ditto.api_server.payment_verifier.errors import (
     PaymentAmountMismatch,
@@ -20,7 +20,11 @@ from ditto.api_server.payment_verifier.models import (
     PaymentProof,
     VerifiedPayment,
 )
-from ditto.chain.errors import ChainError, ExtrinsicNotFoundError
+from ditto.chain.errors import (
+    ChainConnectionError,
+    ChainError,
+    ExtrinsicNotFoundError,
+)
 
 if TYPE_CHECKING:
     from typing import Any
@@ -33,6 +37,12 @@ logger = logging.getLogger(__name__)
 _EXPECTED_CALL_MODULE = "Balances"
 _EXPECTED_CALL_FUNCTION = "transfer_keep_alive"
 _BLOCK_HASH_RE = re.compile(r"^0x[0-9a-f]{64}$")
+# How far past our finalized head a payment's block may claim to be before the
+# claim is rejected as impossible (300 blocks is about an hour at 12 s a block).
+# Closer heights are a provider that has not caught up yet: the miner's node
+# finalized the payment and ours will within a few blocks, so the request is
+# retried instead of being refused.
+_PAYMENT_BLOCK_MAX_LEAD = 300
 
 
 class PaymentVerifier:
@@ -104,12 +114,12 @@ class PaymentVerifier:
                 proof.block_number
             )
         except ExtrinsicNotFoundError as e:
-            raise PaymentNotFoundOnChain(
-                f"block number {proof.block_number} not found on chain"
-            ) from e
+            await self._raise_block_not_found(proof.block_number, e)
         canonical_block_hash = _normalize_block_hash(raw_canonical_block_hash)
         if canonical_block_hash is None:
-            raise PaymentNotFoundOnChain(
+            # Our own provider answered with something that is not a hash.
+            # That is a provider fault, not evidence about the payment.
+            raise ChainConnectionError(
                 f"block number {proof.block_number} resolved to malformed "
                 f"block hash {raw_canonical_block_hash!r}"
             )
@@ -248,6 +258,33 @@ class PaymentVerifier:
             f"block_hash={canonical_block_hash} idx={proof.extrinsic_index}"
         )
         return verified
+
+    async def _raise_block_not_found(
+        self, block_number: int, cause: ExtrinsicNotFoundError
+    ) -> NoReturn:
+        """Decide whether a height no provider knows is final (3201) or retryable.
+
+        Every provider answering "no hash at this height" usually means the
+        height is newer than they are: the miner's node finalized the payment
+        a block or two before ours. That is retryable (a ``ChainError`` the
+        endpoints answer with 503). Only a height far past our finalized head
+        cannot be a real payment and is refused with 3201.
+        """
+        try:
+            head = await self._chain.get_finalized_block()
+        except ExtrinsicNotFoundError as e:
+            raise ChainConnectionError(
+                f"block number {block_number} not found and the finalized "
+                "head is unavailable"
+            ) from e
+        if block_number > head.number + _PAYMENT_BLOCK_MAX_LEAD:
+            raise PaymentNotFoundOnChain(
+                f"block number {block_number} is past the finalized head {head.number}"
+            ) from cause
+        raise ChainError(
+            f"block number {block_number} is not visible yet (finalized head "
+            f"{head.number}); retry shortly"
+        ) from cause
 
 
 def _normalize_block_hash(raw: object) -> str | None:

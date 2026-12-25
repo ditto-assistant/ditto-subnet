@@ -24,8 +24,12 @@ from ditto.api_server.payment_verifier import (
     PaymentSignerMismatch,
     PaymentVerifier,
 )
-from ditto.api_server.payment_verifier.verifier import _to_ss58
-from ditto.chain.errors import ExtrinsicNotFoundError
+from ditto.api_server.payment_verifier.verifier import (
+    _PAYMENT_BLOCK_MAX_LEAD,
+    _to_ss58,
+)
+from ditto.chain.errors import ChainConnectionError, ChainError, ExtrinsicNotFoundError
+from ditto.chain.models import BlockInfo
 
 QUOTE_RAO = 40_000_000
 _BLOCK_HASH = "0x" + "ab" * 32
@@ -77,6 +81,8 @@ def _make_verifier(
     *,
     canonical_block_hash: str = _BLOCK_HASH,
     block_hash_side_effect: Exception | None = None,
+    finalized_block_number: int = 100,
+    finalized_block_side_effect: Exception | None = None,
     extrinsic_info: MagicMock | None = None,
     extrinsic_side_effect: Exception | None = None,
     archive_extrinsic_info: MagicMock | None = None,
@@ -95,6 +101,14 @@ def _make_verifier(
         chain.get_block_hash = AsyncMock(side_effect=block_hash_side_effect)
     else:
         chain.get_block_hash = AsyncMock(return_value=canonical_block_hash)
+    if finalized_block_side_effect is not None:
+        chain.get_finalized_block = AsyncMock(side_effect=finalized_block_side_effect)
+    else:
+        chain.get_finalized_block = AsyncMock(
+            return_value=BlockInfo(
+                number=finalized_block_number, hash=_OTHER_BLOCK_HASH
+            )
+        )
     if extrinsic_side_effect is not None:
         chain.get_extrinsic = AsyncMock(side_effect=extrinsic_side_effect)
     else:
@@ -192,9 +206,10 @@ class TestExtrinsicLookup:
         chain.get_block_timestamp.assert_awaited_once_with(canonical_hash)
         chain.get_coldkey_for_hotkey.assert_awaited_once_with("5Hotkey", canonical_hash)
 
-    async def test_missing_block_number_raises_not_found(self):
+    async def test_height_far_past_the_finalized_head_raises_not_found(self):
         verifier = _make_verifier(
-            block_hash_side_effect=ExtrinsicNotFoundError("no block hash")
+            block_hash_side_effect=ExtrinsicNotFoundError("no block hash"),
+            finalized_block_number=100 - _PAYMENT_BLOCK_MAX_LEAD - 1,
         )
 
         with pytest.raises(PaymentNotFoundOnChain):
@@ -206,29 +221,76 @@ class TestExtrinsicLookup:
 
         _assert_no_downstream_chain_reads(verifier)
 
+    @pytest.mark.parametrize("lag", [0, 1, 2, _PAYMENT_BLOCK_MAX_LEAD])
+    async def test_height_providers_have_not_reached_yet_is_retryable(self, lag: int):
+        # The miner's node finalized the payment block; ours is ``lag`` blocks
+        # behind. Retryable means a bare ChainError (503), never a typed 3201.
+        verifier = _make_verifier(
+            block_hash_side_effect=ExtrinsicNotFoundError("no block hash"),
+            finalized_block_number=100 - lag,
+        )
+
+        with pytest.raises(ChainError) as excinfo:
+            await verifier.verify_payment(
+                _make_proof(),
+                expected_hotkey="5Hotkey",
+                expected_amount_rao=QUOTE_RAO,
+            )
+
+        assert not isinstance(excinfo.value, ExtrinsicNotFoundError)
+        _assert_no_downstream_chain_reads(verifier)
+
+    async def test_missing_height_without_a_finalized_head_is_retryable(self):
+        verifier = _make_verifier(
+            block_hash_side_effect=ExtrinsicNotFoundError("no block hash"),
+            finalized_block_side_effect=ExtrinsicNotFoundError("no head"),
+        )
+
+        with pytest.raises(ChainConnectionError):
+            await verifier.verify_payment(
+                _make_proof(),
+                expected_hotkey="5Hotkey",
+                expected_amount_rao=QUOTE_RAO,
+            )
+
+        _assert_no_downstream_chain_reads(verifier)
+
     @pytest.mark.parametrize(
-        ("canonical_block_hash", "supplied_block_hash"),
+        "supplied_block_hash",
         [
-            ("", _BLOCK_HASH),
-            ("0x", _BLOCK_HASH),
-            ("0xblock", _BLOCK_HASH),
-            ("0x" + "zz" * 32, _BLOCK_HASH),
-            (_BLOCK_HASH, ""),
-            (_BLOCK_HASH, "0x"),
-            (_BLOCK_HASH, "0xblock"),
-            (_BLOCK_HASH, "ab" * 32),
-            (_BLOCK_HASH, "0x" + "ab" * 31),
-            (_BLOCK_HASH, "0x" + "zz" * 32),
+            "",
+            "0x",
+            "0xblock",
+            "ab" * 32,
+            "0x" + "ab" * 31,
+            "0x" + "zz" * 32,
         ],
     )
-    async def test_empty_or_malformed_block_hash_rejected(
-        self, canonical_block_hash: str, supplied_block_hash: str
+    async def test_empty_or_malformed_supplied_block_hash_rejected(
+        self, supplied_block_hash: str
     ):
-        verifier = _make_verifier(canonical_block_hash=canonical_block_hash)
+        verifier = _make_verifier(canonical_block_hash=_BLOCK_HASH)
 
         with pytest.raises(PaymentNotFoundOnChain):
             await verifier.verify_payment(
                 _make_proof(block_hash=supplied_block_hash),
+                expected_hotkey="5Hotkey",
+                expected_amount_rao=QUOTE_RAO,
+            )
+
+        _assert_no_downstream_chain_reads(verifier)
+
+    @pytest.mark.parametrize(
+        "canonical_block_hash", ["", "0x", "0xblock", "0x" + "zz" * 32]
+    )
+    async def test_malformed_hash_from_our_provider_is_retryable(
+        self, canonical_block_hash: str
+    ):
+        verifier = _make_verifier(canonical_block_hash=canonical_block_hash)
+
+        with pytest.raises(ChainConnectionError):
+            await verifier.verify_payment(
+                _make_proof(),
                 expected_hotkey="5Hotkey",
                 expected_amount_rao=QUOTE_RAO,
             )
