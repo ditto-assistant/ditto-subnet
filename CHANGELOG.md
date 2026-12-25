@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v0.577.1 (2026-12-25)
+
+### Bug Fixes
+
+- **platform**: Enforce signed nonce auth on transcript PUT
+  ([#3979](https://github.com/ditto-assistant/ditto-subnet/pull/3979),
+  [`ca08955`](https://github.com/ditto-assistant/ditto-subnet/commit/ca0895587823ccb51a72bf2aad4b267d0ca84566))
+
+- **validator**: Keep idle slots polling through a platform restart
+  ([#3987](https://github.com/ditto-assistant/ditto-subnet/pull/3987),
+  [`cf6d8ca`](https://github.com/ditto-assistant/ditto-subnet/commit/cf6d8ca2ca423b0546ef1f2f8d6b8fbebbec966e))
+
+
 ## v0.577.0 (2026-12-25)
 
 ### Bug Fixes
