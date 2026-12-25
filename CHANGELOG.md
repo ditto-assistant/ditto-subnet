@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.578.0 (2026-12-25)
+
+### Features
+
+- Add one-time nonce replay protection to validator and screener heartbeats
+  ([#3887](https://github.com/ditto-assistant/ditto-subnet/pull/3887),
+  [`4fa3c85`](https://github.com/ditto-assistant/ditto-subnet/commit/4fa3c852956529810ff42d18c11eafed88851154))
+
+
 ## v0.577.1 (2026-12-25)
 
 ### Bug Fixes
