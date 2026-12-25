@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -2449,6 +2450,44 @@ class TestHeartbeat:
         }
         refused = await client.post("/api/v1/screener/heartbeat", json=tampered)
         assert refused.status_code == 401, refused.text
+
+    async def test_nonce_heartbeat_verifies_on_the_production_protocol(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install_db(app, session_maker)
+        now = int(datetime.now(UTC).timestamp())
+        common: dict[str, Any] = {
+            "protocol_version": 8,
+            "instance_id": "subnet-screener-1-worker-1",
+            "review_settings": _V5_REVIEW_SETTINGS,
+            "host_specs": {
+                "cpu_count": 4,
+                "memory_total_mib": 8000,
+                "disk_total_gib": 80,
+                "architecture": "x86_64",
+            },
+            "release": {
+                "builtin_policy_version": SCREENING_POLICY_VERSION,
+                "source_fixture_v1": True,
+            },
+        }
+
+        async def post(payload: dict[str, object]) -> httpx.Response:
+            return await client.post("/api/v1/screener/heartbeat", json=payload)
+
+        # A screener that has not upgraded yet still heartbeats without a nonce.
+        legacy = await post(_heartbeat_payload(**common, timestamp=now - 2))
+        assert legacy.status_code == 200, legacy.text
+
+        signed = _heartbeat_payload(**common, timestamp=now - 1, nonce=uuid4())
+        stripped = {k: v for k, v in signed.items() if k != "nonce"}
+        assert (await post(stripped)).status_code == 401
+        accepted = await post(signed)
+        assert accepted.status_code == 200, accepted.text
+        assert (await post(signed)).status_code == 409
 
     async def test_a_screener_that_announced_nothing_stays_null_publicly(
         self,

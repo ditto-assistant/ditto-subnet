@@ -8893,6 +8893,54 @@ async def test_v30_treasury_capability_is_signed_and_cannot_be_retrofitted(
         assert row.capabilities["treasury_weights"] == treasury
 
 
+async def test_nonce_heartbeat_verifies_on_the_production_protocol(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Protocol 38 signs far more fields than v1; the nonce suffix must fit it."""
+    _install_db(app, session_maker)
+    _install_chain(app)
+    now = int(datetime.now(UTC).timestamp())
+    common: dict[str, Any] = {
+        "protocol_version": 38,
+        "capabilities": _quorum_capabilities(),
+        "stack": _V7_STACK,
+        "stack_health": _V9_STACK_HEALTH,
+        "benchmark_capacity": _IDLE_CAPACITY,
+        "confirmation_progress": [],
+        "updater_status": {
+            "enabled": False,
+            "state": "not_managed",
+            "self_refresh_installed": False,
+            "observed_at": now,
+        },
+        "host_specs": {
+            "cpu_count": 8,
+            "memory_total_mib": 32000,
+            "disk_total_gib": 400,
+            "architecture": "x86_64",
+        },
+    }
+
+    async def post(payload: dict[str, object]) -> httpx.Response:
+        return await client.post(
+            "/api/v1/validator/heartbeat", headers=_AUTH_HEADER, json=payload
+        )
+
+    # A validator that has not upgraded yet still heartbeats without a nonce.
+    legacy = await post(_heartbeat_payload(**common, timestamp=now - 2))
+    assert legacy.status_code == 200, legacy.text
+
+    signed = _heartbeat_payload(**common, timestamp=now - 1, nonce=uuid4())
+    stripped = {k: v for k, v in signed.items() if k != "nonce"}
+    assert (await post(stripped)).status_code == 401
+    accepted = await post(signed)
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["accepted"] is True
+    assert (await post(signed)).status_code == 409
+
+
 async def _seed_three_slot_round_reserved_validator(
     app: FastAPI,
     session_maker: async_sessionmaker[AsyncSession],
