@@ -18,6 +18,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -63,9 +64,18 @@ from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.inference_observability import ProviderCircuitSnapshot
 from ditto.api_models.retry_state import RETRY_STATE_ORDER, RetryState
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_models.validator import BenchmarkCapacity
+from ditto.api_models.validator_slot_settings import (
+    HARD_SLOT_CEILING,
+    ValidatorSlotSettings,
+)
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.api_server.endpoints.miner_logs import ticket_log_is_stale
+from ditto.api_server.generator_round_reservation import (
+    round_reservation_active,
+    validator_advertises_rounds,
+)
 from ditto.api_server.scoring_lease_settings import resolve_scoring_ticket_ttl
 from ditto.api_server.submission_status import (
     closed_era_blocking_reason,
@@ -73,9 +83,19 @@ from ditto.api_server.submission_status import (
     era_change_blocking_reason,
     holds_live_lease,
 )
+from ditto.api_server.validator_slot_settings import (
+    allowed_slot_count,
+    funded_and_non_reserved_slots,
+    heartbeat_active_identities,
+    heartbeat_resource_sample,
+    reserved_round_slots,
+    resolve_slot_settings,
+    slot_ordinal,
+)
 from ditto.db.models import (
     Agent,
     BenchmarkRolloutMember,
+    ConfirmationBundleTicket,
     ProviderOutageCircuit,
     Score,
     ScoreAuditEntry,
@@ -156,6 +176,7 @@ from ditto.db.queries.tickets import (
     scoring_retry_ticket,
     ticket_attempt_cap,
 )
+from ditto.db.queries.validator_slot_occupancy import try_lock_validator_slot
 from ditto_screening_protocol.bench_v9 import (
     V9_SCORE_CONTRACT_MANIFEST_SHA256,
     V9_SCORE_CONTRACT_REVISION,
@@ -1664,6 +1685,140 @@ async def _validator_busy_elsewhere(
     )
 
 
+async def _select_replacement_slot_id(
+    session: AsyncSession,
+    *,
+    app_state: object,
+    validator_hotkey: str,
+    slot_settings: ValidatorSlotSettings,
+    now: datetime,
+    heartbeat: ValidatorHeartbeat | None = None,
+) -> str:
+    """Choose a healthy, non-reserved, unoccupied slot for a replacement ticket.
+
+    Admin score replacement re-issues a historical ``ValidatorTicket`` row
+    whose ``slot_id`` may now be reserved for generator rounds or excluded by
+    host-memory admission (for example ``slot-2`` on a 3-slot validator with
+    ``reserved_round_slots=1``). Rebinding to an eligible non-reserved slot at
+    issue time keeps the replacement claimable without waiting for recovery,
+    while non-blocking slot locking avoids colliding with a concurrent
+    ``request_job`` without risking lock-order inversion after ``FOR UPDATE``
+    row locks.
+    """
+    if heartbeat is None:
+        heartbeat = await session.get(ValidatorHeartbeat, validator_hotkey)
+    if (
+        heartbeat is None
+        or heartbeat.protocol_version < 10
+        or heartbeat.benchmark_capacity is None
+    ):
+        return "slot-0"
+    try:
+        capacity = BenchmarkCapacity.model_validate(heartbeat.benchmark_capacity)
+    except ValidationError:
+        return "slot-0"
+
+    sample = heartbeat_resource_sample(heartbeat)
+    allowed = allowed_slot_count(
+        slot_settings,
+        advertised_slots=capacity.configured_slots,
+        sample=sample,
+        validator_hotkey=validator_hotkey,
+    )
+    rounds_active = await round_reservation_active(app_state, session)
+    reserved = reserved_round_slots(
+        slot_settings,
+        validator_hotkey=validator_hotkey,
+        allowed_slots=allowed,
+        rounds_active=rounds_active and validator_advertises_rounds(heartbeat),
+        healthy_slots=len(capacity.healthy_slots),
+    )
+    funded, non_reserved = funded_and_non_reserved_slots(
+        healthy_slots=capacity.healthy_slots,
+        allowed_slots=allowed,
+        reserved_slots=reserved,
+    )
+    ordered_healthy = tuple(
+        sorted(
+            {
+                slot
+                for slot in capacity.healthy_slots
+                if slot_ordinal(slot) < HARD_SLOT_CEILING
+            },
+            key=slot_ordinal,
+        )
+    )
+    candidates = tuple(dict.fromkeys((*non_reserved, *funded, *ordered_healthy)))
+    if not candidates:
+        return "slot-0"
+
+    issued_slots = set(
+        (
+            await session.scalars(
+                select(ValidatorTicket.slot_id).where(
+                    ValidatorTicket.validator_hotkey == validator_hotkey,
+                    ValidatorTicket.status == TicketStatus.ISSUED,
+                )
+            )
+        ).all()
+    )
+    confirmation_slots = set(
+        (
+            await session.scalars(
+                select(ConfirmationBundleTicket.slot_id).where(
+                    ConfirmationBundleTicket.validator_hotkey == validator_hotkey,
+                    ConfirmationBundleTicket.status == "issued",
+                    ConfirmationBundleTicket.deadline > now,
+                )
+            )
+        ).all()
+    )
+    active_slots, _ = heartbeat_active_identities(heartbeat, capacity)
+    occupied = issued_slots | confirmation_slots | active_slots
+
+    first_unoccupied: str | None = None
+    for slot in candidates:
+        if slot in occupied:
+            continue
+        if first_unoccupied is None:
+            first_unoccupied = slot
+        if not await try_lock_validator_slot(
+            session, validator_hotkey=validator_hotkey, slot_id=slot
+        ):
+            continue
+        if (
+            await session.scalar(
+                select(ValidatorTicket.agent_id)
+                .where(
+                    ValidatorTicket.validator_hotkey == validator_hotkey,
+                    ValidatorTicket.slot_id == slot,
+                    ValidatorTicket.status == TicketStatus.ISSUED,
+                )
+                .limit(1)
+            )
+            is not None
+        ):
+            continue
+        if (
+            await session.scalar(
+                select(ConfirmationBundleTicket.ticket_id)
+                .where(
+                    ConfirmationBundleTicket.validator_hotkey == validator_hotkey,
+                    ConfirmationBundleTicket.slot_id == slot,
+                    ConfirmationBundleTicket.status == "issued",
+                    ConfirmationBundleTicket.deadline > now,
+                )
+                .limit(1)
+            )
+            is not None
+        ):
+            continue
+        return slot
+    if first_unoccupied is not None:
+        return first_unoccupied
+    return candidates[0]
+
+
 def _open_retest_reason(entry: ScoreAuditEntry | None) -> str | None:
     if retest_is_active(entry):
         return "replacement ticket is already issued and pending a score"
@@ -2141,6 +2296,7 @@ async def queue_validator_score_retests(
     actor = _require_actor(x_admin_actor)
     now = datetime.now(UTC)
     replacement_ttl = await resolve_scoring_ticket_ttl(request.app.state)
+    slot_settings = await resolve_slot_settings(request.app.state)
     preliminary: dict[UUID, tuple[str, str | None]] = {}
     async with session.begin():
         for item in payload.items:
@@ -2294,6 +2450,14 @@ async def queue_validator_score_retests(
             preliminary[item.agent_id] = ("queued", None)
 
         heartbeat = await session.get(ValidatorHeartbeat, validator_hotkey)
+        preferred_slot = await _select_replacement_slot_id(
+            session,
+            app_state=request.app.state,
+            validator_hotkey=validator_hotkey,
+            slot_settings=slot_settings,
+            now=now,
+            heartbeat=heartbeat,
+        )
         await activate_next_score_retest(
             session,
             validator_hotkey=validator_hotkey,
@@ -2302,6 +2466,7 @@ async def queue_validator_score_retests(
                 heartbeat is not None
                 and heartbeat_supports_version(heartbeat, now=now, version=version)
             ),
+            slot_id=preferred_slot,
             ttl=replacement_ttl,
         )
         latest_by_agent = await latest_retest_events_for_validator(
@@ -2359,6 +2524,7 @@ async def replace_validator_score_after_infrastructure_failure(
         raise HTTPException(status_code=422, detail="X-Admin-Actor is required")
     # Resolved on its own session before the transaction opens (#1156).
     replacement_ttl = await resolve_scoring_ticket_ttl(request.app.state)
+    slot_settings = await resolve_slot_settings(request.app.state)
     async with session.begin():
         prior_entries = list(
             (
@@ -2454,11 +2620,26 @@ async def replace_validator_score_after_infrastructure_failure(
         assert target is not None and ticket is not None
         now = datetime.now(UTC)
         deadline = now + replacement_ttl
+        chosen_slot = await _select_replacement_slot_id(
+            session,
+            app_state=request.app.state,
+            validator_hotkey=validator_hotkey,
+            slot_settings=slot_settings,
+            now=now,
+        )
+        if await _validator_busy_elsewhere(
+            session, agent_id=agent_id, validator_hotkey=validator_hotkey
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="validator is currently assigned to another submission",
+            )
         release_foreign_dataset_pin(ticket)
         ticket.status = TicketStatus.ISSUED
         ticket.purpose = TicketPurpose.CANONICAL_QUORUM
         ticket.purpose_revision += 1
         ticket.legacy_completion_allowed = False
+        ticket.slot_id = chosen_slot
         ticket.issued_at = now
         ticket.deadline = deadline
         ticket.attempt_count += 1
@@ -2513,6 +2694,7 @@ async def release_validator_score_retest_ticket(
         raise HTTPException(status_code=422, detail="X-Admin-Actor is required")
     # Resolved on its own session before the transaction opens (#1156).
     replacement_ttl = await resolve_scoring_ticket_ttl(request.app.state)
+    slot_settings = await resolve_slot_settings(request.app.state)
     async with session.begin():
         release_entries = list(
             (
@@ -2609,6 +2791,14 @@ async def release_validator_score_retest_ticket(
             recorded_at=now,
         )
         heartbeat = await session.get(ValidatorHeartbeat, validator_hotkey)
+        preferred_slot = await _select_replacement_slot_id(
+            session,
+            app_state=request.app.state,
+            validator_hotkey=validator_hotkey,
+            slot_settings=slot_settings,
+            now=now,
+            heartbeat=heartbeat,
+        )
         await activate_next_score_retest(
             session,
             validator_hotkey=validator_hotkey,
@@ -2617,6 +2807,7 @@ async def release_validator_score_retest_ticket(
                 heartbeat is not None
                 and heartbeat_supports_version(heartbeat, now=now, version=version)
             ),
+            slot_id=preferred_slot,
             ttl=replacement_ttl,
         )
         await session.flush()
