@@ -55,15 +55,9 @@ async def public_popi_leaderboard(
         )
     ).all()
     window_start = now - timedelta(days=values.gate_window_days)
-    gate_evals = (
-        await session.scalars(
-            select(PopiEvaluation).where(
-                PopiEvaluation.gate_slice_eligible.is_(True),
-                PopiEvaluation.evaluated_at >= window_start,
-                PopiEvaluation.superseded_at.is_(None),
-            )
-        )
-    ).all()
+    gate_evals = await lane.load_active_gate_evaluations(
+        session, window_start=window_start
+    )
     computed = lane.compute_popi_weights(
         receipts=active_receipts,
         gate_evaluations=gate_evals,

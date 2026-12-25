@@ -982,6 +982,7 @@ async def test_council_mac_runner_security_rubric_and_disclosure_guard() -> None
     assert record_req.reproducible_poc_required is True
     assert record_req.target_repo == "ditto-assistant/mac-runner"
     assert record_req.fix_merged is False
+    assert record_req.gate_slice_eligible is False
 
     # Configurable multi-repo allowlist: ditto-assistant/ditto-app passes when allowed,
     # fails closed when excluded from allowed_target_repos.
