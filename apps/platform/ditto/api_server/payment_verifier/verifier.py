@@ -43,6 +43,11 @@ _BLOCK_HASH_RE = re.compile(r"^0x[0-9a-f]{64}$")
 # finalized the payment and ours will within a few blocks, so the request is
 # retried instead of being refused.
 _PAYMENT_BLOCK_MAX_LEAD = 300
+# How far below our finalized head an unknown height must be before the claim is
+# final. The hash and the head are read one after the other, possibly from
+# different providers, so a fresh payment block can miss the first read and be
+# at or below the head by the second. Only a clear margin rules that out.
+_PAYMENT_BLOCK_MAX_LAG = 300
 
 
 class PaymentVerifier:
@@ -267,8 +272,9 @@ class PaymentVerifier:
         Every provider answering "no hash at this height" usually means the
         height is newer than they are: the miner's node finalized the payment
         a block or two before ours. That is retryable (a ``ChainError`` the
-        endpoints answer with 503). Only a height far past our finalized head
-        cannot be a real payment and is refused with 3201.
+        endpoints answer with 503). A height far past our finalized head, or
+        far enough below it that every provider must already have it, cannot
+        be a real payment and is refused with 3201.
         """
         try:
             head = await self._chain.get_finalized_block()
@@ -280,6 +286,11 @@ class PaymentVerifier:
         if block_number > head.number + _PAYMENT_BLOCK_MAX_LEAD:
             raise PaymentNotFoundOnChain(
                 f"block number {block_number} is past the finalized head {head.number}"
+            ) from cause
+        if block_number < head.number - _PAYMENT_BLOCK_MAX_LAG:
+            raise PaymentNotFoundOnChain(
+                f"block number {block_number} is well below the finalized head "
+                f"{head.number} but no provider knows it"
             ) from cause
         raise ChainError(
             f"block number {block_number} is not visible yet (finalized head "

@@ -25,6 +25,7 @@ from ditto.api_server.payment_verifier import (
     PaymentVerifier,
 )
 from ditto.api_server.payment_verifier.verifier import (
+    _PAYMENT_BLOCK_MAX_LAG,
     _PAYMENT_BLOCK_MAX_LEAD,
     _to_ss58,
 )
@@ -221,7 +222,25 @@ class TestExtrinsicLookup:
 
         _assert_no_downstream_chain_reads(verifier)
 
-    @pytest.mark.parametrize("lag", [0, 1, 2, _PAYMENT_BLOCK_MAX_LEAD])
+    async def test_unknown_height_well_below_the_finalized_head_raises_not_found(self):
+        verifier = _make_verifier(
+            block_hash_side_effect=ExtrinsicNotFoundError("no block hash"),
+            finalized_block_number=100 + _PAYMENT_BLOCK_MAX_LAG + 1,
+        )
+
+        with pytest.raises(PaymentNotFoundOnChain):
+            await verifier.verify_payment(
+                _make_proof(),
+                expected_hotkey="5Hotkey",
+                expected_amount_rao=QUOTE_RAO,
+            )
+
+        _assert_no_downstream_chain_reads(verifier)
+
+    # A negative lag is the head passing the block between the two reads.
+    @pytest.mark.parametrize(
+        "lag", [-_PAYMENT_BLOCK_MAX_LAG, -1, 0, 1, 2, _PAYMENT_BLOCK_MAX_LEAD]
+    )
     async def test_height_providers_have_not_reached_yet_is_retryable(self, lag: int):
         # The miner's node finalized the payment block; ours is ``lag`` blocks
         # behind. Retryable means a bare ChainError (503), never a typed 3201.
