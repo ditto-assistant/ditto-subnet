@@ -5,7 +5,14 @@
 // know ("No bench v7" instead of the no-version "Bench unsupported").
 import { fleetStatus, offlineAwareFleetStatus } from "../EntityPanel";
 import { relDuration, relTimeUntil } from "../../lib/format";
-import type { FleetEntry, FleetReport, ScorerProbe, StackIdentity } from "../../types/fleet";
+import type {
+  FleetEntry,
+  FleetReport,
+  ScorerProbe,
+  StackIdentity,
+  ValidatorRunHealth,
+  ValidatorRunHealthReason,
+} from "../../types/fleet";
 import type { BenchmarkProgress } from "../../types/pipeline";
 
 /** A slot whose lease an operator evicted while the validator's benchmark
@@ -661,6 +668,107 @@ export function hasBenchmarkTelemetry(progress: BenchmarkProgress | null | undef
   return Boolean(
     progress && (progress.stage || progress.percent != null || progress.completed_checks != null),
   );
+}
+
+/** Compact median run duration for validator run health: "20m 0s", "45s", "–". */
+export function formatRunSeconds(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "–";
+  const rounded = Math.round(seconds);
+  if (rounded < 60) return String(rounded) + "s";
+  const hours = Math.floor(rounded / 3600);
+  const minutes = Math.floor((rounded % 3600) / 60);
+  const rem = rounded % 60;
+  if (hours > 0) return String(hours) + "h " + String(minutes) + "m";
+  return rem > 0 ? String(minutes) + "m " + String(rem) + "s" : String(minutes) + "m";
+}
+
+const RUN_HEALTH_REASON_LABELS: Record<ValidatorRunHealthReason, string> = {
+  peer_scored_expiries: "High lease drop rate",
+  slow_runs: "Slow runs vs peers",
+  seed_deadline_expiries: "/seed deadline stalls",
+};
+
+export function runHealthReasonLabel(reason: ValidatorRunHealthReason): string {
+  return RUN_HEALTH_REASON_LABELS[reason] || reason;
+}
+
+/** Compact scannable run-health warning chips for a flagged validator row. */
+export function runHealthWarningParts(
+  runHealth: ValidatorRunHealth | null | undefined,
+  windowHours = 48,
+): string[] {
+  if (!runHealth || !runHealth.reasons.length) return [];
+  const parts: string[] = [];
+  for (const reason of runHealth.reasons) {
+    if (reason === "peer_scored_expiries") {
+      const attempts = runHealth.scored_runs + runHealth.dropped_leases;
+      if (runHealth.drop_rate != null && attempts > 0) {
+        parts.push(
+          String(Math.round(runHealth.drop_rate * 100)) +
+            "% drops (" +
+            String(runHealth.dropped_leases) +
+            "/" +
+            String(attempts) +
+            " · " +
+            String(windowHours) +
+            "h)",
+        );
+      } else {
+        parts.push(String(runHealth.dropped_leases) + " drops (" + String(windowHours) + "h)");
+      }
+    } else if (reason === "slow_runs") {
+      parts.push(
+        runHealth.median_peer_run_ratio != null
+          ? runHealth.median_peer_run_ratio.toFixed(1) + "x slower"
+          : "slow runs",
+      );
+    } else if (reason === "seed_deadline_expiries") {
+      const noun = runHealth.seed_deadline_expiries === 1 ? "stall" : "stalls";
+      parts.push(String(runHealth.seed_deadline_expiries) + " seed " + noun);
+    }
+  }
+  return parts;
+}
+
+/** Full tooltip summary for a flagged validator's run health. */
+export function runHealthTooltip(
+  runHealth: ValidatorRunHealth,
+  windowHours = 48,
+  healthReasons?: readonly string[] | null,
+): string {
+  const attempts = runHealth.scored_runs + runHealth.dropped_leases;
+  const lines = [
+    "Run health (" +
+      String(windowHours) +
+      "h): " +
+      String(runHealth.scored_runs) +
+      " scored, " +
+      String(runHealth.dropped_leases) +
+      " dropped" +
+      (runHealth.drop_rate != null && attempts > 0
+        ? " (" + (runHealth.drop_rate * 100).toFixed(1) + "% of " + String(attempts) + ")"
+        : ""),
+  ];
+  if (runHealth.median_run_seconds != null) {
+    lines.push(
+      "Median run: " +
+        formatRunSeconds(runHealth.median_run_seconds) +
+        (runHealth.median_peer_run_ratio != null
+          ? " (" +
+            runHealth.median_peer_run_ratio.toFixed(2) +
+            "x peer median over " +
+            String(runHealth.shared_agent_runs) +
+            " shared)"
+          : ""),
+    );
+  }
+  if (runHealth.seed_deadline_expiries > 0) {
+    lines.push("/seed deadline expiries: " + String(runHealth.seed_deadline_expiries));
+  }
+  if (healthReasons && healthReasons.length > 0) {
+    lines.push("Active reasons: " + healthReasons.join(" · "));
+  }
+  return lines.join("\n");
 }
 
 function sameBenchmarkAssignment(

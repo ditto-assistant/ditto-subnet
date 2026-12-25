@@ -140,6 +140,22 @@ export interface HostSpecs {
   architecture: string;
 }
 
+export type ValidatorRunHealthReason =
+  | "slow_runs"
+  | "peer_scored_expiries"
+  | "seed_deadline_expiries";
+
+export interface ValidatorRunHealth {
+  scored_runs: number;
+  shared_agent_runs: number;
+  median_run_seconds: number | null;
+  median_peer_run_ratio: number | null;
+  dropped_leases: number;
+  drop_rate: number | null;
+  seed_deadline_expiries: number;
+  reasons: ValidatorRunHealthReason[];
+}
+
 export interface ScreeningProgress {
   /** "preparing" | "downloading" | … | "source_review_<n>". */
   stage?: string;
@@ -186,8 +202,11 @@ export interface FleetEntry {
   state?: string | null;
   /** "available" | "stale" | "offline" | "paused". */
   availability?: string | null;
-  /** "healthy" | "warning". */
+  /** "healthy" | "warning" | "critical" | "unknown". */
   health?: string | null;
+  health_reasons?: string[];
+  /** Aggregate 48h run time and dropped-lease telemetry against peers. */
+  run_health?: ValidatorRunHealth | null;
   /** "assignment_mismatch" | "assigning" | "heartbeat_stale". */
   assignment_state?: string | null;
   assigned_agent_id?: string | null;
@@ -238,6 +257,7 @@ export interface FleetReport {
   validators?: FleetEntry[];
   screeners?: FleetEntry[];
   reported_count?: number;
+  run_health_window_hours?: number;
   generated_at?: string;
 }
 

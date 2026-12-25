@@ -6261,6 +6261,7 @@ describe('validator fleet context', () => {
       bench_serviceability: 'serving',
       orphaned_slots: [],
       updater_status: null,
+      run_health: null,
     })
   })
 

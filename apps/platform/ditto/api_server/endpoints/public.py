@@ -202,6 +202,7 @@ from ditto.api_models.public import (
     PublicScreeningReviewNote,
     ScorerLiveness,
     ValidatorAssignmentState,
+    ValidatorRunHealth,
 )
 from ditto.api_models.screener import (
     ScreenerProgress,
@@ -547,6 +548,11 @@ from ditto.db.queries.tickets import (
     score_priority_floor_rows_from_resolved_ledger,
 )
 from ditto.db.queries.transcript_mirror_settings import transcript_mirror_enabled
+from ditto.db.queries.validator_run_health import (
+    RUN_HEALTH_WINDOW,
+    ValidatorRunHealthRow,
+    load_validator_run_health,
+)
 from ditto.score_order import score_order_key
 from ditto.screener_policy_state import (
     lease_screening_policy_floor,
@@ -1763,6 +1769,61 @@ def _bench_serviceability_reason(
     return None
 
 
+_RUN_HEALTH_WINDOW_HOURS = int(RUN_HEALTH_WINDOW.total_seconds() // 3600)
+
+
+def _public_validator_run_health(
+    row: ValidatorRunHealthRow | None,
+) -> ValidatorRunHealth | None:
+    if row is None:
+        return None
+    return ValidatorRunHealth(
+        scored_runs=row.scored_runs,
+        shared_agent_runs=row.shared_agent_runs,
+        median_run_seconds=row.median_run_seconds,
+        median_peer_run_ratio=row.median_peer_run_ratio,
+        dropped_leases=row.dropped_leases,
+        drop_rate=row.drop_rate,
+        seed_deadline_expiries=row.seed_deadline_expiries,
+        reasons=list(row.reasons),
+    )
+
+
+def _run_health_reason_labels(
+    run_health: ValidatorRunHealth | None, *, window_hours: int
+) -> list[str]:
+    if run_health is None or not run_health.reasons:
+        return []
+    labels: list[str] = []
+    for reason in run_health.reasons:
+        if reason == "peer_scored_expiries":
+            attempts = run_health.scored_runs + run_health.dropped_leases
+            if run_health.drop_rate is not None and attempts > 0:
+                labels.append(
+                    f"{run_health.drop_rate * 100:.1f}% lease drops "
+                    f"({run_health.dropped_leases}/{attempts} in {window_hours}h)"
+                )
+            else:
+                labels.append(
+                    f"{run_health.dropped_leases} lease drops in {window_hours}h"
+                )
+        elif reason == "slow_runs":
+            if run_health.median_peer_run_ratio is not None:
+                labels.append(
+                    f"slow runs ({run_health.median_peer_run_ratio:.2f}x peer median "
+                    f"over {run_health.shared_agent_runs} shared in {window_hours}h)"
+                )
+            else:
+                labels.append(f"slow runs in {window_hours}h")
+        elif reason == "seed_deadline_expiries":
+            noun = "stall" if run_health.seed_deadline_expiries == 1 else "stalls"
+            labels.append(
+                f"{run_health.seed_deadline_expiries} /seed deadline {noun} "
+                f"in {window_hours}h"
+            )
+    return labels
+
+
 def _health_reasons(
     *,
     state: str,
@@ -1770,9 +1831,12 @@ def _health_reasons(
     active_benchmark: PublicBenchmarkProgress | None,
     stack_health: ValidatorStackHealth | None,
     scorer_reasons: list[str],
+    active_benchmarks: Sequence[PublicBenchmarkProgress] | None = None,
     bench_reason: str | None = None,
     memory_reason: str | None = None,
     source_free_reason: str | None = None,
+    run_health: ValidatorRunHealth | None = None,
+    run_health_window_hours: int = _RUN_HEALTH_WINDOW_HOURS,
 ) -> list[str]:
     """Human-readable labels explaining a non-healthy fleet badge.
 
@@ -1805,10 +1869,22 @@ def _health_reasons(
             reasons.append("docker degraded")
         elif metrics.docker_status == "unavailable":
             reasons.append("docker unavailable")
-    if active_benchmark is not None and active_benchmark.stalled:
-        reasons.append("benchmark stalled")
+    stalled_slots = (
+        [benchmark.slot_id for benchmark in active_benchmarks if benchmark.stalled]
+        if active_benchmarks is not None
+        else (
+            [active_benchmark.slot_id]
+            if active_benchmark is not None and active_benchmark.stalled
+            else []
+        )
+    )
+    if stalled_slots:
+        reasons.append(f"benchmark stalled ({', '.join(stalled_slots)})")
     reasons.extend(_stack_component_issues(stack_health))
     reasons.extend(scorer_reasons)
+    reasons.extend(
+        _run_health_reason_labels(run_health, window_hours=run_health_window_hours)
+    )
     return reasons
 
 
@@ -5906,6 +5982,8 @@ def _validator_heartbeats_response(
     | None = None,
     sandbox_memory_limit_mib: int | None = None,
     require_source_free_screened_images: bool = False,
+    run_health: Mapping[str, ValidatorRunHealthRow] | None = None,
+    run_health_window_hours: int = _RUN_HEALTH_WINDOW_HOURS,
 ) -> PublicValidatorHeartbeatsResponse:
     """Reconcile platform leases and signed heartbeat claims without conflating them.
 
@@ -6162,6 +6240,15 @@ def _validator_heartbeats_response(
             if source_free_blocked
             else None
         )
+        validator_run_health = _public_validator_run_health(
+            run_health.get(row.validator_hotkey) if run_health is not None else None
+        )
+        has_stalled_benchmark = any(
+            benchmark.stalled for benchmark in active_benchmarks
+        )
+        has_run_health_warning = bool(
+            validator_run_health is not None and validator_run_health.reasons
+        )
         entries.append(
             PublicValidatorHeartbeat(
                 validator_hotkey=row.validator_hotkey,
@@ -6254,7 +6341,8 @@ def _validator_heartbeats_response(
                     else (
                         "warning"
                         if scorer_reasons
-                        or (active_benchmark is not None and active_benchmark.stalled)
+                        or has_stalled_benchmark
+                        or has_run_health_warning
                         or _stack_component_issues(stack_health)
                         else health
                     )
@@ -6266,6 +6354,7 @@ def _validator_heartbeats_response(
                     state=row.state,
                     metrics=metrics,
                     active_benchmark=active_benchmark,
+                    active_benchmarks=active_benchmarks,
                     stack_health=stack_health,
                     scorer_reasons=scorer_reasons,
                     bench_reason=_bench_serviceability_reason(
@@ -6275,6 +6364,8 @@ def _validator_heartbeats_response(
                     ),
                     memory_reason=memory_note if memory_admits_nothing else None,
                     source_free_reason=source_free_reason,
+                    run_health=validator_run_health,
+                    run_health_window_hours=run_health_window_hours,
                 ),
                 bench_serviceability=bench_serviceability,
                 source_free_screened_images=source_free_screened_images,
@@ -6286,6 +6377,7 @@ def _validator_heartbeats_response(
                 stack_health=stack_health,
                 updater_status=updater_status,
                 weights_fold=weights_fold,
+                run_health=validator_run_health,
             )
         )
     return PublicValidatorHeartbeatsResponse(
@@ -6307,6 +6399,7 @@ def _validator_heartbeats_response(
         ),
         require_source_free_screened_images=require_source_free_screened_images,
         sandbox_memory_limit_mib=sandbox_memory_limit_mib,
+        run_health_window_hours=run_health_window_hours,
         validators=entries,
     )
 
@@ -6324,26 +6417,42 @@ async def load_validator_fleet(
     now: datetime,
     lease_inference_activity: Mapping[LeaseSlotKey, LeaseInferenceActivity]
     | None = None,
+    run_health: Mapping[str, ValidatorRunHealthRow] | None = None,
 ) -> PublicValidatorHeartbeatsResponse:
     """Signed reports reconciled with the platform's current assignment truth.
 
-    ``lease_inference_activity`` lets a caller that already read the live
-    grants (the Backroom capacity view) share that read; otherwise it is loaded
-    here, so every fleet consumer judges ``stalled`` the same way.
+    ``lease_inference_activity`` and ``run_health`` let a caller that already
+    read those summaries share them without duplicate queries; otherwise they
+    are loaded here so every fleet consumer judges ``stalled`` and ``run_health``
+    the same way.
     """
-    if lease_inference_activity is None:
-        lease_inference_activity = await load_live_lease_inference_activity(
-            session, now=now
-        )
+    rows = await list_validator_heartbeats(session)
     assignments = await list_active_validator_assignments(session, now=now)
+    if lease_inference_activity is None:
+        lease_inference_activity = (
+            await load_live_lease_inference_activity(session, now=now)
+            if assignments
+            else {}
+        )
+    bench_version = await active_bench_version(session)
+    if run_health is None:
+        run_health = (
+            await load_validator_run_health(
+                session, bench_version=bench_version, now=now
+            )
+            if rows
+            else {}
+        )
     require_source_free = _require_source_free_screened_images(app_state)
     return _validator_heartbeats_response(
-        rows=await list_validator_heartbeats(session),
+        rows=rows,
         assignments=assignments,
         active_work=await list_active_validator_work(
             session,
             now=now,
             cutoff=now - _VALIDATOR_ONLINE_WINDOW,
+            heartbeat_rows=rows,
+            assignments=assignments,
             lease_inference_activity=lease_inference_activity,
         ),
         confirmation_work=await list_active_confirmation_work(session, now=now),
@@ -6351,7 +6460,7 @@ async def load_validator_fleet(
             session, now=now, live_slots=_leased_slots(assignments)
         ),
         now=now,
-        active_bench_version=await active_bench_version(session),
+        active_bench_version=bench_version,
         slot_settings=await resolve_slot_settings(app_state),
         round_reservation_active=await round_reservation_active(app_state, session),
         lease_inference_activity=lease_inference_activity,
@@ -6359,6 +6468,8 @@ async def load_validator_fleet(
             app_state, session
         ),
         require_source_free_screened_images=require_source_free,
+        run_health=run_health,
+        run_health_window_hours=_RUN_HEALTH_WINDOW_HOURS,
     )
 
 
@@ -8500,12 +8611,23 @@ async def operations(
     benchmark_rollout = await rollout_state(session, now=now, heartbeats=heartbeat_rows)
     active_version = cast(int, benchmark_rollout["active_version"])
     assignments = await list_active_validator_assignments(session, now=now)
+    lease_inference_activity = (
+        await load_live_lease_inference_activity(session, now=now)
+        if assignments
+        else {}
+    )
     active_work = await list_active_validator_work(
         session,
         now=now,
         cutoff=now - _VALIDATOR_ONLINE_WINDOW,
         heartbeat_rows=heartbeat_rows,
         assignments=assignments,
+        lease_inference_activity=lease_inference_activity,
+    )
+    run_health = (
+        await load_validator_run_health(session, bench_version=active_version, now=now)
+        if heartbeat_rows
+        else {}
     )
     confirmation_work = await list_active_confirmation_work(session, now=now)
     (
@@ -8664,6 +8786,7 @@ async def operations(
         round_reservation_active=await round_reservation_active(
             request.app.state, session
         ),
+        lease_inference_activity=lease_inference_activity,
         # The dashboard reads the fleet from this snapshot, not /validators, so
         # it needs the same cap for its memory-limited slots and fix path, plus
         # the live source-free enforcement flag so blocked validators never read
@@ -8674,6 +8797,8 @@ async def operations(
         require_source_free_screened_images=_require_source_free_screened_images(
             request.app.state
         ),
+        run_health=run_health,
+        run_health_window_hours=_RUN_HEALTH_WINDOW_HOURS,
     )
     rows_by_agent = {row.agent.agent_id: row for row in activity_rows}
     desired_version = cast(int, benchmark_rollout["desired_version"])

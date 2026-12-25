@@ -3270,7 +3270,51 @@ describe('validator fleet schema', () => {
       bench_serviceability: 'serving',
       orphaned_slots: [],
       updater_status: null,
+      run_health: null,
     })
+  })
+
+  it('parses validator run_health and window hours and falls back to null on malformed telemetry', () => {
+    const parsed = validatorFleetSchema.parse({
+      generated_at: '2026-07-28T12:00:00Z',
+      active_bench_version: 7,
+      run_health_window_hours: 48,
+      validators: [
+        {
+          validator_hotkey: '5Flagged',
+          configured_slots: 4,
+          online: true,
+          run_health: {
+            scored_runs: 15,
+            shared_agent_runs: 10,
+            median_run_seconds: 1200,
+            median_peer_run_ratio: 2.04,
+            dropped_leases: 8,
+            drop_rate: 0.3478,
+            seed_deadline_expiries: 2,
+            reasons: ['peer_scored_expiries', 'slow_runs', 'seed_deadline_expiries'],
+          },
+        },
+        {
+          validator_hotkey: '5Malformed',
+          configured_slots: 4,
+          online: true,
+          run_health: { drop_rate: 'not-a-number' },
+        },
+      ],
+    })
+    expect(parsed.run_health_window_hours).toBe(48)
+    expect(parsed.validators[0].run_health).toEqual({
+      scored_runs: 15,
+      shared_agent_runs: 10,
+      median_run_seconds: 1200,
+      median_peer_run_ratio: 2.04,
+      dropped_leases: 8,
+      drop_rate: 0.3478,
+      seed_deadline_expiries: 2,
+      reasons: ['peer_scored_expiries', 'slow_runs', 'seed_deadline_expiries'],
+    })
+    expect(parsed.validators[1].run_health).toBeNull()
   })
 
   it('reports the active bench version the fleet is scoring now', () => {
@@ -4730,6 +4774,7 @@ describe('validator fleet host specs parity', () => {
     const older = validatorFleetObservabilityMemberSchema.parse(base)
     expect(older.memory_admitted_slots).toBeNull()
     expect(older.memory_note).toBeNull()
+    expect(older.run_health).toBeNull()
   })
 })
 

@@ -814,3 +814,58 @@ describe("validator modal · legacy single-benchmark fallback (9097–9098)", ()
     expect(keys.filter((key) => key.startsWith("slot-"))).toEqual([]);
   });
 });
+
+describe("validator modal · Run health (48h) stat group", () => {
+  it("renders drop rate, scored runs, median duration + peer ratio, seed expiries, and active flags", () => {
+    const payload = patched(MANAGED, {
+      health: "warning",
+      health_reasons: ["benchmark stalled (slot-2)", "34.8% lease drops (8/23 in 48h)"],
+      run_health: {
+        scored_runs: 15,
+        shared_agent_runs: 10,
+        median_run_seconds: 1200,
+        median_peer_run_ratio: 2.04,
+        dropped_leases: 8,
+        drop_rate: 0.3478,
+        seed_deadline_expiries: 2,
+        reasons: ["peer_scored_expiries", "slow_runs", "seed_deadline_expiries"],
+      },
+    });
+    payload.validators.run_health_window_hours = 48;
+    open(MANAGED, payload);
+
+    // Existing five collapsible sections stay untouched.
+    expect(sectionTitles()).toEqual([
+      "Signed report",
+      "Capabilities",
+      "Stack identity",
+      "Component health",
+      "Host metrics",
+    ]);
+
+    const group = document.querySelector(
+      "#d-stats .vdetail .validator-run-health-group",
+    ) as HTMLElement | null;
+    expect(group).toBeTruthy();
+    expect(group?.querySelector(".stat-head")?.textContent).toBe("Run health (48h)");
+    expect(value(group!, "Drop rate")).toBe("34.8% (8/23 leases)");
+    expect(value(group!, "Scored runs")).toBe("15 (10 shared with peers)");
+    expect(value(group!, "Median run time")).toBe("20m · 2.04x peer median");
+    expect(value(group!, "/seed deadline expiries")).toBe("2");
+    expect(value(group!, "Run health flags")).toContain("High lease drop rate");
+    expect(value(group!, "Run health flags")).toContain("Slow runs vs peers");
+    expect(value(group!, "Run health flags")).toContain("/seed deadline stalls");
+    expect(value(group!, "Active health reasons")).toBe(
+      "benchmark stalled (slot-2) · 34.8% lease drops (8/23 in 48h)",
+    );
+  });
+
+  it("shows empty telemetry copy when run_health is null and health_reasons are empty", () => {
+    open(MANAGED, patched(MANAGED, { run_health: null, health_reasons: [] }));
+    const group = document.querySelector(
+      "#d-stats .vdetail .validator-run-health-group",
+    ) as HTMLElement | null;
+    expect(group).toBeTruthy();
+    expect(value(group!, "Lease telemetry")).toBe("No counted leases in the last 48h");
+  });
+});
