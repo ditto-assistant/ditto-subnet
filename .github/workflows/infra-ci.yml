@@ -190,6 +190,9 @@ jobs:
       - name: Check backup restore workflow
         run: python3 ../scripts/test-platform-pg-backup-workflow.py
 
+      - name: Prove a failed backup, drill or key reaches a person exactly once
+        run: python3 ../scripts/pg-restore/test_monitor.py
+
       - name: Prove recovery collation preserves canonical key order
         run: python3 ../scripts/test-platform-pg-restore-locale.py
 

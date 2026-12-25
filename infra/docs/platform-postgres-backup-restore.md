@@ -5,6 +5,74 @@ and WAL remain on its existing boot disk; the raw 50 GB data disk is untouched.
 Snapshots are crash-consistent (`guest_flush=false`): recovery replays WAL as
 after power loss. The online dump never stops/restarts PostgreSQL.
 
+## Backup policy at a glance
+
+This table describes what is configured. It is not a statement of SOC 2
+compliance. How long backups, snapshots and keys must live is decided by the
+policy agreed with the auditor; if that policy differs, change the configuration
+and this table together.
+
+| Topic | Current setting |
+| --- | --- |
+| Encrypted database backup | Nightly at 06:30 UTC, stored outside Google Cloud in a private Hippius bucket |
+| Database disk snapshot | Daily at 06:00 UTC in Google Cloud |
+| Backup retention | 30 newest complete daily backups, plus the first-day backup of each of the 12 newest months |
+| Snapshot retention | 14 days |
+| Encryption | The database dump and role export are encrypted with age on the database host before upload. The private key is not on that host. The manifest (sizes, digests, row counts, migration marker) is not encrypted. |
+| Backup check | Every 6 hours from GitHub Actions: the newest backup is complete, matches its manifest in size, and is at most 36 hours old |
+| Restore drill | Every Sunday at 08:17 UTC: a full restore into an isolated database |
+| Who is alerted | The owner, Peyton-Spencer, by an assigned GitHub issue, and the private operations Slack channel once its webhook is configured |
+| Backup key lifetime | One year, renewed every year. Current keys: created 2026-12-24, expire 2027-12-24 |
+| Second copy of the encrypted backup | Not in place. The mirror to another provider is still open in [#3716](https://github.com/ditto-assistant/ditto-subnet/pull/3716) |
+
+Evidence: runs of `platform-pg-restore-drill.yml` (check and drill), runs of
+`platform-pg-backup-monitor.yml`, closed alert issues, and the incident record at
+the end of this guide.
+
+## Alerts
+
+`platform-pg-backup-monitor.yml` runs every 2 hours and on every push to `main`.
+It runs on GitHub, not on the database host, and holds no backup credential. It
+alerts when:
+
+- the latest backup check did not pass. That check fails when there is no backup
+  from the last 36 hours, when the newest backup is missing or incomplete, and
+  when the check itself cannot run;
+- no backup check has passed for 20 hours;
+- the latest restore drill did not pass, or none has passed for 10 days;
+- a backup key expires within 45 days, again at 14 and 7 days, and weekly once it
+  has expired;
+- the monitor cannot read one of these sources.
+
+While anything is wrong there is one open issue, "Platform database backup check
+failed", assigned to the owner. A new kind of failure adds a comment; an ongoing
+failure is repeated every 7 days. The issue closes itself on recovery. It is
+public, so it never says what failed. The reason goes to Slack; a message Slack
+refuses is retried on every run until it is accepted. Without Slack,
+read `get_database_backup_status` in Backroom and the workflow runs.
+
+Slack uses the existing operations webhook. It needs one owner step, because CI
+has no read access to that secret:
+
+```sh
+gcloud secrets versions access latest --project=ditto-app-dev \
+  --secret=SLACK_OPS_WEBHOOK_URL |
+  gh secret set SLACK_OPS_WEBHOOK_URL --repo ditto-assistant/ditto-subnet --env prod
+```
+
+To run the check now: `gh workflow run platform-pg-restore-drill.yml -f task=check`.
+
+**Key expiry dates** are in `infra/scripts/pg-restore/key-expiry.json`. Hippius
+can list them, but only for the management token, which can also create and revoke
+every storage key. A small reviewed file with two dates avoids giving CI that
+power, and changing it needs admin review. A wrong date cannot hide a dead key for
+long: the check uses the real reader key every 6 hours, and a dead writer key
+fails the check once the last backup is 36 hours old.
+
+Not covered: if GitHub Actions is down, or GitHub stops both cron and push runs
+for this repository, no alert is sent until it recovers. The database disk
+snapshots have no alert here; Backroom shows the newest one.
+
 ## Activation gates and evidence
 
 Source/CI, merge/application release, protected Terraform apply, secret custody,
@@ -64,7 +132,7 @@ authorization does not authorize IAM changes, a merge, or production convergence
 5. In Hippius Console (in-app Browser when available), verify
    `ditto-platform-pg-backups` stays private.
    Create distinct single-bucket writer and reader sub-tokens, using the
-   owner-approved lifetime (initially 30 days). No all-bucket grant and no reuse
+   owner-approved lifetime (one year since 2026-12-24). No all-bucket grant and no reuse
    of avatars, traces or Coding credentials. The writer needs write/delete;
    the reader must not write/delete. Capture one-time pairs directly into these
    Secret Manager versions **in `ditto-subnet`** without printing,
@@ -122,8 +190,10 @@ authorization does not authorize IAM changes, a merge, or production convergence
    app environment and create an exclusive protected temporary rollback copy. It
    verifies unrelated environment lines stay identical and restores the original
    file on a failed update, retaining the copy for recovery on failure and
-   removing it after a verified successful update. Apply the normal reviewed app deployment (or an
-   authorized API-only reload) afterward to load the pair.
+   removing it after a verified successful update. Then run the normal reviewed app
+   deployment to load the pair. It recreates both API processes and fails if either
+   one does not have the settings on disk. Do not use `pm2 reload`: it keeps the
+   old environment.
    Platform receives only the reader pair, never the writer or
    private age identity. Verify served API/Backroom SHA and authenticated
    `get_database_backup_status`; `disabled` or `unavailable` is not freshness.
@@ -228,11 +298,53 @@ copies on success and failure. Preserve encrypted evidence for recovery.
 
 ## Rotation and rollback
 
-Rotate Hippius before expiry (alert at seven days remaining). Create a same-scope
-replacement, capture new Secret Manager versions, reconverge the protected files
-without restarting PostgreSQL, prove writer/reader/anonymous/cross-bucket limits,
-run a backup and real restore drill, then revoke the old token and disable its
-superseded secret versions. Keep the old pair enabled until qualification.
+### Yearly Hippius key rotation
+
+Start when the 45-day alert opens. Rotate the writer and the reader. Keep the old
+keys active until step 6 has passed. Do not use the API's `rotate` call: it
+revokes the old key before the new one is installed. Creating and revoking keys
+and touching the hosts each need the owner's authorization.
+
+1. **Record the old keys.** With the management token (`HIPPIUS_MANAGEMENT_TOKEN`
+   in `ditto-app-dev`), call
+   `GET https://api.hippius.com/api/objectstore/sub-tokens/?status=active`. Note
+   the `id`, `actions`, `buckets` and `expires_at` of the backup writer and
+   reader. The [API schema](https://api.hippius.com/openapi.json) is the
+   reference. Never print or paste the token.
+2. **Create the replacements.** `POST` to the same URL once per key, with the same
+   `actions` as the old key, `"scope_type": "single_bucket"`, the one backup
+   bucket in `bucket_names`, and `expires_at` one year ahead. The answer contains
+   `accessKeyId` and `secret` once only.
+3. **Add Secret Manager versions** in project `ditto-subnet`. Pass the values from
+   the API answer straight to `gcloud secrets versions add <secret>
+   --project=ditto-subnet --data-file=-` inside one process. Nothing may reach the
+   terminal, the shell history or an unprotected file. The writer pair goes to
+   `platform-pg-backup-hippius-access-key-id` and
+   `platform-pg-backup-hippius-secret-access-key`; the reader pair goes to
+   `platform-pg-backup-reader-access-key-id` and
+   `platform-pg-backup-reader-secret-access-key`.
+4. **Install on both hosts.** Database host (writer):
+   `gcp-platform-pg-backup.yml --limit ditto-pg-platform`. PostgreSQL is not
+   restarted. Platform host (reader): `gcp-platform-backup-reader.yml --limit
+   ditto-platform-prod`, then dispatch the normal Platform deploy so the API loads
+   the new pair.
+5. **Verify scope** with synthetic encrypted objects: the writer can write and
+   delete only in the backup bucket; the reader can read but not write or delete;
+   neither reaches another bucket; anonymous access is refused.
+6. **Verify use.** Start `ditto-postgres-backup.service` on the database host and
+   confirm it succeeds. Dispatch `platform-pg-restore-drill.yml` twice, with
+   `task=check` and `task=restore`. Confirm Backroom
+   `get_database_backup_status` reports `fresh`.
+7. **Record the new dates** in `infra/scripts/pg-restore/key-expiry.json` and in
+   the policy table above, through a reviewed pull request. The alert closes after
+   it merges.
+8. **Revoke the old keys**: `POST
+   https://api.hippius.com/api/objectstore/sub-tokens/<id>/revoke/` for the two
+   ids from step 1, and only those. Then disable their Secret Manager versions
+   with `gcloud secrets versions disable <version> --secret=<secret>
+   --project=ditto-subnet`. Run `task=check` once more.
+
+### Age key rotation and pausing
 
 For age rotation, generate offline, retain old identities for as long as any
 retained backup needs them, and add the new identity to the restore identity
@@ -255,6 +367,7 @@ terraform -chdir=infra/tests/compute-snapshot init -backend=false -input=false -
 terraform -chdir=infra/tests/compute-snapshot test
 python3 infra/ansible/tests/test_postgres_backup.py
 python3 infra/scripts/test-platform-pg-backup-workflow.py
+python3 infra/scripts/pg-restore/test_monitor.py
 (cd infra/ansible && uvx --from ansible-core==2.21.2 ansible-playbook --check -i localhost, tests/postgres-backup.yml)
 (cd apps/platform && make lint lint-copy typecheck test)
 (cd apps/backroom && scripts/platform-contract/generate.sh && pnpm check && pnpm test && pnpm build)
@@ -264,3 +377,47 @@ Render/check-mode assertions prove configured modes/enabling, not actual host
 files or timer execution. Mocked providers and fixtures do not prove the live
 Terraform plan, private bucket permissions, encrypted production upload,
 restore, or two-night unattended run.
+
+## Incident record: no encrypted backup from 2026-11-01 to 2026-12-24
+
+| | |
+| --- | --- |
+| Last good backup before the gap | 2026-11-01 |
+| Next good backup | 2026-12-24 |
+| Expired keys first noted | 2026-12-05, in [#3716](https://github.com/ditto-assistant/ditto-subnet/pull/3716) |
+| Fixed | 2026-12-24 |
+
+**What happened.** The nightly encrypted backup stopped succeeding after
+2026-11-01. The weekly restore drill failed every Sunday from 2026-11-08 to
+2026-12-20.
+
+**Cause.** The Hippius storage keys had a 30-day lifetime and expired on
+2026-11-08 without being renewed. Later the free-space guard on the database host
+also refused to start a backup. The available records do not explain the failures
+between 2026-11-01 and the key expiry on 2026-11-08.
+
+**Why it lasted.** The failures were written to the database host's journal, to
+Backroom and to the GitHub Actions history. No alert was sent to a person. An audit
+in #3716 noted the expired keys on 2026-12-05, but they were not renewed then.
+
+**Impact.** No new encrypted copy of the database was stored outside Google Cloud
+for about seven and a half weeks. Daily disk snapshots with 14-day retention
+continued throughout, so recovery to a recent day stayed possible from Google
+Cloud. Production service was not affected by the backup failures. No data loss
+is known.
+
+**Fix (2026-12-24).** New storage keys were created and installed, the database
+disk was enlarged ([#3959](https://github.com/ditto-assistant/ditto-subnet/pull/3959)),
+a backup succeeded, and a full
+[restore drill](https://github.com/ditto-assistant/ditto-subnet/actions/runs/51509760215)
+passed.
+
+**Prevention.**
+
+- The alerts described above reach the owner when a backup, a drill or a key needs
+  work, and when the check itself cannot run.
+- Keys now last one year, with notices 45, 14 and 7 days before expiry.
+- Platform deploys now load changed settings and fail if a running API process
+  does not have them, so a rotated reader key cannot be left unused.
+- Still open: a mirror of the encrypted backup at a second provider
+  ([#3716](https://github.com/ditto-assistant/ditto-subnet/pull/3716)).
