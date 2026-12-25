@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.575.2 (2026-12-25)
+
+### Bug Fixes
+
+- **platform**: Honor PoPI weight envelope in validator pin matching
+  ([#3969](https://github.com/ditto-assistant/ditto-subnet/pull/3969),
+  [`64f0217`](https://github.com/ditto-assistant/ditto-subnet/commit/64f021724c46e02bcd285322bf7e8b0445ba9182))
+
+
 ## v0.575.1 (2026-12-24)
 
 ### Bug Fixes
