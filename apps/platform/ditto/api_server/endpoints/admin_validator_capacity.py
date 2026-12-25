@@ -48,11 +48,7 @@ from ditto.db.queries.inference_observability import (
     load_live_lease_inference_activity,
 )
 from ditto.db.queries.queue_order import unleased_queue_backlog
-from ditto.db.queries.validator_run_health import (
-    RUN_HEALTH_WINDOW,
-    ValidatorRunHealthRow,
-    load_validator_run_health,
-)
+from ditto.db.queries.validator_run_health import ValidatorRunHealthRow
 
 router = APIRouter(tags=["admin"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
@@ -201,7 +197,7 @@ def _entry(
     activity: Mapping[LeaseSlotKey, LeaseInferenceActivity] | None = None,
     sandbox_memory_limit_mib: int | None = None,
     require_source_free: bool = False,
-    run_health: ValidatorRunHealthRow | None = None,
+    run_health: ValidatorRunHealth | ValidatorRunHealthRow | None = None,
 ) -> ValidatorCapacityEntry:
     # ``assigned_benchmarks`` is every live lease with its synchronized progress
     # merged in, so a lease the validator has not reported yet still appears
@@ -265,7 +261,15 @@ def _entry(
         memory_note=admission.note() if admission is not None else None,
         unusable_slots=sum(slot.state == "unusable" for slot in slots),
         slots=slots,
-        run_health=_run_health(run_health),
+        run_health=(
+            validator.run_health
+            if run_health is None
+            else (
+                run_health
+                if isinstance(run_health, ValidatorRunHealth)
+                else _run_health(run_health)
+            )
+        ),
     )
 
 
@@ -305,9 +309,6 @@ async def get_validator_capacity(
         await latest_inference_concurrency_settings_revision(session)
     )
     sandbox_memory_limit_mib = settings.benchmark_runtime.sandbox_memory_limit_mib
-    run_health = await load_validator_run_health(
-        session, bench_version=fleet.active_bench_version, now=now
-    )
     entries = sorted(
         (
             _entry(
@@ -316,7 +317,7 @@ async def get_validator_capacity(
                 activity=activity,
                 sandbox_memory_limit_mib=sandbox_memory_limit_mib,
                 require_source_free=fleet.require_source_free_screened_images,
-                run_health=run_health.get(validator.validator_hotkey),
+                run_health=validator.run_health,
             )
             for validator in fleet.validators
             if validator.online
@@ -402,7 +403,7 @@ async def get_validator_capacity(
             else None
         ),
         relay=relay,
-        run_health_window_hours=int(RUN_HEALTH_WINDOW.total_seconds() // 3600),
+        run_health_window_hours=fleet.run_health_window_hours,
         run_health_flagged_validator_count=sum(
             entry.run_health is not None and bool(entry.run_health.reasons)
             for entry in entries

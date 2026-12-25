@@ -85,6 +85,7 @@ function fleet(): ValidatorFleet {
         disk_percent: 85,
         bench_serviceability: 'serving',
         orphaned_slots: [],
+        run_health: null,
         updater_status: {
           enabled: true,
           channel: 'compat-2',
@@ -113,6 +114,7 @@ function fleet(): ValidatorFleet {
         disk_percent: 5,
         bench_serviceability: 'serving',
         orphaned_slots: [],
+        run_health: null,
         updater_status: null,
       },
     ],
@@ -373,5 +375,41 @@ describe('ValidatorSlotControlPanel', () => {
       />,
     )
     expect(screen.getByText(/1 orphaned/)).toBeTruthy()
+  })
+
+  it('shows 48h run health metrics and warning badges alongside issuance controls', () => {
+    const flagged = {
+      ...fleet().validators[0],
+      run_health: {
+        scored_runs: 15,
+        shared_agent_runs: 10,
+        median_run_seconds: 1200,
+        median_peer_run_ratio: 2.04,
+        dropped_leases: 8,
+        drop_rate: 0.3478,
+        seed_deadline_expiries: 2,
+        reasons: [
+          'peer_scored_expiries' as const,
+          'slow_runs' as const,
+          'seed_deadline_expiries' as const,
+        ],
+      },
+    }
+    render(
+      <ValidatorSlotControlPanel
+        initialState={control()}
+        initialFleet={{
+          ...fleet(),
+          run_health_window_hours: 48,
+          validators: [flagged, fleet().validators[1]],
+        }}
+        readOnly={false}
+      />,
+    )
+    expect(screen.getByText('Run health (48h)')).toBeTruthy()
+    expect(screen.getByText('34.8% drops (8/23)')).toBeTruthy()
+    expect(screen.getByText('2.04x peer · 2 /seed stalls')).toBeTruthy()
+    expect(screen.getByText('high drops · slow runs · /seed stalls')).toBeTruthy()
+    expect(screen.getAllByRole('button', { name: 'Pause' })).toHaveLength(2)
   })
 })

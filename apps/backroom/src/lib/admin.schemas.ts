@@ -5780,6 +5780,21 @@ export const validatorUpdaterStatusSchema = z
   .optional()
   .catch(null)
 
+// Run time and dropped leases against peers on the same agents (#2921).
+// Telemetry only; reasons mirror Platform's ValidatorRunHealthReason.
+export const validatorRunHealthSchema = z.object({
+  scored_runs: z.number().int().nonnegative(),
+  shared_agent_runs: z.number().int().nonnegative(),
+  median_run_seconds: z.number().nonnegative().nullable(),
+  median_peer_run_ratio: z.number().nonnegative().nullable(),
+  dropped_leases: z.number().int().nonnegative(),
+  drop_rate: z.number().min(0).max(1).nullable(),
+  seed_deadline_expiries: z.number().int().nonnegative(),
+  reasons: z.array(z.enum(['slow_runs', 'peer_scored_expiries', 'seed_deadline_expiries'])),
+} satisfies PlatformResponseShape<GeneratedValidatorRunHealth>)
+
+export type ValidatorRunHealth = z.infer<typeof validatorRunHealthSchema>
+
 export const validatorFleetMemberSchema = z
   .object({
     validator_hotkey: z.string(),
@@ -5811,6 +5826,10 @@ export const validatorFleetMemberSchema = z
     // is NOT free capacity.
     orphaned_slots: z.array(publicOrphanedSlotSchema).catch([]),
     updater_status: validatorUpdaterStatusSchema,
+    // Aggregate 48h drop rate, peer run ratio, and /seed stall counts.
+    // `catch(null)` so a malformed advisory field never blanks the kill-switch
+    // console and an older Platform that omits it resolves cleanly to null.
+    run_health: validatorRunHealthSchema.nullable().optional().catch(null),
   })
   .transform((member) => ({
     validator_hotkey: member.validator_hotkey,
@@ -5825,6 +5844,7 @@ export const validatorFleetMemberSchema = z
     bench_serviceability: member.bench_serviceability,
     orphaned_slots: member.orphaned_slots,
     updater_status: member.updater_status ?? null,
+    run_health: member.run_health ?? null,
   }))
 
 export const validatorFleetSchema = z.object({
@@ -5833,6 +5853,9 @@ export const validatorFleetSchema = z.object({
   // issued against. Nullish for a platform that predates the field; the console
   // omits the era label rather than guessing one.
   active_bench_version: z.number().int().positive().nullish().default(null),
+  // Window covered by each validator's `run_health` summary; optional for
+  // backward compatibility with older Platform builds.
+  run_health_window_hours: z.number().int().positive().optional(),
   validators: z.array(validatorFleetMemberSchema).catch([]),
 })
 
@@ -5921,6 +5944,7 @@ export const validatorFleetObservabilityMemberSchema = z
       )
       .catch([]),
     updater_status: validatorUpdaterStatusSchema,
+    run_health: validatorRunHealthSchema.nullable().optional().catch(null),
     stack: z
       .object({
         mode: z.string().catch('unknown'),
@@ -6009,6 +6033,7 @@ export const validatorFleetObservabilityMemberSchema = z
       stack: member.stack,
       scorer,
       updater_status: member.updater_status ?? null,
+      run_health: member.run_health ?? null,
     }
   })
 
@@ -6020,6 +6045,7 @@ export const validatorFleetObservabilitySchema = z.object({
   reported_count: z.number().int().nonnegative().nullish().default(null),
   online_count: z.number().int().nonnegative().nullish().default(null),
   require_source_free_screened_images: z.boolean().catch(false),
+  run_health_window_hours: z.number().int().positive().optional(),
   validators: z.array(validatorFleetObservabilityMemberSchema).catch([]),
 })
 
@@ -11213,19 +11239,6 @@ const validatorCapacitySlotSchema = z.object({
     .nullable()
     .default(null),
 } satisfies PlatformResponseShape<GeneratedValidatorCapacitySlot>)
-
-// Run time and dropped leases against peers on the same agents (#2921).
-// Telemetry only; reasons mirror Platform's ValidatorRunHealthReason.
-const validatorRunHealthSchema = z.object({
-  scored_runs: z.number().int().nonnegative(),
-  shared_agent_runs: z.number().int().nonnegative(),
-  median_run_seconds: z.number().nonnegative().nullable(),
-  median_peer_run_ratio: z.number().nonnegative().nullable(),
-  dropped_leases: z.number().int().nonnegative(),
-  drop_rate: z.number().min(0).max(1).nullable(),
-  seed_deadline_expiries: z.number().int().nonnegative(),
-  reasons: z.array(z.enum(['slow_runs', 'peer_scored_expiries', 'seed_deadline_expiries'])),
-} satisfies PlatformResponseShape<GeneratedValidatorRunHealth>)
 
 export const validatorCapacityEntrySchema = z.object({
   validator_hotkey: z.string(),

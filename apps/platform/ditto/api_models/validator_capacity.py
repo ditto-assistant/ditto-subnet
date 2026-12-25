@@ -16,7 +16,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from ditto.api_models.benchmark_capacity import BenchmarkAdmission
 from ditto.api_models.benchmark_progress import BenchmarkProgressStage
 from ditto.api_models.inference_failure_taxonomy import InferenceRequestKind
-from ditto.api_models.public import BenchServiceability
+from ditto.api_models.public import (
+    BenchServiceability,
+    ValidatorRunHealth,
+)
+from ditto.api_models.public import (
+    ValidatorRunHealthReason as ValidatorRunHealthReason,
+)
 from ditto.api_models.ticket_status import TicketPurpose
 
 
@@ -147,108 +153,6 @@ class ValidatorCapacitySlot(BaseModel):
         ),
     ]
     reason: SlotUnusableReason | None = None
-
-
-ValidatorRunHealthReason = Literal[
-    "slow_runs",
-    "peer_scored_expiries",
-    "seed_deadline_expiries",
-]
-"""Why a validator's own lease record says it is not healthy (#2921).
-
-``slow_runs``: its median canonical run is at least 1.75x the median of the
-other validators that scored the same agents, over at least five shared runs.
-``peer_scored_expiries``: at least three of its canonical leases, and at least
-a fifth of its counted leases, expired on agents another validator scored.
-``seed_deadline_expiries``: at least two of those stopped in
-``starting_harness`` at the scorer's ``/seed`` deadline.
-"""
-
-
-class ValidatorRunHealth(BaseModel):
-    """One validator's run time and dropped leases against its peers (#2921).
-
-    Telemetry only: no reason here changes dispatch, slots or scoring. A host
-    can heartbeat healthy and serving while running every benchmark twice as
-    slowly as its peers; this is the platform's own record of its leases.
-    """
-
-    model_config = ConfigDict(extra="ignore", frozen=True)
-
-    scored_runs: Annotated[
-        int,
-        Field(
-            ge=0,
-            description=(
-                "Canonical-quorum runs this validator scored on the active "
-                "benchmark inside the window."
-            ),
-        ),
-    ]
-    shared_agent_runs: Annotated[
-        int,
-        Field(
-            ge=0,
-            description=(
-                "Of those, runs on an agent at least one other validator also "
-                "scored: the sample `median_peer_run_ratio` is taken over."
-            ),
-        ),
-    ]
-    median_run_seconds: Annotated[
-        float | None,
-        Field(
-            description=(
-                "Median seconds from ticket issue to score write. Null without "
-                "a scored run."
-            )
-        ),
-    ]
-    median_peer_run_ratio: Annotated[
-        float | None,
-        Field(
-            description=(
-                "Median over shared runs of this validator's run divided by the "
-                "other validators' median run on the same agent. Null below five "
-                "shared runs, so one slow submission never reads as a slow host."
-            )
-        ),
-    ]
-    dropped_leases: Annotated[
-        int,
-        Field(
-            ge=0,
-            description=(
-                "Canonical leases left expired inside the window on an agent "
-                "another validator scored, excluding causes the host does not "
-                "own (a provider outage park, a saturated relay lane, the "
-                "agent's own OOM or allowance). A ticket keeps only its latest "
-                "lease, so this understates, never inflates."
-            ),
-        ),
-    ]
-    drop_rate: Annotated[
-        float | None,
-        Field(
-            description=(
-                "`dropped_leases / (scored_runs + dropped_leases)`; null when "
-                "both are zero."
-            )
-        ),
-    ]
-    seed_deadline_expiries: Annotated[
-        int,
-        Field(
-            ge=0,
-            description=(
-                "Of `dropped_leases`, those the scorer stopped at its `/seed` "
-                "deadline in `starting_harness` (`seed_deadline_exceeded`). "
-                "Validators older than that code report the same stall as "
-                "`scoring_error`, counted only in `dropped_leases`."
-            ),
-        ),
-    ]
-    reasons: list[ValidatorRunHealthReason]
 
 
 class ValidatorCapacityEntry(BaseModel):

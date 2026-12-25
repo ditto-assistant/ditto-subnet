@@ -478,9 +478,29 @@ describe('compactValidatorFleet', () => {
     }
     const payload = validatorFleetObservabilitySchema.parse({
       generated_at: '2026-09-21T16:20:00Z',
-      validators: [{ validator_hotkey: '5' + 'A'.repeat(47), active_benchmarks: Array(10).fill(run) }],
+      run_health_window_hours: 48,
+      validators: [
+        {
+          validator_hotkey: '5' + 'A'.repeat(47),
+          active_benchmarks: Array(10).fill(run),
+          run_health: {
+            scored_runs: 15,
+            shared_agent_runs: 10,
+            median_run_seconds: 1200,
+            median_peer_run_ratio: 2.04,
+            dropped_leases: 8,
+            drop_rate: 0.3478,
+            seed_deadline_expiries: 2,
+            reasons: ['peer_scored_expiries'],
+          },
+        },
+      ],
     })
-    const member = compactValidatorFleet(payload).validators[0]
+    const compact = compactValidatorFleet(payload)
+    expect(compact.run_health_window_hours).toBe(48)
+    const member = compact.validators[0]
+    expect(member.run_health?.drop_rate).toBe(0.3478)
+    expect(member.run_health?.reasons).toEqual(['peer_scored_expiries'])
     expect(member.active_benchmark_count).toBe(10)
     expect(member.active_benchmarks).toHaveLength(8)
     expect(member.active_benchmarks[0]).toEqual({

@@ -867,6 +867,25 @@ class TestRunHealth:
             assert rows[peer]["run_health"]["reasons"] == []
             assert rows[peer]["run_health"]["dropped_leases"] == 0
 
+        # The same 48h run_health is exposed publicly on /validators and /operations
+        # and promotes health to warning with human-readable reasons.
+        for path, extract in (
+            ("/api/v1/public/validators", lambda data: data),
+            ("/api/v1/public/operations", lambda data: data["validators"]),
+        ):
+            pub = await client.get(path)
+            assert pub.status_code == 200, pub.text
+            fleet = extract(pub.json())
+            assert fleet["run_health_window_hours"] == 48
+            pub_rows = {row["validator_hotkey"]: row for row in fleet["validators"]}
+            assert pub_rows[slow]["run_health"] == health
+            assert pub_rows[slow]["health"] == "warning"
+            assert any("lease drops" in r for r in pub_rows[slow]["health_reasons"])
+            assert any("slow runs" in r for r in pub_rows[slow]["health_reasons"])
+            assert any("/seed deadline" in r for r in pub_rows[slow]["health_reasons"])
+            for peer in peers:
+                assert pub_rows[peer]["run_health"]["reasons"] == []
+
     async def test_one_slow_run_is_not_a_slow_host(
         self,
         app: FastAPI,

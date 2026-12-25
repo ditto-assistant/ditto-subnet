@@ -59,6 +59,7 @@ interface FleetView {
   counts: Record<FleetLedgerKey, number> | null;
   slotPolicy: SlotPolicy | null;
   staleWindowSeconds: number | null;
+  runHealthWindowHours: number;
   generatedAt: string | null;
 }
 
@@ -182,6 +183,7 @@ export function OperationsPage(
         counts: null,
         slotPolicy: null,
         staleWindowSeconds: null,
+        runHealthWindowHours: 48,
         generatedAt: null,
       };
     }
@@ -205,6 +207,7 @@ export function OperationsPage(
       // turns "this slot is idle" into "this slot is capped".
       slotPolicy: singular === "validator" ? (report?.slot_policy ?? null) : null,
       staleWindowSeconds: (report?.stale_window_seconds as number | undefined) ?? null,
+      runHealthWindowHours: report?.run_health_window_hours ?? 48,
       generatedAt: report?.generated_at ?? null,
     };
   });
@@ -488,6 +491,7 @@ export function OperationsPage(
                             slotPolicy={fleet().slotPolicy}
                             benchVersion={benchVersion()}
                             highlightId={highlightId()}
+                            runHealthWindowHours={fleet().runHealthWindowHours}
                             chainVectors={fleet().singular === "validator" ? chainVectors() : null}
                           />
                         )}
@@ -541,6 +545,7 @@ export function OperationsPage(
                             names={nameData().names}
                             benchVersion={benchVersion()}
                             highlightId={highlightId()}
+                            runHealthWindowHours={fleet().runHealthWindowHours}
                           />
                         )}
                       </For>
