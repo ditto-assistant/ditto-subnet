@@ -241,23 +241,26 @@ Useful commands:
 
 ### Stale scorer image
 
-`docker compose up` reuses an image whenever one already exists. When the
-reviewed `dittobench-api` pin in `docker-compose.yml` moves, a plain `up`
-therefore recreates the scorer container with the **new** pin's environment on
-top of the **old** binary. The scorer then reports a source revision it was
+`docker compose up` reuses an image whenever one already exists. On a
+source-built stack, when the checked-out monorepo revision of in-tree
+`services/dittobench-api` (or `research/dittobench-datagen`) moves, a plain `up`
+therefore recreates the scorer container with the **new** revision's environment
+on top of the **old** binary. The scorer then reports a source revision it was
 never built from, the validator's identity check passes, and the validator
 silently serves an outdated benchmark set — it stops advertising the active
 benchmark version, so submissions needing k=3 quorum hang instead of failing.
 
 Two things prevent that now.
 
-1. `scripts/validator-compose.sh` records the revision it last built. When a
-   command that can start containers runs against a **different** pin, it forces
+1. `scripts/validator-compose.sh` records the in-tree component revision it last
+   built (`git log -1 --format=%H -- services/dittobench-api
+   research/dittobench-datagen`). When a command that can start containers runs
+   against a **different** component revision, it forces
    `docker compose build --pull dittobench-api` and replaces that container
    before running your command. If the source-built stack is live, the wrapper
    first asks the validator to drain and waits for every active benchmark and
    weight update to finish; it resumes only after the rebuilt scorer is serving.
-   An unchanged pin does nothing, so
+   An unchanged component revision does nothing, so
    restarts stay fast and work without network access. A failed rebuild stops
    the command instead of starting the previous image.
 2. The validator refuses to call a scorer verified unless its identity is
@@ -265,8 +268,8 @@ Two things prevent that now.
    time and reports where the value came from (`source_revision_origin`), plus
    whether the binary and the environment disagreed
    (`source_revision_mismatch`). With
-   `VALIDATOR_SCORER_REQUIRE_BINARY_PROVENANCE=1` — committed next to the pin,
-   because only a pin whose scorer stamps itself can satisfy it — a revision
+   `VALIDATOR_SCORER_REQUIRE_BINARY_PROVENANCE=1` — set in `docker-compose.yml`
+   alongside the build-time stamping args — a revision
    that is merely asserted by the environment is treated as an unrebuilt image.
    That is exactly the evidence that lied during the incident.
 
@@ -276,10 +279,12 @@ A validator in that state logs `scorer_image_stale`, reports
 no benchmark versions. It keeps heartbeating and never crash-loops, so the fault is
 visible on the dashboard rather than hidden behind a green validator.
 
-On a managed stack the next stack update replaces the scorer from the signed
-descriptor, so no manual rebuild is needed. On a source-built install, rebuild
-the scorer from the pin during a supervised window with no live lease. The
-Compose wrapper detects the moved pin and rebuilds before it runs your command:
+On a managed stack the next stack update replaces the scorer with the released
+GHCR digest from the signed descriptor, so no manual rebuild is needed. On a
+source-built install, rebuild in-tree `services/dittobench-api` from the
+checked-out monorepo revision during a supervised window with no live lease. The
+Compose wrapper detects the moved component revision and rebuilds before it runs
+your command:
 
 ```sh
 git pull --ff-only
@@ -342,12 +347,16 @@ to be visible.
   `capabilities.scorer_benchmarks.probe`: `connect_error` means nothing is
   listening, `timeout` means the scorer is wedged, and an `http_error` with
   `404` means the container is up but never mounted the route (check that the
-  `dittobench-api` image matches the pin rather than restarting the validator).
-  See [Scorer liveness](#scorer-liveness).
+  `dittobench-api` image matches the released GHCR digest or the checked-out
+  in-tree `services/dittobench-api` revision rather than restarting the
+  validator). See [Scorer liveness](#scorer-liveness).
 - **Logs show `scorer_image_stale` or `scorer_revision_mismatch`:** the running
-  scorer is not the pinned `dittobench-api` revision. See
+  scorer does not match the released GHCR digest (managed stack) or the
+  checked-out in-tree `services/dittobench-api` revision (source build). See
   [Stale scorer image](#stale-scorer-image). Restarting the validator does not
-  help — the scorer image itself must be rebuilt from the pin.
+  help — on a source-built stack the scorer image itself must be rebuilt from
+  the checked-out monorepo revision, and on a managed stack the updater must
+  deploy the released GHCR digest.
 - **The fleet view shows `pylon: unreachable`:** scoring can continue, but
   weight requests cannot. Current releases healthcheck the Pylon listener and
   the managed updater drains active work before recreating only that sidecar
