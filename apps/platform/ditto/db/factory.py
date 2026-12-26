@@ -12,11 +12,16 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from ditto.db.config import parse_postgres_config_from_env
+from ditto.db.config import (
+    build_asyncpg_ssl_connect_args,
+    parse_postgres_config_from_env,
+)
 from ditto.db.errors import DatabaseConnectionError
 from ditto.db.pool_saturation import observed_pool_class
 
 if TYPE_CHECKING:
+    from typing import Any
+
     from ditto.db.config import PostgresConfig
 
 
@@ -30,11 +35,16 @@ def create_db_engine(
     Caller owns disposal via ``await engine.dispose()``.
 
     Raises:
-        DatabaseConnectionError: When DSN construction fails or a required
-            ``POSTGRES_*`` env var is missing.
+        DatabaseConnectionError: When DSN construction fails, TLS configuration
+            is invalid, or a required ``POSTGRES_*`` env var is missing.
     """
     if config is None:
         config = parse_postgres_config_from_env()
+    connect_args: dict[str, Any] = {
+        "command_timeout": config.command_timeout,
+        "server_settings": {"jit": "off"},
+        **build_asyncpg_ssl_connect_args(config),
+    }
     try:
         return create_async_engine(
             config.async_dsn,
@@ -55,10 +65,7 @@ def create_db_engine(
             # analytics. Complex eligibility plans can spend tens of seconds
             # compiling JIT code for less than a second of executor work.
             # Scope this to app connections; leave the server default intact.
-            connect_args={
-                "command_timeout": config.command_timeout,
-                "server_settings": {"jit": "off"},
-            },
+            connect_args=connect_args,
         )
     except (SQLAlchemyError, OSError) as e:
         target = (
