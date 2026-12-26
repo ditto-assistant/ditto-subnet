@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.578.1 (2026-12-26)
+
+### Bug Fixes
+
+- **platform**: Retry a payment block our providers have not reached yet
+  ([#3986](https://github.com/ditto-assistant/ditto-subnet/pull/3986),
+  [`ae1189b`](https://github.com/ditto-assistant/ditto-subnet/commit/ae1189b298ef076334b2054c570dae2beb068cc0))
+
+### Documentation
+
+- **miner**: Align copy rules with the released-source ruling
+  ([#3988](https://github.com/ditto-assistant/ditto-subnet/pull/3988),
+  [`1477ab4`](https://github.com/ditto-assistant/ditto-subnet/commit/1477ab4850bccb4e592cac90fd4d3fbc2dc0517f))
+
+
 ## v0.578.0 (2026-12-25)
 
 ### Features
