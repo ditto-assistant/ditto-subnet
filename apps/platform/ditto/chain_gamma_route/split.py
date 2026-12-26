@@ -14,6 +14,7 @@ into SN117 gamma and leaves miners and validators untouched.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
 EMISSION_WEIGHT_ONE = (1 << 64) - 1
@@ -135,31 +136,86 @@ class EmissionSplit:
 
 
 def route_split(
-    current: EmissionSplit, *, target: int, share_bps: int
+    current: EmissionSplit,
+    *,
+    target: int,
+    share_bps: int,
+    max_total_gamma_bps: int | None = None,
 ) -> EmissionSplit:
     """Restate ``current`` with the gamma share to ``target`` set to ``share_bps``.
 
     The difference comes out of (or goes back into) the owner slot, so the
     burn, recycle, validator and miner slots and every other gamma share stay
     byte-identical. Raises :class:`SplitError` when the owner slot cannot
-    cover the increase or the result breaks a chain rule.
+    cover the increase, the aggregate gamma cap is exceeded, or the result
+    breaks a chain rule.
     """
-    if not 0 <= share_bps <= MAX_GAMMA_SHARE_BPS:
+    return route_splits(
+        current,
+        {target: share_bps},
+        max_total_gamma_bps=max_total_gamma_bps,
+    )
+
+
+def route_splits(
+    current: EmissionSplit,
+    targets: Mapping[int, int],
+    *,
+    max_total_gamma_bps: int | None = None,
+    min_owner_bps: int = 0,
+) -> EmissionSplit:
+    """Restate ``current`` setting multiple gamma targets atomically from owner.
+
+    Supports coordinating SN117 (EveryFrame), SN94 (Cathedral), SN75 (Hippius),
+    or any future whitelisted subnet in a single ``sudo_set_subnet_emission_weights_v2``
+    split while enforcing per-target caps (<= 10%), an optional combined gamma
+    cap (``max_total_gamma_bps``), and an optional owner-slot floor
+    (``min_owner_bps``).
+    """
+    if max_total_gamma_bps is not None and not 0 <= max_total_gamma_bps <= BPS_ONE:
         raise SplitError(
-            f"gamma share {share_bps} bps outside 0..{MAX_GAMMA_SHARE_BPS}"
+            f"max_total_gamma_bps {max_total_gamma_bps} outside 0..{BPS_ONE}"
         )
-    old_parts = current.gamma_parts(target)
-    new_parts = bps_to_parts(share_bps)
-    owner = current.owner + old_parts - new_parts
+    if not 0 <= min_owner_bps <= BPS_ONE:
+        raise SplitError(f"min_owner_bps {min_owner_bps} outside 0..{BPS_ONE}")
+
+    updated: dict[int, int] = dict(current.gamma)
+    owner = current.owner
+    for target, share_bps in sorted(targets.items()):
+        if target < 1:
+            raise SplitError(f"gamma target netuid {target} must be positive")
+        if not 0 <= share_bps <= MAX_GAMMA_SHARE_BPS:
+            raise SplitError(
+                f"gamma share {share_bps} bps for SN{target} outside "
+                f"0..{MAX_GAMMA_SHARE_BPS}"
+            )
+        old_parts = updated.get(target, 0)
+        new_parts = bps_to_parts(share_bps)
+        owner = owner + old_parts - new_parts
+        if new_parts:
+            updated[target] = new_parts
+        else:
+            updated.pop(target, None)
+
     if owner < 0:
         raise SplitError(
-            "owner slot cannot fund this gamma share "
-            f"(owner {parts_to_bps(current.owner + old_parts)} bps available)"
+            "owner slot cannot fund requested gamma shares "
+            f"(owner {parts_to_bps(current.owner)} bps available)"
         )
-    others = tuple(
-        (netuid, parts) for netuid, parts in current.gamma if netuid != target
-    )
-    gamma = tuple(sorted(others + (((target, new_parts),) if new_parts else ())))
+    if min_owner_bps > 0 and owner < bps_to_parts(min_owner_bps):
+        raise SplitError(
+            f"owner slot would drop to {parts_to_bps(owner)} bps, "
+            f"below floor {min_owner_bps} bps"
+        )
+    if max_total_gamma_bps is not None:
+        total_gamma_parts = sum(updated.values())
+        if total_gamma_parts > bps_to_parts(max_total_gamma_bps):
+            raise SplitError(
+                f"combined gamma shares {parts_to_bps(total_gamma_parts)} bps "
+                f"exceed aggregate cap {max_total_gamma_bps} bps"
+            )
+
+    gamma = tuple(sorted(updated.items()))
     routed = replace(current, owner=owner, gamma=gamma)
     routed.validate()
     return routed
