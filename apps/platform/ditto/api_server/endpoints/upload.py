@@ -52,6 +52,10 @@ from ditto.api_server.cla import (
     evaluate_cla_gate,
     record_shadow_upload,
 )
+from ditto.api_server.contributor_identity import (
+    ContributorProofRejected,
+    finalized_owner,
+)
 from ditto.api_server.dependencies import (
     get_chain_client,
     get_embedder,
@@ -106,6 +110,7 @@ from ditto.db.queries.payments import (
     get_readmission_payment_for_proof,
     get_same_owner_agent_by_sha,
     insert_evaluation_payment,
+    is_granted_credit,
 )
 from ditto.db.queries.readmission import (
     classify_upload_readmission,
@@ -229,6 +234,28 @@ def _ensure_credit_fresh(credit: EvaluationPayment) -> None:
         )
 
 
+async def _ensure_granted_credit_owner(
+    chain: ChainClient, *, hotkey: str, granted_to: str
+) -> None:
+    """Refuse a granted credit unless its owner owns ``hotkey`` on chain now.
+
+    A granted credit belongs to a coldkey, so any registered hotkey of that owner
+    can spend it. The owner is read from chain storage at the finalized head, not
+    from the metagraph cache or from anything the uploader sent.
+    """
+    try:
+        owner = (await finalized_owner(chain, hotkey)).coldkey
+    except ContributorProofRejected:
+        owner = None
+    except ChainError as e:
+        logger.warning(f"chain unreachable during credit owner check: {e}")
+        raise HTTPException(
+            status_code=503, detail="chain unavailable; retry shortly"
+        ) from e
+    if owner != granted_to:
+        raise PaymentReplayedError("payment credit belongs to a different owner")
+
+
 async def _readmission_lane_replay(
     session: AsyncSession, *, block_hash: str, extrinsic_index: int
 ) -> None:
@@ -299,7 +326,7 @@ async def _cla_check_message(
     )
     if credit and (
         credit.agent_id is not None
-        or credit.miner_hotkey != body.hotkey
+        or (credit.miner_hotkey != body.hotkey and not is_granted_credit(credit))
         or credit_expired(credit)
     ):
         return None
@@ -452,7 +479,7 @@ async def check(
             credit.miner_coldkey
             if credit is not None
             and credit.agent_id is None
-            and credit.miner_hotkey == body.hotkey
+            and (credit.miner_hotkey == body.hotkey or is_granted_credit(credit))
             and credit.miner_coldkey is not None
             else owner_coldkey
         )
@@ -514,6 +541,18 @@ async def check(
                     and (body.name is None or existing.name == body.name)
                 ):
                     raise PaymentReplayedError("payment proof already used")
+                recovery_payment_verified = True
+            elif is_granted_credit(payment_record):
+                _ensure_credit_fresh(payment_record)
+                granted_to = payment_record.miner_coldkey
+                # Do not hold a pooled connection across the chain read.
+                if session.in_transaction():
+                    rollback_result = session.rollback()
+                    if inspect.isawaitable(rollback_result):
+                        await rollback_result
+                await _ensure_granted_credit_owner(
+                    chain, hotkey=body.hotkey, granted_to=granted_to
+                )
                 recovery_payment_verified = True
             elif payment_record.miner_hotkey != body.hotkey:
                 raise PaymentReplayedError(
@@ -829,7 +868,8 @@ async def upload_agent(
             block_hash=payment_block_hash,
             extrinsic_index=payment_extrinsic_index,
         )
-    if payment_record and payment_record.miner_hotkey != hotkey:
+    granted_credit = bool(payment_record and is_granted_credit(payment_record))
+    if payment_record and not granted_credit and payment_record.miner_hotkey != hotkey:
         raise PaymentReplayedError("payment credit belongs to a different hotkey")
     if payment_record:
         try:
@@ -901,6 +941,10 @@ async def upload_agent(
     if using_credit:
         assert credit_owner_coldkey is not None
         owner_coldkey = credit_owner_coldkey
+        if granted_credit:
+            await _ensure_granted_credit_owner(
+                chain, hotkey=hotkey, granted_to=owner_coldkey
+            )
     else:
         try:
             verified = await verifier.verify_payment(
@@ -1144,6 +1188,7 @@ async def upload_agent(
                     payment=locked_credit,
                     agent_id=agent_id,
                     miner_hotkey=hotkey,
+                    chain_owner=owner_coldkey if granted_credit else None,
                 )
             else:
                 assert verified is not None

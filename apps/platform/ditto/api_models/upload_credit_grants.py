@@ -25,7 +25,10 @@ class UploadCreditGrantView(BaseModel):
 
     original_agent_id: UUID
     original_agent_name: str
+    #: The hotkey of the original upload.
     miner_hotkey: str
+    #: The owner of the credit. Any registered hotkey this coldkey owns on chain
+    #: can spend it.
     miner_coldkey: str
     original_amount_rao: int
     reason: str
