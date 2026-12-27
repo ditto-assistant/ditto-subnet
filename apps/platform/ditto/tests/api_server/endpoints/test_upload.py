@@ -637,6 +637,7 @@ class TestUploadCheck:
         credit_coldkey = "5" + "K" * 47
         credit = SimpleNamespace(
             agent_id=None,
+            credit_origin=None,
             miner_hotkey=kp.ss58_address,
             miner_coldkey=credit_coldkey,
         )
