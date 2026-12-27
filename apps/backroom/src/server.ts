@@ -134,7 +134,8 @@ const defaultHandler = {
  */
 function mcpResource(requestUrl: string) {
   const url = new URL(requestUrl)
-  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+  const loopback =
+    ['localhost', '[::1]'].includes(url.hostname) || /^127(\.\d{1,3}){3}$/.test(url.hostname)
   return `${loopback ? url.origin : `https://${url.host}`}/mcp`
 }
 

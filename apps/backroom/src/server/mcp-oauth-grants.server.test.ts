@@ -284,6 +284,7 @@ describe('connections created by provider 0.8.3', () => {
 
   function legacyHarness() {
     const h = harness()
+    h.env.BACKROOM_ADMIN_EMAILS = legacyState.staff.email
     for (const [key, value] of Object.entries(legacyState.kv)) h.kv.store.set(key, JSON.stringify(value))
     return h
   }
@@ -297,11 +298,19 @@ describe('connections created by provider 0.8.3', () => {
     expect((await tokenProps(h, accessToken)).grant.props.scopes).toEqual(scopes)
 
     const call = await worker.fetch(
-      new Request(`${origin}/mcp`, { headers: { Authorization: `Bearer ${accessToken}` } }),
+      new Request(`${origin}/mcp`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      }),
       h.env,
       h.ctx,
     )
-    expect(call.status).not.toBe(401)
+    expect(call.status).toBe(200)
 
     // Clients repeat their resource on refresh; older ones omit it.
     for (const resource of [`${origin}/mcp`, undefined]) {
@@ -317,7 +326,11 @@ describe('connections created by provider 0.8.3', () => {
   it('stay listed and revocable', async () => {
     const h = legacyHarness()
     const env = { ...h.env, OAUTH_PROVIDER: h.oauth }
-    const cookie = await sessionCookie({ expiresAt: Date.now() + 60 * 60_000 })
+    const cookie = await sessionCookie({
+      ...legacyState.staff,
+      issuedAt: legacyState.issuedAt,
+      expiresAt: Date.now() + 60 * 60_000,
+    })
     const listed = await listMcpGrants(new Request(`${origin}/oauth/grants`, { headers: { Cookie: cookie } }), env)
     const { grants } = (await listed.json()) as { grants: Array<{ id: string; clientId: string }> }
     expect(grants.map((grant) => grant.clientId).sort()).toEqual(
