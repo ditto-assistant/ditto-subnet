@@ -63,6 +63,15 @@ jobs:
             ditto/anticopy/public_items_*.bin.gz
             ditto/anticopy/public_items_*.json
           )
+          # The corpus identity also hashes the commit list, so it changes with
+          # every commit to main. Merging that makes every stored fingerprint
+          # stale, so keep the identity when no kit content changed.
+          digests=ditto/anticopy/kit_file_digests_v1.json
+          old_identity="$(git show "HEAD:./$digests" | jq -r .identity)"
+          if git diff --quiet -- 'ditto/anticopy/reference_*.bin' \
+            && [ "$old_identity" = "$(jq -r .identity "$digests")" ]; then
+            git checkout -- ditto/anticopy/reference_manifest_v2.json "$digests"
+          fi
           if git diff --quiet -- "${outputs[@]}"; then
             echo "Anti-copy reference already matches the in-tree starter kit."
             exit 0
@@ -78,6 +87,24 @@ jobs:
           else
             git push origin "HEAD:refs/heads/$BRANCH"
           fi
+          if git diff --quiet HEAD~1 HEAD -- ditto/anticopy/reference_manifest_v2.json; then
+            after="The corpus identity does not change, so stored fingerprints stay current. Nothing to run after the merge."
+          else
+            after="**This changes the corpus identity, so merging it makes every stored fingerprint stale.** Whoever merges it owns these steps:
+
+          1. Merge when no release is running, and wait until https://dittobench.ai/health shows a commit that contains it.
+          2. Run \`Backfill Platform anti-copy fingerprints\` with \`dry-run\` and check the counts.
+          3. Run it with \`apply\` (one to two hours, live agents first), watch API health, then run \`apply\` once more as the catch-up pass.
+
+          Near-duplicate checks keep working in the meantime. Some identity checks need the recomputed rows, so do not leave the backfill for later."
+          fi
+          {
+            echo "Refresh the provenance-aware anti-copy bundles from the in-tree starter kit."
+            echo
+            echo "$after"
+            echo
+            echo "This workflow starts Platform CI and the migration-order guard itself, because a pull request opened with the repository token does not trigger them."
+          } > "$RUNNER_TEMP/body.md"
           # Only an OPEN PR counts. `gh pr view <branch>` also finds the merged
           # #405, so from 2026-08 every refresh was pushed to the branch and no
           # PR ever opened: the bundles on main went stale (SN-465).
@@ -87,7 +114,9 @@ jobs:
               --base main \
               --head "$BRANCH" \
               --title "chore: refresh starter-kit anti-copy reference" \
-              --body "Refresh the provenance-aware anti-copy bundles from the in-tree starter kit.\n\nThe automation explicitly dispatches Platform CI and the migration-order guard because pull requests opened with the repository GITHUB_TOKEN do not emit pull_request workflow runs."
+              --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr edit "$open_pr" --body-file "$RUNNER_TEMP/body.md"
           fi
           # Events created with GITHUB_TOKEN intentionally do not start other
           # workflows. Dispatch both required guards against the exact branch

@@ -225,8 +225,8 @@ def _reference_corpus_provenance() -> tuple[str, str, str, str]:
     # the shingle bundles: two sketches are only comparable when the same kit
     # content was removed from both. Folding the file-exclusion set in makes an
     # exclusion refresh behave exactly like a shingle-bundle refresh — old rows
-    # become same-version/different-corpus, which the gate skips as transition
-    # metadata rather than holding (see ``docs/anti-copy-reference.md``). A
+    # become same-version/different-corpus, which every comparison first brings
+    # to this corpus (:func:`to_current_corpus`). A
     # sketch-format change would still need ``_FP_VERSION``; this is not one.
     corpus_id = hashlib.sha256(
         f"{manifest['commit_set_sha256']}\x00{_kit_digests()[2]}".encode()
@@ -943,6 +943,56 @@ def _line_shingles(raw: bytes) -> list[str]:
     return out
 
 
+_SKETCH_CHANNELS = {
+    _FP_VERSION: "lexical",
+    _LINE_VERSION: "line",
+    _PROMPT_VERSION: "prompt",
+}
+
+
+def to_current_corpus(sketch: dict | None) -> dict | None:
+    """Bring a stored sketch from an older reference corpus to the deployed one.
+
+    Every reference refresh changes the corpus identity, and recomputing the
+    stored rows takes over an hour. Comparing two corpora directly is
+    meaningless, but the reference only ever grows (it is the kit's whole
+    history), so the residue under the new corpus is the old residue minus the
+    hashes that have since become public. Dropping those from a bottom-``k``
+    sketch leaves the exact bottom of the new residue, only shorter: ``k`` is
+    lowered to match, so the estimators below stay valid.
+
+    ``card`` stays exact while the sketch holds the whole residue, and is
+    otherwise scaled by the share of the sample that survived. A sketch that was
+    almost all kit code can fall below the floor and stay incomparable until it
+    is recomputed. A current sketch is returned as is; an unknown format is too,
+    and stays incomparable.
+    """
+    if not sketch:
+        return sketch
+    lines = sketch.get("lines")
+    if isinstance(lines, dict):
+        current_lines = to_current_corpus(lines)
+        if current_lines is not lines:
+            sketch = {**sketch, "lines": current_lines}
+    channel = _SKETCH_CHANNELS.get(sketch.get("v", ""))
+    corpus = _reference_corpus_id()
+    if channel is None or sketch.get("corpus") in (None, corpus):
+        return sketch
+    stored = sketch.get("m") or []
+    kept = sorted(_without_reference(set(stored), channel))
+    k, card = int(sketch.get("k", _MINHASH_K)), int(sketch.get("card", 0))
+    if card > k and stored:
+        # Still a sample, so the size must stay above ``k``.
+        k = len(kept)
+        card = max(k + 1, round(card * k / len(stored)))
+    elif stored:
+        card = len(kept)
+    if len(kept) < _MIN_CONTENT_SHINGLES:
+        # Too little left to compare, the floor all three channels share.
+        kept = []
+    return {**sketch, "corpus": corpus, "k": k, "card": card, "m": kept}
+
+
 def line_similarity(a: dict | None, b: dict | None) -> tuple[float, float]:
     """``(jaccard, containment)`` of two fingerprints' ``lines`` sub-sketches.
 
@@ -969,11 +1019,14 @@ def content_similarity(a: dict | None, b: dict | None) -> tuple[float, float]:
     bottom-k sketches and are exact when both sets are small enough to be fully
     retained (``card <= k``).
 
+    Sketches of different reference corpora are first brought to the deployed one
+    (:func:`to_current_corpus`), so a refresh never hides a pair.
+
     Returns ``(0.0, 0.0)`` when either sketch is missing, empty, or carries a
-    different sketch-format version or reference corpus (either comparison is
-    meaningless), so the gate can threshold without special-casing ``None``. The
-    two channels (lexical / structural) are isolated by storage column, and each
-    compares only within its own version — hence the equality check on ``v`` rather
+    different sketch-format version (a meaningless comparison), so the gate can
+    threshold without special-casing ``None``. The two channels (lexical /
+    structural) are isolated by storage column, and each compares only within its
+    own version — hence the equality check on ``v`` rather
     than a hard-coded constant, so a channel can version its format independently.
     """
     if not a or not b:
@@ -981,9 +1034,10 @@ def content_similarity(a: dict | None, b: dict | None) -> tuple[float, float]:
     va = a.get("v")
     if va is None or va != b.get("v"):
         return (0.0, 0.0)
-    corpus_a, corpus_b = a.get("corpus"), b.get("corpus")
-    if corpus_a != corpus_b:
-        return (0.0, 0.0)
+    if a.get("corpus") != b.get("corpus"):
+        a, b = to_current_corpus(a), to_current_corpus(b)
+        if not a or not b or a.get("corpus") != b.get("corpus"):
+            return (0.0, 0.0)
     ma, mb = set(a.get("m", ())), set(b.get("m", ()))
     if not ma or not mb:
         return (0.0, 0.0)

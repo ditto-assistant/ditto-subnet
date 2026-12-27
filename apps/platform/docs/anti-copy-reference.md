@@ -52,8 +52,9 @@ here" and cannot fall through to the legacy archive-size fallback.
 
 The exclusion set's identity is folded into the corpus identity stored on every
 fingerprint, so refreshing it behaves exactly like refreshing the shingle
-bundles: older rows become same-version / different-corpus, which the gate skips
-as transition metadata rather than holding. This is deliberately **not** a
+bundles: older rows become same-version / different-corpus, which every
+comparison first converts to the deployed corpus (see "Comparing across a
+reference refresh"). This is deliberately **not** a
 `_FP_VERSION` bump — the sketch format is unchanged, only what is subtracted from
 it — and a version bump would instead route every score-close cross-version pair
 into an inconclusive operator hold for the length of the backfill.
@@ -138,15 +139,36 @@ baseline bundle is review-only and safe to refresh whenever the kit moves.
   measured structural value in operator evidence. Prompt overlap is advisory for
   the same convergence reason.
 - An algorithm-version mismatch is an explicit inconclusive review result. A
-  same-version corpus mismatch is skipped: it is expected while an official
-  starter-kit refresh is being backfilled and is not evidence of copying. Exact
-  bytes remain enforced before that check, and the gate continues checking other
-  same-corpus references instead of falling through to structural or archive-size
-  heuristics.
+  same-version corpus mismatch is compared after conversion to the deployed
+  corpus. The mismatch itself is not evidence of copying.
 - Size similarity is a legacy fallback only when both rows lack lexical and
   structural fingerprints. A valid negative, empty, or incompatible fingerprint
   is not overridden by similar size.
 - Existing holds and their original attribution are never changed by this policy.
+
+## Comparing across a reference refresh
+
+A refresh changes the corpus identity, and recomputing every stored row takes
+over an hour. The reference is the kit's whole public history, so it only grows:
+the residue under the new corpus is the old residue minus the hashes that have
+since become public. `to_current_corpus` drops those hashes from a stored
+bottom-`k` sketch. What remains is the exact bottom of the recomputed sketch, only
+shorter, so Jaccard and containment stay valid estimates. The gate converts every
+row on entry: suspects, history, the owner's own lineage and released kings. An
+alibi on an older corpus therefore excuses a match just as a suspect on an older
+corpus can trigger one.
+
+Until 2026-12-27 such a pair was skipped without a record. From 2026-11-11 to
+that day 23 finalized agents were compared with nothing and 302 with part of the
+pool, and at least 8 agents were held because the released source that explained
+their match was on the other corpus.
+
+Two things still need the backfill:
+
+- `normalized_source_hash` binds its corpus and cannot be converted. The copy rule
+  is covered by the line sketch; the other readers need the recomputed row.
+- A sketch that was almost entirely kit code can keep fewer than eight hashes and
+  is then not compared until it is recomputed.
 
 ## No-copy-opportunity withdrawal
 
@@ -296,8 +318,8 @@ of a code change. Rollout order for each reference refresh is:
 1. Land and deploy the durable ATH review migration/API so existing holds are
    snapshotted with legacy/original evidence (`d84b3a91f620`).
 2. Deploy the refreshed reference bundle with the backfill tool present but unused.
-   Newly uploaded artifacts carry the new corpus identity; a mixed-corpus pair does
-   not enter ATH review solely because the rollout is in progress.
+   Newly uploaded artifacts carry the new corpus identity; a mixed-corpus pair is
+   compared after conversion and is not held for the mismatch itself.
 3. Run the fingerprint backfill without `--apply` (a database count, no
    downloads), review the aggregate counts, then separately authorize the
    metadata-only apply and a catch-up pass. The tool recomputes in-flight agents,
@@ -305,9 +327,8 @@ of a code change. Rollout order for each reference refresh is:
    stopped run resumes, computes in a few lowest-priority processes, is idempotent
    on algorithm plus corpus identity (including the `lines` sub-sketch version, so
    a pre-`l1` fingerprint is stale), and updates only lexical, normalized-source,
-   and prompt fingerprint metadata. Do not leave this step out: until a row is
-   recomputed, a new upload is not compared with it on anything but exact bytes,
-   and no review records that the comparison was skipped.
+   and prompt fingerprint metadata. Do not leave this step out:
+   see the two limits under "Comparing across a reference refresh".
 4. Verify provenance-bearing current comparison output before enabling downstream
    bulk-eligibility presentation.
 
@@ -317,9 +338,13 @@ release, rejection, or ban operation for this transition.
 
 ## Keeping the public reference current
 
-`.github/workflows/refresh-anti-copy-reference.yml` checks the official
-starter-kit `main` branch every day and on demand. When its deterministic bundles
-change, it updates the single `automation/starter-kit-reference` branch and opens
-or refreshes a reviewable platform PR. It does not merge or deploy automatically.
-This keeps ordinary starter-kit evolution visible before stale public scaffolding
-can dominate a miner-to-miner comparison again.
+`.github/workflows/platform-refresh-anti-copy.yml` regenerates the bundles from the
+in-tree starter kit every day, on every kit change, and on demand. When the kit
+content changed, it updates the single `automation/starter-kit-reference` branch
+and opens or refreshes a reviewable platform PR, whose body lists what merging it
+requires. The manifest also records the commit list, which changes with every
+commit to `main`; when only that moved, the workflow leaves the corpus identity
+alone, because changing it makes every stored fingerprint stale for nothing. It
+does not merge or deploy automatically. This keeps ordinary starter-kit evolution
+visible before stale public scaffolding can dominate a miner-to-miner comparison
+again.

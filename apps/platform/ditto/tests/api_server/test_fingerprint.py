@@ -24,6 +24,7 @@ from ditto.api_server.fingerprint import (
     compute_normalized_source_hash,
     compute_prompt_fingerprint,
     content_similarity,
+    to_current_corpus,
 )
 
 # A substantial prompt (>= _PROMPT_MIN_WORDS words) so it qualifies as prompt-like.
@@ -229,3 +230,64 @@ class TestComputeEmbeddingInput:
         assert compute_embedding_input(b"not a tarball") is None
         only_comment = _tar_gz({"x.rs": b"// only a comment\n"})
         assert compute_embedding_input(only_comment) is None
+
+
+class TestToCurrentCorpus:
+    """An older sketch, minus what became public, is the recomputed sketch."""
+
+    @staticmethod
+    def _use_reference(
+        monkeypatch: pytest.MonkeyPatch, corpus: str, public: set[str]
+    ) -> None:
+        values = array("Q", sorted(int(h, 16) for h in public))
+        monkeypatch.setattr(
+            fingerprint_module, "_reference_shingles", lambda _c: values
+        )
+        monkeypatch.setattr(fingerprint_module, "_reference_corpus_id", lambda: corpus)
+
+    @pytest.mark.parametrize("n_fns", [20, 400])
+    def test_matches_a_recompute_after_the_kit_grew(
+        self, monkeypatch: pytest.MonkeyPatch, n_fns: int
+    ) -> None:
+        shipped = _rust_file(n_fns, "authored")
+        kit_file = _rust_file(n_fns // 4, "kit")
+        tar = _tar_gz({"a.rs": shipped, "b.rs": kit_file})
+        self._use_reference(monkeypatch, "old", set())
+        before = compute_content_fingerprint(tar)
+        public = set(_file_shingles(kit_file)) | set(_line_shingles(kit_file))
+        self._use_reference(monkeypatch, "new", public)
+        after = compute_content_fingerprint(tar)
+        assert before is not None and after is not None
+        assert before["m"] != after["m"]
+
+        for converted, recomputed in (
+            (to_current_corpus(before), after),
+            (to_current_corpus(before["lines"]), after["lines"]),
+        ):
+            assert converted is not None and converted["corpus"] == "new"
+            assert converted["m"] == recomputed["m"][: len(converted["m"])]
+            assert abs(converted["card"] - recomputed["card"]) <= (
+                0 if before["card"] <= _MINHASH_K else recomputed["card"] * 0.1
+            )
+        assert content_similarity(before, after) == (1.0, 1.0)
+        # The nested line sketch travels with its parent.
+        assert (to_current_corpus(before) or {})["lines"]["corpus"] == "new"
+
+    def test_current_and_unknown_sketches_are_returned_unchanged(self) -> None:
+        corpus = fingerprint_module._reference_corpus_id()
+        current = {"v": _FP_VERSION, "corpus": corpus, "k": 256, "card": 1, "m": []}
+        unknown = {"v": "zz", "corpus": "old", "k": 256, "card": 1, "m": ["0" * 16]}
+        assert to_current_corpus(current) is current
+        assert to_current_corpus(unknown) is unknown
+        assert to_current_corpus(None) is None
+
+    def test_a_sketch_that_was_nearly_all_kit_is_not_compared(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        hashes = [f"{i:016x}" for i in range(20)]
+        old = {"v": _FP_VERSION, "corpus": "old", "k": 256, "card": 20, "m": hashes}
+        self._use_reference(monkeypatch, "new", set(hashes[:15]))
+        converted = to_current_corpus(old)
+        assert converted is not None
+        assert (converted["card"], converted["m"]) == (5, [])
+        assert content_similarity(old, old | {"corpus": "older"}) == (0.0, 0.0)

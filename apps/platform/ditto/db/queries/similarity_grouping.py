@@ -19,10 +19,9 @@ Two submissions share a budget when **all** the guards pass and **either**
 channel fires:
 
 guard: comparable evidence
-    Both sketches exist, are non-empty, carry the same sketch version and the
-    same reference-corpus id. The estimator enforces the last two itself (a
-    cross-format Jaccard is meaningless), so a cross-generation pair simply
-    scores zero and is never grouped.
+    Both sketches exist, are non-empty and carry the same sketch version. The
+    estimator enforces the version itself (a cross-format Jaccard is
+    meaningless), and brings sketches of two reference corpora to one first.
 
 guard: enough residual to judge
     Both cardinalities are at least :data:`MIN_COMPARABLE_SHINGLES`. Below that

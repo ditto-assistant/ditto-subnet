@@ -7,11 +7,10 @@ never mutated.
 
 Rollout contract: deploy the matching platform version first, review the counts,
 then ``--apply``, then ``--apply`` again as the catch-up pass. Until a row is
-recomputed the score gate SKIPS every pair whose corpus ids differ (see
-``_fingerprint_corpora_incompatible``): such a pair is neither held nor sent to
-review, and only the exact-byte check still covers it. Only an algorithm-version
-mismatch opens an inconclusive operator review. So rows are recomputed in the
-order the gates need them:
+recomputed, the copy gate converts its sketches to the deployed corpus when it
+compares them (``to_current_corpus``), so near-duplicate checks keep working. The
+normalized source hash cannot be converted and needs the recomputed row. So rows
+are recomputed in the order the gates need them:
 
 1. ``active``: agents in flight or held, agents scored on the newest bench
    version, and every king (their released source is an alibi for later miners);
@@ -67,6 +66,9 @@ logger = logging.getLogger(__name__)
 _DEFAULT_WORKERS = 2
 _HEARTBEAT_SECONDS = 15.0
 _TIERS = ("active", "history", "unread")
+# A few unreadable archives are reported and left for the next pass. More than
+# this points at the object store, and fails the run.
+_MAX_DOWNLOAD_FAILURES = 5
 _CACHE_BUDGET_BYTES = 8 * 1024 * 1024
 _CACHED_FILE_FUNCTIONS = (
     "_normalized_source",
@@ -300,7 +302,14 @@ async def _run(*, apply: bool, limit: int | None, workers: int) -> int:
                         task.cancel()
                     await asyncio.gather(heartbeat, *jobs, return_exceptions=True)
         print(progress.line("complete apply=True", stale_by_tier), flush=True)
-        return 1 if progress.download_failed else 0
+        if progress.download_failed:
+            # A GitHub annotation, so a green run still shows it.
+            print(
+                f"::warning::fingerprint backfill could not download "
+                f"{progress.download_failed} artifact(s); they stay stale",
+                flush=True,
+            )
+        return 1 if progress.download_failed > _MAX_DOWNLOAD_FAILURES else 0
     finally:
         await engine.dispose()
 
