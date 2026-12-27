@@ -298,11 +298,16 @@ of a code change. Rollout order for each reference refresh is:
 2. Deploy the refreshed reference bundle with the backfill tool present but unused.
    Newly uploaded artifacts carry the new corpus identity; a mixed-corpus pair does
    not enter ATH review solely because the rollout is in progress.
-3. Run the fingerprint backfill without `--apply`, review aggregate counts, then
-   separately authorize the metadata-only apply and a catch-up pass. The tool uses
-   bounded batches, is idempotent on algorithm plus corpus identity (including
-   the `lines` sub-sketch version, so a pre-`l1` fingerprint is stale), and updates
-   only lexical, normalized-source, and prompt fingerprint metadata.
+3. Run the fingerprint backfill without `--apply` (a database count, no
+   downloads), review the aggregate counts, then separately authorize the
+   metadata-only apply and a catch-up pass. The tool recomputes in-flight agents,
+   the newest bench and released kings first, saves each row on its own so a
+   stopped run resumes, computes in a few lowest-priority processes, is idempotent
+   on algorithm plus corpus identity (including the `lines` sub-sketch version, so
+   a pre-`l1` fingerprint is stale), and updates only lexical, normalized-source,
+   and prompt fingerprint metadata. Do not leave this step out: until a row is
+   recomputed, a new upload is not compared with it on anything but exact bytes,
+   and no review records that the comparison was skipped.
 4. Verify provenance-bearing current comparison output before enabling downstream
    bulk-eligibility presentation.
 
