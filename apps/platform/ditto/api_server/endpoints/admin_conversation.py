@@ -431,10 +431,27 @@ async def claim_assessment(
             )
 
 
+async def _assessment_running(session: AsyncSession, now: datetime) -> bool:
+    active = await session.scalar(
+        select(ConversationAssessment.assessment_id)
+        .where(
+            ConversationAssessment.report.is_(None),
+            ConversationAssessment.expires_at > now,
+        )
+        .limit(1)
+    )
+    return active is not None
+
+
 async def _claim_assessment(
     request: Request, session: AsyncSession, worker_hotkey: str | None = None
 ) -> ConversationClaim | None:
     if not await _enabled(request, session):
+        return None
+    # Building the board is the expensive part, and nothing can be admitted while
+    # an assessment runs, so look first. This read takes no lock and only saves
+    # work: the same check under the lock below is what admits one at a time.
+    if await _assessment_running(session, datetime.now(UTC)):
         return None
     # Same finalized, owner-deduplicated ordering seen by users, not a new SQL
     # approximation of fifth place. Imported lazily to avoid router cycles.
@@ -462,15 +479,7 @@ async def _claim_assessment(
     # Recheck the kill switch under the same lock used by settings writes.
     if not await _enabled(request, session):
         return None
-    active = await session.scalar(
-        select(ConversationAssessment.assessment_id)
-        .where(
-            ConversationAssessment.report.is_(None),
-            ConversationAssessment.expires_at > now,
-        )
-        .limit(1)
-    )
-    if active is not None:
+    if await _assessment_running(session, now):
         return None
     if await _reserved(session, now) + RUN_RESERVATION_MICROUSD > DAILY_BUDGET_MICROUSD:
         return None

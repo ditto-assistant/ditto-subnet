@@ -268,6 +268,60 @@ async def test_concurrent_claims_only_admit_top_five_once(
     assert sum(i["proposed_quality_micros"] is None for i in listing["items"]) == 1
 
 
+async def test_a_poll_after_a_claim_does_not_build_the_board_again(
+    app, client, session_maker, monkeypatch
+):
+    """A poll that lands once the winning claim has finished, not beside it."""
+    await install(app, session_maker, monkeypatch)
+    from ditto.api_server.endpoints.public import build_public_leaderboard
+
+    claimed = (await client.post(BASE + "/claim", headers=HEADERS)).json()
+    assert claimed is not None
+    late = await client.post(BASE + "/claim", headers=HEADERS)
+    assert late.status_code == 200 and late.json() is None
+    assert build_public_leaderboard.await_count == 1
+
+    # Once the result is in, the next poll builds the board and gets work.
+    settled = await client.post(
+        BASE + f"/{claimed['assessment_id']}/result",
+        headers=HEADERS,
+        json={"lease_token": claimed["lease_token"], "report": report_for(claimed)},
+    )
+    assert settled.status_code == 200, settled.text
+    assert (await client.post(BASE + "/claim", headers=HEADERS)).json() is not None
+    assert build_public_leaderboard.await_count == 2
+
+
+async def test_the_locked_check_still_admits_one_run_across_processes(
+    app, client, session_maker, monkeypatch
+):
+    """Two processes both look before either claims, so only the lock decides."""
+    await install(app, session_maker, monkeypatch)
+    from ditto.api_server.endpoints import admin_conversation as lane
+
+    both_looked = asyncio.Barrier(2)
+    looks = 0
+    real = lane._assessment_running
+
+    async def look(session, now):
+        nonlocal looks
+        looks += 1
+        early = looks <= 2
+        running = await real(session, now)
+        if early:
+            await asyncio.wait_for(both_looked.wait(), timeout=5)
+        return running
+
+    monkeypatch.setattr(lane, "_assessment_running", look)
+    # A gate per call stands in for a gate per process.
+    monkeypatch.setattr(lane, "_admission_gate", lambda _request: lane._AdmissionGate())
+    responses = await asyncio.gather(
+        *[client.post(BASE + "/claim", headers=HEADERS) for _ in range(2)]
+    )
+    assert all(r.status_code == 200 for r in responses), [r.text for r in responses]
+    assert len([r for r in responses if r.json()]) == 1
+
+
 async def test_overlapping_idle_polls_build_one_board_and_expose_diagnostics(
     app, client, session_maker, monkeypatch
 ):
