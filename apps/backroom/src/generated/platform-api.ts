@@ -39579,6 +39579,8 @@ export interface components {
             ditto_user_id?: string | null;
             /** Error */
             error?: string | null;
+            /** Github Proof Attempt Id */
+            github_proof_attempt_id?: string | null;
             /** Granted Scopes */
             granted_scopes?: string[];
             link?: components["schemas"]["MinerDittoLinkView"] | null;

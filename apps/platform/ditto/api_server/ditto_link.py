@@ -19,7 +19,7 @@ import hashlib
 import json
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final
 from urllib.parse import urlencode
 
@@ -32,6 +32,7 @@ ATTEMPT_TTL_SECONDS: Final = 10 * 60
 JWKS_CACHE_SECONDS: Final = 10 * 60
 DEFAULT_SCOPES: Final = "openid email"
 SPEND_SCOPE: Final = "credits:spend"
+GITHUB_SCOPE: Final = "connection:github:read"
 CLOCK_SKEW_SECONDS: Final = 60
 
 
@@ -92,6 +93,8 @@ class DittoIdentity:
     email: str | None
     email_verified: bool
     granted_scopes: tuple[str, ...] = ()
+    github_user_id: int | None = None
+    github_login: str | None = None
 
     @property
     def credits_spend_enabled(self) -> bool:
@@ -277,13 +280,17 @@ class DittoLinkClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    def resolve_requested_scopes(self, *, enable_payments: bool) -> tuple[str, ...]:
+    def resolve_requested_scopes(
+        self, *, enable_payments: bool, connect_github: bool = True
+    ) -> tuple[str, ...]:
         # Never let configured base scopes bypass the payment-opt-in gate:
         # credits:spend is requested only when allow_spend_scope AND enable_payments.
         base = [s for s in parse_scopes(self.config.scopes) if s != SPEND_SCOPE] or [
             "openid",
             "email",
         ]
+        if not connect_github:
+            base = [s for s in base if s != GITHUB_SCOPE]
         if enable_payments:
             if not self.config.allow_spend_scope:
                 raise DittoLinkRejected(
@@ -422,12 +429,65 @@ class DittoLinkClient:
                 client_id=self.config.client_id,
                 nonce=nonce,
             )
-        return DittoIdentity(
+        identity = DittoIdentity(
             user_id=verified.user_id,
             email=verified.email,
             email_verified=verified.email_verified,
             granted_scopes=granted_scopes,
         )
+        # Coldkey links never request GitHub, and a provider that does not know
+        # the scope leaves it out: both still link the Ditto account.
+        if GITHUB_SCOPE not in granted_scopes:
+            return identity
+        access_token = body.get("access_token")
+        if not isinstance(access_token, str) or not access_token:
+            raise DittoLinkRejected("Ditto did not grant connection access")
+        try:
+            checked = await self._client.get(
+                f"{self.config.issuer.rstrip('/')}/oauth/connections",
+                headers={"authorization": f"Bearer {access_token}"},
+            )
+            checked.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise DittoLinkRejected(
+                "Ditto couldn't check your GitHub connection. Try again."
+            ) from exc
+        try:
+            result = checked.json()
+        except ValueError as exc:
+            raise DittoLinkRejected(
+                "Ditto couldn't check your GitHub connection. Try again."
+            ) from exc
+        try:
+            if not isinstance(result, dict):
+                raise ValueError("connection response is not an object")
+            if result.get("sub") != identity.user_id or result.get("ready") is not True:
+                raise ValueError("connection account mismatch or missing connection")
+            requirements = result.get("requirements")
+            if not isinstance(requirements, list) or not all(
+                isinstance(requirement, dict) for requirement in requirements
+            ):
+                raise ValueError("connection requirements are malformed")
+            github = next(r for r in requirements if r.get("app") == "github")
+            provider_id = github["identity"]["id"]
+            login = github["identity"]["login"]
+            if (
+                github["status"] != "connected"
+                or not isinstance(provider_id, str)
+                or not provider_id.isascii()
+                or not provider_id.isdecimal()
+                or not isinstance(login, str)
+                or not login
+            ):
+                raise ValueError("invalid GitHub connection identity")
+            github_id = int(provider_id)
+            if not 0 < github_id <= 9223372036854775807:
+                raise ValueError("invalid GitHub account id")
+        except (ValueError, KeyError, TypeError, StopIteration) as exc:
+            raise DittoLinkRejected(
+                "Connect GitHub in your Ditto account before continuing"
+            ) from exc
+        return replace(identity, github_user_id=github_id, github_login=login)
 
 
 def _token_error(response: httpx.Response) -> str:

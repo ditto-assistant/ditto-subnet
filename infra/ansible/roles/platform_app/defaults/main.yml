@@ -330,6 +330,8 @@ platform_ditto_link_client_id: ""
 platform_ditto_link_redirect_url: ""
 platform_ditto_link_return_url: "https://dittobench.ai/#/reviews"
 platform_ditto_link_allow_spend_scope: false
+# Add connection:github:read only after Ditto serves /oauth/connections.
+platform_ditto_link_scopes: "openid email"
 platform_ditto_callback_challenge_token: ""
 # Secret Manager id holding the DittoBench app's OIDC client secret; empty = not read.
 secret_ditto_link_client_secret: ""

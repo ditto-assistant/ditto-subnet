@@ -173,6 +173,7 @@ class MinerDittoLinkAttemptResponse(BaseModel):
     granted_scopes: list[str] = Field(default_factory=list)
     credits_spend_enabled: bool = False
     link: MinerDittoLinkView | None = None
+    github_proof_attempt_id: UUID | None = None
     coldkey_link: ColdkeyDittoLinkView | None = None
 
 

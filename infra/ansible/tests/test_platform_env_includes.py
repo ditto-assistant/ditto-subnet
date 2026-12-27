@@ -86,6 +86,9 @@ class PlatformEnvironmentIncludesTest(unittest.TestCase):
                         },
                         platform_ditto_link_redirect_url="https://dittobench.ai/api/v1/miner-auth/ditto/callback",
                         platform_ditto_link_return_url="https://dittobench.ai/#/reviews",
+                        platform_ditto_link_scopes=(
+                            "openid email connection:github:read"
+                        ),
                         platform_ditto_link_allow_spend_scope=False,
                         platform_ditto_callback_challenge_token="tok-123",
                     )
@@ -100,6 +103,8 @@ class PlatformEnvironmentIncludesTest(unittest.TestCase):
                                 "-euc",
                                 '. "$1"; test "$DITTO_LINK_ENABLED" = "$2"; '
                                 'test "$DITTO_LINK_CLIENT_ID" = dittobench-0f6392; '
+                                'test "$DITTO_LINK_SCOPES" = '
+                                '"openid email connection:github:read"; '
                                 'test "$DITTO_LINK_ALLOW_SPEND_SCOPE" = false; '
                                 'test "$DITTO_CALLBACK_CHALLENGE_TOKEN" = tok-123',
                                 "platform-env-test",

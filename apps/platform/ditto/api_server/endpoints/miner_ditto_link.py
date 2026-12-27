@@ -66,7 +66,12 @@ from ditto.api_server.endpoints.miner_auth import (
 )
 from ditto.api_server.no_store import no_store
 from ditto.chain.errors import ChainError, ExtrinsicNotFoundError
-from ditto.db.models import ColdkeyDittoLink, MinerDittoLink, MinerDittoLinkAttempt
+from ditto.db.models import (
+    ColdkeyDittoLink,
+    MinerDittoLink,
+    MinerDittoLinkAttempt,
+    MinerGithubLinkAttempt,
+)
 from ditto.db.queries.attestation import get_bound_coldkey_for_hotkey
 from ditto.db.queries.miner_ditto_links import (
     create_attempt,
@@ -225,10 +230,23 @@ async def _resolve_hotkey_coldkey(
         return None
 
 
+async def _github_proof_id(
+    session: AsyncSession, attempt: MinerDittoLinkAttempt
+) -> UUID | None:
+    """The paired GitHub proof attempt, once the account holder approved it."""
+    if attempt.status not in ("authenticated", "linked"):
+        return None
+    github = await session.get(MinerGithubLinkAttempt, attempt.attempt_id)
+    if github is None or github.status not in ("accepted", "linked"):
+        return None
+    return github.attempt_id
+
+
 def _attempt_view(
     attempt: MinerDittoLinkAttempt,
     link: MinerDittoLink | None = None,
     coldkey_link: ColdkeyDittoLink | None = None,
+    github_proof_id: UUID | None = None,
 ) -> MinerDittoLinkAttemptResponse:
     authenticated = attempt.status in ("authenticated", "linked")
     return MinerDittoLinkAttemptResponse(
@@ -249,6 +267,7 @@ def _attempt_view(
         ),
         link=_link_view(link) if link else None,
         coldkey_link=_coldkey_link_view(coldkey_link) if coldkey_link else None,
+        github_proof_attempt_id=github_proof_id,
     )
 
 
@@ -374,7 +393,8 @@ async def link_attempt(
             if attempt.status == "linked"
             else None
         )
-    return _attempt_view(attempt, link=link)
+        github_proof_id = await _github_proof_id(session, attempt)
+    return _attempt_view(attempt, link=link, github_proof_id=github_proof_id)
 
 
 @router.post(
@@ -399,7 +419,11 @@ async def confirm_link(
         attempt = await expire_stale_attempt(session, attempt=attempt, now=now)
         if attempt.status == "linked":
             link = await get_active_link(session, hotkey=row.miner_hotkey)
-            return _attempt_view(attempt, link=link)
+            return _attempt_view(
+                attempt,
+                link=link,
+                github_proof_id=await _github_proof_id(session, attempt),
+            )
         if attempt.status != "authenticated" or not attempt.ditto_user_id:
             raise HTTPException(
                 status_code=409,
@@ -429,7 +453,11 @@ async def confirm_link(
         attempt.error = None
         attempt.completed_at = now
         await session.flush()
-        view = _attempt_view(attempt, link=link)
+        view = _attempt_view(
+            attempt,
+            link=link,
+            github_proof_id=await _github_proof_id(session, attempt),
+        )
     return view
 
 
@@ -510,7 +538,10 @@ async def start_coldkey_link(
         now=now,
     )
     try:
-        scopes = client.resolve_requested_scopes(enable_payments=body.enable_payments)
+        # A GitHub proof is signed by a hotkey, so a coldkey link never asks for it.
+        scopes = client.resolve_requested_scopes(
+            enable_payments=body.enable_payments, connect_github=False
+        )
     except DittoLinkRejected as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     scope_str = format_scopes(scopes)
@@ -832,6 +863,28 @@ async def oidc_callback(
         fresh.ditto_email = identity.email if identity.email_verified else None
         fresh.granted_scopes = format_scopes(identity.granted_scopes)
         fresh.credits_spend_enabled = identity.credits_spend_enabled
+        # Matching server-generated ids record the Ditto provenance without
+        # changing a single historical signed GitHub proof or its wire format.
+        # A proof belongs to a hotkey; coldkey attempts have none.
+        if (
+            fresh.miner_hotkey is not None
+            and identity.github_user_id is not None
+            and identity.github_login is not None
+        ):
+            session.add(
+                MinerGithubLinkAttempt(
+                    attempt_id=fresh.attempt_id,
+                    netuid=request.app.state.config.chain.netuid,
+                    hotkey=fresh.miner_hotkey,
+                    session_id=fresh.session_id,
+                    launch_hash=hash_state(secrets.token_urlsafe(32)),
+                    status="identity_verified",
+                    github_user_id=identity.github_user_id,
+                    github_login=identity.github_login,
+                    created_at=now,
+                    expires_at=fresh.expires_at,
+                )
+            )
         fresh.completed_at = None
         accept_token = secrets.token_urlsafe(32)
         fresh.accept_token_hash = _sha256(accept_token)
@@ -861,6 +914,7 @@ async def _load_acceptable_attempt(
 def _accept_page(
     *,
     attempt: MinerDittoLinkAttempt,
+    github: MinerGithubLinkAttempt | None,
     coldkey: str | None,
     token: str,
     accept_base: str,
@@ -895,6 +949,17 @@ def _accept_page(
             "spend Ditto credits from your account under the daily cap you "
             "approved on Ditto.</p>"
         )
+    github_notice = ""
+    if github is not None:
+        login = html.escape(github.github_login or "unknown")
+        github_notice = (
+            f'<p class="warn">This also approves your GitHub account '
+            f"<strong>@{login}</strong> (account ID {github.github_user_id}) for "
+            "this hotkey. It records a public contributor identity link: this "
+            "hotkey will be able to claim GitHub bounty credit as "
+            f"<strong>@{login}</strong>. It does not grant access to "
+            "repositories.</p>"
+        )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <title>{title}</title>
@@ -910,6 +975,7 @@ cursor:pointer}}.ok{{background:#111;color:#fff}}.no{{background:#fff}}</style><
 <p>You just signed in to Ditto as <strong>{who}</strong>. A DittoBench miner asked to
 attach <strong>{subject_label}</strong> to that account:</p>
 {key_summary}
+{github_notice}
 {spend_notice}
 <p class="warn">Only continue if <strong>you</strong> started this from your own
 DittoBench console or <code>ditto link-ditto</code> for a key you control. If
@@ -956,6 +1022,7 @@ async def accept_link_page(
         )
         page = _accept_page(
             attempt=row,
+            github=await session.get(MinerGithubLinkAttempt, row.attempt_id),
             coldkey=coldkey,
             token=t,
             accept_base=_accept_url(client.config.redirect_url),
@@ -985,11 +1052,21 @@ async def accept_link_decide(
         if decision == "accept":
             row.status = "authenticated"
             row.user_accepted_at = now
+            github_attempt = await session.get(
+                MinerGithubLinkAttempt, row.attempt_id, with_for_update=True
+            )
+            if github_attempt is not None:
+                github_attempt.status = "accepted"
             outcome = with_result(
                 return_to, outcome="confirm", attempt=str(row.attempt_id)
             )
         else:
             _fail(row, now, "declined by the Ditto account holder")
+            github_attempt = await session.get(
+                MinerGithubLinkAttempt, row.attempt_id, with_for_update=True
+            )
+            if github_attempt is not None:
+                github_attempt.status = "failed"
             outcome = with_result(return_to, outcome="error", reason=row.error)
         await session.flush()
     return RedirectResponse(outcome, status_code=303)

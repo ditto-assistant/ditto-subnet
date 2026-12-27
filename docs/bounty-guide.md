@@ -46,6 +46,8 @@ Platform changes the terms, and it applies to new claims only.
    claim goes there. If the hotkey changes hands later, an award's payout
    waits until its owner is that coldkey again; refunds never wait.
 2. A verified GitHub link for that hotkey, from `uv run ditto link-github`.
+   Where GitHub reuse is enabled, `uv run ditto link-ditto` signs the same proof
+   from the GitHub account connected to your Ditto account.
    See [GitHub links](GITHUB-LINKS.md).
 3. A current contributor licence agreement signature, from
    `uv run ditto cla sign`. Bounty claims always need it, whatever the upload

@@ -528,10 +528,15 @@ def test_ditto_link_config_is_off_by_default_and_fails_closed(
         "DITTO_LINK_CLIENT_ID",
         "DITTO_LINK_CLIENT_SECRET",
         "DITTO_LINK_REDIRECT_URL",
+        "DITTO_LINK_SCOPES",
     ):
         monkeypatch.delenv(name, raising=False)
     config = parse_api_server_config_from_env("c")
     assert config.ditto_link.enabled is False
+    # GitHub reuse needs Ditto's prerequisite API, so it is opted into.
+    assert config.ditto_link.scopes == "openid email"
+    monkeypatch.setenv("DITTO_LINK_SCOPES", "  ")
+    assert parse_api_server_config_from_env("c").ditto_link.scopes == "openid email"
     check_config(config)
 
     monkeypatch.setenv("DITTO_LINK_ENABLED", "true")

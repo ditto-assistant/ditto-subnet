@@ -1,7 +1,9 @@
 """``ditto link-ditto``: attach your Ditto account to a miner hotkey or coldkey.
 
 Signing in with Ditto happens in a browser on dittobench.ai's OpenID flow:
-- Default (hotkey mode): uses the live miner session ``ditto login`` created.
+- Default (hotkey mode): uses the live miner session ``ditto login`` created. If
+  Platform verified a GitHub account through Ditto, it also signs that hotkey's
+  GitHub proof locally.
 - ``--coldkey`` mode: signs domain-tagged, nonce-protected sr25519 messages
   directly with your coldkey (no hotkey session required), aligned with
   Sign in with Bittensor and Pay with TAO.
@@ -15,6 +17,8 @@ Subcommands:
 - ``link-ditto unlink``   revoke the link (hotkey or ``--coldkey``)
 
 Exit codes: 0 linked / shown / revoked; 1 not signed in, refused, or timed out.
+A saved Ditto link returns 0 even if its optional GitHub proof is incomplete;
+the warning gives a retry command and existing signed proofs stay in place.
 """
 
 from __future__ import annotations
@@ -22,11 +26,13 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
+import shlex
 import sys
 import time
 import webbrowser
 from datetime import UTC, datetime
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from ditto.api_models.miner_ditto_link import (
     ColdkeyDittoLinkConfirmRequest,
@@ -41,6 +47,7 @@ from ditto.api_models.miner_ditto_link import (
     coldkey_ditto_link_unlink_message,
 )
 from ditto.miner_cli.api_client import ApiClient
+from ditto.miner_cli.commands.link_github import _github_user_id
 from ditto.miner_cli.errors import ApiResponseError, LoginRequiredError
 from ditto.miner_cli.network import resolve_network
 from ditto.miner_cli.preferences import load_miner_session
@@ -58,8 +65,10 @@ def _add_coldkey_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--wallet.name",
         dest="wallet_name",
-        default="default",
-        help="Bittensor wallet name for --coldkey mode (default: default).",
+        help=(
+            "Bittensor wallet name. --coldkey mode falls back to 'default'; "
+            "otherwise it signs the GitHub miner proof."
+        ),
     )
     parser.add_argument(
         "--wallet.path",
@@ -87,7 +96,8 @@ def add_subparser(
         description=(
             "Start a Sign in with Ditto round trip for your hotkey session or "
             "coldkey (--coldkey), open the consent page in a browser, and confirm "
-            "the verified pairing on Platform."
+            "the verified pairing on Platform. A hotkey link can also reuse your "
+            "Ditto GitHub connection and sign its miner proof locally."
         ),
         parents=parents or [],
     )
@@ -117,6 +127,18 @@ def add_subparser(
         ),
     )
     parser.add_argument("--json", action="store_true", help="Print the result as JSON.")
+    parser.add_argument(
+        "--wallet.hotkey",
+        "--hotkey",
+        dest="hotkey_name",
+        default=os.environ.get("HOTKEY_NAME"),
+        help="Bittensor hotkey name for the GitHub miner proof.",
+    )
+    parser.add_argument(
+        "--expect-github-id",
+        type=_github_user_id,
+        help="Expected numeric GitHub id; required with --yes for the signed proof.",
+    )
     parser.add_argument(
         "--yes",
         action="store_true",
@@ -154,7 +176,7 @@ def _load_coldkey_keypair(args: argparse.Namespace):
     import bittensor
 
     wallet = bittensor.Wallet(
-        name=getattr(args, "wallet_name", "default"),
+        name=getattr(args, "wallet_name", None) or "default",
         path=getattr(args, "wallet_path", "~/.bittensor/wallets"),
     )
     return wallet.coldkey
@@ -200,13 +222,17 @@ def _confirm_pairing(
     who: str,
     credits_spend_enabled: bool,
     skip: bool,
+    as_json: bool = False,
 ) -> bool:
     """Ask before writing the link. ``--yes`` skips the question; a non-TTY
     without ``--yes`` refuses, because silence must never mean consent."""
     spend_note = (
         " with credits:spend payment permission" if credits_spend_enabled else ""
     )
-    print(f"Ditto signed in as {who}{spend_note}.")
+    print(
+        f"Ditto signed in as {who}{spend_note}.",
+        file=sys.stderr if as_json else sys.stdout,
+    )
     if skip:
         return True
     if not sys.stdin.isatty():
@@ -217,14 +243,94 @@ def _confirm_pairing(
         )
         return False
     try:
-        answer = (
-            input(f"Link {subject_label} {address} to {who}{spend_note}? [y/N] ")
-            .strip()
-            .lower()
-        )
+        with contextlib.redirect_stdout(sys.stderr if as_json else sys.stdout):
+            answer = (
+                input(f"Link {subject_label} {address} to {who}{spend_note}? [y/N] ")
+                .strip()
+                .lower()
+            )
     except EOFError:
         return False
     return answer in ("y", "yes")
+
+
+def _proof_incomplete(args: argparse.Namespace) -> None:
+    retry = ["ditto", "--network", args.network, "link-ditto"]
+    for option, value in (
+        ("--wallet.name", args.wallet_name),
+        ("--wallet.hotkey", args.hotkey_name),
+        ("--expect-github-id", args.expect_github_id),
+    ):
+        if value is not None:
+            retry.extend((option, str(value)))
+    print(
+        "Your Ditto account is linked. The GitHub miner proof is incomplete; "
+        "existing signed proofs are retained. Retry the connection with: "
+        + shlex.join(retry),
+        file=sys.stderr,
+    )
+
+
+def _finish_github_proof(
+    client: ApiClient,
+    args: argparse.Namespace,
+    *,
+    token: str,
+    hotkey: str,
+    attempt_id: UUID,
+) -> None:
+    """A proof failure must not undo or misreport the saved Ditto link."""
+    from ditto.miner_cli.commands import link_github
+
+    try:
+        proof = client.get_github_link_attempt(token=token, attempt_id=attempt_id)
+        existing = client.get_github_link(token=token).link
+        if existing is not None and (
+            existing.github_user_id,
+            existing.github_login,
+        ) == (proof.github_user_id, proof.github_login):
+            print("Your matching signed GitHub proof is retained.", file=sys.stderr)
+            return
+        if proof.github_user_id is not None:
+            assigned = client.get_github_account_link(
+                token=token, github_user_id=proof.github_user_id
+            ).link
+            if assigned is not None and assigned.hotkey != hotkey:
+                print(
+                    "Ditto is linked for Router attribution. Your GitHub "
+                    f"bounty identity remains on {assigned.hotkey}; "
+                    "its existing proof is retained.",
+                    file=sys.stderr,
+                )
+                return
+        if proof.status in ("failed", "expired"):
+            _proof_incomplete(args)
+            return
+        with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+            result = link_github.run(
+                argparse.Namespace(
+                    network=args.network,
+                    github_command="link",
+                    ditto_attempt=attempt_id,
+                    coldkey_name=args.wallet_name or os.environ.get("WALLET_NAME"),
+                    hotkey_name=args.hotkey_name,
+                    key_kind="hotkey",
+                    no_browser=True,
+                    wait=600,
+                    yes=args.yes,
+                    expect_github_id=args.expect_github_id,
+                    json=False,
+                )
+            )
+    except (LoginRequiredError, ApiResponseError, ValueError) as exc:
+        print(f"GitHub miner proof could not be completed: {exc}", file=sys.stderr)
+        if isinstance(exc, LoginRequiredError):
+            print("Run `ditto login` again before retrying the proof.", file=sys.stderr)
+        _proof_incomplete(args)
+        return
+    if result != 0:
+        # The proof can expire between this command's read and the signer's read.
+        _proof_incomplete(args)
 
 
 def _run_coldkey(args: argparse.Namespace, *, command: str, as_json: bool) -> int:
@@ -410,8 +516,9 @@ def run(args: argparse.Namespace) -> int:
                     client="cli", enable_payments=enable_payments
                 ),
             )
-            print(f"Sign in with Ditto to link {hotkey}:")
-            print(started.authorize_url)
+            output = sys.stderr if as_json else sys.stdout
+            print(f"Sign in with Ditto to link {hotkey}:", file=output)
+            print(started.authorize_url, file=output)
             if not args.no_browser:
                 with contextlib.suppress(Exception):
                     webbrowser.open(started.authorize_url, new=2)
@@ -426,7 +533,8 @@ def run(args: argparse.Namespace) -> int:
                 if attempt.status == "identity_verified" and not told_accept:
                     print(
                         "Ditto verified the sign-in. In the browser, approve linking "
-                        f"hotkey {hotkey} to your Ditto account, then return here."
+                        f"hotkey {hotkey} to your Ditto account, then return here.",
+                        file=output,
                     )
                     told_accept = True
                 if attempt.status == "authenticated":
@@ -441,6 +549,7 @@ def run(args: argparse.Namespace) -> int:
                         who=who,
                         credits_spend_enabled=attempt.credits_spend_enabled,
                         skip=args.yes,
+                        as_json=as_json,
                     ):
                         print(
                             "not linked (the sign-in expires on its own)",
@@ -452,6 +561,14 @@ def run(args: argparse.Namespace) -> int:
                     )
                 if attempt.status == "linked":
                     _print_link(attempt.link, as_json=as_json)
+                    if attempt.github_proof_attempt_id is not None:
+                        _finish_github_proof(
+                            client,
+                            args,
+                            token=token,
+                            hotkey=hotkey,
+                            attempt_id=attempt.github_proof_attempt_id,
+                        )
                     return 0
                 if attempt.status in ("failed", "expired"):
                     print(

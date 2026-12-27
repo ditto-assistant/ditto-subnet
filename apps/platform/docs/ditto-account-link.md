@@ -84,12 +84,52 @@ Sign in with Bittensor / Pay with TAO):
 | `DITTO_LINK_CLIENT_SECRET` | — | DittoBench app secret. Required when enabled. |
 | `DITTO_LINK_REDIRECT_URL` | — | Exact verified callback, e.g. `https://dittobench.ai/api/v1/miner-auth/ditto/callback`. |
 | `DITTO_LINK_RETURN_URL` | `https://dittobench.ai/#/reviews` | Where the browser lands afterwards. |
-| `DITTO_LINK_SCOPES` | `openid email` | Base requested scopes. No memory scope is requested. |
+| `DITTO_LINK_SCOPES` | `openid email` | Base requested scopes. Add `connection:github:read` to reuse the account's GitHub connection for hotkey links (see [GitHub reuse](#github-reuse)). No memory scope is requested. |
 | `DITTO_LINK_ALLOW_SPEND_SCOPE` | `false` | Allows callers to opt into `credits:spend` via `enable_payments: true`. |
 
 Register the callback origin on the app first (`heyditto apps origins verify
 --app <id> https://dittobench.ai`), then set the four `DITTO_LINK_*` values
 and restart. `check_config` refuses a half-configured deployment.
+
+The enable gates follow the identity source. `DITTO_LINK_ENABLED=false` stops
+confirmation of Ditto-derived GitHub proofs, even after browser approval.
+`GITHUB_LINK_ENABLED=false` stops direct GitHub OAuth proofs. Connect Ditto
+does not require the direct GitHub OAuth app or its credentials; disabling
+direct OAuth leaves an enabled Connect Ditto flow available. Disable both
+features to stop every source of new links. Existing proof history is retained.
+
+## GitHub reuse
+
+With `connection:github:read` in `DITTO_LINK_SCOPES`, a hotkey link also reuses
+the GitHub account connected to the consenting Ditto account. Ditto's
+prerequisite screen offers the connection when it is missing. Coldkey links never
+request it, because a GitHub proof is signed by a hotkey. If Ditto does not grant
+the scope, the account is linked without a GitHub proof. After code exchange,
+Platform checks
+`/oauth/connections` using the access token and requires the response subject
+to match the verified ID-token subject. Tokens are neither stored nor returned.
+An unavailable provider or mismatched identity stops the attempt.
+
+For the GitHub proof, Platform creates a parallel GitHub attempt with the same
+server-generated UUID as the Ditto attempt. This equality records provenance;
+neither UUID is caller-selected. The shared browser acceptance approves it, so
+that page names the GitHub account and says the hotkey will be able to claim
+GitHub bounty credit as it. The signed GitHub proof endpoint additionally requires the original
+Ditto attempt to be linked by its starting miner session. The CLI signs the
+existing canonical GitHub payload and uses the unchanged finalized owner,
+nonce, global numeric GitHub uniqueness and immutable history checks. A matching
+existing proof is kept. Direct GitHub OAuth and old proofs remain compatible.
+
+Dashboard users finish the wallet signature with
+`ditto link-github --ditto-attempt <id>`; `ditto link-ditto` does this in the
+same command. Unattended signing still requires a pinned `--expect-github-id`.
+The short-lived proof attempt expires after ten minutes. Multiple hotkeys can
+share a Ditto router account, while a numeric GitHub identity retains its
+single active bounty hotkey. Connecting Ditto does not enable credit spending.
+
+GitHub reuse is off by default. Deploy Ditto's prerequisite API and consent UI
+first, then set `platform_ditto_link_scopes: "openid email connection:github:read"`
+in `host_vars` and converge.
 
 ## What the link is used for
 
