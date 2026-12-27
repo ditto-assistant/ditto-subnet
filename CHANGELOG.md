@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v0.590.2 (2026-12-27)
+
+### Bug Fixes
+
+- **platform**: Keep copy checks working across a reference refresh
+  ([#4042](https://github.com/ditto-assistant/ditto-subnet/pull/4042),
+  [`a7acb6e`](https://github.com/ditto-assistant/ditto-subnet/commit/a7acb6e992f50db03f62c7446b245c843a80d38c))
+
+- **scorer**: Make sure an agent image is removed after its run
+  ([#4044](https://github.com/ditto-assistant/ditto-subnet/pull/4044),
+  [`3280c54`](https://github.com/ditto-assistant/ditto-subnet/commit/3280c54facbec0b4542ce6ab5f8879a3ce136759))
+
+
 ## v0.590.1 (2026-12-27)
 
 ### Bug Fixes
