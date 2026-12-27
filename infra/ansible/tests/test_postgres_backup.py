@@ -7,7 +7,7 @@ import os
 import subprocess
 import tempfile
 import unittest
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -431,15 +431,165 @@ class BackupTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     backup.load_mirror_config(base)
 
-    def test_backup_interrupted_bypasses_exception_handlers(self):
-        self.assertTrue(issubclass(backup.BackupInterrupted, BaseException))
-        self.assertFalse(issubclass(backup.BackupInterrupted, Exception))
+    def run_backup(self, mirror=None, fail=()):
+        """Run backup() with a fake database and two fake object stores."""
+        stores = {"Hippius": {}, "dr": {}}
+        test = self
 
-    def test_s3_operation_error_redacts_urls_and_keeps_http_status(self):
-        err = backup.S3OperationError("Hippius", "list_objects_v2", 403)
-        self.assertEqual(backup._error_tag(err), "http-403")
-        self.assertIn("http-403", str(err))
-        self.assertNotIn("https://", str(err))
+        class FakeS3:
+            def __init__(self, _directory, **target):
+                self.name = target.get("label", "Hippius")
+                if self.name == "dr":
+                    test.assertEqual(target["access_key_file"], "mirror-access-key-id")
+                    test.assertEqual(
+                        target["secret_key_file"], "mirror-secret-access-key"
+                    )
+
+            def upload(self, key, file):
+                if self.name in fail:
+                    raise backup.S3OperationError(self.name, "upload_part", 403)
+                stores[self.name][key] = file.read_bytes()
+
+            def list(self, prefix):
+                test.assertEqual(self.name, "Hippius", "the mirror is never listed")
+                old = datetime(2025, 1, 1, tzinfo=UTC)
+                runs = [keys("daily", old + timedelta(days=i)) for i in range(31)]
+                return [{"key": k} for k in sum(runs, [])] if "daily" in prefix else []
+
+            def delete(self, key):
+                test.assertEqual(self.name, "Hippius", "the mirror is never pruned")
+                deleted.append(key)
+
+        deleted = []
+        metadata = {"snapshot": "s", "database_bytes": 1, "alembic_version": "a"}
+        transaction = unittest.mock.Mock()
+        transaction.stdout.readline.return_value = backup.json.dumps(metadata)
+        transaction.wait.return_value = 0
+        transaction.poll.return_value = 0
+        error = None
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "state").mkdir()
+            (base / "age-recipient").write_text("age1synthetic")
+            (base / "age-recipient").chmod(0o600)
+            if mirror is not None:
+                (base / "mirror.json").write_text(mirror)
+                (base / "mirror.json").chmod(0o600)
+            log = io.StringIO()
+            previous = os.umask(0o077)
+            try:
+                with (
+                    patch.object(backup, "S3", FakeS3),
+                    patch.object(backup, "guard_space"),
+                    patch.object(
+                        backup,
+                        "encrypted_dump",
+                        side_effect=lambda _c, _r, out: out.write_bytes(b"x" * 32),
+                    ),
+                    patch.object(subprocess, "Popen", return_value=transaction),
+                    patch.object(subprocess, "check_output", return_value="pg_dump 17"),
+                    redirect_stderr(log),
+                ):
+                    backup.backup(base, base, base / "state")
+            except RuntimeError as caught:
+                error = str(caught)
+            finally:
+                os.umask(previous)
+            markers = {file.name for file in (base / "state").iterdir()}
+        return SimpleNamespace(
+            primary=stores["Hippius"],
+            mirror=stores["dr"],
+            deleted=deleted,
+            markers=markers,
+            error=error,
+            log=log.getvalue(),
+        )
+
+    def mirror_json(self, **changes):
+        return backup.json.dumps(
+            {"endpoint": "https://s3.example.com", "bucket": "b", "label": "dr"}
+            | changes
+        )
+
+    def test_backup_without_a_mirror_is_unchanged(self):
+        run = self.run_backup()
+        self.assertIsNone(run.error)
+        self.assertIn("/manifest-", list(run.primary)[2])
+        self.assertEqual(len(run.deleted), 3)
+        self.assertEqual(run.markers, {"last_success"})
+
+    def test_mirror_gets_identical_objects_and_is_never_listed_or_pruned(self):
+        run = self.run_backup(self.mirror_json())
+        self.assertIsNone(run.error)
+        self.assertEqual(run.mirror, run.primary)
+        self.assertEqual(list(run.mirror), list(run.primary))
+        self.assertEqual(run.markers, {"last_success", "last_mirror_success"})
+
+    def test_unusable_mirror_settings_never_stop_the_primary(self):
+        for broken in ("{not json", "[]", self.mirror_json(endpoint="http://x")):
+            with self.subTest(broken=broken):
+                run = self.run_backup(broken)
+                self.assertGreaterEqual(len(run.primary), 3)
+                self.assertEqual(run.markers, {"last_success"})
+                self.assertRegex(run.error, r"^primary=ok mirror=\w+$")
+
+    def test_mirror_is_attempted_when_the_primary_key_is_dead(self):
+        run = self.run_backup(self.mirror_json(), fail=("Hippius",))
+        self.assertGreaterEqual(len(run.mirror), 3)
+        self.assertEqual(run.markers, {"last_mirror_success"})
+        self.assertEqual(run.error, "primary=http-403 mirror=ok")
+
+    def test_required_decides_whether_a_failed_mirror_fails_the_run(self):
+        run = self.run_backup(self.mirror_json(), fail=("dr",))
+        self.assertEqual(run.error, "primary=ok mirror=http-403")
+        self.assertEqual(run.markers, {"last_success"})
+        run = self.run_backup(self.mirror_json(required=False), fail=("dr",))
+        self.assertIsNone(run.error)
+        self.assertIn("mirror skipped (http-403)", run.log)
+
+    def test_sigterm_is_not_swallowed_as_a_failed_copy(self):
+        with (
+            patch.object(
+                backup, "load_mirror_config", side_effect=backup.BackupInterrupted
+            ),
+            self.assertRaises(backup.BackupInterrupted),
+        ):
+            backup.ship_to_mirror(Path("/nonexistent"), [], None, [])
+
+    def test_drill_opens_only_the_requested_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with patch.object(drill.backup, "S3") as client:
+                drill.connect(base, "primary")
+                client.assert_called_once_with(base)
+                client.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, "not configured"):
+                    drill.connect(base, "mirror")
+                (base / "mirror.json").write_text(self.mirror_json())
+                (base / "mirror.json").chmod(0o600)
+                drill.connect(base, "mirror")
+                target = client.call_args.kwargs
+                self.assertEqual(target["endpoint"], "https://s3.example.com")
+                self.assertEqual(target["access_key_file"], "mirror-access-key-id")
+                client.reset_mock()
+                with self.assertRaises(ValueError):
+                    drill.connect(base, "other")
+                client.assert_not_called()
+
+    def test_storage_error_carries_no_url(self):
+        client = object.__new__(backup.S3)
+        client.client = SimpleNamespace(
+            generate_presigned_url=lambda *_a, **_k: "https://signed.example/?sig=x"
+        )
+        client.http = SimpleNamespace(
+            request=lambda *_a, **_k: SimpleNamespace(
+                status_code=403, close=lambda: None
+            )
+        )
+        with self.assertRaises(backup.S3OperationError) as caught:
+            client.request("list_objects_v2", "GET", {})
+        self.assertNotIn("https://", str(caught.exception))
+        self.assertEqual(backup.error_tag(caught.exception), "http-403")
 
 
 if __name__ == "__main__":

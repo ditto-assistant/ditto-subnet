@@ -2,10 +2,13 @@ name: Platform PostgreSQL restore drill
 
 # Two tasks share this file because the backup reader identity is bound to this
 # exact workflow. platform-pg-backup-monitor.yml reads the two run names to tell
-# them apart and alerts the owner; keep the names in step with monitor.py.
+# them apart and alerts the owner; keep the names in step with monitor.py. A
+# mirror drill has its own name so it can never count as a primary drill.
 run-name: >-
   ${{ (github.event.schedule == '40 1,7,13,19 * * *' || inputs.task == 'check')
-  && 'Platform PostgreSQL backup check' || 'Platform PostgreSQL restore drill' }}
+  && 'Platform PostgreSQL backup check'
+  || inputs.task == 'restore-mirror' && 'Platform PostgreSQL mirror restore drill'
+  || 'Platform PostgreSQL restore drill' }}
 
 on:
   schedule:
@@ -15,9 +18,9 @@ on:
   workflow_dispatch:
     inputs:
       task:
-        description: Restore the newest backup, or only check that it is recent and complete
+        description: Restore the newest backup (primary or mirror copy), or only check the primary copy
         type: choice
-        options: [restore, check]
+        options: [restore, check, restore-mirror]
         default: restore
 
 permissions:
@@ -133,18 +136,43 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y age
 
       - name: Consume only restore reader credentials and age identity
+        env:
+          TASK: ${{ inputs.task }}
+          MIRROR_ENDPOINT: ${{ vars.PG_BACKUP_MIRROR_ENDPOINT }}
+          MIRROR_BUCKET: ${{ vars.PG_BACKUP_MIRROR_BUCKET }}
+          MIRROR_REGION: ${{ vars.PG_BACKUP_MIRROR_REGION }}
         run: |
           set -euo pipefail
           umask 077
           mkdir -m 700 "$PG_RESTORE_DIRECTORY"
-          gcloud secrets versions access latest --project=ditto-subnet \
-            --secret=platform-pg-backup-reader-access-key-id > "$PG_RESTORE_DIRECTORY/access-key-id"
-          gcloud secrets versions access latest --project=ditto-subnet \
-            --secret=platform-pg-backup-reader-secret-access-key > "$PG_RESTORE_DIRECTORY/secret-access-key"
+          if [ "$TASK" = restore-mirror ]; then
+            # Only the mirror's own reader pair: this drill must work while every
+            # primary key is dead.
+            [ -n "$MIRROR_ENDPOINT" ] && [ -n "$MIRROR_BUCKET" ] || {
+              echo "The off-provider mirror is not configured" >&2
+              exit 1
+            }
+            jq -n --arg endpoint "$MIRROR_ENDPOINT" --arg bucket "$MIRROR_BUCKET" \
+              --arg region "${MIRROR_REGION:-auto}" '$ARGS.named' \
+              > "$PG_RESTORE_DIRECTORY/mirror.json"
+            gcloud secrets versions access latest --project=ditto-subnet \
+              --secret=platform-pg-backup-mirror-reader-access-key-id \
+              > "$PG_RESTORE_DIRECTORY/mirror-access-key-id"
+            gcloud secrets versions access latest --project=ditto-subnet \
+              --secret=platform-pg-backup-mirror-reader-secret-access-key \
+              > "$PG_RESTORE_DIRECTORY/mirror-secret-access-key"
+          else
+            gcloud secrets versions access latest --project=ditto-subnet \
+              --secret=platform-pg-backup-reader-access-key-id > "$PG_RESTORE_DIRECTORY/access-key-id"
+            gcloud secrets versions access latest --project=ditto-subnet \
+              --secret=platform-pg-backup-reader-secret-access-key > "$PG_RESTORE_DIRECTORY/secret-access-key"
+          fi
           gcloud secrets versions access latest --project=ditto-subnet \
             --secret=platform-pg-backup-age-identity > "$PG_RESTORE_DIRECTORY/age-identity"
 
       - name: Restore verified encrypted daily backup in an isolated database
+        env:
+          PG_RESTORE_SOURCE: ${{ inputs.task == 'restore-mirror' && 'mirror' || 'primary' }}
         run: >-
           "$RUNNER_TEMP/platform-pg-restore-venv/bin/python" -I
           "$RUNNER_TEMP/platform-pg-restore-code/scripts/platform-pg-restore-drill.py"
