@@ -3195,7 +3195,7 @@ describe('Backroom MCP tools', () => {
       effect: { admitted: true, ticket_state: 'awaiting_first_lease' },
     })
     expect(fetchMock).toHaveBeenNthCalledWith(
-      19_500,
+      1,
       `https://platform-api.heyditto.ai/api/v1/admin/benchmark-rollout/stranded-previous-era/${agentId}/admit`,
       expect.objectContaining({
         method: 'POST',
@@ -4207,7 +4207,7 @@ describe('Backroom MCP tools', () => {
     // The signed-in operator, not a shared service identity, is what the
     // platform records as the actor on a revision that moves TAO.
     expect(fetchMock).toHaveBeenNthCalledWith(
-      19_500,
+      1,
       'https://platform-api.heyditto.ai/api/v1/admin/burn-settings',
       expect.objectContaining({
         method: 'POST',
@@ -4277,7 +4277,7 @@ describe('Backroom MCP tools', () => {
     expect(read.isError).not.toBe(true)
     expect(readJsonResult(read)).toMatchObject({ apply_path: 'none', effective: { mode: 'off' } })
     expect(fetchMock).toHaveBeenNthCalledWith(
-      19_500,
+      1,
       'https://platform-api.heyditto.ai/api/v1/admin/gamma-route?decision_limit=5',
       expect.objectContaining({ method: 'GET' }),
     )
@@ -4455,7 +4455,7 @@ describe('Backroom MCP tools', () => {
     expect(response.isError).not.toBe(true)
     expect(readJsonResult(response)).toMatchObject({ revision: 1, in_sync: true })
     expect(fetchMock).toHaveBeenNthCalledWith(
-      19_500,
+      1,
       'https://platform-api.heyditto.ai/api/v1/admin/emission-allocation',
       expect.objectContaining({
         method: 'POST',
