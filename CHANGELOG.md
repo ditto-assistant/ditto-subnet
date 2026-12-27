@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.593.0 (2026-12-27)
+
+### Features
+
+- **platform**: Move uploads that got no fair try to the new bench for free
+  ([#4047](https://github.com/ditto-assistant/ditto-subnet/pull/4047),
+  [`092730f`](https://github.com/ditto-assistant/ditto-subnet/commit/092730f4b35a3f95dccc944952bfd47a411bdcc9))
+
+
 ## v0.592.0 (2026-12-27)
 
 ### Features
