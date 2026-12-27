@@ -6,6 +6,8 @@ Routes (mounted under ``/api/v1``):
   ``mac-runner`` ``AttestationReport``, and register/update the Apple Silicon node.
 - ``POST /api/v1/mac-compute/heartbeat``: update slot availability, pause state,
   uptime, and optional fresh attestation.
+- ``POST /api/v1/mac-compute/lease-outcomes``: Ditto's Compute Router reports a
+  finished lease with its own token, which grants nothing else.
 - ``GET /api/v1/mac-compute/leaderboard``: public shadow leaderboard (always
   ``live_emissions_active: false`` while ``mode`` is ``"off"`` or ``"shadow"``).
 - ``GET /api/v1/mac-compute/status``: public shadow summary (mode, active Tier 2
@@ -14,9 +16,10 @@ Routes (mounted under ``/api/v1``):
 
 from __future__ import annotations
 
+import secrets
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.mac_compute import (
@@ -24,6 +27,8 @@ from ditto.api_models.mac_compute import (
     MacComputeChallengeResponse,
     MacComputeHeartbeatRequest,
     MacComputeLeaderboardResponse,
+    MacComputeLeaseOutcomeReport,
+    MacComputeLeaseOutcomeRow,
     MacComputeNodeRow,
     MacComputeRegisterRequest,
     MacComputeStatusResponse,
@@ -61,6 +66,31 @@ async def heartbeat_mac_compute_node(
 ) -> MacComputeNodeRow:
     async with session.begin():
         return await lane.heartbeat_node(session, payload)
+
+
+async def require_lease_reporter(
+    request: Request, authorization: Annotated[str | None, Header()] = None
+) -> None:
+    expected = request.app.state.config.mac_compute_reporter_token
+    if expected is None:
+        raise HTTPException(503, "Mac Compute job reporting is not configured")
+    supplied = (authorization or "").removeprefix("Bearer ")
+    if not secrets.compare_digest(supplied.encode(), expected.encode()):
+        raise HTTPException(401, "invalid Mac Compute reporter token")
+
+
+@router.post(
+    "/lease-outcomes",
+    response_model=MacComputeLeaseOutcomeRow,
+    status_code=201,
+    dependencies=[Depends(require_lease_reporter)],
+)
+async def report_mac_compute_lease_outcome(
+    payload: MacComputeLeaseOutcomeReport,
+    session: SessionDep,
+) -> MacComputeLeaseOutcomeRow:
+    async with session.begin():
+        return await lane.report_lease_outcome(session, payload)
 
 
 @router.get("/leaderboard", response_model=MacComputeLeaderboardResponse)

@@ -624,6 +624,26 @@ class MacComputeLeaseOutcomeRequest(BaseModel):
         return _require_finite(value, "duration_seconds")
 
 
+class MacComputeLeaseOutcomeReport(BaseModel):
+    """What Ditto's Compute Router may report about one finished Mac lease."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    event_id: UUID
+    node_id: Annotated[str, Field(pattern=r"^node-[0-9a-f]{32}$")]
+    lease_id: UUID
+    outcome: Literal["lease_completed", "lease_failed_start", "lease_node_lost"]
+    duration_seconds: Annotated[
+        float | None, Field(default=None, ge=0.0, allow_inf_nan=False)
+    ] = None
+    occurred_at: datetime
+    jobs_completed: Annotated[int, Field(ge=0, le=2**31 - 1)] = 0
+    jobs_failed: Annotated[int, Field(ge=0, le=2**31 - 1)] = 0
+    # The renter and the Mac's owner are the same person or linked accounts. The
+    # result is recorded but never affects the node's score.
+    self_requested: bool
+
+
 class MacComputeLeaseOutcomeRow(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 

@@ -6653,6 +6653,7 @@ CREATE TABLE public.mac_compute_nodes (
     job_isolation text DEFAULT 'unattested'::text NOT NULL,
     last_heartbeat_sequence bigint DEFAULT '0'::bigint NOT NULL,
     uptime_hours jsonb DEFAULT '{}'::jsonb NOT NULL,
+    restart_hours jsonb DEFAULT '{}'::jsonb NOT NULL,
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_binary_sha_check CHECK (((runner_binary_sha256 IS NULL) OR (runner_binary_sha256 ~ '^[0-9a-f]{64}$'::text))),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_chip_model_check CHECK (((length(chip_model) >= 1) AND (length(chip_model) <= 200))),
     CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_consec_uptime_ck CHECK ((consecutive_uptime_seconds >= 0)),
