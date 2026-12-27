@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.589.1 (2026-12-27)
+
+### Bug Fixes
+
+- **dashboard**: Style links and lists in the merged contributions section
+  ([#4040](https://github.com/ditto-assistant/ditto-subnet/pull/4040),
+  [`6c77cad`](https://github.com/ditto-assistant/ditto-subnet/commit/6c77cade8bc53f5e540d38ff6c9b78f059c2f20c))
+
+
 ## v0.589.0 (2026-12-27)
 
 ### Documentation
