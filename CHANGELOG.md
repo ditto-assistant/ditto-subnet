@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.587.0 (2026-12-27)
+
+### Features
+
+- **backroom**: Compute PoPI merge proofs from the repo and merge commit
+  ([#4034](https://github.com/ditto-assistant/ditto-subnet/pull/4034),
+  [`749e1ed`](https://github.com/ditto-assistant/ditto-subnet/commit/749e1ed007193797e67e06719944bdcd77b76c8d))
+
+
 ## v0.586.0 (2026-12-27)
 
 ### Features
