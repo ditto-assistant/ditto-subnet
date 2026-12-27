@@ -20,6 +20,24 @@ class MinerFeeDay(BaseModel):
     gross_value_usd: Decimal = Field(ge=0)
 
 
+class MinerFeeAddress(BaseModel):
+    """One collection address with its all-time recorded fees."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    payment_address: str
+    is_current: bool
+    paid_submissions: int = Field(ge=0)
+    gross_amount_rao: int = Field(ge=0)
+    """Upload lane: these sum to the summary's ``gross_amount_rao``."""
+    readmissions: int = Field(ge=0)
+    readmission_amount_rao: int = Field(ge=0)
+    """Admitted readmissions whose proof is not in the upload lane, so adding
+    this to ``gross_amount_rao`` counts every proof once."""
+    first_payment_at: datetime | None
+    last_payment_at: datetime | None
+
+
 class AdminMinerFeeSummary(BaseModel):
     """Ledger-derived gross revenue; wallet holdings are intentionally separate."""
 
@@ -40,3 +58,5 @@ class AdminMinerFeeSummary(BaseModel):
     """The SN-485 readmission lane. The totals above are the upload lane
     (``evaluation_payments``); add ``readmission.admitted_amount_rao`` for the
     whole. Credited readmissions and classified uploads are already above."""
+    address_history: list[MinerFeeAddress] = Field(default_factory=list)
+    """Every address in the payment records or the saved configuration."""

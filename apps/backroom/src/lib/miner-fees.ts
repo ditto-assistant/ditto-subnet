@@ -35,6 +35,23 @@ export const minerFeeSummarySchema = z.object({
     })
     .nullable()
     .default(null),
+  // Null: Platform predates it. gross_amount_rao is the upload lane;
+  // readmission_amount_rao is extra, so the two add up without overlap.
+  address_history: z
+    .array(
+      z.object({
+        payment_address: z.string().min(1),
+        is_current: z.boolean(),
+        paid_submissions: z.number().int().nonnegative(),
+        gross_amount_rao: z.number().int().nonnegative(),
+        readmissions: z.number().int().nonnegative(),
+        readmission_amount_rao: z.number().int().nonnegative(),
+        first_payment_at: z.string().datetime({ offset: true }).nullable(),
+        last_payment_at: z.string().datetime({ offset: true }).nullable(),
+      }),
+    )
+    .nullable()
+    .default(null),
 })
 
 export type MinerFeeSummary = z.infer<typeof minerFeeSummarySchema>

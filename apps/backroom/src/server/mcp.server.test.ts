@@ -901,6 +901,7 @@ describe('Backroom MCP tools', () => {
         'get_leaderboard',
         'get_ledger_epoch_snapshots',
         'get_miner_owner_footprint',
+        'get_miner_fee_summary',
         'get_upload_payment_proof',
         'get_score_history',
         'get_screened_image_rebuild',

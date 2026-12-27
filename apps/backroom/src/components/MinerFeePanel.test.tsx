@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { minerFeeSummarySchema } from '../lib/miner-fees'
 import { MinerFeePanel } from './MinerFeePanel'
 
 afterEach(cleanup)
@@ -39,6 +40,18 @@ describe('MinerFeePanel', () => {
             upload_readmissions: 2,
             upload_readmission_amount_rao: 150_000_000,
           },
+          address_history: [
+            {
+              payment_address: '5PreviousAddress',
+              is_current: false,
+              paid_submissions: 365,
+              gross_amount_rao: 12_991_465_759,
+              readmissions: 1,
+              readmission_amount_rao: 75_000_000,
+              first_payment_at: '2026-07-13T23:14:48Z',
+              last_payment_at: '2026-07-20T00:00:00Z',
+            },
+          ],
         }}
       />,
     )
@@ -51,5 +64,23 @@ describe('MinerFeePanel', () => {
       '3 paid readmissions',
     )
     expect(screen.getByText('2/2')).toBeTruthy()
+    const row = screen.getByText('5PreviousAddress').closest('tr')
+    expect(row?.textContent).toContain('12.991465759')
+    expect(row?.textContent).toContain('0.075')
+  })
+
+  it('reads an older Platform summary and shows a failed export', async () => {
+    const summary = minerFeeSummarySchema.parse({
+      generated_at: '2026-09-13T00:00:00Z', payment_address: '5Current',
+      paid_submissions: 0, gross_amount_rao: 0, priced_submissions: 0,
+      unpriced_submissions: 0, gross_value_usd: '0', unique_paying_coldkeys: 0,
+      first_payment_at: null, last_payment_at: null, recent_days: [],
+    })
+    const onExport = vi.fn().mockRejectedValue(new Error('Export unavailable'))
+    render(<MinerFeePanel summary={summary} onExport={onExport} />)
+    expect(screen.getByText(/does not report fees per address/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /Export all payments/ }))
+    expect((await screen.findByRole('alert')).textContent).toBe('Export unavailable')
+    expect(onExport).toHaveBeenCalledTimes(1)
   })
 })
