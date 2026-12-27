@@ -193,7 +193,9 @@ export function eraChangedDetail(entry?: EraChangeFields | null): string {
       what +
       (change.reason === "carryover_full"
         ? " It could have moved for free, but all free places at this switch were used."
-        : " It could have moved for free, but its image does not run on " + active + ".") +
+        : " It could have moved for free, but its image or dataset record does not fit " +
+          active +
+          ".") +
       " Ditto reviews it for a free upload credit. Do not pay again before that review."
     );
   }

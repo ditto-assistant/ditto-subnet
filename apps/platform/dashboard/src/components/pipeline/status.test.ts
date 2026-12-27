@@ -267,6 +267,13 @@ describe("status vocabulary (row 10)", () => {
     };
     expect(eraChangedLabel(review)).toBe("Era changed · under review for a free upload");
     expect(validationDetail(review)).toContain("Do not pay again before that review.");
+    const unfit = {
+      ...review,
+      era_change: { ...review.era_change, reason: "cannot_run_on_new_bench" as const },
+    };
+    expect(validationDetail(unfit)).toContain(
+      "its image or dataset record does not fit bench v18.",
+    );
     const failed = {
       ...waiting,
       era_change: { ...waiting.era_change, reason: "agent_failure" as const },
