@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.581.1 (2026-12-27)
+
+### Bug Fixes
+
+- Fail closed during sandbox firewall setup
+  ([#3418](https://github.com/ditto-assistant/ditto-subnet/pull/3418),
+  [`5e0c00d`](https://github.com/ditto-assistant/ditto-subnet/commit/5e0c00dc1ab6702147535129a18f467fbdd21e90))
+
+
 ## v0.581.0 (2026-12-27)
 
 ### Chores
