@@ -205,11 +205,18 @@ async def replay(
             ).items()
         ]
         pool = [row for row in rows if row.status == AgentStatus.SCORED]
+        # The gate's own order: upload time, then agent id for equal times.
         first_partial = min(
-            (row.first_seen for row in pool if row.agent_id in partial), default=now
+            (
+                (row.first_seen, row.agent_id.int)
+                for row in pool
+                if row.agent_id in partial
+            ),
+            default=(now, 0),
         )
         for row in rows:
-            if row.agent_id not in partial and row.first_seen <= first_partial:
+            uploaded = (row.first_seen, row.agent_id.int)
+            if row.agent_id not in partial and uploaded < first_partial:
                 continue  # no partial side in any pair
             compared += 1
             decision = await asyncio.to_thread(

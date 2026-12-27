@@ -3230,6 +3230,18 @@ class TestPartialHolds:
         )
         assert decision.held is not complete
 
+    def test_the_hold_names_the_prompt_overlap(self) -> None:
+        prompt = {**self._full(), "v": "p2"}
+        incumbent = _entry(
+            composite=0.4,
+            content_fingerprint=self._partial(),
+            prompt_fingerprint=prompt,
+        )
+        decision = self._decide(
+            self._full(), eligible=[incumbent], prompt_fingerprint=prompt
+        )
+        assert "prompt jaccard 1.000" in (decision.reason or "")
+
     def test_a_complete_match_is_reported_first(self) -> None:
         partial = _entry(composite=0.4, content_fingerprint=self._partial())
         complete = _entry(

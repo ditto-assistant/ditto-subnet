@@ -556,11 +556,11 @@ def _files_within_guards(tar_gz_bytes: bytes) -> list[tuple[str, bytes]]:
         for index, member in enumerate(tar):
             if index >= _MAX_MEMBERS:
                 return []
-            if member.isreg() and member.size <= _MAX_FILE_BYTES:
-                sizes.append((member.size, index))
             # Moving past a member decompresses it: stop before a bomb does.
             if member.offset_data + member.size > _MAX_SCAN_BYTES:
                 break
+            if member.isreg() and member.size <= _MAX_FILE_BYTES:
+                sizes.append((member.size, index))
     chosen: set[int] = set()
     total = 0
     for size, index in sorted(sizes):

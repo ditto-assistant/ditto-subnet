@@ -67,8 +67,17 @@ def _archive(tag: str, *, large: bool) -> bytes:
     return out.getvalue()
 
 
-async def _seed(session: AsyncSession, hotkey: str, tag: str, hours: int) -> UUID:
-    agent_id = uuid4()
+async def _seed(
+    session: AsyncSession,
+    hotkey: str,
+    tag: str,
+    hours: int,
+    *,
+    agent_id: UUID | None = None,
+    large: bool = True,
+) -> UUID:
+    agent_id = agent_id or uuid4()
+    body = _archive(tag, large=large)
     async with session.begin():
         session.add(
             Agent(
@@ -78,6 +87,9 @@ async def _seed(session: AsyncSession, hotkey: str, tag: str, hours: int) -> UUI
                 sha256=agent_id.hex * 2,
                 size_bytes=hours * 1_000_000,
                 status=AgentStatus.SCORED,
+                content_fingerprint=None
+                if large
+                else fingerprint.compute_content_fingerprint(body),
                 created_at=_NOW + timedelta(hours=hours),
             )
         )
@@ -99,9 +111,7 @@ async def _seed(session: AsyncSession, hotkey: str, tag: str, hours: int) -> UUI
                 details=None,
             )
     async with create_storage_client(parse_storage_config_from_env()) as storage:
-        await storage.put_object(
-            key=f"{agent_id}/agent.tar.gz", body=_archive(tag, large=True)
-        )
+        await storage.put_object(key=f"{agent_id}/agent.tar.gz", body=body)
     return agent_id
 
 
@@ -154,6 +164,20 @@ async def test_replay_counts_the_hold_and_seals_the_agent(
     # Nothing was saved.
     stored = await session.scalars(select(Agent.content_fingerprint))
     assert set(stored.all()) == {None}
+
+
+@pytest.mark.usefixtures("object_storage")
+async def test_equal_upload_times_follow_the_gate_order(
+    script: ModuleType, session: AsyncSession
+) -> None:
+    first, second = UUID(int=1), UUID(int=2)
+    await _seed(session, "5Original", "alpha", 1, agent_id=first)
+    await _seed(session, "5Copier", "alpha", 1, agent_id=second, large=False)
+    stored = fingerprint.compute_content_fingerprint(_archive("alpha", large=True))
+    assert stored is not None
+    compared, held = await script.replay(session, {first: stored})
+    assert compared == 2
+    assert [row["agent"] for row in held] == [str(second)]
 
 
 async def test_the_replay_database_session_cannot_write(session: AsyncSession) -> None:

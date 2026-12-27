@@ -334,6 +334,23 @@ class TestPartialFingerprint:
         )
         assert compute_content_fingerprint(archive) is None
 
+    def test_a_file_across_the_scan_limit_is_not_read(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        first = _rust_file(40, "authored")
+        archive = _tar_gz(
+            {
+                "a.rs": first,
+                "across.rs": _rust_file(40, "beyond"),
+                "big.bin": b"x" * 30_000,
+            }
+        )
+        monkeypatch.setattr(fingerprint_module, "_MAX_SCAN_BYTES", len(first) + 2_000)
+        sketch = partial_sketch(compute_content_fingerprint(archive))
+        plain = compute_content_fingerprint(_tar_gz({"a.rs": first}))
+        assert sketch is not None and plain is not None
+        assert sketch["lines"]["m"] == plain["lines"]["m"]
+
     def test_other_readers_see_no_fingerprint(self) -> None:
         source = _rust_file(40, "authored")
         stored = compute_content_fingerprint(

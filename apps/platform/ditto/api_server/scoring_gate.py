@@ -988,7 +988,9 @@ def evaluate_duplicate_signals(
             sha256=sha256,
             composite=composite,
             size_bytes=size_bytes,
+            normalized_source_hash=normalized_source_hash,
             structural_fingerprint=structural_fingerprint,
+            prompt_fingerprint=prompt_fingerprint,
             miner_coldkey=miner_coldkey,
             linked_owner_hotkeys=linked_owner_hotkeys,
             score_tol=score_tol,
@@ -1001,8 +1003,6 @@ def evaluate_duplicate_signals(
         )
         decision = without_partial(
             content_fingerprint=content_fingerprint,
-            normalized_source_hash=normalized_source_hash,
-            prompt_fingerprint=prompt_fingerprint,
             eligible=eligible,
             eligible_history=eligible_history,
             owner_history=owner_history,
