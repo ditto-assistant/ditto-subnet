@@ -710,6 +710,11 @@ class ApiServerConfig:
     first_seen_log: FirstSeenLogConfig = field(default_factory=FirstSeenLogConfig)
     """Signed append-only first-seen commitment log knobs (SN-521); default-off."""
 
+    popi_operator_proof_mode: Literal["record", "require"] = "record"
+    """What a PoPI admin write without a verified Backroom operator proof does
+    (``DITTO_POPI_OPERATOR_PROOF_MODE``). ``"record"`` accepts it and raises a
+    watcher event; ``"require"`` also refuses it. Host setting only: an admin
+    route could be used by the same caller the proof is there to stop."""
     transcript_auth_mode: Literal["enforce", "compat"] = "enforce"
     """Authentication posture for validator transcript PUT uploads
     (``DITTO_TRANSCRIPT_AUTH_MODE``). ``"enforce"`` (default) requires fresh
@@ -1130,6 +1135,16 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
             f"{MIN_REQUEST_BODY_MAX_BYTES}"
         )
 
+    raw_popi_operator_proof_mode = (
+        os.environ.get("DITTO_POPI_OPERATOR_PROOF_MODE", "record").strip().lower()
+    )
+    if raw_popi_operator_proof_mode not in {"record", "require"}:
+        raise ApiServerConfigError(
+            "DITTO_POPI_OPERATOR_PROOF_MODE must be 'record' or 'require'"
+        )
+    popi_operator_proof_mode: Literal["record", "require"] = (
+        "require" if raw_popi_operator_proof_mode == "require" else "record"
+    )
     raw_transcript_auth_mode = (
         os.environ.get("DITTO_TRANSCRIPT_AUTH_MODE", "enforce").strip().lower()
     )
@@ -1250,6 +1265,7 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         public_read_queue_seconds=public_read_queue_seconds,
         request_body_max_bytes=request_body_max_bytes,
         first_seen_log=parse_first_seen_log_config_from_env(),
+        popi_operator_proof_mode=popi_operator_proof_mode,
         transcript_auth_mode=transcript_auth_mode,
         heartbeat_require_nonce=(
             os.environ.get("DITTO_HEARTBEAT_REQUIRE_NONCE", "false").strip().lower()
@@ -1475,6 +1491,10 @@ def check_config(config: ApiServerConfig) -> None:
         raise ApiServerConfigError(
             "DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE must be non-negative "
             "(0 uses read-derived default or disables)"
+        )
+    if config.popi_operator_proof_mode not in {"record", "require"}:
+        raise ApiServerConfigError(
+            "DITTO_POPI_OPERATOR_PROOF_MODE must be 'record' or 'require'"
         )
     if config.transcript_auth_mode not in {"enforce", "compat"}:
         raise ApiServerConfigError(

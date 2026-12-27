@@ -114,7 +114,7 @@ Save the initial seed manifest (adjust `blog_post_url` and `shipped_at` to match
 
 Call `upsert_popi_capability` once per entry. It is idempotent on `slug` and updates an existing entry in place. A new entry needs `shipped_at`.
 
-Do not call Platform directly with the admin token. PoPI writes belong in Backroom, which signs each one with the signed-in operator's identity. Platform records that identity, and will refuse unsigned PoPI writes in a later release. `get_popi_status` shows in `operator_proof` whether your session is verified.
+Do not call Platform directly with the admin token. PoPI writes belong in Backroom, which signs each one with the signed-in operator's identity. See [Verified operators](#verified-operators).
 
 Verify via Backroom MCP `list_popi_capabilities` (`{}`) that `count` matches the seeded entries.
 
@@ -279,6 +279,41 @@ To mint without a qualifying result, add `impact_override_reason` and `impact_ov
 Agent receipts minted before this rule keep paying and are labelled "Impact not measured". To record a later test, pass `receipt_id` instead of `evaluation_id`. That changes the public label only. Lowering or revoking a receipt is a separate decision.
 
 Public endpoints, the dashboard and `ditto popi receipts` show the label only. The numbers, metric, sample size, set commitment and date stay in Backroom (`list_popi_impact`).
+
+### Verified operators
+
+Backroom signs every PoPI write with the signed-in operator's identity, and Platform checks that proof on all nine write routes, revoke included. The verified person is recorded, never the name in the request.
+
+The host setting `DITTO_POPI_OPERATOR_PROOF_MODE` decides what happens to a write without a valid proof:
+
+| Mode | Unverified write |
+|---|---|
+| `record` (default) | Accepted, with an alert |
+| `require` | Refused with 403, or 503 if Platform has no secret, with an alert. Nothing changes |
+
+There is no admin route for this setting. Anyone who holds the admin token could use one to switch the check off.
+
+**Checking it.** `get_popi_status` is signed like a write and changes nothing. Read `operator_proof` (your own session), `operator_proof_mode`, and `unverified_writes_7d`. Each unverified write is also a watcher event: `list_watcher_events` with `run_id` `platform:popi-operator-proof`. It names the route and the problem, not the person. At most 200 a day are stored; the server log has all of them.
+
+**Turning it on**
+1. Check that `operator_proof` is `verified` and that `unverified_writes_7d` is all zeros, or that you can explain every entry.
+2. Set `platform_popi_operator_proof_mode: require` in `infra/ansible/host_vars/ditto-platform-prod.yml` and merge it.
+3. From `infra/ansible`, preview and then apply. The playbook changes this one setting and refuses to run if the secret is missing:
+   ```bash
+   GCP_OSLOGIN_USER=YOUR_OS_LOGIN ansible-playbook -i inventory/gcp.yml \
+     playbooks/gcp-platform-popi-operator-proof.yml --limit ditto-platform-prod --check
+   GCP_OSLOGIN_USER=YOUR_OS_LOGIN ansible-playbook -i inventory/gcp.yml \
+     playbooks/gcp-platform-popi-operator-proof.yml --limit ditto-platform-prod
+   ```
+4. Restart Platform by running the Platform deploy workflow for `prod` at the revision that is already live.
+5. Check that `get_popi_status` shows `operator_proof_mode: require` and `operator_proof: verified`.
+
+**If verified operators are refused.** Reads keep working, so `get_popi_status` shows the cause:
+- `invalid`: the two secrets differ, or a clock is more than five minutes out. Install the same secret on both sides.
+- `missing`: Backroom has no secret. Run `apps/backroom/scripts/install-operator-proof-binding.sh`.
+- `unavailable`: Platform has no secret.
+
+If that takes too long, set the mode back to `record` and repeat steps 2 to 5. When rotating the secret, set `record` first, change both sides, check that `operator_proof` is `verified`, then set `require` again.
 
 ---
 

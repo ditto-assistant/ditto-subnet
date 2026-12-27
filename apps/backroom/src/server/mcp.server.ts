@@ -4191,7 +4191,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Get PoPI migration status',
       description:
-        'Read SN118 Proof of Product Improvement (PoPI/PoBI) status: migration mode (off|shadow|hybrid|enforce), cost-cut toggles (disable_continual_retests, disable_dueling_seasons, disable_top5_confirmations, single_pass_generator_gate), active receipt counts across agent/generator/mac_runner_security, gate slice submissions, pending tiebreaker/human review queues, effective 4-bucket shares (agent_popi, generator_pobi, security_popi, gate_slice), top miners, council_loop health, shadow-vs-live weight diff, and operator_proof (verified|missing|invalid|unavailable): whether Platform verifies your signed-in identity, as it does on PoPI writes. Requires backroom:read.',
+        'Read SN118 Proof of Product Improvement (PoPI/PoBI) status: migration mode (off|shadow|hybrid|enforce), cost-cut toggles (disable_continual_retests, disable_dueling_seasons, disable_top5_confirmations, single_pass_generator_gate), active receipt counts across agent/generator/mac_runner_security, gate slice submissions, pending tiebreaker/human review queues, effective 4-bucket shares (agent_popi, generator_pobi, security_popi, gate_slice), top miners, council_loop health, shadow-vs-live weight diff, and operator_proof (verified|missing|invalid|unavailable): whether Platform verifies your signed-in identity, as it does on PoPI writes. operator_proof_mode is record (unverified writes are accepted) or require (refused); unverified_writes_7d counts them, and each is a watcher event. Requires backroom:read.',
       inputSchema: popiStatusInputSchema,
       annotations: toolAnnotations('read'),
     },

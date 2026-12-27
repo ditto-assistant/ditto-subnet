@@ -340,6 +340,9 @@ platform_bounty_live_funding_enabled: false
 platform_bounty_award_funding_coldkey: ""
 
 # GitHub contributor identity. Values stay empty/off outside activated hosts.
+# PoPI admin writes without a verified Backroom operator proof: record or require.
+platform_popi_operator_proof_mode: record
+
 platform_github_link_enabled: false
 platform_github_link_client_id: ""
 platform_github_link_redirect_url: ""

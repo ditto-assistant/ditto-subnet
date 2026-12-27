@@ -201,6 +201,8 @@ export const popiStatusResponseSchema = z.object({
   settings_view: popiSettingsViewSchema,
   as_of: z.string(),
   operator_proof: z.string().nullish(),
+  operator_proof_mode: z.string().nullish(),
+  unverified_writes_7d: z.record(z.string(), z.number()).nullish(),
   active_agent_receipts: z.number().int(),
   active_generator_receipts: z.number().int(),
   active_security_receipts: z.number().int().default(0),

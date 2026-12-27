@@ -1,0 +1,100 @@
+---
+- name: Prove the PoPI operator proof switch changes one setting only
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Create isolated fixture directory
+      ansible.builtin.tempfile:
+        state: directory
+      register: proof_fixture
+
+    - name: Exercise activation and rollback
+      block:
+        - name: Seed production-like settings with a synthetic secret
+          ansible.builtin.copy:
+            dest: "{{ proof_fixture.path }}/.env"
+            content: "POSTGRES_HOST=keep-db\nBACKROOM_PLATFORM_OPERATOR_PROOF_SECRET={{ 'a' * 64 }}\n"
+            mode: "0600"
+
+        - name: Require the proof
+          ansible.builtin.include_role:
+            name: platform_app
+            tasks_from: popi-operator-proof.yml
+          vars:
+            platform_popi_operator_proof_mode: require
+
+        - name: Require the proof a second time
+          ansible.builtin.include_role:
+            name: platform_app
+            tasks_from: popi-operator-proof.yml
+          vars:
+            platform_popi_operator_proof_mode: require
+
+        - name: Read the activated environment
+          ansible.builtin.slurp:
+            src: "{{ proof_fixture.path }}/.env"
+          register: required
+
+        - name: Verify one new setting, everything else kept, and idempotence
+          ansible.builtin.assert:
+            that:
+              - not platform_popi_operator_proof_update.changed
+              - "(required.content | b64decode).startswith('POSTGRES_HOST=keep-db\nBACKROOM_PLATFORM_OPERATOR_PROOF_SECRET=' ~ 'a' * 64)"
+              - "(required.content | b64decode).count('DITTO_POPI_OPERATOR_PROOF_MODE=require\n') == 1"
+
+        - name: Roll back
+          ansible.builtin.include_role:
+            name: platform_app
+            tasks_from: popi-operator-proof.yml
+          vars:
+            platform_popi_operator_proof_mode: record
+
+        - name: Read the rolled-back environment
+          ansible.builtin.slurp:
+            src: "{{ proof_fixture.path }}/.env"
+          register: recorded
+
+        - name: Verify the rollback replaced the setting
+          ansible.builtin.assert:
+            that:
+              - "'DITTO_POPI_OPERATOR_PROOF_MODE=record' in (recorded.content | b64decode)"
+              - "(recorded.content | b64decode).count('DITTO_POPI_OPERATOR_PROOF_MODE=') == 1"
+
+        - name: Remove the secret
+          ansible.builtin.copy:
+            dest: "{{ proof_fixture.path }}/.env"
+            content: "POSTGRES_HOST=keep-db\nBACKROOM_PLATFORM_OPERATOR_PROOF_SECRET=\n"
+            mode: "0600"
+
+        - name: Refuse to require a proof that cannot be verified
+          block:
+            - name: Attempt activation without the secret
+              ansible.builtin.include_role:
+                name: platform_app
+                tasks_from: popi-operator-proof.yml
+              vars:
+                platform_popi_operator_proof_mode: require
+            - name: Fail if the unsafe activation succeeded
+              ansible.builtin.fail:
+                msg: Activation without a secret unexpectedly succeeded
+          rescue:
+            - name: Require the secret check to be the failure
+              ansible.builtin.assert:
+                that: ansible_failed_task.name == 'Refuse to require a proof that Platform cannot verify'
+
+        - name: Read the environment after the refusal
+          ansible.builtin.slurp:
+            src: "{{ proof_fixture.path }}/.env"
+          register: refused
+
+        - name: Verify the refusal changed nothing
+          ansible.builtin.assert:
+            that: "'POPI_OPERATOR_PROOF_MODE' not in (refused.content | b64decode)"
+      vars:
+        platform_root: "{{ proof_fixture.path }}"
+      always:
+        - name: Remove only this test's fixture directory
+          ansible.builtin.file:
+            path: "{{ proof_fixture.path }}"
+            state: absent

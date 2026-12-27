@@ -45720,6 +45720,8 @@ export interface components {
             gate_slice_active_submissions: number;
             /** Operator Proof */
             operator_proof?: string | null;
+            /** Operator Proof Mode */
+            operator_proof_mode?: string | null;
             /** Pending Human Review Count */
             pending_human_review_count: number;
             /** Pending Tiebreaker Count */
@@ -45736,6 +45738,10 @@ export interface components {
             shadow_vs_live_diff: components["schemas"]["PopiWeightDiffEntry"][];
             /** Top Miners */
             top_miners: components["schemas"]["PopiMinerWeightRow"][];
+            /** Unverified Writes 7D */
+            unverified_writes_7d?: {
+                [key: string]: number;
+            } | null;
         };
         /**
          * PopiTrackInstruction
