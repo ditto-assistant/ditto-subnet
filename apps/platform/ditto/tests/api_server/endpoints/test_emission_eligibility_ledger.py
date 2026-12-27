@@ -98,6 +98,7 @@ async def _seed(
     sha256: str,
     agent_id: UUID | None = None,
     created_at: datetime = _NOW - timedelta(days=3),
+    shadow: bool = False,
 ) -> UUID:
     agent_id = agent_id or uuid4()
     async with session.begin():
@@ -109,6 +110,7 @@ async def _seed(
                 sha256=sha256,
                 status=AgentStatus.SCORED,
                 created_at=created_at,
+                shadow=shadow,
             )
         )
         await session.flush()
@@ -324,6 +326,72 @@ class TestValidatorLedger:
         # Eligible from the boundary onward, with nothing owed for the held
         # period: there is no back-pay field anywhere in this payload.
         assert [entry.agent_id for entry in next_window.entries] == [leader, runner_up]
+
+
+class TestShadowSubmissions:
+    """A shadow run is graded for feedback only. The wire entry has no ``eligible``
+    field, so the validator cannot tell it apart: the ledger must not serve it."""
+
+    @pytest.mark.parametrize("requester", [_VALIDATOR, None], ids=["live", "pin"])
+    async def test_a_shadow_only_owner_is_not_served(
+        self,
+        app: FastAPI,
+        session: AsyncSession,
+        session_maker: async_sessionmaker[AsyncSession],
+        requester: str | None,
+    ) -> None:
+        _install(app, session_maker)
+        leader, runner_up = await _two_miners(session)
+
+        async def snapshot() -> Any:
+            async with session_maker() as read_session:
+                context = await resolve_ledger_context(
+                    app.state, read_session, now=_NOW
+                )
+                return await materialize_ledger_snapshot(
+                    app.state,
+                    read_session,
+                    context=context,
+                    now=_NOW,
+                    requesting_validator_hotkey=requester,
+                )
+
+        before = await snapshot()
+        shadow = await _seed(
+            session,
+            hotkey="5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y",
+            name="shadow",
+            composite=0.99,
+            sha256="ef" * 32,
+            shadow=True,
+        )
+        after = await snapshot()
+
+        assert [entry.agent_id for entry in after.entries] == [leader, runner_up]
+        assert shadow not in after.owner_roots
+        # Every other row is served exactly as it was without the shadow run.
+        assert after.entries == before.entries
+        assert after.owner_roots == before.owner_roots
+
+    async def test_a_shadow_run_does_not_cost_its_owner_the_ranked_row(
+        self,
+        app: FastAPI,
+        session: AsyncSession,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install(app, session_maker)
+        leader, runner_up = await _two_miners(session)
+        await _seed(
+            session,
+            hotkey=_LEADER_HOTKEY,
+            name="leader",
+            composite=0.99,
+            sha256="ef" * 32,
+            created_at=_NOW - timedelta(days=1),
+            shadow=True,
+        )
+        snapshot = await _snapshot(app, session)
+        assert [entry.agent_id for entry in snapshot.entries] == [leader, runner_up]
 
 
 class TestPublicBoard:
