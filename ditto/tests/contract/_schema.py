@@ -105,6 +105,12 @@ MINER_MODELS = {
         "UploadCheckResponse",
         "UploadAgentResponse",
     ],
+    "ditto.api_models.upload_credits": [
+        "UploadCreditsRequest",
+        "UploadCreditProof",
+        "UploadCreditView",
+        "UploadCreditsResponse",
+    ],
     "ditto.api_models.retrieval": [
         "AgentResponse",
         "AgentStatusResponse",

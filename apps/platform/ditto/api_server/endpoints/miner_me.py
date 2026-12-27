@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 from uuid import UUID, uuid4
 
 from fastapi import (
@@ -34,8 +34,13 @@ from ditto.api_models.miner_session import (
     PublicMinerReview,
     PublicMinerSubmission,
 )
+from ditto.api_models.upload_credits import UploadCreditsResponse
 from ditto.api_server.deferred_source_review import public_review_reason
-from ditto.api_server.dependencies import get_session, get_storage_client
+from ditto.api_server.dependencies import (
+    get_chain_client,
+    get_session,
+    get_storage_client,
+)
 from ditto.api_server.endpoints.miner_auth import (
     require_scope,
     resolve_miner_session,
@@ -66,6 +71,7 @@ from ditto.api_server.no_store import no_store
 from ditto.api_server.storage import S3StorageClient
 from ditto.api_server.storage.errors import ObjectUploadFailedError
 from ditto.api_server.submission_status import closed_submission_statuses
+from ditto.api_server.upload_credits import load_upload_credits
 from ditto.db.models import AthReview
 from ditto.db.queries.benchmark_rollout import active_bench_version
 from ditto.db.queries.miner_avatars import (
@@ -83,9 +89,13 @@ from ditto.db.queries.miner_sessions import (
 )
 from ditto.db.queries.name_claims import active_handle_claims
 
+if TYPE_CHECKING:
+    from ditto.chain import ChainClient
+
 router = APIRouter(prefix="/me", tags=["miner-me"], dependencies=[Depends(no_store)])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 StorageDep = Annotated[S3StorageClient, Depends(get_storage_client)]
+ChainDep = Annotated["ChainClient", Depends(get_chain_client)]
 
 
 def _session_view(row, *, now: datetime) -> MinerSessionView:
@@ -152,7 +162,10 @@ def miner_commands(*, network: str, scopes: str) -> list[MinerCommand]:
                     network=network,
                     argv="upload --path ./dittobench-submission.tgz",
                 ),
-                reason="Uploading spends TAO and must be signed locally.",
+                reason=(
+                    "Uploading must be signed locally. It uses a free upload credit "
+                    "if you have one, and pays TAO if not."
+                ),
                 submit_url="/api/v1/upload/agent",
             )
         )
@@ -215,6 +228,24 @@ async def me(request: Request, session: SessionDep) -> MinerMeResponse:
         avatar_url=public_avatar_path(row.miner_hotkey) if avatar else None,
         profile_url=f"/miner/{row.miner_hotkey}",
         commands=miner_commands(network=_network(request), scopes=row.scopes),
+    )
+
+
+@router.get("/upload-credits", response_model=UploadCreditsResponse)
+async def my_upload_credits(
+    request: Request, session: SessionDep, chain: ChainDep
+) -> UploadCreditsResponse:
+    """The free upload credits the signed-in hotkey can use, for display."""
+    async with session.begin():
+        row, _token = await resolve_miner_session(request, session)
+        require_scope(row, "read")
+        hotkey = row.miner_hotkey
+    return await load_upload_credits(
+        session,
+        chain,
+        hotkey=hotkey,
+        netuid=request.app.state.config.chain.netuid,
+        with_proof=False,
     )
 
 

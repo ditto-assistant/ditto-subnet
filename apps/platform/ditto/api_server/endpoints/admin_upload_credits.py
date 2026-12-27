@@ -26,6 +26,7 @@ from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.api_server.operator_proof import observe_operator_proof
 from ditto.db.queries.payments import OPERATOR_GRANT_CREDIT_TTL
 from ditto.db.queries.upload_credit_grants import (
+    GRANT_BLOCK_NUMBER,
     GrantRefusal,
     UploadCreditGrantRow,
     UploadCreditRefusedError,
@@ -73,10 +74,9 @@ def _view(row: UploadCreditGrantRow) -> UploadCreditGrantView:
             "state": row.state,
             "expires_at": row.expires_at,
             "spent_agent_id": row.spent_agent_id,
-            # The CLI needs a block number, but a credit has no block. Platform
-            # finds the credit by hash and index and never reads the number.
             "upload_flags": (
-                f"--payment-block-hash {grant.block_hash} --payment-block-number 1 "
+                f"--payment-block-hash {grant.block_hash} "
+                f"--payment-block-number {GRANT_BLOCK_NUMBER} "
                 f"--payment-extrinsic-index {grant.extrinsic_index}"
             ),
         }

@@ -289,6 +289,47 @@ confirmation, pays on chain, uploads the signed archive, and prints the agent
 ID. Use `-y` only when automation is intended to accept the live TAO fee without
 an interactive confirmation.
 
+### Free upload credits
+
+When Ditto's own failure cost you a paid upload, Ditto may give you a free
+upload credit. You do not need a code or a payment proof: run `ditto upload` as
+usual. Before it asks for any TAO, the CLI finds your credit and asks:
+
+```text
+You have a free upload credit (from doctors v5, expires March 27, 2027). Use it? [Y/n]
+```
+
+Press Enter and the upload costs nothing. With several credits, the CLI uses the
+one that expires first and says how many are left. To see your credits:
+
+```sh
+uv run ditto --network finney credits --coldkey default --hotkey default
+```
+
+They are also on the **submissions** tab after you
+[sign in](https://dittobench.ai/#/reviews).
+
+- **Who can use it.** A credit belongs to the coldkey that made the original
+  upload. Any hotkey that coldkey owns and has registered on SN118 can use it.
+  Platform reads the owner from the chain each time.
+- **Scripts.** `--use-credit` uses a credit without a question and never pays: it
+  stops if you have none. `--no-credit` keeps your credits and pays the fee.
+  `-y` uses a credit when you have one, and pays only when you do not.
+- **If Platform cannot be reached**, the CLI says so and asks before you pay.
+  With `-y` it stops instead of paying.
+- **If the upload is refused** (for example a bad archive or a reserved name),
+  the credit is not used. If the connection drops, run the same command again:
+  it repeats that upload with the same credit.
+- **After the upload is accepted**, the credit is used, like a paid fee. Screening
+  or scoring that fails because of Ditto is retried for free. If your archive does
+  not build or your agent fails, the credit is not given back.
+- One credit pays for one upload, not for a readmission or a generator.
+
+An older CLI cannot find credits. It stops before paying and tells you to update
+(`git pull && uv sync`, or use the `uvx` command, which gets the newest version).
+
+### Payment recovery
+
 The CLI saves a finalized payment proof locally before uploading and retries
 short-lived gateway and service failures automatically. If every attempt fails,
 run the same command again with the same local tarball, hotkey, and agent name;

@@ -90,6 +90,10 @@ from ditto.api_models.miner_seed_billing import (
     MinerSeedBillingResponse,
     MinerSeedBillingUpdateRequest,
 )
+from ditto.api_models.upload_credits import (
+    UploadCreditsRequest,
+    UploadCreditsResponse,
+)
 from ditto.miner_cli.errors import (
     AgentNotFoundError,
     ApiResponseError,
@@ -278,6 +282,23 @@ class ApiClient:
             raise ApiResponseError(_format_error(response, prefix="submission terms"))
         result: dict[str, Any] = response.json()
         return result
+
+    # ---- /upload/credits ------------------------------------------------
+
+    def post_upload_credits(self, body: UploadCreditsRequest) -> UploadCreditsResponse:
+        """List the free upload credits of the coldkey that owns this hotkey.
+
+        Any other answer than 200 raises, a 404 from an older Platform included:
+        the caller must never read a failure as "no credits".
+        """
+        response = self._request(
+            "POST", "/api/v1/upload/credits", json=body.model_dump(mode="json")
+        )
+        if response.status_code in _RETRYABLE_UPLOAD_STATUS_CODES:
+            raise TransientApiError(_format_error(response, prefix="upload-credits"))
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="upload-credits"))
+        return UploadCreditsResponse.model_validate(response.json())
 
     # ---- /upload/check --------------------------------------------------
 

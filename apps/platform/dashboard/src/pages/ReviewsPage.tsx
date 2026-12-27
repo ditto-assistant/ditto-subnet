@@ -13,6 +13,7 @@ import {
 } from "../components/account/ColdkeyDittoLink";
 import type { ColdkeyLink, DittoAccountLink, DittoLinkAvailability } from "../lib/ditto-link";
 import { SubmissionDownload } from "../components/account/SubmissionDownload";
+import { UploadCredits } from "../components/account/UploadCredits";
 import { authJSON, postJSON } from "../lib/api";
 import { copyText } from "../lib/copy";
 import { dashboardHref, fullEntityHref, spaHref, spaQuery } from "../lib/router";
@@ -1275,6 +1276,7 @@ function AccountPanel(): JSX.Element {
         </Show>
       </Show>
       <Show when={tab() === "submissions"}>
+        <UploadCredits />
         <div class="account-card">
           <h3>My submissions</h3>
           <Show when={subs().length} fallback={<p class="muted">No submissions yet.</p>}>

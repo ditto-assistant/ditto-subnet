@@ -9,6 +9,8 @@ Glues every other module together. Walk:
    rejection is 1101 (hotkey not registered), offer to recycle the live
    registration cost, then re-check and continue
 5. Verify the selected coldkey owns the hotkey on chain
+   Before the check, ask Platform for a free upload credit and offer it. An
+   upload that uses one skips steps 6-8 and sends no TAO
 6. Use the TAO fee + destination atomically bound to the admission reservation
    (fall back to GET /upload/eval-pricing during an older-server rollout)
 7. Show payment preview + interactive confirm (skipped by --yes)
@@ -72,6 +74,7 @@ from ditto.miner_cli.models import (
 from ditto.miner_cli.network import resolve_network
 from ditto.miner_cli.payment import preflight_payment_signer, submit_eval_payment
 from ditto.miner_cli.preferences import (
+    UPLOAD_CREDITS_BUCKET,
     AgentWalletIdentity,
     clear_pending_payment,
     load_agent_name,
@@ -86,6 +89,7 @@ from ditto.miner_cli.registration import quote_registration, submit_registration
 from ditto.miner_cli.signing import sign_upload_payload
 from ditto.miner_cli.submission_terms import show_submission_terms
 from ditto.miner_cli.tar_validator import run_preflight
+from ditto.miner_cli.upload_credits import CreditOffer, offer_upload_credit
 from ditto.miner_cli.wallet import load_wallet
 
 if TYPE_CHECKING:
@@ -98,6 +102,9 @@ logger = logging.getLogger(__name__)
 MEMORY_COMPETITION = "memory"
 AGENT_UPLOAD_FEE_PURPOSE = "memory competition agent upload fee"
 _BLOCK_HASH_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
+# Where a receipt came from when it is a free upload credit and not a payment:
+# just offered, or saved by an unconfirmed run of this same upload.
+_CREDIT_SOURCES = frozenset({"credit", "saved_credit"})
 _UPLOAD_RETRY_DELAYS_S = (2.0, 4.0, 8.0, 16.0, 30.0, 30.0)
 
 # How long to keep re-checking after a finalized registration. The platform
@@ -180,7 +187,24 @@ def add_subparser(
         "--yes",
         dest="yes",
         action="store_true",
-        help="Skip interactive payment confirmation. For scripted use.",
+        help=(
+            "Skip interactive payment confirmation. For scripted use. Uses a free "
+            "upload credit when you have one, and pays only when you do not."
+        ),
+    )
+    credit = parser.add_mutually_exclusive_group()
+    credit.add_argument(
+        "--use-credit",
+        action="store_true",
+        help=(
+            "Use a free upload credit without asking, the one that expires first. "
+            "Stops without paying if you have none."
+        ),
+    )
+    credit.add_argument(
+        "--no-credit",
+        action="store_true",
+        help="Keep your free upload credits and pay the fee.",
     )
     parser.add_argument(
         "--register",
@@ -345,6 +369,7 @@ def _run_upload(
         raise MinerCliError("agent name must be 1-64 characters")
 
     allow_identical_rescore = bool(getattr(args, "allow_identical_rescore", False))
+    no_credit = bool(getattr(args, "no_credit", False))
 
     previous_wallet = load_previous_agent_wallet(
         network=network_name,
@@ -394,8 +419,22 @@ def _run_upload(
             name=agent_name,
             sha256=preflight.sha256,
         )
+        credit_receipt = (
+            load_pending_payment(
+                network=network_name,
+                hotkey=handle.hotkey_ss58,
+                name=agent_name,
+                sha256=preflight.sha256,
+                bucket=UPLOAD_CREDITS_BUCKET,
+            )
+            if receipt is None and not no_credit
+            else None
+        )
         if receipt is not None:
             receipt_source = "saved"
+        elif credit_receipt is not None:
+            receipt = credit_receipt
+            receipt_source = "saved_credit"
         elif cla_error is not None:
             # Only an exact saved retry is exempt from current consent. A
             # reassigned credit is a new contribution and would be refused, so
@@ -422,6 +461,35 @@ def _run_upload(
         # Informational; Platform enforces every term itself.
         show_submission_terms(client, MEMORY_COMPETITION)
 
+        def _offer_credit() -> CreditOffer:
+            return offer_upload_credit(
+                client,
+                handle=handle,
+                live_wallet=live_wallet,
+                use_credit=bool(getattr(args, "use_credit", False)),
+                no_credit=no_credit,
+                assume_yes=args.yes,
+            )
+
+        def _clear_saved_credit(used: PaymentReceipt) -> None:
+            clear_pending_payment(
+                network=network_name,
+                hotkey=handle.hotkey_ss58,
+                name=agent_name,
+                sha256=preflight.sha256,
+                payment=used,
+                bucket=UPLOAD_CREDITS_BUCKET,
+            )
+
+        # Before anything can lead to a payment. A receipt in hand is already
+        # paid for, so it goes first and the credit stays for later.
+        offer = CreditOffer()
+        if receipt is None:
+            offer = _offer_credit()
+            if offer.receipt is not None:
+                receipt = offer.receipt
+                receipt_source = "credit"
+
         def _check(candidate_receipt: PaymentReceipt | None):
             signature, signature_timestamp, signature_nonce = _fresh_signature()
             return client.post_upload_check(
@@ -435,6 +503,7 @@ def _run_upload(
                     signature_nonce=signature_nonce,
                     allow_identical_rescore=allow_identical_rescore,
                     reserve_submission_slot=True,
+                    pay_without_credit=offer.pay_without_credit,
                     payment_block_hash=(
                         candidate_receipt.block_hash if candidate_receipt else None
                     ),
@@ -456,13 +525,20 @@ def _run_upload(
         ) as error:
             if receipt is None:
                 raise
+            if receipt_source in _CREDIT_SOURCES:
+                # Used elsewhere or expired since. The error says so, and the
+                # next run asks Platform for the credits that are left.
+                _clear_saved_credit(receipt)
+                raise
             if cla_error is not None:
                 # Only the exact recovery was exempt from current consent. A
                 # replacement payment is a new contribution, so report the
                 # requirement before asking to pay again.
                 raise MinerCliError(cla_error) from None
-            _authorize_replacement_payment(args=args, error=error, receipt=receipt)
-            check_response = _check(None)
+            offer = _offer_credit()
+            if offer.receipt is None:
+                _authorize_replacement_payment(args=args, error=error, receipt=receipt)
+            check_response = _check(offer.receipt)
             if check_response.ok and check_response.admission_token is not None:
                 _retire_rejected_saved_payment(
                     receipt_source=receipt_source,
@@ -473,8 +549,8 @@ def _run_upload(
                     network=network_name,
                     payment=receipt,
                 )
-                receipt = None
-                receipt_source = None
+                receipt = offer.receipt
+                receipt_source = "credit" if receipt is not None else None
                 reassigned_payment = None
         if not check_response.ok:
             _print_rejections(check_response)
@@ -487,6 +563,13 @@ def _run_upload(
                     chain_endpoint=chain_endpoint,
                     check_response=check_response,
                 )
+                # The chain names the owner of a new hotkey only now, so a
+                # credit could not be found before.
+                if receipt is None and not offer.owner_known:
+                    offer = _offer_credit()
+                    if offer.receipt is not None:
+                        receipt = offer.receipt
+                        receipt_source = "credit"
                 # The platform confirms registration at a finalized block
                 # through a read it shares for one block, so a just-finalized
                 # registration may not be visible to /upload/check immediately.
@@ -571,6 +654,12 @@ def _run_upload(
             else:
                 pricing = client.get_eval_pricing()
 
+            if offer.lookup_failed:
+                print(
+                    "\nDitto could not check if you have a free upload credit. If "
+                    "you may have one, answer N and run this again later.",
+                    file=sys.stderr,
+                )
             confirm_payment(
                 amount_rao=pricing.amount_rao,
                 dest_address=pricing.send_address,
@@ -608,6 +697,23 @@ def _run_upload(
                     "keep the printed proof if upload fails",
                     file=sys.stderr,
                 )
+        elif receipt_source in _CREDIT_SOURCES:
+            # Kept until Platform confirms, so repeating this upload after a lost
+            # answer returns the same agent instead of using another credit.
+            save_pending_payment(
+                network=network_name,
+                hotkey=handle.hotkey_ss58,
+                name=agent_name,
+                sha256=preflight.sha256,
+                payment=receipt,
+                bucket=UPLOAD_CREDITS_BUCKET,
+            )
+            if receipt_source == "saved_credit":
+                print(
+                    "repeating your earlier upload with the same free credit; no TAO "
+                    "will be sent",
+                    file=sys.stderr,
+                )
         else:
             print(
                 (
@@ -642,7 +748,24 @@ def _run_upload(
                 admission_token=admission_token,
                 allow_identical_rescore=allow_identical_rescore,
             )
-        except ApiResponseError:
+        except ApiResponseError as error:
+            if receipt_source in _CREDIT_SOURCES:
+                if isinstance(error, TransientApiError):
+                    print(
+                        "\nDitto did not confirm the upload. Nothing was charged. Run "
+                        "the same command again: it repeats this upload with the same "
+                        "free credit.",
+                        file=sys.stderr,
+                    )
+                else:
+                    _clear_saved_credit(receipt)
+                    print(
+                        "\nDitto did not accept the upload, so it did not use your "
+                        "free credit and nothing was charged. Fix the problem below "
+                        "and run `ditto upload` again.",
+                        file=sys.stderr,
+                    )
+                raise
             # Money is on chain. Any post-payment API failure (server
             # rejection OR transport error like connect-refused / timeout)
             # must surface the proof so the miner can take it to support.
@@ -673,7 +796,9 @@ def _run_upload(
     print(result.agent_id)
     # A duplicate race banks the payment without spending it. Keep its receipt
     # so the next upload can recover that credit instead of sending more TAO.
-    if result.payment_disposition != "reusable_credit" and not clear_pending_payment(
+    if receipt_source in _CREDIT_SOURCES:
+        _clear_saved_credit(receipt)
+    elif result.payment_disposition != "reusable_credit" and not clear_pending_payment(
         network=network_name,
         hotkey=handle.hotkey_ss58,
         name=agent_name,
@@ -711,10 +836,15 @@ def _run_upload(
                 else ""
             )
             + ".\n"
-            "Your payment was NOT spent -- the platform banked it as a reusable "
-            "credit, and your next upload of different source will consume it "
-            "with no new transfer.\n"
-            "To deliberately buy a second, independently seeded run of these "
+            + (
+                "Your free upload credit was NOT used. It stays for your next upload "
+                "of different source.\n"
+                if receipt_source in _CREDIT_SOURCES
+                else "Your payment was NOT spent -- the platform banked it as a "
+                "reusable credit, and your next upload of different source will "
+                "consume it with no new transfer.\n"
+            )
+            + "To deliberately buy a second, independently seeded run of these "
             "exact bytes, resubmit with --allow-identical-rescore.\n"
             f"poll the existing submission with:\n  ditto status {result.agent_id}",
             file=sys.stderr,
@@ -723,7 +853,9 @@ def _run_upload(
     print(
         f"\nupload succeeded: {agent_name} · submission v{result.version}"
         + (
-            " (funded by your reusable credit; no new transfer was sent)"
+            " (paid with your free upload credit; no TAO was sent)"
+            if receipt_source in _CREDIT_SOURCES
+            else " (funded by your reusable credit; no new transfer was sent)"
             if result.payment_disposition == "credit_consumed"
             else ""
         )

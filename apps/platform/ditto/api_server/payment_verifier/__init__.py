@@ -38,6 +38,8 @@ from ditto.api_server.payment_verifier.errors import (
     PaymentReplayedError,
     PaymentSignerMismatch,
     PaymentVerifierError,
+    UploadCreditExpired,
+    UploadCreditRefused,
 )
 from ditto.api_server.payment_verifier.factory import create_payment_verifier
 from ditto.api_server.payment_verifier.models import PaymentProof, VerifiedPayment
@@ -59,6 +61,8 @@ __all__ = [
     "PaymentDestinationMismatch",
     "PaymentSignerMismatch",
     "PaymentReplayedError",
+    "UploadCreditExpired",
+    "UploadCreditRefused",
     # Factory
     "create_payment_verifier",
 ]

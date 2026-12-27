@@ -54,6 +54,8 @@ from ditto.api_server.payment_verifier import (
     PaymentReplayedError,
     PaymentSignerMismatch,
     PaymentVerifierError,
+    UploadCreditExpired,
+    UploadCreditRefused,
 )
 from ditto.api_server.pricing import (
     MalformedPriceError,
@@ -445,7 +447,9 @@ def register_exception_handlers(app: FastAPI) -> None:
         return envelope_response(
             402,
             ERROR_CODE_PAYMENT_RECOVERY_EXPIRED,
-            "payment recovery window expired",
+            str(exc)
+            if isinstance(exc, UploadCreditExpired)
+            else "payment recovery window expired",
         )
 
     @app.exception_handler(PaymentDestinationMismatch)
@@ -490,7 +494,11 @@ def register_exception_handlers(app: FastAPI) -> None:
         # replay would fall through to the 3200 catch-all below.
         logger.info(f"payment replay rejected: {exc}")
         return envelope_response(
-            402, ERROR_CODE_PAYMENT_REPLAYED, "payment proof already used"
+            402,
+            ERROR_CODE_PAYMENT_REPLAYED,
+            str(exc)
+            if isinstance(exc, UploadCreditRefused)
+            else "payment proof already used",
         )
 
     @app.exception_handler(PaymentVerifierError)

@@ -269,6 +269,10 @@ uv run ditto --network finney upload --path ... --name ... --coldkey ... --hotke
 Do not put keys, `.env`, or host Docker sockets in the image. Follow
 [`docs/MINER.md`](../../../docs/MINER.md) for wallet, fee, and status.
 
+If the owner has a free upload credit, `ditto upload` finds it and offers it
+before any payment. Add `--use-credit` in a script: it never pays. `ditto credits`
+lists them. Never ask a miner for a credit's hash or payment flags.
+
 ### Readmission (SN-485)
 
 When an era changes and a scored agent was not carried into it, the miner

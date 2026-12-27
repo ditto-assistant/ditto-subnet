@@ -76,6 +76,14 @@ class UploadCheckRequest(BaseModel):
     reserve_submission_slot: bool = False
     """Ask the platform to reserve eligibility before any payment is sent."""
 
+    pay_without_credit: bool = False
+    """The miner chose to pay although the owner may have a free upload credit.
+
+    Without it, a check that would lead to a payment is refused with 1107 while
+    the owner has an unspent credit. Older clients never send it, so they are
+    told to update instead of being charged.
+    """
+
     payment_block_hash: Annotated[str, Field(pattern=_BLOCK_HASH_PATTERN)] | None = None
     payment_block_number: Annotated[int, Field(ge=1)] | None = None
     payment_extrinsic_index: Annotated[int, Field(ge=0)] | None = None

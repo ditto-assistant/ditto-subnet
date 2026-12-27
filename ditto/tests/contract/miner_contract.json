@@ -767,6 +767,10 @@
         ],
         "default": null
       },
+      "pay_without_credit": {
+        "default": false,
+        "type": "boolean"
+      },
       "payment_block_hash": {
         "anyOf": [
           {
@@ -1022,6 +1026,274 @@
       "ok",
       "error_codes",
       "messages"
+    ],
+    "type": "object"
+  },
+  "upload_credits.UploadCreditProof": {
+    "properties": {
+      "block_hash": {
+        "pattern": "^0x[0-9a-fA-F]{64}$",
+        "type": "string"
+      },
+      "block_number": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "extrinsic_index": {
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "block_hash",
+      "block_number",
+      "extrinsic_index"
+    ],
+    "type": "object"
+  },
+  "upload_credits.UploadCreditView": {
+    "$defs": {
+      "UploadCreditProof": {
+        "properties": {
+          "block_hash": {
+            "pattern": "^0x[0-9a-fA-F]{64}$",
+            "type": "string"
+          },
+          "block_number": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "extrinsic_index": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "block_hash",
+          "block_number",
+          "extrinsic_index"
+        ],
+        "type": "object"
+      }
+    },
+    "properties": {
+      "expires_at": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "granted_at": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "original_agent_name": {
+        "type": "string"
+      },
+      "original_agent_version": {
+        "anyOf": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "proof": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/UploadCreditProof"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "state": {
+        "enum": [
+          "unspent",
+          "spent",
+          "expired"
+        ],
+        "type": "string"
+      },
+      "used_by_agent_name": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "used_by_agent_version": {
+        "anyOf": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      }
+    },
+    "required": [
+      "original_agent_name",
+      "state",
+      "granted_at",
+      "expires_at"
+    ],
+    "type": "object"
+  },
+  "upload_credits.UploadCreditsRequest": {
+    "properties": {
+      "hotkey": {
+        "pattern": "^[1-9A-HJ-NP-Za-km-z]{47,48}$",
+        "type": "string"
+      },
+      "signature": {
+        "pattern": "^[0-9a-fA-F]{128}$",
+        "type": "string"
+      },
+      "signature_nonce": {
+        "format": "uuid4",
+        "type": "string"
+      },
+      "signature_timestamp": {
+        "maximum": 9223372036854775807,
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "hotkey",
+      "signature",
+      "signature_timestamp",
+      "signature_nonce"
+    ],
+    "type": "object"
+  },
+  "upload_credits.UploadCreditsResponse": {
+    "$defs": {
+      "UploadCreditProof": {
+        "properties": {
+          "block_hash": {
+            "pattern": "^0x[0-9a-fA-F]{64}$",
+            "type": "string"
+          },
+          "block_number": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "extrinsic_index": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "block_hash",
+          "block_number",
+          "extrinsic_index"
+        ],
+        "type": "object"
+      },
+      "UploadCreditView": {
+        "properties": {
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "granted_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "original_agent_name": {
+            "type": "string"
+          },
+          "original_agent_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "proof": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/UploadCreditProof"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "state": {
+            "enum": [
+              "unspent",
+              "spent",
+              "expired"
+            ],
+            "type": "string"
+          },
+          "used_by_agent_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "used_by_agent_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "original_agent_name",
+          "state",
+          "granted_at",
+          "expires_at"
+        ],
+        "type": "object"
+      }
+    },
+    "properties": {
+      "credits": {
+        "items": {
+          "$ref": "#/$defs/UploadCreditView"
+        },
+        "type": "array"
+      },
+      "hotkey_registered": {
+        "type": "boolean"
+      },
+      "owner_known": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "hotkey_registered",
+      "owner_known",
+      "credits"
     ],
     "type": "object"
   }
