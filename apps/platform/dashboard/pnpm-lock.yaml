@@ -14,8 +14,8 @@ importers:
   .:
     dependencies:
       '@tanstack/solid-query':
-        specifier: 5.108.8
-        version: 5.108.8(solid-js@1.9.20)
+        specifier: 5.108.9
+        version: 5.108.9(solid-js@1.9.20)
       solid-js:
         specifier: 1.9.20
         version: 1.9.20
@@ -408,11 +408,11 @@ packages:
   '@standard-schema/spec@1.1.0':
     resolution: {integrity: sha512-l2aFy5jALhniG5HgqrD6jXLi/rUWrKvqN/qJx6yoJsgKhblVd+iqqU4RCXavm/jPityDo5TCvKMnpjKnOriy0w==}
 
-  '@tanstack/query-core@5.108.8':
-    resolution: {integrity: sha512-oApytzRNEEVTo+dA+a0vWyhFyQ5ohCo/4en6mSbm6pAdfB1jt2UAlIndfQXdaIyiup9RC8c5kd7UoRzQqQWUkQ==}
+  '@tanstack/query-core@5.108.9':
+    resolution: {integrity: sha512-ymbA7PTXmWQPAxCnw6FyOzsQuUQih6RbA0SE3hUIVitjIbgR0uni2RBg/hmCs5TiPJlQTidtDfwK6DRUrb7zRw==}
 
-  '@tanstack/solid-query@5.108.8':
-    resolution: {integrity: sha512-UhNgnTQNE8PFpxXevJiIRq+Nti48S+uXX6sLkphxoEM+PHqzo4Hzviia+jjIMNjJ1V0O3+/8GCIN0zroqh9WPg==}
+  '@tanstack/solid-query@5.108.9':
+    resolution: {integrity: sha512-2CeGgO4vefrYhsvOAbtmCi29rQrA8GpUwuIkddNw9mLXGciO3Eq/6ojPn+nqGHL8nVxkYN0fDmbikQTJPiI1aQ==}
     peerDependencies:
       solid-js: ^1.6.0
 
@@ -1461,11 +1461,11 @@ snapshots:
 
   '@standard-schema/spec@1.1.0': {}
 
-  '@tanstack/query-core@5.108.8': {}
+  '@tanstack/query-core@5.108.9': {}
 
-  '@tanstack/solid-query@5.108.8(solid-js@1.9.20)':
+  '@tanstack/solid-query@5.108.9(solid-js@1.9.20)':
     dependencies:
-      '@tanstack/query-core': 5.108.8
+      '@tanstack/query-core': 5.108.9
       solid-js: 1.9.20
 
   '@testing-library/dom@10.4.1':
