@@ -182,8 +182,8 @@ run "enabled_executor_shape" {
   assert {
     condition = (
       local.executor_config.models.executor.repository == "ditto/qwen35-9b-codemode-executor" &&
-      local.executor_config.models.executor.revision == "v6.3-fp8" &&
-      local.executor_config.models.executor.sha256["model-00001-of-00003.safetensors"] == "efcd6515a7f2ce647cd837c73ab985f9059a8fc8fa547e75d40f49ec754f6ae3" &&
+      local.executor_config.models.executor.revision == "v6.4-fp8" &&
+      local.executor_config.models.executor.sha256["model-00001-of-00003.safetensors"] == "90181d4f940b6c9c9bcf1b451f0fc3a73843d477ea1209d8a087e388e607eb84" &&
       local.executor_config.models.executor.sha256["model.safetensors.index.json"] == "8793f2af7f0fcea6cd497fbe9711f6429a4f6c3f86b98350a170176db731def0" &&
       local.executor_config.models.cpm.revision == "v2-r16-warm" &&
       local.executor_config.models.cpm.sha256["span_head.safetensors"] == "2a472fd876af360437ad6319a2b6fb0620624b61938eed2923c448496f2658d7" &&
@@ -193,7 +193,7 @@ run "enabled_executor_shape" {
       local.executor_config.models.tools_head_v2.revision == "v2-0.6b-merged" &&
       local.executor_config.models.tools_head_v2.sha256["model.safetensors"] == "e7ff538e5e57f705320473aa908ab6355a2dec09c8708f9caad83ce6ec4cb777"
     )
-    error_message = "The boot pulls executor v6.3-fp8, CPM v2-r16-warm on its pinned base, DocPointer v2 0.6B distilled, and Tools Head v2 0.6B, all files pinned."
+    error_message = "The boot pulls executor v6.4-fp8, CPM v2-r16-warm on its pinned base, DocPointer v2 0.6B distilled, and Tools Head v2 0.6B, all files pinned."
   }
   assert {
     condition     = alltrue([for m in values(local.executor_config.models) : length(m.sha256) > 0 && contains(["hippius", "huggingface"], m.source)])
@@ -387,13 +387,13 @@ run "rejects_docpointer_v2_mixing_single_and_sharded_weights" {
   command = plan
   variables {
     docpointer_v2_sha256 = {
-      "config.json"                    = "71cefc44ad3bb309147caf795e2e12eb5b27724e740a7376322b34d6d0f056a5"
-      "merges.txt"                     = "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
-      "model.safetensors"              = "66b909f43432e23177f3762ccd9a3878d0108c6bb3b0a4a1b5d91984ab4a1a48"
-      "model.safetensors.index.json"   = "dc1f9b1f04f580c196828b455251ec7f8f5d6521a90c9efeb03377ebc9945cee"
-      "tokenizer.json"                 = "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a"
-      "tokenizer_config.json"          = "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0"
-      "vocab.json"                     = "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+      "config.json"                  = "71cefc44ad3bb309147caf795e2e12eb5b27724e740a7376322b34d6d0f056a5"
+      "merges.txt"                   = "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
+      "model.safetensors"            = "66b909f43432e23177f3762ccd9a3878d0108c6bb3b0a4a1b5d91984ab4a1a48"
+      "model.safetensors.index.json" = "dc1f9b1f04f580c196828b455251ec7f8f5d6521a90c9efeb03377ebc9945cee"
+      "tokenizer.json"               = "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a"
+      "tokenizer_config.json"        = "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0"
+      "vocab.json"                   = "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
     }
   }
   expect_failures = [var.docpointer_v2_sha256]
@@ -551,8 +551,8 @@ run "allows_docpointer_v2_with_executor_on_l40s" {
   }
 
   assert {
-    condition     = contains(keys(local.executor_config.models), "executor") && local.executor_config.models.executor.revision == "v6.3-fp8" && contains(keys(local.executor_config.models), "docpointer_v2") && strcontains(local.user_data, "NVIDIA L40S")
-    error_message = "On gpu-l40s (48 GB L40S), executor v6.3-fp8 and DocPointer v2 + retired v1 models run together with the NVIDIA L40S GPU check."
+    condition     = contains(keys(local.executor_config.models), "executor") && local.executor_config.models.executor.revision == "v6.4-fp8" && contains(keys(local.executor_config.models), "docpointer_v2") && strcontains(local.user_data, "NVIDIA L40S")
+    error_message = "On gpu-l40s (48 GB L40S), executor v6.4-fp8 and DocPointer v2 + retired v1 models run together with the NVIDIA L40S GPU check."
   }
 }
 
@@ -577,7 +577,7 @@ run "latest_only_models_fit_on_l4" {
   assert {
     condition = (
       contains(keys(local.executor_config.models), "executor") &&
-      local.executor_config.models.executor.revision == "v6.3-fp8" &&
+      local.executor_config.models.executor.revision == "v6.4-fp8" &&
       contains(keys(local.executor_config.models), "docpointer_v2") &&
       local.executor_config.models.docpointer_v2.revision == "v2-0.6b-distill" &&
       contains(keys(local.executor_config.models), "tools_head_v2") &&
@@ -586,7 +586,7 @@ run "latest_only_models_fit_on_l4" {
       !contains(keys(local.executor_config.models), "docpointer_base") &&
       !contains(keys(local.executor_config.models), "docpointer_query")
     )
-    error_message = "Latest-only L4 config pulls only Executor v6.3-fp8, DocPointer v2 0.6B distilled, Tools Head v2, and CPM v2, omitting retired v1 checkpoints."
+    error_message = "Latest-only L4 config pulls only Executor v6.4-fp8, DocPointer v2 0.6B distilled, Tools Head v2, and CPM v2, omitting retired v1 checkpoints."
   }
   assert {
     condition = (
