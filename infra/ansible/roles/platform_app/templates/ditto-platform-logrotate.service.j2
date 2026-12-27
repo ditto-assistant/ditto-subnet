@@ -1,0 +1,9 @@
+[Unit]
+Description=Enforce bounded logrotate policy on Ditto Platform pm2 logs
+After=local-fs.target
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/sbin/logrotate {{ platform_logrotate_config_path }}

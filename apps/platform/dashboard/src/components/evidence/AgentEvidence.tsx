@@ -561,9 +561,10 @@ function AcceptedScores(props: {
 
 // ── Continual top-five retests (renderConfirmationScores 7381–7459) ─────────
 
-function ConfirmationScores(props: {
+export function ConfirmationScores(props: {
   pipeline: PipelineDetailPayload;
   entries: () => RankedEntry[];
+  settledView?: boolean;
 }): JSX.Element {
   const boardEntry = createMemo(
     () =>
@@ -623,6 +624,13 @@ function ConfirmationScores(props: {
       ? samples.reduce((sum, sample) => sum + sample, 0) / samples.length
       : null;
   };
+  // `official_composite` is null until the row folds, so read the score the way
+  // the board does. An agent outside the board has no entry and no score here.
+  const currentScore = () => {
+    const entry = boardEntry();
+    const score = entry ? displayComposite(entry, props.settledView) : null;
+    return Number.isFinite(score) ? fx(score as number) : "—";
+  };
   return (
     <Show when={visible()}>
       <section class="pipeline-section" aria-labelledby="pipeline-confirmation-scores">
@@ -635,7 +643,7 @@ function ConfirmationScores(props: {
         <div class="retest-summary">
           <div>
             <span>Current score</span>
-            <strong>{fx(Number(boardEntry()?.official_composite))}</strong>
+            <strong>{currentScore()}</strong>
           </div>
           <div>
             <span>Initial quorum</span>
@@ -647,7 +655,9 @@ function ConfirmationScores(props: {
           </div>
           <Show when={sampleMean() != null}>
             <div>
-              <span>Retest mean</span>
+              {/* The count above covers completed waves only, so a mean over
+                  pending seeds needs its own name. */}
+              <span>{completedWaves().length ? "Retest mean" : "Pending mean"}</span>
               <strong>{fx(sampleMean() as number)}</strong>
             </div>
           </Show>
@@ -1326,7 +1336,7 @@ export function AgentEvidence(props: AgentEvidenceProps): JSX.Element {
                 <InferenceRuns runs={detail().inference_runs || []} />
                 <HarnessMemorySection memory={detail().harness_memory} />
                 <AcceptedScores pipeline={detail()} config={config} glossary={glossaryData} />
-                <ConfirmationScores pipeline={detail()} entries={entries} />
+                <ConfirmationScores pipeline={detail()} entries={entries} settledView={settled()} />
                 <section class="pipeline-section" aria-labelledby="pipeline-validator-history">
                   <div class="pipeline-section-heading">
                     <h4 id="pipeline-validator-history">Validator progress</h4>

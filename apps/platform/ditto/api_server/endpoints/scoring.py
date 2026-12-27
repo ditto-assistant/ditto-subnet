@@ -1260,6 +1260,11 @@ async def materialize_ledger_snapshot(
         diagnostic_scored_agent_ids=diagnostic_scored_agent_ids,
         diagnostic_excluded_agent_ids=diagnostic_excluded_agent_ids,
     )
+    # A shadow submission is graded for feedback only. ``LedgerEntry`` carries
+    # no ``eligible`` field and the validator's own filter checks only the case
+    # count and season data, so a shadow row served here could rank and earn.
+    # Dropped before owner dedupe and every shared input derived from the pool.
+    rows = [row for row in rows if not row.shadow]
     if diagnostic_read_only:
         # Match the public finalized pool before computing shared seed windows.
         # Unranked finalized histories still inform that window; exclude their

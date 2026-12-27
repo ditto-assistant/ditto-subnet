@@ -386,9 +386,8 @@ class LedgerRow:
     submitter still sees real feedback while the run never ranks, never earns
     weight, and never counts toward a bench-version quorum. This lets a caller
     tell ``eligible = False`` because *shadow* apart from ``eligible = False``
-    because sub-floor (a partial profile or a 0.000 composite). Populated by
-    :func:`list_provisional_ledger`; the finalized ledger demotes shadow rows via
-    ``eligible`` and leaves this at its default."""
+    because sub-floor (a partial profile or a 0.000 composite). The validator
+    ledger drops these rows whole, because its wire entry has no ``eligible``."""
     details: dict | None = None
     """The winning run's opaque telemetry blob (``scores.details``): models used,
     bench_version, dataset_sha256, per-category means, token spend, and the
@@ -3076,6 +3075,7 @@ async def list_eligible_ledger(
             Score.median_ms,
             Score.n,
             winners.c.eligible,
+            Agent.shadow.label("shadow"),
             details_column,
             stderr_column,
             Score.validator_hotkey,
@@ -3266,6 +3266,7 @@ async def list_eligible_ledger(
                 median_ms=row.median_ms,
                 n=row.n,
                 eligible=bool(row.eligible),
+                shadow=bool(row.shadow),
                 details=row.details,
                 official_composite=float(row.official_score),
                 stored_composite_stderr=_stored_stderr(row),

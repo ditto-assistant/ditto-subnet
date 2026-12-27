@@ -37,11 +37,51 @@ npm cacache, and `git gc` on `/opt/ditto-subnet`. Do not inherit the SSH user's
 
 | Bucket | Typical | Safe? |
 |---|---|---|
-| Live pm2 logs `/opt/ditto-subnet/apps/platform/logs` | multi-GB, no `max_size` | `pm2 flush` only with operator OK; current process holds the fd |
+| Live pm2 logs `/opt/ditto-subnet/apps/platform/logs` | multi-GB until rotation is installed | see "Bounded pm2 logs"; operator OK required |
 | Pre-cutover `/opt/ditto-platform/logs` | stale if pm2 cwd is the monorepo | leftover logs, not live |
 | Relay spool `/opt/ditto-platform-relay/traces/ready` | multi-GB | **not** cache; wait until shipped to Hippius |
 | Docker | one live image | `docker system df` reclaimable 0% while the sidecar runs |
 | Live `.venv` / checkout | needed | no |
+
+### Bounded pm2 logs
+
+`roles/platform_app/tasks/logrotate.yml` rotates the API logs, the relay logs
+under `/opt/ditto-platform-relay/releases/*/logs/` and the pre-cutover tree.
+An hourly timer rotates any file above 250 MB and keeps at most 14 rotations or
+14 days. It uses `copytruncate`, so no process restarts; lines written between
+the copy and the truncate are lost.
+
+**Clear a large log before the first converge.** `copytruncate` needs free space
+equal to the live file. A 37 GB log would need another 37 GB, and running out
+midway leaves the log untruncated on a full disk. With operator OK, on the host:
+
+```bash
+df -h /
+sudo find /opt/ditto-subnet/apps/platform/logs /opt/ditto-platform/logs \
+  /opt/ditto-platform-relay/releases -name '*.log' -size +1G -exec ls -lh {} +
+# Keep a bounded recent tail (streams, about 1 GB before compression).
+log=/opt/ditto-subnet/apps/platform/logs/ditto-api.out.log
+sudo -u deploy bash -c "umask 077; tail -c 1G '$log' | gzip > '$log.pre-rotation.gz'"
+# Truncate in place. pm2 appends, so the writer continues at offset 0.
+sudo -u deploy truncate -s 0 "$log"
+df -h /
+```
+
+If the full history matters, stream it off the host first; do not copy it on the
+same disk. Do not `rm` a live log: pm2 holds the file open, so no space returns.
+Delete the `.pre-rotation.gz` file by hand once it is no longer needed. Then:
+
+```bash
+GCP_OSLOGIN_USER=… ansible-playbook -i infra/ansible/inventory/gcp.yml \
+  infra/ansible/playbooks/gcp-platform-logrotate.yml \
+  --limit ditto-platform-prod --check --diff
+# then without --check, and on the host:
+systemctl list-timers ditto-platform-logrotate.timer
+sudo logrotate -d /etc/logrotate.d/ditto-platform-api
+```
+
+A full `gcp-platform-app.yml` converge installs the same timer, so clear the
+large log before that too.
 
 Never delete Postgres data, `.env`, `.env.deploy`, trace `open/` files, or the
 running git working tree.
