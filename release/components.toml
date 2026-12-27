@@ -50,6 +50,7 @@ ignored_paths = [
   "scripts/check_netns_incompatible.py",
   "scripts/test-coding-hosted-connectivity-kernel.py", # CI-only synthetic namespace test
   "scripts/test-sandbox-firewall.sh", # Manual isolated DinD firewall regression probe
+  "scripts/verify-image-tag.sh", # Release workflow helper; never shipped in an image
   "scripts/gen_validator_contract.py",
   "scripts/generate_confirmation_installation.py",
   "scripts/run-validator.sh",

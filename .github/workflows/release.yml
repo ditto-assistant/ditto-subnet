@@ -1189,10 +1189,7 @@ jobs:
             --tag "$SCREENER_FLEET_REPOSITORY:screener-fleet-stable-$SCREENER_FLEET_UPDATE_PROTOCOL" \
             "$exact"
           for tag in "screener-fleet-$RELEASE_TAG" "screener-fleet-stable-$SCREENER_FLEET_UPDATE_PROTOCOL"; do
-            promoted="$(docker buildx imagetools inspect \
-              "$SCREENER_FLEET_REPOSITORY:$tag" \
-              --format '{{json .Manifest}}' | jq -r .digest)"
-            test "$promoted" = "$DESCRIPTOR_DIGEST"
+            scripts/verify-image-tag.sh "$SCREENER_FLEET_REPOSITORY:$tag" "$DESCRIPTOR_DIGEST"
           done
 
       - name: Record pull-based screener delivery
@@ -1332,6 +1329,14 @@ jobs:
     outputs:
       digest: ${{ steps.validator.outputs.digest }}
     steps:
+      - name: Check out the tag verification script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.commit_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/verify-image-tag.sh
+          sparse-checkout-cone-mode: false
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -1352,14 +1357,13 @@ jobs:
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           done
           image="$VALIDATOR_REPOSITORY:sha-${{ needs.release.outputs.commit_sha }}"
-          docker buildx imagetools create --tag "$image" \
+          metadata="$RUNNER_TEMP/index-metadata.json"
+          docker buildx imagetools create --metadata-file "$metadata" --tag "$image" \
             "$VALIDATOR_REPOSITORY@$AMD64_DIGEST" \
             "$VALIDATOR_REPOSITORY@$ARM64_DIGEST"
-          digest="$(
-            docker buildx imagetools inspect "$image" \
-              --format '{{json .Manifest}}' | jq -r .digest
-          )"
+          digest="$(jq -r '."containerimage.descriptor".digest' "$metadata")"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          scripts/verify-image-tag.sh "$image" "$digest"
           printf 'digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
 
   build-sandbox-docker:
@@ -1868,6 +1872,14 @@ jobs:
       revision: ${{ needs.prepare-dittobench.outputs.revision }}
       scorer_digest: ${{ steps.dittobench-api.outputs.digest }}
     steps:
+      - name: Check out the tag verification script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.commit_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/verify-image-tag.sh
+          sparse-checkout-cone-mode: false
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -1888,14 +1900,13 @@ jobs:
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           done
           image="$DITTOBENCH_API_REPOSITORY:sha-${{ needs.release.outputs.commit_sha }}"
-          docker buildx imagetools create --tag "$image" \
+          metadata="$RUNNER_TEMP/index-metadata.json"
+          docker buildx imagetools create --metadata-file "$metadata" --tag "$image" \
             "$DITTOBENCH_API_REPOSITORY@$AMD64_DIGEST" \
             "$DITTOBENCH_API_REPOSITORY@$ARM64_DIGEST"
-          digest="$(
-            docker buildx imagetools inspect "$image" \
-              --format '{{json .Manifest}}' | jq -r .digest
-          )"
+          digest="$(jq -r '."containerimage.descriptor".digest' "$metadata")"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          scripts/verify-image-tag.sh "$image" "$digest"
           printf 'digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
 
   publish-generator-scorer:
@@ -2826,6 +2837,14 @@ jobs:
       contents: read
       packages: write
     steps:
+      - name: Check out the tag verification script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.commit_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/verify-image-tag.sh
+          sparse-checkout-cone-mode: false
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -2847,11 +2866,7 @@ jobs:
           source="$STACK_REPOSITORY@$STACK_DIGEST"
           candidate="$STACK_REPOSITORY:candidate-compat-$COMPATIBILITY_EPOCH"
           docker buildx imagetools create --tag "$candidate" "$source"
-          staged="$(
-            docker buildx imagetools inspect "$candidate" \
-              --format '{{json .Manifest}}' | jq -r .digest
-          )"
-          test "$staged" = "$STACK_DIGEST"
+          scripts/verify-image-tag.sh "$candidate" "$STACK_DIGEST"
 
   promote-stack-release:
     needs:
@@ -2879,6 +2894,14 @@ jobs:
       contents: read
       packages: write
     steps:
+      - name: Check out the tag verification script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.commit_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/verify-image-tag.sh
+          sparse-checkout-cone-mode: false
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -2903,9 +2926,5 @@ jobs:
             --tag "$STACK_REPOSITORY:compat-$COMPATIBILITY_EPOCH" \
             "$source"
           for tag in "$RELEASE_TAG" "compat-$COMPATIBILITY_EPOCH"; do
-            promoted="$(
-              docker buildx imagetools inspect "$STACK_REPOSITORY:$tag" \
-                --format '{{json .Manifest}}' | jq -r .digest
-            )"
-            test "$promoted" = "$STACK_DIGEST"
+            scripts/verify-image-tag.sh "$STACK_REPOSITORY:$tag" "$STACK_DIGEST"
           done
