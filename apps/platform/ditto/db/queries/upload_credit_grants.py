@@ -112,7 +112,8 @@ async def grant_upload_credit(
 ) -> UploadCreditGrant:
     """Store one grant and its credit, in the caller's transaction.
 
-    The credit goes to the hotkey that sent the original upload.
+    The credit goes to the payment-time owner of the original upload. Any
+    registered hotkey that owner has on chain can spend it.
 
     Raises:
         UploadCreditRefusedError: the upload cannot get a credit. A concurrent

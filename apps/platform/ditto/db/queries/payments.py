@@ -136,6 +136,15 @@ def credit_expired(payment: EvaluationPayment, *, now: datetime | None = None) -
     return credit_expires_at(payment) <= (now or datetime.now(UTC))
 
 
+def is_granted_credit(payment: EvaluationPayment) -> bool:
+    """Whether an operator granted this credit.
+
+    It belongs to the owner coldkey, not to one hotkey: a caller must check on
+    chain that the owner owns the hotkey that spends it.
+    """
+    return payment.credit_origin == CREDIT_ORIGIN_OPERATOR_GRANT
+
+
 async def get_miner_coldkey_for_agent(
     session: AsyncSession, *, agent_id: UUID
 ) -> str | None:
@@ -396,11 +405,21 @@ async def consume_evaluation_credit(
     payment: EvaluationPayment,
     agent_id: UUID,
     miner_hotkey: str,
+    chain_owner: str | None = None,
 ) -> None:
-    """Atomically bind a locked available payment credit to a new agent."""
+    """Atomically bind a locked available payment credit to a new agent.
+
+    ``chain_owner`` is the coldkey the caller found on chain for
+    ``miner_hotkey``. A granted credit needs it and then takes the spending
+    hotkey; its grant record keeps the hotkey of the original upload.
+    """
     if payment.agent_id is not None or payment.credit_for_agent_id is None:
         raise PaymentReplayedError("payment credit is no longer available")
-    if payment.miner_hotkey != miner_hotkey:
+    if is_granted_credit(payment):
+        if chain_owner is None or chain_owner != payment.miner_coldkey:
+            raise PaymentReplayedError("payment credit belongs to a different owner")
+        payment.miner_hotkey = miner_hotkey
+    elif payment.miner_hotkey != miner_hotkey:
         raise PaymentReplayedError("payment credit belongs to a different hotkey")
     payment.agent_id = agent_id
     payment.credit_for_agent_id = None

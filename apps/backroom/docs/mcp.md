@@ -1246,8 +1246,10 @@ credit covers the full fee of the new upload even when the old fee was lower.
 3. Give the miner the returned `upload_flags`. They add them to `ditto upload`
    and pay nothing.
 
-The credit belongs to the hotkey of the original upload and expires after 90
-days. That hotkey must be registered on SN118 when the miner uploads. An upload
+The credit belongs to the owner coldkey of the original upload and expires after
+90 days. Any hotkey that coldkey owns and has registered on SN118 can use it.
+Platform reads the owner from the chain when the credit is used and refuses a
+hotkey of another owner. An upload
 can get one credit, ever: the database refuses a second one, and a grant cannot
 be undone. Platform keeps an append-only record of the original upload, its
 owner and fee, the reason, who granted the credit, and whether Backroom proved

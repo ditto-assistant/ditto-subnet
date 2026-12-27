@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import bittensor
@@ -12,10 +14,12 @@ import httpx
 from sqlalchemy import select, update
 
 from ditto.api_models.readmission import readmission_signature_payload
-from ditto.api_server.dependencies import get_payment_verifier
+from ditto.api_server.dependencies import get_chain_client, get_payment_verifier
 from ditto.api_server.middleware.error_envelope import (
     ERROR_CODE_PAYMENT_RECOVERY_EXPIRED,
+    ERROR_CODE_PAYMENT_REPLAYED,
 )
+from ditto.chain.errors import ChainConnectionError, ExtrinsicNotFoundError
 from ditto.db.models import Agent, AgentStatus, EvaluationPayment, UploadCreditGrant
 from ditto.db.queries.submission_settings import effective_submission_settings
 from ditto.tests.integration.test_upload_agent_integration import (  # noqa: F401
@@ -33,6 +37,19 @@ from ditto.tests.integration.test_upload_agent_integration import (  # noqa: F40
 _TOKEN = "test-admin-token-at-least-32-characters"
 _HEADERS = {"Authorization": f"Bearer {_TOKEN}", "X-Admin-Actor": "operator"}
 _OLD_FEE_RAO = 1_000
+
+
+def _set_owners(chain, owners: dict[str, str]) -> None:
+    async def owner(hotkey: str, block_hash: str) -> str:
+        assert block_hash == "0xhead"
+        if hotkey not in owners:
+            raise ExtrinsicNotFoundError("no Owner entry")
+        return owners[hotkey]
+
+    chain.get_finalized_block = AsyncMock(
+        return_value=SimpleNamespace(number=13579, hash="0xhead")
+    )
+    chain.get_coldkey_for_hotkey = AsyncMock(side_effect=owner)
 
 
 async def _old_upload(app, hotkey: str) -> UUID:
@@ -141,6 +158,8 @@ async def test_a_credit_from_a_cheap_old_upload_pays_the_current_fee():
     async with _running_app(block_hash=_new_block_hash(78)) as app:
         app.state.config = replace(app.state.config, admin_api_token=_TOKEN)
         verifier = await app.dependency_overrides[get_payment_verifier]()
+        chain = await app.dependency_overrides[get_chain_client]()
+        _set_owners(chain, {miner.ss58_address: _COLDKEY})
         original = await _old_upload(app, miner.ss58_address)
         async with app.state.session_maker() as session:
             settings = await effective_submission_settings(
@@ -153,15 +172,6 @@ async def test_a_credit_from_a_cheap_old_upload_pays_the_current_fee():
             base_url="http://test",
         ) as client:
             reference = await _credit(client, original)
-
-            # Another hotkey cannot spend it.
-            stranger, files = _form(
-                bittensor.Keypair.create_from_uri("//Bob"), reference
-            )
-            refused = await client.post(
-                "/api/v1/upload/agent", data=stranger, files=files
-            )
-            assert refused.status_code == 402, refused.text
 
             data, files = _form(miner, reference)
             check = await client.post("/api/v1/upload/check", json=_check_body(data))
@@ -199,10 +209,81 @@ async def test_a_credit_from_a_cheap_old_upload_pays_the_current_fee():
             assert await session.get(UploadCreditGrant, original) is not None
 
 
+async def test_any_registered_hotkey_of_the_owner_can_spend_it_and_no_other():
+    old = bittensor.Keypair.create_from_uri("//Alice")
+    new = bittensor.Keypair.create_from_uri("//Bob")
+    stranger = bittensor.Keypair.create_from_uri("//Charlie")
+    async with _running_app(block_hash=_new_block_hash(80)) as app:
+        app.state.config = replace(app.state.config, admin_api_token=_TOKEN)
+        chain = await app.dependency_overrides[get_chain_client]()
+        owners = {new.ss58_address: _COLDKEY, stranger.ss58_address: "5SomeoneElse"}
+        _set_owners(chain, owners)
+        original = await _old_upload(app, old.ss58_address)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://test",
+        ) as client:
+            reference = await _credit(client, original)
+
+            async def check(keypair: bittensor.Keypair) -> httpx.Response:
+                data, _files = _form(keypair, reference)
+                return await client.post("/api/v1/upload/check", json=_check_body(data))
+
+            async def upload(
+                keypair: bittensor.Keypair, name: str = "new-agent"
+            ) -> httpx.Response:
+                data, files = _form(keypair, reference, name=name)
+                return await client.post("/api/v1/upload/agent", data=data, files=files)
+
+            # Another owner's hotkey, also the original one if it was sold.
+            for keypair in (stranger, old):
+                for refused in (await check(keypair), await upload(keypair)):
+                    assert refused.status_code == 402, refused.text
+                    assert refused.json()["error_code"] == ERROR_CODE_PAYMENT_REPLAYED
+            # A chain outage is not an answer about the owner.
+            chain.get_coldkey_for_hotkey.side_effect = ChainConnectionError("down")
+            assert (await check(new)).status_code == 503
+            assert (await upload(new)).status_code == 503
+            _set_owners(chain, owners)
+            chain.get_finalized_block.side_effect = ExtrinsicNotFoundError("no head")
+            assert (await check(new)).status_code == 503
+
+            _set_owners(chain, owners)
+            checked = await check(new)
+            assert checked.json()["ok"] is True, checked.text
+            assert checked.json()["payment_required"] is False
+            done = await upload(new)
+            assert done.status_code == 200, done.text
+            assert done.json()["payment_disposition"] == "credit_consumed"
+            # Used once, by any hotkey.
+            owners[old.ss58_address] = _COLDKEY
+            assert (await upload(old, "again")).status_code == 402
+            assert (await upload(new, "again")).status_code == 402
+        async with app.state.session_maker() as session:
+            agent = await session.get(Agent, UUID(done.json()["agent_id"]))
+            assert agent.miner_hotkey == new.ss58_address
+            payment = (
+                await session.scalars(
+                    select(EvaluationPayment).where(
+                        EvaluationPayment.agent_id == agent.agent_id
+                    )
+                )
+            ).one()
+            assert (payment.miner_hotkey, payment.miner_coldkey) == (
+                new.ss58_address,
+                _COLDKEY,
+            )
+            # The record still names the original upload and its hotkey.
+            grant = await session.get(UploadCreditGrant, original)
+            assert grant.miner_hotkey == old.ss58_address
+
+
 async def test_a_readmission_and_a_late_upload_cannot_spend_it():
     miner = bittensor.Keypair.create_from_uri("//Alice")
     async with _running_app(block_hash=_new_block_hash(79)) as app:
         app.state.config = replace(app.state.config, admin_api_token=_TOKEN)
+        chain = await app.dependency_overrides[get_chain_client]()
+        _set_owners(chain, {miner.ss58_address: _COLDKEY})
         original = await _old_upload(app, miner.ss58_address)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),

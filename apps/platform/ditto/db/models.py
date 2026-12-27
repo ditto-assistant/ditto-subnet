@@ -2126,9 +2126,10 @@ class UploadCreditGrant(Base):
     """The credit's reference. Shaped like a block hash, but not a chain block."""
     extrinsic_index: Mapped[int] = mapped_column(Integer, nullable=False)
     miner_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
-    """The only hotkey that may spend the credit."""
+    """The hotkey of the original upload."""
     miner_coldkey: Mapped[str] = mapped_column(Text, nullable=False)
-    """Payment-time owner of the original upload."""
+    """Payment-time owner of the original upload. The credit is theirs: any
+    registered hotkey they own on chain can spend it."""
     original_amount_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
     """Fee the original upload paid."""
     reason: Mapped[str] = mapped_column(Text, nullable=False)
