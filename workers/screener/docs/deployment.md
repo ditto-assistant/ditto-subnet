@@ -26,19 +26,50 @@ and executes `scripts/bootstrap-screener.sh`, which:
 1. installs Docker, uv, and the `deploy` service user, mirroring the pet VM's
    layout exactly (`/opt/ditto/screener`, `deploy:ditto`, protected
    `screener.env`);
-2. materializes the worker secrets from Secret Manager — the shared screener
-   hotkey mnemonic and platform bearer token (values never appear in logs or
-   instance metadata);
+2. materializes the worker secrets from Secret Manager — writing the signing
+   mnemonic to a mode-0600 file referenced by `SCREENER_MNEMONIC_FILE`
+   (`/opt/ditto/secrets/screener.mnemonic`) rather than exporting
+   `SCREENER_MNEMONIC` into the process environment, plus the platform bearer
+   token (values never appear in logs or instance metadata);
 3. hands off to `scripts/update-screener.sh` pinned to the checkout's HEAD, so
    first boot passes the same health verification as every subsequent deploy.
 
-Every fleet instance shares the single allowlisted screener identity (hotkey,
-sr25519 signing key, bearer token). The platform's lease claims are safe under
-concurrency (`SKIP LOCKED` row claims, one running attempt per submission,
-45-minute lease expiry), so a fleet drains the queue without coordination. The
-known limitation is the fleet heartbeat: the platform keys heartbeats by
-hotkey, so N workers collapse into one `/screeners` row until the platform
-grows a per-worker identity dimension.
+## Per-node enrollment and capability-scoped tokens
+
+Federated screener nodes enroll once with a one-time bootstrap token via
+`SCREENER_NODE_CREDENTIAL_FILE` (for example `/opt/ditto/screener/state/node.json`,
+persisted atomically with mode `0600`). During enrollment
+(`POST /api/v1/screener/nodes/register`) and rotation
+(`POST /api/v1/screener/nodes/refresh`), Platform issues:
+
+- a per-node master `api_token` (used to authenticate `/nodes/refresh` and as a
+  rolling-upgrade fallback when a capability token is absent), and
+- capability-scoped bearer tokens (`capability_tokens`) split across `queue`,
+  `download`, `verdict`, `image_upload`, and `heartbeat`.
+
+`PlatformClient` sends the exact capability token for each Platform route
+(`queue` for polling/claims/review settings, `download` for artifacts and
+lineage packets, `verdict` for signed verdicts/receipts/telemetry/canary
+completions, `image_upload` for multipart screened-image uploads, and
+`heartbeat` for fleet heartbeats), while continuing to authenticate
+`/nodes/refresh` with the per-node master `api_token`. When Platform omits or
+returns an empty `capability_tokens` map during a rolling rollout, the worker
+falls back cleanly to `api_token`.
+
+On `401` or `403` from `/nodes/refresh` (revoked or unauthorized node), the
+worker raises `PlatformAuthUnavailable` immediately instead of retrying in a
+loop.
+
+Enrolled nodes keep their sr25519 signing mnemonic inside the mode-0600
+`SCREENER_NODE_CREDENTIAL_FILE` and load it directly into memory in
+`load_screener_keypair`; `apply_node_credential` never copies the mnemonic into
+`os.environ` (and strips any inherited `SCREENER_MNEMONIC` variable).
+
+Legacy GCE fleet instances that have not yet migrated to per-node enrollment
+still share a single allowlisted screener identity. The platform's lease claims
+are safe under concurrency (`SKIP LOCKED` row claims, one running attempt per
+submission, 45-minute lease expiry), so a fleet drains the queue without
+coordination.
 
 Scale-in note: instance deletion grants only ~90 seconds of shutdown, so an
 in-flight build on a scaled-in instance is killed rather than drained
@@ -67,9 +98,20 @@ read-only `DITTO_SCREENER_REPO_DEPLOY_KEY` deploy key on this repository.
 Runtime secrets stay in `/opt/ditto/screener/screener.env` or protected files on
 the VM:
 
-- `SCREENER_API_TOKEN`: bearer token shared with the platform API.
-- `SCREENER_MNEMONIC`, or protected wallet files selected by
-  `SCREENER_WALLET_NAME` and `SCREENER_WALLET_HOTKEY`.
+- `SCREENER_NODE_CREDENTIAL_FILE`: preferred mode-0600 rotating credential store
+  for enrolled nodes (holds the per-node `api_token`, `capability_tokens`, and
+  signing `mnemonic` on disk without exporting the mnemonic into `os.environ`).
+- `SCREENER_MNEMONIC_FILE`: preferred mode-0600 (or stricter, no group/other
+  permissions) signing mnemonic file for non-enrolled/manual nodes (for example
+  `/opt/ditto/secrets/screener.mnemonic`). The worker refuses files readable by
+  group or others on POSIX.
+- `SCREENER_API_TOKEN`: bearer token shared with the platform API (for
+  non-enrolled nodes; enrolled nodes populate it from `node.json`).
+- `SCREENER_WALLET_NAME` and `SCREENER_WALLET_HOTKEY`: optional host bittensor
+  wallet signing source.
+- `SCREENER_MNEMONIC`: deprecated legacy env-var fallback (logs a deprecation
+  warning at startup; avoid in production so child processes cannot inherit the
+  signing key).
 - The file referenced by `SCREENER_GH_TOKEN_FILE`, when needed. Its token gets
   read-only contents access to only the private dependency repository.
 - `SCREENER_AUDIT_SEED`, when the private random-control module is enabled.

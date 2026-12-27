@@ -2639,3 +2639,440 @@ class TestSameLineageExemption:
             )
             is True
         )
+
+
+class TestPublicReleaseOverlapExemption:
+    """Independent sibling forks of a publicly released base must not hold.
+
+    Models the 2026-12-12 ``sakura`` / ``Zero`` / ``quartz-47 v4`` incident:
+    ``P`` is publicly released, unreleased sibling ``U`` forks ``P`` with small
+    novel additions (making ``card(P) < ceil(card(U) * 1.15)`` so ``_withdraw_ranked``
+    cannot use the padded-containment arm for ``(P, U)``), and large independent
+    fork ``C`` adds substantial original code to ``P`` — triggering padded
+    containment against ``U`` without copying any of ``U``'s novel surface.
+    """
+
+    def test_sibling_fork_padded_containment_exempted_by_published_base(self) -> None:
+        """Large independent fork of a released base withdraws against sibling."""
+        from ditto.api_server.scoring_gate import (
+            _DEFAULT_CONTAINMENT_TOL,
+            _DEFAULT_JACCARD_TOL,
+            _copy_residual_is_padded,
+            _lexical_strength,
+        )
+
+        # Bottom-k = 128 so C's 200 novel shingles push tau_C below U's 30 high-hash
+        # novel shingles, reproducing containment(C, U) = 1.000 while P is smaller
+        # than U so _copy_residual_is_padded(P, U) is False and
+        # _lexical_strength(P, U) < _lexical_strength(C, U).
+        k = 128
+        base_win = {f"0000{i:012x}" for i in range(80)}
+        u_novel_win = {f"f000{i:012x}" for i in range(30)}
+        c_novel_win = {f"0001{i:012x}" for i in range(200)}
+
+        base_lines = {f"0000{i:012x}" for i in range(80)}
+        u_novel_lines = {f"f000{i:012x}" for i in range(30)}
+        c_novel_lines = {f"0001{i:012x}" for i in range(200)}
+
+        def _full_sk(win: set[str], lines: set[str]) -> dict:
+            return {
+                **_sk(win, k=k),
+                "lines": {
+                    "v": _LINE_VERSION,
+                    "k": k,
+                    "card": len(lines),
+                    "m": sorted(lines)[:k],
+                },
+            }
+
+        p_fp = _full_sk(base_win, base_lines)
+        u_fp = _full_sk(base_win | u_novel_win, base_lines | u_novel_lines)
+        c_fp = _full_sk(base_win | c_novel_win, base_lines | c_novel_lines)
+
+        # Verify the exact failure mode that defeated _withdraw_ranked:
+        assert _copy_residual_is_padded(p_fp, u_fp) is False
+        assert _copy_residual_is_padded(c_fp, u_fp) is True
+        assert _lexical_strength(
+            p_fp,
+            u_fp,
+            jaccard_tol=_DEFAULT_JACCARD_TOL,
+            containment_tol=_DEFAULT_CONTAINMENT_TOL,
+        ) < _lexical_strength(
+            c_fp,
+            u_fp,
+            jaccard_tol=_DEFAULT_JACCARD_TOL,
+            containment_tol=_DEFAULT_CONTAINMENT_TOL,
+        )
+
+        published_base = _entry(
+            agent_id=_id("041b8cac"),
+            composite=0.72,
+            miner="5QuartzOwner",
+            coldkey="5QuartzCold",
+            sha256="04" * 32,
+            size_bytes=420000,
+            content_fingerprint=p_fp,
+            first_seen=datetime(2026, 12, 10, 4, 0, 0, tzinfo=UTC),
+        )
+        unreleased_sibling = _entry(
+            agent_id=_id("9d772752"),
+            composite=0.74,
+            miner="5ZeroOwner",
+            coldkey="5ZeroCold",
+            sha256="9d" * 32,
+            size_bytes=440000,
+            content_fingerprint=u_fp,
+            first_seen=datetime(2026, 12, 12, 10, 17, 5, tzinfo=UTC),
+        )
+        released_at = datetime(2026, 12, 12, 4, 28, 3, tzinfo=UTC)
+
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("1abcc42a"),
+            miner_hotkey="5SakuraOwner",
+            miner_coldkey="5SakuraCold",
+            sha256="1a" * 32,
+            composite=0.94,
+            size_bytes=820000,
+            content_fingerprint=c_fp,
+            eligible=[unreleased_sibling],
+            eligible_history=[published_base, unreleased_sibling],
+            public_source_releases=[
+                _released(published_base, available_at=released_at)
+            ],
+            submitted_at=datetime(2026, 12, 12, 21, 53, 10, tzinfo=UTC),
+        )
+        assert decision.held is False
+        assert decision.duplicate_of is None
+        assert decision.reason is None
+        withdrawal = decision.no_copy_opportunity
+        assert withdrawal is not None
+        assert withdrawal.kind == "public_release"
+        assert withdrawal.signal == "lexical"
+        assert withdrawal.matched_agent_id == unreleased_sibling.agent_id
+        assert withdrawal.source_agent_id == published_base.agent_id
+        assert withdrawal.source_available_at == released_at
+
+    def test_sibling_fork_line_only_match_exempted_by_published_base(self) -> None:
+        """Line-channel-only padded containment also withdraws via public base."""
+        k = 128
+        base_lines = {f"0000{i:012x}" for i in range(80)}
+        u_novel_lines = {f"f000{i:012x}" for i in range(30)}
+        c_novel_lines = {f"0001{i:012x}" for i in range(200)}
+
+        published_base = _entry(
+            agent_id=_id("041b8ca1"),
+            composite=0.72,
+            miner="5QuartzOwner",
+            coldkey="5QuartzCold",
+            sha256="14" * 32,
+            size_bytes=420000,
+            content_fingerprint=_lsk(base_lines, k=k),
+            first_seen=datetime(2026, 12, 10, 4, 0, 0, tzinfo=UTC),
+        )
+        unreleased_sibling = _entry(
+            agent_id=_id("9d772753"),
+            composite=0.74,
+            miner="5ZeroOwner",
+            coldkey="5ZeroCold",
+            sha256="9e" * 32,
+            size_bytes=440000,
+            content_fingerprint=_lsk(base_lines | u_novel_lines, k=k),
+            first_seen=datetime(2026, 12, 12, 10, 17, 5, tzinfo=UTC),
+        )
+        released_at = datetime(2026, 12, 12, 4, 28, 3, tzinfo=UTC)
+
+        # Passed via public_release_candidates (e.g. a LIVE or earlier-era king).
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("1abcc42b"),
+            miner_hotkey="5SakuraOwner",
+            miner_coldkey="5SakuraCold",
+            sha256="1b" * 32,
+            composite=0.94,
+            size_bytes=820000,
+            content_fingerprint=_lsk(base_lines | c_novel_lines, k=k),
+            eligible=[unreleased_sibling],
+            eligible_history=[unreleased_sibling],
+            public_release_candidates=[
+                replace(published_base, status=AgentStatus.LIVE)
+            ],
+            public_source_releases=[
+                _released(published_base, available_at=released_at)
+            ],
+            submitted_at=datetime(2026, 12, 12, 21, 53, 10, tzinfo=UTC),
+        )
+        assert decision.held is False
+        withdrawal = decision.no_copy_opportunity
+        assert withdrawal is not None
+        assert withdrawal.kind == "public_release"
+        assert withdrawal.signal == "lexical"
+        assert withdrawal.matched_agent_id == unreleased_sibling.agent_id
+        assert withdrawal.source_agent_id == published_base.agent_id
+        assert withdrawal.source_available_at == released_at
+
+    def test_sibling_fork_stealing_unreleased_novel_additions_is_still_held(
+        self,
+    ) -> None:
+        """Stealing an unreleased sibling's private delta on top of P still holds."""
+        base_shingles = {f"0000{i:012x}" for i in range(80)}
+        u_private = {f"0001{i:012x}" for i in range(30)}
+        c_extra = {f"0002{i:012x}" for i in range(80)}
+
+        published_base = _entry(
+            agent_id=_id("041b8ca2"),
+            composite=0.72,
+            miner="5QuartzOwner",
+            coldkey="5QuartzCold",
+            sha256="24" * 32,
+            size_bytes=420000,
+            content_fingerprint=_sk(base_shingles),
+            first_seen=datetime(2026, 12, 10, 4, 0, 0, tzinfo=UTC),
+        )
+        unreleased_sibling = _entry(
+            agent_id=_id("9d772754"),
+            composite=0.78,
+            miner="5ZeroOwner",
+            coldkey="5ZeroCold",
+            sha256="9f" * 32,
+            size_bytes=450000,
+            content_fingerprint=_sk(base_shingles | u_private),
+            first_seen=datetime(2026, 12, 12, 10, 17, 5, tzinfo=UTC),
+        )
+        released_at = datetime(2026, 12, 12, 4, 28, 3, tzinfo=UTC)
+
+        # Candidate copies U's private shingles in addition to P + extra.
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("1abcc42c"),
+            miner_hotkey="5CopierOwner",
+            miner_coldkey="5CopierCold",
+            sha256="1c" * 32,
+            composite=0.88,
+            size_bytes=700000,
+            content_fingerprint=_sk(base_shingles | u_private | c_extra),
+            eligible=[unreleased_sibling],
+            eligible_history=[published_base, unreleased_sibling],
+            public_source_releases=[
+                _released(published_base, available_at=released_at)
+            ],
+            submitted_at=datetime(2026, 12, 12, 21, 53, 10, tzinfo=UTC),
+        )
+        assert decision.held is True
+        assert decision.duplicate_of == unreleased_sibling.agent_id
+        assert decision.no_copy_opportunity is None
+
+    def test_dual_absorption_of_published_and_unrelated_unreleased_is_still_held(
+        self,
+    ) -> None:
+        """Absorbing published P cannot launder copying an unrelated unreleased U."""
+        p_shingles = {f"pub0{i:012x}" for i in range(80)}
+        u_shingles = {f"sec0{i:012x}" for i in range(60)}
+        c_extra = {f"cnd0{i:012x}" for i in range(40)}
+
+        published = _entry(
+            agent_id=_id("041b8ca3"),
+            composite=0.72,
+            miner="5PublicOwner",
+            coldkey="5PublicCold",
+            sha256="34" * 32,
+            size_bytes=420000,
+            content_fingerprint=_sk(p_shingles),
+            first_seen=datetime(2026, 12, 10, 4, 0, 0, tzinfo=UTC),
+        )
+        unreleased = _entry(
+            agent_id=_id("9d772755"),
+            composite=0.85,
+            miner="5OwnerB",
+            coldkey="5ColdB",
+            sha256="a0" * 32,
+            size_bytes=460000,
+            content_fingerprint=_sk(u_shingles),
+            first_seen=datetime(2026, 12, 12, 10, 17, 5, tzinfo=UTC),
+        )
+        released_at = datetime(2026, 12, 12, 4, 28, 3, tzinfo=UTC)
+
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("1abcc42d"),
+            miner_hotkey="5OwnerC",
+            miner_coldkey="5ColdC",
+            sha256="1d" * 32,
+            composite=0.86,
+            size_bytes=820000,
+            content_fingerprint=_sk(p_shingles | u_shingles | c_extra),
+            eligible=[published, unreleased],
+            eligible_history=[published, unreleased],
+            public_source_releases=[_released(published, available_at=released_at)],
+            submitted_at=datetime(2026, 12, 12, 21, 53, 10, tzinfo=UTC),
+        )
+        assert decision.held is True
+        assert decision.duplicate_of == unreleased.agent_id
+        assert decision.no_copy_opportunity is None
+
+    def test_published_base_released_after_upload_is_still_held(self) -> None:
+        """A base released AFTER candidate upload cannot excuse sibling overlap."""
+        k = 128
+        base_win = {f"0000{i:012x}" for i in range(80)}
+        u_novel_win = {f"f000{i:012x}" for i in range(30)}
+        c_novel_win = {f"0001{i:012x}" for i in range(200)}
+
+        published_base = _entry(
+            agent_id=_id("041b8ca4"),
+            composite=0.72,
+            miner="5QuartzOwner",
+            coldkey="5QuartzCold",
+            sha256="44" * 32,
+            size_bytes=420000,
+            content_fingerprint=_sk(base_win, k=k),
+            first_seen=datetime(2026, 12, 10, 4, 0, 0, tzinfo=UTC),
+        )
+        unreleased_sibling = _entry(
+            agent_id=_id("9d772756"),
+            composite=0.74,
+            miner="5ZeroOwner",
+            coldkey="5ZeroCold",
+            sha256="a1" * 32,
+            size_bytes=440000,
+            content_fingerprint=_sk(base_win | u_novel_win, k=k),
+            first_seen=datetime(2026, 12, 12, 10, 17, 5, tzinfo=UTC),
+        )
+        # Released strictly AFTER candidate submission.
+        released_after = datetime(2026, 12, 13, 4, 28, 3, tzinfo=UTC)
+
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("1abcc42e"),
+            miner_hotkey="5EarlyUploader",
+            miner_coldkey="5EarlyCold",
+            sha256="1e" * 32,
+            composite=0.94,
+            size_bytes=820000,
+            content_fingerprint=_sk(base_win | c_novel_win, k=k),
+            eligible=[unreleased_sibling],
+            eligible_history=[published_base, unreleased_sibling],
+            public_source_releases=[
+                _released(published_base, available_at=released_after)
+            ],
+            submitted_at=datetime(2026, 12, 12, 21, 53, 10, tzinfo=UTC),
+        )
+        assert decision.held is True
+        assert decision.duplicate_of == unreleased_sibling.agent_id
+        assert decision.no_copy_opportunity is None
+
+    def test_window_and_line_both_fired_requires_both_channels_covered(self) -> None:
+        """Covering only the window channel does not excuse stolen line shingles."""
+        k = 128
+        base_win = {f"0000{i:012x}" for i in range(80)}
+        u_novel_win = {f"f000{i:012x}" for i in range(30)}
+        c_novel_win = {f"0001{i:012x}" for i in range(200)}
+
+        # On the line channel, C copies U's private lines (which sit in <= tau).
+        base_lines = {f"0000{i:012x}" for i in range(80)}
+        u_private_lines = {f"0000f{i:011x}" for i in range(30)}
+        c_extra_lines = {f"0002{i:012x}" for i in range(80)}
+
+        def _full_sk(win: set[str], lines: set[str]) -> dict:
+            return {
+                **_sk(win, k=k),
+                "lines": {
+                    "v": _LINE_VERSION,
+                    "k": _MINHASH_K,
+                    "card": len(lines),
+                    "m": sorted(lines)[:_MINHASH_K],
+                },
+            }
+
+        published_base = _entry(
+            agent_id=_id("041b8ca5"),
+            composite=0.72,
+            miner="5QuartzOwner",
+            coldkey="5QuartzCold",
+            sha256="54" * 32,
+            size_bytes=420000,
+            content_fingerprint=_full_sk(base_win, base_lines),
+            first_seen=datetime(2026, 12, 10, 4, 0, 0, tzinfo=UTC),
+        )
+        unreleased_sibling = _entry(
+            agent_id=_id("9d772757"),
+            composite=0.74,
+            miner="5ZeroOwner",
+            coldkey="5ZeroCold",
+            sha256="a2" * 32,
+            size_bytes=440000,
+            content_fingerprint=_full_sk(
+                base_win | u_novel_win, base_lines | u_private_lines
+            ),
+            first_seen=datetime(2026, 12, 12, 10, 17, 5, tzinfo=UTC),
+        )
+        released_at = datetime(2026, 12, 12, 4, 28, 3, tzinfo=UTC)
+
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("1abcc42f"),
+            miner_hotkey="5LineCopier",
+            miner_coldkey="5LineCopierCold",
+            sha256="1f" * 32,
+            composite=0.94,
+            size_bytes=820000,
+            content_fingerprint=_full_sk(
+                base_win | c_novel_win, base_lines | u_private_lines | c_extra_lines
+            ),
+            eligible=[unreleased_sibling],
+            eligible_history=[published_base, unreleased_sibling],
+            public_source_releases=[
+                _released(published_base, available_at=released_at)
+            ],
+            submitted_at=datetime(2026, 12, 12, 21, 53, 10, tzinfo=UTC),
+        )
+        assert decision.held is True
+        assert decision.duplicate_of == unreleased_sibling.agent_id
+        assert decision.no_copy_opportunity is None
+
+    def test_small_private_delta_copy_on_published_base_still_holds(self) -> None:
+        """A small private delta (<5% of U) still holds via the novel_share guard.
+
+        Even though ``explained_ratio = 150/156 (>95%)`` and
+        ``len(unexplained) = 6 (<=7)``, 100% of ``U``'s novel surface relative
+        to ``P`` appears in ``C`` (``novel_share = 1.0 >= 0.25``), so public
+        release overlap coverage must not withdraw the hold.
+        """
+        base_shingles = {f"0000{i:012x}" for i in range(150)}
+        u_private = {f"0001{i:012x}" for i in range(6)}
+
+        published_base = _entry(
+            agent_id=_id("041b8ca6"),
+            composite=0.72,
+            miner="5QuartzOwner",
+            coldkey="5QuartzCold",
+            sha256="64" * 32,
+            size_bytes=420000,
+            content_fingerprint=_sk(base_shingles),
+            first_seen=datetime(2026, 12, 10, 4, 0, 0, tzinfo=UTC),
+        )
+        unreleased_sibling = _entry(
+            agent_id=_id("9d772758"),
+            composite=0.80,
+            miner="5ZeroOwner",
+            coldkey="5ZeroCold",
+            sha256="a3" * 32,
+            size_bytes=430000,
+            content_fingerprint=_sk(base_shingles | u_private),
+            first_seen=datetime(2026, 12, 12, 10, 17, 5, tzinfo=UTC),
+        )
+        released_at = datetime(2026, 12, 12, 4, 28, 3, tzinfo=UTC)
+
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("1abcc430"),
+            miner_hotkey="5DeltaCopier",
+            miner_coldkey="5DeltaCopierCold",
+            sha256="20" * 32,
+            composite=0.81,
+            size_bytes=435000,
+            content_fingerprint=_sk(
+                base_shingles | u_private | {f"0002{i:012x}" for i in range(2)}
+            ),
+            eligible=[unreleased_sibling],
+            eligible_history=[published_base, unreleased_sibling],
+            public_source_releases=[
+                _released(published_base, available_at=released_at)
+            ],
+            submitted_at=datetime(2026, 12, 12, 21, 53, 10, tzinfo=UTC),
+        )
+        assert decision.held is True
+        assert decision.duplicate_of == unreleased_sibling.agent_id
+        assert decision.no_copy_opportunity is None

@@ -487,16 +487,23 @@ import {
   inferenceFailureTaxonomySchema,
   inferenceRuntimeMetricsSchema,
   inferenceGrantCostsSchema,
+  inferenceLedgerCostDistributionSchema,
   sourceReviewQueueSloSchema,
   athReviewQueueSloSchema,
   validatorCapacitySummarySchema,
   validatorRequestOutcomeSummarySchema,
+  apiSaturationSchema,
   harnessMemoryListSchema,
   agentHarnessMemorySchema,
   outlierEscalationDryRunInputSchema,
   outlierEscalationDryRunSchema,
   outlierEscalationInputSchema,
   outlierEscalationSchema,
+  transformAuditInputSchema,
+  transformAuditSchema,
+  quorumIntegrityInputSchema,
+  quorumIntegritySchema,
+  transcriptMirrorSettingsSchema,
   claimProvenanceCasesInputSchema,
   claimProvenanceCasesSchema,
   queuePolicySettingsControlSchema,
@@ -616,6 +623,7 @@ import {
 } from './confirmation-lane-diagnosis'
 import {
   PlatformAdminError,
+  hasPlatformAdminAuth,
   isPlatformPublicNotFound,
   operatorProofConfigured,
   platformAdminBinaryRequest,
@@ -678,7 +686,7 @@ export function benchmarkRolloutStatusError(error: unknown) {
   if (error.failure === 'auth') {
     return new Error(
       `The platform API rejected Backroom's admin token (${error.status}): ` +
-        `${error.message} Check DITTO_ADMIN_API_TOKEN in the Worker secrets.`,
+        `${error.message} Check DITTO_ADMIN_SIGNING_KEY or DITTO_ADMIN_API_TOKEN in the Worker secrets.`,
     )
   }
   if (error.failure === 'server') {
@@ -2253,6 +2261,14 @@ export async function fetchInferenceGrantCosts(hours: number) {
   ))
 }
 
+export async function fetchInferenceLedgerCostDistribution(hours: number) {
+  const window = z.number().int().min(1).max(744).parse(hours)
+  return inferenceLedgerCostDistributionSchema.parse(await platformAdminRequest(
+    `/api/v1/admin/inference-ledger-cost-distribution?hours=${window}`,
+    { timeoutMs: 30_000 },
+  ))
+}
+
 const SOURCE_REVIEW_QUEUE_SLO_PATH = '/api/v1/admin/source-review-queue-slo'
 
 export async function fetchSourceReviewQueueSlo() {
@@ -2278,6 +2294,22 @@ export async function fetchOutlierEscalation(rawInput: unknown = {}) {
     { retries: 1 },
   )
   return outlierEscalationSchema.parse(payload)
+}
+
+export async function getTransformAudit(rawInput: unknown = {}) {
+  const input = transformAuditInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    limit: String(input.limit),
+    failed_only: String(input.failedOnly),
+  })
+  if (input.benchVersion !== undefined) {
+    params.set('bench_version', String(input.benchVersion))
+  }
+  const payload = await platformAdminRequest(
+    `/api/v1/admin/transform-audit?${params.toString()}`,
+    { retries: 1 },
+  )
+  return transformAuditSchema.parse(payload)
 }
 
 export async function fetchClaimProvenanceCases(rawInput: unknown) {
@@ -2320,6 +2352,32 @@ export async function fetchOutlierEscalationDryRun(rawInput: unknown = {}) {
     { retries: 1 },
   )
   return outlierEscalationDryRunSchema.parse(payload)
+}
+
+export async function fetchQuorumIntegrity(rawInput: unknown = {}) {
+  const input = quorumIntegrityInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    min_spread: String(input.minSpread),
+    tight_pair_gap: String(input.tightPairGap),
+    min_shared_quorums: String(input.minSharedQuorums),
+    limit: String(input.limit),
+  })
+  if (input.benchVersion !== undefined) {
+    params.set('bench_version', String(input.benchVersion))
+  }
+  const payload = await platformAdminRequest(
+    `/api/v1/admin/quorum-integrity?${params.toString()}`,
+    { retries: 1 },
+  )
+  return quorumIntegritySchema.parse(payload)
+}
+
+export async function fetchTranscriptMirrorSettings() {
+  const payload = await platformAdminRequest(
+    '/api/v1/admin/transcript-mirror-settings',
+    { retries: 1 },
+  )
+  return transcriptMirrorSettingsSchema.parse(payload)
 }
 
 export async function fetchInferenceFailureTaxonomy() {
@@ -2765,6 +2823,18 @@ export async function fetchValidatorRequestOutcomes(validatorHotkey?: string) {
     retries: 1,
   })
   return validatorRequestOutcomeSummarySchema.parse(payload)
+}
+
+const API_SATURATION_PATH = '/api/v1/admin/api-saturation'
+
+// Session-free on Platform, so a short timeout is honest: if this read stalls,
+// the API's event loop itself is stalled, not just its database pool.
+export async function fetchApiSaturation() {
+  const payload = await platformAdminRequest(API_SATURATION_PATH, {
+    timeoutMs: 8_000,
+    retries: 1,
+  })
+  return apiSaturationSchema.parse(payload)
 }
 
 const HARNESS_MEMORY_PATH = '/api/v1/admin/harness-memory'
@@ -4233,9 +4303,7 @@ export async function fetchLineageSourceDiffFile(rawInput: unknown, actor: strin
 
 async function fetchLeaderboardSnapshot(benchVersion?: number) {
   const suffix = benchVersion === undefined ? '' : `?bench_version=${benchVersion}`
-  const hasAdminToken = Boolean(
-    process.env.DITTO_ADMIN_API_TOKEN ?? process.env.DITTO_PLATFORM_ADMIN_TOKEN,
-  )
+  const hasAdminToken = hasPlatformAdminAuth()
   const payload = hasAdminToken
     ? await platformAdminRequest(`/api/v1/admin/leaderboard${suffix}`)
     : await platformPublicRequest(`/api/v1/public/leaderboard${suffix}`)

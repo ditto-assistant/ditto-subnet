@@ -19,6 +19,7 @@ from sqlalchemy import (
     Date,
     Enum,
     Float,
+    ForeignKey,
     ForeignKeyConstraint,
     Identity,
     Index,
@@ -177,6 +178,11 @@ class PrivateBenchmarkPreparation(Base):
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+BUILTIN_ORACLE_HOTKEY = "ditto:builtin:generator-frontier-oracle"
+"""``agents.miner_hotkey`` of the built-in frontier oracle
+(:mod:`ditto.db.builtin_oracle`). Not an SS58 address."""
 
 
 class Agent(Base):
@@ -436,6 +442,12 @@ class Agent(Base):
             "AND screened_image_upload_id IS NOT NULL "
             "AND screened_image_verified_at IS NOT NULL)",
             name="agents_screened_image_fields_check",
+        ),
+        CheckConstraint(
+            f"miner_hotkey <> '{BUILTIN_ORACLE_HOTKEY}' "
+            "OR (status = 'rejected' AND name = 'generator-frontier-oracle' "
+            "AND screened_image_id IS NULL)",
+            name="agents_builtin_oracle_check",
         ),
         Index("agents_miner_hotkey_idx", "miner_hotkey"),
         Index("agents_sha256_idx", "sha256"),
@@ -4781,6 +4793,14 @@ class Score(Base):
     encoded. Persisted so the exposed ledger is self-verifying. Nullable for rows
     written before the ledger migration."""
 
+    payout_signature: Mapped[str | None] = mapped_column(Text, nullable=True)
+    """The validator's optional payout receipt (#2661), hex sr25519 over
+    ``ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:``
+    ``{ticket_deadline}:{run_id}:{miner_hotkey}:{n}``. Verified at submit against
+    the agent's miner hotkey, ``n`` and the configured netuid, then served on the
+    ledger proof. ``NULL`` for validators before heartbeat protocol 37 and for
+    every row written before the column existed."""
+
     seed: Mapped[int] = mapped_column(BigInteger, nullable=False)
     """Dataset seed used for the run (anti-overfit reproducibility)."""
 
@@ -5970,6 +5990,10 @@ class ValidatorHeartbeat(Base):
     updater_status: Mapped[dict | None] = mapped_column(_JSON_VARIANT, nullable=True)
     weights_fold: Mapped[dict | None] = mapped_column(_JSON_VARIANT, nullable=True)
     host_specs: Mapped[dict | None] = mapped_column(_JSON_VARIANT, nullable=True)
+    cathedral_verifier: Mapped[dict | None] = mapped_column(
+        _JSON_VARIANT, nullable=True
+    )
+    """Protocol-38 Cathedral verifier state (mode, counts); null before v38."""
     """Which pinned ledger the validator last folded (heartbeat protocol v27)."""
     benchmark_capacity: Mapped[dict | None] = mapped_column(
         _JSON_VARIANT, nullable=True
@@ -9735,6 +9759,25 @@ class ScoreAuditEntry(Base):
         # Admission probes filter one exact event string per agent; see the
         # 2026_10_06 migration of the same name.
         Index("score_audit_log_event_agent_idx", "event", "agent_id"),
+        # Latest retest lifecycle probe per validator (``DISTINCT ON (agent_id)
+        # ... ORDER BY agent_id, seq DESC``). Kept in step with
+        # ``ditto.db.queries.audit.SCORE_RETEST_EVENTS`` and
+        # ``2026_12_12_index_score_audit_validator_retest_latest.py``.
+        Index(
+            "score_audit_log_validator_retest_latest_idx",
+            "validator_hotkey",
+            "agent_id",
+            text("seq DESC"),
+            postgresql_where=text(
+                "validator_hotkey IS NOT NULL "
+                "AND event IN ("
+                "'score_retest_queued', "
+                "'score_retest_requested', "
+                "'score_invalidated', "
+                "'score_retest_released'"
+                ")"
+            ),
+        ),
     )
 
 
@@ -13597,6 +13640,10 @@ class BountyRevision(Base):
     reviewer_login: Mapped[str] = mapped_column(Text, nullable=False)
     entry_fee_alpha_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
     reward_pool_alpha_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    payout_asset: Mapped[str] = mapped_column(
+        Text, nullable=False, default="alpha", server_default="alpha"
+    )
+    reward_pool_credits: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     attempts_per_round: Mapped[int] = mapped_column(Integer, nullable=False)
     delivery_days: Mapped[int] = mapped_column(Integer, nullable=False)
     review_days: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -13633,6 +13680,13 @@ class BountyRevision(Base):
             " AND hold_minutes BETWEEN 1 AND 1440"
             " AND funding_mode IN ('rehearsal','live')",
             name="terms",
+        ),
+        CheckConstraint(
+            "payout_asset IN ('alpha','ditto_credits')"
+            " AND ((payout_asset = 'alpha' AND reward_pool_credits IS NULL)"
+            " OR (payout_asset = 'ditto_credits' AND reward_pool_credits IS NOT NULL"
+            " AND reward_pool_credits > 0 AND reward_pool_alpha_rao = 0))",
+            name="payout_asset",
         ),
     )
 
@@ -13988,8 +14042,12 @@ class BountyObligation(Base):
     claim_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
     kind: Mapped[str] = mapped_column(Text, nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
+    asset: Mapped[str] = mapped_column(
+        Text, nullable=False, default="alpha", server_default="alpha"
+    )
     payee_coldkey: Mapped[str] = mapped_column(Text, nullable=False)
     amount_alpha_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    amount_credits: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     block_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     extrinsic_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     simulated: Mapped[bool] = mapped_column(Boolean, nullable=False)
@@ -14031,7 +14089,13 @@ class BountyObligation(Base):
             ["bounty_submissions.claim_id", "bounty_submissions.submission_id"],
         ),
         CheckConstraint(
-            "kind IN ('fee_refund','fee_retained','award') AND amount_alpha_rao > 0"
+            "kind IN ('fee_refund','fee_retained','award')"
+            " AND asset IN ('alpha','ditto_credits')"
+            " AND ((asset = 'alpha' AND amount_alpha_rao > 0"
+            " AND amount_credits IS NULL)"
+            " OR (asset = 'ditto_credits' AND kind = 'award'"
+            " AND amount_alpha_rao = 0 AND amount_credits IS NOT NULL"
+            " AND amount_credits > 0))"
             " AND reason IN ("
             + ",".join(f"'{r}'" for r in BOUNTY_OBLIGATION_REASONS)
             + ")"
@@ -14264,7 +14328,7 @@ class BountySlotAction(Base):
 
 
 class BountyPayoutPolicy(Base):
-    """Approval thresholds in alpha rao, as revisions. Append-only; latest wins."""
+    """Approval thresholds in alpha rao (and optional Ditto credits), as revisions."""
 
     __tablename__ = "bounty_payout_policies"
     revision: Mapped[int] = mapped_column(
@@ -14274,6 +14338,12 @@ class BountyPayoutPolicy(Base):
         BigInteger, nullable=False
     )
     dual_approver_max_alpha_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    single_approver_max_credits: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True
+    )
+    dual_approver_max_credits: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True
+    )
     actor: Mapped[str] = mapped_column(Text, nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -14284,6 +14354,14 @@ class BountyPayoutPolicy(Base):
             "revision > 0 AND single_approver_max_alpha_rao >= 0"
             " AND dual_approver_max_alpha_rao >= single_approver_max_alpha_rao",
             name="policy",
+        ),
+        CheckConstraint(
+            "(single_approver_max_credits IS NULL) ="
+            " (dual_approver_max_credits IS NULL)"
+            " AND (single_approver_max_credits IS NULL"
+            " OR (single_approver_max_credits >= 0"
+            " AND dual_approver_max_credits >= single_approver_max_credits))",
+            name="policy_credits",
         ),
     )
 
@@ -14298,8 +14376,12 @@ class BountyObligationApproval(Base):
     approval_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
     obligation_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
     round: Mapped[int] = mapped_column(Integer, nullable=False)
+    asset: Mapped[str] = mapped_column(
+        Text, nullable=False, default="alpha", server_default="alpha"
+    )
     payee_coldkey: Mapped[str] = mapped_column(Text, nullable=False)
     amount_alpha_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    amount_credits: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     policy_revision: Mapped[int] = mapped_column(Integer, nullable=False)
     actor: Mapped[str] = mapped_column(Text, nullable=False)
     approved_at: Mapped[datetime] = mapped_column(
@@ -14309,7 +14391,14 @@ class BountyObligationApproval(Base):
         UniqueConstraint("obligation_id", "round", "actor", "policy_revision"),
         ForeignKeyConstraint(["obligation_id"], ["bounty_obligations.obligation_id"]),
         ForeignKeyConstraint(["policy_revision"], ["bounty_payout_policies.revision"]),
-        CheckConstraint("round > 0 AND amount_alpha_rao > 0", name="approval"),
+        CheckConstraint(
+            "round > 0 AND asset IN ('alpha','ditto_credits')"
+            " AND ((asset = 'alpha' AND amount_alpha_rao > 0"
+            " AND amount_credits IS NULL)"
+            " OR (asset = 'ditto_credits' AND amount_alpha_rao = 0"
+            " AND amount_credits IS NOT NULL AND amount_credits > 0))",
+            name="approval",
+        ),
     )
 
 
@@ -14320,12 +14409,20 @@ class BountyTransfer(Base):
     transfer_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
     obligation_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
     round: Mapped[int] = mapped_column(Integer, nullable=False)
+    asset: Mapped[str] = mapped_column(
+        Text, nullable=False, default="alpha", server_default="alpha"
+    )
     executor: Mapped[str] = mapped_column(Text, nullable=False)
     simulated: Mapped[bool] = mapped_column(Boolean, nullable=False)
     state: Mapped[str] = mapped_column(Text, nullable=False)
     block_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     block_number: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     extrinsic_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    payee_ditto_user_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ditto_link_source: Mapped[str | None] = mapped_column(Text, nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    external_receipt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
     dispatched_block_number: Mapped[int | None] = mapped_column(
         BigInteger, nullable=True
     )
@@ -14345,11 +14442,26 @@ class BountyTransfer(Base):
         CheckConstraint(
             "state IN ("
             + ",".join(f"'{s}'" for s in BOUNTY_TRANSFER_STATES)
-            + ") AND round > 0"
+            + ") AND round > 0 AND asset IN ('alpha','ditto_credits')"
+            " AND (state IN ('dispatched','uncertain')) = (settled_at IS NULL)"
+            " AND ((asset = 'alpha'"
             " AND (state = 'confirmed') = (block_hash IS NOT NULL)"
             " AND (block_hash IS NULL) = (extrinsic_index IS NULL)"
             " AND (block_hash IS NULL) = (block_number IS NULL)"
-            " AND (state IN ('dispatched','uncertain')) = (settled_at IS NULL)",
+            " AND payee_ditto_user_id IS NULL"
+            " AND ditto_link_source IS NULL"
+            " AND idempotency_key IS NULL"
+            " AND external_receipt IS NULL)"
+            " OR (asset = 'ditto_credits'"
+            " AND block_hash IS NULL"
+            " AND block_number IS NULL"
+            " AND extrinsic_index IS NULL"
+            " AND payee_ditto_user_id IS NOT NULL"
+            " AND length(payee_ditto_user_id) BETWEEN 1 AND 128"
+            " AND ditto_link_source IN ('coldkey','hotkey')"
+            " AND idempotency_key IS NOT NULL"
+            " AND length(idempotency_key) BETWEEN 8 AND 128"
+            " AND (state = 'confirmed') = (external_receipt IS NOT NULL)))",
             name="transfer",
         ),
         CheckConstraint(
@@ -14372,6 +14484,18 @@ class BountyTransfer(Base):
             "extrinsic_index",
             unique=True,
             postgresql_where=text("block_hash IS NOT NULL AND simulated = false"),
+        ),
+        Index(
+            "bounty_transfers_live_external_receipt_idx",
+            "external_receipt",
+            unique=True,
+            postgresql_where=text("external_receipt IS NOT NULL AND simulated = false"),
+        ),
+        Index(
+            "bounty_transfers_idempotency_key_idx",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL AND simulated = false"),
         ),
     )
 
@@ -14609,6 +14733,27 @@ class GeneratorSubmission(Base):
     """The latest pre-screen (:class:`GeneratorPrescreen`) this generator had
     a column in, and its column score there when that pre-screen scored. A
     pre-screen score only orders the challenger queue; it is never paid."""
+    single_pass_score: Mapped[float | None] = mapped_column(Float)
+    single_pass_index: Mapped[int | None] = mapped_column(BigInteger)
+    """The single-pass batch (:class:`GeneratorPrescreen` of kind
+    ``single_pass``) that is measuring or measured this generator, and its
+    column score there. In ``enforce`` the score is copied to ``round_score``
+    with no ``round_scored_index``."""
+    single_pass_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    single_pass_retry_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True)
+    )
+    """Batches that failed to measure this generator through no fault of its
+    own, and when it may join another."""
+    single_pass_first_index: Mapped[int | None] = mapped_column(BigInteger)
+    """The batch of its first pass, once a close call sent it for a second."""
+    single_pass_final_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True)
+    )
+    """When every check on ``single_pass_score`` was done. Until then the score
+    is provisional and never copied to ``round_score``."""
     name: Mapped[str | None] = mapped_column(Text)
     """Optional miner-chosen display name (1-64 characters), shown with the
     miner's profile on the public generator pages. ``None`` renders a short
@@ -15297,6 +15442,8 @@ class GeneratorPrescreen(Base):
     __tablename__ = "generator_prescreens"
 
     prescreen_index: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    # ``prescreen``, or ``single_pass`` (ditto.api_server.generator_single_pass).
+    kind: Mapped[str] = mapped_column(Text, nullable=False, server_default="prescreen")
     status: Mapped[str] = mapped_column(Text, nullable=False)
     seed: Mapped[str] = mapped_column(Text, nullable=False)
     settings_revision: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -15320,11 +15467,18 @@ class GeneratorPrescreen(Base):
     dataset_bytes: Mapped[bytes | None] = mapped_column(LargeBinary)
     column_cases: Mapped[dict | None] = mapped_column(_NULLABLE_JSON_VARIANT)
     score: Mapped[dict | None] = mapped_column(_NULLABLE_JSON_VARIANT)
+    # A single pass's oracle checks by column id: the case ids last asked, the
+    # answers so far (case id -> attested), and each accepted run's receipt.
+    oracle: Mapped[dict | None] = mapped_column(_NULLABLE_JSON_VARIANT)
     scorer_version: Mapped[str | None] = mapped_column(Text)
     closed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     void_reason: Mapped[str | None] = mapped_column(Text)
 
     __table_args__ = (
+        CheckConstraint(
+            "kind IN ('prescreen', 'single_pass')",
+            name="generator_prescreens_kind_check",
+        ),
         CheckConstraint(
             "prescreen_index >= 1099511627776",
             name="generator_prescreens_index_check",
@@ -15364,6 +15518,8 @@ class GeneratorPrescreenAttempt(Base):
         TIMESTAMP(timezone=True), nullable=False
     )
     finished_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    # Set for a frontier oracle run on that column of a scored single pass.
+    column_id: Mapped[str | None] = mapped_column(Text)
 
     __table_args__ = (
         ForeignKeyConstraint(
@@ -15645,6 +15801,8 @@ class DuelingSlicePreparation(Base):
     SHA-256. ``slice_bytes`` stay in Platform-private storage until every
     contributing generator's source is released and the dispute window has
     passed; after that only ``slice_sha256`` is kept (``bytes_pruned_at``).
+    Bytes no longer needed for live scoring may instead move to private object
+    storage (``archive_key``, :mod:`ditto.api_server.dueling_slice_archive`).
     """
 
     __tablename__ = "dueling_slice_preparations"
@@ -15675,6 +15833,25 @@ class DuelingSlicePreparation(Base):
     last_retry_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     last_retry_actor: Mapped[str | None] = mapped_column(Text)
     last_retry_reason: Mapped[str | None] = mapped_column(Text)
+    archive_key: Mapped[str | None] = mapped_column(Text)
+    """Private object holding the verified gzip copy; None until one was read
+    back and matched ``slice_sha256``."""
+    archive_raw_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    archive_stored_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    archive_verified_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True)
+    )
+    bytes_archived_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    """When ``slice_bytes`` was cleared because the archive copy verified."""
+    archive_restored_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True)
+    )
+    archive_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    """Consecutive failed archive attempts; 0 after a success."""
+    archive_error: Mapped[str | None] = mapped_column(Text)
+    archive_retry_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
 
     __table_args__ = (
         UniqueConstraint(
@@ -15698,8 +15875,16 @@ class DuelingSlicePreparation(Base):
         CheckConstraint(
             "(status = 'ready') = (slice_sha256 IS NOT NULL) AND "
             "(status <> 'ready' OR slice_bytes IS NOT NULL "
-            "OR bytes_pruned_at IS NOT NULL)",
+            "OR bytes_pruned_at IS NOT NULL OR bytes_archived_at IS NOT NULL)",
             name="dueling_slice_preparations_ready_check",
+        ),
+        CheckConstraint(
+            "(archive_key IS NULL) = (archive_verified_at IS NULL) AND "
+            "(archive_key IS NULL) = (archive_raw_bytes IS NULL) AND "
+            "(archive_key IS NULL) = (archive_stored_bytes IS NULL) AND "
+            "(bytes_archived_at IS NULL OR "
+            "(archive_key IS NOT NULL AND slice_bytes IS NULL))",
+            name="dueling_slice_preparations_archive_check",
         ),
         CheckConstraint(
             "slice_sha256 IS NULL OR slice_sha256 ~ '^[0-9a-f]{64}$'",
@@ -15717,22 +15902,131 @@ class DuelingSlicePreparation(Base):
     )
 
 
+class DuelingSliceArchiveSettingsRevision(Base):
+    """Append-only operator policy for moving old slice bytes out of Postgres."""
+
+    __tablename__ = "dueling_slice_archive_settings_revisions"
+
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    parent_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    mode: Mapped[str] = mapped_column(Text, nullable=False)
+    max_slices_per_tick: Mapped[int] = mapped_column(Integer, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "mode IN ('off', 'dry_run', 'copy', 'archive')",
+            name="dueling_slice_archive_settings_mode_check",
+        ),
+        CheckConstraint(
+            "max_slices_per_tick BETWEEN 1 AND 200",
+            name="dueling_slice_archive_settings_batch_check",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) >= 8",
+            name="dueling_slice_archive_settings_reason_check",
+        ),
+        CheckConstraint(
+            "length(trim(actor)) BETWEEN 1 AND 120",
+            name="dueling_slice_archive_settings_actor_check",
+        ),
+        UniqueConstraint(
+            "parent_revision", name="dueling_slice_archive_settings_parent_key"
+        ),
+    )
+
+
+class DuelingSliceArchiveState(Base):
+    """The archiver's last tick (one row), readable from any API process."""
+
+    __tablename__ = "dueling_slice_archive_state"
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, autoincrement=False)
+    last_tick_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    settings_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    mode: Mapped[str] = mapped_column(Text, nullable=False)
+    selected: Mapped[int] = mapped_column(Integer, nullable=False)
+    copied: Mapped[int] = mapped_column(Integer, nullable=False)
+    cleared: Mapped[int] = mapped_column(Integer, nullable=False)
+    skipped: Mapped[int] = mapped_column(Integer, nullable=False)
+    failed: Mapped[int] = mapped_column(Integer, nullable=False)
+    raw_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    stored_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (
+        CheckConstraint("id = 1", name="dueling_slice_archive_state_singleton"),
+    )
+
+
+class DatabaseDiskSample(Base):
+    """Database size over time, and the database host's real free space.
+
+    SQL cannot see the filesystem, so ``host`` rows come from a timer on the
+    database VM (``roles/postgres``); Platform adds ``platform`` rows, which
+    know only the database size.
+    """
+
+    __tablename__ = "database_disk_samples"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    observed_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    database_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    filesystem_total_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    filesystem_available_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    wal_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    log_bytes: Mapped[int | None] = mapped_column(BigInteger)
+
+    __table_args__ = (
+        CheckConstraint(
+            "source IN ('host', 'platform')", name="database_disk_samples_source_check"
+        ),
+        CheckConstraint(
+            "source <> 'host' OR (filesystem_total_bytes > 0 AND "
+            "filesystem_available_bytes BETWEEN 0 AND filesystem_total_bytes "
+            "AND filesystem_total_bytes IS NOT NULL "
+            "AND filesystem_available_bytes IS NOT NULL)",
+            name="database_disk_samples_host_check",
+        ),
+        Index("database_disk_samples_source_idx", "source", "observed_at"),
+    )
+
+
 class GeneratorSourceRelease(Base):
-    """When one pinned generator's exact source becomes public (bench v16+).
+    """When one paid or pinned generator's exact source becomes public.
 
-    Every generator that held a column in a dueling season must have its
-    pinned archive published, so anyone can reproduce a revealed slice
-    (``dueling-bench.md`` section 2, "Delayed reproducibility"). One row per
-    pinned submission, recomputed on every season tick:
+    A miner generator's source goes public after the embargo when it was
+    **paid** (earned generator weight in a ledger epoch) or **pinned** (held a
+    column in a bench v16+ dueling season); one that was neither stays
+    private (``dueling-bench.md`` section 2, "Delayed reproducibility";
+    ``generator-competition.md``, "Privacy"). One row per paid or pinned
+    submission, recomputed on every season tick:
 
-    ``release_at = max(revealed_at of the last season that pinned it,
-    closed_at of the first season that pinned it + embargo_hours)``
+    * ``pinned_release_at = max(revealed_at of the first season that pinned
+      it, closed_at of the first season that pinned it + embargo_hours)``
+    * ``paid_release_at = first_paid_at + embargo_hours``
+    * ``notice_release_at = created_at + embargo_hours`` (the notice clock)
+    * ``release_at = max(the earlier of the pinned and paid clocks that exist,
+      notice_release_at)``: no source goes public less than the embargo after
+      its row (its public countdown) first existed.
 
-    Null while either input is unknown (a pinning season still open or not
-    yet revealed). ``released_at`` is set once, the first tick at or after
-    ``release_at`` while the source release policy discloses; a released row
-    never un-releases. The public default generator is already public and
-    never gets a row.
+    ``release_reason`` records why the row exists (``pinned``, ``paid`` or
+    ``pinned_and_paid``); a paid-only row has no season fields. ``release_at``
+    is null while neither clock is known (the first pinning season is still
+    open or unrevealed, and the generator was never paid or is held).
+    ``released_at`` is set once, the first tick at or after ``release_at``
+    while the source release policy is public; a released row never
+    un-releases. The public default generator is already public and never
+    gets a row.
     """
 
     __tablename__ = "generator_source_releases"
@@ -15742,14 +16036,27 @@ class GeneratorSourceRelease(Base):
     owner_key: Mapped[str] = mapped_column(Text, nullable=False)
     tree_sha256: Mapped[str] = mapped_column(Text, nullable=False)
     source_sha256: Mapped[str] = mapped_column(Text, nullable=False)
-    bench_version: Mapped[int] = mapped_column(Integer, nullable=False)
-    """Bench version of the first season that pinned it."""
-    first_season_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
-    last_season_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    release_reason: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="pinned"
+    )
+    """Why the row exists: ``pinned``, ``paid`` or ``pinned_and_paid``."""
+    bench_version: Mapped[int | None] = mapped_column(Integer)
+    """Bench version of the first season that pinned it; null when only paid."""
+    first_season_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True))
+    last_season_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True))
     seasons: Mapped[int] = mapped_column(Integer, nullable=False)
-    """How many opened seasons pinned it."""
+    """How many opened seasons pinned it (0 when only paid)."""
     first_closed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     last_revealed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    first_paid_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    """The first ledger epoch pin that paid it generator weight; once known,
+    never moved later (a payment is a fact)."""
+    first_paid_round_index: Mapped[int | None] = mapped_column(BigInteger)
+    """The generator round whose column score that first payment used."""
+    pinned_release_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    paid_release_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    notice_release_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    """``created_at + embargo_hours``: the earliest the source may go public."""
     embargo_hours: Mapped[int] = mapped_column(Integer, nullable=False)
     disclosure: Mapped[str] = mapped_column(Text, nullable=False)
     """The source release policy's disclosure when last computed."""
@@ -15771,17 +16078,92 @@ class GeneratorSourceRelease(Base):
             ondelete="CASCADE",
         ),
         CheckConstraint(
-            "bench_version >= 16", name="generator_source_releases_bench_floor"
+            "bench_version IS NULL OR bench_version >= 16", name="bench_floor"
         ),
         CheckConstraint(
-            "seasons >= 1 AND embargo_hours >= 0",
-            name="generator_source_releases_counts_check",
+            "seasons >= 0 AND embargo_hours >= 0",
+            name="counts_check",
         ),
         CheckConstraint(
             "released_at IS NULL OR release_at IS NOT NULL",
             name="generator_source_releases_released_check",
         ),
+        CheckConstraint(
+            "release_reason IN ('pinned', 'paid', 'pinned_and_paid')",
+            name="reason_check",
+        ),
+        CheckConstraint(
+            "(release_reason = 'paid' AND first_season_id IS NULL "
+            "AND last_season_id IS NULL AND bench_version IS NULL AND seasons = 0 "
+            "AND first_paid_at IS NOT NULL) "
+            "OR (release_reason = 'pinned' AND first_season_id IS NOT NULL "
+            "AND last_season_id IS NOT NULL AND bench_version IS NOT NULL "
+            "AND seasons >= 1) "
+            "OR (release_reason = 'pinned_and_paid' AND first_season_id IS NOT NULL "
+            "AND last_season_id IS NOT NULL AND bench_version IS NOT NULL "
+            "AND seasons >= 1 AND first_paid_at IS NOT NULL)",
+            name="reason_shape",
+        ),
+        CheckConstraint(
+            "first_paid_round_index IS NULL OR first_paid_round_index >= 0",
+            name="paid_round_check",
+        ),
         Index("generator_source_releases_release_idx", "released_at", "release_at"),
+    )
+
+
+class GeneratorPaymentReplayState(Base):
+    """How far the generator payment replay has processed ledger epoch pins.
+
+    Platform does not freeze who the generator ledger paid, so the source
+    release sync replays each paying pin once and records first payments on
+    ``generator_source_releases.first_paid_at``, in the same transaction that
+    advances ``processed_through`` here. A later tick reads only the pins after
+    it. ``history_fingerprint`` summarizes every replay input dated at or
+    before ``processed_through``; when it changes (a late-committed pin or
+    round, a backdated qualification, a cleared copy hold), or before the
+    first run, the next tick replays the whole history once. One row.
+    """
+
+    __tablename__ = "generator_payment_replay_state"
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    processed_through: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    """``pinned_at`` of the latest ledger epoch pin replayed (paying or not)."""
+    history_fingerprint: Mapped[str | None] = mapped_column(Text)
+    paying_pins: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    """Paying pins replayed since the last full replay, that one included."""
+    full_replays: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    last_full_replay_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True)
+    )
+    last_full_replay_reason: Mapped[str | None] = mapped_column(Text)
+    """``initial`` (no watermark yet) or ``history_changed``."""
+    last_full_replay_pins: Mapped[int | None] = mapped_column(Integer)
+    last_full_replay_ms: Mapped[int | None] = mapped_column(Integer)
+    last_advanced_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    """The last tick that replayed anything (full or incremental)."""
+    last_advance_pins: Mapped[int | None] = mapped_column(Integer)
+    last_advance_ms: Mapped[int | None] = mapped_column(Integer)
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("id = 1", name="singleton"),
+        CheckConstraint(
+            "paying_pins >= 0 AND full_replays >= 0",
+            name="counts",
+        ),
+        CheckConstraint(
+            "last_full_replay_reason IS NULL OR last_full_replay_reason IN "
+            "('initial', 'history_changed')",
+            name="reason",
+        ),
     )
 
 
@@ -17128,4 +17510,1705 @@ class GammaRouteDecision(Base):
         ),
         CheckConstraint("(action = 'error') = (error IS NOT NULL)", name="error"),
         Index("ix_gamma_route_decisions_created_at", "created_at"),
+    )
+
+
+WATCHER_EVENT_KINDS = (
+    "observation",
+    "decision",
+    "miner_reply",
+    "issue_filed",
+    "job_dispatched",
+    "review_requested",
+    "skipped",
+    "error",
+)
+
+
+class WatcherEvent(Base):
+    """One self-reported subnet-watcher event. Append-only.
+
+    An automated watcher (a Ditto workflow or Ditto Code job connected to the
+    SN118 Backroom MCP) records what it observed, what it decided, and which
+    external action it took: a miner reply, a filed GitHub issue, a dispatched
+    coding job or a PR review request. ``actor`` is the Backroom operator whose
+    OAuth grant the watcher used. Rows are telemetry for operators; they change
+    no subnet state and prove nothing about the external system they describe.
+    ``event_id`` is the caller's idempotency key and ``payload_sha256`` the
+    canonical digest that decides whether a replay matches.
+    """
+
+    __tablename__ = "watcher_events"
+
+    seq: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    event_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    run_id: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    agent_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True), nullable=True)
+    hotkey: Mapped[str | None] = mapped_column(Text, nullable=True)
+    github_repo: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    issue_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    job_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    external_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dedupe_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    details: Mapped[dict | None] = mapped_column(_JSON_VARIANT, nullable=True)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    client_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    payload_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    occurred_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    recorded_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    redacted_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN (" + ", ".join(f"'{kind}'" for kind in WATCHER_EVENT_KINDS) + ")",
+            name="kind",
+        ),
+        CheckConstraint("length(trim(run_id)) BETWEEN 1 AND 200", name="run_id"),
+        CheckConstraint(
+            "(redacted_at IS NULL AND summary IS NOT NULL "
+            "AND length(trim(summary)) BETWEEN 1 AND 4000) "
+            "OR (redacted_at IS NOT NULL AND summary IS NULL)",
+            name="summary",
+        ),
+        CheckConstraint(
+            "(redacted_at IS NULL AND details IS NOT NULL) "
+            "OR (redacted_at IS NOT NULL AND details IS NULL)",
+            name="details",
+        ),
+        CheckConstraint("length(trim(actor)) >= 1", name="actor"),
+        CheckConstraint("pr_number IS NULL OR pr_number > 0", name="pr_number"),
+        CheckConstraint(
+            "issue_number IS NULL OR issue_number > 0", name="issue_number"
+        ),
+        CheckConstraint(
+            "external_url IS NULL OR external_url LIKE 'https://%'",
+            name="external_url",
+        ),
+        CheckConstraint("payload_sha256 ~ '^[0-9a-f]{64}$'", name="payload_sha256"),
+        UniqueConstraint("event_id"),
+        Index("ix_watcher_events_run_id", "run_id", "seq"),
+        Index("ix_watcher_events_kind", "kind", "seq"),
+        Index("ix_watcher_events_recorded_at", "recorded_at"),
+        Index("ix_watcher_events_actor_recorded_at", "actor", "recorded_at"),
+        Index(
+            "ix_watcher_events_dedupe_key",
+            "dedupe_key",
+            postgresql_where=text("dedupe_key IS NOT NULL"),
+        ),
+        Index(
+            "ix_watcher_events_agent_id",
+            "agent_id",
+            postgresql_where=text("agent_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_watcher_events_hotkey",
+            "hotkey",
+            postgresql_where=text("hotkey IS NOT NULL"),
+        ),
+    )
+
+
+class ModelTrainingSettingsRevision(Base):
+    """Append-only policy revisions for the ``model_training`` competition."""
+
+    __tablename__ = "model_training_settings_revisions"
+
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    parent_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    scope: Mapped[str] = mapped_column(Text, nullable=False)
+    settings: Mapped[dict[str, object]] = mapped_column(_JSON_VARIANT, nullable=False)
+    checksum: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("scope = '*'", name="model_training_settings_scope_check"),
+        CheckConstraint(
+            "length(checksum) = 64", name="model_training_settings_checksum_check"
+        ),
+        CheckConstraint(
+            "parent_revision >= 0",
+            name="model_training_settings_parent_revision_check",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) >= 8", name="model_training_settings_reason_check"
+        ),
+        CheckConstraint(
+            "length(trim(actor)) BETWEEN 1 AND 120",
+            name="model_training_settings_actor_check",
+        ),
+        UniqueConstraint(
+            "scope", "parent_revision", name="model_training_settings_scope_parent_key"
+        ),
+    )
+
+
+class ModelTrainingSubmission(Base):
+    """One signed, committed Data + Declarative Recipe submission."""
+
+    __tablename__ = "model_training_submissions"
+
+    submission_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    ditto_user_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ditto_link_source: Mapped[str | None] = mapped_column(Text, nullable=True)
+    hf_repo: Mapped[str] = mapped_column(Text, nullable=False)
+    revision: Mapped[str] = mapped_column(Text, nullable=False)
+    manifest: Mapped[dict[str, object]] = mapped_column(_JSON_VARIANT, nullable=False)
+    manifest_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    recipe: Mapped[dict[str, object] | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
+    canonical_recipe_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    canonical_dataset_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    canonical_bundle_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    target_role: Mapped[str] = mapped_column(Text, nullable=False)
+    base_id: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    commitment_block: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    total_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    dataset_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    example_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    stage_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_steps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    reject_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    release_status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="private"
+    )
+    crowned_season: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    crowned_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    release_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    released_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    screening_detail: Mapped[dict[str, object] | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
+    screening_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    screening_lease_until: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    # DITTO-3938 verification lanes.
+    coldkey: Mapped[str | None] = mapped_column(Text, nullable=True)
+    verification_lane: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="retrain"
+    )
+    verification_status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="not_required"
+    )
+    audit_selected: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    attestation_run_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "length(hotkey) BETWEEN 1 AND 64", name="model_training_submissions_hotkey"
+        ),
+        CheckConstraint(
+            "verification_lane IN ('retrain', 'optimistic', 'attested')",
+            name="model_training_submissions_verification_lane",
+        ),
+        CheckConstraint(
+            "verification_status IN "
+            "('not_required', 'pending', 'verified', 'skipped', 'failed')",
+            name="model_training_submissions_verification_status",
+        ),
+        Index(
+            "model_training_submissions_attestation_run_key",
+            "attestation_run_id",
+            unique=True,
+            postgresql_where=text("attestation_run_id IS NOT NULL"),
+        ),
+        CheckConstraint(
+            "length(hf_repo) BETWEEN 3 AND 200",
+            name="model_training_submissions_hf_repo",
+        ),
+        CheckConstraint(
+            "revision ~ '^[0-9a-f]{40}$'", name="model_training_submissions_revision"
+        ),
+        CheckConstraint(
+            "manifest_sha256 ~ '^[0-9a-f]{64}$'",
+            name="model_training_submissions_manifest_sha",
+        ),
+        CheckConstraint(
+            "target_role IN ('executor', 'cpm', 'docpointer', 'tools_head')",
+            name="model_training_submissions_role",
+        ),
+        CheckConstraint(
+            "kind IN ('recipe_data', 'recipe_data_weights')",
+            name="model_training_submissions_kind",
+        ),
+        CheckConstraint(
+            "status IN ('screening', 'queued', 'scored', 'rejected', 'superseded')",
+            name="model_training_submissions_status",
+        ),
+        CheckConstraint(
+            "release_status IN ('private', 'embargoed', 'released')",
+            name="model_training_submissions_release_status",
+        ),
+        CheckConstraint(
+            "commitment_block >= 0 AND total_bytes > 0 "
+            "AND dataset_bytes > 0 AND screening_attempts >= 0",
+            name="model_training_submissions_counts",
+        ),
+        CheckConstraint(
+            "(status = 'rejected') = (reject_reason IS NOT NULL)",
+            name="model_training_submissions_rejected",
+        ),
+        CheckConstraint(
+            "status IN ('screening', 'rejected') "
+            "OR canonical_bundle_sha256 IS NOT NULL",
+            name="model_training_submissions_screened",
+        ),
+        CheckConstraint(
+            "(release_status = 'released') = (released_at IS NOT NULL)",
+            name="model_training_submissions_released_ts",
+        ),
+        Index(
+            "model_training_submissions_hotkey_idx",
+            "hotkey",
+            text("created_at DESC"),
+        ),
+        Index("model_training_submissions_status_idx", "status", "created_at"),
+        Index("model_training_submissions_bundle_idx", "canonical_bundle_sha256"),
+        Index("model_training_submissions_manifest_idx", "manifest_sha256"),
+        Index("model_training_submissions_release_idx", "release_status", "release_at"),
+    )
+
+
+class ModelTrainingSeason(Base):
+    """One commit-then-open season of the ``model_training`` competition."""
+
+    __tablename__ = "model_training_seasons"
+
+    season: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    open_block: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    open_block_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    secret_commitment: Mapped[str] = mapped_column(Text, nullable=False)
+    seeds: Mapped[list[int]] = mapped_column(_JSON_VARIANT, nullable=False)
+    bench_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    training_score_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    king_submission_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True), nullable=True
+    )
+    king_scores: Mapped[dict[str, float]] = mapped_column(
+        _JSON_VARIANT, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    gpu_sku: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Server secret behind secret_commitment; seeds the audit lottery and PoL
+    # segment choice. Exposed only after the season closes.
+    secret: Mapped[str | None] = mapped_column(Text, nullable=True)
+    settings_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    opened_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    closes_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        CheckConstraint("season >= 1", name="model_training_seasons_season"),
+        CheckConstraint(
+            "open_block_hash ~ '^0x[0-9a-f]{64}$'",
+            name="model_training_seasons_block_hash",
+        ),
+        CheckConstraint(
+            "secret_commitment ~ '^[0-9a-f]{64}$'",
+            name="model_training_seasons_secret_commitment",
+        ),
+        CheckConstraint(
+            "secret IS NULL OR secret ~ '^[0-9a-f]{64}$'",
+            name="model_training_seasons_secret",
+        ),
+        Index(
+            "model_training_seasons_open_key",
+            text("(closed_at IS NULL)"),
+            unique=True,
+            postgresql_where=text("closed_at IS NULL"),
+        ),
+    )
+
+
+class ModelTrainingRun(Base):
+    """One trusted GPU training+evaluation run (King reference or submission)."""
+
+    __tablename__ = "model_training_runs"
+
+    run_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    work_kind: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="train_and_eval"
+    )
+    verification: Mapped[dict[str, object] | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
+    submission_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True),
+        nullable=True,
+    )
+    base_id: Mapped[str] = mapped_column(Text, nullable=False)
+    season: Mapped[int] = mapped_column(Integer, nullable=False)
+    training_score_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    public_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    holdout_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    paired_z: Mapped[float | None] = mapped_column(Float, nullable=True)
+    kl_tok: Mapped[float | None] = mapped_column(Float, nullable=True)
+    recitation_share: Mapped[float | None] = mapped_column(Float, nullable=True)
+    merged_weights_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    components: Mapped[dict[str, object] | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
+    per_seed: Mapped[list[dict[str, object]] | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
+    scorer_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    scorer_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    gpu_sku: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    lease_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    started_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    fault: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('submission', 'reference')", name="model_training_runs_kind"
+        ),
+        CheckConstraint(
+            "(kind = 'submission') = (submission_id IS NOT NULL)",
+            name="model_training_runs_kind_submission",
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'leased', 'scored', 'verified', 'failed', "
+            "'abandoned')",
+            name="model_training_runs_status",
+        ),
+        CheckConstraint(
+            "work_kind IN ('train_and_eval', 'eval_only', 'verify_spot_check', "
+            "'verify_full_retrain')",
+            name="model_training_runs_work_kind",
+        ),
+        CheckConstraint(
+            "status <> 'verified' OR work_kind = 'verify_spot_check'",
+            name="model_training_runs_verified_kind",
+        ),
+        CheckConstraint(
+            "(status = 'scored') = (score IS NOT NULL)",
+            name="model_training_runs_scored",
+        ),
+        CheckConstraint(
+            "(status = 'leased') = (lease_id IS NOT NULL)",
+            name="model_training_runs_leased",
+        ),
+        CheckConstraint(
+            "(lease_id IS NULL) = (lease_expires_at IS NULL)",
+            name="model_training_runs_lease_expiry",
+        ),
+        CheckConstraint(
+            "(status IN ('scored', 'verified', 'failed', 'abandoned')) "
+            "= (finished_at IS NOT NULL)",
+            name="model_training_runs_finished",
+        ),
+        CheckConstraint("attempts >= 0", name="model_training_runs_attempts"),
+        Index(
+            "model_training_runs_open_submission_key",
+            "submission_id",
+            "season",
+            unique=True,
+            postgresql_where=text(
+                "submission_id IS NOT NULL AND status IN ('queued', 'leased')"
+            ),
+        ),
+        Index(
+            "model_training_runs_open_reference_key",
+            "season",
+            "base_id",
+            unique=True,
+            postgresql_where=text(
+                "kind = 'reference' AND status IN ('queued', 'leased')"
+            ),
+        ),
+        Index(
+            "model_training_runs_season_status_idx", "season", "status", "created_at"
+        ),
+    )
+
+
+class ModelTrainingCreditCharge(Base):
+    """Idempotent Ditto Credits admission fee record for a training submission."""
+
+    __tablename__ = "model_training_credit_charges"
+
+    charge_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    submission_id: Mapped[UUID] = mapped_column(
+        SaUUID(as_uuid=True),
+        nullable=False,
+    )
+    hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    ditto_user_id: Mapped[str] = mapped_column(Text, nullable=False)
+    link_source: Mapped[str] = mapped_column(Text, nullable=False)
+    amount_microusd: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(Text, nullable=False)
+    external_receipt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "idempotency_key", name="model_training_credit_charges_idem_key"
+        ),
+        CheckConstraint(
+            "amount_microusd >= 0", name="model_training_credit_charges_amount"
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'charged', 'refund_pending', "
+            "'refunded', 'failed', 'uncertain')",
+            name="model_training_credit_charges_status",
+        ),
+        Index(
+            "model_training_credit_charges_submission_idx",
+            "submission_id",
+            text("created_at DESC"),
+        ),
+    )
+
+
+class ModelTrainingPenalty(Base):
+    """Reproducibility-fraud cooldown on a hotkey and its owner coldkey."""
+
+    __tablename__ = "model_training_penalties"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    coldkey: Mapped[str | None] = mapped_column(Text, nullable=True)
+    submission_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    until: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("submission_id", name="model_training_penalties_submission"),
+        Index("model_training_penalties_hotkey_idx", "hotkey", text("until DESC")),
+        Index("model_training_penalties_coldkey_idx", "coldkey", text("until DESC")),
+    )
+
+
+class ModelTrainingScorerHeartbeat(Base):
+    """Latest poll from each trusted model_training GPU trainer/scorer."""
+
+    __tablename__ = "model_training_scorer_heartbeats"
+
+    scorer_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    scorer_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    gpu_sku: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_poll: Mapped[str] = mapped_column(Text, nullable=False)
+    first_seen_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ModelTrainingOperatorAction(Base):
+    """Append-only operator audit trail for ``model_training`` actions."""
+
+    __tablename__ = "model_training_operator_actions"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    action: Mapped[str] = mapped_column(Text, nullable=False)
+    subject: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    detail: Mapped[dict[str, object]] = mapped_column(
+        _JSON_VARIANT, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "action IN ('rotate_season', 'rescore', 'reject', 'crown')",
+            name="model_training_operator_actions_action",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) >= 8",
+            name="model_training_operator_actions_reason",
+        ),
+        CheckConstraint(
+            "length(trim(actor)) BETWEEN 1 AND 120",
+            name="model_training_operator_actions_actor",
+        ),
+        Index(
+            "model_training_operator_actions_subject_idx",
+            "subject",
+            text("created_at DESC"),
+        ),
+    )
+
+
+class SubmissionFeeBuybackRevision(Base):
+    """Append-only, operator-audited submission-fee buyback-and-burn policy."""
+
+    __tablename__ = "submission_fee_buyback_revisions"
+
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    parent_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    mode: Mapped[str] = mapped_column(Text, nullable=False, server_default="off")
+    buyback_burn_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    burn_action: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="burn_alpha"
+    )
+    include_readmissions: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    min_sweep_rao: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="100000000"
+    )
+    max_sweep_rao: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="10000000000"
+    )
+    max_slippage_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="200"
+    )
+    sweep_cadence_hours: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="24"
+    )
+    target_netuid: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="118"
+    )
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "parent_revision >= 0",
+            name="submission_fee_buyback_rev_parent_check",
+        ),
+        CheckConstraint(
+            "mode IN ('off', 'shadow', 'enforce')",
+            name="submission_fee_buyback_rev_mode_check",
+        ),
+        CheckConstraint(
+            "buyback_burn_bps BETWEEN 0 AND 10000",
+            name="submission_fee_buyback_rev_bps_check",
+        ),
+        CheckConstraint(
+            "burn_action IN ('burn_alpha', 'recycle_alpha')",
+            name="submission_fee_buyback_rev_burn_action_check",
+        ),
+        CheckConstraint(
+            "min_sweep_rao >= 1 AND max_sweep_rao >= min_sweep_rao",
+            name="submission_fee_buyback_rev_sweep_bounds_check",
+        ),
+        CheckConstraint(
+            "max_slippage_bps BETWEEN 10 AND 1500",
+            name="submission_fee_buyback_rev_slippage_check",
+        ),
+        CheckConstraint(
+            "sweep_cadence_hours BETWEEN 1 AND 720",
+            name="submission_fee_buyback_rev_cadence_check",
+        ),
+        CheckConstraint(
+            "target_netuid >= 1",
+            name="submission_fee_buyback_rev_netuid_check",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) >= 8",
+            name="submission_fee_buyback_rev_reason_check",
+        ),
+        CheckConstraint(
+            "length(trim(actor)) BETWEEN 1 AND 120",
+            name="submission_fee_buyback_rev_actor_check",
+        ),
+        UniqueConstraint(
+            "parent_revision",
+            name="submission_fee_buyback_rev_parent_key",
+        ),
+    )
+
+
+class SubmissionFeeBuybackExecution(Base):
+    """Immutable on-chain receipt of one submission-fee buyback-and-burn sweep."""
+
+    __tablename__ = "submission_fee_buyback_executions"
+
+    execution_id: Mapped[UUID] = mapped_column(
+        SaUUID(as_uuid=True), primary_key=True, nullable=False
+    )
+    policy_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    burn_action: Mapped[str] = mapped_column(Text, nullable=False)
+    target_netuid: Mapped[int] = mapped_column(Integer, nullable=False)
+    tao_spent_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    alpha_burned_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    block_number: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    block_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    extrinsic_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    extrinsic_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    executor_coldkey: Mapped[str] = mapped_column(Text, nullable=False)
+    note: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "policy_revision >= 0",
+            name="submission_fee_buyback_exec_policy_rev_check",
+        ),
+        CheckConstraint(
+            "burn_action IN ('burn_alpha', 'recycle_alpha')",
+            name="submission_fee_buyback_exec_burn_action_check",
+        ),
+        CheckConstraint(
+            "target_netuid >= 1",
+            name="submission_fee_buyback_exec_netuid_check",
+        ),
+        CheckConstraint(
+            "tao_spent_rao >= 1",
+            name="submission_fee_buyback_exec_tao_check",
+        ),
+        CheckConstraint(
+            "alpha_burned_rao >= 1",
+            name="submission_fee_buyback_exec_alpha_check",
+        ),
+        CheckConstraint(
+            "block_number >= 1 AND extrinsic_index >= 0",
+            name="submission_fee_buyback_exec_chain_pos_check",
+        ),
+        CheckConstraint(
+            "executor_coldkey ~ '^[1-9A-HJ-NP-Za-km-z]{32,64}$'",
+            name="submission_fee_buyback_exec_coldkey_check",
+        ),
+        CheckConstraint(
+            "length(trim(note)) >= 4",
+            name="submission_fee_buyback_exec_note_check",
+        ),
+        CheckConstraint(
+            "length(trim(actor)) BETWEEN 1 AND 120",
+            name="submission_fee_buyback_exec_actor_check",
+        ),
+        UniqueConstraint(
+            "block_hash",
+            "extrinsic_index",
+            name="submission_fee_buyback_exec_chain_proof_key",
+        ),
+        Index(
+            "submission_fee_buyback_exec_created_idx",
+            text("created_at DESC"),
+        ),
+    )
+
+
+class CathedralEvalSettings(Base):
+    """The Cathedral eval offload knob: one row (``id = 1``), audited on change.
+
+    ``mode`` is off by default; see ``docs/design/cathedral-eval-offload.md``
+    §9 for the shadow → canary → cutover sequence. A missing row reads as the
+    defaults.
+    """
+
+    __tablename__ = "cathedral_eval_settings"
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    mode: Mapped[str] = mapped_column(Text, nullable=False, default="off")
+    canary_agent_ids: Mapped[list[UUID]] = mapped_column(
+        ARRAY(SaUUID(as_uuid=True)), nullable=False, default=list
+    )
+    max_concurrent_rooms: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=2
+    )
+    dedicated_hotel_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    validator_fallback: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
+    )
+    fallback_after_minutes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=60
+    )
+    score_diff_z: Mapped[float] = mapped_column(Float, nullable=False, default=1.64)
+    runner_policy: Mapped[dict | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
+    shadow_sample_per_hour: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=4
+    )
+    replicates_per_agent: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=3
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("id = 1", name="cathedral_eval_settings_singleton_check"),
+    )
+
+
+class CathedralEvalSettingsAudit(Base):
+    """One settings change: who, when, why, and the full before/after."""
+
+    __tablename__ = "cathedral_eval_settings_audit"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    before: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    after: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class CathedralEvalLease(Base):
+    """One Cathedral eval replicate lease: the public lease plus its status.
+
+    The ``LeasePublic`` columns are exactly what validators read back to
+    verify a bundle; ``runner_policy`` is the policy snapshot the lease was
+    issued under (its digest is on the lease).
+    """
+
+    __tablename__ = "cathedral_eval_leases"
+
+    lease_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    nonce_hex: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    agent_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    miner_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    screened_image_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    bench_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    seed: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    seed_scope: Mapped[str] = mapped_column(Text, nullable=False)
+    dataset_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dueling_season_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dueling_slice_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    generator_round_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    replicate: Mapped[int] = mapped_column(Integer, nullable=False)
+    issued_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    deadline: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    runner_policy_digest: Mapped[str] = mapped_column(Text, nullable=False)
+    runner_policy: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    weight_eligible: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="issued")
+    purpose: Mapped[str] = mapped_column(Text, nullable=False)
+    worker_id: Mapped[str] = mapped_column(Text, nullable=False)
+    runner_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    """Platform-owned runner identity, ``cathedral-runner:<lease_id>``: the
+    ``validator_hotkey`` of the lease's ``cathedral_eval`` ticket and grant."""
+    grant_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True), nullable=True)
+    exchange_token_digest: Mapped[str | None] = mapped_column(Text, nullable=True)
+    """SHA-256 of the room's lease-scoped exchange bearer; null once revoked."""
+    failure_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    failure_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(["agent_id"], ["agents.agent_id"], ondelete="CASCADE"),
+        Index("cathedral_eval_leases_status_idx", "status"),
+        Index("cathedral_eval_leases_agent_idx", "agent_id", "created_at"),
+        Index("cathedral_eval_leases_created_idx", "created_at"),
+    )
+
+
+class CathedralEvalAttestation(Base):
+    """One submitted bundle, stored verbatim with Platform's verdict.
+
+    Rejected bundles are stored too: the code and detail are the audit of why
+    a replicate was quarantined. ``bundle_sha256`` is ``sha256(canonical_json
+    (bundle))`` and is what validators report verdicts against.
+    """
+
+    __tablename__ = "cathedral_eval_attestations"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    lease_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    agent_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    bench_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    purpose: Mapped[str] = mapped_column(Text, nullable=False)
+    bundle_sha256: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    bundle: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    platform_verdict: Mapped[str] = mapped_column(Text, nullable=False)
+    rejection_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    verifier_package_version: Mapped[str] = mapped_column(Text, nullable=False)
+    composite_micros: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    composite_stderr_micros: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True
+    )
+    cost_nano_usd: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    wall_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    hotel: Mapped[str | None] = mapped_column(Text, nullable=True)
+    measurement: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tenancy: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["lease_id"], ["cathedral_eval_leases.lease_id"], ondelete="CASCADE"
+        ),
+        Index("cathedral_eval_attestations_agent_idx", "agent_id", "id"),
+        Index("cathedral_eval_attestations_verdict_idx", "platform_verdict", "id"),
+    )
+
+
+class CathedralEvalValidatorVerdict(Base):
+    """One validator's offline verdict on one bundle."""
+
+    __tablename__ = "cathedral_eval_validator_verdicts"
+
+    bundle_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    validator_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    verdict: Mapped[str] = mapped_column(Text, nullable=False)
+    code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    protocol: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reported_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        PrimaryKeyConstraint(
+            "bundle_sha256",
+            "validator_hotkey",
+            name="cathedral_eval_validator_verdicts_pkey",
+        ),
+        ForeignKeyConstraint(
+            ["bundle_sha256"],
+            ["cathedral_eval_attestations.bundle_sha256"],
+            ondelete="CASCADE",
+        ),
+        Index(
+            "cathedral_eval_validator_verdicts_hotkey_idx",
+            "validator_hotkey",
+            "reported_at",
+        ),
+    )
+
+
+class PopiSettings(Base):
+    """Singleton operator policy for SN118 Proof of Product Improvement (PoPI)."""
+
+    __tablename__ = "popi_settings"
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, default=1)
+    mode: Mapped[str] = mapped_column(Text, nullable=False, default="off")
+    hybrid_popi_share_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=5000
+    )
+    agent_popi_share_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=6400
+    )
+    generator_pobi_share_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1600
+    )
+    security_popi_share_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=800
+    )
+    gate_slice_share_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1200
+    )
+    agent_target_active_credits: Mapped[float] = mapped_column(
+        Float, nullable=False, default=10.0
+    )
+    generator_target_active_credits: Mapped[float] = mapped_column(
+        Float, nullable=False, default=4.0
+    )
+    security_target_active_credits: Mapped[float] = mapped_column(
+        Float, nullable=False, default=4.0
+    )
+    gate_target_active_submissions: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=5
+    )
+    min_burn_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    taper_curve: Mapped[str] = mapped_column(Text, nullable=False, default="power_law")
+    taper_tau_days: Mapped[float] = mapped_column(Float, nullable=False, default=30.0)
+    taper_power_p: Mapped[float] = mapped_column(Float, nullable=False, default=1.5)
+    taper_half_life_days: Mapped[float] = mapped_column(
+        Float, nullable=False, default=45.0
+    )
+    tier_credits_json: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, default=lambda: {"T1": 1.0, "T2": 3.0, "T3": 8.0}
+    )
+    gate_window_days: Mapped[int] = mapped_column(Integer, nullable=False, default=14)
+    agent_gate_quality_floor: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.70
+    )
+    generator_gate_discrimination_floor: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.15
+    )
+    disable_continual_retests: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    disable_dueling_seasons: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    disable_top5_confirmations: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    single_pass_generator_gate: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    council_loop_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    agent_stage1_quorum: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    security_target_repos: Mapped[list[str] | None] = mapped_column(
+        JSONB, nullable=True, default=None
+    )
+    track_instructions: Mapped[dict | None] = mapped_column(
+        JSONB, nullable=True, default=None
+    )
+    impact_thresholds: Mapped[dict | None] = mapped_column(
+        JSONB, nullable=True, default=None
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class PopiSettingsAudit(Base):
+    """Append-only operator audit trail for PoPI settings mutations."""
+
+    __tablename__ = "popi_settings_audit"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    before: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    after: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class PopiCapability(Base):
+    """Public Shipped-Capabilities Catalog updated when PoPI/PoBI receipts ship."""
+
+    __tablename__ = "popi_capabilities"
+
+    slug: Mapped[str] = mapped_column(Text, primary_key=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    blog_post_url: Mapped[str] = mapped_column(Text, nullable=False)
+    track: Mapped[str] = mapped_column(Text, nullable=False)
+    generator_semver: Mapped[str | None] = mapped_column(Text, nullable=True)
+    shipped_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    created_by: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "generator_semver IS NULL OR "
+            "generator_semver ~ '^[0-9]+\\.[0-9]+\\.[0-9]+$'",
+            name="popi_capabilities_generator_semver_check",
+        ),
+        Index("popi_capabilities_track_shipped_idx", "track", "shipped_at"),
+    )
+
+
+class PopiReceipt(Base):
+    """Signed PoPI / PoBI receipt ledger row (zero private backend source)."""
+
+    __tablename__ = "popi_receipts"
+
+    receipt_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    track: Mapped[str] = mapped_column(Text, nullable=False)
+    miner_coldkey: Mapped[str] = mapped_column(Text, nullable=False)
+    miner_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    submission_id: Mapped[str] = mapped_column(Text, nullable=False)
+    source_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    feature_slug: Mapped[str] = mapped_column(Text, nullable=False)
+    feature_title: Mapped[str] = mapped_column(Text, nullable=False)
+    feature_summary: Mapped[str] = mapped_column(Text, nullable=False)
+    impact_tier: Mapped[str] = mapped_column(Text, nullable=False)
+    blog_post_url: Mapped[str] = mapped_column(Text, nullable=False)
+    private_merge_attestation_sha: Mapped[str] = mapped_column(Text, nullable=False)
+    council_verdict_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    shipped_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    revocation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    disclosure_channel: Mapped[str | None] = mapped_column(Text, nullable=True)
+    target_repo: Mapped[str | None] = mapped_column(Text, nullable=True)
+    generator_semver: Mapped[str | None] = mapped_column(Text, nullable=True)
+    impact_record_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True),
+        ForeignKey(
+            "popi_impact_records.impact_record_id",
+            name="popi_receipts_impact_record_fkey",
+            use_alter=True,
+        ),
+        nullable=True,
+    )
+    impact_override_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    minted_by: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "track IN ('agent', 'generator', 'mac_runner_security')",
+            name="popi_receipts_track_check",
+        ),
+        CheckConstraint(
+            "length(miner_coldkey) BETWEEN 1 AND 128",
+            name="popi_receipts_coldkey_check",
+        ),
+        CheckConstraint(
+            "length(miner_hotkey) BETWEEN 1 AND 128",
+            name="popi_receipts_hotkey_check",
+        ),
+        CheckConstraint(
+            "length(submission_id) BETWEEN 1 AND 128",
+            name="popi_receipts_submission_check",
+        ),
+        CheckConstraint(
+            "source_sha256 ~ '^[0-9a-f]{64}$'", name="popi_receipts_source_sha_check"
+        ),
+        CheckConstraint(
+            "feature_slug ~ '^[a-z0-9][a-z0-9_-]{1,95}$'",
+            name="popi_receipts_slug_check",
+        ),
+        CheckConstraint(
+            "length(feature_title) BETWEEN 1 AND 200",
+            name="popi_receipts_title_check",
+        ),
+        CheckConstraint(
+            "length(feature_summary) BETWEEN 1 AND 2000",
+            name="popi_receipts_summary_check",
+        ),
+        CheckConstraint(
+            "impact_tier IN ('T1', 'T2', 'T3')", name="popi_receipts_tier_check"
+        ),
+        CheckConstraint(
+            "length(blog_post_url) BETWEEN 1 AND 512", name="popi_receipts_url_check"
+        ),
+        CheckConstraint(
+            "private_merge_attestation_sha ~ '^[0-9a-f]{64}$'",
+            name="popi_receipts_attestation_sha_check",
+        ),
+        CheckConstraint(
+            "revocation_reason IS NULL OR length(revocation_reason) >= 8",
+            name="popi_receipts_revocation_reason_check",
+        ),
+        CheckConstraint(
+            "disclosure_channel IS NULL OR disclosure_channel IN "
+            "('public', 'private_advisory_or_encrypted_submission')",
+            name="popi_receipts_disclosure_channel_check",
+        ),
+        CheckConstraint(
+            "target_repo IS NULL OR length(target_repo) BETWEEN 1 AND 200",
+            name="popi_receipts_target_repo_check",
+        ),
+        CheckConstraint(
+            "generator_semver IS NULL OR "
+            "generator_semver ~ '^[0-9]+\\.[0-9]+\\.[0-9]+$'",
+            name="popi_receipts_generator_semver_check",
+        ),
+        CheckConstraint(
+            "impact_override_reason IS NULL OR length(impact_override_reason) >= 8",
+            name="popi_receipts_impact_override_reason_check",
+        ),
+        CheckConstraint(
+            "length(minted_by) BETWEEN 1 AND 320", name="popi_receipts_minted_by_check"
+        ),
+        UniqueConstraint(
+            "track",
+            "submission_id",
+            "feature_slug",
+            name="popi_receipts_submission_feature_uq",
+        ),
+        Index("popi_receipts_track_shipped_idx", "track", "shipped_at"),
+        Index("popi_receipts_coldkey_shipped_idx", "miner_coldkey", "shipped_at"),
+        Index("popi_receipts_hotkey_idx", "miner_hotkey"),
+    )
+
+
+class PopiEvaluation(Base):
+    """Stage-1 Researchability Gate record, council votes, and structured rejection."""
+
+    __tablename__ = "popi_evaluations"
+
+    evaluation_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    track: Mapped[str] = mapped_column(Text, nullable=False)
+    submission_id: Mapped[str] = mapped_column(Text, nullable=False)
+    miner_coldkey: Mapped[str] = mapped_column(Text, nullable=False)
+    miner_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    source_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    stage1_gate_passed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    stage1_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    council_status: Mapped[str] = mapped_column(Text, nullable=False)
+    recommended_tier: Mapped[str | None] = mapped_column(Text, nullable=True)
+    council_votes_json: Mapped[list] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    rejection_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    public_rationale: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cited_blog_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cited_submission_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    gate_slice_eligible: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    disclosure_channel: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reproducible_poc_required: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    target_repo: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fix_merged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    recorded_by: Mapped[str] = mapped_column(Text, nullable=False)
+    evaluated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    superseded_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    superseded_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    superseded_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    council_prompt_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    council_completion_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    council_reasoning_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    council_cost_microusd: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    council_billing_mode: Mapped[str | None] = mapped_column(Text, nullable=True)
+    council_metered_votes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    council_unmetered_votes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "superseded_by IS NULL OR length(superseded_by) BETWEEN 1 AND 320",
+            name="popi_evaluations_superseded_by_check",
+        ),
+        CheckConstraint(
+            "superseded_reason IS NULL OR length(superseded_reason) >= 8",
+            name="popi_evaluations_superseded_reason_check",
+        ),
+        CheckConstraint(
+            "council_prompt_tokens >= 0 AND council_completion_tokens >= 0 "
+            "AND council_reasoning_tokens >= 0 AND council_cost_microusd >= 0 "
+            "AND council_metered_votes >= 0 AND council_unmetered_votes >= 0",
+            name="popi_evaluations_council_tokens_nonneg_check",
+        ),
+        CheckConstraint(
+            "council_billing_mode IS NULL OR council_billing_mode IN "
+            "('hosted_openrouter', 'direct_provider_key', 'manual_local', 'mixed')",
+            name="popi_evaluations_council_billing_mode_check",
+        ),
+        Index("popi_evaluations_track_eval_idx", "track", "evaluated_at"),
+        Index("popi_evaluations_submission_idx", "submission_id"),
+        Index("popi_evaluations_status_idx", "council_status", "evaluated_at"),
+        Index("popi_evaluations_gate_slice_idx", "gate_slice_eligible", "evaluated_at"),
+        Index("popi_evaluations_evaluated_at_idx", "evaluated_at"),
+    )
+
+
+class Sn118InfraCostSettings(Base):
+    """Singleton CAS-guarded operator fixed infrastructure cost schedule."""
+
+    __tablename__ = "sn118_infra_cost_settings"
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, default=1)
+    revision: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    configured: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    items_json: Mapped[list] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    updated_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("id = 1", name="sn118_infra_cost_settings_singleton_check"),
+        CheckConstraint(
+            "revision >= 0", name="sn118_infra_cost_settings_revision_check"
+        ),
+        CheckConstraint(
+            "jsonb_typeof(items_json) = 'array'",
+            name="sn118_infra_cost_settings_items_array_check",
+        ),
+    )
+
+
+class Sn118InfraCostRevision(Base):
+    """Append-only audit history for ``sn118_infra_cost_settings`` mutations."""
+
+    __tablename__ = "sn118_infra_cost_revisions"
+
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    parent_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    configured: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    items_json: Mapped[list] = mapped_column(JSONB, nullable=False)
+    monthly_total_usd_micros: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "revision >= 1 AND parent_revision >= 0 AND parent_revision = revision - 1",
+            name="sn118_infra_cost_revisions_chain_check",
+        ),
+        CheckConstraint(
+            "monthly_total_usd_micros >= 0",
+            name="sn118_infra_cost_revisions_monthly_nonneg_check",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(items_json) = 'array'",
+            name="sn118_infra_cost_revisions_items_array_check",
+        ),
+        CheckConstraint(
+            "length(reason) >= 8",
+            name="sn118_infra_cost_revisions_reason_check",
+        ),
+        CheckConstraint(
+            "length(actor) BETWEEN 1 AND 320",
+            name="sn118_infra_cost_revisions_actor_check",
+        ),
+        Index("sn118_infra_cost_revisions_created_idx", "created_at"),
+    )
+
+
+class PopiImpactRecord(Base):
+    """Append-only on/off measurement of one agent PoPI feature."""
+
+    __tablename__ = "popi_impact_records"
+
+    impact_record_id: Mapped[UUID] = mapped_column(
+        SaUUID(as_uuid=True), primary_key=True
+    )
+    submission_id: Mapped[str] = mapped_column(Text, nullable=False)
+    source_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    feature_slug: Mapped[str] = mapped_column(Text, nullable=False)
+    evaluation_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True),
+        ForeignKey(
+            "popi_evaluations.evaluation_id",
+            name="popi_impact_records_evaluation_fkey",
+        ),
+        nullable=True,
+    )
+    receipt_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True),
+        ForeignKey("popi_receipts.receipt_id", name="popi_impact_records_receipt_fkey"),
+        nullable=True,
+    )
+    metric: Mapped[str] = mapped_column(Text, nullable=False)
+    sample_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    off_value: Mapped[float] = mapped_column(Float, nullable=False)
+    on_value: Mapped[float] = mapped_column(Float, nullable=False)
+    interval_low: Mapped[float] = mapped_column(Float, nullable=False)
+    interval_high: Mapped[float] = mapped_column(Float, nullable=False)
+    confidence_level: Mapped[float] = mapped_column(Float, nullable=False)
+    blind_on_preferred: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    blind_off_preferred: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    blind_ties: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    eval_set_commitment: Mapped[str] = mapped_column(Text, nullable=False)
+    code_revision: Mapped[str] = mapped_column(Text, nullable=False)
+    outcome: Mapped[str] = mapped_column(Text, nullable=False)
+    blind_result: Mapped[str] = mapped_column(Text, nullable=False)
+    thresholds_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    settings_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    supersedes_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True),
+        ForeignKey(
+            "popi_impact_records.impact_record_id",
+            name="popi_impact_records_supersedes_fkey",
+        ),
+        nullable=True,
+    )
+    correction_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    recorded_by: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("supersedes_id", name="popi_impact_records_supersedes_uq"),
+        CheckConstraint(
+            "num_nonnulls(evaluation_id, receipt_id) = 1",
+            name="popi_impact_records_subject_check",
+        ),
+        CheckConstraint(
+            "outcome IN ('gain', 'neutral', 'harm', 'not_measured')",
+            name="popi_impact_records_outcome_check",
+        ),
+        CheckConstraint(
+            "blind_result IN ('preferred', 'no_clear_preference', 'not_run')",
+            name="popi_impact_records_blind_result_check",
+        ),
+        CheckConstraint(
+            "num_nonnulls(blind_on_preferred, blind_off_preferred, blind_ties) "
+            "IN (0, 3)",
+            name="popi_impact_records_blind_counts_check",
+        ),
+        CheckConstraint("sample_size >= 1", name="popi_impact_records_sample_check"),
+        CheckConstraint(
+            "interval_low <= interval_high", name="popi_impact_records_interval_check"
+        ),
+        CheckConstraint(
+            "source_sha256 ~ '^[0-9a-f]{64}$'",
+            name="popi_impact_records_source_sha_check",
+        ),
+        CheckConstraint(
+            "eval_set_commitment ~ '^[0-9a-f]{64}$'",
+            name="popi_impact_records_commitment_check",
+        ),
+        CheckConstraint(
+            "(supersedes_id IS NULL AND correction_reason IS NULL) OR "
+            "(supersedes_id IS NOT NULL AND length(correction_reason) >= 8)",
+            name="popi_impact_records_correction_check",
+        ),
+        Index(
+            "popi_impact_records_root_uq",
+            "submission_id",
+            "feature_slug",
+            unique=True,
+            postgresql_where=text("supersedes_id IS NULL"),
+        ),
+        Index(
+            "popi_impact_records_feature_idx",
+            "submission_id",
+            "feature_slug",
+            "created_at",
+        ),
+    )
+
+
+class MacComputeImSettings(Base):
+    """Singleton policy for SN118 Shadow-Mode Mac Compute Sub-IM (default: shadow)."""
+
+    __tablename__ = "mac_compute_im_settings"
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, default=1)
+    mode: Mapped[str] = mapped_column(Text, nullable=False, default="shadow")
+    shadow_emission_share_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1000
+    )
+    expected_team_id: Mapped[str] = mapped_column(
+        Text, nullable=False, default="HS4W876DT9"
+    )
+    allowed_binary_sha256s: Mapped[list[str]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=lambda: [
+            "65638d4cf2e83ce0b9ee678606142fd2a34fe2f455fa5ea4f5580f782cae3198",
+            "04509447560686e51966dac12f2f5f6f5ba6177ae4a2852a2c871aea20937201",
+        ],
+    )
+    require_strict_mdm: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    min_tier: Mapped[str] = mapped_column(Text, nullable=False, default="tier2")
+    scoring_params: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class MacComputeImSettingsRevision(Base):
+    """Append-only audit trail for ``mac_compute_im_settings`` mutations."""
+
+    __tablename__ = "mac_compute_im_settings_revisions"
+
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    settings_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("mac_compute_im_settings_revisions_created_idx", "created_at"),
+    )
+
+
+class MacComputeChallenge(Base):
+    """Single-use replay-protected 32-byte hex challenge for Mac Compute attestation."""
+
+    __tablename__ = "mac_compute_challenges"
+
+    challenge: Mapped[str] = mapped_column(Text, primary_key=True)
+    miner_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    consumed_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        Index(
+            "mac_compute_challenges_hotkey_expires_idx",
+            "miner_hotkey",
+            "expires_at",
+        ),
+    )
+
+
+class MacComputeNode(Base):
+    """Registered Apple Silicon Mac Compute node attested via mac-runner."""
+
+    __tablename__ = "mac_compute_nodes"
+
+    node_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    node_fingerprint: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    owner_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(
+        Text, nullable=False, default="standalone_miner"
+    )
+    public_key_pem: Mapped[str] = mapped_column(Text, nullable=False)
+    public_key_base64: Mapped[str | None] = mapped_column(Text, nullable=True)
+    key_backing: Mapped[str] = mapped_column(Text, nullable=False)
+    chip_model: Mapped[str] = mapped_column(Text, nullable=False)
+    hardware_model: Mapped[str] = mapped_column(Text, nullable=False)
+    unified_memory_bytes: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0
+    )
+    total_physical_cores: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    metal_gflops: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    max_vm_slots: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    available_vm_slots: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    security_tier: Mapped[str] = mapped_column(Text, nullable=False, default="tier1")
+    tier2_eligible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    tier2_strict_mdm_eligible: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    runner_binary_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    team_identifier: Mapped[str | None] = mapped_column(Text, nullable=True)
+    blocking_reasons: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="active")
+    last_attestation_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    uptime_seconds_24h: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    uptime_seconds_7d: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    consecutive_uptime_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    unscheduled_restarts_7d: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    network_latency_ewma_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    network_latency_p95_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    network_jitter_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    network_upload_mbps: Mapped[float | None] = mapped_column(Float, nullable=True)
+    network_download_mbps: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_network_probe_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    lease_completed_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    lease_failed_start_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    lease_node_lost_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    lease_graceful_drain_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    last_node_lost_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    verified_probe_passes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    score_breakdown_json: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, default=dict
+    )
+    shadow_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    shadow_weight_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("mac_compute_nodes_owner_hotkey_idx", "owner_hotkey"),
+        Index("mac_compute_nodes_status_tier2_idx", "status", "tier2_eligible"),
+        Index("mac_compute_nodes_shadow_score_idx", "shadow_score"),
+    )
+
+
+class MacComputeProbeReceipt(Base):
+    """Synthetic liveness/attestation/benchmark/network probe receipt in shadow mode."""
+
+    __tablename__ = "mac_compute_probe_receipts"
+
+    receipt_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    node_id: Mapped[str] = mapped_column(Text, nullable=False)
+    probe_type: Mapped[str] = mapped_column(Text, nullable=False)
+    passed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    challenge: Mapped[str | None] = mapped_column(Text, nullable=True)
+    metal_gflops: Mapped[float | None] = mapped_column(Float, nullable=True)
+    latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    jitter_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    upload_mbps: Mapped[float | None] = mapped_column(Float, nullable=True)
+    download_mbps: Mapped[float | None] = mapped_column(Float, nullable=True)
+    details_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    recorded_by: Mapped[str] = mapped_column(Text, nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["node_id"],
+            ["mac_compute_nodes.node_id"],
+            name="mac_compute_probe_receipts_node_fk",
+            ondelete="CASCADE",
+        ),
+        Index(
+            "mac_compute_probe_receipts_node_recorded_idx",
+            "node_id",
+            "recorded_at",
+        ),
+    )
+
+
+class MacComputeLeaseOutcome(Base):
+    """Idempotent lease execution outcome reported by Ditto's Compute Router."""
+
+    __tablename__ = "mac_compute_lease_outcomes"
+
+    event_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    node_id: Mapped[str] = mapped_column(Text, nullable=False)
+    lease_id: Mapped[str] = mapped_column(Text, nullable=False)
+    outcome: Mapped[str] = mapped_column(Text, nullable=False)
+    duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    details_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    recorded_by: Mapped[str] = mapped_column(Text, nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    recorded_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["node_id"],
+            ["mac_compute_nodes.node_id"],
+            name="mac_compute_lease_outcomes_node_fk",
+            ondelete="CASCADE",
+        ),
+        Index(
+            "mac_compute_lease_outcomes_node_occurred_idx",
+            "node_id",
+            "occurred_at",
+        ),
+        Index(
+            "mac_compute_lease_outcomes_node_outcome_idx",
+            "node_id",
+            "outcome",
+            "occurred_at",
+        ),
     )

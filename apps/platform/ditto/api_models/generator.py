@@ -35,7 +35,10 @@ from ditto.api_models.admin_quarantine import (
     AdminSourceLine,
     AdminSourceSearchMatch,
 )
-from ditto.api_models.generator_round_validator import MAX_ROUND_COLUMNS
+from ditto.api_models.generator_round_validator import (
+    BUILTIN_ORACLE_VERSION,
+    MAX_ROUND_COLUMNS,
+)
 from ditto.api_models.name_claim import PublicNameHandle
 
 GENERATOR_SETTINGS_SCOPE = "*"
@@ -122,16 +125,10 @@ class GeneratorModel(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
 
-# The models the frontier oracle may answer on instead of the bench contract's
-# harness model: exactly the routes the scorer pins (dittobench-api
-# ``llm.FrontierOracleModel``). One today.
+# The model the built-in frontier oracle answers on: exactly the route the scorer
+# pins (dittobench-api ``llm.FrontierOracleModel``). It is part of what an oracle
+# version is, so it is not a setting.
 FRONTIER_ORACLE_MODEL = "z-ai/glm-5.3-flash"
-FrontierOracleModel = Literal["z-ai/glm-5.3-flash"]
-# Below this bench version the scorer pins no oracle route, so a round keeps
-# the contract model whatever ``frontier_oracle_model`` says. Generator rounds
-# run at v13 and later today; this keeps the setting's signature and its
-# effect on one gate all the same.
-FRONTIER_ORACLE_MIN_BENCH_VERSION = 9
 
 
 class GeneratorCompetitionSettings(BaseModel):
@@ -146,7 +143,11 @@ class GeneratorCompetitionSettings(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
 
     mode: GeneratorMode = "off"
-    """``off`` refuses uploads, leases nothing, and opens no rounds; ``shadow``
+    """``off`` refuses uploads, leases nothing, opens no rounds, and stops
+    dueling seasons and their slices. Every bench v16+ agent run needs a
+    slice, so while such a bench is active ``off`` also stops agent scoring; a
+    write that would do that is refused without ``override_dueling_stop``. To
+    close uploads only, set ``uploads_paused``. ``shadow``
     runs the lane with every ledger entry ``weight_eligible=False``;
     ``enforce`` runs it identically but marks qualified miner generators
     ``weight_eligible``. Validators pay those entries only from a governed
@@ -180,9 +181,9 @@ class GeneratorCompetitionSettings(BaseModel):
     a never-scored generator waiting gets one challenger column, up to that
     capacity. Spare challenger columns go on down the challenger queue, then
     re-measure scored generators. Zero turns challenger columns off."""
-    reference_agent_ids: Annotated[list[UUID], Field(max_length=3)] = Field(
-        default_factory=list
-    )
+    reference_agent_ids: Annotated[
+        list[Annotated[UUID, Field(strict=False)]], Field(max_length=3)
+    ] = Field(default_factory=list)
     """Subnet-run baseline agents added to every round panel. Each counts as
     its own independent solver owner."""
     privacy_window_rounds: Annotated[int, Field(ge=1, le=180)] = 6
@@ -224,14 +225,20 @@ class GeneratorCompetitionSettings(BaseModel):
     instead of this switch. Off by default, and a revision written before
     this field existed reads as off."""
 
+    uploads_paused: bool = False
+    """Refuse new miner uploads and charge no fee, and nothing else: seasons,
+    slices, qualification, rounds, pre-screens and the ledger keep running on
+    the generators already uploaded, and the public default generator can
+    still be registered. A revision written before this field existed reads
+    as False."""
+
     dueling_enabled: bool = False
     """Open dueling seasons (bench v16+, ``dueling-bench.md``): freeze up to
     five eligible generators per season and serve their slices to every
     bench v16+ agent run. Seasons open only while this is set and a v16+
     contract is active or is the desired version of an open rollout (a shadow
-    season), and never while the source release policy has ``disclosure =
-    never``. Off by default, and a revision written before this field existed
-    reads as off."""
+    season). The source release policy does not gate them. Off by default, and
+    a revision written before this field existed reads as off."""
     rounds_per_season: Annotated[int, Field(ge=1, le=48)] = 1
     """Generator rounds per dueling season (one 4-epoch round, about 4.8 h,
     by default). A season is at least 2 epochs: a write that enables dueling
@@ -287,14 +294,17 @@ class GeneratorCompetitionSettings(BaseModel):
     frontier_weight: Annotated[float, Field(ge=0.0, le=1.0)] = 1.0
     """Share of full credit a frontier case earns: a case no two independent
     panel owners solved that the frontier oracle answered and no failed audit
-    voided. Zero turns frontier scoring off. Takes effect only with
-    ``frontier_oracle_agent_id`` set. A revision written before this field
-    existed reads as 1.0."""
-    frontier_oracle_agent_id: Annotated[UUID | None, Field(strict=False)] = None
-    """The subnet-run reference agent that runs as the frontier oracle on a
-    scored round's unsolved cases, each from only its bounded
-    ``challenge.OracleContext``. Unset (the default) runs no oracle, so no
-    case is ever attested and frontier scoring stays inert."""
+    voided. Zero turns frontier scoring off. Takes effect only while
+    ``frontier_oracle`` is on. A revision written before this field existed
+    reads as 1.0."""
+    frontier_oracle: Literal["off", "builtin"] = "builtin"
+    """Who answers the cases the panel left unsolved. ``builtin`` is the oracle
+    that ships in the scorer (``ditto.db.builtin_oracle``), leased only to
+    validators whose scorer has the version Platform counts. With none online,
+    or ``off``, nothing is answered and a generator that depends on it waits.
+    No uploaded agent can be the oracle. On for a new policy; a revision
+    written before this field existed reads as off, so an operator turns it
+    on."""
     frontier_audit_cases: Annotated[int, Field(ge=0, le=16)] = 3
     """Oracle-attested cases per column an operator audits, drawn with
     ``challenge.FrontierAuditSample`` from the secret round seed. One invalid
@@ -304,43 +314,9 @@ class GeneratorCompetitionSettings(BaseModel):
     """Hours an audit may stay unruled before the round's attestations are
     applied anyway: operator silence never withholds frontier credit."""
     frontier_oracle_timeout_hours: Annotated[int, Field(ge=1, le=168)] = 12
-    """Hours a scored round waits for its oracle run before it settles with
-    no attestations."""
-    frontier_oracle_model: FrontierOracleModel | None = None
-    """The model the frontier oracle (and the escalation agent) answers on,
-    instead of the bench contract's harness model. A witness no stronger than
-    the panel attests little, and gpt-oss-20b's 131072-token window
-    overflowed on whole rounds (SN-496). Unset (the default, and the reading
-    of a revision that predates the field) keeps the contract model. Set, an
-    oracle job is leased only to a validator whose scorer advertises the
-    model (``generator_frontier_oracle_models``), and Platform's inference
-    config must allow it."""
-    frontier_escalation_agent_id: Annotated[UUID | None, Field(strict=False)] = None
-    """A second, stronger subnet-run reference agent that re-checks the cases
-    the frontier oracle failed (:mod:`ditto.api_server.generator_frontier`,
-    "Escalation"). It runs only on a capped, secret-seed sample of the
-    oracle-failed candidates, on the same bounded oracle contexts, and a case
-    it passes is attested exactly like an oracle pass (same audit, same
-    frontier credit). Unset (the default) runs no escalation, so frontier
-    scoring and spend are unchanged. Must differ from the frontier oracle and
-    from every reference agent, and takes effect only while frontier scoring
-    runs."""
-    frontier_escalation_solve_threshold: Annotated[float, Field(gt=0.0, le=1.0)] = 1.0
-    """Score the escalation agent needs on a case to attest it. 1.0, the
-    default, requires a full answer (every list item), never a partial."""
-    frontier_escalation_max_cases: Annotated[int, Field(ge=1, le=64)] = 8
-    """At most this many oracle-failed cases per round go to the escalation
-    agent, across all columns: the round's spend ceiling."""
-    frontier_escalation_max_cases_per_column: Annotated[int, Field(ge=1, le=16)] = 4
-    """At most this many oracle-failed cases per column go to the escalation
-    agent."""
-    frontier_escalation_max_failed_fraction: Annotated[float, Field(gt=0.0, le=1.0)] = (
-        0.25
-    )
-    """A column whose oracle-failed cases exceed this share of its scored
-    (non-duplicate) cases is not escalated at all: a column that mostly
-    beats the oracle looks broken, not hard, and flooding a pack with
-    unsolvable cases must not buy escalation."""
+    """Hours a scored round waits for its oracle run before holding the
+    frontier lane for operator action (``frontier_hold_reason``) rather than
+    auto-settling to zero credit."""
 
     prescreen_enabled: bool = False
     """Pre-screen never-scored generators before they take a challenger
@@ -360,6 +336,44 @@ class GeneratorCompetitionSettings(BaseModel):
     prescreen_columns: Annotated[int, Field(ge=1, le=8)] = 4
     """Never-scored generators per pre-screen batch, one per owner."""
 
+    single_pass_mode: GeneratorMode = "off"
+    """Score each never-scored generator once, on one round-sized panel run,
+    while ``popi_settings.single_pass_generator_gate`` pauses rounds
+    (:mod:`ditto.api_server.generator_single_pass`). ``shadow`` records the
+    scores apart; ``enforce`` also writes them, and those shadow recorded, to
+    ``round_score``, which the PoPI council gates on. It needs
+    ``validator_rounds_enabled`` and does not read ``mode``: this field is its
+    only switch. Do not set ``mode=off`` for it, which also stops dueling
+    seasons and with them agent scoring. Spends inference. Ships off, and a
+    revision written before this field existed reads as off."""
+    single_pass_columns: Annotated[int, Field(ge=1, le=8)] = 3
+    """Generators per single-pass batch, one per owner. A panel agent runs a
+    whole batch on one lease, so more columns make each run longer and lose
+    more when it fails; the cost per generator is the same. The scorer host
+    builds and runs four generators at a time, dueling slices included, so
+    the default leaves one place free: a slice an agent run waits on never
+    queues behind a batch."""
+    single_pass_max_attempts: Annotated[int, Field(ge=1, le=10)] = 3
+    """Batches that may fail to measure a generator, through no fault of its
+    own, before it waits for an operator. Raising it returns those generators
+    to the queue."""
+    single_pass_close_margin: Annotated[float, Field(ge=0.0, le=0.15)] = 0.05
+    """A first pass this close to the council's floor, on either side, is
+    measured once more on a fresh seed, and the generator's score is the mean
+    of the two. Never more than two. Zero scores every generator once. A
+    revision written before this field existed reads as 0.05."""
+    single_pass_oracle_max_cases: Annotated[int, Field(ge=0, le=MAX_CASES_PER_SEED)] = (
+        MAX_CASES_PER_SEED
+    )
+    """Unsolved cases of one pass the frontier oracle (``frontier_oracle``) may
+    answer, and only when they decide whether the generator reaches the
+    floor. The default covers a whole pack. A lower cap never fails a
+    generator: one it leaves undecided waits, and raising the cap goes on from
+    the cases already answered. Zero runs no oracle."""
+    single_pass_oracle_max_attempts: Annotated[int, Field(ge=1, le=10)] = 4
+    """Oracle runs leased for one pass, failed ones included, before it waits
+    for an operator. Raising it resumes."""
+
     unreleased_copy_mode: GeneratorUnreleasedCopyMode = "off"
     """Generator unreleased-copy signal at qualification (SN-520 / SN-479):
     ``off`` skips evaluation (shipped default); ``shadow`` evaluates and
@@ -376,6 +390,32 @@ class GeneratorCompetitionSettings(BaseModel):
     only until operator policy is finalized. A revision written before this
     field existed reads as off, with no behavior change while off."""
 
+    realizer_posture: Literal["off", "shadow", "enforce"] = "off"
+    """Bench v20 scorer-side seeded realization and semantic-decoy posture:
+    ``off`` skips realization (shipped default); ``shadow`` runs realization
+    for telemetry without replacing the scored slice; ``enforce`` scores on
+    realized cases with timeline-placed semantic decoys. A revision written
+    before this field existed reads as off."""
+    rx_solved_weight: Annotated[float, Field(ge=0.0, le=1.0)] = 0.25
+    """Per-case weight applied on bench v20+ to any case solved by the
+    public-source red-team baseline (default 0.25, matching
+    ``protocol.DuelingRxSolvedWeight``). A revision written before this field
+    existed reads as 0.25."""
+    realizer_decoys_per_case: Annotated[int, Field(ge=0, le=8)] = 2
+    """Semantic decoy records injected per case by the v20 realizer (default
+    2). A revision written before this field existed reads as 2."""
+    realizer_equivalence_audit_rate: Annotated[float, Field(ge=0.0, le=1.0)] = 0.05
+    """Fraction of realized (original, realized) pairs audited for semantic
+    equivalence (default 0.05). A revision written before this field existed
+    reads as 0.05."""
+    realizer_max_disagreement: Annotated[float, Field(ge=0.0, le=1.0)] = 0.02
+    """Maximum equivalence-audit disagreement rate before realization falls
+    back (default 0.02). A revision written before this field existed reads
+    as 0.02."""
+    realizer_model: str | None = None
+    """Optional pinned model identifier for the v20 scorer-side paraphrase
+    realizer. Unset uses the scorer's deterministic template/entity realizer."""
+
     @model_validator(mode="after")
     def _coherent(self) -> GeneratorCompetitionSettings:
         if self.min_solver_owners > self.min_panel:
@@ -386,20 +426,24 @@ class GeneratorCompetitionSettings(BaseModel):
             raise ValueError("reference_agent_ids must be unique")
         if self.counted_columns + self.challenger_columns > MAX_ROUND_COLUMNS:
             raise ValueError(f"a round holds at most {MAX_ROUND_COLUMNS} columns")
-        escalation = self.frontier_escalation_agent_id
-        if escalation is not None:
-            if escalation == self.frontier_oracle_agent_id:
-                raise ValueError(
-                    "frontier_escalation_agent_id must differ from "
-                    "frontier_oracle_agent_id"
-                )
-            if escalation in self.reference_agent_ids:
-                # A panel agent already failed these cases on the panel; it
-                # must not re-roll its own attempt into an attestation.
-                raise ValueError(
-                    "frontier_escalation_agent_id must not be a reference agent"
-                )
         return self
+
+    @property
+    def accepts_uploads(self) -> bool:
+        """Miners may upload: the lane is on and uploads are not paused."""
+        return self.mode != "off" and not self.uploads_paused
+
+    @property
+    def uploads_closed_reason(self) -> str | None:
+        """What a miner is told while uploads are closed, or None when open."""
+        if self.mode == "off":
+            return "the generator competition is not accepting submissions"
+        if self.uploads_paused:
+            return (
+                "new generator uploads are paused; do not send a fee. "
+                "Generators already uploaded keep running"
+            )
+        return None
 
     def dueling_season_refusal(self) -> str | None:
         """Why this policy cannot run dueling seasons, or None.
@@ -429,13 +473,8 @@ class GeneratorCompetitionSettings(BaseModel):
 
     @property
     def frontier_enabled(self) -> bool:
-        """Frontier scoring runs: a positive weight and an oracle agent."""
-        return self.frontier_weight > 0 and self.frontier_oracle_agent_id is not None
-
-    @property
-    def frontier_escalation_enabled(self) -> bool:
-        """Oracle-failed cases are re-checked by the escalation agent."""
-        return self.frontier_enabled and self.frontier_escalation_agent_id is not None
+        """Frontier scoring runs: a positive weight and an oracle."""
+        return self.frontier_weight > 0 and self.frontier_oracle != "off"
 
     def measurement_params(
         self, *, bench_version: int | None = None
@@ -445,40 +484,28 @@ class GeneratorCompetitionSettings(BaseModel):
         With frontier off this is exactly ``score_params()``, so a policy
         that predates frontier scoring keeps its unchanged-round signature.
 
-        ``bench_version`` is the round's. The oracle model counts only where
-        it takes effect (``FRONTIER_ORACLE_MIN_BENCH_VERSION`` and later,
-        the same gate ``generator_frontier.oracle_run_model`` applies), so
-        setting it never changes the signature of a round it cannot change."""
+        ``bench_version`` is the round's."""
         params: dict[str, float | int | str] = dict(self.score_params())
         if self.frontier_enabled:
             params["frontier_weight"] = self.frontier_weight
-            params["frontier_oracle_agent_id"] = str(self.frontier_oracle_agent_id)
+            params["frontier_oracle"] = (
+                f"{self.frontier_oracle}-v{BUILTIN_ORACLE_VERSION}"
+            )
             params["frontier_audit_cases"] = self.frontier_audit_cases
             params["frontier_audit_grace_hours"] = self.frontier_audit_grace_hours
             params["frontier_oracle_timeout_hours"] = self.frontier_oracle_timeout_hours
-            if self.frontier_oracle_model is not None and (
-                bench_version is None
-                or bench_version >= FRONTIER_ORACLE_MIN_BENCH_VERSION
-            ):
-                # Only while set and in effect, so a policy without it keeps
-                # its unchanged-round signature.
-                params["frontier_oracle_model"] = self.frontier_oracle_model
-        if self.frontier_escalation_enabled:
-            # Only while escalation runs, so a policy without it keeps its
-            # unchanged-round signature.
-            params["frontier_escalation_agent_id"] = str(
-                self.frontier_escalation_agent_id
+        if self.realizer_posture != "off" and (
+            bench_version is None or bench_version >= 20
+        ):
+            params["realizer_posture"] = self.realizer_posture
+            params["rx_solved_weight"] = self.rx_solved_weight
+            params["realizer_decoys_per_case"] = self.realizer_decoys_per_case
+            params["realizer_equivalence_audit_rate"] = (
+                self.realizer_equivalence_audit_rate
             )
-            params["frontier_escalation_solve_threshold"] = (
-                self.frontier_escalation_solve_threshold
-            )
-            params["frontier_escalation_max_cases"] = self.frontier_escalation_max_cases
-            params["frontier_escalation_max_cases_per_column"] = (
-                self.frontier_escalation_max_cases_per_column
-            )
-            params["frontier_escalation_max_failed_fraction"] = (
-                self.frontier_escalation_max_failed_fraction
-            )
+            params["realizer_max_disagreement"] = self.realizer_max_disagreement
+            if self.realizer_model is not None:
+                params["realizer_model"] = self.realizer_model
         return params
 
 
@@ -514,6 +541,10 @@ class AdminGeneratorSettingsRequest(BaseModel):
     override_scorer_capability: bool = False
     """Apply a ``cases_per_seed`` the live generator scorer refuses (for
     example ahead of a scorer redeploy). Refused without it."""
+    override_dueling_stop: bool = False
+    """Apply a policy that stops the dueling slices a live bench v16+ contract
+    needs (``mode=off`` or ``dueling_enabled=false``), which stops agent
+    scoring. Refused without it."""
 
     @model_validator(mode="after")
     def _require_complete_policy(self) -> AdminGeneratorSettingsRequest:
@@ -712,6 +743,8 @@ class GeneratorSubmissionSummary(GeneratorModel):
     public_default: bool = False
     round_score: float | None = None
     round_scored_index: int | None = None
+    """The round that scored it; null with a ``round_score`` means a single
+    pass did."""
     name: str | None = None
     """Public display name: the miner's chosen name, struck when another
     family holds an upheld handle claim on it; ``None`` when unnamed."""

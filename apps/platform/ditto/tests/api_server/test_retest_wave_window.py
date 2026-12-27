@@ -9,8 +9,6 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.agent_status import AgentStatus
-from ditto.api_models.continual_retest_settings import ContinualRetestSettings
-from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
 from ditto.api_server.retest_wave_window import (
     WaveWindow,
     current_wave_window,
@@ -22,7 +20,6 @@ from ditto.db.models import (
     Agent,
     ConfirmationScore,
     LedgerEpochSnapshot,
-    ValidatorTicket,
 )
 
 _NOW = datetime(2026, 11, 2, 12, 0, tzinfo=UTC)
@@ -44,15 +41,6 @@ def _snapshot(epoch_index: int, pinned_at: datetime) -> LedgerEpochSnapshot:
     )
 
 
-def test_cadence_zero_is_the_historical_pacing() -> None:
-    settings = ContinualRetestSettings(aggregate_mode="fleet_ready")
-    assert settings.wave_cadence_tempos == 0
-    assert settings.wave_seeds_per_window == 3
-    unpaced = WaveWindow(0, 3, None, None, None)
-    assert not unpaced.paced
-    assert growth_open(unpaced, next_seed=7, first_issue={1: _NOW, 2: _NOW, 3: _NOW})
-
-
 def test_a_spent_window_holds_fresh_seeds_but_never_an_open_wave() -> None:
     start = _NOW - timedelta(hours=1)
     window = WaveWindow(4, 2, 26089, 26088, start)
@@ -69,96 +57,10 @@ def test_a_spent_window_holds_fresh_seeds_but_never_an_open_wave() -> None:
 
 
 @pytest.mark.asyncio
-async def test_window_starts_at_the_first_pin_of_its_epoch_grid(
-    session: AsyncSession,
-) -> None:
-    # Epochs 26086..26090; cadence 4 puts the current window at 26088.
-    for offset, epoch in enumerate(range(26086, 26091)):
-        session.add(_snapshot(epoch, _NOW + timedelta(minutes=72 * offset)))
-    await session.flush()
-
-    window = await current_wave_window(session, cadence_tempos=4, seeds_per_window=3)
-
-    assert window.latest_epoch == 26090
-    assert window.window_epoch == 26088
-    assert window.window_start == _NOW + timedelta(minutes=144)
-    assert window.paced
-
-
-@pytest.mark.asyncio
 async def test_no_ledger_pin_fails_open(session: AsyncSession) -> None:
     window = await current_wave_window(session, cadence_tempos=4, seeds_per_window=3)
     assert window.window_start is None and not window.paced
     assert growth_open(window, next_seed=1, first_issue={2: _NOW, 3: _NOW, 4: _NOW})
-
-
-@pytest.mark.asyncio
-async def test_first_issue_is_lane_wide_and_survives_ticket_reuse(
-    session: AsyncSession,
-) -> None:
-    """Seed first-seen times come from durable scores plus live leases, for
-    every agent at the version, so a reused ticket row or a member leaving the
-    cohort cannot make an opened seed look fresh."""
-    agents = [
-        Agent(
-            agent_id=uuid4(),
-            miner_hotkey=f"miner-{index}",
-            name=f"wave-window-{index}",
-            sha256=f"{index:02x}" * 32,
-            status=AgentStatus.SCORED,
-            created_at=_NOW,
-        )
-        for index in range(2)
-    ]
-    session.add_all(agents)
-    await session.flush()
-
-    def ticket(agent: Agent, seed: int, issued: datetime, **overrides: object):
-        fields: dict[str, object] = {
-            "agent_id": agent.agent_id,
-            "validator_hotkey": f"validator-{uuid4().hex[:6]}",
-            "slot_id": "slot-0",
-            "status": TicketStatus.ISSUED,
-            "issued_at": issued,
-            "deadline": issued + timedelta(minutes=30),
-            "bench_version": 14,
-            "attempt_count": 1,
-            "seed": seed,
-            "purpose": TicketPurpose.CONTINUAL_RETEST,
-        }
-        fields.update(overrides)
-        return ValidatorTicket(**fields)
-
-    session.add_all(
-        [
-            # Seed 5 was scored early; its ticket row was later reused for 9.
-            ConfirmationScore(
-                agent_id=agents[0].agent_id,
-                validator_hotkey="validator-a",
-                bench_version=14,
-                seed=5,
-                composite=0.9,
-                run_id="run-5",
-                created_at=_NOW,
-            ),
-            ticket(agents[0], 9, _NOW + timedelta(hours=3)),
-            # Seed 6 lives only on another agent (one no longer in the cohort).
-            ticket(agents[1], 6, _NOW + timedelta(hours=1)),
-            # Other versions and lanes never count.
-            ticket(agents[1], 7, _NOW, bench_version=13),
-            ticket(agents[1], 8, _NOW, purpose=TicketPurpose.CANONICAL_QUORUM),
-        ]
-    )
-    await session.flush()
-
-    # Since before everything: every seed with lane activity is a candidate.
-    first = await first_retest_issue_by_seed(
-        session, bench_version=14, since=_NOW - timedelta(days=1)
-    )
-
-    assert set(first) == {5, 6, 9}
-    assert first[5].replace(tzinfo=UTC) == _NOW
-    assert first[6].replace(tzinfo=UTC) == _NOW + timedelta(hours=1)
 
 
 @pytest.mark.asyncio

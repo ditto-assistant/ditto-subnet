@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	neturl "net/url"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/ditto-assistant/dittobench-datagen/challenge"
@@ -66,12 +68,13 @@ type duelingWork struct {
 	Candidates []duelingCandidate `json:"candidates,omitempty"`
 
 	// slice
-	PreparationID  string               `json:"preparation_id,omitempty"`
-	SeasonIndex    int64                `json:"season_index,omitempty"`
-	RunSeed        int64                `json:"run_seed,omitempty"`
-	CasesPerColumn int                  `json:"cases_per_column,omitempty"`
-	Columns        []duelingSliceColumn `json:"columns,omitempty"`
-	Fallback       *duelingSource       `json:"fallback,omitempty"`
+	PreparationID  string                  `json:"preparation_id,omitempty"`
+	SeasonIndex    int64                   `json:"season_index,omitempty"`
+	RunSeed        int64                   `json:"run_seed,omitempty"`
+	CasesPerColumn int                     `json:"cases_per_column,omitempty"`
+	Columns        []duelingSliceColumn    `json:"columns,omitempty"`
+	Fallback       *duelingSource          `json:"fallback,omitempty"`
+	Realization    *duelingRealizationSpec `json:"realization,omitempty"`
 }
 
 // duelingSource is one generator's exact source archive and identity.
@@ -124,10 +127,11 @@ type batteryResult struct {
 // set whenever the column was substituted or failed, so Platform can exclude
 // the generator from the next season.
 type sliceColumnResult struct {
-	ColumnID    string `json:"column_id"`
-	OK          bool   `json:"ok"`
-	Substituted bool   `json:"substituted"`
-	Error       string `json:"error,omitempty"`
+	ColumnID    string                         `json:"column_id"`
+	OK          bool                           `json:"ok"`
+	Substituted bool                           `json:"substituted"`
+	Error       string                         `json:"error,omitempty"`
+	Realization *sliceColumnRealizationSummary `json:"realization,omitempty"`
 }
 
 // sliceResult carries the encoded slice only when every column is OK.
@@ -173,30 +177,43 @@ func decodeSource(label string, src duelingSource) ([]byte, error) {
 	return raw, nil
 }
 
-// buildSource builds a source through the cache and checks a pinned tree
-// digest. A pinned tree that differs from the archive's is a Platform
+// buildSource builds a source through the cache, checks a pinned tree digest,
+// and returns a release function that must be called once the caller stops
+// using b.Prog. A pinned tree that differs from the archive's is a Platform
 // inconsistency, like a source digest mismatch.
-func buildSource(ctx context.Context, cache *buildCache, label string, src duelingSource) (*builtGenerator, error) {
+func buildSource(ctx context.Context, cache *buildCache, label string, src duelingSource) (*builtGenerator, func(), error) {
 	raw, err := decodeSource(label, src)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	b, err := cache.get(ctx, raw)
+	b, release, err := cache.acquire(ctx, raw)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", label, err)
+		return nil, nil, fmt.Errorf("%s: %w", label, err)
 	}
 	if src.TreeSHA256 != "" && b.TreeSHA256 != "" && b.TreeSHA256 != src.TreeSHA256 {
-		return nil, unsupported("%s: archive tree is %s, lease pins %s", label, b.TreeSHA256, src.TreeSHA256)
+		release()
+		return nil, nil, unsupported("%s: archive tree is %s, lease pins %s", label, b.TreeSHA256, src.TreeSHA256)
 	}
-	return b, nil
+	return b, release, nil
 }
 
-// processDueling leases and completes one dueling work item. It reports
-// whether work was leased. A Platform that predates dueling work answers 404:
-// that is idle, not an error.
+// processDueling leases and completes one dueling work item of any kind. It
+// reports whether work was leased. A Platform that predates dueling work
+// answers 404: that is idle, not an error.
 func processDueling(ctx context.Context, client *platformClient, cache *buildCache) (bool, error) {
+	return processDuelingKind(ctx, client, cache, "")
+}
+
+// processDuelingKind leases and completes one dueling work item, optionally
+// requesting only workKind ("slice" or "battery") while still advertising the
+// scorer's full dueling_work_kinds capability on the heartbeat.
+func processDuelingKind(ctx context.Context, client *platformClient, cache *buildCache, workKind string) (bool, error) {
+	var extra neturl.Values
+	if workKind != "" {
+		extra = neturl.Values{"work_kind": {workKind}}
+	}
 	var resp duelingWorkResponse
-	if err := client.do(ctx, http.MethodGet, client.pollPath(duelingWorkPath), nil, &resp); err != nil {
+	if err := client.do(ctx, http.MethodGet, client.pollPathWith(duelingWorkPath, extra), nil, &resp); err != nil {
 		var status *httpStatusError
 		if errors.As(err, &status) && status.Status == http.StatusNotFound {
 			return false, nil
@@ -216,7 +233,7 @@ func processDueling(ctx context.Context, client *platformClient, cache *buildCac
 		}
 		return true, client.do(ctx, http.MethodPost, "/api/v1/generator-scorer/dueling-battery", result, nil)
 	case "slice":
-		result, err := runSlice(ctx, cache, w)
+		result, err := runSliceWithClient(ctx, client, cache, w)
 		if err != nil {
 			return true, reportFault(ctx, client, fault, fmt.Errorf("dueling slice %s: %w", w.PreparationID, err))
 		}
@@ -281,12 +298,36 @@ func runBattery(ctx context.Context, cache *buildCache, w *duelingWork) (battery
 			}
 		}
 	}
-	for _, c := range w.Candidates {
-		res, err := batteryCandidate(ctx, cache, w, window, c)
-		if err != nil {
-			return out, err
-		}
-		log.Printf("dueling battery %s candidate %s: ok=%t %s", w.LeaseID, c.SubmissionID, res.OK, res.Error)
+	results := make([]batteryCandidateResult, len(w.Candidates))
+	errs := make([]error, len(w.Candidates))
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wg sync.WaitGroup
+	for i, c := range w.Candidates {
+		wg.Add(1)
+		go func(idx int, c duelingCandidate) {
+			defer wg.Done()
+			releaseSlot, err := cache.acquireRunSlot(runCtx)
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			defer releaseSlot()
+			res, err := batteryCandidate(runCtx, cache, w, window, c)
+			if err != nil {
+				errs[idx] = err
+				cancel()
+				return
+			}
+			results[idx] = res
+		}(i, c)
+	}
+	wg.Wait()
+	if err := firstOriginatingError(ctx, errs); err != nil {
+		return out, err
+	}
+	for _, res := range results {
+		log.Printf("dueling battery %s candidate %s: ok=%t %s", w.LeaseID, res.SubmissionID, res.OK, res.Error)
 		out.Candidates = append(out.Candidates, res)
 	}
 	return out, nil
@@ -294,10 +335,11 @@ func runBattery(ctx context.Context, cache *buildCache, w *duelingWork) (battery
 
 func batteryCandidate(ctx context.Context, cache *buildCache, w *duelingWork, window []int, c duelingCandidate) (batteryCandidateResult, error) {
 	res := batteryCandidateResult{SubmissionID: c.SubmissionID}
-	b, err := buildSource(ctx, cache, "candidate "+c.SubmissionID, c.duelingSource)
+	b, release, err := buildSource(ctx, cache, "candidate "+c.SubmissionID, c.duelingSource)
 	if err != nil {
 		return res, err
 	}
+	defer release()
 	if b.Failure != "" {
 		res.Error = boundError("build: " + b.Failure)
 		return res, nil
@@ -307,6 +349,7 @@ func batteryCandidate(ctx context.Context, cache *buildCache, w *duelingWork, wi
 	}
 	policy := 0
 	var first []byte
+	var packs []challenge.Pack
 	for i, seed := range w.Seeds {
 		raw, failure, err := generateValidated(ctx, b.Prog, request(seed))
 		if err != nil {
@@ -331,6 +374,17 @@ func batteryCandidate(ctx context.Context, cache *buildCache, w *duelingWork, wi
 			res.Error = fmt.Sprintf("seed %d: pack declares grading_bench_version %d, seed 0 declared %d", i, p.GradingBenchVersion, policy)
 			return res, nil
 		}
+		packs = append(packs, p)
+	}
+	if policy >= challenge.GradingBenchVersionV20 {
+		if len(packs) < 2 {
+			res.Error = boundError(fmt.Sprintf("v20_seed_sensitivity: policy %d needs at least 2 qualification seeds, battery has %d", policy, len(packs)))
+			return res, nil
+		}
+		if _, issues := challenge.ValidateV20SeedSensitivity(packs); len(issues) > 0 {
+			res.Error = boundError(fmt.Sprintf("%s: %s", issues[0].Rule, issues[0].Message))
+			return res, nil
+		}
 	}
 	again, failure, err := generateValidated(ctx, b.Prog, request(w.Seeds[0]))
 	if err != nil {
@@ -351,9 +405,11 @@ func batteryCandidate(ctx context.Context, cache *buildCache, w *duelingWork, wi
 // sliceSpec is one slice to generate: its header and its columns' pins. The
 // serve path and reproduce-slice share it.
 type sliceSpec struct {
-	Header   challenge.SliceDataset // Columns unused
-	Columns  []duelingSliceColumn
-	Fallback *duelingSource
+	Header      challenge.SliceDataset // Columns unused
+	Columns     []duelingSliceColumn
+	Fallback    *duelingSource
+	Realization *duelingRealizationSpec
+	FillBank    realizationBankFiller
 }
 
 // checkSliceSpec refuses a slice this build cannot produce before anything is
@@ -421,10 +477,11 @@ func substitute(col challenge.SliceDatasetColumn, fb duelingSource) challenge.Sl
 
 // generateColumn builds src and generates col's pack on its slice seed.
 func generateColumn(ctx context.Context, cache *buildCache, src duelingSource, col *challenge.SliceDatasetColumn) (failure string, err error) {
-	b, err := buildSource(ctx, cache, "column "+col.ColumnID, src)
+	b, release, err := buildSource(ctx, cache, "column "+col.ColumnID, src)
 	if err != nil {
 		return "", err
 	}
+	defer release()
 	col.TreeSHA256 = b.TreeSHA256
 	if b.Failure != "" {
 		return "build: " + b.Failure, nil
@@ -437,45 +494,115 @@ func generateColumn(ctx context.Context, cache *buildCache, src duelingSource, c
 	return failure, nil
 }
 
-// buildSlice generates every column, substitutes the fallback for a failed
-// pinned generator, and encodes the slice when every column holds a pack.
+// buildSlice generates every column with bounded concurrency, substitutes the
+// fallback for a failed pinned generator, and encodes the slice when every
+// column holds a pack. Results are placed by column index so the encoded slice
+// is deterministic and byte-identical to sequential execution.
 func buildSlice(ctx context.Context, cache *buildCache, spec sliceSpec) ([]sliceColumnResult, []byte, string, error) {
-	var results []sliceColumnResult
-	ds := spec.Header
-	ds.Contract = challenge.SliceContractV1
-	ds.Columns = nil
-	complete := true
-	for _, pin := range spec.Columns {
-		res := sliceColumnResult{ColumnID: pin.ColumnID}
-		col := sliceDatasetColumn(pin)
-		failure, err := generateColumn(ctx, cache, pin.duelingSource, &col)
-		if err != nil {
-			return nil, nil, "", err
-		}
-		if failure == "" {
-			res.OK = true
-		} else {
-			res.Error = boundError(failure)
-			if !pin.PublicDefault && spec.Fallback != nil {
-				sub := substitute(sliceDatasetColumn(pin), *spec.Fallback)
-				fbFailure, err := generateColumn(ctx, cache, *spec.Fallback, &sub)
-				if err != nil {
-					return nil, nil, "", fmt.Errorf("fallback: %w", err)
-				}
-				if fbFailure == "" {
-					res.OK, res.Substituted, col = true, true, sub
-				} else {
-					res.Error = boundError(failure + "; fallback: " + fbFailure)
+	n := len(spec.Columns)
+	results := make([]sliceColumnResult, n)
+	dsCols := make([]challenge.SliceDatasetColumn, n)
+	errs := make([]error, n)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wg sync.WaitGroup
+	for i, pin := range spec.Columns {
+		wg.Add(1)
+		go func(idx int, pin duelingSliceColumn) {
+			defer wg.Done()
+			releaseSlot, err := cache.acquireRunSlot(runCtx)
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			defer releaseSlot()
+			res := sliceColumnResult{ColumnID: pin.ColumnID}
+			col := sliceDatasetColumn(pin)
+			failure, err := generateColumn(runCtx, cache, pin.duelingSource, &col)
+			if err != nil {
+				errs[idx] = err
+				cancel()
+				return
+			}
+			if failure == "" {
+				res.OK = true
+			} else {
+				res.Error = boundError(failure)
+				if !pin.PublicDefault && spec.Fallback != nil {
+					sub := substitute(sliceDatasetColumn(pin), *spec.Fallback)
+					fbFailure, err := generateColumn(runCtx, cache, *spec.Fallback, &sub)
+					if err != nil {
+						errs[idx] = fmt.Errorf("fallback: %w", err)
+						cancel()
+						return
+					}
+					if fbFailure == "" {
+						res.OK, res.Substituted, col = true, true, sub
+					} else {
+						res.Error = boundError(failure + "; fallback: " + fbFailure)
+					}
 				}
 			}
+			results[idx] = res
+			dsCols[idx] = col
+		}(i, pin)
+	}
+	wg.Wait()
+	if err := firstOriginatingError(ctx, errs); err != nil {
+		return nil, nil, "", err
+	}
+	complete := true
+	for _, res := range results {
+		if !res.OK {
+			complete = false
+			break
 		}
-		complete = complete && res.OK
-		results = append(results, res)
-		ds.Columns = append(ds.Columns, col)
 	}
 	if !complete {
 		return results, nil, "", nil
 	}
+	if realizationActive(spec.Header.BenchVersion, spec.Realization) {
+		if spec.FillBank != nil {
+			missing, err := collectMissingRealizationSkeletons(spec.Realization, dsCols)
+			if err != nil {
+				if spec.Realization.Posture == "enforce" {
+					return nil, nil, "", err
+				}
+				log.Printf("dueling slice %s shadow realization skeleton collection skipped: %v", spec.Header.SeasonID, err)
+			} else if len(missing) > 0 {
+				bank, err := spec.FillBank(ctx, missing)
+				if bank != nil {
+					spec.Realization.Bank = bank
+				}
+				if err != nil {
+					if spec.Realization.Posture == "enforce" {
+						return nil, nil, "", err
+					}
+					log.Printf("dueling slice %s shadow realization bank fill skipped: %v", spec.Header.SeasonID, err)
+				}
+			}
+		}
+		for i := range dsCols {
+			summary, err := applySliceRealization(spec.Header.BenchVersion, spec.Realization, &dsCols[i])
+			if err != nil {
+				if spec.Realization.Posture == "enforce" {
+					return nil, nil, "", err
+				}
+				log.Printf("dueling slice %s column %s shadow realization skipped: %v", spec.Header.SeasonID, dsCols[i].ColumnID, err)
+				results[i].Realization = &sliceColumnRealizationSummary{
+					Posture: spec.Realization.Posture,
+					Model:   spec.Realization.Model,
+					Error:   boundError(err.Error()),
+				}
+				continue
+			}
+			results[i].Realization = summary
+		}
+	}
+	ds := spec.Header
+	ds.Contract = challenge.SliceContractV1
+	ds.Columns = dsCols
 	raw, sum, err := challenge.EncodeSliceDataset(ds)
 	if err != nil {
 		// Every pack already validated against its request; an encoding
@@ -490,15 +617,24 @@ func buildSlice(ctx context.Context, cache *buildCache, spec sliceSpec) ([]slice
 	return results, raw, sum, nil
 }
 
-// runSlice generates one agent run's slice.
+// runSlice generates one agent run's slice without a live Platform bank filler
+// (used by offline tests and callers supplying a pre-built bank).
 func runSlice(ctx context.Context, cache *buildCache, w *duelingWork) (sliceResult, error) {
+	return runSliceWithClient(ctx, nil, cache, w)
+}
+
+// runSliceWithClient generates one agent run's slice, filling any missing v20
+// realization skeletons through Platform before applying realization.
+func runSliceWithClient(ctx context.Context, client *platformClient, cache *buildCache, w *duelingWork) (sliceResult, error) {
 	out := sliceResult{LeaseID: w.LeaseID, PreparationID: w.PreparationID, ScorerVersion: ScorerVersion}
 	spec := sliceSpec{
 		Header: challenge.SliceDataset{
 			BenchVersion: w.BenchVersion, SeasonID: w.SeasonID, SeasonIndex: w.SeasonIndex, RunSeed: w.RunSeed,
 		},
-		Columns:  append([]duelingSliceColumn(nil), w.Columns...),
-		Fallback: w.Fallback,
+		Columns:     append([]duelingSliceColumn(nil), w.Columns...),
+		Fallback:    w.Fallback,
+		Realization: w.Realization,
+		FillBank:    platformRealizationFiller(client, w.LeaseID, w.SeasonID),
 	}
 	if err := checkSliceSpec(&spec, w.CasesPerColumn); err != nil {
 		return out, err

@@ -39,6 +39,12 @@ variable "validator_boot_disk_gb" {
   default     = 80
 }
 
+variable "validator_wandb_legacy_shared_access_enabled" {
+  description = "Keep granting validator service accounts read access to the legacy shared validator-wandb-key secret during rolling cutover to per-validator secrets (validator-prod-wandb-key / validator-dev-wandb-key). Set false once per-validator secrets are populated and converged to revoke shared access."
+  type        = bool
+  default     = true
+}
+
 locals {
   validator_count              = var.enable_validator ? 1 : 0
   validator_wandb_secret_count = var.enable_validator || var.enable_validator_prod ? 1 : 0
@@ -53,13 +59,15 @@ locals {
   # unknown-until-apply `secret_id`, and `for_each` cannot take unknown keys —
   # which broke every non-targeted plan/apply/import. The literals must match
   # each resource's `secret_id` below.
-  validator_non_provider_secret_ids = var.enable_validator ? [
-    "validator-hotkey-mnemonic",
-    "validator-gh-token",
-    "validator-wandb-key",
-    "validator-pylon-identity-token",
-    "validator-pylon-open-access-token",
-  ] : []
+  validator_non_provider_secret_ids = var.enable_validator ? concat(
+    [
+      "validator-hotkey-mnemonic",
+      "validator-gh-token",
+      "validator-pylon-identity-token",
+      "validator-pylon-open-access-token",
+    ],
+    var.validator_wandb_legacy_shared_access_enabled ? ["validator-wandb-key"] : [],
+  ) : []
   validator_secret_ids = local.validator_non_provider_secret_ids
 
   # Preserve the pre-migration `validator_access[secret-id]` state addresses
@@ -84,7 +92,7 @@ resource "google_service_account" "validator" {
 # --- The VM (private; label role=validator → Ansible group role_validator). ---
 module "validator_vm" {
   source   = "../../modules/compute/gcp"
-  count    = local.validator_count
+  count    = var.enable_validator && var.dev_vms_enabled ? 1 : 0
   project  = var.project
   name     = "ditto-validator-dev"
   size     = "validator"
@@ -98,8 +106,17 @@ module "validator_vm" {
 
   # Keep validator code outside the platform inference secret's IAM boundary.
   service_account_email = var.validator_dedicated_identity_attached ? google_service_account.validator[0].email : local.run_sa_email
-  labels                = { env = "dev", role = "validator", managed = "terraform" }
-  desired_status        = var.dev_environment_running ? "RUNNING" : "TERMINATED"
+  labels = {
+    env                = "dev"
+    role               = "validator"
+    managed            = "terraform"
+    environment        = "dev"
+    owner              = "peyton"
+    project            = "ditto-subnet"
+    dataclassification = "internal"
+    application        = "sn118-validator"
+  }
+  desired_status = var.dev_environment_running ? "RUNNING" : "TERMINATED"
 }
 
 # --- Secret containers (values added out of band; see the runbook). ---
@@ -142,8 +159,8 @@ resource "google_secret_manager_secret" "validator_gh_token" {
   }
 }
 
-# Shared W&B API key for validator telemetry. Both the reference validator and
-# the private production validator consume this existing, rotatable secret;
+# Legacy shared W&B API key retained only for rolling cutover to dedicated
+# per-validator secrets (validator-dev-wandb-key and validator-prod-wandb-key).
 # Terraform owns only metadata and IAM, never a secret version or value.
 resource "google_secret_manager_secret" "validator_wandb_key" {
   count     = local.validator_wandb_secret_count
@@ -152,6 +169,26 @@ resource "google_secret_manager_secret" "validator_wandb_key" {
   replication {
     auto {}
   }
+}
+
+# Dedicated W&B API key container for the reference/dev validator only.
+# Accessible exclusively by google_service_account.validator. Value is populated
+# out of band; never stored in Terraform.
+resource "google_secret_manager_secret" "validator_dev_wandb_key" {
+  count     = local.validator_count
+  project   = var.project
+  secret_id = "validator-dev-wandb-key"
+  replication {
+    auto {}
+  }
+}
+
+resource "google_secret_manager_secret_iam_member" "validator_dev_wandb_access" {
+  count     = local.validator_count
+  project   = var.project
+  secret_id = google_secret_manager_secret.validator_dev_wandb_key[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.validator[0].email}"
 }
 
 # --- Pylon identity (write) path (E1). Both are self-generated bearer tokens
@@ -259,11 +296,16 @@ resource "google_secret_manager_secret_iam_member" "platform_inference_access" {
 }
 
 output "validator_vm_name" {
-  description = "Name of the validator VM (empty when enable_validator = false)."
-  value       = var.enable_validator ? module.validator_vm[0].hostname : ""
+  description = "Name of the validator VM (empty when enable_validator = false or dev_vms_enabled = false)."
+  value       = var.enable_validator && var.dev_vms_enabled ? module.validator_vm[0].hostname : ""
 }
 
 output "validator_vm_internal_ip" {
   description = "Private IP of the validator VM (reachability is via IAP)."
-  value       = var.enable_validator ? module.validator_vm[0].internal_ip : ""
+  value       = var.enable_validator && var.dev_vms_enabled ? module.validator_vm[0].internal_ip : ""
+}
+
+output "validator_dev_wandb_secret_id" {
+  description = "Dedicated Secret Manager container for the reference/dev validator W&B API key. The value is never managed by Terraform."
+  value       = var.enable_validator ? google_secret_manager_secret.validator_dev_wandb_key[0].secret_id : ""
 }

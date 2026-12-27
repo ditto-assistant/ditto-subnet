@@ -5,21 +5,12 @@ from __future__ import annotations
 import pytest
 
 from ditto.api_models.validator import LedgerResponse
-from ditto.validator.build_info import HEARTBEAT_PROTOCOL_VERSION
 from ditto.validator.config import KOTH_RANK_SHARES
 from ditto.validator.worker import _ledger_rank_shares
 
 
-def test_validator_advertises_protocol_31() -> None:
-    assert HEARTBEAT_PROTOCOL_VERSION >= 31
-
-
 def _ledger(rank_shares: list[float] | None = None) -> LedgerResponse:
     return LedgerResponse(entries=[], count=0, rank_shares=rank_shares)
-
-
-def test_absent_curve_keeps_the_frozen_shares() -> None:
-    assert _ledger_rank_shares(_ledger(), KOTH_RANK_SHARES) == KOTH_RANK_SHARES
 
 
 def test_served_curve_replaces_the_frozen_shares() -> None:

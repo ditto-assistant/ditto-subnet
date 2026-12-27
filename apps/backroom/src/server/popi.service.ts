@@ -1,0 +1,278 @@
+import {
+  getPopiEconomicsInputSchema,
+  listPopiCapabilitiesInputSchema,
+  listPopiEvaluationsInputSchema,
+  listPopiImpactInputSchema,
+  listPopiPendingCandidatesInputSchema,
+  listPopiReceiptsInputSchema,
+  mintPopiReceiptInputSchema,
+  popiCapabilityPageSchema,
+  popiCapabilityRowSchema,
+  popiEconomicsSnapshotSchema,
+  popiEvaluationPageSchema,
+  popiEvaluationRowSchema,
+  popiImpactPageSchema,
+  popiImpactRowSchema,
+  popiPendingCandidatePageSchema,
+  popiReceiptPageSchema,
+  popiReceiptRowSchema,
+  popiSettingsViewSchema,
+  popiStatusResponseSchema,
+  popiTracksResponseSchema,
+  recordPopiEvaluationInputSchema,
+  recordPopiImpactInputSchema,
+  retryPopiEvaluationInputSchema,
+  setPopiSettingsInputSchema,
+  setSn118InfraCostsInputSchema,
+  sn118InfraCostScheduleViewSchema,
+  updatePopiTrackInstructionsInputSchema,
+  upsertPopiCapabilityInputSchema,
+} from '../lib/popi.schemas'
+import { platformAdminRequest } from './ditto.server'
+
+const BASE = '/api/v1/admin/popi'
+
+export async function fetchPopiStatus() {
+  return popiStatusResponseSchema.parse(await platformAdminRequest(`${BASE}/status`))
+}
+
+export async function fetchPopiEconomics(rawInput: unknown = {}) {
+  const input = getPopiEconomicsInputSchema.parse(rawInput)
+  const params = new URLSearchParams({ window: input.window })
+  if (input.since) params.set('since', input.since)
+  if (input.until) params.set('until', input.until)
+  if (input.tao_usd !== undefined) params.set('tao_usd', String(input.tao_usd))
+  return popiEconomicsSnapshotSchema.parse(
+    await platformAdminRequest(`${BASE}/economics?${params}`),
+  )
+}
+
+export async function fetchSn118InfraCosts() {
+  return sn118InfraCostScheduleViewSchema.parse(
+    await platformAdminRequest(`${BASE}/infra-costs`),
+  )
+}
+
+export async function setSn118InfraCosts(rawInput: unknown, actor: string) {
+  const input = setSn118InfraCostsInputSchema.parse(rawInput)
+  const payload = await platformAdminRequest(`${BASE}/infra-costs`, {
+    method: 'PUT',
+    actor,
+    body: {
+      expected_revision: input.expectedRevision,
+      items: input.items,
+      configured: input.configured,
+      reason: input.reason,
+      actor,
+      confirmation: input.confirmation,
+    },
+  })
+  return sn118InfraCostScheduleViewSchema.parse(payload)
+}
+
+export async function listPopiPendingCandidates(rawInput: unknown = {}) {
+  const input = listPopiPendingCandidatesInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    limit: String(input.limit),
+  })
+  if (input.track) params.set('track', input.track)
+  if (input.cursor) params.set('cursor', input.cursor)
+  return popiPendingCandidatePageSchema.parse(
+    await platformAdminRequest(`${BASE}/pending-candidates?${params}`),
+  )
+}
+
+export async function fetchPopiTracks() {
+  return popiTracksResponseSchema.parse(await platformAdminRequest(`${BASE}/tracks`))
+}
+
+export async function listPopiReceipts(rawInput: unknown = {}) {
+  const input = listPopiReceiptsInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    limit: String(input.limit),
+    offset: String(input.offset),
+    include_revoked: String(input.includeRevoked),
+  })
+  if (input.track) params.set('track', input.track)
+  if (input.minerColdkey) params.set('miner_coldkey', input.minerColdkey)
+  return popiReceiptPageSchema.parse(await platformAdminRequest(`${BASE}/receipts?${params}`))
+}
+
+export async function listPopiCapabilities(rawInput: unknown = {}) {
+  const input = listPopiCapabilitiesInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    limit: String(input.limit),
+    offset: String(input.offset),
+  })
+  if (input.track) params.set('track', input.track)
+  return popiCapabilityPageSchema.parse(
+    await platformAdminRequest(`${BASE}/capabilities?${params}`),
+  )
+}
+
+export async function listPopiEvaluations(rawInput: unknown = {}) {
+  const input = listPopiEvaluationsInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    limit: String(input.limit),
+    offset: String(input.offset),
+    include_superseded: String(input.includeSuperseded),
+  })
+  if (input.track) params.set('track', input.track)
+  if (input.councilStatus) params.set('council_status', input.councilStatus)
+  if (input.submissionId) params.set('submission_id', input.submissionId)
+  if (input.minerColdkey) params.set('miner_coldkey', input.minerColdkey)
+  return popiEvaluationPageSchema.parse(
+    await platformAdminRequest(`${BASE}/evaluations?${params}`),
+  )
+}
+
+export async function retryPopiEvaluation(rawInput: unknown, actor: string) {
+  const input = retryPopiEvaluationInputSchema.parse(rawInput)
+  const payload = await platformAdminRequest(
+    `${BASE}/evaluations/${encodeURIComponent(input.evaluationId)}/retry`,
+    {
+      method: 'POST',
+      actor,
+      body: {
+        reason: input.reason,
+        actor,
+        confirmation: input.confirmation,
+      },
+    },
+  )
+  return popiEvaluationRowSchema.parse(payload)
+}
+
+export async function upsertPopiCapability(rawInput: unknown, actor: string) {
+  const input = upsertPopiCapabilityInputSchema.parse(rawInput)
+  const payload = await platformAdminRequest(`${BASE}/capabilities`, {
+    method: 'POST',
+    actor,
+    body: { ...input, actor },
+  })
+  return popiCapabilityRowSchema.parse(payload)
+}
+
+export async function setPopiSettings(rawInput: unknown, actor: string) {
+  const input = setPopiSettingsInputSchema.parse(rawInput)
+  const current = popiSettingsViewSchema.parse(await platformAdminRequest(`${BASE}/settings`))
+  let mergedTrackInstructions = current.settings.track_instructions
+  if (input.settings.track_instructions) {
+    const existing = current.settings.track_instructions ?? {}
+    mergedTrackInstructions = { ...existing }
+    for (const track of ['agent', 'generator', 'mac_runner_security'] as const) {
+      const patch = input.settings.track_instructions[track]
+      if (patch) {
+        mergedTrackInstructions[track] = {
+          ...(existing[track] ?? {}),
+          ...patch,
+        } as typeof existing.agent
+      }
+    }
+  }
+  const nextSettings = {
+    ...current.settings,
+    ...input.settings,
+    ...(input.settings.impact_thresholds
+      ? {
+          impact_thresholds: {
+            ...current.settings.impact_thresholds,
+            // An earlier approval covered the earlier numbers, so it never
+            // carries over to a patch that does not state its own approval.
+            owner_confirmed: false,
+            ...input.settings.impact_thresholds,
+          },
+        }
+      : {}),
+    ...(mergedTrackInstructions !== undefined
+      ? { track_instructions: mergedTrackInstructions }
+      : {}),
+  }
+  const payload = await platformAdminRequest(`${BASE}/settings`, {
+    method: 'PUT',
+    actor,
+    body: {
+      expected_version: input.expectedVersion,
+      settings: nextSettings,
+      reason: input.reason,
+      actor,
+      confirmation: input.confirmation,
+    },
+  })
+  return popiSettingsViewSchema.parse(payload)
+}
+
+export async function updatePopiTrackInstructions(rawInput: unknown, actor: string) {
+  const input = updatePopiTrackInstructionsInputSchema.parse(rawInput)
+  const current = popiSettingsViewSchema.parse(await platformAdminRequest(`${BASE}/settings`))
+  const existingTracks = current.settings.track_instructions ?? {}
+  const existingTrack = existingTracks[input.track]
+  const nextTrackInstruction = {
+    ...(existingTrack ?? {}),
+    ...input.instruction,
+  }
+  const nextSettings = {
+    ...current.settings,
+    ...(input.security_target_repos !== undefined
+      ? { security_target_repos: input.security_target_repos }
+      : {}),
+    track_instructions: {
+      ...existingTracks,
+      [input.track]: nextTrackInstruction,
+    },
+  }
+  const payload = await platformAdminRequest(`${BASE}/settings`, {
+    method: 'PUT',
+    actor,
+    body: {
+      expected_version: input.expectedVersion,
+      settings: nextSettings,
+      reason: input.reason,
+      actor,
+      confirmation: input.confirmation,
+    },
+  })
+  return popiSettingsViewSchema.parse(payload)
+}
+
+export async function recordPopiEvaluation(rawInput: unknown, actor: string) {
+  const input = recordPopiEvaluationInputSchema.parse(rawInput)
+  const payload = await platformAdminRequest(`${BASE}/evaluations`, {
+    method: 'POST',
+    actor,
+    body: { ...input, actor },
+  })
+  return popiEvaluationRowSchema.parse(payload)
+}
+
+export async function listPopiImpact(rawInput: unknown = {}) {
+  const input = listPopiImpactInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    limit: String(input.limit),
+    offset: String(input.offset),
+    include_superseded: String(input.includeSuperseded),
+  })
+  if (input.submissionId) params.set('submission_id', input.submissionId)
+  if (input.featureSlug) params.set('feature_slug', input.featureSlug)
+  return popiImpactPageSchema.parse(await platformAdminRequest(`${BASE}/impact?${params}`))
+}
+
+export async function recordPopiImpact(rawInput: unknown, actor: string) {
+  const input = recordPopiImpactInputSchema.parse(rawInput)
+  const payload = await platformAdminRequest(`${BASE}/impact`, {
+    method: 'POST',
+    actor,
+    body: { ...input, actor },
+  })
+  return popiImpactRowSchema.parse(payload)
+}
+
+export async function mintPopiReceipt(rawInput: unknown, actor: string) {
+  const input = mintPopiReceiptInputSchema.parse(rawInput)
+  const payload = await platformAdminRequest(`${BASE}/receipts`, {
+    method: 'POST',
+    actor,
+    body: { ...input, actor },
+  })
+  return popiReceiptRowSchema.parse(payload)
+}

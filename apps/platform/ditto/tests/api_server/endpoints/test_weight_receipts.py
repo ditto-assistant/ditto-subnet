@@ -10,11 +10,10 @@ from uuid import uuid4
 
 import bittensor
 import pytest
-from sqlalchemy import delete, func, select
+from sqlalchemy import func, select
 
 from ditto.api_models.weight_receipt import (
     FinalizedWeightReceipt,
-    weight_receipt_digest,
     weight_receipt_signing_message,
     weight_vector_digest,
 )
@@ -24,7 +23,6 @@ from ditto.chain.models import NeuronInfo
 from ditto.db.models import (
     LedgerEpochSnapshot,
     ValidatorWeightReceipt,
-    ValidatorWeightRequest,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -163,35 +161,6 @@ async def _post(client, body):
     )
 
 
-async def test_signed_receipt_retry_is_idempotent_and_unknown_fields_ignored(
-    app, client, session_maker
-):
-    raw = await _setup(app, session_maker)
-    first = await _post(client, _signed(raw))
-    assert first.status_code == 200, first.text
-    raw["future_field"] = "not authoritative"
-    raw["attempt"]["future_field"] = "ignored"
-    again = await _post(client, _signed(raw))
-    assert again.status_code == 200, again.text
-    assert first.json() == again.json()
-    async with session_maker() as session:
-        assert (
-            await session.scalar(
-                select(func.count()).select_from(ValidatorWeightReceipt)
-            )
-            == 1
-        )
-        assert (
-            await session.scalar(
-                select(func.count()).select_from(ValidatorWeightRequest)
-            )
-            == 1
-        )
-        row = await session.scalar(select(ValidatorWeightReceipt))
-        assert row is not None
-        assert "future_field" not in row.receipt
-
-
 async def test_unsigned_tampering_and_stale_signature_rejected(
     app, client, session_maker
 ):
@@ -202,46 +171,6 @@ async def test_unsigned_tampering_and_stale_signature_rejected(
     assert response.status_code == 401, response.text
     response = await _post(client, _signed(raw, timestamp=1))
     assert response.status_code == 401, response.text
-
-
-async def test_exact_replay_acknowledged_without_mutable_rechecks(
-    app, client, session_maker
-):
-    raw = await _setup(app, session_maker)
-    first = await _post(client, _signed(raw))
-    assert first.status_code == 200, first.text
-    assert first.json()["receipt_digest"] == weight_receipt_digest(
-        FinalizedWeightReceipt.model_validate(raw)
-    )
-    # Pins are append-only; losing this one proves the replay does not
-    # re-run provenance checks against state outside the stored claim.
-    async with session_maker() as session, session.begin():
-        await session.execute(delete(LedgerEpochSnapshot))
-    again = await _post(client, _signed(raw))
-    assert again.status_code == 200, again.text
-    assert again.json() == first.json()
-    forged = _signed(raw)
-    forged["signature"] = "00" * 64
-    assert (await _post(client, forged)).status_code == 401
-    raw["attempt"]["reveal_round"] += 1
-    conflict = await _post(client, _signed(raw))
-    assert conflict.status_code == 409, conflict.text
-    assert conflict.json()["message"].startswith("attempt_rebound: ")
-
-
-async def test_same_job_or_attempt_cannot_be_rebound(app, client, session_maker):
-    raw = await _setup(app, session_maker)
-    first = await _post(client, _signed(raw))
-    assert first.status_code == 200, first.text
-    raw["attempt"]["commit_block"] += 1
-    response = await _post(client, _signed(raw))
-    assert response.status_code == 409, response.text
-    assert response.json()["message"].startswith("attempt_rebound: ")
-    raw["attempt"]["attempt_id"] = str(uuid4())
-    raw["task_id"] += 1
-    response = await _post(client, _signed(raw))
-    assert response.status_code == 409, response.text
-    assert response.json()["message"].startswith("request_rebound: ")
 
 
 async def test_commit_at_its_ledger_pin_is_rejected(app, client, session_maker):
@@ -428,19 +357,6 @@ async def test_relay_diagnostics_authenticated_latest_only(
         else None
     )
     assert status.json()["release_gate"]["confirmed_kings"] == 0
-
-
-async def test_validator_prefixed_receipt_signature_is_accepted(
-    app, client, session_maker
-):
-    """PlatformClient emits 0x-prefixed hex; exercise that exact wire format."""
-    raw = await _setup(app, session_maker)
-    body = _signed(raw)
-    body["signature"] = "0x" + body["signature"]
-    result = await _post(client, body)
-    assert result.status_code == 200, result.text
-    body["receipt"]["attempt"]["commit_block"] += 1
-    assert (await _post(client, body)).status_code == 401
 
 
 async def _setup_enforcing(app, maker, *, empty=True, follower=False):

@@ -41,7 +41,6 @@ from ditto.db.models import (
     ValidatorHeartbeat,
 )
 from ditto.db.queries.benchmark_rollout import (
-    MIN_SCOREABLE_BENCH_VERSION,
     DatasetPin,
     RolloutSnapshotMember,
     create_rollout_snapshot,
@@ -455,123 +454,51 @@ def _expand_payload(
     }
 
 
-async def test_control_discovery_is_authenticated_read_only_and_dynamic(
+async def test_control_reports_payout_receipt_coverage_of_the_active_version(
     app: FastAPI,
     client: httpx.AsyncClient,
     session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
-    _install(app, session_maker)
+    """#2661: receipt coverage and fleet readiness for the active version.
 
-    denied = await client.get("/api/v1/admin/benchmark-rollout")
-    assert denied.status_code == 401
-
-    response = await client.get("/api/v1/admin/benchmark-rollout", headers=_HEADERS)
-    assert response.status_code == 200, response.text
-    body = response.json()
-    # Nothing has activated in this database, so the ledger's honest answer is
-    # the floor rather than the version the subnet started on.
-    assert body["active_version"] == MIN_SCOREABLE_BENCH_VERSION
-    assert body["status"] == "inactive"
-    # Nothing is offered. A target must be both above the active version and at
-    # or above the floor. V8 through v11 are discoverable but remain inert until
-    # an authenticated operator starts one.
-    assert body["available_target_versions"] == [
-        8,
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15,
-        16,
-        17,
-        18,
-        19,
-    ]
-    # Still derived from the shipped registry, which is what "dynamic" means
-    # here: the floor filters what may be STARTED, not what exists.
-    assert [contract["version"] for contract in body["contracts"]] == [
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15,
-        16,
-        17,
-        18,
-        19,
-    ]
-    assert all(
-        contract["capable_validator_count"] == 0 for contract in body["contracts"]
-    )
-
-
-async def test_control_offers_newer_contracts_without_moving_active_v8_authority(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
+    Read-only evidence for setting the validator-side payout receipt floor:
+    how many of the active version's canonical scores carry a receipt, and
+    whether every live scorer of that version reports protocol 37.
+    """
     _install(app, session_maker)
     now = datetime.now(UTC).replace(microsecond=0)
+    members = await _seed_start_ready(session_maker, now)
     async with session_maker() as session, session.begin():
-        session.add(
-            BenchmarkRollout(
-                rollout_id=uuid4(),
-                from_version=7,
-                desired_version=8,
-                status="activated",
-                cohort_size=5,
-                created_at=now - timedelta(days=1),
-                activated_at=now - timedelta(days=1),
+        scores = (
+            await session.scalars(
+                select(Score).where(Score.agent_id == members[0].agent_id)
             )
-        )
+        ).all()
+        for score in scores[:2]:
+            score.payout_signature = "cd" * 64
 
     response = await client.get("/api/v1/admin/benchmark-rollout", headers=_HEADERS)
 
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["active_version"] == 8
-    assert body["desired_version"] == 8
-    assert body["status"] == "activated"
-    assert body["available_target_versions"] == [
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15,
-        16,
-        17,
-        18,
-        19,
-    ]
-    assert body["contracts"][-1] == {
-        "version": 19,
-        "minimum_screening_policy_version": 9,
-        "requires_screened_image": True,
-        "capable_validator_count": 0,
-        "start_ready": False,
-        "start_blockers": [
-            "benchmark v19 rollout requires the decision lane enabled with a "
-            "pinned model (set_inference_concurrency_settings decision_lane)"
-        ],
+    assert body["payout_receipt_coverage"] == {
+        "bench_version": 7,
+        "score_rows": 15,
+        "score_rows_with_receipt": 2,
+        "score_rows_without_receipt": 13,
+        "required_protocol": 37,
+        "fleet_supports_protocol": False,
     }
+    assert "payout_receipt_coverage" not in body["degraded_sections"]
 
-    async with session_maker() as session:
-        assert (
-            await session.scalar(select(func.count(BenchmarkRollout.rollout_id))) == 1
-        )
+    async with session_maker() as session, session.begin():
+        for heartbeat in (await session.scalars(select(ValidatorHeartbeat))).all():
+            heartbeat.protocol_version = 37
+
+    response = await client.get("/api/v1/admin/benchmark-rollout", headers=_HEADERS)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["payout_receipt_coverage"]["fleet_supports_protocol"]
 
 
 async def test_control_reads_the_cohort_once_and_never_writes(
@@ -761,19 +688,15 @@ async def test_v16_start_blocker_clears_once_dueling_is_enabled(
     ]
 
 
-async def test_v16_start_is_blocked_while_source_disclosure_is_never(
+async def test_v16_start_is_not_blocked_by_source_disclosure_never(
     session_maker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With dueling on, a ``disclosure = never`` source release policy still
-    keeps every season closed, so a v16 start stays blocked; the guard holds on
-    a direct call with no inference proxy config too."""
-    from types import SimpleNamespace
-
+    """Private miner source does not stop a rollout: seasons open under
+    ``disclosure = never``. Dueling off still blocks it."""
     from ditto.api_models.generator import GeneratorCompetitionSettings
-    from ditto.api_models.source_disclosure import SourceDisclosure
     from ditto.api_server.endpoints import admin_benchmark_rollout
     from ditto.db.queries.generator import insert_generator_settings_revision
+    from ditto.tests.source_release_fixtures import set_release_policy_history
 
     async with session_maker() as session, session.begin():
         settings = GeneratorCompetitionSettings(mode="enforce", dueling_enabled=True)
@@ -785,15 +708,10 @@ async def test_v16_start_is_blocked_while_source_disclosure_is_never(
             reason="dueling on",
             actor="backroom:test",
         )
+        await set_release_policy_history(session, (datetime.now(UTC), "never", 48))
 
-    async def _never(_session: AsyncSession) -> SimpleNamespace:
-        return SimpleNamespace(disclosure=SourceDisclosure.NEVER)
-
-    monkeypatch.setattr(admin_benchmark_rollout, "artifact_release_policy", _never)
     async with session_maker() as session:
-        blocker = await admin_benchmark_rollout._dueling_start_blocker(session, 16)
-        assert blocker is not None and "disclosure = never" in blocker
-        assert await admin_benchmark_rollout._dueling_start_blocker(session, 15) is None
+        assert await admin_benchmark_rollout._dueling_start_blocker(session, 16) is None
 
 
 async def test_control_degrades_the_slow_section_instead_of_hanging(
@@ -873,6 +791,7 @@ async def test_control_degrades_the_slow_section_instead_of_hanging(
         17,
         18,
         19,
+        20,
     ]
     # Fail closed on what could not be proven: no candidate is offered for
     # activation, and the omission is named rather than mistaken for "none".
@@ -937,12 +856,12 @@ async def test_start_requires_full_guard_payload_and_exact_confirmation(
     assert "START BENCHMARK V4" in wrong.json()["message"]
 
     unsupported = await client.post(
-        "/api/v1/admin/benchmark-rollout/20",
+        "/api/v1/admin/benchmark-rollout/21",
         headers=_HEADERS,
         json={
             "reason": "attempt an unshipped contract",
             "actor": "backroom:test",
-            "confirmation": "START BENCHMARK V20",
+            "confirmation": "START BENCHMARK V21",
             "expected_active_version": 2,
         },
     )
@@ -1036,75 +955,6 @@ async def test_expand_open_rollout_refuses_stale_target_guard_without_rendering(
         assert rollout.cohort_size == 10
 
 
-async def test_expand_open_rollout_keeps_target_frozen_when_rendering_fails(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    now = datetime.now(UTC).replace(microsecond=0)
-    await _seed_expandable_rollout(session_maker, now)
-    generator = _StubGenerator(DataPipelineError(_LAGGING))
-    app.state.dataset_generator = generator
-
-    response = await client.post(
-        f"/api/v1/admin/benchmark-rollout/{_TARGET}/expand",
-        headers=_HEADERS,
-        json=_expand_payload(),
-    )
-
-    assert response.status_code == 502, response.text
-    assert generator.calls
-    async with session_maker() as session:
-        rollout = await session.scalar(
-            select(BenchmarkRollout).where(BenchmarkRollout.desired_version == _TARGET)
-        )
-        assert rollout is not None
-        assert rollout.rescore_cohort_target == 10
-        assert rollout.cohort_size == 10
-        member_count = await session.scalar(
-            select(func.count())
-            .select_from(BenchmarkRolloutMember)
-            .where(BenchmarkRolloutMember.rollout_id == rollout.rollout_id)
-        )
-        assert member_count == 10
-
-
-async def test_start_reports_a_lagging_generate_service_as_a_named_502(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """The generator lags this API by a deploy; that is a 502, never a bare 500."""
-    _install(app, session_maker)
-    now = datetime.now(UTC).replace(microsecond=0)
-    await _seed_start_ready(session_maker, now)
-    generator = _StubGenerator(DataPipelineError(_LAGGING))
-    app.state.dataset_generator = generator
-
-    response = await client.post(
-        f"/api/v1/admin/benchmark-rollout/{_TARGET}",
-        headers=_HEADERS,
-        json=_start_payload(),
-    )
-
-    assert response.status_code == 502, response.text
-    body = response.json()
-    # A handled HTTPException, not the unhandled-exception envelope the
-    # operator got in production.
-    assert body["error_code"] == ERROR_CODE_HTTP_EXCEPTION
-    assert body["error_code"] != ERROR_CODE_UNHANDLED
-    message = body["message"]
-    assert f"v{_TARGET}" in message
-    assert _LAGGING in message
-    assert "generate-service" in message
-    # The lag is version-specific, so the call must have asked for the target.
-    assert [version for _seed, version in generator.calls] == [_TARGET]
-    # Nothing half-started: the failed attempt leaves no rollout behind, so a
-    # retry after the generator is deployed is a clean start, not a 409.
-    assert await _rollout_count(session_maker) == 0
-
-
 async def test_reposting_an_existing_rollout_also_502s_on_a_lagging_generator(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -1152,36 +1002,6 @@ async def test_reposting_an_existing_rollout_also_502s_on_a_lagging_generator(
     assert f"v{_TARGET}" in body["message"]
     assert "generate-service" in body["message"]
     assert [version for _seed, version in generator.calls] == [_TARGET]
-
-
-async def test_start_still_succeeds_when_the_generator_ships_the_target(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """Anti-no-op guard: the 502 wrapper swallows nothing on the happy path."""
-    _install(app, session_maker)
-    now = datetime.now(UTC).replace(microsecond=0)
-    members = await _seed_start_ready(session_maker, now)
-    generator = _StubGenerator()
-    app.state.dataset_generator = generator
-
-    response = await client.post(
-        f"/api/v1/admin/benchmark-rollout/{_TARGET}",
-        headers=_HEADERS,
-        json=_start_payload(),
-    )
-
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["status"] == "collecting"
-    assert body["desired_version"] == _TARGET
-    assert body["active_version"] == 7
-    assert [version for _seed, version in generator.calls] == [_TARGET] * len(members)
-    assert {UUID(member["agent_id"]) for member in body["members"]} == {
-        member.agent_id for member in members
-    }
-    assert await _rollout_count(session_maker) == 1
 
 
 async def test_rollout_control_reports_dueling_season_gate(

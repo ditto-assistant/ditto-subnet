@@ -13,6 +13,31 @@ resource "google_artifact_registry_repository" "public_builders" {
   format        = "DOCKER"
   description   = "Public, reviewed builder images used by the screener fleet."
 
+  cleanup_policy_dry_run = false
+  cleanup_policies {
+    id     = "keep-recent-versions"
+    action = "KEEP"
+    most_recent_versions {
+      keep_count = 20
+    }
+  }
+  cleanup_policies {
+    id     = "keep-release-tags"
+    action = "KEEP"
+    condition {
+      tag_state    = "TAGGED"
+      tag_prefixes = ["v", "latest", "pinned-"]
+    }
+  }
+  cleanup_policies {
+    id     = "delete-old-versions"
+    action = "DELETE"
+    condition {
+      tag_state  = "ANY"
+      older_than = "2592000s" # 30 days
+    }
+  }
+
   lifecycle {
     prevent_destroy = true
   }
@@ -27,6 +52,31 @@ resource "google_artifact_registry_repository" "public_runtime" {
 
   docker_config {
     immutable_tags = true
+  }
+
+  cleanup_policy_dry_run = false
+  cleanup_policies {
+    id     = "keep-recent-versions"
+    action = "KEEP"
+    most_recent_versions {
+      keep_count = 20
+    }
+  }
+  cleanup_policies {
+    id     = "keep-release-tags"
+    action = "KEEP"
+    condition {
+      tag_state    = "TAGGED"
+      tag_prefixes = ["v", "latest", "pinned-"]
+    }
+  }
+  cleanup_policies {
+    id     = "delete-old-versions"
+    action = "DELETE"
+    condition {
+      tag_state  = "ANY"
+      older_than = "2592000s" # 30 days
+    }
   }
 
   lifecycle {
@@ -145,8 +195,15 @@ resource "google_cloud_run_v2_service_iam_member" "dittobench_deploy_run_admin" 
   member   = "serviceAccount:${google_service_account.dittobench_deploy.email}"
 }
 
-resource "google_service_account_iam_member" "dittobench_deploy_actas_runtime" {
-  service_account_id = "projects/${var.project}/serviceAccounts/${data.google_project.this.number}-compute@developer.gserviceaccount.com"
+# Practice requests supply their own model credentials. No project roles.
+resource "google_service_account" "dittobench_runtime" {
+  project      = var.project
+  account_id   = "dittobench-runtime"
+  display_name = "DittoBench Cloud Run runtime"
+}
+
+resource "google_service_account_iam_member" "dittobench_deploy_actas_dedicated" {
+  service_account_id = google_service_account.dittobench_runtime.name
   role               = "roles/iam.serviceAccountUser"
   member             = "serviceAccount:${google_service_account.dittobench_deploy.email}"
 }

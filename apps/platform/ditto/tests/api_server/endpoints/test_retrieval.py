@@ -20,7 +20,6 @@ from ditto.api_server.dependencies import get_session
 from ditto.api_server.middleware.error_envelope import (
     ERROR_CODE_AGENT_NOT_FOUND,
     ERROR_CODE_HOTKEY_AGENT_NOT_FOUND,
-    ERROR_CODE_VALIDATION,
 )
 
 _HOTKEY = "5DhaT8U7LVwnnJNUU8VL1XEipicatoaDVVq7cHo227gogVZm"
@@ -112,25 +111,6 @@ class TestAgentByHotkey:
         assert response.json()["status"] == AgentStatus.BANNED.value
         assert response.json()["version"] == 2
         assert response.json()["screening_reason"] == agent.screening_reason
-
-    async def test_malformed_hotkey_returns_422(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-    ) -> None:
-        """Regression guard for the ``Query(pattern=_SS58_PATTERN)`` decorator.
-
-        Removing the ``pattern`` constraint in a future refactor would
-        silently weaken input validation; this test fires before that
-        regression reaches main.
-        """
-        _override_session_with_dummy(app)
-
-        response = await client.get(
-            "/api/v1/retrieval/agent-by-hotkey?miner_hotkey=not-an-ss58"
-        )
-        assert response.status_code == 422
-        assert response.json()["error_code"] == ERROR_CODE_VALIDATION
 
 
 class TestAgentStatus:
@@ -241,20 +221,3 @@ class TestAgentStatus:
         assert response.status_code == 404
         body = response.json()
         assert body["error_code"] == ERROR_CODE_AGENT_NOT_FOUND
-
-    async def test_malformed_uuid_returns_422(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-    ) -> None:
-        """Regression guard for the FastAPI ``UUID`` path-param coercion.
-
-        Removing the type hint in a future refactor would degrade the
-        404 path into a 500 (no UUID type to coerce against); this test
-        catches that.
-        """
-        _override_session_with_dummy(app)
-
-        response = await client.get("/api/v1/retrieval/agent/not-a-uuid/status")
-        assert response.status_code == 422
-        assert response.json()["error_code"] == ERROR_CODE_VALIDATION

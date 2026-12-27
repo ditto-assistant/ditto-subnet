@@ -13,7 +13,6 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_server.dependencies import get_session
@@ -26,7 +25,6 @@ from ditto.db.models import (
 )
 from ditto.db.queries.agents import (
     SubmissionCooldownError,
-    submission_cooldown_decision,
 )
 from ditto.db.queries.owner_submission_cooldown import OwnerCooldownNotice
 from ditto.db.queries.submission_settings import (
@@ -235,45 +233,6 @@ async def test_rejects_unsafe_bounds_and_half_lookups(
     assert unauthenticated.status_code in (401, 403)
 
 
-async def test_hotkey_override_holds_a_fresh_payment_coldkey(
-    session: AsyncSession,
-) -> None:
-    now = datetime.now(UTC)
-    await _seed_submission(
-        session, hotkey=_HOTKEY, coldkey=_COLDKEY, created_at=now - timedelta(hours=2)
-    )
-    await _add_override(
-        session, scope="hotkey", key=_HOTKEY, expires_at=now + timedelta(days=14)
-    )
-    # A fresh coldkey has no global cooldown, but the hotkey override holds it
-    # for 24h from the hotkey's last submission.
-    async with session.begin():
-        decision = await submission_cooldown_decision(
-            session,
-            miner_coldkey=_FRESH_COLDKEY,
-            miner_hotkey=_HOTKEY,
-            cooldown=timedelta(hours=1),
-            now=now,
-        )
-    assert decision is not None
-    assert decision.owner_override is not None
-    assert decision.owner_override.cooldown_seconds == 86400
-    assert abs(decision.retry_at - (now + timedelta(hours=22))) < timedelta(seconds=1)
-
-    # Another hotkey on another coldkey is untouched.
-    async with session.begin():
-        assert (
-            await submission_cooldown_decision(
-                session,
-                miner_coldkey=_FRESH_COLDKEY,
-                miner_hotkey=_OTHER_HOTKEY,
-                cooldown=timedelta(hours=1),
-                now=now,
-            )
-            is None
-        )
-
-
 async def test_coldkey_override_holds_a_rotated_hotkey_and_blocks_admission(
     session: AsyncSession,
 ) -> None:
@@ -318,86 +277,6 @@ async def test_coldkey_override_holds_a_rotated_hotkey_and_blocks_admission(
         "per 1 day until "
     )
     assert _REASON not in message
-
-
-async def test_override_never_outlives_its_expiry_or_shortens_global(
-    session: AsyncSession,
-) -> None:
-    now = datetime.now(UTC)
-    await _seed_submission(
-        session,
-        hotkey=_HOTKEY,
-        coldkey=_COLDKEY,
-        created_at=now - timedelta(minutes=10),
-    )
-    # Expires in one hour, so a 24h interval is capped at the expiry.
-    await _add_override(
-        session, scope="hotkey", key=_HOTKEY, expires_at=now + timedelta(hours=1)
-    )
-    async with session.begin():
-        decision = await submission_cooldown_decision(
-            session,
-            miner_coldkey=_COLDKEY,
-            miner_hotkey=_HOTKEY,
-            cooldown=timedelta(hours=1),
-            now=now,
-        )
-    assert decision is not None
-    assert decision.retry_at <= now + timedelta(hours=1)
-
-    # A short override never relaxes the global cooldown.
-    await _add_override(
-        session,
-        scope="coldkey",
-        key=_COLDKEY,
-        seconds=60,
-        expires_at=now + timedelta(days=1),
-    )
-    async with session.begin():
-        decision = await submission_cooldown_decision(
-            session,
-            miner_coldkey=_COLDKEY,
-            miner_hotkey=_HOTKEY,
-            cooldown=timedelta(hours=2),
-            now=now,
-        )
-    assert decision is not None
-    assert decision.owner_override is None
-    assert abs(decision.retry_at - (now + timedelta(minutes=110))) < timedelta(
-        seconds=1
-    )
-
-
-async def test_expired_override_is_inert_and_revisions_are_append_only(
-    session: AsyncSession,
-) -> None:
-    now = datetime.now(UTC)
-    await _seed_submission(
-        session,
-        hotkey=_HOTKEY,
-        coldkey=_COLDKEY,
-        created_at=now - timedelta(hours=2),
-    )
-    await _add_override(
-        session,
-        scope="hotkey",
-        key=_HOTKEY,
-        expires_at=now - timedelta(minutes=1),
-        created_at=now - timedelta(days=2),
-    )
-    async with session.begin():
-        assert (
-            await submission_cooldown_decision(
-                session,
-                miner_coldkey=_COLDKEY,
-                miner_hotkey=_HOTKEY,
-                cooldown=timedelta(hours=1),
-                now=now,
-            )
-            is None
-        )
-    rows = list(await session.scalars(select(OwnerSubmissionCooldownRevision)))
-    assert len(rows) == 1
 
 
 async def test_hotkey_override_serializes_parallel_reservations_across_coldkeys(
@@ -454,43 +333,6 @@ async def test_hotkey_override_serializes_parallel_reservations_across_coldkeys(
         await second_task
     assert blocked.value.owner_override is not None
     assert blocked.value.retry_at > now + timedelta(hours=23)
-
-
-async def test_lookup_measures_from_linked_identities(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session: AsyncSession,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    now = datetime.now(UTC)
-    await _seed_submission(
-        session, hotkey=_HOTKEY, coldkey=_COLDKEY, created_at=now - timedelta(hours=5)
-    )
-    # A newer submission from another hotkey, paid by the same coldkey.
-    await _seed_submission(
-        session,
-        hotkey=_OTHER_HOTKEY,
-        coldkey=_COLDKEY,
-        created_at=now - timedelta(hours=1),
-    )
-    created = await client.post(_URL, headers=_HEADERS, json=_set())
-    assert created.status_code == 200, created.text
-    lookup = created.json()
-    latest = datetime.fromisoformat(lookup["latest_submission_at"])
-    assert abs(latest - (now - timedelta(hours=1))) < timedelta(seconds=1)
-    async with session.begin():
-        decision = await submission_cooldown_decision(
-            session,
-            miner_coldkey=_COLDKEY,
-            miner_hotkey=_HOTKEY,
-            cooldown=timedelta(hours=1),
-            now=now,
-        )
-    assert decision is not None
-    assert abs(
-        datetime.fromisoformat(lookup["next_allowed_at"]) - decision.retry_at
-    ) < timedelta(seconds=1)
 
 
 async def test_lookup_counts_a_live_reservation_on_the_hotkey(

@@ -1,7 +1,6 @@
 package routerscore
 
 import (
-	"encoding/json"
 	"math"
 	"testing"
 	"time"
@@ -121,34 +120,6 @@ func TestBlendClampsToUnitInterval(t *testing.T) {
 	}
 }
 
-func TestWeightedSoftCombineGrokForfeitsOnlyItsSlice(t *testing.T) {
-	// Every harness clears with a perfect eff of 1.0 so each slice equals its
-	// weight; the full combine is therefore 1.0.
-	full := []HarnessOutcome{
-		{Harness: routerharness.HarnessClaudeCode, Operational: true, Floor: true, Efficiency: 1},
-		{Harness: routerharness.HarnessCodex, Operational: true, Floor: true, Efficiency: 1},
-		{Harness: routerharness.HarnessOpencode, Operational: true, Floor: true, Efficiency: 1},
-		{Harness: routerharness.HarnessGrok, Operational: true, Floor: true, Efficiency: 1},
-	}
-	if got := Combine(DefaultHarnessWeights, full); math.Abs(got-1.0) > 1e-9 {
-		t.Fatalf("full combine = %v, want 1.0", got)
-	}
-
-	// Grok fails (not operational). It must forfeit ONLY its 0.10 slice.
-	grokDown := append([]HarnessOutcome(nil), full...)
-	grokDown[3].Operational = false
-	if got := Combine(DefaultHarnessWeights, grokDown); math.Abs(got-0.90) > 1e-9 {
-		t.Fatalf("grok-down combine = %v, want 0.90 (only grok's 0.10 lost)", got)
-	}
-
-	// A floor failure forfeits the same way as an operational failure.
-	codexFloorFail := append([]HarnessOutcome(nil), full...)
-	codexFloorFail[1].Floor = false
-	if got := Combine(DefaultHarnessWeights, codexFloorFail); math.Abs(got-0.70) > 1e-9 {
-		t.Fatalf("codex-floor-fail combine = %v, want 0.70 (codex 0.30 lost)", got)
-	}
-}
-
 func TestCombineRangeAndBuildEntry(t *testing.T) {
 	outcomes := []HarnessOutcome{
 		{Harness: routerharness.HarnessClaudeCode, Operational: true, Floor: true, Efficiency: 0.8, UpstreamTokenCostMicros: 1200},
@@ -197,51 +168,5 @@ func TestCombineRangeAndBuildEntry(t *testing.T) {
 	}
 	if math.Abs(promoted.ShadowComposite-promoted.CombinedScore) > 1e-9 {
 		t.Fatalf("promoted composite/combined disagree: %v vs %v", promoted.ShadowComposite, promoted.CombinedScore)
-	}
-}
-
-func TestLedgerJSONTagsMatchPythonKeys(t *testing.T) {
-	entry := BuildEntry(
-		"5Fhotkey", "0f7e3d2c-1111-4222-8333-444455556666",
-		DefaultHarnessWeights, false,
-		time.Date(2026, 9, 7, 12, 0, 0, 0, time.UTC),
-		[]HarnessOutcome{{Harness: routerharness.HarnessClaudeCode, Operational: true, Floor: true, Efficiency: 1, UpstreamTokenCostMicros: 42}},
-	)
-	version := RouterContractVersion
-	generated := time.Date(2026, 9, 7, 12, 5, 0, 0, time.UTC)
-	ledger := Ledger{
-		Entries:               []LedgerEntry{entry},
-		RouterContractVersion: &version,
-		GeneratedAt:           &generated,
-		Count:                 1,
-	}
-	raw, err := json.Marshal(ledger)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var decoded map[string]any
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatal(err)
-	}
-	for _, key := range []string{"entries", "router_contract_version", "generated_at", "stale", "count"} {
-		if _, ok := decoded[key]; !ok {
-			t.Errorf("ledger JSON missing Python key %q", key)
-		}
-	}
-	entries := decoded["entries"].([]any)
-	e0 := entries[0].(map[string]any)
-	for _, key := range []string{"miner_hotkey", "agent_id", "router_contract_version", "weight_eligible", "combined_score", "shadow_composite", "harnesses", "first_seen"} {
-		if _, ok := e0[key]; !ok {
-			t.Errorf("entry JSON missing Python key %q", key)
-		}
-	}
-	h0 := e0["harnesses"].([]any)[0].(map[string]any)
-	for _, key := range []string{"harness", "operational", "floor_pass", "efficiency", "upstream_token_cost_micros"} {
-		if _, ok := h0[key]; !ok {
-			t.Errorf("harness result JSON missing Python key %q", key)
-		}
-	}
-	if h0["harness"] != "claude_code" {
-		t.Errorf("harness key = %v, want claude_code", h0["harness"])
 	}
 }

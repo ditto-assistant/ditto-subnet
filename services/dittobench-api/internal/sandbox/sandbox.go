@@ -40,7 +40,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/ditto-assistant/dittobench-api/internal/astfp"
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
@@ -55,6 +57,15 @@ const (
 	openRouterShimHost         = "openrouter.ai"
 	brokerCapabilityHostSuffix = ".host.docker.internal"
 	isolatedDaemonLabel        = "io.heyditto.dittobench.isolated=true"
+
+	// DefaultSeccompProfilePath is the reviewed seccomp profile baked into the
+	// validator sandbox image.
+	DefaultSeccompProfilePath = "/opt/ditto/sandbox/seccomp-miner.json"
+	// AppArmorProfileAuto applies Docker's default AppArmor profile when the
+	// daemon advertises AppArmor support and logs a fallback otherwise.
+	AppArmorProfileAuto    = "auto"
+	AppArmorProfileDefault = "docker-default"
+	maxSeccompProfileBytes = 1 << 20
 )
 
 // Sandbox builds a submission into a runnable image and runs it as an
@@ -356,11 +367,17 @@ type LocalDocker struct {
 	// untrusted userland HTTP harness needs none. Hardening is on by default;
 	// DITTOBENCH_SANDBOX_HARDEN=0 is reserved for local debugging.
 	Harden bool
-	// SeccompProfile and AppArmorProfile are explicit runtime policy names.
-	// Docker's built-in seccomp profile remains active when SeccompProfile is
-	// empty. AppArmor is opt-in because it is unavailable on some hosts.
-	SeccompProfile  string
-	AppArmorProfile string
+	// SeccompProfile and AppArmorProfile are explicit runtime policy settings.
+	// SeccompProfile is a path to a reviewed default-deny seccomp JSON file and
+	// is required whenever Harden is paired with RequireIsolatedDaemon or
+	// RequireRootless (unless AllowBuiltinSeccomp is explicitly set by a
+	// subsystem that enforces its own seccomp policy). AppArmorProfile accepts
+	// "auto" (use docker-default when the daemon advertises AppArmor, otherwise
+	// log a fallback once) or an explicit profile name (fail closed if the
+	// daemon lacks AppArmor). "unconfined" is always rejected for both.
+	SeccompProfile      string
+	AppArmorProfile     string
+	AllowBuiltinSeccomp bool
 	// RequireRootless fails availability checks unless the selected Docker daemon
 	// advertises rootless mode. Operators can provision the endpoint first, then
 	// enable DITTOBENCH_REQUIRE_ROOTLESS_DOCKER without changing scoring.
@@ -399,6 +416,9 @@ type LocalDocker struct {
 	dockerCommand func(context.Context, ...string) ([]byte, error)
 	// hostMemAvailable is injectable only for tests; nil reads /proc/meminfo.
 	hostMemAvailable func() (uint64, bool)
+	// appArmorFallbackLogged deduplicates the one-time notice when
+	// AppArmorProfile="auto" runs on a daemon without AppArmor support.
+	appArmorFallbackLogged *atomic.Bool
 }
 
 // NewLocalDocker returns a LocalDocker with sensible defaults.
@@ -436,6 +456,7 @@ func NewLocalDocker() *LocalDocker {
 		OpenRouterShimCABundleHostPath: strings.TrimSpace(
 			os.Getenv("DITTOBENCH_OPENROUTER_SHIM_CA_BUNDLE_PATH"),
 		),
+		appArmorFallbackLogged: &atomic.Bool{},
 	}
 }
 
@@ -484,19 +505,160 @@ func envIntDefault(name string, def int) int {
 	return def
 }
 
+func (d *LocalDocker) validateSeccompProfile() (string, error) {
+	profile := strings.TrimSpace(d.SeccompProfile)
+	if strings.EqualFold(profile, "unconfined") {
+		return "", errors.New(`sandbox seccomp profile "unconfined" is forbidden`)
+	}
+	if profile == "" {
+		if d.Harden && (d.RequireIsolatedDaemon || d.RequireRootless) && !d.AllowBuiltinSeccomp {
+			return "", errors.New("sandbox seccomp profile is required when hardened isolated execution is enabled")
+		}
+		return "", nil
+	}
+	if err := validateSeccompProfileFile(profile); err != nil {
+		return "", err
+	}
+	return profile, nil
+}
+
+func validateSeccompProfileFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("sandbox seccomp profile %q unavailable: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("sandbox seccomp profile %q must be a regular file", path)
+	}
+	if info.Size() <= 0 || info.Size() > maxSeccompProfileBytes {
+		return fmt.Errorf("sandbox seccomp profile %q size %d is out of bounds", path, info.Size())
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read sandbox seccomp profile %q: %w", path, err)
+	}
+	var doc struct {
+		DefaultAction string            `json:"defaultAction"`
+		Syscalls      []json.RawMessage `json:"syscalls"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return fmt.Errorf("parse sandbox seccomp profile %q: %w", path, err)
+	}
+	action := strings.TrimSpace(doc.DefaultAction)
+	if action == "" || strings.EqualFold(action, "SCMP_ACT_ALLOW") {
+		return fmt.Errorf("sandbox seccomp profile %q must use a restrictive defaultAction", path)
+	}
+	if len(doc.Syscalls) == 0 {
+		return fmt.Errorf("sandbox seccomp profile %q must define explicit syscall rules", path)
+	}
+	return nil
+}
+
+func validAppArmorProfileName(value string) bool {
+	if len(value) == 0 || len(value) > 256 || strings.ContainsAny(value, ",\x00") {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func securityOptionsSupportAppArmor(options []string) bool {
+	for _, option := range options {
+		for _, part := range strings.Split(option, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "name=apparmor") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (d *LocalDocker) resolveAppArmorFromOptions(options []string) (string, error) {
+	profile := strings.TrimSpace(d.AppArmorProfile)
+	if profile == "" {
+		return "", nil
+	}
+	if strings.EqualFold(profile, "unconfined") {
+		return "", errors.New(`sandbox AppArmor profile "unconfined" is forbidden`)
+	}
+	if strings.EqualFold(profile, AppArmorProfileAuto) {
+		if securityOptionsSupportAppArmor(options) {
+			return AppArmorProfileDefault, nil
+		}
+		if d.appArmorFallbackLogged == nil || d.appArmorFallbackLogged.CompareAndSwap(false, true) {
+			log.Printf(
+				"sandbox: AppArmor profile %q requested, but Docker daemon does not advertise name=apparmor; continuing without AppArmor (seccomp + --cap-drop ALL + no-new-privileges remain active)",
+				AppArmorProfileAuto,
+			)
+		}
+		return "", nil
+	}
+	if !validAppArmorProfileName(profile) {
+		return "", fmt.Errorf("sandbox AppArmor profile %q is invalid", profile)
+	}
+	if !securityOptionsSupportAppArmor(options) {
+		return "", fmt.Errorf("sandbox AppArmor profile %q requested, but Docker daemon does not advertise AppArmor support", profile)
+	}
+	return profile, nil
+}
+
+func (d *LocalDocker) dockerSecurityOptions(ctx context.Context) ([]string, error) {
+	out, err := d.dockerOutput(ctx, "info", "--format", "{{json .SecurityOptions}}")
+	if err != nil {
+		return nil, fmt.Errorf("docker daemon unavailable: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	var options []string
+	if err := json.Unmarshal(out, &options); err != nil {
+		return nil, fmt.Errorf("docker daemon unavailable: invalid security options: %w", err)
+	}
+	return options, nil
+}
+
+func (d *LocalDocker) resolveSecurityPolicy(ctx context.Context) (string, string, error) {
+	seccompProfile, err := d.validateSeccompProfile()
+	if err != nil {
+		return "", "", err
+	}
+	rawAppArmor := strings.TrimSpace(d.AppArmorProfile)
+	if rawAppArmor == "" {
+		return seccompProfile, "", nil
+	}
+	if strings.EqualFold(rawAppArmor, "unconfined") {
+		return "", "", errors.New(`sandbox AppArmor profile "unconfined" is forbidden`)
+	}
+	if !strings.EqualFold(rawAppArmor, AppArmorProfileAuto) && !validAppArmorProfileName(rawAppArmor) {
+		return "", "", fmt.Errorf("sandbox AppArmor profile %q is invalid", rawAppArmor)
+	}
+	options, err := d.dockerSecurityOptions(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	appArmorProfile, err := d.resolveAppArmorFromOptions(options)
+	if err != nil {
+		return "", "", err
+	}
+	return seccompProfile, appArmorProfile, nil
+}
+
 // Available checks that Docker is reachable and satisfies operator policy.
 func (d *LocalDocker) Available(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := d.dockerOutput(ctx, "info", "--format", "{{json .SecurityOptions}}")
+	options, err := d.dockerSecurityOptions(ctx)
 	if err != nil {
-		return fmt.Errorf("docker daemon unavailable: %s: %w", strings.TrimSpace(string(out)), err)
+		return err
+	}
+	if _, err := d.validateSeccompProfile(); err != nil {
+		return fmt.Errorf("docker daemon unavailable: %w", err)
+	}
+	if _, err := d.resolveAppArmorFromOptions(options); err != nil {
+		return fmt.Errorf("docker daemon unavailable: %w", err)
 	}
 	if d.RequireRootless {
-		var options []string
-		if err := json.Unmarshal(out, &options); err != nil {
-			return fmt.Errorf("docker daemon unavailable: invalid security options: %w", err)
-		}
 		rootless := false
 		for _, option := range options {
 			if strings.Contains(strings.ToLower(option), "rootless") {
@@ -799,6 +961,25 @@ func (d *LocalDocker) runArgs(image string, env map[string]string) []string {
 }
 
 func (d *LocalDocker) runArgsForNetwork(image string, env map[string]string, network string, identity string) []string {
+	seccompProfile := strings.TrimSpace(d.SeccompProfile)
+	if strings.EqualFold(seccompProfile, "unconfined") {
+		seccompProfile = ""
+	}
+	appArmorProfile := strings.TrimSpace(d.AppArmorProfile)
+	if strings.EqualFold(appArmorProfile, AppArmorProfileAuto) || strings.EqualFold(appArmorProfile, "unconfined") {
+		appArmorProfile = ""
+	}
+	return d.runArgsForNetworkWithPolicy(image, env, network, identity, seccompProfile, appArmorProfile)
+}
+
+func (d *LocalDocker) runArgsForNetworkWithPolicy(
+	image string,
+	env map[string]string,
+	network string,
+	identity string,
+	seccompProfile string,
+	appArmorProfile string,
+) []string {
 	args := []string{
 		// Do not use --rm: Docker would erase an OOM-killed container before the
 		// scorer can inspect State.OOMKilled/ExitCode. Every successful Run path
@@ -838,11 +1019,11 @@ func (d *LocalDocker) runArgsForNetwork(image string, env map[string]string, net
 		// An untrusted userland HTTP harness needs no Linux capabilities.
 		args = append(args, "--cap-drop", "ALL")
 	}
-	if d.SeccompProfile != "" {
-		args = append(args, "--security-opt", "seccomp="+d.SeccompProfile)
+	if seccompProfile != "" {
+		args = append(args, "--security-opt", "seccomp="+seccompProfile)
 	}
-	if d.AppArmorProfile != "" {
-		args = append(args, "--security-opt", "apparmor="+d.AppArmorProfile)
+	if appArmorProfile != "" {
+		args = append(args, "--security-opt", "apparmor="+appArmorProfile)
 	}
 	if network != "" {
 		// The egress-restricted sandbox network (allowlisting proxy + host
@@ -1246,6 +1427,10 @@ func (d *LocalDocker) run(ctx context.Context, image string, env map[string]stri
 	if _, err := brokerCapabilityHostFromEnv(env); err != nil {
 		return nil, err
 	}
+	seccompProfile, appArmorProfile, err := d.resolveSecurityPolicy(runCtx)
+	if err != nil {
+		return nil, err
+	}
 
 	identity, err := isolatedIdentity()
 	if err != nil {
@@ -1267,11 +1452,11 @@ func (d *LocalDocker) run(ctx context.Context, image string, env map[string]stri
 			_, _ = d.dockerOutput(context.Background(), "network", "rm", network)
 		}
 	}
-	args := d.runArgsForNetwork(image, env, network, identity)
+	args := d.runArgsForNetworkWithPolicy(image, env, network, identity, seccompProfile, appArmorProfile)
 	if limit, ok := memoryLimitFromContext(ctx); ok {
 		scoped := *d
 		scoped.MemoryLimit = limit
-		args = scoped.runArgsForNetwork(image, env, network, identity)
+		args = scoped.runArgsForNetworkWithPolicy(image, env, network, identity, seccompProfile, appArmorProfile)
 	}
 	out, err := d.dockerOutput(runCtx, args...)
 	if err != nil {

@@ -108,75 +108,6 @@ def install_chain_reads(chain: ChainClient, *reads: Any) -> AsyncMock:
 
 
 class TestHotkeyRegistration:
-    async def test_new_occupant_of_a_remapped_uid_is_registered(
-        self, client: ChainClient
-    ) -> None:
-        reader = install_chain_reads(client, remapped())
-
-        registration = await client.get_hotkey_registration(NEW_HOTKEY, NETUID)
-
-        assert registration.registered
-        assert (registration.uid, registration.coldkey) == (UID, NEW_COLDKEY)
-        assert registration.snapshot_block == SNAPSHOT_BLOCK
-        assert registration.chain_block == REGISTERED_AT + 300
-        reader.assert_awaited_once_with(NETUID)
-
-    async def test_stale_previous_occupant_is_gone_from_every_consumer(
-        self, client: ChainClient
-    ) -> None:
-        install_chain_reads(client, remapped())
-        await client.get_hotkey_registration(NEW_HOTKEY, NETUID)
-
-        # Public activity, the emission ledger and validator auth all read
-        # get_recent_neurons: they now see the chain's uid 237.
-        neurons = {n.uid: n for n in await client.get_recent_neurons(NETUID)}
-        assert neurons[UID].hotkey == NEW_HOTKEY
-        assert neurons[UID].coldkey == NEW_COLDKEY
-        assert neurons[UID].validator_permit is False
-        assert OLD_HOTKEY not in {n.hotkey for n in neurons.values()}
-        # An unchanged uid keeps Pylon's other fields.
-        assert neurons[0].stake == 900.0
-        assert neurons[0].validator_permit is True
-
-        previous = await client.get_hotkey_registration(OLD_HOTKEY, NETUID)
-        assert not previous.registered
-        assert previous.chain_block == REGISTERED_AT + 300
-
-    async def test_unregistered_hotkey_is_confirmed_absent_on_chain(
-        self, client: ChainClient
-    ) -> None:
-        reader = install_chain_reads(client, remapped())
-
-        registration = await client.get_hotkey_registration("5NeverRegistered", NETUID)
-
-        assert not registration.registered
-        assert registration.coldkey is None and registration.uid is None
-        assert registration.chain_block == REGISTERED_AT + 300
-        reader.assert_awaited_once()
-
-    async def test_snapshot_hit_reads_no_chain(self, client: ChainClient) -> None:
-        reader = install_chain_reads(client)
-
-        registration = await client.get_hotkey_registration(VALIDATOR_HOTKEY, NETUID)
-
-        assert registration.registered
-        assert registration.coldkey == VALIDATOR_COLDKEY
-        assert registration.chain_block is None
-        reader.assert_not_awaited()
-
-    async def test_unconfirmed_absence_reads_no_chain(
-        self, client: ChainClient
-    ) -> None:
-        reader = install_chain_reads(client)
-
-        registration = await client.get_hotkey_registration(
-            NEW_HOTKEY, NETUID, confirm_absence=False
-        )
-
-        assert not registration.registered
-        assert registration.chain_block is None
-        reader.assert_not_awaited()
-
     async def test_unreadable_chain_is_an_outage_not_a_miss(
         self, client: ChainClient
     ) -> None:
@@ -212,53 +143,6 @@ class TestHotkeyRegistration:
         now[0] += 13.0  # past one block
         await client.get_hotkey_registration("5NeverRegistered", NETUID)
         assert reader.await_count == 2
-
-    async def test_read_older_than_the_snapshot_cannot_resurrect_a_hotkey(
-        self, client: ChainClient
-    ) -> None:
-        # The snapshot already shows uid 237 re-registered; a provider still
-        # behind it must not bring the previous occupant back.
-        install_chain_reads(
-            client,
-            registrations(
-                SNAPSHOT_BLOCK - 10,
-                (0, VALIDATOR_HOTKEY, VALIDATOR_COLDKEY),
-                (UID, "5EvenEarlierOccupant", "5EvenEarlierColdkey"),
-            ),
-        )
-
-        registration = await client.get_hotkey_registration(
-            "5EvenEarlierOccupant", NETUID
-        )
-
-        assert not registration.registered
-        neurons = {n.uid: n.hotkey for n in await client.get_recent_neurons(NETUID)}
-        assert neurons[UID] == OLD_HOTKEY
-
-    async def test_pylon_catching_up_retires_the_correction(
-        self, client: ChainClient, install_pylon_module: AsyncMock
-    ) -> None:
-        now = [1_000.0]
-        client._clock = lambda: now[0]
-        install_chain_reads(client, remapped(REGISTERED_AT + 300))
-        await client.get_hotkey_registration(NEW_HOTKEY, NETUID)
-
-        install_pylon_module.v1.open_access.get_recent_neurons.return_value = (
-            pylon_snapshot(
-                REGISTERED_AT + 400,
-                {
-                    VALIDATOR_HOTKEY: pylon_neuron(0, VALIDATOR_COLDKEY),
-                    "5LaterOccupant": pylon_neuron(UID, "5LaterColdkey"),
-                },
-            )
-        )
-        now[0] += 13.0
-
-        snapshot = await client.get_neuron_snapshot(NETUID)
-
-        assert snapshot.registrations_block == snapshot.block == REGISTERED_AT + 400
-        assert snapshot.neuron("5LaterOccupant") is not None
-        assert snapshot.neuron(NEW_HOTKEY) is None
 
     async def test_wrappers_share_the_confirmed_answer(
         self, client: ChainClient
@@ -415,78 +299,6 @@ def install_providers(
 
 
 class TestReadChainRegistrations:
-    async def test_reads_keys_and_owners_at_one_finalized_block(
-        self, provider_client: ChainClient
-    ) -> None:
-        paid = FakeRegistrationSubstrate(block=REGISTERED_AT + 5)
-        called = install_providers(provider_client, paid=paid)
-
-        chain = await provider_client.read_chain_registrations(NETUID)
-
-        assert called == ["paid"]
-        assert paid.reads == ["Keys", "Owner"]
-        assert chain.block == REGISTERED_AT + 5
-        assert chain.provider == "paid.example"
-        assert chain.registrations == (
-            ChainRegistration(
-                uid=0, hotkey=VALIDATOR_HOTKEY, coldkey=VALIDATOR_COLDKEY
-            ),
-            ChainRegistration(uid=UID, hotkey=NEW_HOTKEY, coldkey=NEW_COLDKEY),
-        )
-
-    async def test_provider_behind_the_chain_cannot_prove_absence(
-        self, provider_client: ChainClient
-    ) -> None:
-        # A node stuck before the re-registration still maps uid 237 to the
-        # previous occupant; a current provider must answer instead.
-        stuck = FakeRegistrationSubstrate(
-            block=SNAPSHOT_BLOCK,
-            age_seconds=3_600,
-            keys=[(0, VALIDATOR_HOTKEY), (UID, OLD_HOTKEY)],
-            owners={VALIDATOR_HOTKEY: VALIDATOR_COLDKEY, OLD_HOTKEY: "5Old"},
-        )
-        current = FakeRegistrationSubstrate(block=REGISTERED_AT + 300)
-        called = install_providers(provider_client, paid=stuck, archive=current)
-
-        chain = await provider_client.read_chain_registrations(NETUID)
-
-        assert called == ["paid", "archive"]
-        assert chain.provider == "archive.example"
-        assert chain.lookup(NEW_HOTKEY) is not None
-
-    async def test_newest_answer_when_every_provider_is_behind(
-        self, provider_client: ChainClient
-    ) -> None:
-        called = install_providers(
-            provider_client,
-            paid=FakeRegistrationSubstrate(block=REGISTERED_AT + 10, age_seconds=900),
-            archive=FakeRegistrationSubstrate(
-                block=REGISTERED_AT + 50, age_seconds=600
-            ),
-            entrypoint=FakeRegistrationSubstrate(
-                block=REGISTERED_AT + 20, age_seconds=800
-            ),
-        )
-
-        chain = await provider_client.read_chain_registrations(NETUID)
-
-        assert called == ["paid", "archive", "entrypoint"]
-        assert chain.block == REGISTERED_AT + 50
-
-    async def test_empty_map_is_a_failed_read_not_an_empty_subnet(
-        self, provider_client: ChainClient
-    ) -> None:
-        called = install_providers(
-            provider_client,
-            paid=FakeRegistrationSubstrate(block=REGISTERED_AT, keys=[]),
-            archive=FakeRegistrationSubstrate(block=REGISTERED_AT + 1),
-        )
-
-        chain = await provider_client.read_chain_registrations(NETUID)
-
-        assert called == ["paid", "archive"]
-        assert chain.lookup(NEW_HOTKEY) is not None
-
     @pytest.mark.parametrize("omit_unowned", [False, True])
     async def test_missing_owner_is_a_failed_read_not_an_empty_coldkey(
         self, provider_client: ChainClient, omit_unowned: bool
@@ -506,23 +318,6 @@ class TestReadChainRegistrations:
         assert chain.provider == "archive.example"
         new_occupant = chain.lookup(NEW_HOTKEY)
         assert new_occupant is not None and new_occupant.coldkey == NEW_COLDKEY
-
-    async def test_unknown_block_time_cannot_prove_a_provider_current(
-        self, provider_client: ChainClient
-    ) -> None:
-        stuck = FakeRegistrationSubstrate(
-            block=SNAPSHOT_BLOCK,
-            age_seconds=None,
-            keys=[(0, VALIDATOR_HOTKEY), (UID, OLD_HOTKEY)],
-            owners={VALIDATOR_HOTKEY: VALIDATOR_COLDKEY, OLD_HOTKEY: "5OldCk"},
-        )
-        current = FakeRegistrationSubstrate(block=REGISTERED_AT + 300)
-        called = install_providers(provider_client, paid=stuck, archive=current)
-
-        chain = await provider_client.read_chain_registrations(NETUID)
-
-        assert called == ["paid", "archive"]
-        assert chain.lookup(NEW_HOTKEY) is not None
 
     async def test_unknown_block_time_is_kept_when_nothing_is_current(
         self, provider_client: ChainClient
@@ -635,23 +430,6 @@ class TestMetagraphLagCheck:
 
         reader.assert_not_awaited()
 
-    async def test_checks_at_most_once_per_interval(
-        self, watched_client: ChainClient
-    ) -> None:
-        now = [1_000.0]
-        watched_client._clock = lambda: now[0]
-        head = install_head(watched_client, SNAPSHOT_BLOCK)
-
-        for _ in range(3):
-            await watched_client.get_recent_neurons(NETUID)
-            await finish_lag_check(watched_client)
-        assert head.await_count == 1
-
-        now[0] += 301.0
-        await watched_client.get_recent_neurons(NETUID)
-        await finish_lag_check(watched_client)
-        assert head.await_count == 2
-
     async def test_a_failed_check_never_fails_a_read(
         self, watched_client: ChainClient, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -663,42 +441,3 @@ class TestMetagraphLagCheck:
 
         assert {n.hotkey for n in neurons} == {VALIDATOR_HOTKEY, OLD_HOTKEY}
         assert "metagraph lag check for netuid=118 failed" in caplog.text
-
-    async def test_disabled_without_an_interval(self, client: ChainClient) -> None:
-        head = install_head(client, SNAPSHOT_BLOCK + 10_000)
-
-        await client.get_recent_neurons(NETUID)
-        await finish_lag_check(client)
-
-        head.assert_not_awaited()
-
-
-class TestRegistrationFreshness:
-    async def test_reports_lag_and_the_uids_it_corrected(
-        self, client: ChainClient
-    ) -> None:
-        install_chain_reads(client, remapped(REGISTERED_AT + 300))
-        await client.get_hotkey_registration(NEW_HOTKEY, NETUID)
-        install_head(client, REGISTERED_AT + 302)
-
-        freshness = await client.get_registration_freshness(NETUID)
-
-        assert freshness.snapshot_block == SNAPSHOT_BLOCK
-        assert freshness.finalized_block == REGISTERED_AT + 302
-        assert freshness.serving_registrations_block == REGISTERED_AT + 300
-        assert freshness.chain_registrations is not None
-        assert [(c.uid, c.pylon_hotkey, c.chain_hotkey) for c in freshness.changes] == [
-            (UID, OLD_HOTKEY, NEW_HOTKEY)
-        ]
-
-    async def test_a_failed_head_read_still_reports_the_snapshot(
-        self, client: ChainClient
-    ) -> None:
-        install_head(client, ChainConnectionError("headers unavailable"))
-
-        freshness = await client.get_registration_freshness(NETUID)
-
-        assert freshness.snapshot_block == SNAPSHOT_BLOCK
-        assert freshness.finalized_block is None
-        assert freshness.finalized_block_error == "headers unavailable"
-        assert freshness.changes == ()

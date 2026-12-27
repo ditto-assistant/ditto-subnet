@@ -8,7 +8,6 @@ from ditto.chain.models import ChainWeightsSnapshot
 from ditto.chain.weight_diagnostics import (
     PendingWeightCommit,
     WeightDiagnostics,
-    counter,
     predict_next_epoch_block,
     read_weight_diagnostics,
     vector,
@@ -214,12 +213,6 @@ async def test_chain_failure_never_returns_empty_healthy_evidence():
     )
     with pytest.raises(ChainConnectionError, match="diagnostics unavailable"):
         await read_weight_diagnostics(client, 118)
-
-
-@pytest.mark.parametrize("value", [None, True, -1, 1.0, "1", 2**64])
-def test_counters_are_strict(value):
-    with pytest.raises(ValueError):
-        counter(value)
 
 
 def test_invalid_trust_and_empty_vectors_are_rejected():

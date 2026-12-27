@@ -504,7 +504,7 @@ def test_servers_get_the_serving_contract_and_an_explicit_memory_split() -> None
         "--enable-prompt-tokens-details",
         """--default-chat-template-kwargs '{"enable_thinking": false}'""",
         "--kv-cache-memory-bytes '${executor_kv_cache_bytes}'",
-        "--gpu-memory-utilization 0.5",
+        "--gpu-memory-utilization '${executor_gpu_memory_utilization}'",
     ):
         assert flag in executor, flag
     embed = _heredoc("DITTO_EMBED_EOF")
@@ -625,6 +625,18 @@ def test_caddyfile_requires_the_bearer_and_forwards_exact_routes() -> None:
         and "auto_https disable_redirects" in rendered
     )
     assert "admin off" in rendered
+
+
+def test_caddyfile_routes_embeddings_to_docpointer_without_tools_head_v1() -> None:
+    v2_models = ["ditto/qwen3-emb-docpointer-v2", "ditto/qwen3-emb-toolshead-v2"]
+    rendered = prepare.caddyfile(
+        "executor.example.com", KEY, v2_models, enable_tools_head_v1=False
+    )
+    assert "embed:8000" not in rendered
+    assert "reverse_proxy docpointer:8000 {" in rendered
+    health_embed = rendered[rendered.index("@health_embeddings {") :]
+    end = health_embed.index("\n\t}\n\n", health_embed.index("handle @"))
+    assert "reverse_proxy docpointer:8000" in health_embed[:end]
 
 
 @pytest.mark.parametrize(
@@ -768,13 +780,28 @@ def test_every_model_is_pinned_by_sha256_in_terraform() -> None:
         r"var\.enable_executor \? \{\n(.*?)\n\s*\} : \{\},", MAIN, re.S
     )
     assert exec_model
-    base_models = re.search(r"\} : \{\},\n\s*\{\n(.*?)\n\s*\},", MAIN, re.S)
-    assert base_models
+    tools_v1 = re.search(r"tools_head_v1_models = \{\n(.*?)\n  \}\n", MAIN, re.S)
+    assert tools_v1
+    cpm_models = re.search(
+        r"var\.enable_tools_head_v1 \? local\.tools_head_v1_models : \{\},"
+        r"\n\s*\{\n(.*?)\n\s*\},",
+        MAIN,
+        re.S,
+    )
+    assert cpm_models
+    v1_models = re.search(r"docpointer_v1_models = \{\n(.*?)\n  \}\n", MAIN, re.S)
+    assert v1_models
     v2_models = re.search(r"docpointer_v2_models = \{\n(.*?)\n  \}\n", MAIN, re.S)
     assert v2_models
     lines = [
         line.strip()
-        for block in (exec_model.group(1), base_models.group(1), v2_models.group(1))
+        for block in (
+            exec_model.group(1),
+            tools_v1.group(1),
+            cpm_models.group(1),
+            v1_models.group(1),
+            v2_models.group(1),
+        )
         for line in block.splitlines()
         if line.strip()
     ]
@@ -792,10 +819,10 @@ def test_every_model_is_pinned_by_sha256_in_terraform() -> None:
         assert "sha256 = " in line, line
         assert 'kind = "qwen35"' not in line, line  # the unpinned kind is gone
     for variable, count in (
-        ("executor_model_sha256", 10),
+        ("executor_model_sha256", 14),
         ("tools_head_sha256", 10),
         ("docpointer_query_sha256", 10),
-        ("docpointer_v2_sha256", 13),
+        ("docpointer_v2_sha256", 10),
         ("tools_head_v2_sha256", 10),
     ):
         block = re.search(
@@ -892,7 +919,7 @@ def test_terraform_pins_the_cpm_revision_files() -> None:
     assert block
     names = set(re.findall(r'"([\w.-]+)"\s+= "[0-9a-f]{64}"', block.group(1)))
     assert names == set(prepare.SPAN_ADAPTER_FILES)
-    assert 'default     = "recall-r48-m4-t6"' in VARS
+    assert 'default     = "v2-r16-warm"' in VARS
     assert "sha256 = var.cpm_sha256" in MAIN
 
 

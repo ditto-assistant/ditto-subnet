@@ -1,0 +1,60 @@
+name: Platform PostgreSQL backup monitor
+
+# Tells the owner when a backup, a restore drill or a backup key needs work. It
+# reads run results only and holds no backup credential.
+on:
+  schedule:
+    - cron: "5 */2 * * *"
+  # main moves on most days. This second trigger does not depend on cron, so a
+  # dropped GitHub schedule does not silence the monitor.
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: platform-pg-backup-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    if: github.repository == 'ditto-assistant/ditto-subnet' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: prod
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Report the state of backups, drills and keys
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Optional. Without it the public issue is still opened and assigned.
+          SLACK_OPS_WEBHOOK_URL: ${{ secrets.SLACK_OPS_WEBHOOK_URL }}
+        run: python3 -I infra/scripts/pg-restore/monitor.py
+
+      - name: Open the alert when the monitor itself fails
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          TITLE: Platform database backup check failed
+        run: |
+          set -euo pipefail
+          open="$(gh api --method GET "repos/$REPOSITORY/issues" \
+            -f state=open -f 'creator=github-actions[bot]' -F per_page=100 \
+            --jq '[.[] | select(.title == env.TITLE)] | length')"
+          if [ "$open" -eq 0 ]; then
+            gh api --method POST "repos/$REPOSITORY/issues" \
+              -f title="$TITLE" -f 'assignees[]=Peyton-Spencer' \
+              -f body="The backup monitor could not run. Details are not public.
+
+          <!-- platform-pg-backup-alert notified=$(date -u +%Y-%m-%dT%H:%M:%SZ) -->" \
+              --silent
+          fi

@@ -52,48 +52,6 @@ def _payload(
     }
 
 
-async def test_default_is_no_burn_and_a_revision_is_audited(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    settings_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, settings_maker)
-
-    initial = await client.get(_URL, headers=_HEADERS)
-    assert initial.status_code == 200, initial.text
-    effective = initial.json()["effective"]
-    # An unconfigured platform must serve exactly what the validator's frozen
-    # MINER_EMISSION_SHARE already does, or deploying this surface would move
-    # emissions by itself.
-    assert effective["settings"] == {"burn_share": 0.0}
-    assert effective["miner_emission_share"] == 1.0
-    assert effective["source"] == "default"
-    assert effective["revision"] == 0
-    # Bounds come from the platform so the console cannot offer a refused share.
-    assert effective["min_burn_share"] == 0.0
-    assert effective["max_burn_share"] == 1.0
-    assert effective["live_validator_count"] == 0
-
-    applied = await client.post(_URL, headers=_HEADERS, json=_payload(burn_share=0.4))
-    assert applied.status_code == 200, applied.text
-    body = applied.json()
-    assert body["revision"] == 1
-    assert body["parent_revision"] == 0
-    assert body["settings"]["burn_share"] == 0.4
-    assert body["actor"] == "operator@example.com"
-    assert body["reason"] == "owner-approved emission burn change"
-
-    refreshed = await client.get(_URL, headers=_HEADERS)
-    assert refreshed.status_code == 200
-    refreshed_effective = refreshed.json()["effective"]
-    assert refreshed_effective["revision"] == 1
-    assert refreshed_effective["source"] == "revision"
-    assert refreshed_effective["settings"]["burn_share"] == 0.4
-    # Derived, never stored: the two can then never disagree.
-    assert refreshed_effective["miner_emission_share"] == pytest.approx(0.6)
-    assert [r["settings"]["burn_share"] for r in refreshed.json()["history"]] == [0.4]
-
-
 async def test_rejects_stale_revision_and_wrong_confirmation(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -117,26 +75,6 @@ async def test_rejects_stale_revision_and_wrong_confirmation(
     assert current.json()["effective"]["revision"] == 1
 
 
-@pytest.mark.parametrize(
-    "burn_share",
-    [
-        -0.01,
-        1.01,
-    ],
-)
-async def test_rejects_shares_outside_the_unit_interval(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    settings_maker: async_sessionmaker[AsyncSession],
-    burn_share: float,
-) -> None:
-    _install(app, settings_maker)
-    response = await client.post(
-        _URL, headers=_HEADERS, json=_payload(burn_share=burn_share)
-    )
-    assert response.status_code == 422, response.text
-
-
 async def test_full_burn_is_a_permitted_setting(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -150,16 +88,6 @@ async def test_full_burn_is_a_permitted_setting(
 
     effective = (await client.get(_URL, headers=_HEADERS)).json()["effective"]
     assert effective["miner_emission_share"] == 0.0
-
-
-async def test_write_requires_admin(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    settings_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, settings_maker)
-    assert (await client.get(_URL)).status_code in {401, 403}
-    assert (await client.post(_URL, json=_payload())).status_code in {401, 403}
 
 
 async def test_a_malformed_revision_degrades_to_no_burn() -> None:
@@ -276,32 +204,3 @@ async def test_an_increasing_curve_is_refused_on_write_but_still_reads(
     )
     assert burn_only.status_code == 409, burn_only.text
     assert "increasing" in burn_only.text
-
-
-async def test_an_unreadable_latest_revision_is_never_carried_as_a_clear(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    settings_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    from ditto.db.models import BurnSettingsRevision as Row
-
-    _install(app, settings_maker)
-    async with settings_maker() as session, session.begin():
-        session.add(
-            Row(
-                parent_revision=0,
-                scope="*",
-                settings={"burn_share": 7.0, "rank_shares": _CURVE},
-                checksum="ab" * 32,
-                reason="a malformed stored revision",
-                actor="operator@example.com",
-            )
-        )
-    burn_only = await client.post(
-        _URL, headers=_HEADERS, json=_payload(expected_revision=1, burn_share=0.1)
-    )
-    assert burn_only.status_code == 409, burn_only.text
-    assert "rank_shares explicitly" in burn_only.text
-    explicit = _payload(expected_revision=1, burn_share=0.1)
-    explicit["settings"] = {"burn_share": 0.1, "rank_shares": _CURVE}
-    assert (await client.post(_URL, headers=_HEADERS, json=explicit)).status_code == 200

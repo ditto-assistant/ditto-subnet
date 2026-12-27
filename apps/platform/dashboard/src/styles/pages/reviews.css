@@ -269,3 +269,48 @@
     gap: 4px;
   }
 }
+
+.ditto-link-section {
+  min-width: 0;
+  margin-top: 16px;
+  overflow-wrap: anywhere;
+}
+
+.ditto-link-section + .ditto-link-section {
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+}
+
+.ditto-link-section h4 {
+  margin: 0 0 8px;
+}
+
+.ditto-link-identity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+}
+
+.ditto-link-badge {
+  display: inline-block;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.ditto-link-badge.spending {
+  border-color: var(--good);
+  color: var(--good);
+}
+
+.ditto-link-wallet select {
+  width: min(100%, 36rem);
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-elev);
+  color: var(--text);
+}

@@ -45,7 +45,9 @@ locals {
   platform_secret_ids = concat(
     [
       "ADMIN_API_PASSWORD",
+      "CATHEDRAL_API_KEY",
       google_secret_manager_secret.backroom_platform_operator_proof.secret_id,
+      google_secret_manager_secret.cathedral_eval_worker_token.secret_id,
       google_secret_manager_secret.db_password.secret_id,
       google_secret_manager_secret.hmac_secret.secret_id,
       google_secret_manager_secret.moderation_audit_signing_key.secret_id,
@@ -114,7 +116,16 @@ module "pg_vm" {
   # Use the policy's known name so the optional attachment count is plan-time
   # known on the first apply (the newly-created policy's id is still unknown).
   boot_disk_snapshot_policy = google_compute_resource_policy.platform_postgres_daily.name
-  labels                    = { env = local.env_label, role = "platform-postgres", managed = "terraform" }
+  labels = {
+    env                = local.env_label
+    role               = "platform-postgres"
+    managed            = "terraform"
+    environment        = "prod"
+    owner              = "peyton"
+    project            = "ditto-subnet"
+    dataclassification = "confidential"
+    application        = "sn118-platform-postgres"
+  }
 }
 
 resource "google_compute_resource_policy" "platform_postgres_daily" {
@@ -145,7 +156,7 @@ resource "google_compute_resource_policy" "platform_postgres_daily" {
 # --- App VMs: one per deploy env (public IP for HTTP ingress + direct egress). ---
 module "app" {
   source   = "../../modules/compute/gcp"
-  for_each = local.app_envs
+  for_each = { for env, app in local.app_envs : env => app if env != "dev" || var.dev_vms_enabled }
 
   project               = var.project
   name                  = each.value.hostname
@@ -157,8 +168,17 @@ module "app" {
   assign_public_ip      = true
   boot_disk_gb          = var.app_boot_disk_gb
   service_account_email = var.platform_dedicated_identity_attached ? local.platform_api_sa_email : local.run_sa_email
-  labels                = { env = each.key, role = "platform-app", managed = "terraform" }
-  desired_status        = each.value.running ? "RUNNING" : "TERMINATED"
+  labels = {
+    env                = each.key
+    role               = "platform-app"
+    managed            = "terraform"
+    environment        = each.key
+    owner              = "peyton"
+    project            = "ditto-subnet"
+    dataclassification = "internal"
+    application        = "sn118-platform-api"
+  }
+  desired_status = each.value.running ? "RUNNING" : "TERMINATED"
 }
 
 # --- Agent-tarball object storage: one GCS bucket per env (S3 interop). ---
@@ -604,6 +624,21 @@ resource "google_secret_manager_secret" "danilabs_trial_key" {
   }
 }
 
+# Empty container: bearer token shared between the Cathedral eval worker and
+# Platform API (DITTO_CATHEDRAL_EVAL_WORKER_TOKEN, >= 32 chars). Populated out
+# of band after protected Terraform apply; Platform and the worker remain dark
+# until both the secret version and Ansible host vars are configured.
+resource "google_secret_manager_secret" "cathedral_eval_worker_token" {
+  project   = var.project
+  secret_id = "cathedral-eval-worker-token-prod"
+  replication {
+    auto {}
+  }
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
 # Let the runtime SA read every platform secret above.
 resource "google_secret_manager_secret_iam_member" "platform_access" {
   for_each  = toset(local.platform_secret_ids)
@@ -630,7 +665,7 @@ resource "google_secret_manager_secret_iam_member" "platform_api_access" {
 # deferred to apply.
 # A stopped VM releases its ephemeral IP, so a stopped env has no record.
 resource "cloudflare_record" "api" {
-  for_each = var.manage_dns ? { for env, app in local.app_envs : env => app if app.running } : {}
+  for_each = var.manage_dns ? { for env, app in local.app_envs : env => app if app.running && (env != "dev" || var.dev_vms_enabled) } : {}
 
   zone_id = var.cloudflare_zone_id
   name    = each.value.domain

@@ -606,6 +606,15 @@ body:not(.entity-page) .modal-actions .back-dashboard {
 .vdetail .identity-note.warn {
   color: var(--warn, #b58900);
 }
+.vdetail .validator-run-health-group {
+  margin: 12px 0;
+}
+.vdetail .validator-run-health-flags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+}
 #d-stats {
   margin-top: 22px;
 }

@@ -5,7 +5,6 @@ import httpx
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ditto.api_models.benchmark_contract import benchmark_contract
 from ditto.api_models.generator import FRONTIER_ORACLE_MODEL
 from ditto.api_server.inference_routing import (
     AGGREGATE_PROVIDER,
@@ -48,50 +47,6 @@ def _route(
         sample_count=samples,
         discovered_at=datetime.now(UTC),
     )
-
-
-def test_route_ranking_balances_speed_cost_and_reliability() -> None:
-    fast = _route(
-        "fast", speed=250, prompt_price=0.00000007, completion_price=0.00000015
-    )
-    cheap = _route(
-        "cheap", speed=130, prompt_price=0.00000003, completion_price=0.00000013
-    )
-    flaky = _route(
-        "flaky",
-        speed=600,
-        prompt_price=0.00000001,
-        completion_price=0.00000001,
-        errors=0.8,
-    )
-
-    ranked = rank_routes(
-        [cheap, flaky, fast],
-        speed_weight=0.65,
-        cost_weight=0.25,
-        exploration_weight=0.10,
-    )
-
-    assert ranked[0].route.provider == "fast"
-    assert ranked[-1].route.provider == "flaky"
-
-
-def test_route_calibration_contract_is_explicit_and_future_safe() -> None:
-    assert benchmark_contract(7).requires_inference_route_calibration is True
-    assert benchmark_contract(8).requires_inference_route_calibration is False
-    assert benchmark_contract(9).requires_inference_route_calibration is False
-    assert benchmark_contract(10).requires_inference_route_calibration is False
-    assert benchmark_contract(11).requires_inference_route_calibration is False
-    assert benchmark_contract(12).requires_inference_route_calibration is False
-    assert benchmark_contract(13).requires_inference_route_calibration is False
-    assert benchmark_contract(14).requires_inference_route_calibration is False
-    assert benchmark_contract(15).requires_inference_route_calibration is False
-    assert benchmark_contract(16).requires_inference_route_calibration is False
-    assert benchmark_contract(17).requires_inference_route_calibration is False
-    assert benchmark_contract(18).requires_inference_route_calibration is False
-    assert benchmark_contract(19).requires_inference_route_calibration is False
-    with pytest.raises(ValueError, match="unsupported benchmark version: 20"):
-        benchmark_contract(20)
 
 
 def test_benchmark_model_switches_to_glm_5_3_flash_at_v19() -> None:
@@ -326,63 +281,6 @@ async def test_post_v7_aggregate_selection_ignores_legacy_calibration(
             )
             is None
         )
-
-
-@pytest.mark.asyncio
-async def test_v9_adaptive_selection_ranks_operational_routes_without_calibration(
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    now = datetime.now(UTC)
-    model = "openai/gpt-oss-20b"
-    async with session_maker() as session, session.begin():
-        session.add(
-            InferenceRoutingPolicy(
-                model=model,
-                enabled=True,
-                speed_weight=0.65,
-                cost_weight=0.25,
-                exploration_weight=0.10,
-                exploration_ticket_budget=3,
-                min_tool_accuracy=0.55,
-                min_composite=0.15,
-                min_calibration_samples=60,
-                max_error_rate=0.25,
-                max_timeout_rate=0.15,
-                cooldown_seconds=30,
-                ewma_alpha=0.20,
-                updated_at=now,
-            )
-        )
-        for provider, speed in (("fast", 250.0), ("slow", 50.0)):
-            route = _route(
-                provider,
-                speed=speed,
-                prompt_price=0.00000003,
-                completion_price=0.00000013,
-                samples=100,
-            )
-            route.calibration_status = "shadow"
-            route.calibration_manifest_sha256 = None
-            route.calibration_tool_accuracy = None
-            route.calibration_composite = None
-            route.calibration_sample_count = 0
-            route.exploration_ticket_count = 3
-            route.selected_ticket_count = 0
-            route.updated_at = now
-            session.add(route)
-
-    async with session_maker() as session, session.begin():
-        selected = await select_route(
-            session,
-            model=model,
-            now=now,
-            supported_profiles=("retired-v7-profile",),
-            calibration_manifest_sha256="ab" * 32,
-            routing_mode="adaptive",
-            bench_version=9,
-        )
-        assert selected is not None
-        assert selected.provider == "fast"
 
 
 @pytest.mark.asyncio

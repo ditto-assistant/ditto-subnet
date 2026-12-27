@@ -4,4 +4,5 @@ ENV PROBE_FIXTURE_VIOLATIONS=${PROBE_FIXTURE_VIOLATIONS}
 WORKDIR /app
 COPY server.py /app/server.py
 EXPOSE 8080
+USER 65532:65532
 CMD ["python", "/app/server.py"]

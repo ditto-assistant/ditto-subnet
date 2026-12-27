@@ -50,6 +50,53 @@ be exposed to a miner container. Backroom must route work from the signed
 capability response rather than merely because the installed scorer binary
 contains a dataset contract.
 
+## Compatibility-gated host-rootless migration (`rootless_host`)
+
+To eliminate `privileged: true` without breaking existing managed validators
+before host provisioning, `docker-compose.rootless-host.yml` provides a
+compatibility-gated host-rootless executor boundary (`#229`).
+
+### Host provisioning and preflight
+
+1. Choose a non-loopback host gateway IPv4 reachable from rootless containers
+   (for example the host's private NIC IP, never `127.0.0.1` or `0.0.0.0`).
+2. Restrict host inbound traffic so TCP `8000` (scorer control API), `11436`
+   (local ticket broker), and `11437` (OpenRouter TLS shim) are unreachable from
+   external/public interfaces.
+3. Provision the dedicated empty identity `ditto-validator-sandbox`, egress
+   guard, and rootless daemon (with classic image store
+   `--feature containerd-snapshotter=false` and label
+   `io.heyditto.dittobench.isolated=true`):
+
+   ```bash
+   sudo DITTOBENCH_ROOTLESS_BROKER_GATEWAY_IP=<gateway-ipv4> \
+     ./scripts/install-validator-rootless-docker.sh
+   sudo ./scripts/preflight-validator-rootless-host.sh
+   ```
+
+4. Record the printed `DITTO_VALIDATOR_SANDBOX_CLIENT_GID`,
+   `DITTOBENCH_ROOTLESS_BROKER_GATEWAY_IP`, and a unique per-host
+   `DITTOBENCH_BROKER_CONTROL_TOKEN` (>= 32 random chars) in `.env`.
+5. Activate the unprivileged overlay (zero `privileged: true` services):
+
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.rootless-host.yml up -d
+   ```
+
+6. Verify that `ditto-subnet` heartbeats advertise
+   `executor_isolation="rootless_host"`, that `dittobench-api` passes
+   `/health` and `Available()`, and that inert egress/credential/nested-daemon
+   canaries fail closed before promoting beyond canary validators.
+
+### Rollback from `rootless_host`
+
+Drain the validator cooperatively, then return to the default compatibility
+stack without modifying host wallet state:
+
+```bash
+./scripts/validator-compose.sh up -d
+```
+
 Heartbeat protocol 18 reports screened-image mode, executor isolation, and the
 four component identities. This is signed routing and observability data. It is
 not remote attestation: a compromised host can still lie using its validator

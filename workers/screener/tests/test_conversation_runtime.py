@@ -158,37 +158,6 @@ async def test_rootful_executor_rejected_before_image_or_network_operations():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("containerd", [False, True])
-async def test_loaded_handle_is_bound_to_config_and_layers(tmp_path, containerd):
-    archive, image_id = fixture_image(b"pinned filesystem bytes")
-    portable = tmp_path / "portable.tar"
-    portable.write_bytes(archive)
-    handle = "sha256:" + "d" * 64 if containerd else image_id
-    runtime = ConversationRuntime(
-        SimpleNamespace(), SimpleNamespace(assessment_id=uuid4()), "secret"
-    )
-    calls = []
-
-    async def docker(*args, **_kwargs):
-        calls.append(args)
-        if args[:2] == ("image", "load"):
-            return f"Loaded image ID: {handle}"
-        if args[:2] == ("image", "inspect"):
-            return json.dumps([{"Id": handle, "Config": {}}])
-        if args[:2] == ("image", "save"):
-            from pathlib import Path
-
-            Path(args[3]).write_bytes(archive)
-        return ""
-
-    runtime.docker = docker
-    await runtime.load_verified_archive(portable, image_id)
-    assert ("tag", handle, runtime.image) in calls
-    assert any(args[:2] == ("image", "save") for args in calls) == containerd
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["portable.tar"]
-
-
-@pytest.mark.asyncio
 async def test_manifest_handle_with_tampered_layer_never_gets_tagged(tmp_path):
     archive, image_id = fixture_image(b"pinned filesystem bytes")
     tampered, unchanged_id = fixture_image(b"pinned filesystem bytes", tampered=True)

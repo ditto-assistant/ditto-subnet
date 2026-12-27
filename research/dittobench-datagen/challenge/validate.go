@@ -102,6 +102,7 @@ func Validate(p Pack) Report {
 	seenIDs := map[string]bool{}
 	seenFP := map[string]string{}
 	seenQuestion := map[string]string{}
+	memCache := map[visibleMemKey]string{}
 	for _, c := range p.Cases {
 		id := c.ID
 		if !idPattern.MatchString(id) {
@@ -127,7 +128,7 @@ func Validate(p Pack) Report {
 			seenQuestion[qKey] = id
 		}
 		r.Cases = append(r.Cases, CaseRef{CaseID: id, Fingerprint: fp})
-		validateCase(v, c, gradingVersion, len(p.MemoryWaves), pairs, users)
+		validateCase(v, c, gradingVersion, len(p.MemoryWaves), pairs, users, memCache)
 	}
 
 	r.Issues = v.issues
@@ -223,7 +224,12 @@ func validateWaves(v *validator, waves []protocol.SeedRequest) (map[string]seede
 	return pairs, users
 }
 
-func validateCase(v *validator, c Case, gradingVersion, nWaves int, pairs map[string]seededPair, users map[string]bool) {
+type visibleMemKey struct {
+	userID string
+	wave   int
+}
+
+func validateCase(v *validator, c Case, gradingVersion, nWaves int, pairs map[string]seededPair, users map[string]bool, memCache map[visibleMemKey]string) {
 	id := c.ID
 	mc := c.GradingCaseAt(gradingVersion)
 
@@ -342,7 +348,7 @@ func validateCase(v *validator, c Case, gradingVersion, nWaves int, pairs map[st
 		}
 	}
 
-	checkGraderConsistency(v, c, mc, kind, pairs)
+	checkGraderConsistency(v, c, mc, kind, pairs, memCache)
 }
 
 // checkRenderedAnswerText is the v14 answer-text rule. The v14 grader reads a
@@ -378,7 +384,7 @@ func checkRenderedAnswerText(v *validator, c Case, groups [][]string) {
 // checkGraderConsistency probes the production grader with canned responses.
 // The gold answer must score full credit; every response a harness could give
 // without retrieving the evidence must fall below the correctness line.
-func checkGraderConsistency(v *validator, c Case, mc protocol.MemoryCase, kind string, pairs map[string]seededPair) {
+func checkGraderConsistency(v *validator, c Case, mc protocol.MemoryCase, kind string, pairs map[string]seededPair, memCache map[visibleMemKey]string) {
 	id := c.ID
 	gold := goldResponse(mc, kind)
 	if s := grade.Memory(mc, protocol.RunResponse{Answer: gold, FinalText: gold}).Score; s < 1 {
@@ -412,7 +418,13 @@ func checkGraderConsistency(v *validator, c Case, mc protocol.MemoryCase, kind s
 	// A harness that recites every memory it holds for this user must not pass:
 	// the case needs interference (a distractor or dump-guard value that is
 	// itself in memory) so credit requires choosing the right fact.
-	reject("memory_dump", "a dump of the user's entire visible memory", protocol.RunResponse{FinalText: visibleMemory(c, pairs)})
+	key := visibleMemKey{userID: c.UserID, wave: c.RunAfterWave}
+	memDump, ok := memCache[key]
+	if !ok {
+		memDump = visibleMemory(c, pairs)
+		memCache[key] = memDump
+	}
+	reject("memory_dump", "a dump of the user's entire visible memory", protocol.RunResponse{FinalText: memDump})
 }
 
 // goldResponse renders the answer an honest harness would serve. Money gold is

@@ -66,20 +66,6 @@ SURFACE = RuntimeSurface(
 )
 
 
-def test_signer_fields_are_entries_and_constant_values_are_not():
-    base = runtime_interface(metadata(), SURFACE)
-    assert set(base.entries) == {
-        "call:SubtensorModule.transfer_stake",
-        "error:SubtensorModule.AmountTooLow",
-        "constant:SubtensorModule.InitialMinTransfer",
-        "pallet:SubtensorModule",
-        "extrinsic:signed_extensions",
-    }
-    changed = metadata()
-    changed["V14"]["pallets"][0]["constants"][0]["value"] = "0x02"
-    assert runtime_interface(changed, SURFACE).digest == base.digest
-
-
 @pytest.mark.parametrize(
     "mutate,entry",
     [

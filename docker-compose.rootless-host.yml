@@ -1,0 +1,69 @@
+# Compatibility-gated host-rootless executor overlay for SN118 validators (#229).
+#
+# Replaces the privileged rootful DinD service (`sandbox-docker`) with a
+# dedicated host-level rootless Docker daemon owned by the empty identity
+# `ditto-validator-sandbox` and confined by `ditto-validator-sandbox-egress-guard`.
+#
+# Prerequisites on the validator host (run as root before activating):
+#   1. sudo ./scripts/install-validator-rootless-docker.sh
+#   2. sudo ./scripts/preflight-validator-rootless-host.sh
+#   3. Set DITTOBENCH_ROOTLESS_BROKER_GATEWAY_IP, DITTO_VALIDATOR_SANDBOX_CLIENT_GID,
+#      and a unique per-host DITTOBENCH_BROKER_CONTROL_TOKEN in .env.
+#   4. Ensure host firewall blocks external ingress to TCP 8000, 11436, and 11437.
+#
+# Activation:
+#   docker compose -f docker-compose.yml -f docker-compose.rootless-host.yml up -d
+#
+# Rollback to the default compatibility stack:
+#   ./scripts/validator-compose.sh up -d
+
+services:
+  # Move the privileged DinD service behind an opt-in legacy profile so the
+  # active stack runs zero `privileged: true` containers.
+  sandbox-docker:
+    profiles:
+      - privileged-dind
+
+  dittobench-api:
+    # Share the host network namespace (unprivileged, cap_drop: ALL, read-only,
+    # non-root 65532:65532) so loopback-published miner harness ports from the
+    # host-rootless daemon are reachable at 127.0.0.1:<port> without DinD.
+    network_mode: host
+    depends_on: !reset {}
+    group_add:
+      - "${DITTO_VALIDATOR_SANDBOX_CLIENT_GID:?set DITTO_VALIDATOR_SANDBOX_CLIENT_GID to the host ditto-validator-sandbox-client GID}"
+    environment:
+      DOCKER_HOST: unix:///run/ditto-validator-sandbox/docker.sock
+      DITTOBENCH_REQUIRE_ROOTLESS_DOCKER: "true"
+      DITTOBENCH_REQUIRE_ISOLATED_DOCKER_DAEMON: "true"
+      DITTOBENCH_SANDBOX_HOST_GATEWAY_IP: ${DITTOBENCH_ROOTLESS_BROKER_GATEWAY_IP:?set DITTOBENCH_ROOTLESS_BROKER_GATEWAY_IP to the non-loopback host gateway IPv4}
+      DITTOBENCH_CONTROL_AUTH_MODE: enforce
+      DITTOBENCH_BROKER_CONTROL_TOKEN: ${DITTOBENCH_BROKER_CONTROL_TOKEN:?set a per-host DITTOBENCH_BROKER_CONTROL_TOKEN for rootless-host mode}
+      DITTOBENCH_OPENROUTER_SHIM_CA_BUNDLE_PATH: ${DITTOBENCH_ROOTLESS_SHIM_CA_BUNDLE_PATH:-/var/lib/ditto-validator-sandbox/openrouter-shim-ca/ca-bundle.pem}
+      DITTOBENCH_PRIVATE_ARTIFACT_DIR: /var/lib/dittobench-private-artifacts
+    volumes: !override
+      - type: bind
+        source: /run/ditto-validator-sandbox/docker.sock
+        target: /run/ditto-validator-sandbox/docker.sock
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${DITTOBENCH_ROOTLESS_SHIM_CA_DIR:-/var/lib/ditto-validator-sandbox/openrouter-shim-ca}
+        target: /var/lib/ditto-validator-sandbox/openrouter-shim-ca
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${DITTOBENCH_ROOTLESS_PRIVATE_ARTIFACT_DIR:-/var/lib/ditto-validator-sandbox/private-artifacts}
+        target: /var/lib/dittobench-private-artifacts
+        bind:
+          create_host_path: false
+
+  ditto-subnet:
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    environment:
+      VALIDATOR_DITTOBENCH_API_URL: http://host.docker.internal:8000
+      VALIDATOR_SANDBOX_DOCKER_PROBE_URL: http://host.docker.internal:8000/health
+      VALIDATOR_DITTOBENCH_CONTROL_TOKEN: ${DITTOBENCH_BROKER_CONTROL_TOKEN:?set a per-host DITTOBENCH_BROKER_CONTROL_TOKEN for rootless-host mode}
+      VALIDATOR_EXECUTOR_ISOLATION: rootless_host
+      VALIDATOR_STACK_COMPONENT_SANDBOX_DOCKER: rootless-host

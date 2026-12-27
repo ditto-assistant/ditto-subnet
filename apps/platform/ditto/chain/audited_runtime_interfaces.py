@@ -446,6 +446,80 @@ TREASURY_RECEIPT_INTERFACES: dict[str, tuple[str, RuntimeInterface]] = {
             },
         ),
     ),
+    # v600: runtime 0x334855c0480954ea8f29ec080bf073fc6df55448b8a37c581de2983472f18a27
+    # at Finney block 9752877.
+    "e8a392ce5baae88abab37b92d3da935f4be40156396720e0bbffe4ba6842781a": (
+        "v600",
+        RuntimeInterface(
+            digest="e8a392ce5baae88abab37b92d3da935f4be40156396720e0bbffe4ba6842781a",
+            has_epoch_consensus=True,
+            entries={
+                "call:Balances.transfer_keep_alive": (
+                    "0a875148574539d3fd9562fd1e5f09e6042b7328a4b863c86b4d9176f5b8ea93"
+                ),
+                "call:Proxy.proxy": (
+                    "79a0bea2bce5023940003560fa5f5cc383325826d719712f7fccbc36aa5e7c12"
+                ),
+                "call:SubtensorModule.transfer_stake": (
+                    "542151d4661a5b33adb69c7da721185bbcb6b85fb9bd92bd67f619bc91c4e469"
+                ),
+                "event:Balances.Transfer": (
+                    "e0cc39dea0605bc500cdb5e5bc1cdd57c031890ed0aaabfa220d4a490a935fed"
+                ),
+                "event:Proxy.ProxyExecuted": (
+                    "eaf709e6b8eebc1bdc339652b42f5340901cccdc079a9a433bb517ff452c008c"
+                ),
+                "event:SubtensorModule.AutoStakeAdded": (
+                    "9e20df097d0513fbda36a107f7773ee1896e7f44d598fd47a4f627b21f7a5def"
+                ),
+                "event:SubtensorModule.IncentiveAlphaEmittedToMiners": (
+                    "473cf636e046e3a796b359ec8f6f61c3657b579a5b3fd648a49673c1d6b6ce90"
+                ),
+                "event:SubtensorModule.StakeAdded": (
+                    "4e2a07f77677f36d62f74bf47058e1d4a8e8baf2a7729b7eabc502f9a5cf9431"
+                ),
+                "event:SubtensorModule.StakeRemoved": (
+                    "bc56113c9b79676d959192540943317fd15ff2e2afddcdb2336632a24bc526f4"
+                ),
+                "event:System.ExtrinsicFailed": (
+                    "6277caee7eac68db6c2271d0ef6dc8e266e0cf2d1bd31c1f27f9dd07ce07ad6e"
+                ),
+                "event:System.ExtrinsicSuccess": (
+                    "723837d6bb4e343ea7035cafaef1a3a2e3eaeca1a032881507bcb801ad9b04cc"
+                ),
+                "storage:SubtensorModule.AutoStakeDestination": (
+                    "ab744f8296897159066c582b0d2aaa8f4b77444af1cdc043b12c175819784d86"
+                ),
+                "storage:SubtensorModule.Keys": (
+                    "d94df250ac2b3791220aae792cb994c4ec4f2f836939f8517c7875dc4e87fa82"
+                ),
+                "storage:SubtensorModule.LastEpochBlock": (
+                    "a8dc1869cfd0cc74c2168d747e7d74aeaae0f8b9fe0743c15c3d466fe9d75526"
+                ),
+                "storage:SubtensorModule.Owner": (
+                    "15bec8eb1ddc14a911cdc5e3b7447a8b102f6ef1a6a13976a96e10764b22ea03"
+                ),
+                "storage:SubtensorModule.SubnetEpochConsensus": (
+                    "d2693a1e490d0349a41327db34137c7e9b4d4b34ea91ee1048efe85c368a3343"
+                ),
+                "storage:SubtensorModule.SubnetEpochIndex": (
+                    "a8dc1869cfd0cc74c2168d747e7d74aeaae0f8b9fe0743c15c3d466fe9d75526"
+                ),
+                "storage:SubtensorModule.SubnetOwner": (
+                    "6649622c6caec6dd208fde3933fd2ad844a5ee62236c4ba4c6a3c3ac67196080"
+                ),
+                "storage:SubtensorModule.Uids": (
+                    "3d78fbb42fef4877e5824bd4d55eeed40833157c44941bbf3593b5ff882eba48"
+                ),
+                "storage:SubtensorModule.ValidatorPermit": (
+                    "b2f990cb7406d7e31486ce8ee723321022e0dd706a605ee9d1aa7de9ab1a7a5d"
+                ),
+                "storage:Timestamp.Now": (
+                    "e0165175e4ed1a4b634207ddff9aaf721124e73d209a6c309a10372dfb5e42b9"
+                ),
+            },
+        ),
+    ),
 }
 
 # Per-call digests of the runtime the treasury signer policy binds.

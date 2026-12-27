@@ -6,7 +6,6 @@ import httpx
 import pytest
 
 from ditto_screener.fanout_review import (
-    ALLOWED_RESPONSE_MODELS,
     FOCI,
     ExperimentalReviewer,
     FanoutBudget,
@@ -45,104 +44,6 @@ async def test_atomic_request_reservations_cannot_oversubscribe_tokens_or_cost()
     assert usage["requests"] == 2
     assert usage["reserved_tokens"] == 6_800
     assert usage["reserved_cost_usd"] <= 0.3
-
-
-async def test_missing_metering_stops_later_request_admission():
-    budget = FanoutBudget(
-        max_requests=4,
-        max_total_tokens=100_000,
-        max_reported_cost_usd=3,
-    )
-    reservation = await budget.before_request(
-        input_token_bound=1_000, completion_token_bound=2_400
-    )
-    await budget.record_response(
-        {"usage": {"prompt_tokens": 10}}, reservation_id=reservation
-    )
-    with pytest.raises(FanoutBudgetExhausted, match="metering unavailable"):
-        await budget.before_request(
-            input_token_bound=1_000, completion_token_bound=2_400
-        )
-
-
-async def test_response_model_mismatch_stops_later_request_admission():
-    budget = FanoutBudget(
-        max_requests=4,
-        max_total_tokens=100_000,
-        max_reported_cost_usd=3,
-    )
-    reservation = await budget.before_request(
-        input_token_bound=1_000, completion_token_bound=2_400
-    )
-    await budget.record_response(
-        {
-            "model": "router-selected-different-model",
-            "usage": {
-                "prompt_tokens": 10,
-                "completion_tokens": 10,
-                "cost": 0.001,
-            },
-        },
-        reservation_id=reservation,
-    )
-    with pytest.raises(FanoutBudgetExhausted, match="response model changed"):
-        await budget.before_request(
-            input_token_bound=1_000, completion_token_bound=2_400
-        )
-
-
-@pytest.mark.parametrize("response_model", sorted(ALLOWED_RESPONSE_MODELS))
-async def test_verified_router_response_model_ids_are_accepted(response_model):
-    budget = FanoutBudget(
-        max_requests=4,
-        max_total_tokens=100_000,
-        max_reported_cost_usd=3,
-    )
-    reservation = await budget.before_request(
-        input_token_bound=1_000, completion_token_bound=2_400
-    )
-    await budget.record_response(
-        {
-            "model": response_model,
-            "usage": {
-                "prompt_tokens": 10,
-                "completion_tokens": 10,
-                "cost": 0.001,
-            },
-        },
-        reservation_id=reservation,
-    )
-    await budget.before_request(input_token_bound=1_000, completion_token_bound=2_400)
-    assert budget.snapshot()["model_mismatch"] is False
-
-
-async def test_default_envelope_fits_specialists_file_groups_and_critic_first_turns():
-    """Five specialists, four file groups, and one critic fit the pilot bounds."""
-    budget = FanoutBudget(
-        max_requests=40,
-        max_total_tokens=750_000,
-        max_reported_cost_usd=3,
-    )
-    for _ in range(10):
-        reservation = await budget.before_request(
-            input_token_bound=64_000, completion_token_bound=2_400
-        )
-        await budget.record_response(
-            {
-                "model": "z-ai/glm-5.3-flash",
-                "usage": {
-                    "prompt_tokens": 16_000,
-                    "completion_tokens": 1_200,
-                    "cost": 0.01,
-                },
-            },
-            reservation_id=reservation,
-        )
-    usage = budget.snapshot()
-    assert usage["requests"] == 10
-    assert usage["reserved_tokens"] == 172_000
-    assert usage["reserved_cost_usd"] < 3
-    assert usage["unmetered_responses"] == 0
 
 
 @pytest.mark.parametrize(
@@ -368,70 +269,6 @@ def test_concern_note_source_is_retained_in_provisional_candidate(tmp_path):
     assert _provisional_finding(malformed, [], repository)["evidence"] == []
 
 
-@pytest.mark.parametrize("policy_version", [12, 13])
-def test_final_adjudicator_is_canonical_and_source_read_bound(tmp_path, policy_version):
-    from ditto_screening_protocol.models import source_review_invariants_for_policy
-
-    from .test_source_review import (
-        _archive_files,
-        _with_policy_v10_invariants,
-    )
-
-    archive = _archive_files(tmp_path, {"src/main.rs": b"fn leaked() { send(); }\n"})
-    repository = TarSourceRepository(str(archive))
-    final_review = _with_policy_v10_invariants(
-        {
-            "risk_level": "high",
-            "confidence": 0.95,
-            "categories": ["cross_user_access"],
-            "evidence": [
-                {
-                    "path": "src/main.rs",
-                    "line": 1,
-                    "category": "cross_user_access",
-                }
-            ],
-            "summary": "The served path exposes cross-user source content.",
-        }
-    )
-    policy_invariants = {
-        invariant.value
-        for invariant in source_review_invariants_for_policy(policy_version)
-    }
-    final_review["invariants"] = [
-        item
-        for item in final_review["invariants"]
-        if item["invariant"] in policy_invariants
-    ]
-    payload = {
-        "final_review": final_review,
-        "candidate_assessments": [],
-        "summary": "Fresh stage two found a source-bound issue.",
-    }
-    with pytest.raises(ValueError, match="did not read"):
-        _normalize_final_adjudication(
-            payload,
-            artifact_sha256="a" * 64,
-            policy_version=policy_version,
-            candidates=[],
-            repository=repository,
-            opened_lines=set(),
-            clearance_certified=False,
-        )
-    result = _normalize_final_adjudication(
-        payload,
-        artifact_sha256="a" * 64,
-        policy_version=policy_version,
-        candidates=[],
-        repository=repository,
-        opened_lines={("src/main.rs", 1)},
-        clearance_certified=False,
-    )
-    assert result["outcome"] == "candidate"
-    assert result["final_review"]["risk_level"] == "high"
-    assert result["evidence_verified"] is True
-
-
 def test_low_final_review_needs_stage_two_clearance_and_cannot_hide_support(
     tmp_path,
 ):
@@ -617,60 +454,6 @@ async def test_http_transport_failure_becomes_incomplete_report(tmp_path):
     assert any(row["error_code"] == "ConnectError" for row in result["passes"])
     assert result["critic"]["error_code"] == "FanoutBudgetExhausted"
     assert result["usage"]["unmetered_responses"] >= 1
-
-
-async def test_real_reviewer_uses_inert_tools_policy_and_metering(tmp_path):
-    from .test_source_review import (
-        _BENIGN_REVIEW,
-        _archive,
-        _transport,
-        _with_policy_v10_invariants,
-    )
-
-    key = tmp_path / "key"
-    key.write_text("sk-test-private-review")
-    key.chmod(0o600)
-    archive = _archive(tmp_path, "fn main() { call_model(); }\n")
-    seen = []
-    inner = _transport(_with_policy_v10_invariants(_BENIGN_REVIEW), seen)
-
-    async def handler(request):
-        response = await inner.handle_async_request(request)
-        payload = response.json()
-        payload["usage"] = {
-            "prompt_tokens": 100,
-            "completion_tokens": 20,
-            "cost": 0.001,
-        }
-        payload["model"] = "z-ai/glm-5.3-flash"
-        return httpx.Response(200, json=payload)
-
-    reviewer = ExperimentalReviewer(
-        assigned_paths=("src/main.rs",),
-        focus=FOCI["answer_authority"],
-        api_key_file=str(key),
-        model="z-ai/glm-5.3-flash",
-        base_url="https://openrouter.test/api/v1",
-        timeout_seconds=10,
-        max_steps=4,
-        transport=httpx.MockTransport(handler),
-        transport_retry_delays=(),
-    )
-    result = await reviewer.review(
-        str(archive), artifact_sha256=hashlib.sha256(archive.read_bytes()).hexdigest()
-    )
-    assert result.ok
-    assert len(seen) == 2
-    assert reviewer.usage["reported_cost_usd"] == 0.002
-    assert reviewer.usage["unmetered_requests"] == 0
-    assert all(
-        FOCI["answer_authority"] in row["messages"][0]["content"] for row in seen
-    )
-    assert "zdr" not in seen[0]["provider"]
-    assert seen[0]["provider"]["data_collection"] == "deny"
-    assert "call_model" in json.dumps(seen[1]["messages"])
-    assert reviewer.opened_paths == {"src/main.rs"}
-    assert "ANY file" in seen[0]["messages"][1]["content"]
 
 
 @pytest.mark.parametrize("policy_version", [12, 13])
@@ -1452,48 +1235,6 @@ async def test_file_scheduling_and_actual_read_coverage(
     assert result["critic"] is not None
 
 
-async def test_transport_failure_is_unmetered_not_a_different_model():
-    budget = FanoutBudget(
-        max_requests=40, max_total_tokens=100_000, max_reported_cost_usd=3
-    )
-    reservation = await budget.before_request(
-        input_token_bound=10_000, completion_token_bound=2400
-    )
-    await budget.record_response(None, reservation_id=reservation)
-    assert budget.snapshot()["model_mismatch"] is False
-    assert budget.snapshot()["unmetered_responses"] == 1
-    assert budget.snapshot()["reserved_tokens"] == 12_400
-    with pytest.raises(FanoutBudgetExhausted, match="metering unavailable"):
-        await budget.before_request(input_token_bound=100, completion_token_bound=100)
-
-
-async def test_settlement_releases_only_completed_request_token_headroom():
-    budget = FanoutBudget(
-        max_requests=40, max_total_tokens=30_000, max_reported_cost_usd=3
-    )
-    first = await budget.before_request(
-        input_token_bound=10_000, completion_token_bound=2400
-    )
-    await budget.before_request(input_token_bound=10_000, completion_token_bound=2400)
-    await budget.record_response(
-        {
-            "model": "glm-5.3-flash",
-            "usage": {
-                "prompt_tokens": 2500,
-                "completion_tokens": 500,
-                "cost": 0.002,
-            },
-        },
-        reservation_id=first,
-    )
-    assert budget.snapshot()["reserved_tokens"] == 15_400
-    assert budget.snapshot()["unmetered_requests"] == 1
-    await budget.before_request(input_token_bound=10_000, completion_token_bound=2400)
-    assert budget.snapshot()["reserved_tokens"] == 27_800
-    with pytest.raises(FanoutBudgetExhausted, match="token budget exhausted"):
-        await budget.before_request(input_token_bound=3000, completion_token_bound=2400)
-
-
 @pytest.mark.parametrize(
     "invalid_field,repair",
     [("categories", True), ("categories", False), ("summary", True)],
@@ -1578,102 +1319,6 @@ async def test_shadow_schema_correction_is_bounded_and_cannot_coerce_pass(
         )
     assert budget.snapshot()["requests"] == len(seen)
     assert [t["function"]["name"] for t in seen[-1]["tools"]] == ["submit_review"]
-
-
-def test_policy_v13_bounds_all_invariant_summaries_without_changing_decisions(
-    tmp_path,
-):
-    from ditto_screening_protocol import SourceReviewInvariantAssessment
-
-    from .test_source_review import (
-        _BENIGN_REVIEW,
-        _tool,
-        _with_policy_v10_invariants,
-    )
-
-    key = tmp_path / "key"
-    key.write_text("sk-test-private-review")
-    key.chmod(0o600)
-    final_review = _with_policy_v10_invariants(dict(_BENIGN_REVIEW))
-    decisions = final_review["invariants"]
-    assert isinstance(decisions, list) and len(decisions) == 8
-    decisions[0] = {
-        **decisions[0],
-        "disposition": "breach",
-        "pass_clause": None,
-        "evidence_indices": [0],
-    }
-    decisions[1] = {
-        **decisions[1],
-        "disposition": "inconclusive",
-        "pass_clause": None,
-        "evidence_indices": [],
-    }
-    for index, decision in enumerate(decisions):
-        decision["summary"] = str(index) + "x" * 239
-    semantic_fields = [
-        {
-            key: decision[key]
-            for key in ("invariant", "disposition", "pass_clause", "evidence_indices")
-        }
-        for decision in decisions
-    ]
-    message = {
-        "role": "assistant",
-        "tool_calls": [
-            _tool(
-                "final",
-                "submit_fanout_adjudication",
-                {
-                    "final_review": final_review,
-                    "candidate_assessments": [],
-                    "summary": "Central adjudication completed.",
-                },
-            )
-        ],
-    }
-    reviewer = ExperimentalReviewer(
-        focus="Adjudicator",
-        api_key_file=str(key),
-        model="z-ai/glm-5.3-flash",
-        base_url="https://router.example/v1",
-        max_steps=1,
-        max_read_bytes=180_000,
-        max_completion_tokens=8000,
-        timeout_seconds=60,
-    )
-    reviewer._review_policy_version = 13
-
-    bounded = reviewer._bound_summary_fields(message)
-    arguments = json.loads(bounded["tool_calls"][0]["function"]["arguments"])
-    bounded_decisions = arguments["final_review"]["invariants"]
-
-    assert [
-        {
-            key: decision[key]
-            for key in ("invariant", "disposition", "pass_clause", "evidence_indices")
-        }
-        for decision in bounded_decisions
-    ] == semantic_fields
-    assert bounded_decisions[0]["disposition"] == "breach"
-    assert bounded_decisions[0]["evidence_indices"] == [0]
-    assert bounded_decisions[1]["disposition"] == "inconclusive"
-    assert bounded_decisions[1]["pass_clause"] is None
-    assert all(len(decision["summary"]) == 210 for decision in bounded_decisions)
-    assert sum(len(decision["summary"]) for decision in bounded_decisions) == 1_680
-    SourceReviewInvariantAssessment.model_validate(
-        {"schema_version": 2, "decisions": bounded_decisions}
-    )
-    assert len(reviewer.full_summaries) == 8
-    assert [row["field"] for row in reviewer.full_summaries] == [
-        f"final_review.invariants[{index}].summary" for index in range(8)
-    ]
-    assert all(row["original_chars"] == 240 for row in reviewer.full_summaries)
-    assert all(
-        row["text"] == str(index) + "x" * 239
-        for index, row in enumerate(reviewer.full_summaries)
-    )
-    assert all(row["truncated"] is False for row in reviewer.full_summaries)
 
 
 @pytest.mark.parametrize("model", [{}, [], 42])

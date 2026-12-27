@@ -64,8 +64,13 @@ validator_wandb_enabled: false
 validator_wandb_mode: online # online | offline | disabled
 validator_wandb_project: ditto-sn118
 validator_wandb_entity: heyditto
-# Secret Manager id holding the wandb API key (populated out-of-band; see runbook).
-validator_wandb_secret: validator-wandb-key
+# Dedicated per-validator Secret Manager id holding the wandb API key
+# (populated out-of-band; see runbook).
+validator_wandb_secret: validator-dev-wandb-key
+# Rolling-migration fallback used only when the dedicated per-validator secret
+# has no enabled version yet. Set empty ("") once cutover is complete.
+validator_wandb_legacy_secret: validator-wandb-key
+validator_wandb_key_file: "{{ validator_secrets_dir }}/validator-wandb-key"
 
 # uv install location (used if uv isn't already on PATH from the base role).
 validator_uv_bin: /usr/local/bin/uv

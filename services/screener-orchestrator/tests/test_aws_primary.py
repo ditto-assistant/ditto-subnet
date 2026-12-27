@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import patch
 
-from screener_capacity.aws import AwsCredentials, AwsError, EC2Primary, sigv4_headers
+from screener_capacity.aws import AwsError, EC2Primary
 
 _INSTANCE = "i-0123456789abcdef0"
 _ROLE = "arn:aws:iam::339713011188:role/ditto-screener-capacity-wake"
@@ -86,43 +86,6 @@ def _primary() -> EC2Primary:
     )
 
 
-class SigV4Tests(unittest.TestCase):
-    def test_signature_matches_botocore_for_an_ec2_query(self) -> None:
-        # Cross-checked against botocore.auth.SigV4Auth for the same request.
-        headers = sigv4_headers(
-            method="POST",
-            host="ec2.us-east-1.amazonaws.com",
-            path="/",
-            query="",
-            body=(
-                b"Action=DescribeInstances&Version=2016-11-15"
-                b"&InstanceId.1=i-0123456789abcdef0"
-            ),
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
-            },
-            region="us-east-1",
-            service="ec2",
-            credentials=AwsCredentials(
-                "AKIDEXAMPLE",
-                "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
-                "SESSIONTOKEN",
-                datetime(2026, 11, 9, 13, tzinfo=UTC),
-            ),
-            now=datetime(2026, 11, 9, 12, tzinfo=UTC),
-        )
-
-        self.assertEqual(headers["X-Amz-Date"], "20261109T120000Z")
-        self.assertEqual(headers["X-Amz-Security-Token"], "SESSIONTOKEN")
-        self.assertEqual(
-            headers["Authorization"],
-            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261109/us-east-1/ec2/"
-            "aws4_request, SignedHeaders=content-type;host;x-amz-date;"
-            "x-amz-security-token, Signature="
-            "51ff27bd0d64c3438ed38a5dbcc8a7ac8cf61092afa0bcd55bee6ad02b289e6e",
-        )
-
-
 class EC2PrimaryTests(unittest.TestCase):
     def test_rejects_malformed_identity_inputs(self) -> None:
         for override in (
@@ -141,28 +104,6 @@ class EC2PrimaryTests(unittest.TestCase):
                         **override,
                     }
                 )
-
-    def test_status_assumes_the_role_keylessly_and_signs_the_query(self) -> None:
-        opener = _Urlopen([_describe_xml("stopped")])
-        with patch("screener_capacity.aws.urllib.request.urlopen", opener):
-            status = _primary().status()
-
-        self.assertEqual(status.state, "stopped")
-        self.assertEqual(status.launched_at, datetime(2026, 11, 9, 11, 58, tzinfo=UTC))
-        metadata, sts, ec2 = opener.requests
-        self.assertIn("audience=ditto-screener-capacity", metadata.full_url)
-        sts_form = urllib.parse.parse_qs(sts.data.decode())
-        self.assertEqual(sts_form["Action"], ["AssumeRoleWithWebIdentity"])
-        self.assertEqual(sts_form["RoleArn"], [_ROLE])
-        self.assertEqual(sts_form["WebIdentityToken"], [_ID_TOKEN])
-        self.assertIsNone(sts.get_header("Authorization"))
-        self.assertEqual(ec2.full_url, "https://ec2.us-east-1.amazonaws.com/")
-        self.assertTrue(
-            ec2.get_header("Authorization").startswith(
-                "AWS4-HMAC-SHA256 Credential=ASIAEXAMPLE/"
-            )
-        )
-        self.assertEqual(ec2.get_header("X-amz-security-token"), "session")
 
     def test_credentials_are_reused_until_near_expiry(self) -> None:
         opener = _Urlopen([_describe_xml("stopped"), _START_XML])

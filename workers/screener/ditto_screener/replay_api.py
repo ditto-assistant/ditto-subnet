@@ -18,6 +18,17 @@ from ditto_screener.platform import PlatformClient
 from ditto_screener.replay_process import ReplayProcessIdentity
 from ditto_screening_protocol.v13_replay_process_identity import ReplayPurpose
 
+_REPLAY_PURPOSE_CAPABILITY: dict[ReplayPurpose, str] = {
+    "heartbeat": "heartbeat",
+    "claim": "queue",
+    "renew": "queue",
+    "inputs": "download",
+    "build-upload": "image_upload",
+    "build-verify": "image_upload",
+    "receipts": "verdict",
+    "finish": "verdict",
+}
+
 
 class ReplayApiClient:
     """Bind each request's process proof to its exact bytes and current bearer."""
@@ -48,7 +59,7 @@ class ReplayApiClient:
             ).encode("ascii")
         )
         headers = {
-            **await self._platform._auth_headers(),
+            **await self._platform._auth_headers(_REPLAY_PURPOSE_CAPABILITY[purpose]),
             **self._identity.headers(
                 purpose=purpose, path=path, body=body, method=method
             ),

@@ -134,6 +134,21 @@ func Evaluate(ctx context.Context, sb Sandbox, srcDir string, plan Plan) (Evalua
 	}
 	defer prog.Close()
 	ev.Build.OK, ev.Build.BinarySHA256 = true, prog.SHA256()
+	return EvaluateProgram(ctx, sb.Name(), prog, ev.Build, plan)
+}
+
+// EvaluateProgram runs plan against an already-built generator Program and
+// records the resulting Evaluation. Callers that cache built binaries across
+// rounds share the exact generation, validation, baseline retry, and
+// determinism logic of Evaluate without rebuilding the archive.
+func EvaluateProgram(ctx context.Context, sandboxName string, prog Program, build BuildOutput, plan Plan) (Evaluation, error) {
+	ev := Evaluation{Sandbox: sandboxName, Build: build}
+	if err := plan.Validate(); err != nil {
+		return ev, err
+	}
+	if !build.OK || prog == nil {
+		return ev, nil
+	}
 
 	attempt := func(req challenge.GenerateRequest) (SeedOutput, error) {
 		out := SeedOutput{Seed: req.Seed}

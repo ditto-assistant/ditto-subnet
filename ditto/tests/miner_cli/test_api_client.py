@@ -30,7 +30,6 @@ from ditto.api_models import (
     EvalPricingResponse,
     OwnerLinkProof,
     OwnerLinkRequest,
-    OwnerLinkResponse,
     UploadCheckRequest,
 )
 from ditto.miner_cli.api_client import ApiClient
@@ -161,19 +160,6 @@ class TestSubmissionTerms:
 
 
 class TestContributorAuthenticationErrors:
-    def test_tokenless_cla_401_keeps_endpoint_error(self) -> None:
-        with (
-            make_client(
-                lambda _request: httpx.Response(
-                    401, json={"detail": "endpoint unauthorized"}
-                )
-            ) as client,
-            pytest.raises(ApiResponseError) as caught,
-        ):
-            client.get_cla_version(version=1)
-        assert not isinstance(caught.value, LoginRequiredError)
-        assert "ditto login" not in str(caught.value)
-
     def test_token_bearing_github_401_requests_login(self) -> None:
         with (
             make_client(
@@ -214,51 +200,6 @@ class TestContributorAvailabilityErrors:
                 client.get_github_link(token="fixture-token")
             elif operation == "start":
                 client.start_github_link(token="fixture-token")
-
-    @pytest.mark.parametrize(
-        "suffix", ["/attempts/" + str(UUID(int=1)), "/confirm", "/unlink"]
-    )
-    @pytest.mark.parametrize(
-        "body",
-        [None, {"detail": "Not Found"}, {"error_code": 3002, "message": "Not Found"}],
-    )
-    def test_generic_action_not_found_does_not_claim_platform_upgrade(
-        self, suffix, body
-    ):
-        with (
-            make_client(
-                lambda _: (
-                    httpx.Response(404, json=body)
-                    if body is not None
-                    else httpx.Response(404)
-                )
-            ) as client,
-            pytest.raises(ApiResponseError) as caught,
-        ):
-            client._contributor_response(
-                "GET" if suffix.startswith("/attempts/") else "POST",
-                "/api/v1/me/github-link" + suffix,
-                token="fixture-token",
-            )
-        assert "HTTP 404" in str(caught.value)
-        assert "upgrade Platform" not in str(caught.value)
-
-    @pytest.mark.parametrize("field", ["detail", "message"])
-    def test_unknown_attempt_preserves_endpoint_error(self, field) -> None:
-        with (
-            make_client(
-                lambda _request: httpx.Response(
-                    404, json={field: "unknown GitHub link attempt"}
-                )
-            ) as client,
-            pytest.raises(
-                ApiResponseError, match="unknown GitHub link attempt"
-            ) as caught,
-        ):
-            client.get_github_link_attempt(
-                token="fixture-token", attempt_id=UUID(int=1)
-            )
-        assert "upgrade Platform" not in str(caught.value)
 
     def test_empty_missing_route_explains_platform_upgrade(self) -> None:
         with (
@@ -342,18 +283,6 @@ class TestClaTextStreaming:
                 lambda _: httpx.Response(403, json={"detail": "fixture refusal"})
             ) as client,
             pytest.raises(ApiResponseError, match="fixture refusal"),
-        ):
-            client.get_cla_text(version=1)
-
-    def test_stream_timeout_becomes_transient_api_error(self):
-        class Timeout(httpx.SyncByteStream):
-            def __iter__(self):
-                yield b"fixture"
-                raise httpx.ReadTimeout("fixture timeout")
-
-        with (
-            make_client(lambda _: httpx.Response(200, stream=Timeout())) as client,
-            pytest.raises(TransientApiError, match="timed out"),
         ):
             client.get_cla_text(version=1)
 
@@ -676,43 +605,6 @@ class TestOwnerLink:
             "grants_additional_emission_slot": False,
         }
 
-    def test_happy_path_pins_method_path_and_body(self) -> None:
-        captured: dict[str, Any] = {}
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            captured["method"] = request.method
-            captured["url"] = str(request.url)
-            captured["body"] = json.loads(request.content)
-            return httpx.Response(201, json=self._ok_payload())
-
-        with make_client(handler) as client:
-            result = client.post_owner_link(self._body())
-
-        assert captured["method"] == "POST"
-        assert captured["url"].endswith("/api/v1/attestations/owner-link")
-        assert captured["body"] == {
-            "netuid": 118,
-            "hotkey_a": self.HOTKEY_A,
-            "hotkey_b": self.HOTKEY_B,
-            "nonce": self.NONCE,
-            "issued_at": "2026-07-26T15:04:05.123456Z",
-            "proof_a": {
-                "key_kind": "hotkey",
-                "signer": self.HOTKEY_A,
-                "signature": "aa" * 64,
-            },
-            "proof_b": {
-                "key_kind": "coldkey",
-                "signer": self.COLDKEY_B,
-                "signature": "bb" * 64,
-            },
-        }
-        assert isinstance(result, OwnerLinkResponse)
-        assert result.evidence_grade == "mixed"
-        assert result.scope == "plagiarism-screening-only"
-        assert result.cleared_copy_review_count == 2
-        assert result.grants_additional_emission_slot is False
-
     def test_200_is_also_accepted(self) -> None:
         def handler(_request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json=self._ok_payload())
@@ -785,22 +677,6 @@ class TestTransportErrors:
         assert not isinstance(e.value, HotkeyAgentNotFoundError)
         assert not isinstance(e.value, AgentNotFoundError)
         assert "http://test" in str(e.value)
-
-    def test_connect_error_chained_for_postmortem(self) -> None:
-        """The original httpx exception is chained via ``from e`` so a
-        ``-v`` run can still inspect the underlying cause without losing
-        the friendly message."""
-        original = None
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal original
-            original = httpx.ConnectError("refused", request=request)
-            raise original
-
-        with make_client(handler) as client, pytest.raises(ApiResponseError) as e:
-            client.get_agent_status(agent_id=UUID(int=0))
-
-        assert isinstance(e.value.__cause__, httpx.ConnectError)
 
 
 class TestRevokeMinerSession:

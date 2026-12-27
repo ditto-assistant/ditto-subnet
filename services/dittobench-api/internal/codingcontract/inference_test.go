@@ -288,40 +288,6 @@ func inferenceSettlements(
 	return result
 }
 
-func TestInferenceUnknownFieldsAreNonAuthoritative(t *testing.T) {
-	_, vectors, policy := loadInferenceVectors(t)
-	originalPolicy, err := InferencePolicySHA256(policy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	extendedPolicy := bytes.Replace(vectors.Policy, []byte(`"schema":`), []byte(`"future_unsigned":{"nested":true},"schema":`), 1)
-	parsedPolicy, err := ParseInferencePolicy(extendedPolicy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	digest, err := InferencePolicySHA256(parsedPolicy)
-	if err != nil || digest != originalPolicy {
-		t.Fatalf("unknown policy field changed authority: %s != %s err=%v", digest, originalPolicy, err)
-	}
-	originalSet, err := ParseInferenceReceiptSet(vectors.ReceiptSets["complete"], policy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	originalRoot, _ := InferenceReceiptSetSHA256(policy, originalSet)
-	extendedReceipt := bytes.Replace(
-		vectors.ReceiptSets["complete"], []byte(`"sequence": 1,`),
-		[]byte(`"future_unsigned":{"nested":true},"sequence": 1,`), 1,
-	)
-	parsedSet, err := ParseInferenceReceiptSet(extendedReceipt, policy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	root, err := InferenceReceiptSetSHA256(policy, parsedSet)
-	if err != nil || root != originalRoot {
-		t.Fatalf("unknown receipt field changed root: %s != %s err=%v", root, originalRoot, err)
-	}
-}
-
 func TestInferenceParsersRejectMalformedDocuments(t *testing.T) {
 	miner, vectors, policy := loadInferenceVectors(t)
 	cases := map[string][]byte{

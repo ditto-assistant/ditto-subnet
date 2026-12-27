@@ -52,6 +52,8 @@ from ditto.api_models.continual_retest_settings import (
 from ditto.api_models.emission_eligibility import AgentEmissionEligibility
 from ditto.api_models.generator_ledger import GeneratorLedgerResponse
 from ditto.api_models.model_context import ModelContextLedgerResponse
+from ditto.api_models.model_training import ModelTrainingLedgerResponse
+from ditto.api_models.popi import PopiWeightEnvelope
 from ditto.api_models.router_ledger import RouterLedgerResponse
 from ditto.api_models.track_share_settings import (
     TRACK_SHARES_PROTOCOL,
@@ -64,6 +66,8 @@ from ditto.api_models.validator import (
     V9BaseEvidence,
     V9ConfirmationReceipt,
 )
+from ditto.api_server import popi as popi_lane
+from ditto.api_server.cathedral_eval import ledger_bundle_refs
 from ditto.api_server.clean_board import unpaid_fractions as clean_board_fractions
 from ditto.api_server.config import EfficiencyBonusConfig
 from ditto.api_server.confirmation_seed_anchor import list_reign_seed_anchors
@@ -101,12 +105,23 @@ from ditto.api_server.generator_competition import (
 from ditto.api_server.generator_competition import (
     load_settings as load_generator_settings,
 )
-from ditto.api_server.koth import CrownGate, crown_gate_marker
+from ditto.api_server.koth import (
+    CrownGate,
+    crown_gate_marker,
+    koth_entries_from_ledger,
+    should_retain_incumbent_champion,
+)
 from ditto.api_server.model_context_competition import (
     build_ledger as build_model_context_ledger,
 )
 from ditto.api_server.model_context_competition import (
     load_settings as load_model_context_settings,
+)
+from ditto.api_server.model_training_competition import (
+    build_ledger as build_model_training_ledger,
+)
+from ditto.api_server.model_training_competition import (
+    load_settings as load_model_training_settings,
 )
 from ditto.api_server.treasury_read_diagnostics import treasury_read_failure_kind
 from ditto.api_server.validator_request_outcomes import (
@@ -140,6 +155,7 @@ from ditto.db.queries.score_ranking import (
     efficiency_tiebreak_composites,
     official_composites,
     resolve_efficiency_adjustments,
+    retain_owner_member,
 )
 from ditto.db.queries.scores import (
     SCORING_QUORUM,
@@ -294,6 +310,7 @@ class _LedgerSnapshot:
     """Whether the fleet may defend the crown from a served incumbent. Only the
     epoch pin carries the incumbent itself; a live read never does."""
     owner_roots: dict[UUID, str | None] | None = None
+    popi_weight_envelope: PopiWeightEnvelope | None = None
     """Internal owner family per entry, for carrying the crown across pins.
     Never serialized onto any wire."""
     withheld_entries: list[LedgerEntry] | None = None
@@ -401,6 +418,12 @@ def _score_proof(score: Score | LedgerScoreProofRow) -> LedgerScoreProof:
             else None
         ),
         signature=score.signature,
+        # #2661: a payout receipt and the n it binds travel together. A proof
+        # without a receipt serves neither, so the ledger, and every pin built
+        # from it, stays byte-identical until validators send receipts (both
+        # fields are dropped from JSON when absent).
+        n=score.n if score.payout_signature else None,
+        payout_signature=score.payout_signature or None,
     )
 
 
@@ -725,6 +748,7 @@ def _fresh_response_from_snapshot(snapshot: _LedgerSnapshot) -> LedgerResponse:
         # is visible, but never an incumbent: only a pin has a previous epoch.
         crown_mode=None,
         confirmation_seed_anchors=list(snapshot.confirmation_seed_anchors),
+        popi_weight_envelope=snapshot.popi_weight_envelope,
     )
 
 
@@ -845,6 +869,10 @@ async def _ledger_entries(
     registered_hotkeys: AbstractSet[str] | None = None,
     efficiency_projection: FrozenEfficiencyProjection | None = None,
     duel_active: bool = False,
+    incumbent_champion_agent_id: UUID | None = None,
+    crown_gate: CrownGate | None = None,
+    ceiling_band_clamp: bool = False,
+    statistical_band_cap: bool = False,
 ) -> tuple[list[LedgerRow], list[LedgerEntry]]:
     """Build the fold's ``LedgerEntry`` list from materialized rows.
 
@@ -947,8 +975,11 @@ async def _ledger_entries(
         registered_hotkeys=registered_hotkeys,
         omit_unregistered_families=registered_hotkeys is not None,
     )
-    entries = [
-        LedgerEntry(
+
+    def _build_entry(
+        r: LedgerRow, *, bundle_refs: list[str] | None = None
+    ) -> LedgerEntry:
+        return LedgerEntry(
             miner_hotkey=r.miner_hotkey,
             agent_id=r.agent_id,
             composite=r.composite,
@@ -1039,9 +1070,82 @@ async def _ledger_entries(
                 else None
             ),
             dueling=_dueling_report(getattr(r, "dueling", None)),
+            cathedral_bundle_sha256s=bundle_refs,
             status=r.status,
         )
-        for r in rows
+
+    if (
+        incumbent_champion_agent_id is not None
+        and crown_gate is not None
+        and not any(r.agent_id == incumbent_champion_agent_id for r in rows)
+    ):
+        incumbent_row = next(
+            (
+                r
+                for r in pool
+                if r.agent_id == incumbent_champion_agent_id
+                and (registered_hotkeys is None or r.miner_hotkey in registered_hotkeys)
+            ),
+            None,
+        )
+        if incumbent_row is not None:
+            incumbent_owner = str(
+                getattr(incumbent_row, "emission_owner_root", None)
+                or f"agent:{incumbent_row.agent_id}"
+            )
+            candidate_row = next(
+                (
+                    r
+                    for r in rows
+                    if str(
+                        getattr(r, "emission_owner_root", None) or f"agent:{r.agent_id}"
+                    )
+                    == incumbent_owner
+                ),
+                None,
+            )
+            if (
+                candidate_row is not None
+                and candidate_row.agent_id != incumbent_row.agent_id
+            ):
+                retained_rows = retain_owner_member(
+                    rows,
+                    pool=pool,
+                    retain_agent_id=incumbent_row.agent_id,
+                    scores=ranking_scores,
+                    secondary_scores=efficiency_tiebreaks,
+                )
+                retained_incumbent = next(
+                    r for r in retained_rows if r.agent_id == incumbent_row.agent_id
+                )
+                other_rows = [r for r in rows if r.agent_id != candidate_row.agent_id]
+                lifted = {
+                    entry.agent_id: entry
+                    for entry in koth_entries_from_ledger(
+                        [
+                            _build_entry(r)
+                            for r in (retained_incumbent, candidate_row, *other_rows)
+                        ]
+                    )
+                }
+                if should_retain_incumbent_champion(
+                    incumbent=lifted[retained_incumbent.agent_id],
+                    candidate=lifted[candidate_row.agent_id],
+                    candidate_first_seen=candidate_row.first_seen,
+                    other_entries=[lifted[r.agent_id] for r in other_rows],
+                    crown_gate=crown_gate,
+                    ceiling_band_clamp=ceiling_band_clamp,
+                    statistical_band_cap=statistical_band_cap,
+                ):
+                    rows = retained_rows
+
+    # Cathedral eval offload: verified replicate bundles behind each entry in
+    # canary/cutover; one primary-key read and nothing served while off/shadow.
+    cathedral_refs = await ledger_bundle_refs(
+        session, {r.agent_id: (r.miner_hotkey, r.bench_version) for r in rows}
+    )
+    entries = [
+        _build_entry(r, bundle_refs=cathedral_refs.get(r.agent_id)) for r in rows
     ]
     return rows, entries
 
@@ -1103,6 +1207,7 @@ async def materialize_ledger_snapshot(
     diagnostic_read_only: bool = False,
     diagnostic_scored_agent_ids: frozenset[UUID] = frozenset(),
     diagnostic_excluded_agent_ids: frozenset[UUID] = frozenset(),
+    incumbent_champion_agent_id: UUID | None = None,
 ) -> _LedgerSnapshot:
     """Build the ledger the validator fold consumes, at this instant.
 
@@ -1279,6 +1384,18 @@ async def materialize_ledger_snapshot(
         duel_fleet_ready=ledger_context.crown_duel_fleet_ready,
     )
     duel_active = served_gate is not None and served_gate.duel_window is not None
+    crown_mode: Literal["incumbent"] | None = (
+        "incumbent"
+        if crown_incumbent_is_active(
+            continual_settings,
+            fleet_protocol_ready=ledger_context.crown_incumbent_fleet_ready,
+        )
+        else None
+    )
+    statistical_band_cap_active = statistical_band_cap_is_active(
+        continual_settings,
+        fleet_protocol_ready=ledger_context.statistical_band_cap_fleet_ready,
+    )
     rows, entries = await _ledger_entries(
         session,
         rows,
@@ -1290,6 +1407,12 @@ async def materialize_ledger_snapshot(
         registered_hotkeys=registered_hotkeys,
         efficiency_projection=efficiency_projection,
         duel_active=duel_active,
+        incumbent_champion_agent_id=(
+            incumbent_champion_agent_id if crown_mode == "incumbent" else None
+        ),
+        crown_gate=served_gate,
+        ceiling_band_clamp=dethrone_band_clamp_active,
+        statistical_band_cap=statistical_band_cap_active,
         emit=(
             lambda row: (
                 row.eligible
@@ -1331,14 +1454,6 @@ async def materialize_ledger_snapshot(
             ", ".join(str(agent_id) for agent_id in list(computed_fractions)[:10]),
         )
     generated_at = datetime.now(UTC)
-    crown_mode: Literal["incumbent"] | None = (
-        "incumbent"
-        if crown_incumbent_is_active(
-            continual_settings,
-            fleet_protocol_ready=ledger_context.crown_incumbent_fleet_ready,
-        )
-        else None
-    )
     # A held incumbent keeps the crown unpaid (protocol 28), so the pin needs
     # each withheld owner's best registered generation to find it. The same
     # registration snapshot as the payable pool, so a deregistered generation
@@ -1370,6 +1485,7 @@ async def materialize_ledger_snapshot(
             efficiency_projection=efficiency_projection,
             duel_active=duel_active,
         )
+    popi_envelope = await popi_lane.build_weight_envelope(session, as_of=generated_at)
     return _LedgerSnapshot(
         efficiency_context=(
             efficiency_projection.context if efficiency_projection else None
@@ -1385,14 +1501,7 @@ async def materialize_ledger_snapshot(
         reward_eligibility_mode=reward_eligibility_mode,
         tie_weighting_mode="pool" if tie_weighting_active else None,
         dethrone_band_mode=("headroom_capped" if dethrone_band_clamp_active else None),
-        statistical_band_mode=(
-            "capped"
-            if statistical_band_cap_is_active(
-                continual_settings,
-                fleet_protocol_ready=ledger_context.statistical_band_cap_fleet_ready,
-            )
-            else None
-        ),
+        statistical_band_mode="capped" if statistical_band_cap_active else None,
         crown_gate=served_gate,
         rank_shares=(
             burn_settings.rank_shares
@@ -1415,6 +1524,7 @@ async def materialize_ledger_snapshot(
         owner_roots={
             r.agent_id: r.emission_owner_root for r in (*rows, *withheld_rows)
         },
+        popi_weight_envelope=popi_envelope,
         withheld_entries=withheld_entries,
         reward_eligibility_records=(
             eligibility.records if eligibility_policy.evaluating else None
@@ -1489,7 +1599,9 @@ async def _serve_epoch_pin(
         await session.rollback()
     pin = await materializer.ensure(request.app.state, session_maker, now=now)
     runtime = await _gamma_runtime_or_503(session, request.app.state)
-    if runtime.treasury_weight_enforcement and (
+    from ditto.api_server.treasury_runtime import runtime_requires_enforcing_pin
+
+    if runtime_requires_enforcing_pin(runtime) and (
         pin is None
         or not isinstance(
             response_from_pin(pin, stale=False, now=now).treasury_pin,
@@ -1530,8 +1642,10 @@ async def _require_statistical_cap_requester(
 ) -> LedgerResponse:
     """Refuse a v28 rejoiner while a pinned v29 fold remains active."""
     if app_state is not None:
+        from ditto.api_server.treasury_runtime import runtime_requires_enforcing_pin
+
         runtime = await _gamma_runtime_or_503(session, app_state)
-        if runtime.treasury_weight_enforcement and not isinstance(
+        if runtime_requires_enforcing_pin(runtime) and not isinstance(
             ledger.treasury_pin, EnforcingTreasuryPin
         ):
             raise HTTPException(
@@ -1945,6 +2059,42 @@ async def model_context_ledger(
 
 
 @router.get(
+    "/model-training-ledger",
+    response_model=ModelTrainingLedgerResponse,
+    responses={
+        401: {"description": "Missing/invalid validator auth."},
+        409: {"description": "Stale or replayed ledger request proof."},
+        503: {"description": "Chain unavailable, or nonce store unavailable."},
+    },
+)
+async def model_training_ledger(
+    request: Request,
+    response: Response,
+    chain: ChainDep,
+    session: SessionDep,
+    x_validator_hotkey: Annotated[str | None, Header()] = None,
+    x_validator_ledger_nonce: Annotated[UUID | None, Header()] = None,
+    x_validator_ledger_requested_at: Annotated[datetime | None, Header()] = None,
+    x_validator_ledger_signature: Annotated[str | None, Header()] = None,
+) -> ModelTrainingLedgerResponse:
+    """The model_training (Data + Methodology + Weights) shadow ledger."""
+    response.headers["Cache-Control"] = "no-store"
+    await _authorize_ledger_request(
+        request,
+        chain,
+        session,
+        x_validator_hotkey=x_validator_hotkey,
+        x_validator_ledger_nonce=x_validator_ledger_nonce,
+        x_validator_ledger_requested_at=x_validator_ledger_requested_at,
+        x_validator_ledger_signature=x_validator_ledger_signature,
+    )
+    resolved = await load_model_training_settings(session)
+    return await build_model_training_ledger(
+        session, resolved=resolved, now=datetime.now(UTC)
+    )
+
+
+@router.get(
     "/router-ledger",
     response_model=RouterLedgerResponse,
     responses={
@@ -2158,4 +2308,5 @@ def _serve_last_known(
         track_shares_bps=dict(snapshot.track_shares_bps or {}),
         # Chain facts pinned once per reign; replaying them cannot go stale.
         confirmation_seed_anchors=list(snapshot.confirmation_seed_anchors),
+        popi_weight_envelope=snapshot.popi_weight_envelope,
     )

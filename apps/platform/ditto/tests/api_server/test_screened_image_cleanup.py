@@ -14,6 +14,9 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from ditto.api_models.agent_status import AgentStatus
+from ditto.api_models.generator import GeneratorCompetitionSettings
+from ditto.api_models.ticket_status import TicketStatus
+from ditto.api_server.generator_competition import settings_checksum
 from ditto.api_server.screened_image_cleanup import (
     cleanup_screened_images,
     screened_image_key,
@@ -21,9 +24,12 @@ from ditto.api_server.screened_image_cleanup import (
 from ditto.api_server.storage import ListedObject, MultipartUpload
 from ditto.db.models import (
     Agent,
+    BenchmarkCanary,
+    GeneratorCompetitionSettingsRevision,
     ScreenedImageUpload,
     ScreeningAttempt,
     ScreeningQuarantine,
+    ValidatorTicket,
 )
 
 
@@ -202,3 +208,149 @@ async def test_cleanup_retains_verified_image_for_active_source_hold(
 
     assert result.deleted_orphans == 1
     storage.delete_object.assert_awaited_once_with(key=orphan_key)
+
+
+async def test_cleanup_protects_pinned_references_tickets_and_canaries(
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Agents older than 30 days are retained when pinned as a round reference,
+    holding a live validator ticket, or holding an issued benchmark canary, while
+    unpinned old agents, expired tickets and completed canaries are cleaned up."""
+    now = datetime.now(UTC)
+    old = now - timedelta(days=45)
+
+    reference_pinned = _agent(status=AgentStatus.SCORED, created_at=old)
+    live_ticket_agent = _agent(status=AgentStatus.SCORED, created_at=old)
+    issued_canary_agent = _agent(status=AgentStatus.SCORED, created_at=old)
+
+    expired_ticket_agent = _agent(status=AgentStatus.SCORED, created_at=old)
+    completed_canary_agent = _agent(status=AgentStatus.SCORED, created_at=old)
+    unpinned_old = _agent(status=AgentStatus.SCORED, created_at=old)
+
+    protected_agents = [
+        reference_pinned,
+        live_ticket_agent,
+        issued_canary_agent,
+    ]
+    removable_agents = [
+        expired_ticket_agent,
+        completed_canary_agent,
+        unpinned_old,
+    ]
+    all_agents = [*protected_agents, *removable_agents]
+
+    settings = GeneratorCompetitionSettings(
+        mode="enforce",
+        reference_agent_ids=[reference_pinned.agent_id],
+    )
+
+    async with session_maker() as session, session.begin():
+        session.add_all(all_agents)
+        await session.flush()
+        session.add(
+            GeneratorCompetitionSettingsRevision(
+                parent_revision=0,
+                scope="*",
+                settings=settings.model_dump(mode="json"),
+                checksum=settings_checksum(settings),
+                reason="pin reference agents",
+                actor="backroom:test",
+                created_at=old,
+            )
+        )
+        session.add_all(
+            [
+                ValidatorTicket(
+                    agent_id=live_ticket_agent.agent_id,
+                    validator_hotkey="5LiveValidator",
+                    bench_version=19,
+                    status=TicketStatus.ISSUED,
+                    issued_at=now - timedelta(minutes=10),
+                    deadline=now + timedelta(minutes=30),
+                ),
+                ValidatorTicket(
+                    agent_id=expired_ticket_agent.agent_id,
+                    validator_hotkey="5ExpiredValidator",
+                    bench_version=19,
+                    status=TicketStatus.ISSUED,
+                    issued_at=now - timedelta(hours=2),
+                    deadline=now - timedelta(minutes=5),
+                ),
+            ]
+        )
+        session.add_all(
+            [
+                BenchmarkCanary(
+                    canary_id=uuid4(),
+                    agent_id=issued_canary_agent.agent_id,
+                    bench_version=19,
+                    validator_hotkey="5CanaryValidator",
+                    slot_id="slot-0",
+                    artifact_sha256="11" * 32,
+                    screened_image_sha256="22" * 32,
+                    seed=1,
+                    dataset_sha256="33" * 32,
+                    run_size="full",
+                    actor="backroom:test",
+                    reason="live canary",
+                    issued_at=now - timedelta(minutes=5),
+                    deadline=now + timedelta(hours=1),
+                    status="issued",
+                ),
+                BenchmarkCanary(
+                    canary_id=uuid4(),
+                    agent_id=completed_canary_agent.agent_id,
+                    bench_version=19,
+                    validator_hotkey="5CanaryValidator",
+                    slot_id="slot-0",
+                    artifact_sha256="11" * 32,
+                    screened_image_sha256="22" * 32,
+                    seed=2,
+                    dataset_sha256="44" * 32,
+                    run_size="full",
+                    actor="backroom:test",
+                    reason="done canary",
+                    issued_at=old,
+                    deadline=old + timedelta(hours=1),
+                    status="completed",
+                ),
+            ]
+        )
+
+    monkeypatch.setattr(
+        "ditto.api_server.screened_image_cleanup.list_eligible_ledger",
+        AsyncMock(return_value=[]),
+    )
+
+    keys = {
+        agent.agent_id: screened_image_key(
+            agent.agent_id, agent.screened_image_upload_id
+        )
+        for agent in all_agents
+    }
+    storage = MagicMock()
+    storage.list_multipart_uploads = AsyncMock(return_value=[])
+    storage.list_objects = AsyncMock(
+        return_value=[ListedObject(key=key, last_modified=old) for key in keys.values()]
+    )
+    storage.delete_object = AsyncMock()
+
+    result = await cleanup_screened_images(session_maker, storage, now=now)
+
+    assert result.deleted_superseded == len(removable_agents)
+    assert result.deleted_orphans == 0
+    deleted = {call.kwargs["key"] for call in storage.delete_object.await_args_list}
+    assert deleted == {keys[agent.agent_id] for agent in removable_agents}
+
+    async with session_maker() as session:
+        for agent in protected_agents:
+            row = await session.get(Agent, agent.agent_id)
+            assert row is not None
+            assert row.screened_image_upload_id is not None
+            assert row.screened_image_sha256 is not None
+        for agent in removable_agents:
+            row = await session.get(Agent, agent.agent_id)
+            assert row is not None
+            assert row.screened_image_upload_id is None
+            assert row.screened_image_sha256 is None

@@ -31,6 +31,8 @@ from ditto.miner_cli.errors import (
 from ditto.miner_cli.models import WalletHandle
 
 if TYPE_CHECKING:
+    import argparse
+
     import bittensor
 
 logger = logging.getLogger(__name__)
@@ -179,6 +181,38 @@ def resolve_wallet_names(
         picked = _pick_from_list(pairs)
     print(f"using {picked.label()}", file=sys.stderr)
     return picked.coldkey_name, picked.hotkey_name
+
+
+def add_wallet_flags(
+    parser: argparse.ArgumentParser,
+    *,
+    include_yes: bool = False,
+    coldkey_help: str = "Coldkey wallet name. Flag or WALLET_NAME env.",
+    hotkey_help: str = "Hotkey name. Flag or HOTKEY_NAME env.",
+    yes_help: str | None = None,
+) -> None:
+    """Register the standard ``--wallet.name`` / ``--wallet.hotkey`` flags."""
+    parser.add_argument(
+        "--wallet.name",
+        "--wallet-name",
+        "--coldkey",
+        dest="coldkey_name",
+        default=os.environ.get("WALLET_NAME"),
+        help=coldkey_help,
+    )
+    parser.add_argument(
+        "--wallet.hotkey",
+        "--wallet-hotkey",
+        "--hotkey",
+        dest="hotkey_name",
+        default=os.environ.get("HOTKEY_NAME"),
+        help=hotkey_help,
+    )
+    if include_yes:
+        if yes_help is None:
+            parser.add_argument("-y", "--yes", action="store_true")
+        else:
+            parser.add_argument("-y", "--yes", action="store_true", help=yes_help)
 
 
 def load_wallet(

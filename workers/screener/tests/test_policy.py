@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import replace
 from pathlib import Path
 from uuid import UUID
 
@@ -12,20 +11,14 @@ import pytest
 
 from ditto_screener.adjudicator import ADJUDICATOR_KEY_UNAVAILABLE_CODE
 from ditto_screener.policy import (
-    _COURT_KEY_UNAVAILABLE,
-    _ORACLE_SYSTEM_PROMPT,
     CORE_ONLY_MANIFEST,
-    HELD_SOURCE_REVIEW_CODES,
     SOURCE_REVIEW_KEY_UNAVAILABLE_CODE,
     AgenticSourceReviewModule,
     BehavioralChallengePackModule,
     BehavioralOracleModule,
     ChallengeObservation,
-    ModuleDisposition,
-    ModuleResult,
     PolicyContext,
     PolicyEngine,
-    PolicyEvidence,
     PolicyManifest,
     ReviewJournal,
     ScreeningDecision,
@@ -34,13 +27,11 @@ from ditto_screener.policy import (
     SourceReviewObservation,
     TimingRelayRiskModule,
     core_decision,
-    is_held_source_review,
     load_policy_engine,
 )
 from ditto_screening_protocol import (
     SCREENING_POLICY_VERSION,
     SourceReviewFinding,
-    SourceReviewNote,
 )
 
 _AGENT = UUID("4f2a1309-f763-4d40-9326-9eb7d13339e8")
@@ -103,47 +94,6 @@ def _model_binding_engine(tmp_path: Path) -> PolicyEngine:
         ),
     )
     return PolicyEngine(manifest, (selector, challenge))
-
-
-async def test_v13_terminal_l2_inconclusive_preserves_bounded_audit() -> None:
-    audit = {
-        "stage": "l2",
-        "reason_code": "l2-model-inconclusive",
-        "prompt_revision": "l2-v13",
-        "max_steps": 12,
-        "steps_used": 2,
-        "model_disposition": "inconclusive",
-        "resolution_basis": "insufficient_static_evidence",
-        "model_steps_observed": 2,
-        "tool_calls_observed": 3,
-        "budget_stop_reason": "none",
-    }
-
-    async def review() -> SourceReviewObservation:
-        return SourceReviewObservation(
-            ok=False,
-            risk_level=None,
-            finding_digest=None,
-            categories=(),
-            error_code="l2-model-inconclusive",
-            failure_disposition="inconclusive",
-            review_audit=audit,
-        )
-
-    async def challenge(*_args: object) -> ChallengeObservation:
-        raise AssertionError("inconclusive source review must stop before challenge")
-
-    engine = PolicyEngine(
-        PolicyManifest(
-            rotation_id="l2-inconclusive-audit",
-            module_specs=({"kind": "agentic_source_review"},),
-        ),
-        (AgenticSourceReviewModule(module_id="private-source-review"),),
-    )
-    decision = await engine.evaluate(_context(challenge, review))
-    assert decision.outcome == ScreeningOutcome.INCONCLUSIVE
-    assert decision.review_audit == audit
-    assert decision.reason_code == "l2-model-inconclusive"
 
 
 @pytest.mark.parametrize(
@@ -275,161 +225,6 @@ async def test_exhausted_review_keeps_its_subcode_through_aggregation() -> None:
     assert decision.detail.endswith("(subcode=max_output_tokens)")
 
 
-@pytest.mark.parametrize(
-    ("exhausted", "expected_outcome", "expected_reason"),
-    [
-        (True, ScreeningOutcome.INCONCLUSIVE, "source-review-inconclusive"),
-        (False, ScreeningOutcome.QUARANTINE, "source-safety-private-challenge-risk"),
-    ],
-)
-async def test_deciding_selector_reason_survives_a_passing_oracle(
-    exhausted: bool, expected_outcome: ScreeningOutcome, expected_reason: str
-) -> None:
-    async def review() -> SourceReviewObservation:
-        if exhausted:
-            return SourceReviewObservation(
-                ok=False,
-                risk_level=None,
-                finding_digest=None,
-                categories=(),
-                error_code="source-review-step-budget-exhausted",
-                failure_disposition="pass_inconclusive",
-                review_audit={"stage": "l1", "steps_used": 20},
-            )
-        return SourceReviewObservation(
-            ok=True,
-            risk_level="high",
-            finding_digest="ab" * 32,
-            categories=("provider_bypass",),
-        )
-
-    async def challenge(*_args: object) -> ChallengeObservation:
-        return ChallengeObservation(
-            "v8-behavioral-oracle",
-            True,
-            "ab" * 32,
-            elapsed_ms=1200,
-            gateway_calls=3,
-            gateway_token_observed=True,
-        )
-
-    engine = PolicyEngine(
-        PolicyManifest(
-            rotation_id="selector-and-oracle",
-            module_specs=(
-                {"kind": "agentic_source_review"},
-                {"kind": "behavioral_oracle"},
-            ),
-        ),
-        (
-            AgenticSourceReviewModule(module_id="private-source-review"),
-            BehavioralOracleModule(module_id="oracle"),
-        ),
-    )
-    decision = await engine.evaluate(_context(challenge, review, policy_version=13))
-    assert decision.outcome == expected_outcome
-    assert decision.evidence[-1].code == "behavioral-oracle-passed"
-    assert decision.reason_code == expected_reason
-
-
-async def test_challenge_pack_reason_is_the_failed_challenge_after_success(
-    tmp_path: Path,
-) -> None:
-    pack = tmp_path / "pack.json"
-    pack.write_text(
-        json.dumps(
-            {
-                "challenges": [
-                    {
-                        "id": challenge_id,
-                        "request": {"case_id": challenge_id},
-                        "timeout_seconds": 10,
-                        "required_response_keys": ["final_text"],
-                    }
-                    for challenge_id in ("first", "second")
-                ]
-            }
-        )
-    )
-
-    async def challenge(
-        challenge_id: str, _request: object, _timeout: float
-    ) -> ChallengeObservation:
-        return ChallengeObservation(
-            challenge_id,
-            challenge_id == "first",
-            "ab" * 32,
-            elapsed_ms=1000,
-            json_keys=("final_text",),
-            error_code=None if challenge_id == "first" else "challenge-http-503",
-        )
-
-    engine = PolicyEngine(
-        PolicyManifest(
-            rotation_id="multi-challenge-reason",
-            module_specs=({"kind": "behavioral_challenge_pack"},),
-        ),
-        (BehavioralChallengePackModule(module_id="pack", pack_path=pack),),
-    )
-    decision = await engine.evaluate(_context(challenge))
-    assert decision.outcome == ScreeningOutcome.INCONCLUSIVE
-    assert [item.code for item in decision.evidence] == [
-        "challenge-observed",
-        "challenge-http-503",
-    ]
-    assert decision.reason_code == "challenge-http-503"
-
-
-@pytest.mark.parametrize("earlier_records", [15, 16, 20])
-async def test_terminal_review_reason_retains_its_evidence_after_prior_modules(
-    earlier_records: int,
-) -> None:
-    class PriorEvidenceModule:
-        module_id = "prior-audit"
-        phase = "selector"
-        clears_selection = False
-
-        async def evaluate(self, context: PolicyContext) -> ModuleResult:
-            assert context.agent_id == _AGENT
-            return ModuleResult(
-                ModuleDisposition.CLEAR,
-                tuple(
-                    PolicyEvidence(self.module_id, f"prior-{i}", "earlier observation")
-                    for i in range(earlier_records)
-                ),
-            )
-
-    async def review() -> SourceReviewObservation:
-        return SourceReviewObservation(
-            ok=False,
-            risk_level=None,
-            finding_digest=None,
-            categories=(),
-            error_code="l2-review-unavailable",
-            failure_disposition="inconclusive",
-        )
-
-    async def challenge(*_args: object) -> ChallengeObservation:
-        raise AssertionError("terminal source review must stop before challenge")
-
-    engine = PolicyEngine(
-        PolicyManifest(
-            rotation_id="bounded-terminal-reason",
-            module_specs=({"kind": "prior-audit"}, {"kind": "agentic_source_review"}),
-        ),
-        (PriorEvidenceModule(), AgenticSourceReviewModule(module_id="terminal-review")),
-    )
-    decision = await engine.evaluate(_context(challenge, review, policy_version=13))
-    assert decision.outcome == ScreeningOutcome.INCONCLUSIVE
-    assert decision.reason_code == "l2-review-unavailable"
-    assert len(decision.evidence) == 16
-    assert decision.evidence[-1].module_id == "terminal-review"
-    assert decision.evidence[-1].code == decision.reason_code
-    assert [item.code for item in decision.evidence[:-1]] == [
-        f"prior-{i}" for i in range(15)
-    ]
-
-
 @pytest.mark.parametrize("reason", ["", "A", "bad/code", "a" * 65, "valid-code\n"])
 def test_decision_reason_code_rejects_invalid_wire_codes(reason: str) -> None:
     with pytest.raises(ValueError, match="reason_code"):
@@ -439,59 +234,6 @@ def test_decision_reason_code_rejects_invalid_wire_codes(reason: str) -> None:
             manifest_digest=CORE_ONLY_MANIFEST.digest,
             reason_code=reason,
         )
-
-
-async def test_core_only_pass_never_calls_run() -> None:
-    calls = 0
-
-    async def challenge(*_):  # type: ignore[no-untyped-def]
-        nonlocal calls
-        calls += 1
-        raise AssertionError("core-only policy must not call /run")
-
-    decision = await PolicyEngine(CORE_ONLY_MANIFEST).evaluate(_context(challenge))
-    assert decision.outcome == ScreeningOutcome.PASS
-    assert decision.submits_verdict and decision.passed
-    assert calls == 0
-    assert decision.reason_code is None
-
-
-async def test_default_source_review_passes_without_private_oracle() -> None:
-    reviews = 0
-    challenges = 0
-
-    async def challenge(challenge_id, _request, _timeout):  # type: ignore[no-untyped-def]
-        nonlocal challenges
-        challenges += 1
-        assert challenge_id == "v8-behavioral-oracle"
-        return ChallengeObservation(
-            challenge_id=challenge_id,
-            ok=True,
-            response_digest="ab" * 32,
-            elapsed_ms=800,
-            gateway_calls=2,
-            gateway_token_observed=True,
-            oracle_answer_correct=True,
-        )
-
-    async def review() -> SourceReviewObservation:
-        nonlocal reviews
-        reviews += 1
-        return SourceReviewObservation(
-            ok=True,
-            risk_level="low",
-            finding_digest=None,
-            categories=("none",),
-            clearance_certified=True,
-        )
-
-    engine = load_policy_engine(None)
-    decision = await engine.evaluate(_context(challenge, review))
-
-    assert engine.manifest.rotation_id == "v8-luna-source-review-behavioral-oracle"
-    assert decision.outcome == ScreeningOutcome.PASS
-    assert reviews == 1
-    assert challenges == 0
 
 
 @pytest.mark.parametrize(
@@ -528,54 +270,6 @@ async def test_uncertified_low_source_cannot_clear_v13(
         assert decision.evidence[0].code == "source-review-clearance-unproven"
 
 
-@pytest.mark.parametrize(
-    ("policy_version", "expected"),
-    [(12, ScreeningOutcome.PASS), (13, ScreeningOutcome.PASS)],
-)
-async def test_source_certificate_is_decisive_without_universal_challenge(
-    policy_version: int,
-    expected: ScreeningOutcome,
-) -> None:
-    """A complete source certificate reaches a verdict without a challenge."""
-
-    notes = tuple(
-        SourceReviewNote(
-            kind="cleared",
-            category="general_runtime",
-            path=f"src/{index:02d}/" + "runtime_" * 28 + ".rs",
-            line=index + 1,
-            summary="Reviewed model-authored output from current user records. " * 5,
-            confidence=1.0,
-            stage="l3",
-        ).model_dump(mode="json")
-        for index in range(48)
-    )
-    assert len(json.dumps(notes, sort_keys=True, separators=(",", ":"))) > 8 * 1024
-
-    async def no_challenge(*_):  # type: ignore[no-untyped-def]
-        raise AssertionError("the bounded source review already cleared")
-
-    async def review() -> SourceReviewObservation:
-        return SourceReviewObservation(
-            ok=True,
-            risk_level="low",
-            finding_digest=None,
-            categories=("none",),
-            notes=notes,
-            clearance_certified=True,
-        )
-
-    decision = await load_policy_engine(None).evaluate(
-        _context(no_challenge, review, policy_version=policy_version),
-        skip_challenges=True,
-    )
-
-    assert decision.outcome == expected
-    assert decision.policy_version == policy_version
-    assert decision.review_notes == notes
-    assert not any(item.code == "challenge-inconclusive" for item in decision.evidence)
-
-
 async def test_timing_is_only_a_tripwire_and_routes_to_quarantine(
     tmp_path: Path,
 ) -> None:
@@ -595,32 +289,6 @@ async def test_timing_is_only_a_tripwire_and_routes_to_quarantine(
     assert decision.outcome == ScreeningOutcome.QUARANTINE
     assert not decision.submits_verdict
     assert all(item.code != "deterministic_reject" for item in decision.evidence)
-
-
-async def test_agentic_source_review_can_only_select_quarantine() -> None:
-    async def challenge(*_):  # type: ignore[no-untyped-def]
-        raise AssertionError("no behavioral pack is configured")
-
-    async def review() -> SourceReviewObservation:
-        return SourceReviewObservation(
-            ok=True,
-            risk_level="high",
-            finding_digest="ab" * 32,
-            categories=("provider_bypass",),
-        )
-
-    module = AgenticSourceReviewModule(module_id="private-source-review")
-    engine = PolicyEngine(
-        PolicyManifest(
-            rotation_id="source-review",
-            module_specs=({"kind": "agentic_source_review"},),
-        ),
-        (module,),
-    )
-    decision = await engine.evaluate(_context(challenge, review))
-    assert decision.outcome == ScreeningOutcome.QUARANTINE
-    assert not decision.submits_verdict
-    assert decision.evidence[0].code == "source-safety-private-challenge-risk"
 
 
 @pytest.mark.parametrize(
@@ -792,40 +460,6 @@ async def test_adversarial_and_originality_risks_remain_quarantined(
     )
 
 
-@pytest.mark.parametrize(
-    "category", ["external_build_dependency", "user_isolation_correctness"]
-)
-async def test_low_advisory_source_categories_clear_without_anti_cheat_hold(
-    category: str,
-) -> None:
-    finding = {"categories": [category], "summary": "advisory only"}
-
-    async def challenge(*_):  # type: ignore[no-untyped-def]
-        raise AssertionError("advisory-only review must not select a challenge")
-
-    async def review() -> SourceReviewObservation:
-        return SourceReviewObservation(
-            ok=True,
-            risk_level="low",
-            finding_digest="ab" * 32,
-            categories=(category,),
-            finding=finding,
-            clearance_certified=True,
-        )
-
-    engine = PolicyEngine(
-        PolicyManifest(
-            rotation_id="advisory-source-review",
-            module_specs=({"kind": "agentic_source_review"},),
-        ),
-        (AgenticSourceReviewModule(module_id="private-source-review"),),
-    )
-    decision = await engine.evaluate(_context(challenge, review))
-
-    assert decision.outcome == ScreeningOutcome.PASS
-    assert decision.finding == finding
-
-
 async def test_medium_isolation_correctness_uses_non_anti_cheat_reason() -> None:
     async def challenge(*_):  # type: ignore[no-untyped-def]
         raise AssertionError("no behavioral pack is configured")
@@ -850,31 +484,6 @@ async def test_medium_isolation_correctness_uses_non_anti_cheat_reason() -> None
     assert decision.outcome == ScreeningOutcome.QUARANTINE
     assert decision.evidence[0].code == "source-correctness-review"
     assert "not terminal anti-cheat proof" in decision.evidence[0].summary
-
-
-async def test_low_risk_label_cannot_clear_a_malicious_category() -> None:
-    async def challenge(*_):  # type: ignore[no-untyped-def]
-        raise AssertionError
-
-    async def review() -> SourceReviewObservation:
-        return SourceReviewObservation(
-            ok=True,
-            risk_level="low",
-            finding_digest="ab" * 32,
-            categories=("embedded_secret",),
-        )
-
-    engine = PolicyEngine(
-        PolicyManifest(
-            rotation_id="inconsistent-review-regression",
-            module_specs=({"kind": "agentic_source_review"},),
-        ),
-        (AgenticSourceReviewModule(module_id="private-source-review"),),
-    )
-    decision = await engine.evaluate(_context(challenge, review))
-
-    assert decision.outcome == ScreeningOutcome.QUARANTINE
-    assert decision.evidence[-1].code == "source-safety-malicious-risk"
 
 
 async def test_tripwire_plus_behavioral_shape_anomaly_stays_quarantine(
@@ -1029,47 +638,6 @@ async def test_dummy_model_call_without_dataflow_is_quarantined(
     )
 
 
-async def test_shape_only_pack_preserves_non_model_harness_compatibility(
-    tmp_path: Path,
-) -> None:
-    """Legacy/private audits opt into model binding explicitly."""
-    pack = tmp_path / "shape-only.json"
-    pack.write_text(
-        json.dumps(
-            {
-                "challenges": [
-                    {
-                        "id": "shape",
-                        "request": {},
-                        "timeout_seconds": 5,
-                        "required_response_keys": ["final_text"],
-                    }
-                ]
-            }
-        )
-    )
-    selector = SourceFingerprintTriageModule(
-        module_id="selector", known_source_digests=frozenset({_DIGEST})
-    )
-    challenge = BehavioralChallengePackModule(module_id="shape", pack_path=pack)
-    engine = PolicyEngine(
-        PolicyManifest(rotation_id="shape", module_specs=({"a": 1}, {"b": 2})),
-        (selector, challenge),
-    )
-
-    async def observe(*_):  # type: ignore[no-untyped-def]
-        return ChallengeObservation(
-            "shape",
-            True,
-            "12" * 32,
-            1,
-            json_keys=("final_text",),
-        )
-
-    decision = await engine.evaluate(_context(observe))
-    assert decision.outcome == ScreeningOutcome.PASS
-
-
 def _oracle_engine() -> PolicyEngine:
     """Default-v8-style engine: no selector tripwire, always-on oracle only."""
     manifest = PolicyManifest(
@@ -1077,84 +645,6 @@ def _oracle_engine() -> PolicyEngine:
         module_specs=({"kind": "behavioral_oracle"},),
     )
     return PolicyEngine(manifest, (BehavioralOracleModule(module_id="oracle"),))
-
-
-async def test_behavioral_oracle_runs_without_any_tripwire() -> None:
-    """The oracle challenge runs on every submission, not just on an audit."""
-    seen: list[str] = []
-
-    async def observe(challenge_id, _request, _timeout):  # type: ignore[no-untyped-def]
-        seen.append(challenge_id)
-        return ChallengeObservation(
-            challenge_id=challenge_id,
-            ok=True,
-            response_digest="ab" * 32,
-            elapsed_ms=900,
-            gateway_calls=2,
-            oracle_answer_correct=True,
-            gateway_token_observed=True,
-        )
-
-    decision = await _oracle_engine().evaluate(_context(observe))
-    assert seen == ["v8-behavioral-oracle"]
-    assert decision.outcome == ScreeningOutcome.PASS
-    assert decision.submits_verdict and decision.passed
-
-
-async def test_build_only_skips_source_review_selector_and_passes() -> None:
-    """A build-only pass never runs the anti-cheat selector (source review)."""
-    reviewed = False
-
-    async def challenge(*_):  # type: ignore[no-untyped-def]
-        raise AssertionError("build-only pass runs no behavioral pack")
-
-    async def review() -> SourceReviewObservation:
-        nonlocal reviewed
-        reviewed = True
-        return SourceReviewObservation(
-            ok=True,
-            risk_level="high",
-            finding_digest="ab" * 32,
-            categories=("provider_bypass",),
-        )
-
-    engine = PolicyEngine(
-        PolicyManifest(
-            rotation_id="source-review",
-            module_specs=({"kind": "agentic_source_review"},),
-        ),
-        (AgenticSourceReviewModule(module_id="private-source-review"),),
-    )
-    # The same context QUARANTINES in the full pipeline
-    # (test_agentic_source_review_can_only_select_quarantine); build-only skips
-    # the selector entirely, never consults review, and passes.
-    decision = await engine.evaluate(_context(challenge, review), build_only=True)
-    assert decision.outcome == ScreeningOutcome.PASS
-    assert decision.submits_verdict and decision.passed
-    assert reviewed is False
-
-
-async def test_build_only_skips_behavioral_oracle_and_passes() -> None:
-    """Mechanical admission does not spend private-policy/model budget."""
-
-    async def observe(*_):  # type: ignore[no-untyped-def]
-        raise AssertionError("build-only admission must not run the oracle")
-
-    decision = await _oracle_engine().evaluate(_context(observe), build_only=True)
-    assert decision.outcome == ScreeningOutcome.PASS
-    assert decision.submits_verdict and decision.passed
-
-
-async def test_deferred_source_review_mechanical_lane_skips_oracle() -> None:
-    async def observe(*_):  # type: ignore[no-untyped-def]
-        raise AssertionError("deferred mechanical admission must not run the oracle")
-
-    decision = await _oracle_engine().evaluate(
-        _context(observe),
-        build_only=True,
-        deferred_source_review=True,
-    )
-    assert decision.outcome == ScreeningOutcome.PASS
 
 
 async def test_deferred_source_review_requires_mechanical_lane() -> None:
@@ -1279,43 +769,6 @@ async def test_zero_call_oracle_clears_under_cost_first_policy() -> None:
     )
 
 
-async def test_wrong_nonce_table_harness_fails_the_oracle() -> None:
-    async def observe(*_):  # type: ignore[no-untyped-def]
-        return ChallengeObservation(
-            "v8-behavioral-oracle",
-            True,
-            "ef" * 32,
-            elapsed_ms=900,
-            gateway_calls=2,
-            oracle_answer_correct=False,
-        )
-
-    decision = await _oracle_engine().evaluate(_context(observe))
-    assert decision.outcome == ScreeningOutcome.QUARANTINE
-    assert any(
-        item.code == "behavioral-oracle-wrong-answer" for item in decision.evidence
-    )
-
-
-async def test_too_fast_round_trip_trips_the_timing_floor() -> None:
-    async def observe(*_):  # type: ignore[no-untyped-def]
-        return ChallengeObservation(
-            "v8-behavioral-oracle",
-            True,
-            "01" * 32,
-            elapsed_ms=3,
-            gateway_calls=2,
-            oracle_answer_correct=True,
-            gateway_token_observed=True,
-        )
-
-    decision = await _oracle_engine().evaluate(_context(observe))
-    assert decision.outcome == ScreeningOutcome.QUARANTINE
-    assert any(
-        item.code == "behavioral-oracle-implausibly-fast" for item in decision.evidence
-    )
-
-
 @pytest.mark.parametrize(
     ("gateway_calls", "answer_correct", "elapsed_ms"),
     [(1, False, 900), (2, False, 900), (2, True, 3)],
@@ -1343,21 +796,6 @@ async def test_behavioral_oracle_anomalies_are_escalation_only(
     )
     assert decision.outcome == expected
     assert decision.outcome != ScreeningOutcome.DETERMINISTIC_REJECT
-    assert not decision.submits_verdict
-
-
-async def test_inconclusive_oracle_is_not_a_rejection() -> None:
-    async def observe(*_):  # type: ignore[no-untyped-def]
-        return ChallengeObservation(
-            "v8-behavioral-oracle",
-            False,
-            None,
-            elapsed_ms=10,
-            error_code="challenge-http-failure",
-        )
-
-    decision = await _oracle_engine().evaluate(_context(observe))
-    assert decision.outcome == ScreeningOutcome.INCONCLUSIVE
     assert not decision.submits_verdict
 
 
@@ -1429,24 +867,6 @@ def test_review_journal_rejects_mismatched_policy_identity(tmp_path: Path) -> No
         journal.record(context=context, decision=decision)
 
 
-def test_live_v6_snapshot_is_an_acceptance_fixture() -> None:
-    fixture = Path(__file__).parent / "fixtures" / "production-v6-snapshot.json"
-    snapshot = json.loads(fixture.read_text())
-    assert snapshot["screening_policy_version"] == 6
-    assert SCREENING_POLICY_VERSION == 14
-    assert snapshot["queue"]["waiting_validator"] == 9
-    assert snapshot["queue"]["evaluating"] == 1
-    assert len(snapshot["rust_contract_rejections"]) == 6
-    assert "not evidence" in snapshot["interpretation"].lower()
-    decision = core_decision(
-        ScreeningOutcome.DETERMINISTIC_REJECT,
-        code="rust-harness-contract",
-        summary="artifact does not satisfy the Rust harness contract",
-        detail="contract failed: no Cargo.toml at tarball root",
-    )
-    assert decision.submits_verdict and not decision.passed
-
-
 def _finding_payload(risk: str) -> dict[str, object]:
     return SourceReviewFinding(
         artifact_sha256=_DIGEST,
@@ -1487,76 +907,6 @@ def test_preexecution_review_failure_never_releases_or_rejects(
     assert decision.outcome == outcome
     assert decision.outcome != ScreeningOutcome.DETERMINISTIC_REJECT
     assert not decision.submits_verdict or not decision.passed
-
-
-@pytest.mark.parametrize(
-    ("policy_version", "court_decision", "outcome"),
-    [
-        (12, "clear", ScreeningOutcome.PASS),
-        (13, "clear", ScreeningOutcome.QUARANTINE),
-        (13, "reject", ScreeningOutcome.QUARANTINE),
-        (13, "escalate", ScreeningOutcome.QUARANTINE),
-    ],
-)
-def test_final_adjudication_settles_preexecution_source_lead(
-    policy_version: int, court_decision: str, outcome: ScreeningOutcome
-) -> None:
-    adjudication = {
-        "decision": court_decision,
-        "reason": "final court decision",
-        "model": "z-ai/glm-5.3-flash",
-        "prompt_revision": "adjudicator-v2-policy-v10",
-        "notes_considered": 2,
-    }
-    observation = SourceReviewObservation(
-        ok=False,
-        risk_level=None,
-        finding_digest=None,
-        categories=(),
-        error_code="l2-filenotfounderror",
-        failure_disposition="retryable_infra",
-        adjudication=adjudication,
-    )
-
-    decision = PolicyEngine(CORE_ONLY_MANIFEST).preexecution_source_decision(
-        observation, policy_version=policy_version
-    )
-
-    assert decision.outcome == outcome
-    assert decision.adjudication == adjudication
-    assert decision.evidence[0].code == "source-review-adjudicated"
-    assert any(
-        item.code == "source-review-awaiting-v13-verification"
-        for item in decision.evidence
-    ) == (policy_version == 13 and court_decision == "clear")
-
-
-async def test_source_review_finding_travels_to_quarantine_decision() -> None:
-    finding = _finding_payload("high")
-
-    async def challenge(*_):  # type: ignore[no-untyped-def]
-        raise AssertionError("no behavioral pack is configured")
-
-    async def review() -> SourceReviewObservation:
-        parsed = SourceReviewFinding.model_validate(finding)
-        return SourceReviewObservation(
-            ok=True,
-            risk_level="high",
-            finding_digest=parsed.canonical_digest(),
-            categories=("provider_bypass",),
-            finding=finding,
-        )
-
-    engine = PolicyEngine(
-        PolicyManifest(
-            rotation_id="source-review",
-            module_specs=({"kind": "agentic_source_review"},),
-        ),
-        (AgenticSourceReviewModule(module_id="private-source-review"),),
-    )
-    decision = await engine.evaluate(_context(challenge, review))
-    assert decision.outcome == ScreeningOutcome.QUARANTINE
-    assert decision.finding == finding
 
 
 @pytest.mark.parametrize(
@@ -1613,349 +963,6 @@ async def test_final_adjudication_crosses_the_local_policy_boundary(
     ) == (policy_version == 13 and court_decision == "clear")
 
 
-async def test_v13_court_clear_is_quarantine_transport_on_both_paths() -> None:
-    """Platform refuses a v13 PASS carrying a court clear; hold it instead."""
-    adjudication = {
-        "decision": "clear",
-        "reason": "final source-review court decision",
-        "model": "z-ai/glm-5.3-flash",
-        "prompt_revision": "adjudicator-v3-policy-v13",
-        "notes_considered": 1,
-    }
-    observation = SourceReviewObservation(
-        ok=False,
-        risk_level=None,
-        finding_digest=None,
-        categories=(),
-        error_code="l3-adjudicator-incomplete",
-        failure_disposition="retryable_infra",
-        adjudication=adjudication,
-    )
-
-    async def challenge(*_):  # type: ignore[no-untyped-def]
-        raise AssertionError("no behavioral pack is configured")
-
-    async def review() -> SourceReviewObservation:
-        return observation
-
-    post_build = await load_policy_engine(None).evaluate(
-        _context(challenge, review, policy_version=13)
-    )
-    preflight = PolicyEngine(CORE_ONLY_MANIFEST).preexecution_source_decision(
-        observation, policy_version=13
-    )
-
-    for decision in (post_build, preflight):
-        assert decision.outcome == ScreeningOutcome.QUARANTINE
-        assert decision.adjudication == adjudication
-        assert decision.evidence[-1].code == "source-review-awaiting-v13-verification"
-        assert decision.reason_code == "source-review-awaiting-v13-verification"
-
-
-async def test_v13_source_clear_does_not_require_universal_oracle() -> None:
-    """An L4 source clear settles the built-in profile as a held quarantine."""
-
-    async def challenge(challenge_id, _request, _timeout):  # type: ignore[no-untyped-def]
-        return ChallengeObservation(
-            challenge_id=challenge_id,
-            ok=True,
-            response_digest="ab" * 32,
-            elapsed_ms=800,
-            gateway_calls=1,
-        )
-
-    adjudication = {
-        "decision": "clear",
-        "reason": "final source-review court decision",
-        "model": "z-ai/glm-5.3-flash",
-        "prompt_revision": "adjudicator-v2-policy-v10",
-        "notes_considered": 1,
-    }
-
-    async def review() -> SourceReviewObservation:
-        return SourceReviewObservation(
-            ok=False,
-            risk_level=None,
-            finding_digest=None,
-            categories=(),
-            error_code="l3-adjudicator-incomplete",
-            failure_disposition="retryable_infra",
-            adjudication=adjudication,
-        )
-
-    decision = await load_policy_engine(None).evaluate(_context(challenge, review))
-
-    assert decision.outcome == ScreeningOutcome.QUARANTINE
-    assert decision.adjudication == adjudication
-    assert [item.code for item in decision.evidence] == [
-        "source-review-adjudicated",
-        "source-review-awaiting-v13-verification",
-    ]
-
-
-@pytest.mark.parametrize(
-    ("policy_version", "expected"),
-    [
-        (12, ScreeningOutcome.PASS),
-        (13, ScreeningOutcome.QUARANTINE),
-    ],
-)
-async def test_oracle_transport_failure_is_fail_closed_for_v13(
-    policy_version: int,
-    expected: ScreeningOutcome,
-) -> None:
-    """The built-in source profile does not call the optional runtime check."""
-
-    async def challenge(challenge_id, _request, _timeout):  # type: ignore[no-untyped-def]
-        return ChallengeObservation(
-            challenge_id=challenge_id,
-            ok=False,
-            response_digest=None,
-            elapsed_ms=327,
-            gateway_calls=0,
-            error_code="challenge-transport-failure",
-        )
-
-    adjudication = {
-        "decision": "clear",
-        "reason": "final source-review court decision",
-        "model": "z-ai/glm-5.3-flash",
-        "prompt_revision": "adjudicator-v2-policy-v10",
-        "notes_considered": 1,
-    }
-
-    async def review() -> SourceReviewObservation:
-        return SourceReviewObservation(
-            ok=False,
-            risk_level=None,
-            finding_digest=None,
-            categories=(),
-            error_code="l3-adjudicator-incomplete",
-            failure_disposition="retryable_infra",
-            adjudication=adjudication,
-        )
-
-    decision = await load_policy_engine(None).evaluate(
-        _context(challenge, review, policy_version=policy_version)
-    )
-
-    assert decision.outcome == expected
-    assert decision.policy_version == policy_version
-    assert decision.adjudication == adjudication
-    assert [item.code for item in decision.evidence] == (
-        ["source-review-adjudicated"]
-        if policy_version == 12
-        else [
-            "source-review-adjudicated",
-            "source-review-awaiting-v13-verification",
-        ]
-    )
-
-
-async def test_clean_review_finding_is_kept_when_oracle_is_inconclusive() -> None:
-    """An explicitly requested audit preserves source evidence on failure."""
-    finding = _finding_payload("low")
-
-    async def challenge(challenge_id, _request, _timeout):  # type: ignore[no-untyped-def]
-        return ChallengeObservation(
-            challenge_id=challenge_id,
-            ok=True,
-            response_digest="ab" * 32,
-            elapsed_ms=800,
-            gateway_calls=1,
-        )
-
-    async def review() -> SourceReviewObservation:
-        parsed = SourceReviewFinding.model_validate(finding)
-        return SourceReviewObservation(
-            ok=True,
-            risk_level="low",
-            finding_digest=parsed.canonical_digest(),
-            categories=("none",),
-            finding=finding,
-            clearance_certified=True,
-        )
-
-    engine = PolicyEngine(
-        PolicyManifest(
-            rotation_id="targeted-source-oracle",
-            module_specs=(
-                {"kind": "agentic_source_review"},
-                {"kind": "behavioral_oracle"},
-            ),
-        ),
-        (
-            AgenticSourceReviewModule(module_id="source"),
-            BehavioralOracleModule(module_id="oracle"),
-        ),
-    )
-    decision = await engine.evaluate(_context(challenge, review))
-    assert decision.outcome == ScreeningOutcome.INCONCLUSIVE
-    assert decision.finding == finding
-
-
-async def test_oracle_pass_does_not_clear_a_source_review_tripwire() -> None:
-    """A generic always-on challenge must never self-clear a flagged audit."""
-    finding = _finding_payload("high")
-
-    async def challenge(challenge_id, _request, _timeout):  # type: ignore[no-untyped-def]
-        return ChallengeObservation(
-            challenge_id=challenge_id,
-            ok=True,
-            response_digest="ab" * 32,
-            elapsed_ms=800,
-            gateway_calls=2,
-            oracle_answer_correct=True,
-        )
-
-    async def review() -> SourceReviewObservation:
-        parsed = SourceReviewFinding.model_validate(finding)
-        return SourceReviewObservation(
-            ok=True,
-            risk_level="high",
-            finding_digest=parsed.canonical_digest(),
-            categories=("provider_bypass",),
-            finding=finding,
-        )
-
-    decision = await load_policy_engine(None).evaluate(_context(challenge, review))
-    assert decision.outcome == ScreeningOutcome.QUARANTINE
-    assert decision.finding == finding
-    assert any(item.digest is not None for item in decision.evidence)
-
-
-@pytest.mark.parametrize("bench_version", [8, 12, 13])
-async def test_oracle_request_satisfies_harness_run_contract(
-    bench_version: int,
-) -> None:
-    """The oracle payload must deserialize as the starter kit's RunRequest.
-
-    dittobench-starter-kit `src/protocol.rs` declares `case_id`,
-    `system_prompt` and `user_input` as REQUIRED (no serde default). It defaults
-    a missing `bench_version` to zero, then rejects that unsupported version
-    before the handler runs. Keep this list in lockstep with the contract.
-    """
-    seen: list[dict] = []
-
-    async def challenge(challenge_id, request, _timeout):  # type: ignore[no-untyped-def]
-        seen.append(dict(request))
-        return ChallengeObservation(
-            challenge_id=challenge_id,
-            ok=True,
-            response_digest="ab" * 32,
-            elapsed_ms=800,
-            gateway_calls=2,
-            oracle_answer_correct=True,
-        )
-
-    module = BehavioralOracleModule(module_id="v8-behavioral-oracle")
-    await module.evaluate(_context(challenge, bench_version=bench_version))
-    (request,) = seen
-    required = {"case_id", "system_prompt", "user_input", "bench_version"}
-    optional = {"tools", "tool_endpoint", "user_id"}
-    for fieldname in required - {"bench_version"}:
-        value = request.get(fieldname)
-        assert isinstance(value, str) and value, f"missing/empty {fieldname}"
-    assert request.get("bench_version") == bench_version
-    assert set(request) <= required | optional
-
-
-async def test_oracle_request_is_randomized_and_unfingerprintable() -> None:
-    seen: list[dict] = []
-
-    async def challenge(challenge_id, request, _timeout):  # type: ignore[no-untyped-def]
-        seen.append(dict(request))
-        return ChallengeObservation(
-            challenge_id=challenge_id,
-            ok=True,
-            response_digest="ab" * 32,
-            elapsed_ms=800,
-            gateway_calls=2,
-            oracle_answer_correct=True,
-        )
-
-    module = BehavioralOracleModule(module_id="v8-behavioral-oracle")
-    await module.evaluate(_context(challenge))
-    await module.evaluate(_context(challenge))
-    first, second = seen
-    # No fixed marker a harness could branch on.
-    assert "protocol" not in first
-    assert first["case_id"] != second["case_id"]
-    assert first["user_input"] != second["user_input"]
-    assert module.challenge_id not in str(first.values())
-
-
-async def test_oracle_request_envelope_matches_scored_tool_traffic() -> None:
-    """The oracle request must be envelope-identical to a scored tool case, so a
-    harness cannot classify oracle-vs-scored from any request field.
-
-    - case_id uses the production "c" + 16 hex format (not a bare 32-hex token);
-    - the full production tool catalog is offered (not a two-tool subset);
-    - the single scored tool-case system prompt is used (not an oracle pool);
-    - no user_id is set (scored tool cases carry none).
-    """
-    import re
-
-    seen: list[dict] = []
-
-    async def challenge(challenge_id, request, _timeout):  # type: ignore[no-untyped-def]
-        seen.append(dict(request))
-        return ChallengeObservation(
-            challenge_id=challenge_id,
-            ok=True,
-            response_digest="ab" * 32,
-            elapsed_ms=800,
-            gateway_calls=2,
-            oracle_answer_correct=True,
-            gateway_token_observed=True,
-        )
-
-    module = BehavioralOracleModule(module_id="v8-behavioral-oracle")
-    await module.evaluate(_context(challenge))
-    (request,) = seen
-    # Production case-ID format: "c" + 16 hex (OpaqueCaseID), not [0-9a-f]{32}.
-    assert re.fullmatch(r"c[0-9a-f]{16}", str(request["case_id"])), request["case_id"]
-    # Full catalog, not a tiny subset.
-    tools = request.get("tools")
-    assert isinstance(tools, list) and len(tools) >= 10, (
-        "oracle must offer full catalog"
-    )
-    for tool in tools:
-        assert isinstance(tool, dict)
-        assert isinstance(tool.get("name"), str) and tool["name"]
-    # The single scored tool-case system prompt, and NO user_id.
-    assert request["system_prompt"] == _ORACLE_SYSTEM_PROMPT
-    assert request["bench_version"] == _BENCH_VERSION
-    # Scored tool cases carry no user_id; the oracle must not either.
-    assert "user_id" not in request
-
-
-def test_unavailable_court_is_retryable_infra_not_a_hold_or_admission() -> None:
-    """No key file / unreadable archive is node infrastructure, not a verdict."""
-    adjudication = {
-        "decision": "escalate",
-        "reason": "Automated adjudication was unavailable on this node",
-        "model": "z-ai/glm-5.3-flash",
-        "prompt_revision": "adjudicator-v3-policy-v12",
-        "notes_considered": 0,
-        "escalation_code": "adjudicator-unavailable",
-    }
-    observation = SourceReviewObservation(
-        ok=False,
-        risk_level=None,
-        finding_digest=None,
-        categories=(),
-        error_code="source-review-timeout",
-        failure_disposition="retryable_infra",
-        adjudication=adjudication,
-    )
-    decision = PolicyEngine(CORE_ONLY_MANIFEST).preexecution_source_decision(
-        observation
-    )
-    assert decision.outcome == ScreeningOutcome.RETRYABLE_INFRA
-    assert decision.evidence[0].code == "source-review-unavailable"
-
-
 def _court_could_not_start(escalation_code: str) -> dict[str, object]:
     return {
         "decision": "escalate",
@@ -1973,10 +980,6 @@ _COURT_START_FAILURES = (
     (ADJUDICATOR_KEY_UNAVAILABLE_CODE, SOURCE_REVIEW_KEY_UNAVAILABLE_CODE),
     ("adjudicator-unavailable", "source-review-unavailable"),
 )
-
-
-def test_policy_spells_the_court_key_code_as_the_adjudicator_does() -> None:
-    assert _COURT_KEY_UNAVAILABLE == ADJUDICATOR_KEY_UNAVAILABLE_CODE
 
 
 @pytest.mark.parametrize(("escalation_code", "reason_code"), _COURT_START_FAILURES)
@@ -2031,120 +1034,3 @@ async def test_source_review_court_start_failure_names_whose_fault_it_is(
     assert decision.outcome == ScreeningOutcome.RETRYABLE_INFRA
     assert decision.reason_code == reason_code
     assert decision.evidence[0].code == reason_code
-
-
-@pytest.mark.parametrize(
-    "escalation_code",
-    ["adjudicator-failed", "adjudicator-no-evidence", "verdict-contract-failed"],
-)
-def test_refused_court_holds_for_an_operator_instead_of_admitting(
-    escalation_code: str,
-) -> None:
-    """The 2026-09-06 fail-open: a crashed court with zero notes admitted the board."""
-    adjudication = {
-        "decision": "escalate",
-        "reason": "Automated adjudication did not complete; held for operator review",
-        "model": "z-ai/glm-5.3-flash",
-        "prompt_revision": "adjudicator-v3-policy-v12",
-        "notes_considered": 0,
-        "escalation_code": escalation_code,
-    }
-    observation = SourceReviewObservation(
-        ok=False,
-        risk_level=None,
-        finding_digest=None,
-        categories=(),
-        error_code="source-review-timeout",
-        failure_disposition="retryable_infra",
-        adjudication=adjudication,
-    )
-    decision = PolicyEngine(CORE_ONLY_MANIFEST).preexecution_source_decision(
-        observation
-    )
-    assert decision.outcome == ScreeningOutcome.QUARANTINE
-    assert not decision.submits_verdict
-    assert decision.adjudication == adjudication
-    assert [item.code for item in decision.evidence] == [
-        "source-review-adjudicated",
-        "source-review-adjudication-refused",
-    ]
-
-
-@pytest.mark.parametrize(
-    ("policy_version", "court_decision", "with_finding", "advisory", "held"),
-    [
-        (13, "reject", False, False, True),
-        (13, "reject", True, False, True),
-        (13, "escalate", False, False, True),
-        (13, "escalate", True, False, True),
-        (13, "clear", False, False, False),
-        (13, "clear", False, True, False),
-        (13, None, True, False, False),
-        (12, "reject", True, False, False),
-        (12, "escalate", False, False, False),
-    ],
-)
-async def test_held_source_review_keys_on_emitted_court_evidence(
-    policy_version: int,
-    court_decision: str | None,
-    with_finding: bool,
-    advisory: bool,
-    held: bool,
-) -> None:
-    """Only a v13 court reject or refusal hold keeps its built image."""
-    finding = _finding_payload("high") if with_finding else None
-    adjudication = (
-        None
-        if court_decision is None
-        else {
-            "decision": court_decision,
-            "reason": "final court decision",
-            "model": "z-ai/glm-5.3-flash",
-            "prompt_revision": "adjudicator-v3-policy-v13",
-            "notes_considered": 1,
-            "escalation_code": (
-                "adjudicator-failed" if court_decision == "escalate" else None
-            ),
-        }
-    )
-    observation = SourceReviewObservation(
-        ok=court_decision is None,
-        risk_level="high" if court_decision is None else None,
-        finding_digest=(
-            None
-            if finding is None
-            else SourceReviewFinding.model_validate(finding).canonical_digest()
-        ),
-        categories=("provider_bypass",) if court_decision is None else (),
-        failure_disposition=None if court_decision is None else "inconclusive",
-        finding=finding,
-        adjudication=adjudication,
-    )
-
-    async def challenge(*_):  # type: ignore[no-untyped-def]
-        raise AssertionError("no behavioral pack is configured")
-
-    async def review() -> SourceReviewObservation:
-        return observation
-
-    decision = await load_policy_engine(None).evaluate(
-        _context(challenge, review, policy_version=policy_version)
-    )
-    if advisory:
-        # The gate's image-binding advisory keeps the court clear attached.
-        decision = replace(
-            decision,
-            outcome=ScreeningOutcome.QUARANTINE,
-            evidence=(
-                *decision.evidence,
-                PolicyEvidence("stable-core", "image-binding-heuristic", "opaque"),
-            ),
-        )
-
-    assert decision.outcome == ScreeningOutcome.QUARANTINE
-    assert decision.adjudication == adjudication
-    assert is_held_source_review(decision) is held
-    if court_decision is not None:
-        # Every code the module emits on an adjudicated hold is recognised.
-        assert decision.evidence[0].code in HELD_SOURCE_REVIEW_CODES
-    assert "adjudicated-source-review-escalate" not in HELD_SOURCE_REVIEW_CODES

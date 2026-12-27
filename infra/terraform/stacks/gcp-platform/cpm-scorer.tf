@@ -87,9 +87,9 @@ resource "google_iam_workload_identity_pool" "cpm_scorer_aws" {
     }
   }
 
-  # Pool administration comes from the shared grant in screener-fleet-x509.tf,
+  # Pool visibility comes from the shared grant in screener-fleet-x509.tf,
   # which exists while any of the WIF pools is enabled.
-  depends_on = [google_project_iam_member.screener_fleet_x509_pool_admin]
+  depends_on = [google_project_iam_member.screener_fleet_x509_pool_viewer]
 }
 
 resource "google_iam_workload_identity_pool_provider" "cpm_scorer_aws" {

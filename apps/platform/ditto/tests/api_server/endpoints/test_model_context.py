@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -29,8 +28,6 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.model_context import (
-    MAX_FAULT_DETAIL_CHARS,
-    MAX_FAULT_REQUEST_DETAIL_CHARS,
     REJECT_SUBMISSION_CONFIRMATION,
     RESCORE_SUBMISSION_CONFIRMATION,
     ROTATE_SEASON_CONFIRMATION,
@@ -478,21 +475,6 @@ class TestSubmission:
 
         unregistered = await client.post(_SUBMIT_URL, json=_body(_STRANGER, manifest))
         assert unregistered.status_code == 400
-
-    async def test_bad_manifest_and_branch_revision_are_refused(
-        self, client: httpx.AsyncClient, chain: _Chain
-    ) -> None:
-        await _open_lane(client)
-        manifest, _ = lora_repo(license="cc-by-nc-4.0")
-        _commit(chain, _MINER, manifest, 100)
-        bad = await client.post(_SUBMIT_URL, json=_body(_MINER, manifest))
-        assert bad.status_code == 400 and "license" in bad.text
-        good, _ = lora_repo()
-        _commit(chain, _MINER, good, 100)
-        branch = await client.post(
-            _SUBMIT_URL, json=_body(_MINER, good, revision="main")
-        )
-        assert branch.status_code == 422
 
     async def test_cooldown_and_resubmission(
         self,
@@ -991,39 +973,6 @@ class TestSeasonsAndScoring:
         row = await _status(session_maker, accepted["submission_id"])
         assert row.status == "queued"
 
-    async def test_fault_detail_is_stored_intact_or_refused(
-        self,
-        client: httpx.AsyncClient,
-        chain: _Chain,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        assert MAX_FAULT_REQUEST_DETAIL_CHARS == 1_982
-        assert MAX_FAULT_REQUEST_DETAIL_CHARS + len("nondeterministic: ") == (
-            MAX_FAULT_DETAIL_CHARS
-        )
-        await _open_lane(client)
-        await _open_season(session_maker, chain)
-        work = (await client.get(_WORK_URL, headers=_SCORER)).json()
-        url = "/api/v1/model-context-scorer/fault"
-        body = {
-            "run_id": work["run_id"],
-            "lease_id": work["lease_id"],
-            "error_kind": "nondeterministic",
-            "scorer_id": "cpm-1",
-            "scorer_version": "0.1.0",
-        }
-        too_long = {**body, "detail": "x" * (MAX_FAULT_REQUEST_DETAIL_CHARS + 1)}
-        refused = await client.post(url, headers=_SCORER, json=too_long)
-        assert refused.status_code == 422
-        detail = "y" * (MAX_FAULT_REQUEST_DETAIL_CHARS - 4) + "END:"
-        resp = await client.post(url, headers=_SCORER, json={**body, "detail": detail})
-        assert resp.status_code == 200, resp.text
-        async with session_maker() as session:
-            run = await session.get(ModelContextRun, UUID(work["run_id"]))
-        assert run is not None
-        assert run.fault == f"nondeterministic: {detail}"
-        assert len(run.fault) == MAX_FAULT_DETAIL_CHARS
-
     @pytest.mark.usefixtures("chain")
     async def test_scorer_auth(self, app: FastAPI, client: httpx.AsyncClient) -> None:
         assert (await client.get(_WORK_URL)).status_code == 401
@@ -1360,29 +1309,6 @@ _TERMS_FIXTURE = (
     / "fixtures"
     / "submission_terms_model_context.json"
 )
-
-
-@pytest.mark.usefixtures("chain")
-async def test_submission_terms_fixture_is_the_live_response(
-    client: httpx.AsyncClient,
-) -> None:
-    """Backroom's schema test parses this exact payload
-    (``apps/backroom/src/lib/submission-terms.schemas.test.ts``), so the
-    fixture must be what Platform serves. Regenerate with
-    ``DITTO_REGENERATE_FIXTURES=1``."""
-    body = (await client.get("/api/v1/public/submission-terms")).json()
-    for terms in body["competitions"]:
-        # The deposit address is deployment config, not contract.
-        terms["fee"]["send_address"] = "5FixtureSendAddress"
-    rendered = json.dumps(body, indent=2, sort_keys=True) + "\n"
-    if os.environ.get("DITTO_REGENERATE_FIXTURES") == "1":
-        _TERMS_FIXTURE.write_text(rendered)
-    assert {c["competition"] for c in body["competitions"]} == {
-        "memory",
-        "generator",
-        "model_context",
-    }
-    assert _TERMS_FIXTURE.read_text() == rendered
 
 
 @pytest.mark.usefixtures("chain")

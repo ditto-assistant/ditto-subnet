@@ -3,11 +3,10 @@
 `get_agent_source_release_evidence` reads exact-artifact publication evidence
 without downloading source. With `candidateAgentId`, its reference time is
 that submission's upload, and its policy revision is the one effective then.
-The result distinguishes conservative eligibility/publication timing from
-actual exact-SHA anonymous public handoffs, which remain evidence after a
-longer embargo or status change. Missing fetch rows do not prove that source
-was private: the audit is fail-open and an earlier shorter release window may
-be omitted. Private operator/validator reads never count. Only `backroom:read`
+`derived_eligibility_at` is when the source first became downloadable under any
+policy revision, so it stands after a longer embargo or `disclosure = never`.
+It is separate from actual exact-SHA anonymous public handoffs. Missing fetch
+rows do not prove that source was private: the audit is fail-open. Private operator/validator reads never count. Only `backroom:read`
 is needed; no URL, IP, requester identity or source bytes are returned.
 
 `get_first_seen_proof` (`backroom:read`, SN-521) reads Platform's append-only
@@ -20,6 +19,16 @@ upload inclusion and strict upload order offline against the public checkpoint
 feed (`GET /api/v1/public/first-seen/checkpoints`) without trusting Backroom.
 Only hashes and a keyed `owner_commitment` are returned — never source bytes,
 raw coldkeys, or raw hotkeys.
+
+`get_ditto_account_links` (`backroom:read`) reads
+`GET /api/v1/admin/ditto-account-links` to inspect live `DITTO_LINK_*`
+activation/config flags (`enabled`, `issuer`, `redirect_url`, `return_url`,
+`allow_spend_scope`, `client_id_configured`, `client_secret_configured`,
+`callback_challenge_configured` — never secrets or challenge tokens), aggregate
+active link counts (`miner_hotkey_links_active`, `coldkey_links_active`,
+`credits_spend_enabled_count`, `pending_attempts`), and optional exact-filtered
+active `miner_ditto_links` and `coldkey_ditto_links` rows (by `hotkey`,
+`coldkey`, or `dittoUserId`; bounded `limit` 1–100, default 25; no email PII).
 
 `get_screening_verification_readiness` also reports the existing source-review
 job for that exact agent and attempt, when present. It checks the current
@@ -61,6 +70,18 @@ a validator that does not advertise `fresh_verified`
 `source_free_screened_images=true` reports `serviceable_slots = 0` with slot
 reason `source_free_required` here, and `health = "critical"` with an explicit
 `health_reasons` entry in `get_validator_fleet`.
+
+Each `get_validator_capacity` row also carries `run_health` (#2921): the
+validator's canonical runs on the active benchmark over the last
+`run_health_window_hours` (48), compared with the other validators that ran the
+same agents. `median_peer_run_ratio` is its run divided by the peers' median
+run on the same agent, published only from five shared runs. `dropped_leases`
+counts expired leases on agents a peer scored, excluding fleet causes the
+platform names and agent-owned verdicts, and `seed_deadline_expiries` the ones
+stopped in `starting_harness` at the scorer's `/seed` deadline. `reasons`
+(`slow_runs` at a 1.75x ratio, `peer_scored_expiries` at three drops and 20%,
+`seed_deadline_expiries` at two) flag a host that heartbeats healthy and
+serving while running slowly or dropping leases. It is telemetry only.
 
 `get_validator_fleet` exposes per-validator `source_free_screened_images` and
 `scorer_benchmarks_status` (alongside `scorer.status` and
@@ -159,6 +180,43 @@ exact would-trigger count, and up to 20 rows (100 at most) with each agent's
 composite, modified z-score and evidence. Held agents are not replayed. Each
 row is judged against today's ledger, not the ledger at its own finalization.
 The tool opens no hold and changes no setting.
+
+`get_transform_audit` reads reproduce-under-transform audit posture and
+append-only `score_audit_log` telemetry through
+`GET /api/v1/admin/transform-audit` with `backroom:read`. It reports the public
+derivation rate (`audit_bps = 2500`), Platform's binomial-test thresholds
+(`audit_alpha = 0.01`, `min_discordant = 6`), `platform_hold_enforced = false`
+(observational only; automatic score holds are retired), and the Go scorer's
+unconditional v7+ enforcement metadata (`scorer_enforced_min_bench_version = 7`,
+`scorer_max_penalty = 0.40`). It returns exact `total_events`, `failed_count`,
+and `enforced_count` for the optional `benchVersion` scope, plus up to `limit`
+(default 20, max 100) newest-first events (optionally filtered with
+`failedOnly = true`) carrying `agent_id`, `bench_version`, `created_at`,
+`base_only`, `transform_only`, `discordant`, `pvalue`, `failed`, and
+`enforced`. Read-only; changes no setting, score, or hold.
+
+`get_quorum_integrity` reads within-quorum spread, tight-pair agreement
+collusion signals, per-validator deviation summaries, and transcript-digest
+coverage for finalized (`scored`/`live`) quorums on one benchmark version
+(active by default) through `GET /api/v1/admin/quorum-integrity`. Unlike
+`list_score_outliers`, it captures both single-outlier quorums and three-way
+`broad_spread` splits (`max - min >= minSpread`, default `0.15`), and ranks
+validator pairs sharing at least `minSharedQuorums` (default `3`) quorums by
+how often they form a tight pair (`|a - b| <= tightPairGap`, default `0.03`)
+far from the third validator (`|third - median(a, b, third)| >= minSpread`),
+split into `pair_higher_count` and `pair_lower_count`. Read-only; requires
+`backroom:read`.
+
+`list_score_outliers` reads active-era three-score quorums with one unambiguous
+validator extreme (`deviation >= 0.15` and `>= 2x` peer spread) through
+`GET /api/v1/admin/score-outliers`, along with replacement/queue readiness
+flags and the exact snapshot needed for `replace_validator_score`. Read-only;
+requires `backroom:read`.
+
+`get_transcript_mirror_settings` reads the audited public transcript mirror
+toggle (current revision and history) through
+`GET /api/v1/admin/transcript-mirror-settings`. Read-only; requires
+`backroom:read`.
 
 `get_continual_retest_diagnostic` explains, for one exact agent UUID, what
 `get_leaderboard` and `get_agent_scores` cannot: why a scored generation is or
@@ -284,8 +342,8 @@ opens, once it is scored or void.
   - `get_generator_competition_settings` returns the policy, including the
     round knobs (`epochs_per_round`, columns, reference agents, privacy
     window, on-chain commitment and `validator_rounds_enabled`) and
-    `upload_fee_required`. A Platform that predates the fee field reads as
-    `false`.
+    `upload_fee_required` and `uploads_paused`. A Platform that predates
+    either field reads it as `false`.
   - `list_generator_submissions` and `get_generator_submission` return
     identity, status, qualification and latest round score, never source.
   - `list_generator_source_files`, `search_generator_source` and
@@ -316,6 +374,28 @@ opens, once it is scored or void.
     and never on the ledger: it only orders the challenger queue. The lane
     ships off (`prescreen_enabled`) because it spends inference; enable it only
     with explicit approval.
+  - `get_generator_single_pass` reads the single-pass scorer, which gives a
+    never-scored generator its first `round_score` while
+    `popi_settings.single_pass_generator_gate` pauses rounds: mode, blockers,
+    the queue in scoring order (paid first, then oldest), its batches, and
+    `checks`: every recorded score not applied yet, with the step it still
+    needs (`rerun`, `oracle`, `second_pass`, or `final`), the independent
+    agents behind it, which oracle answered (`oracle`, with earlier ones whose
+    answers no longer count in `retired_oracles`), and why an oracle check is
+    held. `oracle_validators` counts the online validators that can run the
+    current one.
+    With `batchIndex` it returns one batch's evidence: panel, runs, seed once
+    closed, scores, the families each generator emitted, and metered panel and
+    oracle cost. The
+    scorer ships off (`single_pass_mode`) because it spends inference, and it
+    does not read `mode`. Do not set `mode=off` for it: that also stops dueling
+    seasons, and with them agent scoring. `uploads_paused` closes uploads
+    without stopping it. See `docs/popi-migration.md`, Step 4.3.1.
+  - `rule_generator_oracle` (`RULE ORACLE {batch} {column} ACCEPT|RERUN`,
+    audited reason) rules on the oracle's answers for one single pass. An
+    oracle that solved none of 8 or more cases (`oracle_unbelieved`) fails
+    nobody until `accept`; `rerun` drops the stored answers, keeps their
+    receipts and asks again. It writes no score.
   - `get_generator_scorer` returns what each generator scorer advertised on
     its last work poll (version, min/max cases, grading versions, build
     revision, last seen) and whether the live one accepts the governing
@@ -365,8 +445,11 @@ opens, once it is scored or void.
     - the scored matrix;
     - what a round opened now would freeze, and every blocker;
     - the round driver's last tick.
-  - `get_generator_round_dataset` (`backroom:artifact:read`) downloads a
-    closed round's exact dataset to reproduce it.
+  - `get_generator_round_dataset` (`backroom:artifact:read`) pages a closed
+    round's exact dataset bytes to reproduce it. A whole dataset (5.4 MB for
+    an 8-column round) exceeds one MCP tool result (1 MiB), so each call
+    returns at most 512 KiB from `offset` with `next_offset`; concatenate the
+    decoded chunks until `next_offset` is null and check `dataset_sha256`.
   - `get_dueling_season` reads the dueling bench (bench v16+) seasons: the
     target version (shadow while only rolling out) and why no season can
     open; the open, committed and recent seasons; or one season by id with
@@ -375,6 +458,26 @@ opens, once it is scored or void.
     counts. The secret and season seed appear only once a season is revealed.
   - `list_dueling_slices` lists slice preparations (one per season and run
     seed) with status, attempts, latency and digests, never the bytes.
+  - `get_dueling_slice_archive` shows old slice bytes moving from Postgres to
+    private object storage (settings, bytes in the database and archived,
+    failures, growth) and the database host's disk with the estimated days
+    until full. `verifyPreparationId` checks one archived object's digest.
+  - `list_generator_source_releases` lists one row per paid or pinned miner
+    generator (neither: no row, the source stays private) with
+    `release_reason` (`pinned`, `paid`, `pinned_and_paid`), `first_paid_at`,
+    both clocks (`pinned_release_at`, `paid_release_at`), the notice clock
+    (`notice_release_at` = `created_at` + embargo), `release_at` (the earlier
+    of pinned and paid, never before the notice clock: no source goes public
+    less than the embargo after its countdown first appeared) and its
+    `release_basis` (`pinned`, `paid` or `notice`), and status (`held` = paid
+    but rejected or copy-held, so no paid clock runs; `withheld` = unreleased
+    while the policy is `disclosure = never`, when no clock leads to a
+    release). Miners read the same clocks, or `withheld`, at public
+    `GET /public/dueling/generator-sources`. `payment_replay` shows the
+    `first_paid_at` replay watermark: each season tick replays only the ledger
+    epoch pins after `processed_through`; `full_replays` counts whole-history
+    replays (`initial` once, then `history_changed` when a late pin or round,
+    a backdated qualification or a cleared copy hold changes data before it).
   - `list_generator_promotion_candidates` returns discriminating round cases.
   - `get_generator_board` returns the ledger validators fold.
 - **Writes (`backroom:write`, actor recorded):**
@@ -385,6 +488,12 @@ opens, once it is scored or void.
     `effective_competition_fees`), which inherits the default `feeAmountRao`
     until `set_submission_cooldown` `competitionFees` gives generator its own
     price; one payment funds one upload across both lanes. It ships `false`.
+    To close uploads, set `uploads_paused=true` and leave `mode` alone: new
+    uploads are refused with no fee, and seasons, slices, qualification,
+    rounds and pay keep running. `mode=off` also stops dueling seasons, and
+    every bench v16+ agent run needs a dueling slice, so it stops agent
+    scoring. Platform refuses `mode=off` or `dueling_enabled=false` while such
+    a bench is active or rolling out unless `overrideDuelingStop` is set.
   - `register_default_generator` (`REGISTER DEFAULT GENERATOR`) registers the
     public generator that fills empty counted columns.
   - `tick_generator_rounds` runs one idempotent round-driver tick now.
@@ -398,15 +507,18 @@ opens, once it is scored or void.
     quiet validator's round lease.
   - Frontier cases. A round case no two independent panel owners solved is
     `unsolved`, but every agent failing a case does not prove it broken.
-    With `frontier_weight > 0` and `frontier_oracle_agent_id` set, a scored
-    round's unsolved miner-column cases go to the frontier oracle (that
-    reference agent, answering each case from a bounded context derived from
-    its answer key) on a validator whose scorer runs
-    `generator-frontier-oracle-v1`. Cases it passes are attested, and each
+    With `frontier_weight > 0` and `frontier_oracle` set to `builtin`, a scored
+    round's unsolved miner-column cases go to the oracle built into the scorer,
+    seeded with the column's whole memory exactly as the panel was, on a
+    validator whose scorer has the version Platform counts
+    (`generator_frontier_oracle_builtin`). With none online the round waits. No
+    uploaded agent can be the oracle. Cases it passes are attested, and each
     column's secret-seed audit sample waits for a ruling.
     `list_generator_frontier_audits` is the queue and
     `get_generator_round_frontier` the round's lane (candidates, oracle
     results, attestations, audits, applied credit, pre-frontier scores).
+    `oracle_name` says which oracle answered; an open lane whose oracle is not
+    `oracle_current` is held until it is re-run.
     `get_generator_frontier_audit` (`backroom:artifact:read`, private case
     content) shows each sampled case's question, gold, declared competitors,
     cited evidence, panel and oracle scores, and the user's visible memory
@@ -414,7 +526,8 @@ opens, once it is scored or void.
     (`RULE FRONTIER AUDIT {round} {column} VALID|INVALID`) keeps the
     column's attestations or, naming the invalid sampled cases, voids all of
     its frontier credit for the round; the round settles once every audit is
-    ruled, after `frontier_audit_grace_hours`, or when the oracle times out.
+    ruled, after `frontier_audit_grace_hours`, and is held when the oracle times out or solves none of a
+    column's 8 or more cases.
     `settle_generator_round_frontier` (`SETTLE GENERATOR FRONTIER {round}`)
     settles it now. `rerun_generator_round_frontier`
     (`RERUN GENERATOR FRONTIER {round}`) re-runs a held or zero-credit settled
@@ -424,7 +537,7 @@ opens, once it is scored or void.
     snapshot and re-runs it. `preview_generator_frontier_affected_datasets`
     (`backroom:read`) produces a dry-run report of active qualified non-top-N
     datasets whose latest scored round had unsolved cases in a broken-oracle
-    window (held or zero-credit settled; pair `includeNoFrontierLane: true`
+    window (held, zero-credit settled, or settled by a retired oracle; pair `includeNoFrontierLane: true`
     with an explicit `minRoundIndex`/`maxRoundIndex` window);
     `reselect_generator_frontier_affected_datasets` (`dryRun: true` by default;
     `RESELECT FRONTIER AFFECTED DATASETS` when `dryRun: false`) records an
@@ -433,17 +546,15 @@ opens, once it is scored or void.
     clearing `round_score`, overtaking genuinely new waiting miners, or
     altering live ledger verdicts or top-N counted columns. Until a round
     settles it pays its unattested score.
-    With `frontier_escalation_agent_id` set (off by default), the oracle's
-    report does not open the audits yet: a stronger escalation agent
-    re-checks a capped, secret-seed sample of the cases the oracle failed,
-    and its passes join the attestations and the same audit.
-    `get_generator_round_frontier` shows it as `escalation` (selected cases,
-    skipped columns and why, outcome, results); the knobs are in
-    `get_generator_competition_settings`.
   - `rotate_dueling_season` (`ROTATE DUELING SEASON`, audited reason) closes
     the open dueling season at the next round boundary, or on the next
     round-driver tick with `immediate: true`; the next season opens at the
     following boundary on a fresh battery. Columns are never swapped in place.
+  - `set_dueling_slice_archive` (`APPLY DUELING SLICE ARCHIVE SETTINGS`)
+    appends one archive settings revision: `off` (default), `dry_run`, `copy`
+    or `archive`. `restore_dueling_slice` (`RESTORE DUELING SLICE {id}`) puts
+    one archived slice's verified bytes back in Postgres. Runbook:
+    `apps/platform/docs/dueling-slice-archive.md`.
   - `retry_dueling_slice_preparation` (`RETRY DUELING SLICE {id}`, audited
     reason, `expectedStatus: failed` plus the exact `expectedError`) re-queues
     one failed slice preparation of an open season (attempts kept, error
@@ -592,7 +703,7 @@ Three scopes, in ascending sensitivity:
 |---|---|
 | `backroom:read` | Every read. Required for any connection. |
 | `backroom:artifact:read` | Miner-submitted source and sensitive diagnostics: tarball URLs, whole-archive downloads (agent tarballs and generator source), file listings, source search, copy/lineage/baseline diffs, and sanitized private screening failure details. |
-| `backroom:write` | Mutations, including `set_emission_allocation` and `set_burn_settings`, which move TAO, `queue_treasury_manual_transfer`, which moves SN118 alpha, and `execute_airdrop`, which settles an airdrop run (rehearsal-only today). |
+| `backroom:write` | Mutations, including `set_emission_allocation` and `set_burn_settings`, which move TAO, `queue_treasury_manual_transfer`, which moves SN118 alpha, and `execute_airdrop`, which records a run or verifies external alpha receipts. |
 
 Two independent gates apply to every privileged call. The grant must carry the
 scope, **and** the operator's account must still resolve to `write` through
@@ -733,17 +844,39 @@ runs. The `idempotency_key` names the run forever:
   it `dispatching`, and an executor error leaves it `uncertain`; both wait for
   reconciliation. A row still `dispatching` after ten minutes is counted in
   `stale_dispatching` and puts the run in `needs_attention`. Reconciling a row
-  needs evidence from the asset's settlement system, so the reconcile tool
-  ships with the first live executor (SN-490).
+  needs evidence from the asset's settlement system, so manual alpha uses the confirmed retry below.
 - The same key with different inputs is refused.
 
 After a timeout, retry with the same key, never a new one.
 
-Only simulated rehearsal executors exist, so every run is a rehearsal and
-nothing moves. A `live` run is refused for every asset until SN-490 decides
-what an airdrop pays and a reviewed live executor and funding source are
-wired in. `list_airdrop_runs` reports the caps, executors and funding source
-in force.
+#### Manual alpha settlement
+
+Default deployments offer rehearsals only. Credits remain simulated. Live
+alpha never signs or broadcasts from Platform. Use dedicated approved custody
+and keep private keys outside the service. This feature cannot redirect the
+Gamma collector or grant a signer permission to spend.
+
+1. After funding approval, configure DITTO_ALPHA_AIRDROP_POLICY as a JSON
+   object with source (public Finney coldkey), reserve_rao and cap_rao.
+   The hard ceiling is 20,000 alpha per live batch and 8,000 per row.
+   The existing 10-alpha rehearsal limit stays in place.
+2. Preview in live mode. Independently review the source, reserve, recipients,
+   prior payments, amounts and digest. A separate deployment approver pins
+   approved_digest to this exact preview. Re-preview after the rollout.
+3. Confirm once. Inspect get_airdrop_run. An uncertain intent is unpaid
+   until proven. Never infer that a missing receipt means a transfer failed.
+   Before external signing, reconcile outstanding intents and check the
+   approved balance, reserve and signing policy again. Use a dedicated
+   source with no concurrent spending. Sign only once per recipient key.
+4. Retry the identical confirmed execute_airdrop request with receipts,
+   a map from recipient coldkey to a finalized "block:index" string.
+   Submit small subsets as transfers finalize. A proof must be a successful,
+   direct SN118 transfer_stake after the row was claimed. Proxy and batch
+   calls are unsupported. Retries with receipts only reconcile existing rows.
+   Resolve discrepancies against chain history before proceeding.
+5. Verify settled totals and individual receipts. Remove the policy after
+   reconciliation. Changing terms, prior amounts or the key requires a new
+   approval. Never rotate to another batch while payments remain unresolved.
 
 ### SN117 gamma route (EveryFrame video reserve)
 
@@ -840,6 +973,42 @@ manifest an operator reads to decide *what exists* — today
 the platform's whole listing rather than a page, because a row silently missing
 from page one is evidence the reviewer never learns to ask for.
 `mcp.server.test.ts` pins each tool's bound.
+
+## Subnet watcher support
+
+An automated watcher (a Ditto workflow or Ditto Code job) watches SN118,
+replies to miners, files GitHub issues, dispatches coding jobs, and asks
+miners to review pull requests. Backroom never performs those external
+actions. It gives the watcher read and prepare tools, and an audit log:
+
+- `get_miner_status_brief` reads only public projections: the public miner
+  profile and agent summaries. Everything it returns is safe to quote to that
+  miner.
+- `prepare_miner_reply`, `prepare_github_issue` and
+  `prepare_pr_review_request` scan text bound for Discord or a public
+  repository (`src/lib/public-text-guard.ts`). They build the body and the
+  `gh` argv and return `ready`. They send, file and post nothing.
+  `merge_policy` on a review request is fixed: the requester never merges,
+  approves or enables auto-merge.
+- `record_watcher_event` / `list_watcher_events` read and append Platform's
+  append-only `watcher_events` log (`/api/v1/admin/watcher-events`). The
+  append needs only `backroom:read`, which makes it the single entry in
+  `TELEMETRY_APPEND_TOOL_NAMES`. It records self-reported telemetry with the
+  operator as actor and changes no subnet state. `eventId` makes it
+  idempotent (same content and actor). Before calling Platform, Backroom runs
+  `scanPublicText(..., 'public_repo')` over `summary`, `details`, and
+  `externalUrl` and refuses on blockers (credentials, bearer tokens, presigned
+  URLs). Platform enforces a per-actor 24-hour event cap, and the table trigger
+  permits only one-time redaction (`redacted_at`, nulling `summary`/`details`)
+  and deletion of rows older than 90 days.
+- `get_backroom_access` reports `session_expires_at`. An unattended client
+  stops working at that time, because tokens never outlive the operator
+  session.
+
+How a Ditto Code job reaches this server (the job owner's personal
+`sn118_backroom` connection through the Router, at read level), the 7-day
+re-authorization, and the full gap list are in
+[`docs/backroom-gaps.md`](../../../docs/backroom-gaps.md).
 
 ## Independent V13 replay process identity
 
@@ -1435,11 +1604,11 @@ rehearsal funding only: fees and transfers are simulated, and no funds move.
 | `reassign_bounty_reviewer` | a new reviewer; overdue reviews get one more window |
 | `control_bounty_slot` | cancel (refunds a paid fee) or reopen (retains a final one; a rejected or expired slot after its 3-day appeal window) |
 | `decide_bounty_appeal` | uphold (fresh delivery window) or deny; never by its reviewer |
-| `award_bounty_claim` | an award on accepted work, within the pool its claim signed |
-| `set_bounty_payout_policy` | a new revision of the approval thresholds |
-| `approve_bounty_obligation` | one approval binding payee, amount and policy revision |
-| `dispatch_bounty_obligation` | one dispatch of an approved round |
-| `reconcile_bounty_transfer` | the settled outcome of a dispatched or uncertain transfer |
+| `award_bounty_claim` | an award on accepted work (`amountAlphaRao` or `amountCredits`), within the pool its claim signed |
+| `set_bounty_payout_policy` | a new revision of the approval thresholds (alpha rao + optional Ditto credits limits) |
+| `approve_bounty_obligation` | one approval binding payee, amount (`amountAlphaRao` or `amountCredits`), and policy revision |
+| `dispatch_bounty_obligation` | one dispatch of an approved round (holds cleanly on `payee_ditto_account_unlinked` for `ditto_credits`) |
+| `reconcile_bounty_transfer` | the settled outcome of a dispatched or uncertain transfer (chain receipt, Ditto credit lookup, or different-operator abandon) |
 | `record_bounty_fact` | a public merge, deployment or adoption fact |
 | `record_bounty_evaluation` | an estimate or actual of one evaluation metric, superseding the entry `expectedEntryId` names |
 | `decide_bounty_evaluation` | expand, revise or stop the pilot, with integration status and reasons, superseding `expectedDecisionId` |
@@ -1562,6 +1731,57 @@ The lane ships disabled and carries no score. To enable it, send
 `{enabled: true, model: "typesafe/jev-1.14", ...}`, always an exact version.
 Omitting `decision_lane` keeps the current value. The lane authenticates with
 the relay's existing OpenRouter key, and it needs no other credential.
+
+## Per-run cost ceiling (#3271)
+
+`set_inference_concurrency_settings` carries three optional cost fields:
+
+- `run_cost_ceiling_microusd`: ledger micro-USD one run's grant may settle,
+  1 to 1,000,000,000, or `null` for none;
+- `cost_ceiling_mode`: `off` (default), `shadow` or `enforce`;
+- `case_cost_report_microusd`: a report-only per-case threshold, at most the
+  ceiling, or `null`.
+
+Ledger cost is receipted units times the list prices stamped on the grant at
+mint, summed over every lane. It is never the provider bill. The ceiling and
+mode are stamped on each new grant, so a revision governs the next lease. A
+write that omits all three keeps them; `null` clears one. Shadow and enforce
+need a ceiling. `get_inference_concurrency_settings` returns them, and a
+Platform that predates them reads as no ceiling, mode `off`. The Inference
+concurrency page edits them and sends them only when changed.
+
+Roll out in order: ship the 4110-aware scorer, run `shadow`, and switch to
+`enforce` only once the validator fleet runs that scorer. An older broker
+reads 4110 as a platform fault and re-leases the run.
+
+`get_inference_ledger_cost_distribution` sizes the ceiling. It is backed by
+`GET /api/v1/admin/inference-ledger-cost-distribution?hours=168` (1–744) and
+reads leases that **ended** in the window, per bench version:
+
+- p50/p95/p99/max and total ledger cost per run;
+- `shadow_grants`, `enforce_grants`, `would_decline` (shadow admissions
+  enforce would have refused) and `grants_with_would_decline`;
+- `cost_wall_grants`: enforced grants that reached their ceiling;
+- `unbooked_grants`: leases that receipted usage but booked no ledger cost
+  (settled before the ledger existed, or minted without list prices). A grant
+  minted with list prices that books 0 is a genuine zero-cost run and counts.
+  Unbooked grants are left out of every figure.
+
+The ceiling, mode and case threshold in force are returned for comparison.
+
+`get_inference_failure_taxonomy` adds `allowance_walls` over
+`allowance_window_seconds` (1 hour, 1 day, 7 days). It counts the scoring
+grants that reached a run wall, split into `request`, `token` and `cost`
+(an enforced ceiling), in admission's order: cost, then token, then request.
+That is the Platform-side record behind a run that ends as
+`inference_allowance_exhausted`; it reads the grant meters the Platform bills
+from, because the scorer's `diagnostics.wall` never reaches the Platform.
+`unknown` is a grant marked exhausted whose meters prove no wall, such as a v1
+grant. It is reported, never folded into a named wall.
+
+`peek_inference_trace` summaries carry `ledger_cost_microusd` (what the call
+booked) and `ledger_cost_after` (the grant's settled total) when the relay
+settled the call. Older records leave both null.
 
 ## Inference cost attribution
 

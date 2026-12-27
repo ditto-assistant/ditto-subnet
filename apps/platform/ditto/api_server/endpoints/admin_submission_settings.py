@@ -43,6 +43,9 @@ from ditto.api_server.generator_competition import load_settings
 from ditto.api_server.model_context_competition import (
     load_settings as load_model_context_settings,
 )
+from ditto.api_server.model_training_competition import (
+    load_settings as load_model_training_settings,
+)
 from ditto.api_server.readmission import activation_state
 from ditto.db.models import (
     OwnerSubmissionCooldownRevision,
@@ -131,9 +134,11 @@ async def get_settings(
     resolved = resolve_submission_settings(latest, payment_address="")
     generator = (await load_settings(session)).settings
     model_context = (await load_model_context_settings(session)).settings
+    model_training = (await load_model_training_settings(session)).settings
     lane_switches = {
         "generator": generator.upload_fee_required,
         "model_context": model_context.upload_fee_required,
+        "model_training": model_training.admission_fee_mode != "off",
     }
     effective = []
     for competition in UPLOAD_COMPETITIONS:

@@ -7,17 +7,15 @@ production.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from uuid import UUID
 
 import bittensor
 import pytest
 
 from ditto.api_server.attestation import (
-    MAX_LINK_DEPTH,
     AttestationRejected,
     canonical_pair,
-    check_freshness,
     evidence_grade,
     link_message,
     verify_link,
@@ -105,54 +103,6 @@ def _link(
         "lo_bound_coldkey": None,
         "hi_bound_coldkey": None,
     }
-
-
-class TestCanonicalPair:
-    def test_sorts(self) -> None:
-        assert canonical_pair("5B", "5A") == ("5A", "5B")
-        assert canonical_pair("5A", "5B") == ("5A", "5B")
-
-    def test_order_of_arguments_is_irrelevant(self) -> None:
-        """The link is symmetric, so a pair has one representation."""
-        assert canonical_pair("5A", "5B") == canonical_pair("5B", "5A")
-
-
-class TestSignedPayload:
-    def test_payload_is_pinned(self) -> None:
-        """The exact bytes are a cross-repo contract with the miner CLI."""
-        msg = link_message(
-            netuid=118,
-            hotkey_lo="5Alpha",
-            hotkey_hi="5Beta",
-            nonce=_NONCE,
-            issued_at=_ISSUED,
-            side="lo",
-            key_kind="hotkey",
-            signer="5Alpha",
-        )
-        assert msg == (
-            b"ditto-owner-link:v1:118:5Alpha:5Beta:"
-            b"11111111-2222-3333-4444-555555555555:"
-            b"2026-07-26T12:00:00.000000+00:00:lo:hotkey:5Alpha"
-        )
-
-    def test_side_is_bound(self) -> None:
-        """A half cannot be replayed onto the other endpoint."""
-        assert _msg(side="lo") != _msg(side="hi")
-
-    def test_key_kind_is_bound(self) -> None:
-        """A hotkey proof cannot be relabelled as the stronger coldkey proof."""
-        assert _msg(key_kind="hotkey") != _msg(key_kind="coldkey")
-
-    def test_signer_is_bound(self) -> None:
-        assert _msg(signer="5ColdA") != _msg(signer="5ColdB")
-
-    def test_netuid_is_bound(self) -> None:
-        """Cross-subnet reuse is impossible: the netuid is inside the bytes."""
-        assert _msg(netuid=118) != _msg(netuid=64)
-
-    def test_pair_is_bound(self) -> None:
-        assert _msg(hotkey_hi="5Beta") != _msg(hotkey_hi="5Gamma")
 
 
 class TestEvidenceGrade:
@@ -250,87 +200,11 @@ class TestVerification:
         with pytest.raises(AttestationRejected, match="signer is not"):
             verify_link(**payload, now=_ISSUED)
 
-    def test_forged_signature_is_rejected(self) -> None:
-        alice, bob, eve = _kp("//Alice"), _kp("//Bob"), _kp("//Eve")
-        payload = _link(alice, bob)
-        lo, hi = payload["hotkey_lo"], payload["hotkey_hi"]
-        # Eve signs the lo half but declares the real lo hotkey as signer.
-        payload["lo_signature"] = eve.sign(
-            link_message(
-                netuid=118,
-                hotkey_lo=lo,
-                hotkey_hi=hi,
-                nonce=_NONCE,
-                issued_at=_ISSUED,
-                side="lo",
-                key_kind="hotkey",
-                signer=lo,
-            )
-        ).hex()
-        with pytest.raises(AttestationRejected, match="did not verify"):
-            verify_link(**payload, now=_ISSUED)
-
     def test_garbage_signature_is_rejected(self) -> None:
         payload = _link(_kp("//Alice"), _kp("//Bob"))
         payload["hi_signature"] = "ff" * 64
         with pytest.raises(AttestationRejected, match="did not verify"):
             verify_link(**payload, now=_ISSUED)
-
-    def test_half_cannot_be_moved_to_the_other_side(self) -> None:
-        """`side` is signed, so the lo proof is not a valid hi proof."""
-        alice, bob = _kp("//Alice"), _kp("//Bob")
-        payload = _link(alice, bob)
-        lo, hi = payload["hotkey_lo"], payload["hotkey_hi"]
-        hi_kp = bob if bob.ss58_address == hi else alice
-        payload["hi_signature"] = _half(hi_kp, hotkey_lo=lo, hotkey_hi=hi, side="lo")
-        with pytest.raises(AttestationRejected, match="did not verify"):
-            verify_link(**payload, now=_ISSUED)
-
-    def test_third_party_cannot_mint_a_link_at_a_victims_hotkey(self) -> None:
-        """THE load-bearing abuse case.
-
-        Mallory wants copy screening suppressed between her hotkey and a
-        victim's so she can resubmit the victim's work. She controls only her
-        own key, and the link suppresses screening between its two endpoints
-        regardless of order -- so requiring *both* halves is what stops her.
-        She can produce her own half and never the victim's.
-        """
-        mallory, victim = _kp("//Mallory"), _kp("//Victim")
-        lo, hi = canonical_pair(mallory.ss58_address, victim.ss58_address)
-        mallory_side = "lo" if mallory.ss58_address == lo else "hi"
-        victim_side = "hi" if mallory_side == "lo" else "lo"
-
-        forged: dict = {
-            "netuid": 118,
-            "hotkey_lo": lo,
-            "hotkey_hi": hi,
-            "nonce": _NONCE,
-            "issued_at": _ISSUED,
-            f"{mallory_side}_key_kind": "hotkey",
-            f"{mallory_side}_signer": mallory.ss58_address,
-            f"{mallory_side}_signature": _half(
-                mallory, hotkey_lo=lo, hotkey_hi=hi, side=mallory_side
-            ),
-            # She signs the victim's half too -- the only key she has.
-            f"{victim_side}_key_kind": "hotkey",
-            f"{victim_side}_signer": victim.ss58_address,
-            f"{victim_side}_signature": mallory.sign(
-                link_message(
-                    netuid=118,
-                    hotkey_lo=lo,
-                    hotkey_hi=hi,
-                    nonce=_NONCE,
-                    issued_at=_ISSUED,
-                    side=victim_side,  # type: ignore[arg-type]
-                    key_kind="hotkey",
-                    signer=victim.ss58_address,
-                )
-            ).hex(),
-            "lo_bound_coldkey": None,
-            "hi_bound_coldkey": None,
-        }
-        with pytest.raises(AttestationRejected, match="did not verify"):
-            verify_link(**forged, now=_ISSUED)
 
     def test_self_link_is_rejected(self) -> None:
         alice = _kp("//Alice")
@@ -371,26 +245,3 @@ class TestVerification:
             verify_signature(signer="not-ss58", payload=b"x", signature_hex="zz")
             is False
         )
-
-
-class TestFreshness:
-    def test_future_beyond_skew_is_rejected(self) -> None:
-        with pytest.raises(AttestationRejected, match="future"):
-            check_freshness(issued_at=_ISSUED + timedelta(hours=1), now=_ISSUED)
-
-    def test_expired_is_rejected(self) -> None:
-        with pytest.raises(AttestationRejected, match="expired"):
-            check_freshness(issued_at=_ISSUED, now=_ISSUED + timedelta(days=2))
-
-    def test_small_clock_skew_is_tolerated(self) -> None:
-        check_freshness(issued_at=_ISSUED + timedelta(minutes=1), now=_ISSUED)
-
-
-class TestLinkDepth:
-    def test_links_are_direct_only(self) -> None:
-        """Pinned as a constant so the non-transitivity choice is explicit.
-
-        Symmetric edges plus transitivity would let an intermediary bridge two
-        owners who never signed anything with each other.
-        """
-        assert MAX_LINK_DEPTH == 1

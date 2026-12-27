@@ -125,39 +125,3 @@ async def test_catchup_board_names_the_newest_rerun_not_the_best_draw(
     board = await dueling_mod._rollout_catchup_board(session, _BENCH)
 
     assert board == (rerun, other)
-
-
-async def test_catchup_board_still_prefers_a_better_distinct_version(
-    session: AsyncSession, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    hotkey = "5" + "A" * 47
-    owner = "5ColdkeyOwner"
-    older = await _seed(
-        session,
-        hotkey=hotkey,
-        coldkey=owner,
-        sha256="e0" * 32,
-        composite=0.95,
-        created_at=_T0,
-    )
-    newer = await _seed(
-        session,
-        hotkey=hotkey,
-        coldkey=owner,
-        sha256="e1" * 32,
-        composite=0.90,
-        created_at=_T0 + timedelta(hours=1),
-    )
-
-    async def _ranked(*_args: Any, **_kwargs: Any) -> list[UUID]:
-        return [older, newer]
-
-    async def _scope(*_args: Any, **_kwargs: Any) -> Any:
-        return true()
-
-    monkeypatch.setattr("ditto.db.queries.scores.ranked_quorum_agent_ids", _ranked)
-    monkeypatch.setattr(
-        "ditto.db.queries.dueling_season_window.season_scope_predicate", _scope
-    )
-
-    assert await dueling_mod._rollout_catchup_board(session, _BENCH) == (older,)

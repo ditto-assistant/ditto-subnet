@@ -20,6 +20,7 @@ import (
 	"github.com/ditto-assistant/model-relay/internal/postgres"
 	"github.com/ditto-assistant/model-relay/internal/relayhttp"
 	"github.com/ditto-assistant/model-relay/internal/testutil"
+	"github.com/ditto-assistant/model-relay/internal/traces"
 )
 
 const (
@@ -104,69 +105,6 @@ func seedFixture(t *testing.T, upstreamURL string, ceilingMicrousd int64, benchV
 func postSeedChat(f *pgFixture, nonce uuid.UUID) *httptest.ResponseRecorder {
 	body := []byte(seedChatBody)
 	return serve(f.deps, proxyRequest("/api/v1/inference/seed/chat/completions", seedChatBody, f.signedProxyHeaders(1, nonce, body)))
-}
-
-func TestSeedChatLanePinsModelMetersSeparatelyAndEnforcesCapWithoutKillingQA(t *testing.T) {
-	var calls atomic.Int32
-	var capturedModel string
-	// Each call: 50 prompt @ 52500 + 200 completion @ 81500 = 18.925 -> 19 microusd stamped.
-	// Provider bill is $0.000010 = 10 microusd (< 19 stamped), so stamped 19 wins.
-	// With ceiling = 15 microusd: 1st call crosses ceiling and completes; 2nd call declines 4110.
-	upstream := seedChatUpstream(t, 50, 200, 0.000010, &calls, &capturedModel)
-	f := seedFixture(t, upstream.URL, 15, 18, true)
-
-	w := postSeedChat(f, uuid.New())
-	if w.Code != http.StatusOK {
-		t.Fatalf("first seed call status = %d, body = %s", w.Code, w.Body.String())
-	}
-	if capturedModel != seedModelPin {
-		t.Fatalf("seed lane must force pinned model %q, got %q", seedModelPin, capturedModel)
-	}
-	if got := w.Header().Get(headerSeedCostSpentMicrousd); got != "19" {
-		t.Fatalf("seed cost spent header = %q, want 19", got)
-	}
-	if got := w.Header().Get(headerSeedCostCeilingMicrousd); got != "15" {
-		t.Fatalf("seed cost ceiling header = %q, want 15", got)
-	}
-
-	// Verify QA grant counters & status remain completely untouched!
-	var status string
-	var qaPrompt, qaComp, qaLedger, seedPrompt, seedComp, seedCost int64
-	err := f.pool.QueryRow(t.Context(),
-		`SELECT status, prompt_tokens, completion_tokens, ledger_cost_microusd,
-		        seed_prompt_tokens, seed_completion_tokens, seed_cost_microusd
-		   FROM inference_grants WHERE grant_id = $1`, f.grantID).
-		Scan(&status, &qaPrompt, &qaComp, &qaLedger, &seedPrompt, &seedComp, &seedCost)
-	if err != nil {
-		t.Fatalf("read grant: %v", err)
-	}
-	if status != "active" {
-		t.Fatalf("seed spend must never exhaust grant for QA; status = %q", status)
-	}
-	if qaPrompt != 0 || qaComp != 0 || qaLedger != 0 {
-		t.Fatalf("seed spend leaked into QA counters: prompt=%d comp=%d ledger=%d", qaPrompt, qaComp, qaLedger)
-	}
-	if seedPrompt != 50 || seedComp != 200 || seedCost != 19 {
-		t.Fatalf("seed counters mismatch: prompt=%d comp=%d cost=%d", seedPrompt, seedComp, seedCost)
-	}
-
-	// Second seed call must decline 4110 (cost_ceiling_exhausted) WITHOUT hitting upstream or exhausting grant.
-	w2 := postSeedChat(f, uuid.New())
-	if w2.Code != http.StatusTooManyRequests {
-		t.Fatalf("second seed call status = %d, want 429; body = %s", w2.Code, w2.Body.String())
-	}
-	if !strings.Contains(w2.Body.String(), "4110") {
-		t.Fatalf("expected 4110 cost ceiling decline, got %s", w2.Body.String())
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("declined seed call must not hit upstream; calls = %d", calls.Load())
-	}
-	if err := f.pool.QueryRow(t.Context(), `SELECT status FROM inference_grants WHERE grant_id = $1`, f.grantID).Scan(&status); err != nil {
-		t.Fatalf("read status: %v", err)
-	}
-	if status != "active" {
-		t.Fatalf("seed 4110 must leave grant active for QA; got %q", status)
-	}
 }
 
 func TestSeedChatLaneProviderCostProtectsCapAndZeroRatesFailClosed(t *testing.T) {
@@ -330,6 +268,68 @@ func TestExchangeSeedFieldsPositiveAndNonpositiveOmission(t *testing.T) {
 		string(raw["seed_request_budget"]) != "4096" ||
 		string(raw["seed_token_budget"]) != "20000000" {
 		t.Fatalf("unexpected exchange seed fields: %s", w.Body.String())
+	}
+}
+
+// A seed call books its spend into seed_cost_microusd and, like every request,
+// stores it in its own row's ledger_cost_microusd, but it never reaches the run
+// ledger (SN-508). The settle outcome the #3271 trace fields come from must
+// therefore report no run-ledger cost for it.
+func TestSeedChatSettleReportsNoRunLedgerCost(t *testing.T) {
+	f := seedFixture(t, "http://127.0.0.1:1", 1_000_000, 18, true)
+	nonce := uuid.New()
+	testutil.SeedSQL(t, f.pool,
+		`INSERT INTO inference_requests (grant_id, nonce, generation, status, request_kind, model,
+		    reserved_tokens, max_chargeable_tokens, prompt_tokens, completion_tokens, cost_microusd, started_at)
+		 VALUES ($1, $2, 1, 'started', 'seed_chat', $3, 4096, 4096, 0, 0, 0, now())`,
+		f.grantID, nonce, seedModelPin)
+	testutil.SeedSQL(t, f.pool,
+		`UPDATE inference_grants SET seed_active_requests = 1, seed_request_count = 1 WHERE grant_id = $1`, f.grantID)
+
+	outcome := &settleOutcome{
+		status: "completed", usageAvailable: true,
+		promptTokens: 50, completionTokens: 200, costMicrousd: 10,
+	}
+	if _, _, err := f.deps.settleRequest(t.Context(),
+		&proxyHeaders{grant: f.grantID, generation: 1, nonce: nonce}, outcome); err != nil {
+		t.Fatalf("settle: %v", err)
+	}
+	var rowLedger, seedCost, qaLedger int64
+	if err := f.pool.QueryRow(t.Context(),
+		`SELECT r.ledger_cost_microusd, g.seed_cost_microusd, g.ledger_cost_microusd
+		   FROM inference_requests r JOIN inference_grants g USING (grant_id)
+		  WHERE r.grant_id = $1 AND r.nonce = $2`, f.grantID, nonce).
+		Scan(&rowLedger, &seedCost, &qaLedger); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if rowLedger != 19 || seedCost != 19 || qaLedger != 0 {
+		t.Fatalf("seed settle: row=%d seed=%d run ledger=%d", rowLedger, seedCost, qaLedger)
+	}
+	if outcome.ledgerCostMicrousd != nil || outcome.ledgerCostAfter != nil {
+		t.Fatalf("seed call must report no run-ledger cost: booked=%v after=%v",
+			outcome.ledgerCostMicrousd, outcome.ledgerCostAfter)
+	}
+}
+
+// The seed lane stores its requests as request_kind 'seed_chat', the same
+// string as traces.KindSeedChat, which is what the trace backfill keys on to
+// keep seed spend out of the exported run-ledger cost (#3271).
+func TestSeedChatStoresSeedChatRequestKind(t *testing.T) {
+	var calls atomic.Int32
+	upstream := seedChatUpstream(t, 50, 200, 0.000010, &calls, nil)
+	f := seedFixture(t, upstream.URL, 1_000_000, 18, true)
+	if w := postSeedChat(f, uuid.New()); w.Code != http.StatusOK {
+		t.Fatalf("seed call status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var kind string
+	var ledger int64
+	if err := f.pool.QueryRow(t.Context(),
+		`SELECT request_kind, ledger_cost_microusd FROM inference_requests WHERE grant_id = $1`,
+		f.grantID).Scan(&kind, &ledger); err != nil {
+		t.Fatalf("read request: %v", err)
+	}
+	if kind != traces.KindSeedChat || ledger != 19 {
+		t.Fatalf("stored seed request: kind=%q ledger=%d", kind, ledger)
 	}
 }
 

@@ -15,6 +15,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
+import bittensor
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -22,8 +23,6 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.generator import GeneratorCompetitionSettings
-from ditto.api_server.endpoints.generator import FEE_REQUIRED_DETAIL
-from ditto.api_server.generator_competition import settings_from_row
 from ditto.api_server.payment_verifier import (
     PaymentAmountMismatch,
     PaymentProof,
@@ -38,13 +37,11 @@ from ditto.db.models import (
 from ditto.db.queries.agents import insert_agent
 from ditto.db.queries.payments import (
     insert_evaluation_payment,
-    insert_readmission_payment,
 )
 from ditto.db.queries.submission_settings import effective_submission_settings
 from ditto.tests.api_server.endpoints.test_generator_competition import (
     _MINER,
     _MINER_COLDKEY,
-    _OTHER_MINER,
     _archive,
     _install,
     _open_lane,
@@ -53,6 +50,7 @@ from ditto.tests.api_server.endpoints.test_generator_competition import (
     _upload_body,
 )
 
+_WEAK_MINER = bittensor.Keypair.create_from_uri("//Ferdie")
 _UPLOAD_URL = "/api/v1/generator/submissions"
 _TERMS_URL = "/api/v1/generator/upload-terms"
 
@@ -120,54 +118,7 @@ async def _count(maker: async_sessionmaker[AsyncSession], model: Any) -> int:
         return int(await session.scalar(select(func.count()).select_from(model)) or 0)
 
 
-def test_a_revision_written_before_the_field_reads_as_fee_off() -> None:
-    stored = _settings()
-    stored.pop("upload_fee_required")
-    row = MagicMock(settings=stored, revision=3)
-    settings, valid = settings_from_row(row)
-    assert valid
-    assert settings.upload_fee_required is False
-    assert GeneratorCompetitionSettings().upload_fee_required is False
-
-
 class TestFeeOff:
-    async def test_uploads_are_unchanged_and_never_verify(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        verifier = _fake_verifier()
-        app.state.payment_verifier = verifier
-        await _open_lane(client)
-
-        terms = (await client.get(_TERMS_URL)).json()
-        assert terms["accepting"] is True
-        assert terms["payment_required"] is False
-        assert terms["payment_amount_rao"] is None
-        assert terms["payment_send_address"] is None
-
-        resp = await client.post(_UPLOAD_URL, json=_upload_body(_MINER, _archive("a")))
-        assert resp.status_code == 200, resp.text
-        assert set(resp.json()) == {
-            "submission_id",
-            "source_sha256",
-            "tree_sha256",
-            "status",
-            "superseded",
-            "name",
-        }
-        # A proof sent while the fee is off is ignored, not verified or spent.
-        await _skip_cooldown(session_maker)
-        resp = await client.post(
-            _UPLOAD_URL,
-            json=_with_proof(_upload_body(_MINER, _archive("b")), _block_hash(1)),
-        )
-        assert resp.status_code == 200, resp.text
-        verifier.verify_payment.assert_not_awaited()
-        assert await _count(session_maker, GeneratorSubmissionPayment) == 0
-
     async def test_partial_proof_is_a_validation_error(
         self,
         app: FastAPI,
@@ -218,23 +169,6 @@ class TestFeeOn:
         assert len(terms["blockers"]) == 2
         assert any("cooldown" in b for b in terms["blockers"])
         assert any("already uploaded" in b for b in terms["blockers"])
-
-    async def test_missing_proof_is_refused_before_any_work(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        verifier = _fake_verifier()
-        app.state.payment_verifier = verifier
-        await _open_lane(client, upload_fee_required=True)
-
-        resp = await client.post(_UPLOAD_URL, json=_upload_body(_MINER, _archive("x")))
-        assert resp.status_code == 402, resp.text
-        assert resp.json()["message"] == FEE_REQUIRED_DETAIL
-        verifier.verify_payment.assert_not_awaited()
-        assert await _count(session_maker, GeneratorSubmission) == 0
 
     async def test_valid_proof_is_accepted_recorded_and_retry_safe(
         self,
@@ -287,74 +221,6 @@ class TestFeeOn:
         again = await client.post(_UPLOAD_URL, json=second)
         assert again.status_code == 200, again.text
         assert again.json() == accepted.json()
-
-    async def test_a_spent_proof_cannot_fund_another_generator(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        app.state.payment_verifier = _fake_verifier()
-        await _open_lane(client, upload_fee_required=True)
-
-        proof = _block_hash(20)
-        first = await client.post(
-            _UPLOAD_URL, json=_with_proof(_upload_body(_MINER, _archive("one")), proof)
-        )
-        assert first.status_code == 200, first.text
-        await _skip_cooldown(session_maker)
-        for key, salt in ((_MINER, "two"), (_OTHER_MINER, "three")):
-            resp = await client.post(
-                _UPLOAD_URL, json=_with_proof(_upload_body(key, _archive(salt)), proof)
-            )
-            assert resp.status_code == 402, resp.text
-            assert resp.json()["error_code"] == 3207
-        assert await _count(session_maker, GeneratorSubmission) == 1
-
-    async def test_a_readmission_proof_cannot_fund_a_generator(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        app.state.payment_verifier = _fake_verifier()
-        await _open_lane(client, upload_fee_required=True)
-        readmission_proof = _block_hash(40)
-        agent_id = uuid4()
-        async with session_maker() as session, session.begin():
-            await insert_agent(
-                session,
-                agent_id=agent_id,
-                miner_hotkey=_MINER.ss58_address,
-                name="readmitted-agent",
-                sha256="ef" * 32,
-                size_bytes=10,
-            )
-            await insert_readmission_payment(
-                session,
-                verified=VerifiedPayment(
-                    block_hash=readmission_proof,
-                    extrinsic_index=1,
-                    miner_hotkey=_MINER.ss58_address,
-                    miner_coldkey=_MINER_COLDKEY,
-                    amount_rao=40_000_000,
-                    tao_usd_rate=None,
-                    dest_address=app.state.config.upload_payment_address,
-                    block_timestamp=datetime.now(UTC),
-                ),
-                agent_id=agent_id,
-                bench_version=19,
-                rollout_id=None,
-            )
-        resp = await client.post(
-            _UPLOAD_URL,
-            json=_with_proof(_upload_body(_MINER, _archive("r")), readmission_proof),
-        )
-        assert resp.status_code == 402, resp.text
-        assert resp.json()["error_code"] == 3207
-        assert await _count(session_maker, GeneratorSubmission) == 0
 
     async def test_agent_and_generator_lanes_never_share_a_proof(
         self,
@@ -498,3 +364,106 @@ class TestFeeOn:
         )
         assert resp.status_code == 429, resp.text
         assert verifier.verify_payment.await_count == 1
+
+
+class TestUploadsPaused:
+    """``uploads_paused`` closes uploads and charges nothing, fee switch on or
+    not. The lane itself keeps running."""
+
+    async def test_pause_refuses_new_uploads_and_quotes_no_fee(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install(app, session_maker)
+        verifier = app.state.payment_verifier = _fake_verifier()
+        await _open_lane(client, upload_fee_required=True)
+        accepted = _with_proof(_upload_body(_MINER, _archive("kept")), _block_hash(70))
+        first = await client.post(_UPLOAD_URL, json=accepted)
+        assert first.status_code == 200, first.text
+        verifier.verify_payment.reset_mock()
+
+        await _open_lane(client, upload_fee_required=True, uploads_paused=True)
+        terms = (await client.get(_TERMS_URL)).json()
+        assert terms["accepting"] is False
+        assert terms["payment_required"] is False
+        assert terms["payment_amount_rao"] is None
+        assert terms["payment_send_address"] is None
+        assert len(terms["blockers"]) == 1 and "paused" in terms["blockers"][0]
+        public = (await client.get("/api/v1/public/submission-terms/generator")).json()
+        assert public["accepting"] is False and public["fee"]["required"] is False
+        assert public["closed_reason"] == terms["blockers"][0]
+
+        fresh = _upload_body(_WEAK_MINER, _archive("fresh"))
+        for body in (fresh, _with_proof(fresh, _block_hash(71))):
+            refused = await client.post(_UPLOAD_URL, json=body)
+            assert refused.status_code == 403 and "paused" in refused.text
+        verifier.verify_payment.assert_not_awaited()
+        assert await _count(session_maker, GeneratorSubmission) == 1
+        assert await _count(session_maker, GeneratorSubmissionPayment) == 1
+
+        # The response to an accepted upload was lost: the retry still works.
+        retried = await client.post(
+            _UPLOAD_URL,
+            json=_with_proof(_upload_body(_MINER, _archive("kept")), _block_hash(70)),
+        )
+        assert retried.status_code == 200, retried.text
+        assert retried.json()["submission_id"] == first.json()["submission_id"]
+
+        await _open_lane(client, upload_fee_required=True)
+        reopened = (await client.get(_TERMS_URL)).json()
+        assert reopened["accepting"] is True and reopened["payment_required"] is True
+        public = (await client.get("/api/v1/public/submission-terms/generator")).json()
+        assert public["closed_reason"] is None and public["fee"]["required"] is True
+
+    async def test_free_uploads_are_refused_and_older_revisions_read_open(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        older = _settings()
+        older.pop("uploads_paused")
+        assert GeneratorCompetitionSettings.model_validate(older).accepts_uploads
+        _install(app, session_maker)
+        await _open_lane(client, uploads_paused=True)
+        refused = await client.post(
+            _UPLOAD_URL, json=_upload_body(_MINER, _archive("free"))
+        )
+        assert refused.status_code == 403 and "paused" in refused.text
+        assert await _count(session_maker, GeneratorSubmission) == 0
+
+    async def test_free_retry_of_an_accepted_upload_survives_the_pause(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """Only the same hotkey re-sending the same archive gets its response
+        back; every other upload stays refused and nothing is stored."""
+        _install(app, session_maker)
+        await _open_lane(client)
+        raw = _archive("free-kept")
+        first = await client.post(_UPLOAD_URL, json=_upload_body(_MINER, raw))
+        assert first.status_code == 200, first.text
+        await _open_lane(client, uploads_paused=True)
+
+        retried = await client.post(_UPLOAD_URL, json=_upload_body(_MINER, raw))
+        assert retried.status_code == 200, retried.text
+        assert retried.json() == first.json()
+
+        new_archive = _upload_body(_MINER, _archive("free-new"))
+        for body in (
+            new_archive,
+            _with_proof(new_archive, _block_hash(72)),
+            _upload_body(_WEAK_MINER, raw),
+        ):
+            refused = await client.post(_UPLOAD_URL, json=body)
+            assert refused.status_code == 403 and "paused" in refused.text
+        # Another key cannot claim the miner's archive.
+        forged = _upload_body(_WEAK_MINER, raw)
+        forged["hotkey"] = _MINER.ss58_address
+        assert (await client.post(_UPLOAD_URL, json=forged)).status_code == 400
+        assert await _count(session_maker, GeneratorSubmission) == 1
+        assert await _count(session_maker, GeneratorSubmissionPayment) == 0

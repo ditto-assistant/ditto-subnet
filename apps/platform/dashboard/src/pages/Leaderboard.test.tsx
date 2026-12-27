@@ -487,13 +487,15 @@ describe("dedicated leaderboard page (row 3 slice)", () => {
     }
   });
 
-  it("resets an archive view back to the current rollout on entry", async () => {
-    // The router forces the page to the current rollout: an archive can never
-    // render here (archive browsing lives on the overview).
+  it("keeps the overview generation and lets miners switch back to current scores", async () => {
+    // The shared store reacts immediately, even between page mounts.
+    restoreFetch = installFetch();
     setLeaderboardVersionView("6");
-    renderPage();
+    render(() => <LeaderboardPage />);
     await waitForBoard();
+    await waitFor(() => expect(el("leaderboard-title").textContent).toContain("Bench v6 history"));
     const current = document.querySelector('[data-leaderboard-version="current"]') as HTMLElement;
+    await fireEvent.click(current);
     expect(current).toHaveAttribute("aria-pressed", "true");
     await waitFor(() => expect(el("leaderboard-title").textContent).not.toContain("history"));
   });

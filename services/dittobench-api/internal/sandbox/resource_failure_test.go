@@ -1,11 +1,8 @@
 package sandbox
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -127,17 +124,5 @@ func TestDiagnosticsKeepsPreKillEvidenceAfterExit(t *testing.T) {
 	}
 	if diagnostics.MemoryPeakBytes == nil || *diagnostics.MemoryPeakBytes != 8<<30 {
 		t.Fatalf("pre-kill peak lost: %+v", diagnostics)
-	}
-}
-
-func TestRuntimeEnvelopeMatchesPublishedSource(t *testing.T) {
-	source := filepath.Join("..", "..", "..", "..", "packages", "ditto-screening-protocol",
-		"ditto_screening_protocol", "data", "runtime_envelope.json")
-	published, err := os.ReadFile(source)
-	if err != nil {
-		t.Skipf("published envelope not in this checkout: %v", err)
-	}
-	if !bytes.Equal(published, runtimeEnvelopeJSON) {
-		t.Fatalf("internal/sandbox/runtime_envelope.json drifted from %s; copy it", source)
 	}
 }

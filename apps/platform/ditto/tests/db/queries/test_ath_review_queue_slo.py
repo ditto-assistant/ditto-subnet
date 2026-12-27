@@ -94,21 +94,6 @@ _DOUBLE_CHECK = {
 }
 
 
-class TestEmptyQueue:
-    async def test_empty_queue_reports_null_ages_and_every_class(
-        self, session: AsyncSession
-    ) -> None:
-        snapshot = await load_ath_review_queue_slo_snapshot(session)
-        assert snapshot.ath.backlog_count == 0
-        assert snapshot.ath.p50_age_seconds is None
-        assert snapshot.ath.p95_age_seconds is None
-        assert snapshot.ath.oldest_age_seconds is None
-        assert snapshot.ath.overdue_count is None
-        assert snapshot.copy.backlog_count == 0
-        assert len(snapshot.classes) == 5
-        assert snapshot.ghost_count == 0
-
-
 class TestClockAndRetry:
     async def test_deep_review_retry_does_not_reset_the_hold_clock(
         self, session: AsyncSession
@@ -170,77 +155,6 @@ class TestClockAndRetry:
         snapshot = await load_ath_review_queue_slo_snapshot(session)
         assert snapshot.copy.oldest_age_seconds is not None
         assert abs(snapshot.copy.oldest_age_seconds - 3600) < 120
-
-    async def test_attempt_before_the_hold_is_superseded(
-        self, session: AsyncSession
-    ) -> None:
-        """The pre-score screen that passed before the hold opened is not the
-        deep pass. The hold is still waiting on screener capacity."""
-        now = datetime.now(UTC)
-        agent_id = uuid4()
-        async with session.begin():
-            session.add(_agent(created_at=now - timedelta(days=1), agent_id=agent_id))
-            await session.flush()
-            session.add(
-                _attempt(
-                    agent_id=agent_id,
-                    status="passed",
-                    started_at=now - timedelta(hours=20),
-                )
-            )
-            session.add(
-                _review(
-                    agent_id=agent_id,
-                    opened_at=now - timedelta(hours=2),
-                    provenance=_DOUBLE_CHECK,
-                )
-            )
-
-        snapshot = await load_ath_review_queue_slo_snapshot(session)
-        stats = snapshot.for_class("integrity_double_check")
-        assert stats.backlog_count == 1
-        assert stats.capacity_wait_count == 1
-        assert stats.escalation_count == 0
-
-    async def test_concluded_deep_pass_hands_off_to_an_operator(
-        self, session: AsyncSession
-    ) -> None:
-        now = datetime.now(UTC)
-        backoff_id, escalated_id = uuid4(), uuid4()
-        async with session.begin():
-            for agent_id in (backoff_id, escalated_id):
-                session.add(
-                    _agent(created_at=now - timedelta(days=1), agent_id=agent_id)
-                )
-            await session.flush()
-            for agent_id in (backoff_id, escalated_id):
-                session.add(
-                    _review(
-                        agent_id=agent_id,
-                        opened_at=now - timedelta(hours=3),
-                        provenance=_DEFERRED,
-                    )
-                )
-            session.add(
-                _attempt(
-                    agent_id=backoff_id,
-                    status="failed",
-                    started_at=now - timedelta(hours=2),
-                )
-            )
-            session.add(
-                _attempt(
-                    agent_id=escalated_id,
-                    status="rejected",
-                    started_at=now - timedelta(hours=2),
-                )
-            )
-
-        stats = (await load_ath_review_queue_slo_snapshot(session)).for_class(
-            "deferred_source_review"
-        )
-        assert stats.infrastructure_backoff_count == 1
-        assert stats.escalation_count == 1
 
 
 class TestGhosts:

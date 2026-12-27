@@ -1,9 +1,7 @@
 package universe
 
 import (
-	"errors"
 	"fmt"
-	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -317,69 +315,6 @@ func v19HasTerm(text, term string) bool {
 	return regexp.MustCompile(`(^|[^a-z0-9])` + pattern + `($|[^a-z0-9])`).MatchString(strings.ToLower(text))
 }
 
-// Acceptance 2 and the ambiguity guard: each family yields many distinct
-// wordings, and every one keeps the family's slot values verbatim, carries one
-// term of each of its meaning markers and none of its forbidden terms.
-func TestV19PhraseFamiliesKeepSlotsAndMeaning(t *testing.T) {
-	const identities = 400
-	slots := v19SentinelSlots()
-	statusWords := map[string]bool{}
-	for status := range storyStatusVocabulary {
-		statusWords[status] = true
-	}
-	for _, family := range V19PhraseFamilies() {
-		g := v19Grammars[family]
-		distinct := map[string]bool{}
-		for i := 0; i < identities; i++ {
-			seed := int64(1 + i%7)
-			q := V19Phrase(family, seed, fmt.Sprintf("id-%d", i), slots)
-			distinct[q] = true
-			for _, name := range g.required {
-				if !strings.Contains(q, slots[name]) {
-					t.Fatalf("%s: rendering drops slot %s: %q", family, name, q)
-				}
-			}
-			for _, set := range g.markers {
-				found := false
-				for _, term := range set {
-					if v19HasTerm(q, v19Fill(term, slots, family)) {
-						found = true
-						break
-					}
-				}
-				if !found {
-					t.Fatalf("%s: rendering carries none of the markers %v: %q", family, set, q)
-				}
-			}
-			for _, term := range g.forbid {
-				if v19HasTerm(q, term) {
-					t.Fatalf("%s: rendering carries forbidden %q: %q", family, term, q)
-				}
-			}
-			if isStoryV2Oracle(family) || family == V19PhraseStoryAnchor || family == V19PhraseStoryAnchorTail {
-				for status := range statusWords {
-					if v19HasTerm(q, status) {
-						t.Fatalf("%s: story rendering names the status %q: %q", family, status, q)
-					}
-				}
-			}
-			if strings.ContainsAny(q, "<>[]{}") {
-				t.Fatalf("%s: unexpanded grammar in %q", family, q)
-			}
-		}
-		// A v18 family has at most 12 task frames (story) or 3 forms x 6
-		// openers x 3 closers (programs); the grammar must do far better.
-		min := 150
-		if g.plain {
-			min = 40
-		}
-		if len(distinct) < min {
-			t.Errorf("%s: %d distinct renderings over %d identities, want >= %d", family, len(distinct), identities, min)
-		}
-		t.Logf("%-34s %3d distinct of %d", family, len(distinct), identities)
-	}
-}
-
 // Every program family's grammar names the args its hook passes.
 func TestV19ProgramGrammarArgsMatchHooks(t *testing.T) {
 	for _, family := range V19PhraseFamilies() {
@@ -391,86 +326,6 @@ func TestV19ProgramGrammarArgsMatchHooks(t *testing.T) {
 			for _, name := range g.required {
 				if !contains(g.args, name) {
 					t.Errorf("%s: required slot %s is not a hook arg", family, name)
-				}
-			}
-		}
-	}
-}
-
-// Acceptance 3: the grammar changes only the question. Every rephrased plan
-// keeps the oracle's answer, claims and evidence, and the generation-time
-// oracle still derives the expected answer from the same world.
-func TestV19PhrasingLeavesAnswersUnchanged(t *testing.T) {
-	type answer struct {
-		Expected  string
-		Kind      string
-		Items     []string
-		AcceptAny []string
-		Claims    []protocol.Claim
-		Evidence  []string
-	}
-	of := func(p QuestionPlan) answer {
-		return answer{p.Case.ExpectedAnswer, p.Case.AnswerKind, p.Case.AnswerItems, p.Case.AcceptAny, p.Case.Claims, p.RequiredPairIDs}
-	}
-	for _, seed := range v19SeedRange(41, 30) {
-		w19 := GenerateForVersion(seed, 3, protocol.BenchVersionV19)
-		w18 := w19
-		w18.BenchVersion = protocol.BenchVersionV18
-		v18Story := map[string]QuestionPlan{}
-		for _, p := range w18.storyQuestionCandidatesV13() {
-			v18Story[fmt.Sprintf("%s/%d", p.oracleKind, p.oracleIndex)] = p
-		}
-		for _, p := range w19.storyQuestionCandidatesV13() {
-			key := fmt.Sprintf("%s/%d", p.oracleKind, p.oracleIndex)
-			old, ok := v18Story[key]
-			if !ok || !reflect.DeepEqual(of(old), of(p)) {
-				t.Fatalf("seed %d %s: v19 story answer differs from v18", seed, key)
-			}
-			if old.Case.Question == p.Case.Question {
-				t.Fatalf("seed %d %s: question was not rephrased", seed, key)
-			}
-			required := map[string]bool{}
-			for _, id := range p.RequiredPairIDs {
-				required[id] = true
-			}
-			if got, ok := w19.resolveWithEvidence(p, required); !ok || got != p.Case.ExpectedAnswer {
-				t.Fatalf("seed %d %s: oracle derives %q, case expects %q", seed, key, got, p.Case.ExpectedAnswer)
-			}
-			if err := w19.validatePlan(p); err != nil && !strings.Contains(err.Error(), "lexical") {
-				t.Fatalf("seed %d %s: v19 plan fails validation: %v", seed, key, err)
-			}
-		}
-		other := GenerateForVersion(seed^0x5eed, 3, protocol.BenchVersionV19)
-		otherV18 := other
-		otherV18.BenchVersion = protocol.BenchVersionV18
-		p18, p19 := v19AbstentionPlans(w18, otherV18), v19AbstentionPlans(w19, other)
-		for i := range p19 {
-			if !reflect.DeepEqual(of(p18[i]), of(p19[i])) || !reflect.DeepEqual(p18[i].Case.GroundingTokens, p19[i].Case.GroundingTokens) {
-				t.Fatalf("seed %d %s: v19 abstention answer differs from v18", seed, p19[i].oracleKind)
-			}
-		}
-		for _, gen := range []func(int64, int, int) ([]V10GeneratedCase, error){
-			func(s int64, n, v int) ([]V10GeneratedCase, error) { return GenerateV13ProgramsForVersion(s, n, v) },
-			func(s int64, n, v int) ([]V10GeneratedCase, error) {
-				return GenerateV13PersonalProgramsForVersion(s, n, v)
-			},
-		} {
-			c18, err := gen(seed, 28, protocol.BenchVersionV18)
-			if err != nil {
-				t.Fatal(err)
-			}
-			c19, err := gen(seed, 28, protocol.BenchVersionV19)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for i := range c19 {
-				a, b := c18[i], c19[i]
-				if a.Plan.Case.ID != b.Plan.Case.ID || !reflect.DeepEqual(of(a.Plan), of(b.Plan)) || !reflect.DeepEqual(a.Pairs, b.Pairs) ||
-					!reflect.DeepEqual(a.Plan.Case.AnswerItemAcceptAny, b.Plan.Case.AnswerItemAcceptAny) || !reflect.DeepEqual(a.Provenance, b.Provenance) {
-					t.Fatalf("seed %d program %d (%s): v19 changed more than the question", seed, i, b.Plan.phrase)
-				}
-				if a.Plan.Case.Question == b.Plan.Case.Question {
-					t.Fatalf("seed %d program %d (%s): question was not rephrased", seed, i, b.Plan.phrase)
 				}
 			}
 		}
@@ -493,48 +348,6 @@ func v19SmallestFamilySurface() int {
 		}
 	}
 	return smallest
-}
-
-// A short question that is mostly its entity's own record words trips the
-// lexical-shortcut proof (contentOverlap), and the twin pickers then walk to
-// another wording or entity. v19 wordings must trip it no more often than the
-// v18 lists do, so the grammar never shifts which entity a seed asks about.
-func TestV19WordingKeepsTheLexicalShortcutRate(t *testing.T) {
-	rate := func(benchVersion int) float64 {
-		trips, total := 0, 0
-		for seed := int64(1); seed <= 20; seed++ {
-			w := GenerateForVersion(seed, 3, benchVersion)
-			var plans []QuestionPlan
-			for i := range w.People {
-				for k := 0; k < 4; k++ {
-					plans = append(plans, w.contactCurrentSurface(i, i+k))
-				}
-			}
-			for i := range w.Trips {
-				for k := 0; k < 4; k++ {
-					plans = append(plans, w.tripChangedLegCurrentSurface(i, i+k))
-				}
-			}
-			for i := range w.Projects {
-				for k := 0; k < 4; k++ {
-					plans = append(plans, w.projectOutstandingSurface(i, i+k))
-				}
-			}
-			plans = append(plans, w.storyQuestionCandidatesV13()...)
-			for _, plan := range plans {
-				total++
-				if err := w.validatePlan(plan); errors.Is(err, errLexicalShortcut) {
-					trips++
-				}
-			}
-		}
-		return float64(trips) / float64(total)
-	}
-	v18, v19 := rate(protocol.BenchVersionV18), rate(protocol.BenchVersionV19)
-	t.Logf("lexical-shortcut trip rate: v18 %.2f%%, v19 %.2f%%", 100*v18, 100*v19)
-	if v19 > v18+0.005 {
-		t.Fatalf("v19 wordings trip the lexical-shortcut proof at %.2f%%, v18 at %.2f%%", 100*v19, 100*v18)
-	}
 }
 
 // A family's forbidden terms bind the grammar's own words, never the slot

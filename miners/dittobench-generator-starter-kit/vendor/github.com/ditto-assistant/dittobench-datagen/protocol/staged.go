@@ -27,9 +27,10 @@ import (
 
 // stagedBenchVersions are the generatable-but-unsupported contracts, in order.
 // Each is exactly one past the previous entry (or past the supported ceiling).
-// v16 (the dueling contract), v18 (the accuracy contract), and v19 (the
-// generalization contract) were staged here and promoted into epoch.go by the
-// cross-layer PRs that raised the shared ceiling.
+// v16 (the dueling contract), v18 (the accuracy contract), v19 (the
+// generalization contract), and v20 (the un-regexable generalization contract)
+// were staged here and promoted into epoch.go by the cross-layer PRs that
+// raised the shared ceiling.
 var stagedBenchVersions = []int{}
 
 // StagedBenchVersions returns a copy of the staged versions.

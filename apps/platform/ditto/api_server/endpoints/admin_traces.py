@@ -116,7 +116,10 @@ async def list_trace_objects(
         Literal["inference", "confirmation", "screening"] | None, Query()
     ] = None,
     kind: Annotated[
-        Literal["chat", "embedding", "decision", "kaniko", "smoke", "review"] | None,
+        Literal[
+            "chat", "embedding", "decision", "seed_chat", "kaniko", "smoke", "review"
+        ]
+        | None,
         Query(),
     ] = None,
     dt: Annotated[str | None, Query(pattern=r"^\d{4}-\d{2}-\d{2}$")] = None,
@@ -304,6 +307,8 @@ def _summarize(index: int, line: bytes, include_bodies: bool) -> TraceRecordSumm
         status=_opt_str(outcome.get("status")),
         prompt_tokens=_opt_int(usage.get("prompt_tokens")),
         completion_tokens=_opt_int(usage.get("completion_tokens")),
+        ledger_cost_microusd=_opt_int(usage.get("ledger_cost_microusd")),
+        ledger_cost_after=_opt_int(grant.get("ledger_cost_after")),
         provider=_opt_str(upstream.get("provider")),
         latency_ms=_opt_int(upstream.get("latency_ms")),
         body_bytes=_opt_int(req.get("body_bytes")),

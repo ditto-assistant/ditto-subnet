@@ -592,6 +592,12 @@ async def force_expire_lease(
             ticket.retry_after = None
         await session.flush()
         return audit
+    if ticket.purpose == TicketPurpose.CATHEDRAL_EVAL:
+        # Cathedral runner tickets are terminal and never automatically retried.
+        ticket.status = TicketStatus.EXPIRED
+        ticket.retry_after = None
+        await session.flush()
+        return audit
     ticket.status = TicketStatus.EXPIRED
     ticket.deadline = now
     ticket.retry_after = now

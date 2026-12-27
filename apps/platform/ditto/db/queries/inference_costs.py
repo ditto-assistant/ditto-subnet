@@ -13,6 +13,10 @@ WITH classified AS (
  SELECT g.bench_version, g.request_count, g.prompt_tokens, g.completion_tokens,
    g.cost_microusd, g.embedding_request_count, g.embedding_tokens,
    g.embedding_cost_microusd,
+   g.decision_request_count, g.decision_tokens, g.decision_cost_microusd,
+   g.seed_request_count, g.seed_prompt_tokens, g.seed_completion_tokens,
+   g.seed_cost_microusd, g.seed_billing_mode,
+   g.ledger_cost_microusd,
    CASE
     WHEN EXISTS (SELECT 1 FROM generator_round_attempts a
       JOIN generator_rounds r ON r.round_index=a.round_index
@@ -63,9 +67,21 @@ SELECT purpose,classification_basis,bench_version,count(*)::bigint AS grants,
  COALESCE(sum(cost_microusd),0)::bigint AS chat_cost_microusd,
  COALESCE(sum(embedding_request_count),0)::bigint AS embedding_calls,
  COALESCE(sum(embedding_tokens),0)::bigint AS embedding_tokens,
- COALESCE(sum(embedding_cost_microusd),0)::bigint AS embedding_cost_microusd
+ COALESCE(sum(embedding_cost_microusd),0)::bigint AS embedding_cost_microusd,
+ COALESCE(sum(decision_request_count),0)::bigint AS decision_calls,
+ COALESCE(sum(decision_tokens),0)::bigint AS decision_tokens,
+ COALESCE(sum(decision_cost_microusd),0)::bigint AS decision_cost_microusd,
+ COALESCE(sum(seed_request_count),0)::bigint AS seed_calls,
+ COALESCE(sum(seed_prompt_tokens),0)::bigint AS seed_prompt_tokens,
+ COALESCE(sum(seed_completion_tokens),0)::bigint AS seed_completion_tokens,
+ COALESCE(sum(seed_cost_microusd),0)::bigint AS seed_cost_microusd,
+ COALESCE(sum(seed_cost_microusd) FILTER (WHERE seed_billing_mode = 'platform'),0)::bigint AS platform_seed_cost_microusd,
+ COALESCE(sum(seed_cost_microusd) FILTER (WHERE seed_billing_mode = 'miner_ditto_balance'),0)::bigint AS miner_seed_cost_microusd,
+ COALESCE(sum(cost_microusd + embedding_cost_microusd + decision_cost_microusd
+   + CASE WHEN seed_billing_mode = 'platform' THEN seed_cost_microusd ELSE 0 END),0)::bigint AS platform_actual_cost_microusd,
+ COALESCE(sum(ledger_cost_microusd),0)::bigint AS ledger_cost_microusd
 FROM labeled GROUP BY purpose,classification_basis,bench_version
-ORDER BY sum(cost_microusd)+sum(embedding_cost_microusd) DESC,purpose,bench_version
+ORDER BY platform_actual_cost_microusd DESC, ledger_cost_microusd DESC, purpose, bench_version
 """
 
 

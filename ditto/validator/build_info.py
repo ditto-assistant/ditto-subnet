@@ -180,7 +180,30 @@ from ditto import __version__
 # additive field and pays every slot in full -- a different vector -- so
 # Platform withholds it until every recently-live weight setter reports v36+.
 # Heartbeat signing bytes are unchanged.
-HEARTBEAT_PROTOCOL_VERSION = 36
+# v37 signs a payout receipt with every score (#2661): an additional
+# ``SubmitScoreRequest.payout_signature`` over ``ditto-score-payout:v1:{netuid}:
+# {validator_hotkey}:{agent_id}:{ticket_deadline}:{run_id}:{miner_hotkey}:{n}``,
+# binding the hotkey the score pays and the case count it scored. The score
+# signature and its bytes are unchanged, so every deployed reader still verifies
+# it, and a v36 validator that sends no receipt is still accepted. Readers enforce
+# receipts only from ``MIN_PAYOUT_RECEIPT_BENCH_VERSION`` (shipped unset), which
+# an honest fold always satisfies, so Platform gates nothing on v37; it reports
+# fleet readiness so the floor can be set once a version's scores all carry one.
+# Heartbeat signing bytes are unchanged.
+# v38 advertises the Cathedral eval verifier (docs/design/cathedral-eval-offload.md)
+# and reports it as the additive ``cathedral_verifier`` heartbeat field
+# ``{mode, verified, rejected_by_code, warned_by_code, last_bundle_sha256}``.
+# The validator pulls ``GET /validator/cathedral-eval/attestations``, verifies
+# every bundle offline against its release-pinned trust anchor
+# (``ditto/validator/cathedral_trust.py``), and posts verdicts. Under
+# ``VALIDATOR_CATHEDRAL_VERIFY_MODE=enforce`` a ledger entry carrying the
+# additive ``cathedral_bundle_sha256s`` folds only if every named bundle
+# verified locally for that agent; ``off`` and ``shadow`` fold exactly as v37.
+# A v37 validator ignores the field and would pay an unverified Cathedral entry,
+# so Platform must not serve Cathedral-scored entries (canary/cutover) until
+# every recently-live weight setter reports v38 in enforce (``fleet_ready``).
+# Heartbeat signing bytes are unchanged.
+HEARTBEAT_PROTOCOL_VERSION = 38
 
 
 @dataclass(frozen=True)

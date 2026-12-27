@@ -33,6 +33,10 @@ type GeneratedSourceReviewNote = PlatformComponents['schemas']['SourceReviewNote
 type GeneratedValidatorUpdaterStatus = PlatformComponents['schemas']['ValidatorUpdaterStatus']
 type GeneratedAdminActiveHotkeyBan = PlatformComponents['schemas']['AdminActiveHotkeyBan']
 type GeneratedEffectiveCompetitionFee = PlatformComponents['schemas']['EffectiveCompetitionFee']
+type GeneratedInferenceAllowanceWallWindow =
+  PlatformComponents['schemas']['InferenceAllowanceWallWindow']
+type GeneratedInferenceLedgerCostBench =
+  PlatformComponents['schemas']['InferenceLedgerCostBench']
 type GeneratedAdminHotkeyBanAuditEntry =
   PlatformComponents['schemas']['AdminHotkeyBanAuditEntry']
 type GeneratedAdminHotkeyBanControl = PlatformComponents['schemas']['AdminHotkeyBanControl']
@@ -70,6 +74,7 @@ export const confirmationBenchVersionSchema = z.union([
   z.literal(17),
   z.literal(18),
   z.literal(19),
+  z.literal(20),
 ])
 
 // Exact set equality against the contract, checked in BOTH directions. A plain
@@ -3451,7 +3456,7 @@ export const INFERENCE_CONCURRENCY_SCOPE = '*'
 export const INFERENCE_CONCURRENCY_CONFIRMATION = 'APPLY INFERENCE CONCURRENCY SETTINGS'
 export const RUNTIME_PROFILE_CONFIRMATION = 'CAPTURE RUNTIME PROFILE'
 
-const inferenceRequestKindSchema = z.enum(['chat', 'embedding', 'decision'])
+const inferenceRequestKindSchema = z.enum(['chat', 'embedding', 'decision', 'seed_chat'])
 const runtimeProfileTargetSchema = z.enum(['platform-relay-1', 'platform-relay-2'])
 const runtimeProfileTypeSchema = z.enum(['cpu', 'heap', 'allocs', 'goroutine'])
 
@@ -3463,6 +3468,9 @@ export const inferenceGrantCostsSchema = z.object({
   aggregation_basis: z.literal('grant_created_at_full_lifetime'),
   provider_bill_reconciled: z.literal(false),
   total_cost_microusd: z.number().int().nonnegative(),
+  platform_actual_cost_microusd: z.number().int().nonnegative().default(0),
+  miner_billed_seed_cost_microusd: z.number().int().nonnegative().default(0),
+  ledger_cost_microusd: z.number().int().nonnegative().default(0),
   unclassified_cost_microusd: z.number().int().nonnegative(),
   grants: z.number().int().nonnegative(),
   unclassified_grants: z.number().int().nonnegative(),
@@ -3472,7 +3480,47 @@ export const inferenceGrantCostsSchema = z.object({
     prompt_tokens: z.number().int().nonnegative(), completion_tokens: z.number().int().nonnegative(),
     chat_cost_microusd: z.number().int().nonnegative(), embedding_calls: z.number().int().nonnegative(),
     embedding_tokens: z.number().int().nonnegative(), embedding_cost_microusd: z.number().int().nonnegative(),
+    decision_calls: z.number().int().nonnegative().default(0),
+    decision_tokens: z.number().int().nonnegative().default(0),
+    decision_cost_microusd: z.number().int().nonnegative().default(0),
+    seed_calls: z.number().int().nonnegative().default(0),
+    seed_prompt_tokens: z.number().int().nonnegative().default(0),
+    seed_completion_tokens: z.number().int().nonnegative().default(0),
+    seed_cost_microusd: z.number().int().nonnegative().default(0),
+    platform_seed_cost_microusd: z.number().int().nonnegative().default(0),
+    miner_seed_cost_microusd: z.number().int().nonnegative().default(0),
+    platform_actual_cost_microusd: z.number().int().nonnegative().default(0),
+    ledger_cost_microusd: z.number().int().nonnegative().default(0),
   })),
+})
+
+// Per-run ledger cost for sizing the cost ceiling (#3271): leases that ended in
+// the window, per bench version. Ledger cost is list price, never the bill.
+const microusdOrNullSchema = z.number().int().nonnegative().nullable()
+
+export const inferenceLedgerCostDistributionSchema = z.object({
+  observed_at: z.string(),
+  window_start: z.string(),
+  window_end: z.string(),
+  aggregation_basis: z.literal('grant_expires_at_ended_leases'),
+  run_cost_ceiling_microusd: microusdOrNullSchema,
+  cost_ceiling_mode: z.enum(['off', 'shadow', 'enforce']),
+  case_cost_report_microusd: microusdOrNullSchema,
+  benches: z.array(z.object({
+    bench_version: z.number().int(),
+    grants: z.number().int().nonnegative(),
+    unbooked_grants: z.number().int().nonnegative(),
+    p50_microusd: microusdOrNullSchema,
+    p95_microusd: microusdOrNullSchema,
+    p99_microusd: microusdOrNullSchema,
+    max_microusd: microusdOrNullSchema,
+    total_microusd: z.number().int().nonnegative(),
+    shadow_grants: z.number().int().nonnegative(),
+    enforce_grants: z.number().int().nonnegative(),
+    would_decline: z.number().int().nonnegative(),
+    grants_with_would_decline: z.number().int().nonnegative(),
+    cost_wall_grants: z.number().int().nonnegative(),
+  } satisfies PlatformResponseShape<GeneratedInferenceLedgerCostBench>)),
 })
 
 export const inferenceRuntimeMetricsSchema = z.object({
@@ -3683,6 +3731,20 @@ export const inferenceFailureTaxonomySchema = z.object({
       }),
     )
     .default([]),
+  // Scoring grants at a run wall per hour/day/week window (#3271): the
+  // Platform-side record behind inference_allowance_exhausted. Defaults keep
+  // a Platform predating the split readable.
+  allowance_window_seconds: z.array(z.number().int().positive()).default([]),
+  allowance_walls: z
+    .array(z.object({
+      window_seconds: z.number().int().positive(),
+      grants_at_wall: z.number().int().nonnegative(),
+      request: z.number().int().nonnegative(),
+      token: z.number().int().nonnegative(),
+      cost: z.number().int().nonnegative(),
+      unknown: z.number().int().nonnegative(),
+    } satisfies PlatformResponseShape<GeneratedInferenceAllowanceWallWindow>))
+    .default([]),
 })
 
 export const runtimeProfileCaptureInputSchema = z
@@ -3744,6 +3806,9 @@ export const MAX_CHAT_TOKEN_BUDGET = 200_000_000
 export const MAX_CHAT_CONCURRENCY = 512
 export const MAX_EMBEDDING_CONCURRENCY = 512
 export const MAX_REQUESTS_PER_MINUTE = 100_000
+// Per-run ledger cost ceiling bound (#3271), micro-USD: $1,000 per run, the
+// Platform's MAX_RUN_COST_CEILING_MICROUSD.
+export const MAX_RUN_COST_CEILING_MICROUSD = 1_000_000_000
 export const MAX_BENCHMARK_CASE_CONCURRENCY = 64
 export const MAX_RELAY_DELAY_FINGERPRINT_MS = 5_000
 export const MIN_SANDBOX_MEMORY_LIMIT_MIB = 512
@@ -3957,6 +4022,13 @@ export const scoredProviderRoutingSchema = z.enum([
   'bf16_price_order',
 ])
 
+// off: no admission effect. shadow: admit, count what enforce would decline.
+// enforce: the first admission after settled ledger cost reaches the ceiling
+// is declined with 4110 and the grant is exhausted on every lane.
+export const costCeilingModeSchema = z.enum(['off', 'shadow', 'enforce'])
+
+const runCostMicrousdSchema = z.number().int().min(1).max(MAX_RUN_COST_CEILING_MICROUSD)
+
 const inferenceConcurrencySettingsBaseSchema = z.object({
   // Chat completions one scoring ticket's grant may spend in total. Ships at
   // 16384, ~15x the heaviest observed run.
@@ -4006,7 +4078,56 @@ const inferenceConcurrencySettingsBaseSchema = z.object({
     .transform((value) => value ?? 'throughput'),
   danilabs_percent: z.number().int().min(0).max(100)
     .nullish().transform((value) => value ?? 0),
+  // Additive rolling-upgrade fields (#3271): a Platform predating the per-run
+  // cost ceiling omits them, which reads as no ceiling, mode off.
+  // Ledger micro-USD one run's grant may settle: receipted units x the list
+  // prices stamped at mint, over every lane, never the provider bill. Null
+  // means no ceiling. Stamped on the grant at mint, so a revision governs the
+  // next lease only.
+  run_cost_ceiling_microusd: runCostMicrousdSchema
+    .nullish()
+    .transform((value) => value ?? null),
+  cost_ceiling_mode: costCeilingModeSchema
+    .nullish()
+    .transform((value) => value ?? 'off'),
+  // Report-only per-case threshold; never an admission input.
+  case_cost_report_microusd: runCostMicrousdSchema
+    .nullish()
+    .transform((value) => value ?? null),
 })
+
+type CostCeilingFields = {
+  run_cost_ceiling_microusd?: number | null
+  cost_ceiling_mode?: z.infer<typeof costCeilingModeSchema>
+  case_cost_report_microusd?: number | null
+}
+
+// Mirrors the Platform model validator. A key a write omits keeps its
+// effective value on Platform, so a rule is checked here only when every key
+// it reads is present; Platform re-validates the merged policy either way.
+const refineCostCeiling = (value: CostCeilingFields, context: z.RefinementCtx) => {
+  const mode = value.cost_ceiling_mode
+  const ceiling = value.run_cost_ceiling_microusd
+  if (mode !== undefined && mode !== 'off' && ceiling === null) {
+    context.addIssue({
+      code: 'custom',
+      message: `cost_ceiling_mode ${mode} needs run_cost_ceiling_microusd: a mode with no ceiling would read as protected while bounding nothing`,
+      path: ['cost_ceiling_mode'],
+    })
+  }
+  const caseReport = value.case_cost_report_microusd
+  if (
+    typeof caseReport === 'number' &&
+    typeof ceiling === 'number' &&
+    caseReport > ceiling
+  ) {
+    context.addIssue({
+      code: 'custom',
+      message: 'case_cost_report_microusd may not exceed run_cost_ceiling_microusd',
+      path: ['case_cost_report_microusd'],
+    })
+  }
+}
 
 // The platform enforces this hierarchy with its own model validator and 422s a
 // violation. Mirrored here so the operator sees which field is wrong before a
@@ -4014,7 +4135,13 @@ const inferenceConcurrencySettingsBaseSchema = z.object({
 const refineInferenceConcurrencyHierarchy = (
   value: Omit<
     z.infer<typeof inferenceConcurrencySettingsBaseSchema>,
-    'decision_lane' | 'seed_lane' | 'scored_provider_routing' | 'danilabs_percent'
+    | 'decision_lane'
+    | 'seed_lane'
+    | 'scored_provider_routing'
+    | 'danilabs_percent'
+    | 'run_cost_ceiling_microusd'
+    | 'cost_ceiling_mode'
+    | 'case_cost_report_microusd'
   >,
   context: z.RefinementCtx,
 ) => {
@@ -4089,8 +4216,9 @@ const refineInferenceConcurrencyHierarchy = (
   }
 }
 
-export const inferenceConcurrencySettingsSchema =
-  inferenceConcurrencySettingsBaseSchema.superRefine(refineInferenceConcurrencyHierarchy)
+export const inferenceConcurrencySettingsSchema = inferenceConcurrencySettingsBaseSchema
+  .superRefine(refineInferenceConcurrencyHierarchy)
+  .superRefine(refineCostCeiling)
 
 // decision_lane is optional on writes and never defaulted: Platform preserves
 // the effective lane when a revision omits it, so a concurrency change can
@@ -4104,8 +4232,15 @@ const inferenceConcurrencySettingsWriteSchema = inferenceConcurrencySettingsBase
     // effective route, so a concurrency change never flips provider routing.
     scored_provider_routing: scoredProviderRoutingSchema.optional(),
     danilabs_percent: z.number().int().min(0).max(100).optional(),
+    // Optional on writes like the fields above: omitting one keeps its
+    // effective value, so a concurrency change never arms or disarms the
+    // cost ceiling. Send null to clear a ceiling or the case threshold.
+    run_cost_ceiling_microusd: runCostMicrousdSchema.nullable().optional(),
+    cost_ceiling_mode: costCeilingModeSchema.optional(),
+    case_cost_report_microusd: runCostMicrousdSchema.nullable().optional(),
   })
   .superRefine(refineInferenceConcurrencyHierarchy)
+  .superRefine(refineCostCeiling)
 
 export const inferenceConcurrencySettingsRevisionSchema = z.object({
   revision: z.number().int().nonnegative(),
@@ -5645,6 +5780,21 @@ export const validatorUpdaterStatusSchema = z
   .optional()
   .catch(null)
 
+// Run time and dropped leases against peers on the same agents (#2921).
+// Telemetry only; reasons mirror Platform's ValidatorRunHealthReason.
+export const validatorRunHealthSchema = z.object({
+  scored_runs: z.number().int().nonnegative(),
+  shared_agent_runs: z.number().int().nonnegative(),
+  median_run_seconds: z.number().nonnegative().nullable(),
+  median_peer_run_ratio: z.number().nonnegative().nullable(),
+  dropped_leases: z.number().int().nonnegative(),
+  drop_rate: z.number().min(0).max(1).nullable(),
+  seed_deadline_expiries: z.number().int().nonnegative(),
+  reasons: z.array(z.enum(['slow_runs', 'peer_scored_expiries', 'seed_deadline_expiries'])),
+} satisfies PlatformResponseShape<GeneratedValidatorRunHealth>)
+
+export type ValidatorRunHealth = z.infer<typeof validatorRunHealthSchema>
+
 export const validatorFleetMemberSchema = z
   .object({
     validator_hotkey: z.string(),
@@ -5676,6 +5826,10 @@ export const validatorFleetMemberSchema = z
     // is NOT free capacity.
     orphaned_slots: z.array(publicOrphanedSlotSchema).catch([]),
     updater_status: validatorUpdaterStatusSchema,
+    // Aggregate 48h drop rate, peer run ratio, and /seed stall counts.
+    // `catch(null)` so a malformed advisory field never blanks the kill-switch
+    // console and an older Platform that omits it resolves cleanly to null.
+    run_health: validatorRunHealthSchema.nullable().optional().catch(null),
   })
   .transform((member) => ({
     validator_hotkey: member.validator_hotkey,
@@ -5690,6 +5844,7 @@ export const validatorFleetMemberSchema = z
     bench_serviceability: member.bench_serviceability,
     orphaned_slots: member.orphaned_slots,
     updater_status: member.updater_status ?? null,
+    run_health: member.run_health ?? null,
   }))
 
 export const validatorFleetSchema = z.object({
@@ -5698,6 +5853,9 @@ export const validatorFleetSchema = z.object({
   // issued against. Nullish for a platform that predates the field; the console
   // omits the era label rather than guessing one.
   active_bench_version: z.number().int().positive().nullish().default(null),
+  // Window covered by each validator's `run_health` summary; optional for
+  // backward compatibility with older Platform builds.
+  run_health_window_hours: z.number().int().positive().optional(),
   validators: z.array(validatorFleetMemberSchema).catch([]),
 })
 
@@ -5786,6 +5944,7 @@ export const validatorFleetObservabilityMemberSchema = z
       )
       .catch([]),
     updater_status: validatorUpdaterStatusSchema,
+    run_health: validatorRunHealthSchema.nullable().optional().catch(null),
     stack: z
       .object({
         mode: z.string().catch('unknown'),
@@ -5874,6 +6033,7 @@ export const validatorFleetObservabilityMemberSchema = z
       stack: member.stack,
       scorer,
       updater_status: member.updater_status ?? null,
+      run_health: member.run_health ?? null,
     }
   })
 
@@ -5885,6 +6045,7 @@ export const validatorFleetObservabilitySchema = z.object({
   reported_count: z.number().int().nonnegative().nullish().default(null),
   online_count: z.number().int().nonnegative().nullish().default(null),
   require_source_free_screened_images: z.boolean().catch(false),
+  run_health_window_hours: z.number().int().positive().optional(),
   validators: z.array(validatorFleetObservabilityMemberSchema).catch([]),
 })
 
@@ -8439,6 +8600,20 @@ export const duelingSeasonGateSchema = z.object({
   scheduled: z.boolean().default(true),
 })
 
+// Payout receipt coverage of the active bench version (ditto-subnet #2661).
+// Report-only evidence for setting the validator's
+// MIN_PAYOUT_RECEIPT_BENCH_VERSION floor: how many canonical score rows carry a
+// verified payout receipt, and whether every live scorer of the version
+// reports heartbeat protocol 37 (the release that signs them).
+export const payoutReceiptCoverageSchema = z.object({
+  bench_version: z.number().int().positive(),
+  score_rows: z.number().int().nonnegative(),
+  score_rows_with_receipt: z.number().int().nonnegative(),
+  score_rows_without_receipt: z.number().int().nonnegative(),
+  required_protocol: z.number().int().positive(),
+  fleet_supports_protocol: z.boolean(),
+})
+
 export const benchmarkRolloutControlSchema = benchmarkRolloutStateSchema.extend({
   retry_diagnostics: z.array(z.object({
     agent_id: z.string().uuid(),
@@ -8457,6 +8632,9 @@ export const benchmarkRolloutControlSchema = benchmarkRolloutStateSchema.extend(
   // Dueling-season gate for the rollout's target bench version (v16+), or null
   // on pre-dueling versions / platforms before this field shipped.
   dueling_season: duelingSeasonGateSchema.nullable().optional().default(null),
+  // Nullish so an older Platform still parses; null with
+  // "payout_receipt_coverage" in degraded_sections when the read overran.
+  payout_receipt_coverage: payoutReceiptCoverageSchema.nullish().default(null),
   // Sections the platform bounded out of a slow read. Optional because a
   // platform deployed before the bounded read simply never sends it, and an
   // absent key means "nothing was omitted", not "unknown".
@@ -8601,6 +8779,15 @@ export const copyReviewLanguageInventorySchema = z.object({
   excluded_bytes: z.number().int().nonnegative().nullish().default(null),
 })
 
+export const copyReviewCodeEmbeddingSchema = z.object({
+  status: z.enum(['available', 'missing', 'model_mismatch', 'dimension_mismatch']),
+  candidate_model: z.string().nullish().default(null),
+  reference_model: z.string().nullish().default(null),
+  applicable: z.boolean(),
+  cosine: z.number().min(-1).max(1).nullish().default(null),
+  decision_role: z.string().default('advisory'),
+})
+
 export const availableCopyReviewComparisonSchema = z.object({
   availability: z.literal('available'),
   bulk_eligible: z.boolean(),
@@ -8627,6 +8814,7 @@ export const availableCopyReviewComparisonSchema = z.object({
   current_decision: z.string(),
   candidate_languages: copyReviewLanguageInventorySchema.nullish().default(null),
   reference_languages: copyReviewLanguageInventorySchema.nullish().default(null),
+  code_embedding: copyReviewCodeEmbeddingSchema.nullish().default(null),
 })
 
 export const unavailableCopyReviewComparisonSchema = z.object({
@@ -10546,7 +10734,7 @@ export const traceObjectListSchema = z.object({
 export const listInferenceTracesInputSchema = z.object({
   scope: z.enum(['traces', 'ledger']).default('traces'),
   lane: z.enum(['inference', 'confirmation', 'screening']).optional(),
-  kind: z.enum(['chat', 'embedding', 'decision', 'kaniko', 'smoke', 'review']).optional(),
+  kind: z.enum(['chat', 'embedding', 'decision', 'seed_chat', 'kaniko', 'smoke', 'review']).optional(),
   dt: z
     .string()
     .regex(/^\d{4}-\d{2}-\d{2}$/, 'dt is a UTC day like 2026-08-24')
@@ -10595,6 +10783,10 @@ export const traceRecordSummarySchema = z.object({
   status: z.string().nullish(),
   prompt_tokens: z.number().int().nullish(),
   completion_tokens: z.number().int().nullish(),
+  // Ledger cost (#3271): what the call booked against the run's cost ceiling
+  // and the grant's settled total after it. Absent on older records.
+  ledger_cost_microusd: z.number().int().nonnegative().nullish(),
+  ledger_cost_after: z.number().int().nonnegative().nullish(),
   provider: z.string().nullish(),
   latency_ms: z.number().int().nullish(),
   body_bytes: z.number().int().nullish(),
@@ -10983,6 +11175,7 @@ type GeneratedValidatorRequestOutcomeSummary =
 type GeneratedRelayLaneSaturation = PlatformComponents['schemas']['RelayLaneSaturation']
 type GeneratedValidatorCapacitySummary =
   PlatformComponents['schemas']['ValidatorCapacitySummary']
+type GeneratedValidatorRunHealth = PlatformComponents['schemas']['ValidatorRunHealth']
 
 const validatorCapacityAssignmentSchema = z.object({
   agent_id: z.string().uuid(),
@@ -11069,10 +11262,12 @@ export const validatorCapacityEntrySchema = z.object({
   memory_note: z.string().nullable().default(null),
   unusable_slots: z.number().int().nonnegative().default(0),
   slots: z.array(validatorCapacitySlotSchema).default([]),
+  // Defaulted so a Backroom deployed ahead of Platform still reads capacity.
+  run_health: validatorRunHealthSchema.nullable().default(null),
 } satisfies PlatformResponseShape<GeneratedValidatorCapacityEntry>)
 
 const relayLaneSaturationSchema = z.object({
-  request_kind: z.enum(['chat', 'embedding', 'decision']),
+  request_kind: inferenceRequestKindSchema,
   active_requests: z.number().int().nonnegative(),
   global_limit: z.number().int().positive(),
   saturation: z.number().nonnegative(),
@@ -11097,6 +11292,8 @@ export const validatorCapacitySummarySchema = z.object({
   eligible_unleased_count: z.number().int().nonnegative(),
   oldest_eligible_unleased_age_seconds: z.number().int().nonnegative().nullable(),
   relay: z.array(relayLaneSaturationSchema),
+  run_health_window_hours: z.number().int().positive().default(48),
+  run_health_flagged_validator_count: z.number().int().nonnegative().default(0),
   validators: z.array(validatorCapacityEntrySchema),
   validators_truncated: z.boolean(),
 } satisfies PlatformResponseShape<GeneratedValidatorCapacitySummary>)
@@ -11230,6 +11427,59 @@ export const outlierEscalationInputSchema = z.object({
 })
 
 export type OutlierEscalation = z.infer<typeof outlierEscalationSchema>
+
+type GeneratedTransformAuditPosture =
+  PlatformComponents['schemas']['TransformAuditPostureView']
+type GeneratedTransformAuditEntry =
+  PlatformComponents['schemas']['TransformAuditEntryView']
+type GeneratedTransformAuditResponse =
+  PlatformComponents['schemas']['AdminTransformAuditResponse']
+
+const transformAuditPostureSchema = z.object({
+  audit_bps: z.number().int().min(0).max(10000),
+  audit_alpha: z.number().gt(0).lte(1),
+  min_discordant: z.number().int().positive(),
+  platform_hold_enforced: z.boolean(),
+  scorer_enforced_min_bench_version: z.number().int().positive(),
+  scorer_max_penalty: z.number().min(0).max(1),
+} satisfies PlatformResponseShape<GeneratedTransformAuditPosture>)
+
+const transformAuditEntrySchema = z.object({
+  seq: z.number().int().positive(),
+  agent_id: z.string().uuid(),
+  bench_version: z.number().int().positive().nullish(),
+  created_at: z.string(),
+  both_correct: z.number().int().nonnegative().default(0),
+  base_only: z.number().int().nonnegative().default(0),
+  transform_only: z.number().int().nonnegative().default(0),
+  both_wrong: z.number().int().nonnegative().default(0),
+  discordant: z.number().int().nonnegative(),
+  pvalue: z.number().nullish(),
+  failed: z.boolean(),
+  enforced: z.boolean(),
+} satisfies PlatformResponseShape<GeneratedTransformAuditEntry>)
+
+export const transformAuditSchema = z.object({
+  generated_at: z.string(),
+  posture: transformAuditPostureSchema,
+  total_events: z.number().int().nonnegative(),
+  failed_count: z.number().int().nonnegative(),
+  enforced_count: z.number().int().nonnegative(),
+  latest_created_at: z.string().nullish(),
+  bench_version: z.number().int().positive().nullish(),
+  failed_only: z.boolean().default(false),
+  limit: z.number().int().positive(),
+  events: z.array(transformAuditEntrySchema).max(100),
+  truncated: z.boolean(),
+} satisfies PlatformResponseShape<GeneratedTransformAuditResponse>)
+
+export const transformAuditInputSchema = z.object({
+  limit: z.number().int().min(1).max(100).default(20),
+  failedOnly: z.boolean().default(false),
+  benchVersion: z.number().int().positive().optional(),
+})
+
+export type TransformAudit = z.infer<typeof transformAuditSchema>
 
 // Operator-only per-case v13 claim provenance (issue #1852): the persisted
 // per-case record behind a run's shadow claim-provenance aggregate, keyed by
@@ -11466,6 +11716,41 @@ export const validatorRequestOutcomeSummarySchema = z.object({
   // Platform that predates the monitor.
   allocator: dispatchFenceSnapshotSchema.nullable().default(null),
 } satisfies PlatformResponseShape<GeneratedValidatorRequestOutcomeSummary>)
+
+type GeneratedApiSaturation = PlatformComponents['schemas']['ApiSaturation']
+type GeneratedDbPoolSaturation = PlatformComponents['schemas']['DbPoolSaturation']
+type GeneratedPublicReadAdmissionState =
+  PlatformComponents['schemas']['PublicReadAdmissionState']
+
+// Platform API saturation (SN-531): the DB pool's checkout state, pool
+// checkout timeouts since the process started, and the anonymous public-read
+// admission gate. Platform answers it without a DB session, so it still
+// responds while the pool is exhausted.
+export const apiSaturationSchema = z.object({
+  observed_at: z.string(),
+  tracking_since: z.string(),
+  db_pool: z
+    .object({
+      max_connections: z.number().int().nonnegative(),
+      checked_out: z.number().int().nonnegative(),
+      idle: z.number().int().nonnegative(),
+      checkout_timeout_seconds: z.number().nonnegative(),
+      checkout_timeouts_total: z.number().int().nonnegative(),
+      first_checkout_timeout_at: z.string().nullable().default(null),
+      last_checkout_timeout_at: z.string().nullable().default(null),
+    } satisfies PlatformResponseShape<GeneratedDbPoolSaturation>)
+    .nullable()
+    .default(null),
+  public_read_admission: z.object({
+    enabled: z.boolean(),
+    limit: z.number().int().nonnegative(),
+    queue_timeout_seconds: z.number().nonnegative(),
+    in_flight: z.number().int().nonnegative(),
+    waiting: z.number().int().nonnegative(),
+    admitted_total: z.number().int().nonnegative(),
+    shed_total: z.number().int().nonnegative(),
+  } satisfies PlatformResponseShape<GeneratedPublicReadAdmissionState>),
+} satisfies PlatformResponseShape<GeneratedApiSaturation>)
 
 // Per-agent harness memory (SN-500 step 1). Operator-only: peak and
 // time-weighted P50/P95 of the harness cgroup per run and per agent version.
@@ -11734,4 +12019,90 @@ export const unreleasedCopySignalsInputSchema = z.object({
   minScore: z.number().min(0).default(0),
   limit: z.number().int().min(1).max(200).default(50),
   offset: z.number().int().min(0).default(0),
+})
+
+export const quorumIntegrityInputSchema = z.object({
+  benchVersion: z.number().int().positive().optional(),
+  minSpread: z.number().min(0).max(1).default(0.15),
+  tightPairGap: z.number().min(0).max(1).default(0.03),
+  minSharedQuorums: z.number().int().min(1).max(1000).default(3),
+  limit: z.number().int().min(1).max(200).default(50),
+})
+
+export const quorumIntegrityScoreSchema = z.object({
+  validator_hotkey: z.string(),
+  run_id: z.string(),
+  composite: z.number(),
+  transcript_declared: z.boolean(),
+})
+
+export const quorumIntegrityWideSpreadSchema = z.object({
+  agent_id: z.string().uuid(),
+  agent_name: z.string(),
+  miner_hotkey: z.string(),
+  agent_status: z.string(),
+  kind: z.enum(['single_outlier', 'broad_spread']),
+  spread: z.number().nonnegative(),
+  median_composite: z.number(),
+  min_composite: z.number(),
+  max_composite: z.number(),
+  outlier_validator_hotkey: z.string().nullable(),
+  outlier_direction: z.enum(['high', 'low']).nullable(),
+  scores: z.array(quorumIntegrityScoreSchema),
+})
+
+export const quorumIntegrityValidatorSummarySchema = z.object({
+  validator_hotkey: z.string(),
+  quorum_count: z.number().int().nonnegative(),
+  outlier_high_count: z.number().int().nonnegative(),
+  outlier_low_count: z.number().int().nonnegative(),
+  mean_signed_deviation: z.number(),
+  transcript_declared_count: z.number().int().nonnegative(),
+})
+
+export const quorumIntegritySuspiciousPairSchema = z.object({
+  validator_a: z.string(),
+  validator_b: z.string(),
+  shared_quorums: z.number().int().nonnegative(),
+  tight_pair_distant_third_count: z.number().int().nonnegative(),
+  pair_higher_count: z.number().int().nonnegative(),
+  pair_lower_count: z.number().int().nonnegative(),
+  mean_pair_gap: z.number().nonnegative(),
+})
+
+export const quorumIntegrityTranscriptCoverageSchema = z.object({
+  total_scores: z.number().int().nonnegative(),
+  declared_count: z.number().int().nonnegative(),
+  missing_count: z.number().int().nonnegative(),
+  coverage_ratio: z.number().min(0).max(1),
+})
+
+export const quorumIntegritySchema = z.object({
+  bench_version: z.number().int().positive(),
+  quorum_size: z.number().int().positive(),
+  min_spread: z.number().nonnegative(),
+  tight_pair_gap: z.number().nonnegative(),
+  min_shared_quorums: z.number().int().positive(),
+  quorums_analyzed: z.number().int().nonnegative(),
+  wide_spread_quorum_count: z.number().int().nonnegative(),
+  single_outlier_count: z.number().int().nonnegative(),
+  broad_spread_count: z.number().int().nonnegative(),
+  wide_spread_quorums: z.array(quorumIntegrityWideSpreadSchema),
+  validator_summaries: z.array(quorumIntegrityValidatorSummarySchema),
+  suspicious_pairs: z.array(quorumIntegritySuspiciousPairSchema),
+  transcript_coverage: quorumIntegrityTranscriptCoverageSchema,
+})
+
+export const transcriptMirrorSettingsRevisionSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  parent_revision: z.number().int().nonnegative(),
+  enabled: z.boolean(),
+  reason: z.string(),
+  actor: z.string(),
+  created_at: z.string().nullable(),
+})
+
+export const transcriptMirrorSettingsSchema = z.object({
+  current: transcriptMirrorSettingsRevisionSchema,
+  history: z.array(transcriptMirrorSettingsRevisionSchema),
 })

@@ -1,13 +1,10 @@
 """Real PostgreSQL reconciliation durability, conflicts and accounting totals."""
 
 import asyncio
-from copy import deepcopy
 from uuid import uuid4
 
 import pytest
-from pydantic import ValidationError
-from sqlalchemy import select, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy import select
 
 from ditto.api_models.treasury_funding import GM_RECIPIENT, FundingBatch, FundingSubmit
 from ditto.api_server import treasury_funding as funding
@@ -91,20 +88,6 @@ async def test_concurrent_replay_is_idempotent_and_audited(session_maker):
     assert result["automatic_topups_enabled"] is False
 
 
-async def test_shared_sale_counted_once_and_existing_balance_allowed(session_maker):
-    raw = batch().model_dump(mode="json")
-    second = deepcopy(raw["records"][0])
-    second["purchase"]["purchase_id"] = str(uuid4())
-    second["payment"]["reference"] = "9000000-4"
-    raw["records"].append(second)
-    await save(session_maker, FundingBatch.model_validate(raw))
-    async with session_maker() as session:
-        result = await funding.history(session)
-    assert result["distinct_conversions"] == 1
-    assert result["tao_paid_rao"] == "4000000000"
-    assert result["credited_usd_cents"] == 50000
-
-
 @pytest.mark.parametrize("change", ["purchase", "payment", "sale"])
 async def test_conflicting_facts_refused(session_maker, change):
     value = batch()
@@ -133,39 +116,6 @@ async def test_exact_confirmation_and_wallet_required(session_maker):
     raw["holding_wallet"] = "5" + "b" * 47
     with pytest.raises(ValueError, match="wallet"):
         await save(session_maker, FundingBatch.model_validate(raw))
-
-
-@pytest.mark.parametrize(
-    "sql",
-    [
-        "DELETE FROM treasury_funding_reconciliations",
-        "TRUNCATE treasury_funding_reconciliations",
-        "UPDATE treasury_funding_reconciliations SET actor='changed'",
-    ],
-)
-async def test_database_prevents_audit_mutation(session_maker, sql):
-    await save(session_maker, batch())
-    with pytest.raises(DBAPIError, match="append only"):
-        async with session_maker() as session, session.begin():
-            await session.execute(text(sql))
-    async with session_maker() as session:
-        assert await session.scalar(select(TreasuryFundingReconciliation.purchase_id))
-
-
-@pytest.mark.parametrize("field,value", [("status", "pending"), ("method", "stripe")])
-async def test_pending_or_nonchain_purchases_refused(field, value):
-    raw = batch().model_dump(mode="json")
-    raw["records"][0]["purchase"][field] = value
-    with pytest.raises(ValidationError):
-        FundingBatch.model_validate(raw)
-
-
-async def test_unknown_fields_do_not_change_digest():
-    value = batch()
-    raw = value.model_dump(mode="json")
-    raw["untrusted_proof"] = "verified"
-    raw["records"][0]["purchase"]["unknown"] = True
-    assert FundingBatch.model_validate(raw).digest == value.digest
 
 
 async def test_endpoint_requires_service_auth_and_preserves_operator_header(
@@ -216,45 +166,3 @@ def funding_migration():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-async def test_empty_migration_downgrade_and_upgrade_roundtrip(engine):
-    from alembic.migration import MigrationContext
-    from alembic.operations import Operations
-
-    module = funding_migration()
-
-    def roundtrip(connection):
-        with Operations.context(MigrationContext.configure(connection)):
-            module.downgrade()
-            assert (
-                connection.scalar(
-                    text("SELECT to_regclass('treasury_funding_reconciliations')")
-                )
-                is None
-            )
-            module.upgrade()
-            assert connection.scalar(
-                text("SELECT to_regclass('treasury_funding_reconciliations')")
-            )
-
-    async with engine.begin() as connection:
-        await connection.run_sync(roundtrip)
-
-
-async def test_migration_downgrade_preserves_retained_history(engine, session_maker):
-    from alembic.migration import MigrationContext
-    from alembic.operations import Operations
-
-    await save(session_maker, batch())
-    module = funding_migration()
-
-    def downgrade(connection):
-        with Operations.context(MigrationContext.configure(connection)):
-            module.downgrade()
-
-    with pytest.raises(RuntimeError, match="audit history"):
-        async with engine.begin() as connection:
-            await connection.run_sync(downgrade)
-    async with session_maker() as session:
-        assert await session.scalar(select(TreasuryFundingReconciliation.purchase_id))

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ditto"
-version = "0.526.2"
+version = "0.578.1"
 description = "Ditto Bittensor Subnet 118 (SN118): miner CLI + validator for the language-neutral agent-memory-harness incentive layer."
 readme = "README.md"
 license = "MIT"
@@ -14,7 +14,7 @@ dependencies = [
     # Patched floors apply to pip consumers as well as the uv lock.
     "aiohttp>=3.14.4",
     "anyio>=4.14.2",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "msgpack>=1.2.3",
     "urllib3>=2.8.0",
     # 10.3.0 carries a breaking change the subnet requires — older releases no
@@ -29,6 +29,9 @@ dependencies = [
     "pydantic>=2.12",
     "psutil>=5.9",
     "ditto-screening-protocol==0.32.0",
+    # Offline SEV-SNP + guest-receipt verifier and statement encoding for
+    # Cathedral eval bundles (docs/design/cathedral-eval-offload.md).
+    "ditto-cathedral-attestation==0.1.0",
 ]
 
 [project.optional-dependencies]
@@ -43,7 +46,7 @@ constraint-dependencies = [
     "aiohttp>=3.14.4",
     "GitPython>=3.2.1",
     "anyio>=4.14.2",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "msgpack>=1.2.3",
     "urllib3>=2.8.0",
 ]
@@ -51,6 +54,7 @@ constraint-dependencies = [
 [tool.uv.sources]
 bittensor-pylon-client = { git = "https://github.com/bittensor-church/bittensor-pylon", subdirectory = "pylon_client" }
 ditto-screening-protocol = { path = "packages/ditto-screening-protocol" }
+ditto-cathedral-attestation = { path = "packages/ditto-cathedral-attestation" }
 
 [project.scripts]
 ditto = "ditto.miner_cli.__main__:main"
@@ -86,9 +90,11 @@ extend-exclude = [
     # them, so they are kept exactly as the judge image runs them.
     "docs/longmemeval-benchmark/judge-evaluator",
     "miners/dittobench-starter-kit",
+    "packages/ditto-cathedral-attestation",
     "packages/ditto-screening-protocol",
     "services/dittobench-api",
     "services/screener-orchestrator",
+    "workers/cathedral-eval",
     "workers/screener",
 ]
 
@@ -100,7 +106,7 @@ extend-select = ["I"]
 quote-style = "double"
 
 [tool.ruff.lint.isort]
-known-first-party = ["ditto", "ditto_screening_protocol"]
+known-first-party = ["ditto", "ditto_screening_protocol", "ditto_cathedral_attestation"]
 
 # ─── Mypy ────────────────────────────────────────────────────────────────────
 

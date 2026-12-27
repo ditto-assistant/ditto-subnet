@@ -11,10 +11,7 @@ import {
 import { PlatformAdminError } from './ditto.server'
 import { frontierRefusal } from './generator-competition.service'
 import {
-  generatorFrontierAuditListSchema,
-  generatorFrontierSchema,
   generatorCompetitionSettingsSchema,
-  generatorRoundPreviewSchema,
   generatorRunDetailSchema,
 } from '../lib/generator-competition.schemas'
 
@@ -55,7 +52,7 @@ const settings = {
   lease_ttl_seconds: 7200, max_attempts: 6, retry_backoff_seconds: 3600,
   epochs_per_round: 4, counted_columns: 5, challenger_columns: 1, reference_agent_ids: [],
   privacy_window_rounds: 6, onchain_commitment: true, validator_rounds_enabled: false, min_round_validators: 3,
-  upload_fee_required: false, dueling_enabled: false, rounds_per_season: 1,
+  upload_fee_required: false, uploads_paused: false, dueling_enabled: false, rounds_per_season: 1,
   dueling_shadow_bench_version: null,
 }
 // What a Platform that predates the generator upload fee (and the round
@@ -467,36 +464,57 @@ describe('generator competition MCP tools', () => {
     }
   })
 
-  it('refuses a malformed hotkey filter before calling Platform', async () => {
+  it('reads the single-pass scorer status and one batch', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
+    const batch = {
+      prescreen_index: 1099511627777, kind: 'single_pass', status: 'scored',
+      opened_at: '2026-12-23T06:00:00Z', expires_at: '2026-12-23T10:00:00Z',
+      settings_revision: 23, cases_per_column: 70, bench_version: 20, lease_attempts: 1,
+      columns: [], panel: [{ agent_id: RUN, owner_key: 'coldkey:panel', champion: false, reference: false, replacement: true }],
+    }
+    const paths: Array<string> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const path = url.replace('https://platform-api.heyditto.ai/api/v1/admin/generator-competition', '')
+      paths.push(path)
+      if (path === '/single-pass?limit=10&offset=0') {
+        return Response.json({
+          mode: 'shadow', single_pass_generator_gate: true, blockers: ['a batch is in flight'],
+          cases_per_generator: 70, panel_size: 5, generators_per_batch: 4,
+          waiting: [{
+            submission_id: SUBMISSION, miner_hotkey: '5Miner', owner_key: 'coldkey:abc', paid: true,
+            submitted_at: '2026-12-19T20:16:51Z', attempts: 0, retry_at: null, exhausted: false,
+          }],
+          recorded: 1, unapplied: 1, failed_in_shadow: [SUBMISSION], batches: [batch], floor: 0.15,
+          checks: [{
+            submission_id: SUBMISSION, miner_hotkey: '5Miner', step: 'oracle', score: 0.12, ceiling: 0.3,
+            passes: [{
+              batch_index: 1099511627777, column_id: 'c0', independent_agents: 5, panel_score: 0.12, score: 0.12, ceiling: 0.3,
+              unsolved: 20, attested: 0, unanswered: 20, oracle_runs: 4, oracle_running: false, oracle_retry_at: null,
+              oracle_held: 'single_pass_oracle_max_attempts is used up',
+            }],
+          }],
+        })
+      }
+      return Response.json({
+        batch, seed: 'ab'.repeat(32), score_params: { min_panel: 3 }, attempts: [], results: [], panel_cost_usd: 2.1, oracle_cost_usd: 0.2,
+        columns: [{
+          column_id: 'c0', submission_id: SUBMISSION, miner_hotkey: '5Miner', source_sha256: 'cd'.repeat(32),
+          generated: true, generation_error: null, status: 'scored', score: 0.12, frontier_ceiling: 0.3, round_score: null,
+          families: [{ family: 'rota-pair', cases: 70, credit: 12.6, discriminating: 40, trivial: 10, unsolved: 20, duplicate: 0, insufficient_panel: 0 }],
+        }],
+      })
+    }))
     const { client, server } = await connect([BACKROOM_READ_SCOPE])
     try {
-      const bad = await client.callTool({ name: 'list_generator_submissions', arguments: { hotkey: 'not-a-hotkey' } })
-      expect(bad.isError).toBe(true)
-      expect(fetchMock).not.toHaveBeenCalled()
+      expect(json(await client.callTool({ name: 'get_generator_single_pass', arguments: {} })))
+        .toMatchObject({ waiting: [{ paid: true, panel_owner: false }], checks: [{ step: 'oracle', passes: [{ oracle_held: 'single_pass_oracle_max_attempts is used up', retired_oracles: [] }] }], failed_in_shadow: [SUBMISSION], batches: [{ kind: 'single_pass', panel: [{ replacement: true }] }] })
+      expect(json(await client.callTool({ name: 'get_generator_single_pass', arguments: { batchIndex: 1099511627777 } })))
+        .toMatchObject({ oracle_cost_usd: 0.2, columns: [{ frontier_ceiling: 0.3, families: [{ family: 'rota-pair' }] }] })
+      expect(paths).toEqual(['/single-pass?limit=10&offset=0', '/single-pass/1099511627777'])
     } finally {
       await client.close()
       await server.close()
     }
-  })
-
-  it('accepts cases_per_seed up to the pack contract cap of 80 and no further', () => {
-    for (const cases of [8, 70, 80]) {
-      expect(generatorCompetitionSettingsSchema.safeParse({ ...settings, cases_per_seed: cases }).success).toBe(true)
-    }
-    for (const cases of [7, 81]) {
-      expect(generatorCompetitionSettingsSchema.safeParse({ ...settings, cases_per_seed: cases }).success).toBe(false)
-    }
-  })
-
-  it('reads a round preview from a Platform that predates the challenger queue', () => {
-    const preview = generatorRoundPreviewSchema.parse({
-      schedule: { mode: 'shadow', epochs_per_round: 4 }, columns: [], panel: [],
-      qualified_generators: 0, awaiting_qualification: 0, blockers: [],
-    })
-    expect(preview.challenger_queue).toEqual([])
   })
 
   it('admits challenger columns up to the round column capacity', () => {
@@ -748,6 +766,59 @@ describe('generator competition MCP tools', () => {
     }
   })
 
+  it('explains a refused dueling stop and passes the override through', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        settings: Record<string, unknown>, override_dueling_stop?: boolean,
+      }
+      if (body.settings.mode === 'off' && !body.override_dueling_stop) {
+        return Response.json(
+          { detail: 'this stops dueling seasons; pass override_dueling_stop' }, { status: 409 },
+        )
+      }
+      return Response.json({
+        revision: 2, parent_revision: 1, scope: '*', settings: body.settings, reason: 'close uploads',
+        actor: session.email, created_at: '2026-12-23T00:00:00Z', checksum: 'b'.repeat(64),
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
+    const write = (overrides: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+      const next: Record<string, unknown> = { ...settings, ...overrides }
+      return client.callTool({
+        name: 'set_generator_competition_settings',
+        arguments: {
+          expectedRevision: 1, settings: next, reason: 'close uploads',
+          confirmation: `APPLY GENERATOR COMPETITION ${String(next.mode).toUpperCase()}`, ...extra,
+        },
+      })
+    }
+    try {
+      const refused = await write({ mode: 'off' })
+      expect(refused.isError).toBe(true)
+      expect((refused.content as Array<{ text: string }>)[0].text).toContain('uploads_paused=true')
+      expect(json(await write({ uploads_paused: true }))).toMatchObject({ settings: { uploads_paused: true } })
+      expect((await write({ mode: 'off' }, { overrideDuelingStop: true })).isError).toBeFalsy()
+
+      // An omitted pause must never reopen uploads.
+      fetchMock.mockClear()
+      const { uploads_paused: _omitted, ...rest } = settings
+      const partial = await client.callTool({
+        name: 'set_generator_competition_settings',
+        arguments: {
+          expectedRevision: 1, settings: rest, reason: 'close uploads',
+          confirmation: 'APPLY GENERATOR COMPETITION SHADOW',
+        },
+      })
+      expect(partial.isError).toBe(true)
+      expect(fetchMock).not.toHaveBeenCalled()
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
   it('refuses to report a settings write an older Platform silently dropped', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
     // An older Platform ignores the unknown field and stores the revision without it.
@@ -840,8 +911,18 @@ describe('generator competition MCP tools', () => {
         return Response.json({ available: true, status: { last_tick_at: null, last_success_at: null, last_error: null, last_actions: ['round 8: committed'], ticks: 3 }, schedule })
       }
       if (path.endsWith('/rounds/tick')) return Response.json({ actions: ['round 8: committed'], schedule })
-      if (path.endsWith('/rounds/7/dataset')) {
-        return Response.json({ round_index: 7, dataset_sha256: 'bb'.repeat(32), seed: 'cc'.repeat(32), size_bytes: 3, dataset_base64: 'e30=' })
+      if (path.startsWith('/api/v1/admin/generator-competition/rounds/7/dataset/chunk?')) {
+        // A 3-byte dataset '{}\n' served one byte per page when asked.
+        const query = new URL(`https://x${path}`).searchParams
+        const offset = Number(query.get('offset'))
+        const limit = Number(query.get('limit'))
+        const bytes = new TextEncoder().encode('{}\n').slice(offset, offset + limit)
+        const end = offset + bytes.length
+        return Response.json({
+          round_index: 7, dataset_sha256: 'bb'.repeat(32), seed: 'cc'.repeat(32), size_bytes: 3,
+          offset, chunk_bytes: bytes.length, chunk_sha256: 'dd'.repeat(32), next_offset: end < 3 ? end : null,
+          chunk_base64: Buffer.from(bytes).toString('base64'),
+        })
       }
       if (path.endsWith('/default-generator/upload-url')) {
         return Response.json({ bucket: 'traces', key: 'generator-default/v1/op/k.tar.gz', url: 'https://s3.example/put', method: 'PUT', content_type: 'application/gzip', expires_in: 300, max_bytes: 4194304 })
@@ -925,8 +1006,28 @@ describe('generator competition MCP tools', () => {
 
     const artifactReader = await connect([BACKROOM_READ_SCOPE, BACKROOM_ARTIFACT_SCOPE])
     try {
+      // One default page carries the whole small dataset.
       expect(json(await artifactReader.client.callTool({ name: 'get_generator_round_dataset', arguments: { roundIndex: 7 } })))
-        .toMatchObject({ dataset_sha256: 'bb'.repeat(32), size_bytes: 3 })
+        .toMatchObject({ dataset_sha256: 'bb'.repeat(32), size_bytes: 3, offset: 0, chunk_bytes: 3, next_offset: null, chunk_base64: 'e30K' })
+      expect(calls.at(-1)?.[1]).toBe('/api/v1/admin/generator-competition/rounds/7/dataset/chunk?offset=0&limit=524288')
+      // Paging by next_offset rebuilds the exact bytes.
+      let offset: number | null = 0
+      let rebuilt = ''
+      while (offset !== null) {
+        const page = json(await artifactReader.client.callTool({
+          name: 'get_generator_round_dataset', arguments: { roundIndex: 7, offset, limit: 1 },
+        })) as { chunk_base64: string, next_offset: number | null }
+        rebuilt += Buffer.from(page.chunk_base64, 'base64').toString()
+        offset = page.next_offset
+      }
+      expect(rebuilt).toBe('{}\n')
+      // A page larger than one MCP result can carry is refused before Platform.
+      const before = calls.length
+      const tooLarge = await artifactReader.client.callTool({
+        name: 'get_generator_round_dataset', arguments: { roundIndex: 7, limit: 524289 },
+      })
+      expect(tooLarge.isError).toBe(true)
+      expect(calls.length).toBe(before)
     } finally {
       await artifactReader.client.close()
       await artifactReader.server.close()
@@ -1090,11 +1191,12 @@ describe('generator competition MCP tools', () => {
     }
     const loop = {
       available: true,
-      status: { last_tick_at: null, last_success_at: null, last_error: null, last_actions: ['round 12: skipped'], ticks: 1 },
+      status: { last_tick_at: null, last_success_at: null, last_error: null, last_actions: ['round 12: skipped'], ticks: 1, last_skip_reason: 'single_pass_generator_gate_active' },
       schedule: { mode: 'enforce', epochs_per_round: 4 },
       skip_unchanged_rounds: true,
       skipped_rounds: 3,
       last_skipped_round: { round_index: 12, reason: 'skipped_unchanged', carried_from_round: 11, skipped_at: '2026-11-04T05:00:00Z' },
+      single_pass_generator_gate: true,
     }
     vi.stubGlobal('fetch', vi.fn(async (url: string) => (
       url.includes('/rounds/loop')
@@ -1112,9 +1214,11 @@ describe('generator competition MCP tools', () => {
         .toMatchObject({ summary: { status: 'skipped', skip_reason: 'skipped_unchanged', carried_from_round: 11 } })
       expect(json(await reader.client.callTool({ name: 'get_generator_round_loop', arguments: {} })))
         .toMatchObject({
+          status: { last_skip_reason: 'single_pass_generator_gate_active' },
           skip_unchanged_rounds: true,
           skipped_rounds: 3,
           last_skipped_round: { round_index: 12, reason: 'skipped_unchanged', carried_from_round: 11 },
+          single_pass_generator_gate: true,
         })
     } finally {
       await reader.client.close()
@@ -1425,71 +1529,41 @@ describe('generator competition MCP tools', () => {
     }
   })
 
-  it('rejects impossible frontier audit paging from Platform', () => {
-    const page = { audits: [], count: 0, returned: 0, limit: 50, offset: 0, has_more: false }
-    expect(generatorFrontierAuditListSchema.parse(page)).toMatchObject(page)
-    for (const bad of [{ count: -1 }, { limit: 0 }, { limit: -5 }, { returned: -1 }, { offset: -1 }]) {
-      expect(() => generatorFrontierAuditListSchema.parse({ ...page, ...bad })).toThrow()
-    }
+  it('keeps the frontier oracle off unless a write turns on the built-in one', () => {
+    expect(generatorCompetitionSettingsSchema.parse(settings).frontier_oracle).toBe('off')
+    expect(generatorCompetitionSettingsSchema.parse({ ...settings, frontier_oracle: 'builtin' }).frontier_oracle).toBe('builtin')
+    // No uploaded agent can be named as the oracle.
+    expect(() => generatorCompetitionSettingsSchema.parse({ ...settings, frontier_oracle: SUBMISSION })).toThrow()
+    expect(generatorCompetitionSettingsSchema.parse({ ...settings, frontier_oracle_agent_id: SUBMISSION }))
+      .not.toHaveProperty('frontier_oracle_agent_id')
   })
 
-  it('defaults the frontier settings a write omits', () => {
-    const parsed = generatorCompetitionSettingsSchema.parse(settings)
-    expect(parsed).toMatchObject({
-      frontier_weight: 1, frontier_oracle_agent_id: null, frontier_audit_cases: 3,
-      frontier_audit_grace_hours: 24, frontier_oracle_timeout_hours: 12,
-      frontier_oracle_model: null,
+  it('rules on single-pass oracle answers only with the exact confirmation', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
+    const calls: Array<[string, unknown]> = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push([new URL(String(input)).pathname, JSON.parse(String(init?.body))])
+      return Response.json({ detail: 'the current oracle has no answers to accept' }, { status: 409 })
+    }))
+    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
+    const rule = (confirmation: string) => client.callTool({
+      name: 'rule_generator_oracle',
+      arguments: { batchIndex: 9, columnId: 'c0', ruling: 'accept', reason: 'read eight of the questions', confirmation },
     })
-    expect(() => generatorCompetitionSettingsSchema.parse({ ...settings, frontier_weight: 1.5 })).toThrow()
-  })
-
-  it('keeps the frontier oracle model to the one route the scorer pins', () => {
-    const parsed = generatorCompetitionSettingsSchema.parse({
-      ...settings, frontier_oracle_model: 'z-ai/glm-5.3-flash',
-    })
-    // A write must carry it through, or the next revision would reset it.
-    expect(parsed.frontier_oracle_model).toBe('z-ai/glm-5.3-flash')
-    expect(() => generatorCompetitionSettingsSchema.parse({
-      ...settings, frontier_oracle_model: 'openai/gpt-5',
-    })).toThrow()
-  })
-
-  it('defaults the frontier escalation tier off and bounds its caps', () => {
-    const parsed = generatorCompetitionSettingsSchema.parse(settings)
-    // Ships off: a Platform or revision that predates the tier reads as off.
-    expect(parsed).toMatchObject({
-      frontier_escalation_agent_id: null, frontier_escalation_solve_threshold: 1,
-      frontier_escalation_max_cases: 8, frontier_escalation_max_cases_per_column: 4,
-      frontier_escalation_max_failed_fraction: 0.25,
-    })
-    for (const bad of [
-      { frontier_escalation_max_cases: 0 }, { frontier_escalation_max_cases: 65 },
-      { frontier_escalation_max_cases_per_column: 17 }, { frontier_escalation_solve_threshold: 0 },
-      { frontier_escalation_max_failed_fraction: 0 }, { frontier_escalation_max_failed_fraction: 1.5 },
-    ]) {
-      expect(() => generatorCompetitionSettingsSchema.parse({ ...settings, ...bad })).toThrow()
+    try {
+      expect((await rule('RULE ORACLE 9 c0 RERUN')).isError).toBe(true)
+      expect(calls).toEqual([])
+      const refused = await rule('RULE ORACLE 9 c0 ACCEPT')
+      expect(refused.isError).toBe(true)
+      expect(JSON.stringify(refused.content)).toContain('No oracle ruling was recorded')
+      expect(calls).toEqual([[
+        '/api/v1/admin/generator-competition/single-pass/9/columns/c0/oracle-ruling',
+        { ruling: 'accept', reason: 'read eight of the questions', actor: session.email, confirmation: 'RULE ORACLE 9 c0 ACCEPT' },
+      ]])
+    } finally {
+      await client.close()
+      await server.close()
     }
-  })
-
-  it('reads a round frontier with or without its escalation tier', () => {
-    const AGENT = '9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d'
-    const ESCALATION = '1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d'
-    const base = {
-      round_index: 7, state: 'oracle_pending', oracle_agent_id: AGENT, frontier_weight: 1, audit_cases: 2,
-      candidates: ['c1/k0', 'c1/k2'], oracle_attempts: 1, oracle_deadline: null, oracle: null,
-      attested: { c1: ['c1/k2'] }, audits: [], column_scores: { c1: 0 }, created_at: '2026-11-09T09:00:00Z',
-    }
-    // An older Platform sends no escalation: it reads as null.
-    expect(generatorFrontierSchema.parse(base).escalation).toBeNull()
-    const escalation = {
-      agent_id: ESCALATION, solve_threshold: 1, oracle_failed: 1, selected: ['c1/k0'],
-      skipped_columns: { c3: 'oracle failed 40/70 cases (57% > 25%)' }, attempts: 1,
-      deadline: '2026-11-09T21:00:00Z', outcome: 'pending',
-    }
-    expect(generatorFrontierSchema.parse({ ...base, escalation }).escalation).toMatchObject({
-      agent_id: ESCALATION, selected: ['c1/k0'], outcome: 'pending', passed: [], results: [],
-      skipped_columns: { c3: 'oracle failed 40/70 cases (57% > 25%)' },
-    })
   })
 
   it('defaults the season catch-up settings a write omits and bounds the cap', () => {

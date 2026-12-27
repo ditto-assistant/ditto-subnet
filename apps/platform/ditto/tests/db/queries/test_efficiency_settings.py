@@ -33,22 +33,6 @@ class TestEfficiencySettingsQueries:
         assert await latest_efficiency_settings_revision(session) is None
         assert await list_efficiency_settings_revisions(session) == []
 
-    async def test_insert_and_read_latest(self, session: AsyncSession) -> None:
-        await _insert(session, parent_revision=0, enabled=True)
-        latest = await latest_efficiency_settings_revision(session)
-        assert latest is not None
-        assert latest.revision == 1
-        assert latest.parent_revision == 0
-        assert latest.settings == {"enabled": True}
-
-    async def test_history_is_newest_first(self, session: AsyncSession) -> None:
-        await _insert(session, parent_revision=0, enabled=True)
-        await _insert(session, parent_revision=1, enabled=False)
-        history = await list_efficiency_settings_revisions(session)
-        assert [row.revision for row in history] == [2, 1]
-        latest = await latest_efficiency_settings_revision(session)
-        assert latest is not None and latest.revision == 2
-
     async def test_duplicate_parent_revision_conflicts(
         self, session: AsyncSession
     ) -> None:

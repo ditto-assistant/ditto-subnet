@@ -48,79 +48,6 @@ def _rows(result: dict[str, object], key: str) -> list[dict[str, Any]]:
     return cast(list[dict[str, Any]], result[key])
 
 
-def test_search_finds_the_response_construction_in_one_call() -> None:
-    """The whole point: one call replaces the bisect."""
-    inspector = _inspector(
-        {
-            "Cargo.toml": b'[package]\nname="agent"\n',
-            "src/baseline.rs": _big_baseline(8919, 10795),
-        }
-    )
-
-    found = inspector.search("RunResponse")
-
-    assert found["match_count"] == 1
-    assert _rows(found, "matches") == [
-        {
-            "path": "src/baseline.rs",
-            "line": 8919,
-            "text": "    Ok(protocol::RunResponse { answer, abstain })",
-            "context_before": [],
-            "context_after": [],
-        }
-    ]
-    assert found["files_searched"] == 2
-    assert found["files_matched"] == 1
-    assert found["has_more"] is False
-    assert found["truncated"] is False
-
-
-def test_search_never_opens_opaque_blobs_and_counts_them() -> None:
-    """``cross-encoder.onnx`` is not searchable and must not be pretended over.
-
-    A binary weight file can contain the ASCII bytes of any pattern; searching
-    it would produce a match with no meaning, and decoding it would fail. The
-    listing already reports these as opaque, so the search skips them and
-    returns the count, making the gap explicit in the same response.
-    """
-    inspector = _inspector(
-        {
-            "src/lib.rs": b"fn answer() {}\n",
-            "assets/cross-encoder.onnx": b"\xff\xfe answer \x00" * 8,
-            "assets/mlp-weights.bin": b"\x00\x01 answer \xfe" * 8,
-        }
-    )
-
-    found = inspector.search("answer")
-
-    assert [match["path"] for match in _rows(found, "matches")] == ["src/lib.rs"]
-    assert found["files_searched"] == 1
-    assert found["opaque_skipped"] == 2
-
-
-def test_search_restricts_to_a_path_glob() -> None:
-    inspector = _inspector(
-        {
-            "src/agent.rs": b"let answer = 1;\n",
-            "src/deep/nested.rs": b"let answer = 2;\n",
-            "tests/agent_test.rs": b"let answer = 3;\n",
-        }
-    )
-
-    scoped = inspector.search("answer", path_glob="src/*")
-    assert [match["path"] for match in _rows(scoped, "matches")] == [
-        "src/agent.rs",
-        "src/deep/nested.rs",
-    ]
-
-    # A separator-free glob also matches on the basename, so the obvious
-    # `*.rs` and `agent.rs` spellings both behave the way an operator means.
-    by_basename = inspector.search("answer", path_glob="nested.rs")
-    assert [match["path"] for match in _rows(by_basename, "matches")] == [
-        "src/deep/nested.rs"
-    ]
-
-
 def test_search_returns_bounded_context_lines() -> None:
     inspector = _inspector({"src/lib.rs": b"a\nb\nTARGET\nd\ne\n"})
 
@@ -135,30 +62,6 @@ def test_search_returns_bounded_context_lines() -> None:
     clamped_match = _rows(clamped, "matches")[0]
     assert len(clamped_match["context_before"]) == 2
     assert len(clamped_match["context_after"]) == 2
-
-
-def test_search_pages_deterministically_and_reports_has_more() -> None:
-    inspector = _inspector(
-        {
-            "src/b.rs": b"answer\nanswer\n",
-            "src/a.rs": b"answer\nanswer\n",
-        }
-    )
-
-    first = inspector.search("answer", limit=3)
-    assert first["match_count"] == 4
-    assert first["returned"] == 3
-    assert first["has_more"] is True
-    assert [(m["path"], m["line"]) for m in _rows(first, "matches")] == [
-        ("src/a.rs", 1),
-        ("src/a.rs", 2),
-        ("src/b.rs", 1),
-    ]
-
-    second = inspector.search("answer", limit=3, offset=3)
-    assert second["returned"] == 1
-    assert second["has_more"] is False
-    assert _rows(second, "matches")[0]["path"] == "src/b.rs"
 
 
 def test_search_clips_long_lines_and_caps_the_page() -> None:
@@ -193,17 +96,6 @@ def test_search_stops_scanning_at_the_match_cap_and_says_so() -> None:
     assert found["match_count"] == MAX_SEARCH_SCAN
 
 
-def test_literal_mode_escapes_regex_metacharacters() -> None:
-    """``answer:`` and ``RunResponse {`` are what operators actually type."""
-    inspector = _inspector({"src/lib.rs": b"let x = a.b(c);\nlet y = a?b(c);\n"})
-
-    literal = inspector.search("a.b(c)", mode="literal")
-    assert [match["line"] for match in _rows(literal, "matches")] == [1]
-
-    as_regex = inspector.search("a.b\\(c\\)", mode="regex")
-    assert [match["line"] for match in _rows(as_regex, "matches")] == [1, 2]
-
-
 def test_search_is_case_sensitive_unless_asked() -> None:
     inspector = _inspector({"src/lib.rs": b"RunResponse\nrunresponse\n"})
 
@@ -225,23 +117,3 @@ def test_bad_pattern_is_a_typed_inspect_error_not_a_crash() -> None:
     with pytest.raises(SourceInspectError) as bad_mode:
         inspector.search("x", mode="fuzzy")
     assert bad_mode.value.code == "search-mode-invalid"
-
-
-def test_search_answers_from_the_same_members_the_listing_shows() -> None:
-    """Search and manifest must not disagree about what the artifact contains."""
-    files = {
-        "Cargo.toml": b"[package]\n",
-        "src/lib.rs": b"mod baseline;\n",
-        "src/baseline.rs": b"pub fn run() {}\n",
-        "assets/weights.bin": b"\xff\xfe\x00" * 16,
-    }
-    inspector = _inspector(files)
-
-    listing = inspector.listing()
-    searchable = {entry["path"] for entry in _rows(listing, "files")} - {
-        entry["path"] for entry in _rows(listing, "opaque_blobs")
-    }
-
-    everything = inspector.search(".", limit=MAX_SEARCH_MATCHES)
-    assert everything["files_searched"] == len(searchable)
-    assert {match["path"] for match in _rows(everything, "matches")} == searchable

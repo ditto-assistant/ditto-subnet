@@ -351,3 +351,42 @@ func TestV19RequestUsesTheHardenedFamilies(t *testing.T) {
 		}
 	}
 }
+
+// A v20 round (window {19, 20}) gets the hardened families, declares policy
+// 20, passes every rule at every size, and satisfies the v20 cross-seed
+// surface-sensitivity floor.
+func TestV20RequestUsesTheHardenedFamilies(t *testing.T) {
+	var packs []challenge.Pack
+	for _, seed := range []int64{1, 2, 3} {
+		for _, cases := range []int{challenge.MinCases, 35, MaxCases} {
+			req := challenge.NewGenerateRequestFor(challenge.SeedFromInt64(seed), testHotkey, cases, challenge.GradingBenchVersionV20)
+			pack, err := Generate(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pack.GradingBenchVersion != challenge.GradingBenchVersionV20 {
+				t.Fatalf("seed %d: declared v%d", seed, pack.GradingBenchVersion)
+			}
+			raw, _ := json.Marshal(pack)
+			if r := challenge.ValidateGenerated(raw, req); !r.Valid {
+				b, _ := json.MarshalIndent(r.Issues, "", "  ")
+				t.Fatalf("seed %d cases %d invalid at v20:\n%s", seed, cases, b)
+			}
+			if cases == 35 {
+				packs = append(packs, pack)
+			}
+			v19Pack, err := Generate(challenge.NewGenerateRequestFor(challenge.SeedFromInt64(seed), testHotkey, cases, challenge.GradingBenchVersionV19))
+			if err != nil {
+				t.Fatal(err)
+			}
+			v19Pack.GradingBenchVersion = pack.GradingBenchVersion
+			again, _ := json.Marshal(v19Pack)
+			if !bytes.Equal(raw, again) {
+				t.Fatalf("seed %d cases %d: v20 pack differs from the v19 pack beyond its policy", seed, cases)
+			}
+		}
+	}
+	if _, err := challenge.ValidateV20SeedSensitivity(packs); err != nil {
+		t.Fatalf("starter kit v20 seed sensitivity: %v", err)
+	}
+}

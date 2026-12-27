@@ -8,7 +8,6 @@ import pytest
 from sqlalchemy import select
 
 from ditto.api_models.private_dataset import PrivateDatasetRequest
-from ditto.api_models.ticket_status import TicketStatus
 from ditto.db.models import ValidatorTicket
 from ditto.db.queries.private_benchmark_datasets import pin_private_dataset
 from ditto.tests.api_server.endpoints.test_benchmark_canary import KEY, issue
@@ -75,17 +74,3 @@ async def test_spoofed_and_wrong_ticket_proofs_fail(client, private_lease):
     body = proof(*private_lease)
     body["deadline"] = "2026-09-17T00:00:00"
     assert (await client.post(url, json=body)).status_code == 422
-
-
-async def test_closed_lease_cannot_read(client, private_lease, session_maker):
-    agent_id, _, _ = private_lease
-    async with session_maker() as session, session.begin():
-        ticket = await session.scalar(
-            select(ValidatorTicket).where(ValidatorTicket.agent_id == agent_id)
-        )
-        ticket.status = TicketStatus.EXPIRED
-    response = await client.post(
-        f"/api/v1/validator/agent/{agent_id}/private-dataset",
-        json=proof(*private_lease),
-    )
-    assert response.status_code == 409

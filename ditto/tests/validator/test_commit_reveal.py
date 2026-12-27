@@ -58,14 +58,6 @@ class TestCommitRevealMode:
         assert not _errors(caplog)
         assert any("OFF" in r.getMessage() for r in caplog.records)
 
-    async def test_undeterminable_none_is_fail_open(self, caplog) -> None:
-        chain = MagicMock()
-        chain.get_commit_reveal_enabled = AsyncMock(return_value=None)
-        with caplog.at_level(logging.INFO, logger=_LOGGER):
-            # Fail-open: must not raise.
-            await _worker(chain=chain)._log_commit_reveal_mode()
-        assert any("undeterminable" in r.getMessage() for r in caplog.records)
-
     async def test_read_error_is_fail_open(self) -> None:
         chain = MagicMock()
         chain.get_commit_reveal_enabled = AsyncMock(

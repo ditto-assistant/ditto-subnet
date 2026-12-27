@@ -22,7 +22,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import LargeBinary, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
@@ -72,6 +72,7 @@ from ditto.api_models.generator_rounds import (
     void_round_confirmation,
 )
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_server import popi as popi_lane
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.endpoints.admin_ath_rulings import ActorDep, actor_slug
 from ditto.api_server.endpoints.admin_quarantine import require_admin
@@ -90,6 +91,7 @@ from ditto.api_server.generator_frontier import (
     audit_views,
     execute_frontier_affected_reselection,
     frontier_view,
+    live_oracle_lease,
     lock_oracle_tickets,
     pending_audits,
     plan_frontier_affected_reselection,
@@ -101,6 +103,7 @@ from ditto.api_server.generator_rounds import (
     FINAL_ROUND_STATUSES,
     ROUND_COMMITMENT_PUBLISHERS,
     ROUND_OPEN_CAPACITY_GRACE,
+    SINGLE_PASS_GENERATOR_GATE_SKIP_REASON,
     GeneratorRoundLoop,
     attempt_views,
     choose_round_bench_version,
@@ -112,6 +115,7 @@ from ditto.api_server.generator_rounds import (
     list_rounds,
     pending_panel_agents,
     public_default_generator,
+    reconcile_voided_round_scores,
     result_views,
     round_contract_capacity,
     round_counts_by_status,
@@ -131,6 +135,7 @@ from ditto.api_server.storage.errors import (
 )
 from ditto.db.models import (
     GeneratorPrescreen,
+    GeneratorRound,
     GeneratorRoundAttempt,
     GeneratorRoundCommitmentPublication,
     GeneratorSubmission,
@@ -170,6 +175,9 @@ class GeneratorRoundLoopResponse(BaseModel):
     """Rounds ever skipped as unchanged."""
     last_skipped_round: GeneratorRoundSkipView | None = None
     """The newest skipped round and the scored round it carried forward."""
+    single_pass_generator_gate: bool | None = None
+    """Whether ``popi_settings.single_pass_generator_gate`` is suppressing new
+    legacy multi-epoch round commitments and openings."""
 
 
 class GeneratorRoundTickResponse(BaseModel):
@@ -188,6 +196,32 @@ class GeneratorRoundDatasetResponse(BaseModel):
     seed: str
     size_bytes: int
     dataset_base64: str
+
+
+# One chunk of a round dataset stays well under the 1 MiB a single MCP tool
+# result may carry once base64 (4/3) and the JSON envelope are added: 512 KiB
+# encodes to ~683 KiB. A whole dataset (5.4 MB for an 8-column round) does not
+# fit one tool result and does not reliably finish inside Backroom's 20 s
+# Platform budget, so Backroom pages it by byte offset.
+DATASET_CHUNK_MAX_BYTES = 512 * 1024
+
+
+class GeneratorRoundDatasetChunkResponse(BaseModel):
+    """``limit`` bytes of a round dataset from ``offset``. Concatenating the
+    decoded chunks from offset 0 until ``next_offset`` is null rebuilds the
+    exact dataset, whose SHA-256 is ``dataset_sha256``."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    round_index: int
+    dataset_sha256: str
+    seed: str
+    size_bytes: int
+    offset: int
+    chunk_bytes: int
+    chunk_sha256: str
+    next_offset: int | None
+    chunk_base64: str
 
 
 def _loop(request: Request) -> GeneratorRoundLoop | None:
@@ -235,6 +269,7 @@ async def admin_round_loop(
     """The round driver's last tick: actions taken, errors, chain position,
     and whether (and when last) it skipped an unchanged round."""
     resolved = await load_settings(session)
+    popi_settings, _ = await popi_lane.load_settings(session)
     skipped = await skipped_round_views(session, limit=1)
     loop = _loop(request)
     return GeneratorRoundLoopResponse(
@@ -244,6 +279,7 @@ async def admin_round_loop(
         skip_unchanged_rounds=resolved.settings.skip_unchanged_rounds,
         skipped_rounds=(await round_counts_by_status(session)).get("skipped", 0),
         last_skipped_round=skipped[0] if skipped else None,
+        single_pass_generator_gate=popi_settings.single_pass_generator_gate,
     )
 
 
@@ -373,6 +409,14 @@ async def admin_round_preview(
             "validator_rounds_enabled is false: rounds generate but no validator "
             "runs the panel"
         )
+    popi_settings, _ = await popi_lane.load_settings(session)
+    if popi_settings.single_pass_generator_gate:
+        blockers.append(
+            f"{SINGLE_PASS_GENERATOR_GATE_SKIP_REASON}: "
+            "popi_settings.single_pass_generator_gate is true; legacy "
+            "multi-epoch generator rounds are paused while single-pass "
+            "Stage-1 qualification and PoBI council run"
+        )
     now = datetime.now(UTC)
     contract = await choose_round_bench_version(
         session,
@@ -419,6 +463,25 @@ async def admin_round_preview(
     )
 
 
+def prescreen_view(row: GeneratorPrescreen) -> GeneratorPrescreenView:
+    return GeneratorPrescreenView(
+        prescreen_index=row.prescreen_index,
+        kind=row.kind,  # type: ignore[arg-type]
+        status=row.status,  # type: ignore[arg-type]
+        opened_at=row.opened_at,
+        expires_at=row.expires_at,
+        closed_at=row.closed_at,
+        settings_revision=row.settings_revision,
+        cases_per_column=row.cases_per_column,
+        bench_version=row.bench_version,
+        columns=[GeneratorRoundColumnSlot(**c) for c in row.columns],
+        panel=[GeneratorRoundPanelSlot(**p) for p in row.panel],
+        dataset_sha256=row.dataset_sha256,
+        lease_attempts=row.lease_attempts,
+        void_reason=row.void_reason,
+    )
+
+
 @router.get("/prescreens", response_model=AdminGeneratorPrescreenListResponse)
 async def admin_list_prescreens(
     _admin: AdminDep,
@@ -443,24 +506,7 @@ async def admin_list_prescreens(
         )
     }
     return AdminGeneratorPrescreenListResponse(
-        prescreens=[
-            GeneratorPrescreenView(
-                prescreen_index=row.prescreen_index,
-                status=row.status,  # type: ignore[arg-type]
-                opened_at=row.opened_at,
-                expires_at=row.expires_at,
-                closed_at=row.closed_at,
-                settings_revision=row.settings_revision,
-                cases_per_column=row.cases_per_column,
-                bench_version=row.bench_version,
-                columns=[GeneratorRoundColumnSlot(**c) for c in row.columns],
-                panel=[GeneratorRoundPanelSlot(**p) for p in row.panel],
-                dataset_sha256=row.dataset_sha256,
-                lease_attempts=row.lease_attempts,
-                void_reason=row.void_reason,
-            )
-            for row in rows
-        ],
+        prescreens=[prescreen_view(row) for row in rows],
         counts_by_status=counts,
     )
 
@@ -475,6 +521,10 @@ async def admin_round_detail(
     closed = row.status in {"scoring", "scored", "skipped", "void"}
     now = datetime.now(UTC)
     publications, elected = await commitment_publication_views(session, row, now=now)
+    frontier_oracle_running = (
+        row.frontier is not None
+        and await live_oracle_lease(session, row, now=now) is not None
+    )
     return AdminGeneratorRoundDetail(
         summary=await round_summary(session, row, operator=True),
         settings_revision=row.settings_revision,
@@ -509,7 +559,10 @@ async def admin_round_detail(
         scorer_version=row.scorer_version,
         standings=standing_views(row),
         columns_scored=column_views(row),
-        frontier=frontier_view(row),
+        frontier=frontier_view(
+            row,
+            oracle_running=frontier_oracle_running,
+        ),
     )
 
 
@@ -549,7 +602,15 @@ async def admin_round_frontier(
     row = await get_round(session, round_index, read_view=True)
     if row is None:
         raise HTTPException(status_code=404, detail="unknown round")
-    view = frontier_view(row)
+    now = datetime.now(UTC)
+    oracle_running = (
+        row.frontier is not None
+        and await live_oracle_lease(session, row, now=now) is not None
+    )
+    view = frontier_view(
+        row,
+        oracle_running=oracle_running,
+    )
     if view is None:
         raise HTTPException(status_code=404, detail="round has no frontier lane")
     return view
@@ -860,22 +921,93 @@ async def admin_reselect_frontier_affected_datasets(
 async def admin_round_dataset(
     round_index: int, _admin: AdminDep, session: SessionDep
 ) -> GeneratorRoundDatasetResponse:
-    """The exact round dataset bytes, for reproducing a closed round."""
-    row = await get_round(session, round_index)
-    if row is None or row.dataset_bytes is None or row.dataset_sha256 is None:
+    """The exact round dataset bytes, for reproducing a closed round.
+
+    Whole-dataset callers outside Backroom only: a round dataset can exceed
+    one MCP tool result, so Backroom reads ``/dataset/chunk`` instead."""
+    found = (
+        await session.execute(
+            select(
+                GeneratorRound.status,
+                GeneratorRound.seed,
+                GeneratorRound.dataset_sha256,
+                GeneratorRound.dataset_bytes,
+            ).where(GeneratorRound.round_index == round_index)
+        )
+    ).one_or_none()
+    seed, dataset_sha256, dataset = _released_dataset(found)
+    return GeneratorRoundDatasetResponse(
+        round_index=round_index,
+        dataset_sha256=dataset_sha256,
+        seed=seed,
+        size_bytes=len(dataset),
+        dataset_base64=base64.b64encode(dataset).decode("ascii"),
+    )
+
+
+@router.get(
+    "/rounds/{round_index}/dataset/chunk",
+    response_model=GeneratorRoundDatasetChunkResponse,
+)
+async def admin_round_dataset_chunk(
+    round_index: int,
+    _admin: AdminDep,
+    session: SessionDep,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[
+        int, Query(ge=1, le=DATASET_CHUNK_MAX_BYTES)
+    ] = DATASET_CHUNK_MAX_BYTES,
+) -> GeneratorRoundDatasetChunkResponse:
+    """One byte range of a closed round's exact dataset. Postgres slices the
+    bytes, so neither the whole dataset nor the round's other large columns
+    leave the database; read from offset 0 and follow ``next_offset``."""
+    found = (
+        await session.execute(
+            select(
+                GeneratorRound.status,
+                GeneratorRound.seed,
+                GeneratorRound.dataset_sha256,
+                func.octet_length(GeneratorRound.dataset_bytes),
+                func.substr(
+                    GeneratorRound.dataset_bytes, offset + 1, limit, type_=LargeBinary
+                ),
+            ).where(GeneratorRound.round_index == round_index)
+        )
+    ).one_or_none()
+    seed, dataset_sha256, size = _released_dataset(found)
+    assert found is not None
+    chunk = bytes(found[4] or b"")
+    if offset >= size:
+        raise HTTPException(
+            status_code=416,
+            detail=f"offset {offset} is past the end of the {size}-byte dataset",
+        )
+    end = offset + len(chunk)
+    return GeneratorRoundDatasetChunkResponse(
+        round_index=round_index,
+        dataset_sha256=dataset_sha256,
+        seed=seed,
+        size_bytes=size,
+        offset=offset,
+        chunk_bytes=len(chunk),
+        chunk_sha256=hashlib.sha256(chunk).hexdigest(),
+        next_offset=end if end < size else None,
+        chunk_base64=base64.b64encode(chunk).decode("ascii"),
+    )
+
+
+def _released_dataset(found: Any) -> tuple[str, str, Any]:
+    """(seed, sha256, dataset or its size) from a ``(status, seed, sha256,
+    dataset or size, ...)`` row: 404 without a dataset, 409 while the round
+    still runs."""
+    if found is None or found[2] is None or found[3] is None:
         raise HTTPException(status_code=404, detail="round has no dataset")
-    if row.status not in {"scoring", "scored", "void"}:
+    if found[0] not in {"scoring", "scored", "void"}:
         raise HTTPException(
             status_code=409, detail="the dataset is private while the round runs"
         )
-    assert row.seed is not None
-    return GeneratorRoundDatasetResponse(
-        round_index=row.round_index,
-        dataset_sha256=row.dataset_sha256,
-        seed=row.seed,
-        size_bytes=len(row.dataset_bytes),
-        dataset_base64=base64.b64encode(row.dataset_bytes).decode("ascii"),
-    )
+    assert found[1] is not None
+    return found[1], found[2], found[3]
 
 
 async def _locked_round(
@@ -915,6 +1047,7 @@ async def admin_void_round(
     now = datetime.now(UTC)
     await expire_round_tickets(session, row, now=now, detail=f"operator void: {reason}")
     void_round(row, f"operator ({actor}): {reason}", now=now)
+    await reconcile_voided_round_scores(session, row.round_index, now=now)
     record_operator_action(
         session,
         action="void",

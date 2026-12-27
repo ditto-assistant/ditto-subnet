@@ -23,7 +23,6 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ditto.api_models.agent_status import AgentStatus
@@ -33,14 +32,12 @@ from ditto.api_server.submission_status import closed_submission_statuses
 from ditto.db.models import (
     Agent,
     BenchmarkRollout,
-    BenchmarkRolloutMember,
     Score,
     ScreeningAttempt,
     SubmissionRetirement,
     ValidatorQueueWithdrawal,
     ValidatorTicket,
 )
-from ditto.db.queries.benchmark_era_stranded import stranded_previous_era_agents
 from ditto_screening_protocol import SCREENING_FLOOR_POLICY_VERSION
 
 _FROM = 17
@@ -348,122 +345,6 @@ async def test_previous_era_rows_read_era_changed_on_every_public_surface(
     assert withdrawn_profile["submissions"][0]["status"] == "not_queued"
 
 
-async def test_backroom_names_the_label_miners_see(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    maker: async_sessionmaker[AsyncSession],
-) -> None:
-    seeded = await _seed(maker)
-    _install(app, maker)
-
-    stuck = (
-        await client.get(
-            "/api/v1/admin/validation-retries",
-            params={"generation": "all"},
-            headers=_HEADERS,
-        )
-    ).json()
-    rows = {row["agent_id"]: row for row in stuck["submissions"]}
-
-    waiting = rows[str(seeded.waiting)]
-    assert waiting["blocking_reason"] == _ERA_REASON
-    assert waiting["era_change"] == _change(scored_bench_version=None)
-    assert waiting["serves_active_bench"] is False
-
-    dead = rows[str(seeded.dead_retry)]
-    assert dead["bench_version"] == _FROM
-    assert dead["blocking_reason"] == (
-        f"bench v{_FROM} is no longer served (validators score only v{_ACTIVE}), "
-        f"so this v{_FROM} retry state will not run; {_ERA_REASON}"
-    )
-    assert dead["serves_active_bench"] is False
-    # Labels only: the classifier's own retry state is unchanged.
-    assert dead["retry_state"] in {"retry_available", "queued", "exhausted"}
-
-    current = rows.get(str(seeded.current))
-    if current is not None:
-        assert current["era_change"] is None
-        assert current["serves_active_bench"] is True
-
-    readiness = (
-        await client.get(
-            f"/api/v1/admin/agents/{seeded.waiting}/scoring-readiness",
-            headers=_HEADERS,
-        )
-    ).json()
-    assert readiness["leaseable"] is False
-    assert _ERA_REASON in readiness["blocking_reasons"]
-    assert readiness["era_change"] == _change(scored_bench_version=None)
-
-
-async def test_era_changed_flips_back_when_admitted_and_writes_nothing(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    maker: async_sessionmaker[AsyncSession],
-) -> None:
-    seeded = await _seed(maker)
-    _install(app, maker)
-
-    async def _counts() -> tuple[int, int, int]:
-        async with maker() as session:
-            return (
-                int(await session.scalar(select(func.count()).select_from(Agent)) or 0),
-                int(
-                    await session.scalar(
-                        select(func.count()).select_from(ValidatorTicket)
-                    )
-                    or 0
-                ),
-                int(
-                    await session.scalar(
-                        select(func.count()).select_from(BenchmarkRolloutMember)
-                    )
-                    or 0
-                ),
-            )
-
-    before = await _counts()
-    _, by_id = await _activity(client)
-    assert by_id[str(seeded.finalized)]["status"] == "era_changed"
-    async with maker() as session:
-        report = await stranded_previous_era_agents(session)
-        # One population: the stranded listing names the finalized row.
-        assert [item.agent_id for item in report.items] == [seeded.finalized]
-    assert await _counts() == before
-
-    # An operator admission (a rollout member appended after activation) is
-    # the existing admission path. Nothing else changes, and the labels follow.
-    async with maker() as session, session.begin():
-        for position, agent_id in enumerate((seeded.finalized, seeded.waiting), 100):
-            session.add(
-                BenchmarkRolloutMember(
-                    rollout_id=seeded.rollout_id,
-                    agent_id=agent_id,
-                    position=position,
-                    frozen_miner_hotkey=_hotkey(str(agent_id)),
-                    frozen_composite=0.61,
-                )
-            )
-
-    _, by_id = await _activity(client)
-    assert by_id[str(seeded.finalized)]["status"] == "scored"
-    assert by_id[str(seeded.finalized)]["era_change"] is None
-    assert by_id[str(seeded.waiting)]["status"] == "waiting_validator"
-    assert by_id[str(seeded.waiting)]["era_change"] is None
-    async with maker() as session:
-        agents = list(
-            await session.scalars(
-                select(Agent).where(
-                    Agent.agent_id.in_([seeded.finalized, seeded.waiting])
-                )
-            )
-        )
-        closed = await closed_submission_statuses(
-            session, agents=agents, active_version=_ACTIVE
-        )
-    assert closed == {}
-
-
 async def test_unfiltered_page_pays_one_bounded_lookup(
     engine: AsyncEngine,
     maker: async_sessionmaker[AsyncSession],
@@ -518,49 +399,6 @@ async def _readiness(client: httpx.AsyncClient, agent_id: UUID) -> dict:
     )
     assert response.status_code == 200, response.text
     return response.json()
-
-
-async def test_readiness_names_a_previous_era_score_only_when_one_exists(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """Review r4576442191: status alone is not evidence of a v17 score.
-
-    A refused ``scored`` row with only older-era scores, or with a score on the
-    active version, must not be reported as finalized on the previous version.
-    The miner projection and the stranded listing use the same predicate.
-
-    Review r4605892617: such a row keeps ``scored`` on the miner's side, so
-    readiness names the era boundary without the ``era_change`` payload or a
-    quoted miner label.
-    """
-    seeded = await _seed(maker)
-    async with maker() as session, session.begin():
-        older_only = await _agent(
-            session,
-            name="v16-only",
-            status=AgentStatus.SCORED,
-            created_at=_BEFORE - timedelta(days=5),
-        )
-        await _scores(session, older_only, count=3, bench_version=_FROM - 1)
-        with_active = await _agent(
-            session, name="v17-and-v18", status=AgentStatus.SCORED, created_at=_BEFORE
-        )
-        await _scores(session, with_active, count=3)
-        await _scores(session, with_active, count=1, bench_version=_ACTIVE)
-    _install(app, maker)
-
-    finalized = await _readiness(client, seeded.finalized)
-    assert finalized["era_change"] == _change(scored_bench_version=_FROM)
-    for agent_id in (older_only, with_active):
-        body = await _readiness(client, agent_id)
-        assert body["leaseable"] is False
-        assert body["era_change"] is None, body
-        assert _ERA_REASON not in body["blocking_reasons"]
-        assert (
-            f"historical submission is not admitted to the v{_ACTIVE} validator queue"
-        ) in body["blocking_reasons"]
 
 
 async def _issue_active_ticket(

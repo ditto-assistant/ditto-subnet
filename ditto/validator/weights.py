@@ -20,7 +20,7 @@ change, mirroring the platform's ledger read.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -55,6 +55,7 @@ if TYPE_CHECKING:
 
     from ditto.api_models.generator_ledger import GeneratorLedgerEntry
     from ditto.api_models.model_context_ledger import ModelContextLedgerEntry
+    from ditto.api_models.model_training_ledger import ModelTrainingLedgerEntry
     from ditto.api_models.router_ledger import RouterLedgerEntry
     from ditto.api_models.validator import LedgerEntry, LedgerResponse
 
@@ -432,6 +433,52 @@ def compute_model_context_weights(
     }
 
 
+def resolve_model_training_rank_shares(
+    served: Sequence[float] | None, *, default: Sequence[float]
+) -> tuple[float, ...]:
+    """The model_training payout curve: the ledger's when usable, else ``default``."""
+    return resolve_model_context_rank_shares(served, default=default)
+
+
+def compute_model_training_weights(
+    entries: Sequence[ModelTrainingLedgerEntry], *, rank_shares: Sequence[float]
+) -> dict[str, float]:
+    """Rank model_training submissions by season score, commitment_block, submission_id.
+
+    Pure consensus fold: never raises on malformed inputs; ranks only eligible
+    entries with finite positive scores; keeps one slot per hotkey.
+    """
+    if not rank_shares or any(
+        not math.isfinite(share) or share < 0.0 for share in rank_shares
+    ):
+        return {}
+    scored = [
+        entry
+        for entry in entries
+        if entry.eligible and math.isfinite(entry.score) and entry.score > 0.0
+    ]
+    ranked = sorted(
+        scored,
+        key=lambda entry: (
+            -entry.score,
+            entry.commitment_block,
+            str(entry.submission_id),
+        ),
+    )
+    distinct: list[ModelTrainingLedgerEntry] = []
+    seen_hotkeys: set[str] = set()
+    for entry in ranked:
+        if entry.hotkey in seen_hotkeys:
+            continue
+        seen_hotkeys.add(entry.hotkey)
+        distinct.append(entry)
+    return {
+        entry.hotkey: rank_shares[index]
+        for index, entry in enumerate(distinct[: len(rank_shares)])
+        if rank_shares[index] > 0.0
+    }
+
+
 def _has_positive_weight(vector: Mapping[str, float]) -> bool:
     """Whether a track vector carries any payable (strictly positive) weight.
 
@@ -751,6 +798,55 @@ def _dueling_fold_ready(entry: LedgerEntry) -> bool:
 def dueling_fold_dropped(entries: Sequence[LedgerEntry]) -> list[LedgerEntry]:
     """The v16 rows the fold drops for a missing season or aggregates."""
     return [e for e in entries if not _dueling_fold_ready(e)]
+
+
+# --- Cathedral-attested entries (heartbeat protocol 38) -----------------------
+#
+# In canary/cutover Platform scores an agent in Cathedral SEV-SNP rooms and the
+# ledger entry names the attestation bundles its score came from
+# (``LedgerEntry.cathedral_bundle_sha256s``). Under
+# ``VALIDATOR_CATHEDRAL_VERIFY_MODE=enforce`` such an entry folds only if every
+# named bundle verified locally for that entry's agent; a missing or rejected
+# bundle drops the entry, exactly as a v16 row without its season is dropped.
+# Every honest validator runs the same offline verifier over the same bundles,
+# so they all drop the same rows (docs/design/cathedral-eval-offload.md §5).
+# Entries without the field, and every entry in ``off``/``shadow``, fold as
+# before.
+
+CathedralBundleCheck = Callable[["LedgerEntry", str], bool]
+"""``(entry, bundle_sha256) -> verified locally for this entry``."""
+
+
+def cathedral_bundle_refs(entry: LedgerEntry) -> list[str] | None:
+    """The bundles a Cathedral-scored entry names, or ``None`` for others."""
+    refs = getattr(entry, "cathedral_bundle_sha256s", None)
+    return list(refs) if isinstance(refs, list | tuple) else None
+
+
+def _cathedral_fold_ready(entry: LedgerEntry, check: CathedralBundleCheck) -> bool:
+    refs = cathedral_bundle_refs(entry)
+    if refs is None:
+        return True
+    # No bundle, no fold: an entry that claims Cathedral scoring with an empty
+    # list has nothing to verify and fails closed.
+    return bool(refs) and all(check(entry, sha) for sha in refs)
+
+
+def cathedral_fold_dropped(
+    entries: Sequence[LedgerEntry], check: CathedralBundleCheck
+) -> list[LedgerEntry]:
+    """The Cathedral-scored rows enforce drops for a missing/rejected bundle."""
+    return [e for e in entries if not _cathedral_fold_ready(e, check)]
+
+
+def filter_cathedral_verified(
+    entries: Sequence[LedgerEntry], check: CathedralBundleCheck
+) -> list[LedgerEntry]:
+    """Keep rows that are not Cathedral-scored or whose bundles all verified.
+
+    Deterministic in its inputs and order-preserving, like
+    :func:`filter_eligible`; only applied under ``enforce``."""
+    return [e for e in entries if _cathedral_fold_ready(e, check)]
 
 
 def _dueling_incomparable(a: LedgerEntry, b: LedgerEntry) -> bool:
@@ -2542,3 +2638,124 @@ def contested_confirmation_set(
     if not contested:
         return []
     return [champion, *contested]
+
+
+def apply_popi_weight_envelope(
+    legacy_weights: Mapping[str, float],
+    envelope: object | None,
+    *,
+    registered_hotkeys: Iterable[str] | None = None,
+) -> tuple[dict[str, float], str, float, float]:
+    """Apply Platform's ``PopiWeightEnvelope`` onto the legacy miner weight vector.
+
+    Returns ``(resolved_weights, effective_mode, l1_diff, popi_burn_fraction)``:
+    - ``envelope is None`` or ``mode == "off"``: returns ``legacy_weights``
+      unchanged with ``popi_burn_fraction == 0.0``.
+    - ``mode == "shadow"``: returns ``legacy_weights`` unchanged with
+      ``popi_burn_fraction == 0.0`` and reports the L1 distance against the
+      PoPI vector for shadow telemetry.
+    - ``mode == "hybrid"``: blends ``p * popi + (1 - p) * legacy`` where
+      ``p = hybrid_popi_share_bps / 10000``. Any PoPI dynamic burn
+      (``envelope.burn_fraction`` or empty PoPI pool) accrues to
+      ``popi_burn_fraction`` rather than overpaying miners.
+    - ``mode == "enforce"``: replaces ``legacy_weights`` with the PoPI weight
+      vector (filtered to ``registered_hotkeys`` when provided) and surfaces
+      ``envelope.burn_fraction`` (or ``1.0`` when no registered PoPI miners
+      exist) so unused emission capacity routes to the burn UID.
+    """
+    legacy = {
+        hk: float(w)
+        for hk, w in legacy_weights.items()
+        if isinstance(w, (int, float))
+        and not isinstance(w, bool)
+        and math.isfinite(w)
+        and w > 0.0
+    }
+    if envelope is None:
+        return legacy, "off", 0.0, 0.0
+
+    mode = getattr(envelope, "mode", "off")
+    if mode not in ("off", "shadow", "hybrid", "enforce") or mode == "off":
+        return legacy, "off", 0.0, 0.0
+
+    raw_burn = getattr(envelope, "burn_fraction", 0.0)
+    if (
+        isinstance(raw_burn, (int, float))
+        and not isinstance(raw_burn, bool)
+        and math.isfinite(raw_burn)
+        and 0.0 <= float(raw_burn) <= 1.0
+    ):
+        env_burn = float(raw_burn)
+    else:
+        env_burn = 0.0
+
+    raw_popi = getattr(envelope, "weights", None)
+    if not isinstance(raw_popi, Mapping):
+        raw_popi = {}
+    allowed = set(registered_hotkeys) if registered_hotkeys is not None else None
+    popi_clean = {
+        str(hk): float(w)
+        for hk, w in raw_popi.items()
+        if isinstance(hk, str)
+        and hk
+        and (allowed is None or hk in allowed)
+        and isinstance(w, (int, float))
+        and not isinstance(w, bool)
+        and math.isfinite(w)
+        and w > 0.0
+    }
+    popi_total = sum(popi_clean.values())
+    popi_norm = (
+        {hk: w / popi_total for hk, w in popi_clean.items()} if popi_total > 0.0 else {}
+    )
+    popi_paid_share = 1.0 - env_burn if (popi_total > 0.0 and env_burn < 1.0) else 0.0
+
+    legacy_total = sum(legacy.values())
+    legacy_norm = (
+        {hk: w / legacy_total for hk, w in legacy.items()} if legacy_total > 0.0 else {}
+    )
+    all_keys = set(legacy_norm) | set(popi_norm)
+    l1_diff = sum(
+        abs(popi_norm.get(hk, 0.0) - legacy_norm.get(hk, 0.0)) for hk in all_keys
+    )
+
+    if mode == "shadow":
+        return legacy, "shadow", l1_diff, 0.0
+
+    if mode == "enforce":
+        if not popi_norm or popi_paid_share <= 0.0:
+            return {}, "enforce", l1_diff, 1.0
+        return popi_norm, "enforce", l1_diff, env_burn
+
+    # mode == "hybrid"
+    bps = getattr(envelope, "hybrid_popi_share_bps", 5000)
+    if (
+        not isinstance(bps, int)
+        or isinstance(bps, bool)
+        or not 0 <= bps <= BASIS_POINT_SCALE
+    ):
+        bps = 5000
+    popi_frac = bps / BASIS_POINT_SCALE
+    legacy_frac = 1.0 - popi_frac
+
+    if not legacy_norm:
+        if popi_frac > 0.0 and popi_norm and popi_paid_share > 0.0:
+            return popi_norm, "hybrid", l1_diff, env_burn
+        return {}, "hybrid", l1_diff, 1.0
+
+    popi_paid = popi_frac * popi_paid_share if popi_norm else 0.0
+    legacy_paid = legacy_frac
+    total_paid = legacy_paid + popi_paid
+    if total_paid <= 0.0:
+        return {}, "hybrid", l1_diff, 1.0
+
+    blended: dict[str, float] = {}
+    for hk in sorted(all_keys):
+        val = (
+            popi_paid * popi_norm.get(hk, 0.0) + legacy_paid * legacy_norm.get(hk, 0.0)
+        ) / total_paid
+        if val > 0.0:
+            blended[hk] = val
+
+    effective_burn = min(1.0, max(0.0, 1.0 - total_paid))
+    return blended, "hybrid", l1_diff, effective_burn

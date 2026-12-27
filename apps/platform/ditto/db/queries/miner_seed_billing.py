@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import case, desc, func, or_, select
@@ -13,30 +13,21 @@ from sqlalchemy.dialects.postgresql import insert
 from ditto.db.models import (
     Agent,
     ColdkeyDittoLink,
-    EvaluationPayment,
     InferenceGrant,
     MinerDittoLink,
     MinerSeedBillingSettings,
     ValidatorTicket,
 )
-from ditto.db.queries.attestation import get_bound_coldkey_for_hotkey
 from ditto.db.queries.miner_ditto_links import (
-    get_active_coldkey_link,
-    get_active_link,
+    ResolvedDittoAccount as ActiveDittoLink,
+)
+from ditto.db.queries.miner_ditto_links import (
+    resolve_ditto_account_for_agent,
+    resolve_ditto_account_for_hotkey,
 )
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
-
-
-@dataclass(frozen=True)
-class ActiveDittoLink:
-    """Resolved active Ditto link (hotkey link takes precedence over coldkey link)."""
-
-    ditto_user_id: str
-    ditto_email: str | None
-    credits_spend_enabled: bool
-    source: Literal["hotkey", "coldkey"]
 
 
 @dataclass(frozen=True)
@@ -60,68 +51,15 @@ class SeedBillingRunRecord:
 async def resolve_active_ditto_link_for_agent(
     session: AsyncSession, *, agent_id: UUID
 ) -> ActiveDittoLink | None:
-    """Resolve the active Ditto link for an agent, matching model-relay SQL precedence.
-
-    1. Active hotkey link in ``miner_ditto_links`` for ``agents.miner_hotkey``.
-    2. Fallback to ``evaluation_payments.miner_coldkey`` -> ``coldkey_ditto_links``.
-    """
-    agent_row = (
-        await session.execute(
-            select(Agent.miner_hotkey).where(Agent.agent_id == agent_id)
-        )
-    ).first()
-    if agent_row is None:
-        return None
-    miner_hotkey = agent_row[0]
-    if miner_hotkey:
-        hk_link = await get_active_link(session, hotkey=miner_hotkey)
-        if hk_link is not None:
-            return ActiveDittoLink(
-                ditto_user_id=hk_link.ditto_user_id,
-                ditto_email=hk_link.ditto_email,
-                credits_spend_enabled=bool(hk_link.credits_spend_enabled),
-                source="hotkey",
-            )
-    ep_coldkey = await session.scalar(
-        select(EvaluationPayment.miner_coldkey).where(
-            EvaluationPayment.agent_id == agent_id
-        )
-    )
-    if ep_coldkey:
-        ck_link = await get_active_coldkey_link(session, coldkey=ep_coldkey)
-        if ck_link is not None:
-            return ActiveDittoLink(
-                ditto_user_id=ck_link.ditto_user_id,
-                ditto_email=ck_link.ditto_email,
-                credits_spend_enabled=bool(ck_link.credits_spend_enabled),
-                source="coldkey",
-            )
-    return None
+    """Resolve the active Ditto link for an agent via canonical link resolution."""
+    return await resolve_ditto_account_for_agent(session, agent_id=agent_id)
 
 
 async def resolve_active_ditto_link_for_hotkey(
     session: AsyncSession, *, hotkey: str
 ) -> ActiveDittoLink | None:
-    """Resolve the active Ditto link for a miner hotkey (with coldkey fallback)."""
-    hk_link = await get_active_link(session, hotkey=hotkey)
-    if hk_link is not None:
-        return ActiveDittoLink(
-            ditto_user_id=hk_link.ditto_user_id,
-            ditto_email=hk_link.ditto_email,
-            credits_spend_enabled=bool(hk_link.credits_spend_enabled),
-            source="hotkey",
-        )
-    coldkey = await get_bound_coldkey_for_hotkey(session, hotkey=hotkey)
-    if coldkey:
-        ck_link = await get_active_coldkey_link(session, coldkey=coldkey)
-        if ck_link is not None:
-            return ActiveDittoLink(
-                ditto_user_id=ck_link.ditto_user_id,
-                ditto_email=ck_link.ditto_email,
-                credits_spend_enabled=bool(ck_link.credits_spend_enabled),
-                source="coldkey",
-            )
-    return None
+    """Resolve the active Ditto link for a hotkey via canonical link resolution."""
+    return await resolve_ditto_account_for_hotkey(session, hotkey)
 
 
 async def get_seed_billing_settings(

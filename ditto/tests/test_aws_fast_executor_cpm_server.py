@@ -237,20 +237,20 @@ def _reference_decode(logits, k, max_span, seg):
     return chosen, n_hat
 
 
-def test_the_recall_rule_is_r48_m4_t6() -> None:
-    # recall-r48-m4-t6's recorded rule (span-v2.md §14.4); never tuned here.
+def test_the_recall_rule_is_v2_r16_warm() -> None:
+    # Unified rule calibrated for v2-r16-warm on LT seed 108 + st-calib.
     assert (cs.RECALL_TOP_M, cs.RECALL_EXTRA, cs.RECALL_MARGIN, cs.RECALL_BUDGET) == (
-        4,
+        3,
         0,
-        -6.0,
-        200,
+        -4.0,
+        600,
     )
     assert cs.RECALL_RULE == {
-        "checkpoint": "ditto/qwen35-cpm-span:recall-r48-m4-t6",
-        "top_m": 4,
+        "checkpoint": "ditto/qwen35-cpm-span:v2-r16-warm",
+        "top_m": 3,
         "extra": 0,
-        "margin": -6.0,
-        "budget": 200,
+        "margin": -4.0,
+        "budget": 600,
     }
 
 
@@ -276,11 +276,10 @@ def test_decode_matches_the_research_decode(seed: int, monkeypatch) -> None:
 
 def test_decode_output_is_pinned_on_a_fixture() -> None:
     # Two slots over two memories (tokens 0-5 and 7-11; token 6 a separator).
-    # Slot 0 proposes 1-2 (margin 5.0), 9-10 (4.0), 4-5 (-1.0), 7-7 (-6.5);
-    # slot 1 proposes 1-2 again (3.5, overlaps), 8-8 (-5.5), then 4-4 and
-    # 11-11 tied at -7.0 (the earlier position first). The count head says
-    # n = 1: 1-2 by count, then 9-10, 4-5 and 8-8 by margin; 8-8 touches 9-10
-    # and joins it; 7-7, 4-4 and 11-11 fall below the margin.
+    # Slot 0 proposes 1-2 (margin 5.0), 9-10 (4.0), 4-5 (-1.0);
+    # slot 1 proposes 1-2 again (3.5, overlaps), 8-8 (-3.5), then 11-11 (-7.0).
+    # The count head says n = 1: 1-2 by count, then 9-10, 4-5 and 8-8 by margin
+    # (> -4.0); 8-8 touches 9-10 and joins it; 11-11 falls below the margin.
     k, max_span, n = 2, 3, 12
     seg = [0] * 6 + [-1] + [1] * 5
     logits = np.full((n + 1, 2 * k + k + 1), -20.0)
@@ -291,13 +290,11 @@ def test_decode_output_is_pinned_on_a_fixture() -> None:
             (1, 2, 2.5, 2.5),
             (9, 10, 2.0, 2.0),
             (4, 5, -0.5, -0.5),
-            (7, 7, -3.25, -3.25),
         ],
         1: [
             (1, 2, 1.75, 1.75),
-            (8, 8, -2.75, -2.75),
+            (8, 8, -1.75, -1.75),
             (11, 11, -3.5, -3.5),
-            (4, 4, -3.5, -3.5),
         ],
     }.items():
         for i, j, start, end in spans:
@@ -311,10 +308,8 @@ def test_decode_output_is_pinned_on_a_fixture() -> None:
         (5.0, 1, 2),
         (4.0, 9, 10),
         (-1.0, 4, 5),
-        (-6.5, 7, 7),
         (3.5, 1, 2),
-        (-5.5, 8, 8),
-        (-7.0, 4, 4),
+        (-3.5, 8, 8),
         (-7.0, 11, 11),
     ]
     assert spans == _reference_decode(logits.tolist(), k, max_span, seg)[0]
@@ -457,7 +452,7 @@ def server(request):
     logs = []
     engine = FakeEngine()
     service = cs.Service(
-        engine, "ditto/qwen35-cpm-span-recall-r48-m4-t6", KEY, queue_timeout=1
+        engine, "ditto/qwen35-cpm-span-v2-r16-warm", KEY, queue_timeout=1
     )
     handler = cs.make_handler(service, log=lambda line, **_: logs.append(line))
     httpd = cs.ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -484,11 +479,11 @@ def test_http_contract_and_logs_hold_no_request_text(server) -> None:
     )
     assert _call(port, "GET", "/health") == (
         200,
-        {"status": "ok", "model": "ditto/qwen35-cpm-span-recall-r48-m4-t6"},
+        {"status": "ok", "model": "ditto/qwen35-cpm-span-v2-r16-warm"},
     )
     status, payload = _call(port, "POST", "/v1/cpm/pack", body, auth)
     assert status == 200
-    assert payload["model"] == "ditto/qwen35-cpm-span-recall-r48-m4-t6"
+    assert payload["model"] == "ditto/qwen35-cpm-span-v2-r16-warm"
     assert payload["spans"][0]["memory_index"] == 0
     assert engine.seen[0][0] == SECRET
     assert _call(port, "POST", "/v1/cpm/pack", body, {})[0] == 401

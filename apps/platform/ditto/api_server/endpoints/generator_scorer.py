@@ -39,7 +39,7 @@ import base64
 import logging
 import secrets
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -47,6 +47,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ditto.api_models.dueling import (
     DuelingBatteryAck,
     DuelingBatteryResult,
+    DuelingRealizationBankFillRequest,
+    DuelingRealizationBankFillResponse,
     DuelingSliceAck,
     DuelingSliceResult,
     DuelingWorkResponse,
@@ -568,9 +570,18 @@ async def post_round_score(
 
 @router.get("/dueling-work", response_model=DuelingWorkResponse)
 async def lease_dueling(
-    request: Request, _scorer: ScorerDep, session: SessionDep, capability: CapabilityDep
+    request: Request,
+    _scorer: ScorerDep,
+    session: SessionDep,
+    capability: CapabilityDep,
+    work_kind: Annotated[Literal["slice", "battery"] | None, Query()] = None,
 ) -> DuelingWorkResponse:
-    """Lease a dueling slice preparation (first) or season battery, if any."""
+    """Lease a dueling slice preparation (first) or season battery, if any.
+
+    When ``work_kind`` is passed, only that kind is leased while the scorer's
+    full ``dueling_work_kinds`` capability is still recorded on the heartbeat,
+    letting dedicated slice workers run concurrently with long batteries.
+    """
     now = datetime.now(UTC)
     await _heartbeat(session, capability, poll="dueling", now=now)
     kinds = frozenset(
@@ -578,6 +589,8 @@ async def lease_dueling(
         for kind in (capability.dueling_work_kinds if capability else None) or ()
         if kind in DUELING_WORK_KINDS
     )
+    if work_kind is not None:
+        kinds = kinds & frozenset({work_kind})
     resolved = await load_settings(session)
     try:
         work = await lease_dueling_work(
@@ -702,3 +715,36 @@ async def post_dueling_slice(
         status=row.status,  # type: ignore[arg-type]
         slice_sha256=row.slice_sha256,
     )
+
+
+@router.post("/realization-bank", response_model=DuelingRealizationBankFillResponse)
+async def post_realization_bank_fill(
+    request: Request,
+    payload: DuelingRealizationBankFillRequest,
+    _scorer: ScorerDep,
+    session: SessionDep,
+) -> DuelingRealizationBankFillResponse:
+    """Populate missing bench v20+ realization bank entries for an active lease."""
+    from ditto.api_server.dueling_realization import (
+        RealizationBankError,
+        fill_season_realization_bank,
+    )
+
+    resolved = await load_settings(session)
+    inference_config = getattr(request.app.state.config, "inference_proxy", None)
+    try:
+        return await fill_season_realization_bank(
+            session,
+            payload=payload,
+            settings=resolved.settings,
+            inference_config=inference_config,
+        )
+    except RealizationBankError as exc:
+        await session.rollback()
+        logger.warning(
+            "dueling realization bank fill failed season=%s status=%d detail=%s",
+            payload.season_id,
+            exc.status_code,
+            exc.detail,
+        )
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc

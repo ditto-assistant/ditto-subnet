@@ -63,17 +63,6 @@ class _Client:
         return self.terms
 
 
-def test_terms_name_the_artifact_limits_and_the_competition_price() -> None:
-    lines = format_submission_terms(_GENERATOR_TERMS)
-    text = "\n".join(lines)
-    assert "Submission terms: generator competition" in text
-    assert "generator_source_archive (dittobench-generator/v1)" in text
-    assert "max_archive_bytes = 4 MiB [code:" in text
-    assert "cases_per_seed = 16 cases [setting:" in text
-    assert "Cooldown: 3600 s per hotkey" in text
-    assert "0.5 TAO (500000000 rao), this competition's price, required" in text
-
-
 def test_free_competition_still_shows_the_price_it_would_charge() -> None:
     terms = {
         **_GENERATOR_TERMS,
@@ -135,3 +124,11 @@ def test_a_malformed_cost_basis_is_skipped_not_fatal(median: object) -> None:
         }
     )
     assert not any("Cost basis" in line for line in lines)
+
+
+def test_closed_lane_says_why() -> None:
+    closed = {**_GENERATOR_TERMS, "accepting": False}
+    # An older Platform sends no reason.
+    assert "  Status:   not accepting submissions" in format_submission_terms(closed)
+    lines = format_submission_terms({**closed, "closed_reason": "uploads are paused"})
+    assert "  Status:   not accepting submissions (uploads are paused)" in lines

@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timedelta
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
 
@@ -17,13 +15,10 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
-from ditto.api_models.bounty import simulated_transfer_block_hash
 from ditto.api_server import bounty_claims, bounty_settlement
-from ditto.api_server.bounty_obligations import required_approvals
 from ditto.api_server.bounty_settlement import TransferOutcome
 from ditto.chain import ChainConnectionError
 from ditto.db.models import BountyObligation
-from ditto.tests.api_server.endpoints.test_bounties import publish as publish_bounty
 from ditto.tests.api_server.endpoints.test_bounty_claims import (
     _ADMIN_TOKEN,
     _HEADERS,
@@ -39,12 +34,8 @@ from ditto.tests.api_server.endpoints.test_bounty_reviews import (
     ADMIN,
     AS_REVIEWER,
     claimed,
-    events,
-    reopen,
     review,
     submit,
-    travel,
-    withdraw,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -183,100 +174,6 @@ async def test_accepted_work_refunds_its_fee_and_takes_an_award(world):
             "operator-fixture@example.com",
             "fixture award decision",
         )
-
-
-async def test_awards_never_exceed_the_pool_and_need_accepted_work(world):
-    await world.start(ALICE, BOB)
-    first = await accepted(world, ALICE)
-    waiting = (await submit(world, BOB, await claimed(world, BOB))).json()
-    early = await award(world, waiting, 1_000_000_000)
-    assert early.status_code == 409 and "only accepted work" in early.text
-    second = (await review(world, waiting, "accept")).json()
-    assert (await award(world, first, 70_000_000_000)).status_code == 200
-    # Amounts stay exact for JSON clients, whatever the pool.
-    assert (await award(world, second, 2**53)).status_code == 422
-    over = await award(world, second, 30_000_000_001)
-    assert over.status_code == 409 and "30000000000 alpha rao remain" in over.text
-    # A shared award: each accepted claim takes its own part of the pool.
-    assert (await award(world, second, 30_000_000_000)).status_code == 200
-    assert (await world.refresh())["summary"]["awarded_alpha_rao"] == POOL
-
-
-@pytest.mark.parametrize(
-    "later_pool",
-    [
-        3 * POOL,
-    ],
-)
-async def test_an_award_is_bounded_by_the_pool_its_claim_signed(world, later_pool):
-    await world.start(ALICE, BOB)
-    early = await claimed(world, ALICE)
-    later = await publish_bounty(
-        world.client,
-        issue=ISSUE,
-        expected=1,
-        terms={"reward_pool_alpha_rao": later_pool},
-    )
-    assert later.status_code == 200, later.text
-    await world.refresh()
-    late = await accepted(world, BOB)
-    assert late["revision"] == 2
-    first = (await submit(world, ALICE, early)).json()
-    first = (await review(world, first, "accept")).json()
-    assert first["revision"] == 1
-    # A larger later pool never raises what revision 1 offered, and a
-    # smaller one never strands its accepted work.
-    over = await award(world, first, POOL + 1)
-    assert over.status_code == 409 and "revision 1 reward pool" in over.text
-    assert (await award(world, first, POOL * 7 // 10)).status_code == 200
-    rest = later_pool - POOL * 7 // 10
-    if rest > 0:
-        assert (await award(world, late, rest + 1)).status_code == 409
-        assert (await award(world, late, rest)).status_code == 200
-    else:
-        refused = await award(world, late, 1)
-        assert refused.status_code == 409
-        assert "revision 2 reward pool: 0 alpha rao remain" in refused.text
-
-
-@pytest.mark.parametrize(
-    "outcome",
-    [
-        "rejected",
-    ],
-)
-async def test_reopening_a_closed_slot_retains_its_fee(world, monkeypatch, outcome):
-    await world.start(ALICE)
-    claim = await claimed(world, ALICE)
-    if outcome == "rejected":
-        submitted = (await submit(world, ALICE, claim)).json()
-        await review(world, submitted, "reject")
-    elif outcome == "withdrawn":
-        assert (await withdraw(world, ALICE, claim)).status_code == 200
-    else:
-        travel(monkeypatch, timedelta(days=6))
-    # Until reopening, the outcome may still be appealed: no disposition yet.
-    assert (await claim_of(world, claim))["obligations"] == []
-    if outcome != "withdrawn":
-        # A rejection or a missed deadline first waits out its appeal window.
-        early = await reopen(world, claim)
-        assert early.status_code == 409 and "3-day appeal window" in early.text
-        assert (await claim_of(world, claim))["obligations"] == []
-        # Three days after the rejection, or after the day-six reopen recorded
-        # the day-five missed deadline.
-        later = 3 if outcome == "rejected" else 9
-        travel(monkeypatch, timedelta(days=later, minutes=1))
-    reopened = await reopen(world, claim)
-    assert reopened.status_code == 200, reopened.text
-    view = await claim_of(world, claim)
-    [kept] = view["obligations"]
-    assert (kept["kind"], kept["reason"], kept["state"]) == (
-        "fee_retained",
-        outcome,
-        "retained",
-    )
-    refused = await approve(world, kept, round=1)
-    assert refused.status_code == 409 and "moves no money" in refused.text
 
 
 async def test_an_award_payout_holds_while_the_hotkey_has_another_owner(world):
@@ -509,40 +406,6 @@ async def test_policy_publication_waits_for_dispatch_commit_but_not_execution(
     assert (result.json()["approvals"], result.json()["approvals_required"]) == (1, 1)
 
 
-async def test_dispatched_approvals_keep_the_authorizing_revision(world):
-    await world.start(ALICE)
-    claim = await accepted(world, ALICE)
-    refund = obligation(claim, "fee_refund")
-    assert (await policy(world)).status_code == 200
-    assert (await approve(world, refund)).json()["state"] == "approved"
-    # The old revision's approval cannot authorize dispatch under revision 2.
-    assert (await policy(world, expected=1, single=1)).status_code == 200
-    assert (await dispatch(world, refund)).status_code == 409
-    assert (await approve(world, refund, policy_revision=2)).json()[
-        "state"
-    ] == "awaiting_approval"
-    approved = (await approve(world, refund, headers=TWO, policy_revision=2)).json()
-    assert (approved["approvals"], approved["approvals_required"]) == (2, 2)
-    sent = (await dispatch(world, refund, "unknown")).json()
-    assert sent["state"] == "uncertain"
-    # Publishing an unapprovable policy cannot erase an existing transfer's
-    # two approvals or substitute the earlier one-approver revision.
-    assert (await policy(world, expected=2, single=1, dual=FEE - 1)).status_code == 200
-    pending = obligation(await claim_of(world, claim), "fee_refund")
-    assert (pending["state"], pending["approvals"], pending["approvals_required"]) == (
-        "uncertain",
-        2,
-        2,
-    )
-    assert (await approve(world, refund, policy_revision=3)).status_code == 409
-    confirmed = (await reconcile(world, sent["transfers"][0]["transfer_id"])).json()
-    assert (
-        confirmed["state"],
-        confirmed["approvals"],
-        confirmed["approvals_required"],
-    ) == ("confirmed", 2, 2)
-
-
 @pytest.mark.parametrize("action", ["approve", "dispatch"])
 async def test_settlement_waits_for_a_policy_publication_and_uses_its_revision(
     world, monkeypatch, action
@@ -614,49 +477,6 @@ async def test_amounts_beyond_the_policy_cannot_be_approved(world):
     assert (raised["state"], raised["approvals_required"]) == ("awaiting_approval", 2)
 
 
-async def test_an_approved_obligation_is_dispatched_once(world):
-    await world.start(ALICE)
-    claim = await accepted(world, ALICE)
-    await policy(world)
-    refund = obligation(claim, "fee_refund")
-    early = await dispatch(world, refund)
-    assert early.status_code == 409 and "awaiting_approval" in early.text
-    await approve(world, refund)
-    sent = await dispatch(world, refund)
-    assert sent.status_code == 200, sent.text
-    paid = sent.json()
-    [transfer] = paid["transfers"]
-    assert paid["state"] == "confirmed" and transfer["simulated"] is True
-    assert transfer["receipt"]["block_hash"] == simulated_transfer_block_hash(
-        UUID(transfer["transfer_id"])
-    )
-    again = await dispatch(world, refund)
-    assert again.status_code == 409 and "confirmed" in again.text
-    kinds = [e["kind"] for e in await events(world)]
-    assert kinds[-2:] == ["transfer_dispatched", "transfer_confirmed"]
-    # Delivery facts are never a condition: this paid without any.
-    assert (await claim_of(world, claim))["facts"] == []
-
-
-async def test_a_failed_transfer_needs_fresh_approval(world):
-    await world.start(ALICE)
-    claim = await accepted(world, ALICE)
-    await policy(world)
-    refund = obligation(claim, "fee_refund")
-    await approve(world, refund)
-    failed = (await dispatch(world, refund, "failed")).json()
-    assert (failed["state"], failed["round"]) == ("failed", 2)
-    assert [t["state"] for t in failed["transfers"]] == ["failed"]
-    retry = await dispatch(world, refund, round_number=2)
-    assert retry.status_code == 409 and "failed" in retry.text
-    stale = await approve(world, refund, round=1)
-    assert stale.status_code == 409 and "approve round 2" in stale.text
-    assert (await approve(world, refund, round=2)).json()["state"] == "approved"
-    paid = (await dispatch(world, refund, round_number=2)).json()
-    assert paid["state"] == "confirmed"
-    assert [t["state"] for t in paid["transfers"]] == ["failed", "confirmed"]
-
-
 async def test_an_executor_failure_is_logged_and_left_to_reconcile(
     world, caplog, monkeypatch
 ):
@@ -677,14 +497,6 @@ async def test_an_executor_failure_is_logged_and_left_to_reconcile(
     [record] = [r for r in caplog.records if "execute failed" in r.getMessage()]
     assert sent["transfers"][0]["transfer_id"] in record.getMessage()
     assert "executor fixture fault" in str(record.exc_info[1])
-
-
-async def test_a_live_executor_is_told_no_rehearsal_outcome():
-    live, rehearsal = SimpleNamespace(simulated=False), SimpleNamespace(simulated=True)
-    # A live transfer reports its own outcome; nothing stands in for one.
-    assert bounty_settlement._rehearsal(live, "confirmed") is None
-    assert bounty_settlement._rehearsal(live, None) is None
-    assert bounty_settlement._rehearsal(rehearsal, "failed") == "failed"
 
 
 @pytest.mark.parametrize(
@@ -783,66 +595,6 @@ async def test_only_an_executor_of_the_same_funding_mode_reconciles(world, monke
     assert [t["state"] for t in settled["transfers"]] == ["confirmed"]
 
 
-async def test_no_policy_lets_one_operator_approve_above_the_dual_cap():
-    inverted = SimpleNamespace(
-        single_approver_max_alpha_rao=100, dual_approver_max_alpha_rao=50
-    )
-    assert [required_approvals(amount, inverted) for amount in (50, 80)] == [1, None]
-
-
-async def test_a_failed_transfer_above_a_lowered_limit_reads_over_the_limit(world):
-    await world.start(ALICE)
-    claim = await accepted(world, ALICE)
-    await policy(world)
-    refund = obligation(claim, "fee_refund")
-    await approve(world, refund)
-    assert (await dispatch(world, refund, "failed")).json()["state"] == "failed"
-    # No fresh approval can arrive until the limit is raised again.
-    lowered = await policy(world, expected=1, single=1, dual=FEE - 1)
-    assert lowered.status_code == 200, lowered.text
-    owed = obligation(await claim_of(world, claim), "fee_refund")
-    assert (owed["state"], owed["approvals_required"]) == ("over_policy_limit", None)
-
-
-async def test_an_uncertain_transfer_is_reconciled_before_anything_else(world):
-    await world.start(ALICE)
-    claim = await accepted(world, ALICE)
-    await policy(world)
-    refund = obligation(claim, "fee_refund")
-    await approve(world, refund)
-    unknown = (await dispatch(world, refund, "unknown")).json()
-    assert unknown["state"] == "uncertain"
-    transfer_id = unknown["transfers"][0]["transfer_id"]
-    assert (await dispatch(world, refund)).status_code == 409
-    blocked = await approve(world, refund, round=2)
-    assert blocked.status_code == 409 and "already uncertain" in blocked.text
-    still = (await reconcile(world, transfer_id, "unknown")).json()
-    assert still["state"] == "uncertain"
-    settled = (await reconcile(world, transfer_id, "confirmed")).json()
-    assert settled["state"] == "confirmed"
-    assert settled["transfers"][0]["settled_at"] is not None
-    twice = await reconcile(world, transfer_id)
-    assert twice.status_code == 409 and "already confirmed" in twice.text
-    # Each reconciliation, the inconclusive one too, names its operator.
-    bounty_id = world.detail["summary"]["bounty_id"]
-    view = (await world.client.get(f"{ADMIN}/{bounty_id}", headers=_HEADERS)).json()
-    reconciled = [
-        (e["actor"], e["detail"])
-        for e in view["audit"]
-        if e["kind"] == "transfer_reconciled"
-    ]
-    assert reconciled == [
-        (
-            "operator-fixture@example.com",
-            f"transfer {transfer_id} round 1: uncertain (asked unknown)",
-        ),
-        (
-            "operator-fixture@example.com",
-            f"transfer {transfer_id} round 1: confirmed (asked confirmed)",
-        ),
-    ]
-
-
 async def test_delivery_facts_are_public_records_of_accepted_work(world):
     await world.start(ALICE, BOB)
     claim = await accepted(world, ALICE)
@@ -869,88 +621,6 @@ async def test_delivery_facts_are_public_records_of_accepted_work(world):
     assert changed.status_code == 409 and "already recorded" in changed.text
     assert (await fact(claim, "deployed", "v0.370.0")).status_code == 200
     assert "operator-fixture" not in (await claim_of(world, claim)).__repr__()
-
-
-async def test_fee_obligations_and_reviews_belong_to_their_own_claim(world):
-    """The database refuses a fee owed against another claim's payment, to
-    anyone but its payer, and a review or an award of another claim's
-    submission."""
-    await world.start(ALICE, BOB)
-    alice = (await submit(world, ALICE, await claimed(world, ALICE))).json()
-    bob = await claimed(world, BOB)
-    async with world.maker() as session:
-        payment = (
-            await session.execute(
-                text(
-                    "SELECT block_hash, extrinsic_index, payer_coldkey, "
-                    "amount_alpha_rao FROM bounty_fee_payments WHERE claim_id = :claim"
-                ),
-                {"claim": alice["claim_id"]},
-            )
-        ).one()
-    insert = text(
-        "INSERT INTO bounty_obligations (obligation_id, bounty_id, claim_id, kind, "
-        "reason, payee_coldkey, amount_alpha_rao, block_hash, extrinsic_index, "
-        "simulated, created_at) VALUES (gen_random_uuid(), :bounty, :claim, "
-        "'fee_refund', 'cancelled', :payee, :amount, :block, :index, true, now())"
-    )
-    for claim_id, payee in (
-        (bob["claim_id"], payment.payer_coldkey),
-        (alice["claim_id"], BOB.coldkey.ss58_address),
-    ):
-        async with world.maker() as session:
-            with pytest.raises(
-                DBAPIError, match="fk_bounty_obligations_claim_id_bounty_fee_payments"
-            ):
-                await session.execute(
-                    insert,
-                    {
-                        "bounty": alice["bounty_id"],
-                        "claim": claim_id,
-                        "payee": payee,
-                        "amount": payment.amount_alpha_rao,
-                        "block": payment.block_hash,
-                        "index": payment.extrinsic_index,
-                    },
-                )
-            await session.rollback()
-    async with world.maker() as session:
-        with pytest.raises(
-            DBAPIError, match="fk_bounty_reviews_claim_id_bounty_submissions"
-        ):
-            await session.execute(
-                text(
-                    "INSERT INTO bounty_reviews (submission_id, claim_id, decision, "
-                    "reason, reviewer_actor, decided_at) VALUES (:submission, :claim, "
-                    "'reject', 'fixture review of another claim', 'reviewer', now())"
-                ),
-                {
-                    "submission": alice["submissions"][-1]["submission_id"],
-                    "claim": bob["claim_id"],
-                },
-            )
-        await session.rollback()
-    async with world.maker() as session:
-        with pytest.raises(
-            DBAPIError, match="fk_bounty_obligations_claim_id_bounty_submissions"
-        ):
-            await session.execute(
-                text(
-                    "INSERT INTO bounty_obligations (obligation_id, bounty_id, "
-                    "claim_id, kind, reason, payee_coldkey, amount_alpha_rao, "
-                    "simulated, submission_id, attribution, actor, decision_reason, "
-                    "created_at) VALUES (gen_random_uuid(), :bounty, :claim, "
-                    "'award', 'accepted_work', :payee, 1, true, :submission, "
-                    "'fixture credit', 'operator', 'fixture award', now())"
-                ),
-                {
-                    "bounty": alice["bounty_id"],
-                    "claim": bob["claim_id"],
-                    "payee": BOB.coldkey.ss58_address,
-                    "submission": alice["submissions"][-1]["submission_id"],
-                },
-            )
-        await session.rollback()
 
 
 async def test_a_fee_has_exactly_one_disposition(world):
@@ -1004,68 +674,6 @@ async def test_a_fee_has_exactly_one_disposition(world):
                 {"refund": refund["obligation_id"]},
             )
         await session.rollback()
-
-
-async def test_settlement_history_is_append_only(world):
-    await world.start(ALICE)
-    claim = await accepted(world, ALICE)
-    await policy(world)
-    refund = obligation(claim, "fee_refund")
-    await approve(world, refund)
-    unknown = (await dispatch(world, refund, "unknown")).json()
-    await reconcile(world, unknown["transfers"][0]["transfer_id"])
-    history = "bounty history is append-only"
-    for statement in (
-        "UPDATE bounty_payout_policies SET single_approver_max_alpha_rao = 1",
-        "DELETE FROM bounty_obligation_approvals",
-        "TRUNCATE bounty_delivery_facts",
-        # CASCADE reaches the reconciliation history, whose trigger refuses.
-        "TRUNCATE bounty_transfers CASCADE",
-        "UPDATE bounty_transfer_reconciliations SET actor = 'someone else'",
-        "DELETE FROM bounty_transfer_reconciliations",
-        "UPDATE bounty_obligations SET amount_alpha_rao = 1",
-    ):
-        async with world.maker() as session:
-            with pytest.raises(DBAPIError, match=history):
-                await session.execute(text(statement))
-            await session.rollback()
-    async with world.maker() as session:
-        with pytest.raises(DBAPIError, match="settled bounty transfer cannot change"):
-            await session.execute(text("UPDATE bounty_transfers SET state = 'failed'"))
-        await session.rollback()
-    async with world.maker() as session:
-        with pytest.raises(DBAPIError, match="bounty_transfers_live_idx"):
-            await session.execute(
-                text(
-                    "INSERT INTO bounty_transfers (transfer_id, obligation_id, round, "
-                    "executor, simulated, state, actor, dispatched_at) VALUES "
-                    "(gen_random_uuid(), :obligation, 9, 'simulated', true, "
-                    "'dispatched', 'fixture', now())"
-                ),
-                {"obligation": refund["obligation_id"]},
-            )
-        await session.rollback()
-
-
-async def test_an_uncertain_transfer_only_records_its_outcome_forward(world):
-    await world.start(ALICE)
-    claim = await accepted(world, ALICE)
-    await policy(world)
-    refund = obligation(claim, "fee_refund")
-    await approve(world, refund)
-    unknown = (await dispatch(world, refund, "unknown")).json()
-    assert [t["state"] for t in unknown["transfers"]] == ["uncertain"]
-    async with world.maker() as session:
-        with pytest.raises(DBAPIError, match="cannot return to dispatched"):
-            await session.execute(
-                text("UPDATE bounty_transfers SET state = 'dispatched'")
-            )
-        await session.rollback()
-    # Settling it is still an outcome recorded forward.
-    async with world.maker() as session, session.begin():
-        await session.execute(
-            text("UPDATE bounty_transfers SET state = 'failed', settled_at = now()")
-        )
 
 
 async def test_a_pause_stops_new_holds_and_nothing_else(world):

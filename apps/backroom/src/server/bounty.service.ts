@@ -363,14 +363,23 @@ export async function awardBountyClaim(actor: string, rawInput: unknown) {
   const outcome = await platformAdminWrite(`${ADMIN}/claims/${input.claimId}/award`, {
     actor,
     operatorProof: true,
-    body: { amount_alpha_rao: input.amountAlphaRao, attribution: input.attribution, reason: input.reason, confirmation: input.confirmation },
+    body: {
+      ...(input.amountAlphaRao !== undefined ? { amount_alpha_rao: input.amountAlphaRao } : {}),
+      ...(input.amountCredits !== undefined ? { amount_credits: input.amountCredits } : {}),
+      attribution: input.attribution,
+      reason: input.reason,
+      confirmation: input.confirmation,
+    },
   }, {
     parse: parsed(bountyClaimSchema),
     readBack: async () => {
       const claim = await fetchBountyClaim({ claimId: input.claimId })
       const award = awardOf(claim)
       if (!award) return { state: 'absent' }
-      if (award.amount_alpha_rao === input.amountAlphaRao && award.attribution === input.attribution) {
+      const amountMatches = input.amountCredits !== undefined
+        ? award.asset === 'ditto_credits' && award.amount_credits === input.amountCredits
+        : award.asset === 'alpha' && award.amount_alpha_rao === input.amountAlphaRao
+      if (amountMatches && award.attribution === input.attribution) {
         // The award's reason and operator are private: confirm them in the audit.
         const recorded = latest(await fetchBounty({ bountyId: claim.bounty_id }), ['award_recorded'], (entry) =>
           entry.obligation_id === award.obligation_id)
@@ -393,6 +402,12 @@ export async function setBountyPayoutPolicy(actor: string, rawInput: unknown) {
       expected_revision: input.expectedRevision,
       single_approver_max_alpha_rao: input.singleApproverMaxAlphaRao,
       dual_approver_max_alpha_rao: input.dualApproverMaxAlphaRao,
+      ...(input.singleApproverMaxCredits !== undefined
+        ? { single_approver_max_credits: input.singleApproverMaxCredits }
+        : {}),
+      ...(input.dualApproverMaxCredits !== undefined
+        ? { dual_approver_max_credits: input.dualApproverMaxCredits }
+        : {}),
       reason: input.reason,
       confirmation: input.confirmation,
     },
@@ -406,6 +421,8 @@ export async function setBountyPayoutPolicy(actor: string, rawInput: unknown) {
       if (
         policy.single_approver_max_alpha_rao === input.singleApproverMaxAlphaRao &&
         policy.dual_approver_max_alpha_rao === input.dualApproverMaxAlphaRao &&
+        (policy.single_approver_max_credits ?? null) === (input.singleApproverMaxCredits ?? null) &&
+        (policy.dual_approver_max_credits ?? null) === (input.dualApproverMaxCredits ?? null) &&
         policy.actor === actor.trim() &&
         policy.reason === input.reason
       ) {
@@ -433,7 +450,8 @@ export async function approveBountyObligation(actor: string, rawInput: unknown) 
     body: {
       round: input.round,
       payee_coldkey: input.payeeColdkey,
-      amount_alpha_rao: input.amountAlphaRao,
+      ...(input.amountAlphaRao !== undefined ? { amount_alpha_rao: input.amountAlphaRao } : {}),
+      ...(input.amountCredits !== undefined ? { amount_credits: input.amountCredits } : {}),
       policy_revision: input.policyRevision,
       confirmation: input.confirmation,
     },
@@ -441,7 +459,10 @@ export async function approveBountyObligation(actor: string, rawInput: unknown) 
     parse: parsed(bountyObligationSchema),
     readBack: async () => {
       const view = await fetchBounty({ bountyId: input.bountyId })
-      const detail = `round ${input.round} ${input.amountAlphaRao} alpha rao to ${input.payeeColdkey} under policy ${input.policyRevision}`
+      const amountLabel = input.amountCredits !== undefined
+        ? `${input.amountCredits} ditto credits`
+        : `${input.amountAlphaRao} alpha rao`
+      const detail = `round ${input.round} ${amountLabel} to ${input.payeeColdkey} under policy ${input.policyRevision}`
       const mine = latest(view, ['obligation_approved'], (entry) =>
         entry.obligation_id === input.obligationId && entry.actor === actor.trim() && entry.detail === detail)
       if (!mine) return { state: 'absent' }
@@ -485,10 +506,17 @@ export async function dispatchBountyObligation(actor: string, rawInput: unknown)
       }
       const reconciled = view.audit.some((entry) =>
         entry.kind === 'transfer_reconciled' && entry.detail.startsWith(`transfer ${transfer.transfer_id} `))
-      const expectedState = input.rehearsalOutcome !== undefined
-        ? DISPATCHED_STATE[input.rehearsalOutcome]
-        : 'uncertain'
-      if (!reconciled && transfer.state === expectedState) {
+      if (reconciled) return { state: 'absent' }
+      if (input.rehearsalOutcome !== undefined) {
+        if (transfer.state === DISPATCHED_STATE[input.rehearsalOutcome]) {
+          return { state: 'applied', value: owed }
+        }
+        return { state: 'absent' }
+      }
+      const liveStates = owed.asset === 'ditto_credits'
+        ? ['confirmed', 'failed', 'expired', 'uncertain']
+        : ['uncertain']
+      if (liveStates.includes(transfer.state)) {
         return { state: 'applied', value: owed }
       }
       return { state: 'absent' }

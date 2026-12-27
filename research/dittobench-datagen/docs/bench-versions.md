@@ -30,6 +30,8 @@ applied to an existing version. It ships as a new one.
 | 16 (shadow, pre-activation) | `2027-08-01` | The dueling contract's datagen half ([dueling-bench.md](dueling-bench.md)): the v15 contract at the dueling profile (50 tool + 125 memory cases; Platform delivers the 175-case generator slice), connector tools that no longer self-identify, two to four linked connectors per seed that some cases need, and wording decoys. The composite carries the enforced priced inference cost factor (`details.priced_cost`: whole-run tokens at locked public rates, $1.00 per 350-case reference, floor 0.6; [PROTOCOL.md](../../../services/dittobench-api/PROTOCOL.md)). Supported and advertised (`dueling-slice-v1`); not active. Rollout: [benchmark-v16-rollout.md](../../../docs/benchmark-v16-rollout.md). |
 | 17 | `2027-09-01` | The v16 dueling datagen half with the answer-pool fix (`answerPoolFixBenchVersion`), scored with priced-cost-v2 (whole-run tokens at locked public rates, $0.50 per 350-case reference, floor 0.3). Active on 2026-11-07 (Backroom leaderboard `active_bench_version`). Known vector `68df415cf0b8b92525f1011b6c1a92bf9fc5d65bae96e76b3fcaa1787c166c48` (`TestV17KnownVector`). |
 | 18 (pre-activation) | `2027-10-01` | The accuracy contract: the v17 dueling datagen half with the first-party mix hardened so accuracy separates agents again (section below). Scored with priced-cost-v2 exactly as v17, plus a per-run cost budget ($1.00 per 350 cases; unrun cases score 0); the one token lever is a per-seed production catalog of 1,400-2,000 real tools (pinned snapshot). Known vector `85ffc23800d9b874a7f9af6b45dc0706cba800bac5746b7e2e504350b6b466fb` (`TestV18KnownVector`). |
+| 19 | `2027-11-01` | The generalization contract: eight shortcut and multi-hop breaker families, full seeded phrase grammar, 75/25 held-out dueling composite with 0.80 datagen qualifier, `z-ai/glm-5.3-flash` main model on price-ordered ZDR, and priced-cost-v3 ($0.20 reference, 0.20 floor, $0.10 full-credit threshold, $0.50 cap). Known vector `371a570ab815f738bbae89b17165fc543b9e0e67454deaf994b836fabb9a63fb` (`TestV19KnownVector`). |
+| 20 (pre-activation) | `2027-12-01` | The un-regexable generalization contract ([bench-v20-generalization.md](bench-v20-generalization.md)): scorer-side seeded realization and semantic decoys (`challenge/realize.go`), automated red-team `rx`-weighted column scoring and generator credit (`DuelingRxSolvedWeight = 0.25`), pack policy 20 cross-seed template-coverage floor (`v20_seed_sensitivity`), and four Top-5 cue-word / implicit-transition datagen breaker families (`universe/v20_breakers.go`). Known vector `bedd51e8cf0569e0919435edeea78b31c1787efcec48cfbeed8ea9fa6e39a142` (`TestV20KnownVector`). |
 
 ## Answer-pool collision audit
 
@@ -777,8 +779,7 @@ technically ready.
   `TestV13ToolBenchContractAcrossFortySeeds` (#1843)). Catalog mirrors are
   regenerated from `catalog.CatalogForVersion` and drift-tested
   (`TestStarterKitCatalogMirrorMatchesV13Surface` (#1843),
-  `TestScreenerOracleToolNamesMatchV13Surface` (#1843),
-  `TestOpenClawPluginToolsMatchV13Surface` (#1843)).
+  `TestScreenerOracleToolNamesMatchV13Surface` (#1843)).
 - *Discovery inventories and dropped families.* Accent colours and fonts come
   from the public corpora with a planted near-miss pair; a 1–3-edit alias has
   a unique nearest listed option with margin ≥ 1
@@ -1901,6 +1902,57 @@ cheese` (1 of 952 world seeds; its behaviour and acknowledgement cases) and,
 only as decoys, the fonts `Swanky and Moo Moo`, `Black And White Picture`,
 `Stick No Bills` and `Playwrite NO`. The audit bank is `v15-1`
 (`grade.AuditBankV15`).
+
+## Bench v21 everyday use (staged)
+
+v21 is generatable but not scored. It keeps v20's run size and gives 40 of the
+125 memory cases and 12 of the 50 tool cases to short, plain requests like the
+ones people send Ditto. See [bench-v21-everyday-use.md](bench-v21-everyday-use.md)
+for the design, the pinned vector and what must happen before activation.
+
+## Generator PoBI Semantic Versioning (`20.1.0`)
+
+Generator PoBI (Proof of Benchmark Improvement) releases of
+`dittobench-datagen` track a dedicated `MAJOR.MINOR.PATCH` semantic version in
+`protocol.GeneratorSemVer` (re-exported as `challenge.GeneratorSemVer`,
+validated by `TestGeneratorSemVer` against `^\d+\.\d+\.\d+$`), orthogonal to
+the immutable integer `bench_version` wire contracts (`v2..v20`) and
+`protocol.CurrentBenchVersion`:
+
+| Bump | Example | PoBI Tier | Scope & Leaderboard Impact |
+| --- | --- | --- | --- |
+| `PATCH` (`x.y.z`) | `20.0.1` | `T1` | Bug, verifier, or realism fixes within the current benchmark. Zero leaderboard reset; immutable `v2..vN` known vectors stay byte-identical. |
+| `MINOR` (`x.y.0`) | `20.1.0` | `T2` | Reusable new failure-mode or simulator family ported from a council-accepted miner submission; additive within the active integer `bench_version`, zero leaderboard reset, immutable `v2..vN` known vectors stay byte-identical. |
+| `MAJOR` (`x.0.0`) | `21.0.0` | `T3` | Structural benchmark paradigm shift introducing a new immutable integer `bench_version` contract. |
+
+### `20.1.0` — `challenge/temporalpack` (Terry v8 / `waymark` port)
+
+`20.1.0` is the first Generator PoBI `MINOR` (`T2`) release. It ports the
+unanimously council-accepted Terry v8 (`waymark`, verdict `ACCEPT T2`)
+challenge-pack generator into the zero-external-dependency Go package
+`challenge/temporalpack` without modifying any `v2..v20` known vector, grading
+policy, or `protocol.CurrentBenchVersion`:
+
+- **Constraint-aware dated timeline packer** (`Builder`, `Pin`, `PinLink`,
+  `Run`, `packDated`): schedules waves one session per calendar day with
+  per-theme day isolation for consecutive-day and same-day pins, tight/loose
+  multi-message episode runs, logical fact handle remapping to final evidence
+  pair IDs, post-scheduling exact-date / weekday / as-of placeholder
+  resolution, and timestamp-consistent time-word rewriting.
+- **Multi-hop reasoning families** (`LotPair`, `Borrow`, `OwnerPair`,
+  `VanRun`, plus lineage families `SwapRelay`, `Reroute`, and `Trail`):
+  hundred-boundary-straddling contiguous code runs, ordinal arrival indexing,
+  spoken-number endpoints, name-free temporal bridging, state-mutating swaps,
+  and multi-message van-run episode/return reconciliation (including
+  lexical-disjoint paraphrased event-kind and head-noun return notes).
+- **Structured haystack & competitor synthesis** (`lookalikes`,
+  `crossDistract`, `Step.Variants`): same-theme look-alike records,
+  off-by-one neighbors, range neighbors, stale traded answers, and cross-case
+  distractors paired with orthogonal per-case difficulty variants.
+- **Contract-compatible entrypoint** (`temporalpack.Generate` and
+  `temporalpack.GenerateStep`): deterministic pure function of
+  `challenge.GenerateRequest`, emitting `challenge.Validate`-compliant packs
+  through `challenge.GradingBenchVersionV20`.
 
 ## Auditing an old score
 

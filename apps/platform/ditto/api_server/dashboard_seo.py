@@ -191,7 +191,78 @@ CRAWLABLE_PAGES += (
         "Case-generator rounds: committed seeds, per-generator case outcomes, "
         "panel standings, projected payouts, and the emission split.",
     ),
+    (
+        "/popi",
+        "popi",
+        "PoPI · Proof of Product Improvement · Ditto SN118",
+        "Dynamic innovation-scaled burn, time-tapered lifetime PoPI leaderboard, "
+        "shipped capabilities catalog, and public council evaluation lookup.",
+    ),
+    (
+        "/mac-compute",
+        "mac-compute",
+        "Mac Compute (Shadow) · Apple Silicon Sub-IM · Ditto SN118",
+        "Shadow-mode Apple Silicon compute leaderboard: Secure Enclave Tier 2 "
+        "attestation, Metal GFLOPS, VM slot capacity, and simulated shadow weights "
+        "(0% live emissions).",
+    ),
 )
+
+# Miner and validator documentation. Mirrors DOCS_SECTIONS in the dashboard's
+# lib/router.ts; `/docs` and `/docs/overview` are the same page.
+_DOCS_OVERVIEW_DESCRIPTION = (
+    "How SN118 pays miners: the PoPI buckets, royalty taper, gate slice, "
+    "upload fees, and source privacy."
+)
+DOCS_PAGES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "/docs",
+        "docs",
+        "Subnet documentation · Ditto SN118",
+        _DOCS_OVERVIEW_DESCRIPTION,
+    ),
+    (
+        "/docs/overview",
+        "docs",
+        "Subnet documentation · Ditto SN118",
+        _DOCS_OVERVIEW_DESCRIPTION,
+    ),
+    (
+        "/docs/agent-popi",
+        "docs",
+        "Agent PoPI track · Ditto SN118 docs",
+        "Stage-1 quality floor, DECLARATION.md, council grading, measured "
+        "impact, and rejection codes for SN118 agent miners.",
+    ),
+    (
+        "/docs/generator-pobi",
+        "docs",
+        "Generator PoBI track · Ditto SN118 docs",
+        "Stage-1 discrimination floor, pack validation, and SemVer tiers for "
+        "SN118 benchmark generator miners.",
+    ),
+    (
+        "/docs/security-popi",
+        "docs",
+        "Report a mac-runner vulnerability · Ditto SN118 docs",
+        "Report mac-runner vulnerabilities privately through GitHub, link your "
+        "hotkey, and earn Security PoPI credit.",
+    ),
+    (
+        "/docs/attribution-and-appeals",
+        "docs",
+        "Attribution and appeals · Ditto SN118 docs",
+        "How SN118 credits a shipped improvement to a miner, and how to ask for "
+        "an attribution review.",
+    ),
+    (
+        "/docs/validators-and-api",
+        "docs",
+        "Validators, CLI and public API · Ditto SN118 docs",
+        "Validator and miner guides, CLI commands, and the public SN118 API endpoints.",
+    ),
+)
+CRAWLABLE_PAGES += DOCS_PAGES
 
 CRAWLABLE_PAGE_PATHS: tuple[str, ...] = tuple(
     path for path, _page, _title, _desc in CRAWLABLE_PAGES if path != "/"
@@ -200,6 +271,9 @@ CRAWLABLE_PAGE_PATHS: tuple[str, ...] = tuple(
 # Champion title, live board description, Dataset/ItemList JSON-LD, and the
 # noscript standings list belong on the board — not on fleet/pipeline pages.
 _BOARD_PATHS = frozenset({"/", "/overview", "/leaderboard"})
+
+# Pages reachable at two paths, mapped to the one search engines should keep.
+_CANONICAL_ALIASES = {"/overview": "/", "/docs/overview": "/docs"}
 
 # Miner sign-in is a form, not a public dataset. Keep it off the sitemap.
 _NOINDEX_PATHS = frozenset({"/reviews"})
@@ -319,13 +393,35 @@ def public_origin(request: Request) -> str:
     return f"{proto}://{host}"
 
 
+def public_page_redirect_location(request: Request) -> str | None:
+    """Move public HTML pages off the legacy API origin."""
+    if request.url.hostname != "platform-api.heyditto.ai":
+        return None
+
+    path = quote(request.scope["path"])
+    query = request.scope["query_string"].decode("latin-1")
+    location = f"{_DEFAULT_ORIGIN}{path}"
+    return f"{location}?{query}" if query else location
+
+
 def robots_txt(origin: str) -> str:
+    # Query strings on dashboard pages are UI state (selected agent, round,
+    # generator), not distinct documents; the sitemap lists only path URLs. A
+    # crawler walking every /generators?agent=…&round=… permutation drove the
+    # SN-531 outage, since each permutation fans out to several uncached API
+    # reads. `Allow: /api/` is the longer match, so the public read API that
+    # llms.txt advertises stays crawlable with its query parameters.
     return (
         "# robots.txt for the Ditto SN118 public dashboard\n"
-        "# Allow all crawlers (including AI bots) — wildcard covers everything.\n"
+        "# All crawlers (including AI bots) are welcome on every page in the\n"
+        "# sitemap and on the public read API. Query-string variants of\n"
+        "# dashboard pages are UI state; crawl the canonical path instead.\n"
         "\n"
         "User-agent: *\n"
         "Allow: /\n"
+        "Allow: /api/\n"
+        "Disallow: /*?\n"
+        "Crawl-delay: 5\n"
         "\n"
         f"Sitemap: {origin}/sitemap.xml\n"
     )
@@ -374,6 +470,9 @@ def llms_txt(origin: str) -> str:
             f"- Gamma service treasury: {origin}/gamma",
             f"- Build bounties: {origin}/bounties",
             f"- Generator competition: {origin}/generators",
+            f"- Proof of Product Improvement (PoPI): {origin}/popi",
+            f"- Miner and validator documentation: {origin}/docs",
+            f"- Private mac-runner security reports: {origin}/docs/security-popi",
             f"- Miner profile: {origin}/miner/{{hotkey}}",
             f"  or {origin}/h/{{handle}}",
             f"- Agent evidence: {origin}/agent/{{agent_id}}",
@@ -496,6 +595,11 @@ def sitemap_xml(origin: str, snapshot: SeoSnapshot | None) -> str:
         (origin + "/gamma", "0.4", "hourly"),
         (origin + "/bounties", "0.4", "hourly"),
         (origin + "/generators", "0.4", "hourly"),
+        *(
+            (origin + path, "0.6", "weekly")
+            for path, *_meta in DOCS_PAGES
+            if path not in _CANONICAL_ALIASES
+        ),
     ]
     if snapshot is not None:
         seen: set[str] = set()
@@ -720,6 +824,8 @@ def _page_meta(
     origin: str, path: str, snapshot: SeoSnapshot | None
 ) -> tuple[str, str, str, str]:
     clean = _normalize_path(path)
+    if clean.startswith("/docs/") and clean not in CRAWLABLE_PAGE_PATHS:
+        clean = "/docs"
     title = "Ditto SN118 · Subnet Leaderboard"
     description = _STATIC_DESCRIPTION
     robots = "index, follow, max-image-preview:large"
@@ -749,7 +855,7 @@ def _page_meta(
         champion = snapshot.champion()
         if champion is not None and clean in {"/", "/overview"}:
             title = f"Ditto SN118 · #{champion.rank} {champion.label}"
-    canonical = origin + (clean if clean != "/overview" else "/")
+    canonical = origin + _CANONICAL_ALIASES.get(clean, clean)
     return title, description, canonical, robots
 
 

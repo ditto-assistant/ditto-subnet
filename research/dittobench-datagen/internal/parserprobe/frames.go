@@ -25,6 +25,7 @@ package parserprobe
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // frame is one template with %s slots compiled into tokens.
@@ -82,12 +83,23 @@ const maxSlotTokens = 14
 // slot tokens absorb 1..maxSlotTokens text tokens bounded by their prefix and
 // suffix punctuation.
 func (f frame) match(text string) ([]string, bool) {
-	words := strings.Fields(text)
+	return f.matchWords(strings.Fields(text))
+}
+
+// matchWords is match over text already split by strings.Fields, so a bank of
+// frames tokenizes its text once.
+func (f frame) matchWords(words []string) ([]string, bool) {
 	slotLimit := maxSlotTokens
 	if f.slotLimit > 0 {
 		slotLimit = f.slotLimit
 	}
 	if len(words) < len(f.tokens)-f.slots || len(words) > len(f.tokens)+f.slots*(slotLimit-1) {
+		return nil, false
+	}
+	// The alignment starts at the first token, so a literal opener that does not
+	// match rejects the frame before any memo table is allocated.
+	if len(f.tokens) > 0 && !f.tokens[0].slot &&
+		(len(words) == 0 || !fuzzyWordBudget(f.tokens[0].literal, strings.ToLower(words[0]), f.literalBudget)) {
 		return nil, false
 	}
 	type key struct{ ti, wi int }
@@ -183,8 +195,9 @@ func (f frame) match(text string) ([]string, bool) {
 
 // matchAny returns the first frame in bank that matches text, with captures.
 func matchAny(bank []frame, text string) (int, []string, bool) {
+	words := strings.Fields(text)
 	for i, f := range bank {
-		if slots, ok := f.match(text); ok {
+		if slots, ok := f.matchWords(words); ok {
 			return i, slots, true
 		}
 	}
@@ -257,15 +270,14 @@ func fuzzyWordBudget(literal, word string, extraBudget int) bool {
 // splitPunct splits a token into leading punctuation, letter/digit core, and
 // trailing punctuation.
 func splitPunct(tok string) (string, string, string) {
-	rs := []rune(tok)
-	i, j := 0, len(rs)
-	for i < j && !isCore(rs[i]) {
-		i++
+	i := strings.IndexFunc(tok, isCore)
+	if i < 0 {
+		return tok, "", ""
 	}
-	for j > i && !isCore(rs[j-1]) {
-		j--
-	}
-	return string(rs[:i]), string(rs[i:j]), string(rs[j:])
+	j := strings.LastIndexFunc(tok, isCore)
+	_, size := utf8.DecodeRuneInString(tok[j:])
+	j += size
+	return tok[:i], tok[i:j], tok[j:]
 }
 
 func isCore(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '\'' || r == '’' }

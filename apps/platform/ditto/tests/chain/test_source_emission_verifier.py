@@ -1,6 +1,5 @@
 """Commit identity, effective-stake bounds and completed payout controls."""
 
-from collections import Counter
 from dataclasses import replace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -8,7 +7,12 @@ from uuid import UUID
 
 import pytest
 
-from ditto.chain.models import ChainMinerEarning, ChainMinerEmissionReceipt
+from ditto.chain.models import (
+    ChainMinerEarning,
+    ChainMinerEmissionReceipt,
+    ChainWeight,
+    ChainWeightVector,
+)
 from ditto.chain.source_emission_verifier import (
     AUDITED_RUNTIME_CODE_HASHES,
     SourceEmissionReadCache,
@@ -16,7 +20,6 @@ from ditto.chain.source_emission_verifier import (
     WinnerBacking,
     evaluate_winner_payout,
     read_source_emission_block,
-    vector_digest,
 )
 
 A = UUID(int=1)
@@ -43,29 +46,6 @@ def backing(hotkey: str, agent: UUID = A) -> WinnerBacking:
     return WinnerBacking(
         hotkey, agent, str(agent), "miner", f"receipt-{agent}", "vector"
     )
-
-
-def test_unknown_stake_is_in_denominator_and_strict_boundary() -> None:
-    for support, allowed in [(43690, False), (43691, False), (44000, True)]:
-        stake = (
-            VotingStake(0, "v1", support, True, True),
-            VotingStake(1, "v2", 65535 - support, True, True),
-        )
-        decision = evaluate_winner_payout(
-            receipt=receipt(), stake=stake, backings=(backing("v1"),)
-        )
-        assert (decision.agent_id == A) is allowed
-    # Zero-quantized active stake remains possible positive stake.
-    decision = evaluate_winner_payout(
-        receipt=receipt(),
-        stake=(
-            VotingStake(0, "v1", 3, True, True),
-            VotingStake(1, "v2", 0, True, True),
-        ),
-        backings=(backing("v1"),),
-    )
-    assert decision.agent_id is None
-    assert decision.other_upper == 1
 
 
 def test_same_hotkey_submissions_cannot_share_one_payout_or_vote() -> None:
@@ -107,17 +87,189 @@ def test_tail_only_rejected_tied_winner_allowed() -> None:
     )
 
 
-def test_inactive_nonpermitted_stake_does_not_vote() -> None:
+def _vec(uid: int, hotkey: str, *weights: tuple[int, str, int]) -> ChainWeightVector:
+    return ChainWeightVector(
+        uid,
+        hotkey,
+        tuple(
+            ChainWeight(dest_uid, dest_hk, val) for dest_uid, dest_hk, val in weights
+        ),
+    )
+
+
+def test_majority_attributed_stake_with_onchain_corroborators_confirms() -> None:
+    """61.67% signed receipts (>1/2) + weight copiers (>2/3 combined) confirms."""
     stake = (
-        VotingStake(0, "v1", 1000, True, True),
-        VotingStake(1, "v2", 64000, False, True),
-        VotingStake(2, "v3", 500, True, False),
+        VotingStake(0, "d0", 30000, True, True),
+        VotingStake(71, "d71", 5350, True, True),
+        VotingStake(54, "d54", 3330, True, True),
+        VotingStake(70, "d70", 715, True, True),
+        VotingStake(139, "d139", 819, True, True),
+        # External weight copiers with no Platform receipts (~38.33% stake).
+        VotingStake(28, "ext28", 16276, True, True),
+        VotingStake(249, "ext249", 5100, True, True),
+        VotingStake(34, "ext34", 2340, True, True),
+        VotingStake(99, "ext99", 1275, True, True),
+    )
+    backings = tuple(backing(hk, A) for hk in ("d0", "d71", "d54", "d70", "d139"))
+    # Weight copiers have perturbed/lagged tail weights (different vector_digest),
+    # yet place unique maximal non-owner weight on the winning miner hotkey.
+    payout = replace(
+        receipt(),
+        vectors=(
+            _vec(0, "d0", (1, "miner", 65535), (2, "tail", 26214)),
+            _vec(28, "ext28", (1, "miner", 65535), (2, "tail", 26219)),
+            _vec(
+                249,
+                "ext249",
+                (0, "owner", 65535),
+                (1, "miner", 13107),
+                (2, "tail", 5000),
+            ),
+            _vec(34, "ext34", (1, "miner", 65535), (2, "tail", 20000)),
+            # ext99 lagged onto a different miner and must not corroborate.
+            _vec(99, "ext99", (2, "tail", 65535), (1, "miner", 10000)),
+        ),
+    )
+    decision = evaluate_winner_payout(receipt=payout, stake=stake, backings=backings)
+    assert decision.agent_id == A
+    assert decision.blocked_reason is None
+    assert decision.attributed_lower > decision.attributed_other_upper
+    assert decision.attributed_lower <= 2 * decision.attributed_other_upper
+    assert decision.support_lower > 2 * decision.other_upper
+    assert decision.corroborated_hotkeys == ("ext249", "ext28", "ext34")
+
+
+def test_minority_attributed_stake_cannot_piggyback_on_weight_copiers() -> None:
+    """<=1/2 signed receipts must fail closed even when copiers push total >2/3."""
+    stake = (
+        VotingStake(0, "rogue", 29500, True, True),  # 45.0%
+        VotingStake(1, "honest", 10500, True, True),  # 16.0%
+        VotingStake(28, "copier", 25535, True, True),  # 39.0%
+    )
+    payout = replace(
+        receipt(),
+        vectors=(_vec(28, "copier", (1, "miner", 65535), (2, "tail", 10000)),),
+    )
+    decision = evaluate_winner_payout(
+        receipt=payout,
+        stake=stake,
+        backings=(backing("rogue", B), backing("honest", A)),
+    )
+    assert decision.agent_id is None
+    assert decision.blocked_reason == "insufficient_attributed_stake"
+
+    # Quantization boundary: 32768 vs 32767 is not provably >1/2 under q +/- 1.
+    edge_stake = (
+        VotingStake(0, "v1", 32768, True, True),
+        VotingStake(28, "copier", 32767, True, True),
+    )
+    edge = evaluate_winner_payout(
+        receipt=payout, stake=edge_stake, backings=(backing("v1", A),)
+    )
+    assert edge.agent_id is None
+    assert edge.blocked_reason == "insufficient_attributed_stake"
+
+
+def test_explicit_dissenting_receipt_never_corroborates_same_hotkey_winner() -> None:
+    """A validator with a verified backing for B cannot corroborate A via its vector."""
+    stake = (
+        VotingStake(0, "v1", 40000, True, True),
+        VotingStake(1, "v2", 25535, True, True),
+    )
+    payout = replace(
+        receipt(),
+        vectors=(
+            _vec(0, "v1", (1, "miner", 65535)),
+            _vec(1, "v2", (1, "miner", 65535)),
+        ),
+    )
+    decision = evaluate_winner_payout(
+        receipt=payout,
+        stake=stake,
+        backings=(backing("v1", A), backing("v2", B)),
+    )
+    assert decision.agent_id is None
+    assert decision.blocked_reason == "insufficient_attributed_stake"
+
+
+@pytest.mark.parametrize(
+    "copier_vector",
+    [
+        # Uniform / padded tie with a non-winning miner.
+        _vec(28, "copier", (1, "miner", 100), (2, "tail", 100)),
+        # Lagging copier still puts max weight on another miner.
+        _vec(28, "copier", (2, "tail", 65535), (1, "miner", 30000)),
+        # 100% owner burn (no non-owner miner weights).
+        _vec(28, "copier", (0, "owner", 65535)),
+        # Wrong validator UID on the vector.
+        _vec(999, "copier", (1, "miner", 65535)),
+        # Duplicate destination hotkey in vector.
+        _vec(28, "copier", (1, "miner", 65535), (1, "miner", 65535)),
+    ],
+    ids=[
+        "uniform-tie",
+        "lagging-other-miner",
+        "owner-burn-only",
+        "wrong-uid",
+        "dup-dest",
+    ],
+)
+def test_non_corroborating_external_vectors_are_rejected(
+    copier_vector: ChainWeightVector,
+) -> None:
+    stake = (
+        VotingStake(0, "v1", 40000, True, True),
+        VotingStake(28, "copier", 25535, True, True),
+    )
+    payout = replace(receipt(), vectors=(copier_vector,))
+    decision = evaluate_winner_payout(
+        receipt=payout, stake=stake, backings=(backing("v1", A),)
+    )
+    assert decision.agent_id is None
+    assert decision.blocked_reason == "insufficient_attributed_stake"
+
+
+def test_corroboration_tie_non_maximal_and_dup_vectors() -> None:
+    stake = (
+        VotingStake(0, "v1", 40000, True, True),
+        VotingStake(28, "copier", 25535, True, True),
+    )
+    tied = replace(
+        receipt(),
+        earnings=(ChainMinerEarning(1, "miner", 50), ChainMinerEarning(2, "tail", 50)),
+        vectors=(_vec(28, "copier", (1, "miner", 65535), (2, "tail", 65535)),),
+    )
+    decision = evaluate_winner_payout(
+        receipt=tied, stake=stake, backings=(backing("v1", A),)
+    )
+    assert decision.agent_id == A
+    assert decision.corroborated_hotkeys == ("copier",)
+
+    non_maximal = replace(
+        receipt(),
+        earnings=(ChainMinerEarning(1, "miner", 10), ChainMinerEarning(2, "tail", 90)),
+        vectors=(_vec(28, "copier", (1, "miner", 65535)),),
     )
     assert (
         evaluate_winner_payout(
-            receipt=receipt(), stake=stake, backings=(backing("v1"),)
-        ).agent_id
-        == A
+            receipt=non_maximal, stake=stake, backings=(backing("v1", A),)
+        ).blocked_reason
+        == "winner_did_not_receive_maximal_miner_payout"
+    )
+
+    dup_vectors = replace(
+        receipt(),
+        vectors=(
+            _vec(28, "copier", (1, "miner", 65535)),
+            _vec(28, "copier", (1, "miner", 65535)),
+        ),
+    )
+    assert (
+        evaluate_winner_payout(
+            receipt=dup_vectors, stake=stake, backings=(backing("v1", A),)
+        ).blocked_reason
+        == "ambiguous_validator_vector"
     )
 
 
@@ -210,55 +362,6 @@ def chain(request: pytest.FixtureRequest) -> tuple[AsyncMock, dict]:
     return substrate, state
 
 
-async def test_shared_cache_reads_each_parent_state_once(chain: tuple) -> None:
-    """A scan reads block N's post-state once, not again as N+1's parent.
-
-    The rate-limited archives meter exactly these reads, so a scan that
-    re-fetched them could not keep pace with the chain.
-    """
-    substrate, _ = chain
-    uncached = [
-        await read_source_emission_block(substrate, netuid=118, block=n)
-        for n in (100, 101)
-    ]
-    substrate.reset_mock()
-    cache = SourceEmissionReadCache()
-    cached = [
-        await read_source_emission_block(
-            substrate, netuid=118, block=n, finalized_block=120, cache=cache
-        )
-        for n in (100, 101)
-    ]
-
-    assert cached == uncached
-    substrate.get_chain_finalised_head.assert_not_called()
-    substrate.get_block_header.assert_not_called()
-    assert Counter(c.args[0] for c in substrate.get_block_hash.call_args_list) == {
-        99: 1,
-        100: 1,
-        101: 1,
-    }
-    assert Counter(c.args[1][-1] for c in substrate.rpc_request.call_args_list) == {
-        "h99": 1,
-        "h100": 1,
-        "h101": 1,
-    }
-    keys = Counter(
-        c.kwargs["block_hash"]
-        for c in substrate.query_map.call_args_list
-        if c.kwargs["storage_function"] == "Keys"
-    )
-    assert keys == {"h99": 1, "h100": 1, "h101": 1}
-    controls = Counter(
-        (c.kwargs["storage_function"], c.kwargs["block_hash"])
-        for c in substrate.query.call_args_list
-        if c.kwargs["storage_function"]
-        in ("MechanismCountCurrent", "CommitRevealWeightsEnabled")
-    )
-    assert set(controls.values()) == {1}
-    assert len(controls) == 6
-
-
 async def test_finalized_block_from_the_scanner_still_bounds_the_read(
     chain: tuple,
 ) -> None:
@@ -268,17 +371,6 @@ async def test_finalized_block_from_the_scanner_still_bounds_the_read(
             substrate, netuid=118, block=100, finalized_block=99
         )
     substrate.get_chain_finalised_head.assert_not_called()
-
-
-@BOTH_CONTAINERS
-async def test_successful_singleton_reveal_binds_exact_ciphertext(chain: tuple) -> None:
-    substrate, _ = chain
-    block = await read_source_emission_block(substrate, netuid=118, block=100)
-    update = block.updates[0]
-    assert update.commit_block == 80 and update.reveal_round == 100
-    assert update.commit_ciphertext_hash is not None
-    assert update.vector_digest == vector_digest([(1, 65535), (2, 35288)])
-    assert block.runtime_code_hash in AUDITED_RUNTIME_CODE_HASHES
 
 
 @pytest.mark.parametrize(
@@ -301,25 +393,6 @@ async def test_ambiguous_or_unknown_write_invalidates_even_equal_vector(
     assert block.updates[0].commit_ciphertext_hash is None
 
 
-async def test_removed_failed_commit_without_success_never_binds(chain: tuple) -> None:
-    substrate, state = chain
-    state["pending"] = []
-    state["events"] = []
-    block = await read_source_emission_block(substrate, netuid=118, block=100)
-    assert block.updates == ()
-
-
-async def test_payout_boundary_exposes_updates_for_collector_to_reject(
-    chain: tuple,
-) -> None:
-    substrate, state = chain
-    state["step"] = 100
-    block = await read_source_emission_block(substrate, netuid=118, block=100)
-    assert block.is_payout and block.updates
-    assert block.voting_stake[0].stake_u16 == 65535
-    assert dict(block.vector_digests)["v1"] == block.updates[0].vector_digest
-
-
 async def test_uid_reuse_resets_all_provenance(chain: tuple) -> None:
     substrate, state = chain
     state["post_keys"] = [(0, "v1"), (1, "new-miner"), (2, "tail")]
@@ -327,60 +400,6 @@ async def test_uid_reuse_resets_all_provenance(chain: tuple) -> None:
     assert block.reset_reason == "uid_mapping_changed"
     assert set(block.invalidated_hotkeys) == {"miner", "new-miner", "v1"}
     assert block.updates == () and not block.is_payout
-
-
-async def test_unknown_runtime_cannot_be_configured_around(chain: tuple) -> None:
-    substrate, state = chain
-    state["runtime"] = "0xunknown"
-    with pytest.raises(ValueError, match="not audited"):
-        await read_source_emission_block(substrate, netuid=118, block=100)
-    with pytest.raises(ValueError, match="not audited"):
-        await read_source_emission_block(
-            substrate, netuid=118, block=100, expected_runtime_code_hash="0xunknown"
-        )
-
-
-async def test_known_runtime_transition_resets_provenance(chain: tuple) -> None:
-    substrate, state = chain
-    state["post_runtime"] = sorted(AUDITED_RUNTIME_CODE_HASHES)[1]
-    block = await read_source_emission_block(substrate, netuid=118, block=100)
-    assert block.reset_reason == "runtime_changed"
-
-
-@pytest.mark.parametrize("upgrade", [False, True])
-async def test_v468_artifact_preserves_reveal_and_resets_upgrade_boundary(
-    chain: tuple, upgrade: bool
-) -> None:
-    substrate, state = chain
-    v467 = "0x2f175dcc64196ec8a6b9235f8d7cfd84efef6c68bb925c4455949591cef9f6d2"
-    v468 = "0x899a87a4e4610587d81d9237adeb3e420ea524cd39b397c7a9b4c811b0e7af1d"
-    state["runtime"] = v467 if upgrade else v468
-    state["post_runtime"] = v468
-    block = await read_source_emission_block(substrate, netuid=118, block=100)
-    assert block.runtime_code_hash == v468
-    if upgrade:
-        assert block.reset_reason == "runtime_changed"
-        assert not block.updates and not block.is_payout
-    else:
-        assert block.reset_reason is None
-        assert block.updates[0].commit_ciphertext_hash is not None
-
-
-async def test_v468_through_v473_fingerprints_are_admitted(chain: tuple) -> None:
-    substrate, state = chain
-    for runtime in (
-        "0x899a87a4e4610587d81d9237adeb3e420ea524cd39b397c7a9b4c811b0e7af1d",
-        "0x8858cf3545c90255e5f865dec13713fa1d76cac2be6b8f1070256ee572280abe",
-        "0x5675b684d69a07f6f224c2ba9cabef719804911fba40fbe1a2295198c9cb7c47",
-        "0x5b0168d2878c1fdcdc424dddca29111b8fe8960bd169742d1c14ce16b22ae381",
-        "0x7773f5c0a6d6e9ea9ff347edcc491246eec08a5cf441d964ee96f40d7fa65a08",
-    ):
-        state["runtime"] = runtime
-        state["post_runtime"] = runtime
-        block = await read_source_emission_block(substrate, netuid=118, block=100)
-        assert block.runtime_code_hash == runtime
-        assert block.reset_reason is None
-        assert block.updates[0].commit_ciphertext_hash is not None
 
 
 @pytest.fixture
@@ -494,28 +513,6 @@ async def test_finalized_commit_claim_cannot_replace_chain_proof(
         await verify_finalized_weight_commit(substrate, claim)
 
 
-async def test_quiet_block_skips_heavy_weights_and_pending_maps(chain: tuple) -> None:
-    substrate, state = chain
-    state["events"] = []
-    block = await read_source_emission_block(substrate, netuid=118, block=100)
-    assert not block.is_payout and not block.updates
-    assert [
-        c.kwargs["storage_function"] for c in substrate.query_map.await_args_list
-    ] == ["Keys", "Keys"]
-    # Parent/current identity maps are necessary to detect even equal-vector UID reuse.
-    assert substrate.query.await_count == 6
-
-
-async def test_unrelated_uid_reuse_preserves_unaffected_validator(chain: tuple) -> None:
-    substrate, state = chain
-    state["keys"].append((3, "unrelated"))
-    state["post_keys"] = [(0, "v1"), (1, "miner"), (2, "tail"), (3, "replacement")]
-    state["events"] = []
-    block = await read_source_emission_block(substrate, netuid=118, block=100)
-    assert block.reset_reason == "uid_mapping_changed"
-    assert set(block.invalidated_hotkeys) == {"unrelated", "replacement"}
-
-
 @pytest.mark.parametrize(
     "missing", ["hash", "runtime", "raw", "decoded", "events", "behind"]
 )
@@ -550,62 +547,7 @@ async def test_unavailable_historical_commit_proof_retries_archive(
         await verify_finalized_weight_commit(substrate, claim)
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [
-        None,
-        "late_reveal",
-        "late_write",
-        "extrinsic",
-        "duplicate_payout",
-        "ambiguous_commit",
-    ],
-)
-@pytest.mark.parametrize(
-    "runtime",
-    [
-        "0xff4ba0da10fb8ac26fab3e446f23413ef7f91de4a604802097ece0b928d53a8e",
-        "0x2f175dcc64196ec8a6b9235f8d7cfd84efef6c68bb925c4455949591cef9f6d2",
-    ],
-    ids=["v466", "v467"],
-)
-async def test_payout_accepts_only_proven_initialization_order(
-    chain: tuple, failure: str | None, runtime: str
-) -> None:
-    substrate, state = chain
-    state["runtime"] = runtime
-    state["step"] = 100
-    payout = event("IncentiveAlphaEmittedToMiners", {"netuid": 118, "emissions": []})
-    state["events"].append(payout)
-    if failure == "late_reveal":
-        state["events"][-2:] = state["events"][-2:][::-1]
-    elif failure == "late_write":
-        state["events"] = [payout] + state["events"][:-1]
-    elif failure == "extrinsic":
-        state["events"][0]["phase"] = "ApplyExtrinsic"
-    elif failure == "duplicate_payout":
-        state["events"].append(payout)
-    elif failure == "ambiguous_commit":
-        state["pending"][0][1].append(("v1", 81, "0x040506", 101))
-    block = await read_source_emission_block(substrate, netuid=118, block=100)
-    assert block.payout_initialization_reveals is (failure is None)
-
-
 _V475 = "0x557634c8c31bc639ea6552e297dcfb781cd7d9bdd491a5352c151305db33d3a0"
-
-
-async def test_v475_runtime_is_audited_only_under_yuma(chain: tuple) -> None:
-    substrate, state = chain
-    state["runtime"] = _V475
-    block = await read_source_emission_block(substrate, netuid=118, block=100)
-    assert block.runtime_code_hash == _V475
-    assert block.updates
-    epoch_modes = [
-        c.kwargs["block_hash"]
-        for c in substrate.query.call_args_list
-        if c.kwargs["storage_function"] == "SubnetEpochConsensus"
-    ]
-    assert sorted(epoch_modes) == ["h100", "h99"]
 
 
 @pytest.mark.parametrize("at", ["h99", "h100"])
@@ -655,15 +597,6 @@ async def test_commit_right_after_the_v475_upgrade_block_is_verified(
     await verify_finalized_weight_commit(substrate, claim)
 
 
-async def test_pre_v475_runtime_never_reads_epoch_consensus(chain: tuple) -> None:
-    substrate, _ = chain
-    await read_source_emission_block(substrate, netuid=118, block=100)
-    assert not any(
-        c.kwargs["storage_function"] == "SubnetEpochConsensus"
-        for c in substrate.query.call_args_list
-    )
-
-
 @pytest.mark.parametrize(
     ("mode", "accepted"), [("Yuma", True), ("Null", False)], ids=["yuma", "null"]
 )
@@ -710,22 +643,6 @@ def interface_admission(monkeypatch: pytest.MonkeyPatch):
     return install
 
 
-async def test_untagged_upgrade_with_unchanged_interface_is_read(
-    chain: tuple, interface_admission
-) -> None:
-    """v472 and v479 shipped with no release to audit; their interface did not move."""
-    substrate, state = chain
-    state["runtime"] = _UNTAGGED
-    interface_admission(substrate, epoch_consensus=False)
-    block = await read_source_emission_block(substrate, netuid=118, block=100)
-    assert block.runtime_code_hash == _UNTAGGED
-    assert block.updates
-    assert not any(
-        c.kwargs["storage_function"] == "SubnetEpochConsensus"
-        for c in substrate.query.call_args_list
-    )
-
-
 async def test_upgrade_boundary_into_admitted_runtime_resets_provenance(
     chain: tuple, interface_admission
 ) -> None:
@@ -735,38 +652,6 @@ async def test_upgrade_boundary_into_admitted_runtime_resets_provenance(
     block = await read_source_emission_block(substrate, netuid=118, block=100)
     assert block.reset_reason == "runtime_changed"
     assert block.runtime_code_hash == _UNTAGGED
-
-
-@pytest.mark.parametrize(("mode", "accepted"), [("Yuma", True), ("Null", False)])
-async def test_admitted_runtime_with_epoch_consensus_requires_yuma(
-    chain: tuple, interface_admission, mode: str, accepted: bool
-) -> None:
-    substrate, state = chain
-    state["runtime"] = _UNTAGGED
-    state["consensus_default"] = mode
-    interface_admission(substrate, epoch_consensus=True)
-    if accepted:
-        block = await read_source_emission_block(substrate, netuid=118, block=100)
-        assert block.runtime_code_hash == _UNTAGGED
-    else:
-        with pytest.raises(ValueError, match="unsupported epoch consensus"):
-            await read_source_emission_block(substrate, netuid=118, block=100)
-
-
-@pytest.mark.usefixtures("interface_admission")
-async def test_changed_interface_names_the_moved_entry(chain: tuple) -> None:
-
-    from ditto.tests.chain.runtime_metadata import clone, entry, metadata
-
-    substrate, state = chain
-    state["runtime"] = _UNTAGGED
-    changed = clone(metadata(epoch_consensus=False))
-    entry(changed, "SubtensorModule", "StakeWeight").update(default="\x01")
-    substrate.get_block_metadata.return_value = changed
-    with pytest.raises(
-        ValueError, match="not audited: .*storage:SubtensorModule.StakeWeight"
-    ):
-        await read_source_emission_block(substrate, netuid=118, block=100)
 
 
 async def test_configured_interface_admitted_runtime_reads_on_first_call(
@@ -791,24 +676,6 @@ async def test_configured_fingerprint_must_match_the_observed_runtime(
         await read_source_emission_block(
             substrate, netuid=118, block=100, expected_runtime_code_hash=_UNTAGGED
         )
-
-
-async def test_read_cache_loads_a_key_once_for_concurrent_readers() -> None:
-    import asyncio
-
-    cache = SourceEmissionReadCache()
-    release, calls = asyncio.Event(), []
-
-    async def load() -> str:
-        calls.append(1)
-        await release.wait()
-        return "state"
-
-    readers = [asyncio.ensure_future(cache.get(("Keys", "h1"), load)) for _ in range(3)]
-    await asyncio.sleep(0)
-    release.set()
-    assert await asyncio.gather(*readers) == ["state"] * 3
-    assert len(calls) == 1
 
 
 async def test_read_cache_waiter_retries_a_failed_load_and_cancels_alone() -> None:

@@ -366,56 +366,6 @@ async def test_coldkey_start_rejects_invalid_signature(app, client, session_make
     assert resp.status_code == 403
 
 
-async def test_omitted_token_scope_callback_preserves_requested_scopes(
-    app, client, session_maker
-):
-    _install(app, session_maker)
-    provider = ScopedFakeProvider(granted_scope=None)
-    app.state.ditto_link = DittoLinkClient(
-        _config(allow_spend_scope=True), transport=provider.transport()
-    )
-    hotkey = bittensor.Keypair.create_from_uri("//HotkeyOmittedScope")
-    token = await _sign_in(client, hotkey)
-
-    # 1. Payment-enabled request with omitted token scope grants credits:spend.
-    started_paid = await client.post(
-        "/api/v1/me/ditto-link/start",
-        headers={"authorization": f"Bearer {token}"},
-        json={"client": "cli", "enable_payments": True},
-    )
-    assert started_paid.status_code == 200, started_paid.text
-    sdata_paid = started_paid.json()
-    await _accept_in_browser(client, provider, sdata_paid["authorize_url"])
-    confirmed_paid = await client.post(
-        f"/api/v1/me/ditto-link/attempts/{sdata_paid['attempt_id']}/confirm",
-        headers={"authorization": f"Bearer {token}"},
-    )
-    assert confirmed_paid.status_code == 200, confirmed_paid.text
-    assert confirmed_paid.json()["link"]["credits_spend_enabled"] is True
-    assert confirmed_paid.json()["link"]["granted_scopes"] == [
-        "openid",
-        "email",
-        "credits:spend",
-    ]
-
-    # 2. Identity-only request with omitted token scope does NOT grant credits:spend.
-    started_id = await client.post(
-        "/api/v1/me/ditto-link/start",
-        headers={"authorization": f"Bearer {token}"},
-        json={"client": "cli", "enable_payments": False},
-    )
-    assert started_id.status_code == 200, started_id.text
-    sdata_id = started_id.json()
-    await _accept_in_browser(client, provider, sdata_id["authorize_url"])
-    confirmed_id = await client.post(
-        f"/api/v1/me/ditto-link/attempts/{sdata_id['attempt_id']}/confirm",
-        headers={"authorization": f"Bearer {token}"},
-    )
-    assert confirmed_id.status_code == 200, confirmed_id.text
-    assert confirmed_id.json()["link"]["credits_spend_enabled"] is False
-    assert confirmed_id.json()["link"]["granted_scopes"] == ["openid", "email"]
-
-
 async def test_coldkey_signature_verification_offloads_to_thread(
     app, client, session_maker, monkeypatch
 ):

@@ -1,8 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { PlatformAdminError, platformAdminRequest } from './ditto.server'
+import {
+  PlatformAdminError,
+  hasPlatformAdminAuth,
+  mintSignedAdminToken,
+  platformAdminBinaryRequest,
+  platformAdminRequest,
+} from './ditto.server'
 
 const originalToken = process.env.DITTO_ADMIN_API_TOKEN
 const originalLegacyToken = process.env.DITTO_PLATFORM_ADMIN_TOKEN
+const originalSigningKey = process.env.DITTO_ADMIN_SIGNING_KEY
+const originalSigningKeyId = process.env.DITTO_ADMIN_SIGNING_KEY_ID
 const originalBaseUrl = process.env.DITTO_PLATFORM_API_BASE_URL
 
 afterEach(() => {
@@ -12,6 +20,10 @@ afterEach(() => {
   else process.env.DITTO_ADMIN_API_TOKEN = originalToken
   if (originalLegacyToken === undefined) delete process.env.DITTO_PLATFORM_ADMIN_TOKEN
   else process.env.DITTO_PLATFORM_ADMIN_TOKEN = originalLegacyToken
+  if (originalSigningKey === undefined) delete process.env.DITTO_ADMIN_SIGNING_KEY
+  else process.env.DITTO_ADMIN_SIGNING_KEY = originalSigningKey
+  if (originalSigningKeyId === undefined) delete process.env.DITTO_ADMIN_SIGNING_KEY_ID
+  else process.env.DITTO_ADMIN_SIGNING_KEY_ID = originalSigningKeyId
   if (originalBaseUrl === undefined) delete process.env.DITTO_PLATFORM_API_BASE_URL
   else process.env.DITTO_PLATFORM_API_BASE_URL = originalBaseUrl
 })
@@ -327,6 +339,7 @@ describe('platformAdminRequest', () => {
   })
 
   it('supports the legacy Worker binding during the token-name rollout', async () => {
+    delete process.env.DITTO_ADMIN_SIGNING_KEY
     delete process.env.DITTO_ADMIN_API_TOKEN
     process.env.DITTO_PLATFORM_ADMIN_TOKEN = 'legacy-admin-token'
     const fetchMock = vi.fn().mockResolvedValue(Response.json({ ok: true }))
@@ -337,5 +350,163 @@ describe('platformAdminRequest', () => {
     expect(fetchMock.mock.calls[0]?.[1]?.headers).toMatchObject({
       Authorization: 'Bearer legacy-admin-token',
     })
+  })
+})
+
+function decodeBase64Url(segment: string): Uint8Array<ArrayBuffer> {
+  const padded = segment + '='.repeat((4 - (segment.length % 4)) % 4)
+  const binary = atob(padded.replace(/-/g, '+').replace(/_/g, '/'))
+  const bytes = new Uint8Array(new ArrayBuffer(binary.length))
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i)
+  }
+  return bytes
+}
+
+async function verifySignedTokenHmac(token: string, secret: string) {
+  const parts = token.split('.')
+  expect(parts).toHaveLength(3)
+  const [prefix, payloadB64, sigB64] = parts as [string, string, string]
+  expect(prefix).toBe('ditto-admin-v1')
+  expect(payloadB64).not.toContain('=')
+  expect(sigB64).not.toContain('=')
+
+  const encoder = new TextEncoder()
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['verify'],
+  )
+  const sigBytes = decodeBase64Url(sigB64)
+  const verified = await crypto.subtle.verify(
+    'HMAC',
+    key,
+    sigBytes,
+    encoder.encode(`${prefix}.${payloadB64}`),
+  )
+  expect(verified).toBe(true)
+  return JSON.parse(new TextDecoder().decode(decodeBase64Url(payloadB64))) as {
+    v: number
+    kid: string
+    sub: string
+    iat: number
+    exp: number
+    jti: string
+  }
+}
+
+describe('signed actor-bound admin tokens', () => {
+  const signingSecret = 'backroom-admin-signing-key-at-least-32-chars'
+
+  it('mints a verifiable ditto-admin-v1 HMAC-SHA256 token with 60s default TTL', async () => {
+    const token = await mintSignedAdminToken({
+      secret: signingSecret,
+      keyId: 'k-2026',
+      actor: 'alice@heyditto.ai',
+      ttlSeconds: 60,
+    })
+
+    const payload = await verifySignedTokenHmac(token, signingSecret)
+    expect(payload.v).toBe(1)
+    expect(payload.kid).toBe('k-2026')
+    expect(payload.sub).toBe('alice@heyditto.ai')
+    expect(payload.exp - payload.iat).toBe(60)
+    expect(payload.jti).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+    )
+  })
+
+  it('rejects short signing keys and invalid actors', async () => {
+    await expect(
+      mintSignedAdminToken({ secret: 'too-short', actor: 'alice@heyditto.ai' }),
+    ).rejects.toThrow(/at least 32 characters/)
+
+    await expect(
+      mintSignedAdminToken({
+        secret: signingSecret,
+        actor: 'alice@heyditto.ai\r\nX-Injected: yes',
+      }),
+    ).rejects.toThrow(/printable ASCII/)
+  })
+
+  it('uses signed actor-bound tokens in platformAdminRequest and defaults actor to backroom-service', async () => {
+    delete process.env.DITTO_ADMIN_API_TOKEN
+    delete process.env.DITTO_PLATFORM_ADMIN_TOKEN
+    process.env.DITTO_ADMIN_SIGNING_KEY = signingSecret
+    process.env.DITTO_ADMIN_SIGNING_KEY_ID = 'rot-1'
+
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(Response.json({ ok: true })))
+    vi.stubGlobal('fetch', fetchMock)
+
+    expect(hasPlatformAdminAuth()).toBe(true)
+
+    await platformAdminRequest('/api/v1/admin/screening-quarantines', {
+      actor: '  alice@heyditto.ai  ',
+    })
+    const firstHeaders = fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>
+    expect(firstHeaders['X-Admin-Actor']).toBe('alice@heyditto.ai')
+    expect(firstHeaders.Authorization.startsWith('Bearer ditto-admin-v1.')).toBe(true)
+    const firstPayload = await verifySignedTokenHmac(
+      firstHeaders.Authorization.slice('Bearer '.length),
+      signingSecret,
+    )
+    expect(firstPayload.kid).toBe('rot-1')
+    expect(firstPayload.sub).toBe('alice@heyditto.ai')
+    expect(firstPayload.exp - firstPayload.iat).toBe(60)
+
+    await platformAdminRequest('/api/v1/admin/leaderboard')
+    const secondHeaders = fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>
+    expect(secondHeaders['X-Admin-Actor']).toBe('backroom-service')
+    const secondPayload = await verifySignedTokenHmac(
+      secondHeaders.Authorization.slice('Bearer '.length),
+      signingSecret,
+    )
+    expect(secondPayload.sub).toBe('backroom-service')
+  })
+
+  it('uses signed actor-bound tokens in platformAdminBinaryRequest', async () => {
+    delete process.env.DITTO_ADMIN_API_TOKEN
+    delete process.env.DITTO_PLATFORM_ADMIN_TOKEN
+    process.env.DITTO_ADMIN_SIGNING_KEY = signingSecret
+    delete process.env.DITTO_ADMIN_SIGNING_KEY_ID
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { 'x-profile-sha256': 'abc123' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await platformAdminBinaryRequest('/api/v1/admin/runtime-profile/1', {
+      actor: 'operator@heyditto.ai',
+    })
+    expect(result.sha256).toBe('abc123')
+    const headers = fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>
+    expect(headers['X-Admin-Actor']).toBe('operator@heyditto.ai')
+    const payload = await verifySignedTokenHmac(
+      headers.Authorization.slice('Bearer '.length),
+      signingSecret,
+    )
+    expect(payload.kid).toBe('primary')
+    expect(payload.sub).toBe('operator@heyditto.ai')
+  })
+
+  it('rejects short DITTO_ADMIN_SIGNING_KEY before sending any request', async () => {
+    delete process.env.DITTO_ADMIN_API_TOKEN
+    delete process.env.DITTO_PLATFORM_ADMIN_TOKEN
+    process.env.DITTO_ADMIN_SIGNING_KEY = 'too-short-signing-key'
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    expect(hasPlatformAdminAuth()).toBe(false)
+    await expect(
+      platformAdminRequest('/api/v1/admin/screening-quarantines', {
+        actor: 'alice@heyditto.ai',
+      }),
+    ).rejects.toThrow(/at least 32 characters/)
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 })

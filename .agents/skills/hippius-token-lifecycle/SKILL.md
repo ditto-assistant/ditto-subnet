@@ -40,6 +40,8 @@ Credential creation, rotation, revocation, IAM changes, and live probes require 
 5. Verify the intended Platform VM service account can read only the required pairs. Curator access must be an expiry-conditioned probe grant and removed or allowed to expire after the probe.
 6. Only after successful probe and runtime verification, revoke the incumbent provider token and disable its superseded Secret Manager versions. Re-read provider and GCP state afterward.
 
+The Platform database backup writer and reader keys are separate from the Coding identities above. They live in `ditto-subnet`, last one year, and alert through `platform-pg-backup-monitor.yml`. Rotate them with the yearly steps in `infra/docs/platform-postgres-backup-restore.md`, and update `infra/scripts/pg-restore/key-expiry.json`.
+
 For ordinary secret-container or deployment ownership, also load `$ditto-subnet-release-ops`. A successful renewal/probe does not merge PRs, apply Terraform, deploy Platform, enable Coding, or make a shadow contract weight-eligible.
 
 ## Report

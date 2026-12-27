@@ -14,7 +14,7 @@ variable "size" {
   # AWS-only sizes (../interface.md) are not mapped here. Fail the plan: the
   # size_supported check in ./locals.tf would only warn.
   validation {
-    condition     = !contains(["gpu-l4"], var.size)
+    condition     = !contains(["gpu-l4", "gpu-l40s"], var.size)
     error_message = "Logical size '${var.size}' is AWS-only (modules/compute/interface.md, AWS-only sizes). Place this host with modules/compute/aws."
   }
 }

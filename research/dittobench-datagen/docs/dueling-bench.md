@@ -63,7 +63,7 @@ columns declaring 15 or 16 only.
 | Solvability | A column is eligible only after a scored round showed it is solvable. Each column is capped at 10% of the composite. Generator cases never feed a zeroing gate. |
 | Comparability | Every agent in a season faces the same generator set (same binaries) on its own seeds. Crown and rank comparisons use only same-season scores. |
 | Generator pay | Still rounds only. Canonical per-column statistics feed Backroom monitoring, not the generator ledger. |
-| Audit | Slices are reproducible after a delay. Each pinned generator's exact source is published once the embargo ends, so anyone can regenerate a slice from the revealed season secret and the public run seed. |
+| Audit | Under a public source policy, slices are reproducible after a delay: each pinned generator's exact source is published once the embargo ends, so anyone can regenerate a slice from the revealed season secret and the public run seed. When source stays private (`disclosure = never`), only Platform can regenerate a miner column (section 2). |
 
 ## 1. Composition
 
@@ -215,27 +215,104 @@ slice_seed(run,c) = H("dittobench-dueling-slice/v1" || season_seed || u64be(run_
 
 ### Delayed reproducibility (decided)
 
+**Changed 2026-12-23: the owner decided miner source stays private for good.**
+The rest of this section describes a public source release policy. Under
+`disclosure = never` seasons and rollouts run as normal, but no miner source is
+published.
+
+#### What the public can check when source stays private
+
+Lost under `disclosure = never`:
+
+- Nobody outside the subnet can regenerate a miner generator's column, so
+  nobody can rebuild a slice with a miner column in it or confirm that its
+  `slice_sha256` came from the pinned generator and seed.
+- Nobody outside can check that a pinned generator was honest: that it follows
+  its `slice_seed`, or that its cases were not aimed at one agent. That rests
+  on Platform, the scorer and validators.
+- Source released before the change is no longer served, so a past slice can be
+  rebuilt only by someone who already has the archives.
+
+Still public once a season reveals:
+
+- The season secret against its earlier commitment, the anchor block hash, the
+  season and slice seeds, the frozen pins (`tree_sha256`), and each slice's
+  `slice_sha256`. These prove the seeds and generator set were fixed in
+  advance, and that a score names one exact slice.
+- Slices, or columns, built from the public default generator.
+- The public datagen half's generator code.
+
+Platform keeps every slice's bytes and digest under `never`, never pruning
+them, so operators can still reproduce or audit any run.
+
+#### Under a public policy
+
 v13 promises that anyone holding the public seed can reproduce the dataset.
 v16 delays that promise but keeps it: every slice becomes reproducible once its
-generator's source is published. Publishing the source is a required part of
-the contract, not an option. For generators that hold a v16 column, it replaces
-the "source is never public" rule in generator-competition.md "Privacy".
+generator's source is published.
+
+The rule (decided 2026-12-11): **if a generator was paid or pinned, its source
+goes public after the embargo. If it was neither, it stays private.** It
+replaces the "source is never public" rule in generator-competition.md
+"Privacy". Generator pay itself does not change.
+
+- **Pinned** means the generator held a column in any v16+ season.
+- **Paid** means a ledger epoch paid it generator weight: the epoch's pin
+  served a generator track share, the generator competition was in `enforce`
+  mode, and the generator ledger's entry for its owner was this submission,
+  qualified and not copy-held. The ledger pays each owner its most recently
+  scored round column within `window_days`, so a generator can be paid without
+  ever holding a dueling column (a superseded version is the usual case).
+  Platform does not freeze the generator ledger with each epoch pin, so
+  `first_paid_at` is replayed from the pins, the generator settings revisions,
+  and the scored rounds (`first_paid_generators` in
+  `apps/platform/ditto/api_server/generator_source_releases.py`).
 
 - **What is published.** The exact archive pinned by `tree_sha256` for every
-  generator that held a column in any v16 season, plus the challenge-scorer
+  paid or pinned generator, plus (for a pinned one) the challenge-scorer
   revision that built it. The public default generator is already public.
-- **When.** `release_at = max(reveal of the last season that pinned it, close of
-  the first season that pinned it + embargo_hours)`. `embargo_hours` comes from
-  the existing source release policy (`apps/platform/ditto/api_models/artifact_release_settings.py`,
-  read with `get_source_release_policy`). The reveal comes from
-  `privacy_window_rounds`. So a generator that holds a column for a long time
-  still becomes auditable once the embargo runs out. That is deliberate: it
-  pushes generator miners to keep submitting new work, which is the point of
-  the duel.
-- **Activation guard.** v16 activation, and every season open, refuse to run
-  while the source release policy has `disclosure = never`. A generator
-  uploaded under v16 rules accepts this disclosure at upload time, through the
-  same CLA and consent receipt as agent source.
+- **When.** Two clocks, and the earlier one wins, behind a notice clock:
+  - `pinned_release_at = max(reveal of the first season that pinned it, close of
+    the first season that pinned it + embargo_hours)`;
+  - `paid_release_at = first_paid_at + embargo_hours`;
+  - `notice_release_at = created_at + embargo_hours`, where `created_at` is
+    when the generator's release row (its public countdown) first existed;
+  - `release_at = max(min of the pinned and paid clocks that exist,
+    notice_release_at)`.
+
+  The notice rule (owner decision, 2026-12-11): **no generator source goes
+  public less than `embargo_hours` after its countdown first became
+  visible.** It applies to every row, paid or pinned. A generator paid long
+  before paid release shipped gets its row on the first tick at T and
+  releases at T + embargo, not at T. A pinned row is created when its first
+  season opens, before that season closes, so the notice clock never binds
+  for it; rows that existed before the rule keep their creation time and
+  their release. The notice clock only delays a release: without a pinned or
+  paid clock there is no release.
+
+  `embargo_hours` comes from the existing source release policy
+  (`apps/platform/ditto/api_models/artifact_release_settings.py`, read with
+  `get_source_release_policy`). The reveal comes from `privacy_window_rounds`.
+  So a generator that holds a column, or keeps being paid, for a long time
+  still becomes auditable once the embargo runs out after its first season or
+  first payment, even while it remains pinned in later seasons (whose own
+  `secret_s` and slice seeds stay private until those seasons reveal). That is
+  deliberate: it pushes generator miners to keep submitting new work, which is
+  the point of the duel. A paid generator that is now rejected or copy-held
+  keeps its recorded payment but gets no paid clock while it stays so, because
+  publishing a suspected copy would leak the source it copied. A released
+  source is never recalled.
+- **Where to see it.** `GET /api/v1/public/dueling/generator-sources` lists every
+  paid or pinned generator with a public clock (`release_reason`,
+  `release_basis` = `pinned`, `paid` or `notice`, `first_paid_at`, both
+  clocks, `notice_release_at` when it binds, `release_at`), soonest first;
+  `.../generator-sources/{submission_id}` is one; `.../archive` serves it once
+  released. A pin in a season that has not revealed is not disclosed (the row
+  reads `paid` until then). Operators use Backroom `list_generator_source_releases`.
+- **No activation guard.** v16 activation and season opens do not depend on the
+  source release policy. They used to refuse `disclosure = never`; on
+  2026-12-23 that would have stopped every v16+ lease, since each one needs a
+  slice from an open season.
 - **How to reproduce.** Published source, the revealed `secret_s` and anchor
   block, and the run's public seed give the slice byte for byte. Checking that
   against the signed `slice_sha256` on the score row re-grades the run. The
@@ -379,7 +456,10 @@ Agents scored against different generator sets are not comparable, so the
   scores from the same season.
 - **Rotation is a mini-rollout.** At season open, Platform queues the champion
   first, then `retest_cohort_size` agents by rank, for continual retests on the
-  new set. It re-anchors the confirmation seed anchor per
+  new set. The cohort is the board at the close, read before the score window
+  advances, so an agent scored after the last opening cohort was picked is
+  still on it and is re-scored instead of expiring unscored. The opening still
+  queues the same number of re-scores. It re-anchors the confirmation seed anchor per
   `(champion, bench_version, season)`
   (`db/queries/confirmation_seed_anchors.py`). Previous-season scores stay
   visible as provisional for one season, then expire from the authoritative
@@ -395,7 +475,8 @@ Agents scored against different generator sets are not comparable, so the
   window advances, Platform reads the paid set and the public top five and
   queues one rotation re-score on the new set for every member with no score
   in the season that just closed and not already in the opening cohort, in
-  board order, behind the cohort. It is recorded on the season as
+  board order, behind the cohort. Since the opening cohort is read at the
+  close too, it rarely has anyone left to add. It is recorded on the season as
   `detail.catchup`. A shadow season of an open rollout's desired version
   reads its board from that version's ranked quorum instead (agents with a
   ranked 3/3 quorum in the season window, best median first, one per owner
@@ -548,7 +629,7 @@ not move.
 | Scorer | `internal/scoregates`: `SupportedBenchVersion` upper bound. `cmd/dittobench-api`: `supportedBenchVersions`, `private_dataset.go` (`dueling-slice-v1`), datagen+slice runner, report `generator_columns` aggregates and `season_id`. `internal/scorer`: v16 composite and stratified SE. `internal/efficiency`: `ProductionReadyForVersion` (datagen half). `internal/longmemeval/profile.go`: floor check. `relay_preflight.go`, `confirmation*.go`, `v9base` (datagen half). `PROTOCOL.md`. |
 | Challenge scorer | `cmd/challenge-scorer/round.go`: `slice` work kind, per-season build cache, season qualification battery, `reproduce-slice` (published source + revealed season secret + run seed). |
 | Shared protocol | `packages/ditto-screening-protocol/bench_v9.py`: add 16 to the `V9EvidenceBenchVersion` Literal (derived sets follow). New `dueling.py`: season manifest and column aggregate models used by both validator and Platform. |
-| Platform | `db/models.py` + one Alembic migration: `dueling_seasons` (commitment, secret, anchor, pinned columns, reveal), `dueling_slice_preparations`, `slice_sha256` on tickets, `season_id` and column aggregates on scores, every `bench_version` CHECK reviewed as a floor. `db/queries/`: `tickets.py` (slice pin on lease, released like the round pin), `score_ranking.py` (season-scoped), `queue_order.py` and `benchmark_rollout.py` (rotation cohort), `confirmation_seed_anchors.py` (season key). `api_server/`: `validator.py` lease payload, `generator_rounds.py` (season open after a scored round), `crn.py` and `koth.py` v16 constants. Backroom tools: `get_dueling_season`, `list_dueling_slices`, `rotate_dueling_season` (confirmation phrase), `rounds_per_season` setting (default 1; a season is at least 2 epochs). Generator source release: `generator_source_releases` keyed to `privacy_window_rounds` and `embargo_hours`, published like agent source releases; season open refuses `disclosure = never`. |
+| Platform | `db/models.py` + one Alembic migration: `dueling_seasons` (commitment, secret, anchor, pinned columns, reveal), `dueling_slice_preparations`, `slice_sha256` on tickets, `season_id` and column aggregates on scores, every `bench_version` CHECK reviewed as a floor. `db/queries/`: `tickets.py` (slice pin on lease, released like the round pin), `score_ranking.py` (season-scoped), `queue_order.py` and `benchmark_rollout.py` (rotation cohort), `confirmation_seed_anchors.py` (season key). `api_server/`: `validator.py` lease payload, `generator_rounds.py` (season open after a scored round), `crn.py` and `koth.py` v16 constants. Backroom tools: `get_dueling_season`, `list_dueling_slices`, `rotate_dueling_season` (confirmation phrase), `rounds_per_season` setting (default 1; a season is at least 2 epochs). Generator source release: `generator_source_releases` keyed to `privacy_window_rounds` and `embargo_hours`, published like agent source releases while the source policy is public. |
 | Validator | `SUPPORTED_BENCH_VERSIONS` (from shared). `dittobench.py`: forward slice bytes and SHA. `weights.py`: same-season comparisons, pair-masked `_paired_dethrone`, aggregate-aware `_entry_seed_composites`. Signed envelope carries `season_id` and aggregates. Regenerate `validator_contract.json` from Platform. |
 | Screener | Screening stays datagen-only. Review version-named policy fingerprints. |
 | Generated + mirrors | Regenerate `apps/backroom/src/generated/platform-api.ts` and `services/model-relay/db/schema.sql`. Hand-fix `apps/backroom/src/lib/admin.schemas.ts` and dashboard `src/types/` (per-column panel). |
@@ -582,9 +663,9 @@ not move.
 6. **Case visibility to agent miners.** **Show per-column aggregates only.**
    Never show generator case content or transcripts, so generator families
    don't leak faster than agents can generalize.
-7. **Audit. Decided:** delayed reproducibility. Publishing each pinned
-   generator's source after the embargo is required (section 2). Until then,
-   validator-side `ValidateGenerated`, seed and digest binding, and Platform
+7. **Audit. Decided 2026-12-23:** miner source stays private, so there is no
+   public reproduction of a miner column (section 2). This replaces delayed
+   reproducibility. Validator-side `ValidateGenerated`, seed and digest binding, and Platform
    retention cover the gap.
 8. **Canonical statistics paying generators.** **No in v16.0.** Rounds stay the
    only, pairwise-neutral, generator scorer. Canonical column means are
@@ -747,8 +828,8 @@ slice byte for byte.
 - Settings: generator competition settings gain `dueling_enabled` (default
   false) and `rounds_per_season` (default 1). Seasons open only while
   `dueling_enabled` and a contract `>= 16` is active or is the desired version
-  of an open rollout (shadow seasons), and refuse to open while the source
-  release policy has `disclosure = never`.
+  of an open rollout (shadow seasons). The source release policy does not gate
+  them.
 - Lease: a `>= 16` ticket (canonical, retest, confirmation and canary) needs a
   ready slice for `(season, run_seed)`. A missing slice reserves a preparation
   row in its own transaction and the lease answers 503 with `Retry-After`

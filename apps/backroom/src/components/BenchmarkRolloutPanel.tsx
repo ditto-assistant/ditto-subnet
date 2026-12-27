@@ -312,6 +312,27 @@ export function BenchmarkRolloutPanel({
             </p>
           ) : null}
 
+          {state.payout_receipt_coverage ? (
+            <p
+              className="mt-3 text-xs text-[var(--muted)]"
+              data-testid="rollout-payout-receipt-coverage"
+            >
+              Payout receipts on v{state.payout_receipt_coverage.bench_version}:{' '}
+              {state.payout_receipt_coverage.score_rows_with_receipt}/
+              {state.payout_receipt_coverage.score_rows} scores · fleet on protocol{' '}
+              {state.payout_receipt_coverage.required_protocol}:{' '}
+              {state.payout_receipt_coverage.fleet_supports_protocol ? 'yes' : 'no'}
+            </p>
+          ) : state.degraded_sections.includes('payout_receipt_coverage') ? (
+            <p
+              className="mt-3 text-xs text-[var(--amber)]"
+              data-testid="rollout-payout-receipt-coverage-degraded"
+            >
+              Payout receipt coverage was bounded out of a slow read. That is an
+              unknown, not a zero; refresh to try again.
+            </p>
+          ) : null}
+
           <div className="mt-5 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
             {state.contracts.map((contract) => (
               <div

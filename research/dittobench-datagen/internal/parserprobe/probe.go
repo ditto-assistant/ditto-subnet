@@ -498,6 +498,16 @@ func knownFamilies(benchVersion int) map[string]bool {
 			out[family] = true
 		}
 	}
+	if benchVersion >= protocol.BenchVersionV20 {
+		for _, family := range []string{
+			"v20-breaker-implicit-retraction",
+			"v20-breaker-implicit-alias",
+			"v20-breaker-implicit-cover",
+			"v20-breaker-semantic-decoy-chain",
+		} {
+			out[family] = true
+		}
+	}
 	if _, ok := programGrammarFor(benchVersion); ok {
 		out[programFamily(benchVersion)] = true
 	}

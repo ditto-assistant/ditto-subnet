@@ -65,7 +65,7 @@ async def test_requires_admin_and_reports_the_correction() -> None:
     config = ChainConfig(
         pylon_url="http://pylon",
         netuid=118,
-        open_access_token="token",
+        open_access_token="test-pylon-token-at-least-32-chars",
         metagraph_lag_check_seconds=300.0,
     )
     chain, reader = _chain(config)
@@ -110,7 +110,11 @@ async def test_requires_admin_and_reports_the_correction() -> None:
 
 
 async def test_a_failed_head_read_still_shows_the_snapshot() -> None:
-    config = ChainConfig(pylon_url="http://pylon", netuid=118, open_access_token="t")
+    config = ChainConfig(
+        pylon_url="http://pylon",
+        netuid=118,
+        open_access_token="test-pylon-token-at-least-32-chars",
+    )
     chain, reader = _chain(config)
     chain.get_finalized_block = AsyncMock(  # type: ignore[method-assign]
         side_effect=ChainConnectionError("headers unavailable")
@@ -133,7 +137,11 @@ async def test_a_failed_head_read_still_shows_the_snapshot() -> None:
 
 
 async def test_unreachable_pylon_is_503() -> None:
-    config = ChainConfig(pylon_url="http://pylon", netuid=118, open_access_token="t")
+    config = ChainConfig(
+        pylon_url="http://pylon",
+        netuid=118,
+        open_access_token="test-pylon-token-at-least-32-chars",
+    )
     chain, _ = _chain(config)
     chain._pylon_neuron_snapshot = AsyncMock(  # type: ignore[method-assign]
         side_effect=ChainConnectionError("pylon down")

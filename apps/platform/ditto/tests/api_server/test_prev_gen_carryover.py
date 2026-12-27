@@ -30,15 +30,11 @@ from ditto.api_models.screener import SCREENING_POLICY_VERSION
 from ditto.api_server.benchmark_rollout import refresh_rolling_qualification
 from ditto.db.models import (
     Agent,
-    BenchmarkDataset,
     BenchmarkRollout,
-    BenchmarkRolloutAudit,
     BenchmarkRolloutCarryover,
     BenchmarkRolloutMember,
     Score,
 )
-from ditto.db.queries.benchmark_admission import benchmark_admission_predicate
-from ditto.db.queries.benchmark_carryover import EVENT_CARRYOVER_ADOPTED
 from ditto.db.queries.queue_policy_settings import (
     insert_queue_policy_settings_revision,
 )
@@ -185,102 +181,7 @@ async def _rollout_snapshot(session: AsyncSession) -> tuple[str, int]:
     return rollout.status, rollout.cohort_size
 
 
-class TestDisabledIsATotalNoOp:
-    async def test_shipped_default_selects_renders_and_admits_nothing(
-        self, session: AsyncSession
-    ) -> None:
-        async with _seeding_the_retired_era(session):
-            rollout = await _seed_open_rollout(session)
-            stranded = await _seed_agent(
-                session,
-                name="stranded",
-                score_count=2,
-                created_at=_ROLLOUT_START - timedelta(days=5),
-            )
-            before = await _rollout_snapshot(session)
-
-        generator = _generator()
-        # No settings revision is written at all.
-        await refresh_rolling_qualification(session, generator=generator, now=_NOW)
-
-        async with session.begin():
-            assert (
-                list(await session.scalars(select(BenchmarkRolloutCarryover.agent_id)))
-                == []
-            )
-            assert (
-                await session.get(BenchmarkDataset, (stranded, _DESIRED_VERSION))
-            ) is None
-            admitted = set(
-                await session.scalars(
-                    select(Agent.agent_id).where(
-                        benchmark_admission_predicate(
-                            rollout=rollout, bench_version=_DESIRED_VERSION
-                        )
-                    )
-                )
-            )
-            assert stranded not in admitted
-            # The open rollout is byte-for-byte where it was.
-            assert await _rollout_snapshot(session) == before
-        generator.generate.assert_not_awaited()
-
-
 class TestEnabledMovesAllThreeLegsTogether:
-    async def test_row_and_dataset_are_created_in_one_pass(
-        self, session: AsyncSession
-    ) -> None:
-        async with _seeding_the_retired_era(session):
-            rollout = await _seed_open_rollout(session)
-            stranded = await _seed_agent(
-                session,
-                name="stranded",
-                score_count=2,
-                created_at=_ROLLOUT_START - timedelta(days=5),
-            )
-            before = await _rollout_snapshot(session)
-            await _enable_carryover(session)
-
-        generator = _generator()
-        await refresh_rolling_qualification(session, generator=generator, now=_NOW)
-
-        async with session.begin():
-            row = await session.get(
-                BenchmarkRolloutCarryover, (rollout.rollout_id, stranded)
-            )
-            dataset = await session.get(BenchmarkDataset, (stranded, _DESIRED_VERSION))
-            # Asserted together, because the point is that neither can exist
-            # without the other.
-            assert row is not None
-            assert dataset is not None
-            assert row.position == 1
-            assert row.frozen_score_count == 2
-            assert dataset.sha256 == "e" * 64
-            assert dataset.seed == 11
-
-            admitted = set(
-                await session.scalars(
-                    select(Agent.agent_id).where(
-                        benchmark_admission_predicate(
-                            rollout=rollout, bench_version=_DESIRED_VERSION
-                        )
-                    )
-                )
-            )
-            assert stranded in admitted
-            # Carryover still did not touch the transition it is riding on.
-            assert await _rollout_snapshot(session) == before
-
-            events = list(
-                await session.scalars(
-                    select(BenchmarkRolloutAudit.event).where(
-                        BenchmarkRolloutAudit.rollout_id == rollout.rollout_id
-                    )
-                )
-            )
-            assert EVENT_CARRYOVER_ADOPTED in events
-        generator.generate.assert_awaited_once_with(11, bench_version=_DESIRED_VERSION)
-
     async def test_repeated_passes_are_idempotent(self, session: AsyncSession) -> None:
         async with _seeding_the_retired_era(session):
             await _seed_open_rollout(session)

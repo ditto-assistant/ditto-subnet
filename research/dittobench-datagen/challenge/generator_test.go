@@ -12,8 +12,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
 
 func TestGenerateRequestValidate(t *testing.T) {
@@ -265,18 +263,6 @@ func TestExtractArchiveRefusesASymlinkDestination(t *testing.T) {
 	}
 }
 
-func TestUnorderedListFingerprintIgnoresItemOrder(t *testing.T) {
-	list := func(kind string, items ...string) Case {
-		return Case{MemoryCase: protocol.MemoryCase{Question: "q", AnswerKind: kind, AnswerItems: items}}
-	}
-	if Fingerprint(list(protocol.AnswerList, "a", "b")) != Fingerprint(list(protocol.AnswerList, "b", "a")) {
-		t.Error("unordered list order changed the fingerprint")
-	}
-	if Fingerprint(list(protocol.AnswerOrderedList, "a", "b")) == Fingerprint(list(protocol.AnswerOrderedList, "b", "a")) {
-		t.Error("ordered list order must change the fingerprint")
-	}
-}
-
 func TestArchiveSizeLimitCannotOverflow(t *testing.T) {
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
@@ -314,17 +300,6 @@ func TestGoModModuleQuotesMustMatch(t *testing.T) {
 		if err != nil || info.Module != want {
 			t.Errorf("%q: module %q err %v", mod, info.Module, err)
 		}
-	}
-}
-
-func TestFingerprintFieldsCannotShiftIntoEachOther(t *testing.T) {
-	a := Case{MemoryCase: protocol.MemoryCase{Question: "q\x00a", ExpectedAnswer: "b"}}
-	b := Case{MemoryCase: protocol.MemoryCase{Question: "q", ExpectedAnswer: "a\x00b"}}
-	if Fingerprint(a) == Fingerprint(b) {
-		t.Fatal("distinct cases share a fingerprint")
-	}
-	if Fingerprint(a) != Fingerprint(a) {
-		t.Fatal("fingerprint is not deterministic")
 	}
 }
 

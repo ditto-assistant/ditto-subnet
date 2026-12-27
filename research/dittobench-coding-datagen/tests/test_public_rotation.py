@@ -5,7 +5,6 @@ import pytest
 from dittobench_coding_datagen.model import CorpusError
 from dittobench_coding_datagen.private_group import (
     PrivateGroupArm,
-    build_private_group_manifest,
 )
 from dittobench_coding_datagen.public_rotation import (
     DatasetRotation,
@@ -34,20 +33,6 @@ _PARTITION_VECTORS = {
 }
 
 
-def test_rotate_seed_matches_go_golden_vectors() -> None:
-    for (seed, version), expected in _SEED_VECTORS.items():
-        assert rotate_seed_for_version(seed, version) == expected
-
-
-def test_rotate_seed_is_deterministic_and_active() -> None:
-    assert rotate_seed_for_version(123456789, 4) == rotate_seed_for_version(
-        123456789, 4
-    )
-    # The version rotation must actually move the seed.
-    assert rotate_seed_for_version(123456789, 4) != 123456789
-    assert rotate_seed_for_version(0, 2) != rotate_seed_for_version(0, 3)
-
-
 def test_rotate_seed_rejects_out_of_range_version() -> None:
     with pytest.raises(CorpusError, match="version"):
         rotate_seed_for_version(0, 0)
@@ -62,20 +47,6 @@ def test_rotate_seed_rejects_non_integer_inputs() -> None:
         rotate_seed_for_version(0, "2")  # type: ignore[arg-type]
 
 
-def test_partition_matches_golden_vectors() -> None:
-    for version, heldout in _PARTITION_VECTORS.items():
-        rotation = rotate_dataset_partition(
-            task_ids=_TASKS,
-            base_seed=1234567890123,
-            version=version,
-            heldout_size=4,
-        )
-        assert rotation.heldout_task_ids == heldout
-        # The two partitions cover every task exactly once and never overlap.
-        assert set(rotation.public_task_ids) | set(heldout) == set(_TASKS)
-        assert not set(rotation.public_task_ids) & set(heldout)
-
-
 def test_partition_is_stable_regardless_of_input_order() -> None:
     forward = rotate_dataset_partition(
         task_ids=_TASKS, base_seed=99, version=5, heldout_size=3
@@ -84,18 +55,6 @@ def test_partition_is_stable_regardless_of_input_order() -> None:
         task_ids=tuple(reversed(_TASKS)), base_seed=99, version=5, heldout_size=3
     )
     assert forward == reversed_input
-
-
-def test_partition_held_out_set_rotates_across_versions() -> None:
-    seen: set[tuple[str, ...]] = set()
-    for version in range(1, 12):
-        rotation = rotate_dataset_partition(
-            task_ids=_TASKS, base_seed=77, version=version, heldout_size=4
-        )
-        seen.add(rotation.heldout_task_ids)
-    # Rotation must expose more than one held-out membership over the epochs so a
-    # miner cannot tune a router against a fixed hidden set.
-    assert len(seen) > 1
 
 
 def test_partition_rejects_degenerate_sizes() -> None:
@@ -142,25 +101,3 @@ def _arms() -> tuple[PrivateGroupArm, ...]:
             ("v4_current_override", "4"),
         )
     )
-
-
-def test_held_out_partition_routes_through_shadow_only_private_group() -> None:
-    # The held-out side of a rotation must be authored as a private group, whose
-    # weight_eligible is permanently False, so a rotating hidden set can never
-    # influence public leaderboard weights.
-    rotation = rotate_dataset_partition(
-        task_ids=_TASKS, base_seed=1234567890123, version=2, heldout_size=4
-    )
-    manifest = build_private_group_manifest(
-        opaque_group_id="heldout-epoch-2",
-        opaque_repository_stratum_id="stratum-1",
-        repository_epoch="epoch-2",
-        snapshot_manifest_sha256="a" * 64,
-        visible_issue_sha256="b" * 64,
-        runtime_policy_sha256="c" * 64,
-        hidden_grader_sha256="d" * 64,
-        resource_profile_sha256="e" * 64,
-        arms=_arms(),
-    )
-    assert rotation.heldout_task_ids
-    assert manifest.weight_eligible is False

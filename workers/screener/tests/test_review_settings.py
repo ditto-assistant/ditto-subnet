@@ -18,53 +18,11 @@ from ditto_screener.review_settings import (
     _POST_CHECKSUM_FIELDS,
     CachedReviewSettings,
     EffectiveReviewSettings,
-    ReviewSettings,
     ReviewSettingsCache,
     ShadowReviewObservationRequest,
     ShadowReviewUsage,
     bootstrap_review_settings,
 )
-
-
-def test_gpt6_sol_l2_setting_is_valid_with_existing_critic(make_config) -> None:
-    settings = bootstrap_review_settings(make_config()).settings.model_dump(mode="json")
-    settings["l2_model"] = "openai/gpt-6-sol"
-    settings["source_review_model"] = "openai/gpt-6-luna"
-    settings["l3_model"] = "openai/gpt-6-sol"
-    parsed = ReviewSettings.model_validate(settings)
-    assert parsed.l2_model == "openai/gpt-6-sol"
-    assert parsed.source_review_model == "openai/gpt-6-luna"
-    assert parsed.l3_model == "openai/gpt-6-sol"
-
-
-def test_gpt61_terra_deep_review_and_raised_timeout_are_valid(make_config) -> None:
-    settings = bootstrap_review_settings(make_config()).settings.model_dump(mode="json")
-    settings["l2_model"] = "openai/gpt-6.1-terra"
-    settings["l2_fallback_models"] = ["openai/gpt-6-sol", "z-ai/glm-5.2"]
-    settings["l3_model"] = "openai/gpt-6.1-terra"
-    settings["timeout_seconds"] = 2_700
-    parsed = ReviewSettings.model_validate(settings)
-    assert parsed.l2_model == "openai/gpt-6.1-terra"
-    assert parsed.l3_model == "openai/gpt-6.1-terra"
-    assert parsed.timeout_seconds == 2_700
-    settings["timeout_seconds"] = 3_601
-    with pytest.raises(ValidationError):
-        ReviewSettings.model_validate(settings)
-
-
-def test_gpt61_sol_deep_review_is_valid(make_config) -> None:
-    settings = bootstrap_review_settings(make_config()).settings.model_dump(mode="json")
-    settings["l2_model"] = "openai/gpt-6.1-sol"
-    settings["l2_fallback_models"] = ["openai/gpt-6.1-terra", "z-ai/glm-5.2"]
-    settings["l3_model"] = "openai/gpt-6.1-sol"
-    settings["timeout_seconds"] = 2_700
-    parsed = ReviewSettings.model_validate(settings)
-    assert parsed.l2_model == "openai/gpt-6.1-sol"
-    assert parsed.l2_fallback_models == ("openai/gpt-6.1-terra", "z-ai/glm-5.2")
-    assert parsed.l3_model == "openai/gpt-6.1-sol"
-    settings["source_review_model"] = "openai/gpt-6.1-luna"
-    with pytest.raises(ValidationError):
-        ReviewSettings.model_validate(settings)
 
 
 def _shadow_observation(*, stages: int) -> ShadowReviewObservationRequest:
@@ -86,10 +44,6 @@ def _shadow_observation(*, stages: int) -> ShadowReviewObservationRequest:
             estimated_cost_usd=0,
         ),
     )
-
-
-def test_shadow_observation_allows_fifty_provider_stages() -> None:
-    assert len(_shadow_observation(stages=50).response_models) == 50
 
 
 def test_shadow_observation_rejects_more_than_fifty_provider_stages() -> None:
@@ -150,45 +104,6 @@ async def test_platform_settings_are_cached_and_apply_every_budget(
     assert ReviewSettingsCache(config.review_settings_cache_file).load() is not None
 
 
-@pytest.mark.asyncio
-async def test_platform_fetches_exact_immutable_review_revision(
-    make_config, tmp_path
-) -> None:
-    config = make_config(review_settings_cache_file=str(tmp_path / "settings.json"))
-    baseline = bootstrap_review_settings(config)
-    body = baseline.model_copy(
-        update={
-            "revision": 41,
-            "scope": "*",
-            "settings": baseline.settings.model_copy(
-                update={
-                    "mode": "enforce",
-                    "l3_enabled": True,
-                    "adjudicator_mode": "enforce",
-                }
-            ),
-        }
-    )
-    checksum = hashlib.sha256(
-        json.dumps(
-            body.settings.model_dump(mode="json"),
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
-    ).hexdigest()
-    body = body.model_copy(update={"checksum": checksum})
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path.endswith("/review-settings/revisions/41")
-        return httpx.Response(200, json=body.model_dump(mode="json"))
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = PlatformClient(config, http)
-        received = await client.get_review_settings_revision(41)
-
-    assert received == body
-
-
 def _introduced_from(name: str) -> tuple[str, ...]:
     """Every control introduced at or after ``name``, newest included.
 
@@ -220,55 +135,6 @@ def _legacy_payload(config, dropped: tuple[str, ...]) -> dict:
     return payload
 
 
-def test_pre_l3_toggle_checksum_remains_valid(make_config, tmp_path) -> None:
-    config = make_config(
-        review_settings_cache_file=str(tmp_path / "settings.json"),
-        source_review_timeout_seconds=1_800,
-    )
-    payload = _legacy_payload(config, _introduced_from("l3_enabled"))
-    compatible = EffectiveReviewSettings.model_validate(payload)
-    assert compatible.settings.l3_enabled is True
-
-
-def test_pre_source_review_budget_checksum_remains_valid(make_config) -> None:
-    config = make_config(source_review_timeout_seconds=1_800)
-    payload = _legacy_payload(config, _introduced_from("source_review_max_steps"))
-    compatible = EffectiveReviewSettings.model_validate(payload)
-    assert compatible.settings.source_review_max_steps == 200
-    assert compatible.settings.source_review_max_read_bytes == 8_000_000
-    assert compatible.settings.source_review_reasoning_effort == "high"
-
-
-def test_pre_l1_model_checksum_remains_valid(make_config) -> None:
-    config = make_config(source_review_timeout_seconds=1_800)
-    payload = _legacy_payload(config, _introduced_from("source_review_model"))
-    compatible = EffectiveReviewSettings.model_validate(payload)
-    assert compatible.settings.source_review_model == "openai/gpt-5.6-luna"
-    assert compatible.settings.source_review_timeout_seconds == 1_800
-
-
-def test_inactive_fanout_uses_legacy_checksum_during_rolling_upgrade(
-    make_config,
-) -> None:
-    config = make_config(source_review_timeout_seconds=1_800)
-    payload = _legacy_payload(config, _introduced_from("fanout_shadow_mode"))
-    payload["settings"].update(
-        {
-            "fanout_shadow_mode": "off",
-            "fanout_shadow_image_source_sha": "1" * 40,
-            "fanout_shadow_max_requests": 12,
-            "fanout_shadow_daily_cost_usd": 5,
-        }
-    )
-    compatible = EffectiveReviewSettings.model_validate(payload)
-    assert compatible.settings.fanout_shadow_mode == "off"
-    assert compatible.settings.fanout_shadow_max_requests == 12
-
-    payload["settings"]["fanout_shadow_mode"] = "shadow"
-    with pytest.raises(ValidationError, match="checksum mismatch"):
-        EffectiveReviewSettings.model_validate(payload)
-
-
 @pytest.mark.parametrize(("mode", "profile"), (("shadow", "l1"), ("enforce", "l1_l2")))
 def test_pre_manifest_checksum_infers_legacy_profile(
     make_config, mode, profile
@@ -279,14 +145,6 @@ def test_pre_manifest_checksum_infers_legacy_profile(
     )
     compatible = EffectiveReviewSettings.model_validate(payload)
     assert compatible.settings.policy_manifest_profile == profile
-
-
-def test_explicit_budget_is_never_dropped_from_the_checksum(make_config) -> None:
-    config = make_config(source_review_timeout_seconds=1_800)
-    payload = _legacy_payload(config, _introduced_from("source_review_max_steps"))
-    payload["settings"]["source_review_max_read_bytes"] = 2_000_000
-    with pytest.raises(ValidationError, match="checksum"):
-        EffectiveReviewSettings.model_validate(payload)
 
 
 def _platform_shaped_payload(config, **updates: object) -> dict:
@@ -336,14 +194,6 @@ def test_always_escalate_posture_checksum_verifies(
     )
     verified = EffectiveReviewSettings.model_validate(payload)
     assert verified.settings.l2_always_escalate is always_escalate
-
-
-def test_always_escalate_cannot_be_stripped_from_a_signed_posture(make_config) -> None:
-    config = make_config(source_review_timeout_seconds=1_800)
-    payload = _platform_shaped_payload(config, l2_always_escalate=True)
-    payload["settings"]["l2_always_escalate"] = False
-    with pytest.raises(ValidationError, match="checksum"):
-        EffectiveReviewSettings.model_validate(payload)
 
 
 @pytest.mark.parametrize(

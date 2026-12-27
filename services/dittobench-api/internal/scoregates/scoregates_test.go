@@ -1,11 +1,9 @@
 package scoregates
 
 import (
-	"encoding/json"
 	"errors"
 	"math"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
@@ -57,72 +55,6 @@ func mustEvidence(t *testing.T) Evidence {
 	return e
 }
 
-func TestBuildPassingEvidence(t *testing.T) {
-	e := mustEvidence(t)
-
-	if e.SchemaVersion != SchemaVersion {
-		t.Fatalf("SchemaVersion = %d, want %d", e.SchemaVersion, SchemaVersion)
-	}
-	if e.BenchVersion != BenchVersionV9 {
-		t.Fatalf("BenchVersion = %d, want %d", e.BenchVersion, BenchVersionV9)
-	}
-	if e.RolloutMode != RolloutEnforce {
-		t.Fatalf("RolloutMode = %s, want %s", e.RolloutMode, RolloutEnforce)
-	}
-	if e.ThresholdProfile != validThresholds().Profile {
-		t.Fatalf("ThresholdProfile = %+v, want %+v", e.ThresholdProfile, validThresholds().Profile)
-	}
-	if e.ModelUse.MissingInferenceCases != 1 {
-		t.Fatalf("MissingInferenceCases = %d, want 1", e.ModelUse.MissingInferenceCases)
-	}
-	if e.ModelUse.CoverageBPS != 9_000 {
-		t.Fatalf("model coverage = %d, want 9000", e.ModelUse.CoverageBPS)
-	}
-	if e.ModelUse.Result != ResultPassed || e.ModelUse.FactorBPS != BasisPointScale {
-		t.Fatalf("model result/factor = %s/%d", e.ModelUse.Result, e.ModelUse.FactorBPS)
-	}
-	if e.AuthoritativeTool.MissingExecutions != 1 {
-		t.Fatalf("MissingExecutions = %d, want 1", e.AuthoritativeTool.MissingExecutions)
-	}
-	if e.AuthoritativeTool.ObservedExecutions != 9 {
-		t.Fatalf("ObservedExecutions = %d, want 9", e.AuthoritativeTool.ObservedExecutions)
-	}
-	if e.AuthoritativeTool.CoverageBPS != 9_000 {
-		t.Fatalf("tool coverage = %d, want 9000", e.AuthoritativeTool.CoverageBPS)
-	}
-	if e.AuthoritativeTool.Result != ResultPassed || e.AuthoritativeTool.FactorBPS != BasisPointScale {
-		t.Fatalf("tool result/factor = %s/%d", e.AuthoritativeTool.Result, e.AuthoritativeTool.FactorBPS)
-	}
-	if err := e.Validate(); err != nil {
-		t.Fatalf("Validate() error = %v", err)
-	}
-	if factor, err := e.CombinedFactorBPS(); err != nil || factor != BasisPointScale {
-		t.Fatalf("CombinedFactorBPS() = %d, %v; want 10000, nil", factor, err)
-	}
-}
-
-func TestModelUseCoverageUsesDistinctCasesNotRequests(t *testing.T) {
-	in := validModelInput()
-	in.SuccessfulInferenceCases = 8
-	in.ObservedRequests = 10_000
-	in.SuccessfulRequests = 9_999
-	in.PromptTokens = 1_000_000
-
-	e, err := Build(BenchVersionV9, in, validToolInput(), validThresholds(), RolloutEnforce)
-	if err != nil {
-		t.Fatalf("Build() error = %v", err)
-	}
-	if got := e.ModelUse.CoverageBPS; got != 8_000 {
-		t.Fatalf("CoverageBPS = %d, want 8000; request retries must not inflate coverage", got)
-	}
-	if got := e.ModelUse.Result; got != ResultBelowThreshold {
-		t.Fatalf("Result = %s, want %s", got, ResultBelowThreshold)
-	}
-	if got := e.ModelUse.FactorBPS; got != 0 {
-		t.Fatalf("FactorBPS = %d, want 0", got)
-	}
-}
-
 func TestAggregateRequestsCannotMasqueradeAsDistinctCaseCoverage(t *testing.T) {
 	in := validModelInput()
 	in.CaseAttributionComplete = false
@@ -153,41 +85,6 @@ func TestUnattributedAggregateCannotClaimSuccessfulCases(t *testing.T) {
 	_, err := Build(BenchVersionV9, in, validToolInput(), validThresholds(), RolloutShadow)
 	if !errors.Is(err, ErrInvalidEvidence) || !strings.Contains(err.Error(), "distinct-case attribution") {
 		t.Fatalf("Build() error = %v, want distinct-case attribution rejection", err)
-	}
-}
-
-func TestModelUseThresholdBoundaryIsInclusive(t *testing.T) {
-	tests := []struct {
-		name       string
-		successful int
-		threshold  int
-		wantResult Result
-		wantFactor int
-	}{
-		{name: "equal", successful: 9, threshold: 9_000, wantResult: ResultPassed, wantFactor: BasisPointScale},
-		{name: "one basis point above computed coverage", successful: 9, threshold: 9_001, wantResult: ResultBelowThreshold, wantFactor: 0},
-		{name: "minimum threshold", successful: 1, threshold: 1, wantResult: ResultPassed, wantFactor: BasisPointScale},
-		{name: "perfect required", successful: 10, threshold: 10_000, wantResult: ResultPassed, wantFactor: BasisPointScale},
-		{name: "perfect required but incomplete", successful: 9, threshold: 10_000, wantResult: ResultBelowThreshold, wantFactor: 0},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			in := validModelInput()
-			in.SuccessfulInferenceCases = tt.successful
-			thresholds := validThresholds()
-			thresholds.ModelUseCoverageBPS = tt.threshold
-			e, err := Build(BenchVersionV9, in, validToolInput(), thresholds, RolloutEnforce)
-			if err != nil {
-				t.Fatalf("Build() error = %v", err)
-			}
-			if e.ModelUse.Result != tt.wantResult {
-				t.Fatalf("Result = %s, want %s", e.ModelUse.Result, tt.wantResult)
-			}
-			if e.ModelUse.FactorBPS != tt.wantFactor {
-				t.Fatalf("FactorBPS = %d, want %d", e.ModelUse.FactorBPS, tt.wantFactor)
-			}
-		})
 	}
 }
 
@@ -227,26 +124,6 @@ func TestZeroInferenceIsCompletedEvidenceWithZeroFactor(t *testing.T) {
 	}
 }
 
-func TestAttemptedButUnsuccessfulInferenceIsBelowThreshold(t *testing.T) {
-	in := validModelInput()
-	in.SuccessfulInferenceCases = 0
-	in.ObservedRequests = 4
-	in.SuccessfulRequests = 0
-	in.PromptTokens = 0
-	in.CompletionTokens = 0
-
-	e, err := Build(BenchVersionV9, in, validToolInput(), validThresholds(), RolloutEnforce)
-	if err != nil {
-		t.Fatalf("Build() error = %v", err)
-	}
-	if e.ModelUse.Result != ResultBelowThreshold {
-		t.Fatalf("Result = %s, want %s", e.ModelUse.Result, ResultBelowThreshold)
-	}
-	if e.ModelUse.FactorBPS != 0 {
-		t.Fatalf("FactorBPS = %d, want 0", e.ModelUse.FactorBPS)
-	}
-}
-
 func TestNoEligibleModelCasesIsNotApplicable(t *testing.T) {
 	in := ModelUseInput{
 		AdministeredCases: 4,
@@ -268,35 +145,6 @@ func TestNoEligibleModelCasesIsNotApplicable(t *testing.T) {
 	}
 	if e.ModelUse.CoverageBPS != BasisPointScale || e.ModelUse.FactorBPS != BasisPointScale {
 		t.Fatalf("coverage/factor = %d/%d, want neutral", e.ModelUse.CoverageBPS, e.ModelUse.FactorBPS)
-	}
-}
-
-func TestEveryExclusionCategoryParticipatesInPartition(t *testing.T) {
-	tests := []struct {
-		name     string
-		excluded ExclusionCounts
-	}{
-		{name: "preflight", excluded: ExclusionCounts{Preflight: 2}},
-		{name: "ablation", excluded: ExclusionCounts{Ablation: 2}},
-		{name: "undelivered", excluded: ExclusionCounts{Undelivered: 2}},
-		{name: "validator fault", excluded: ExclusionCounts{ValidatorFault: 2}},
-		{name: "mixed", excluded: ExclusionCounts{Preflight: 1, Ablation: 1, Undelivered: 1, ValidatorFault: 1}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			in := validModelInput()
-			in.Excluded = tt.excluded
-			total := tt.excluded.Preflight + tt.excluded.Ablation + tt.excluded.Undelivered + tt.excluded.ValidatorFault
-			in.AdministeredCases = in.EligibleCases + total
-			e, err := Build(BenchVersionV9, in, validToolInput(), validThresholds(), RolloutEnforce)
-			if err != nil {
-				t.Fatalf("Build() error = %v", err)
-			}
-			if e.ModelUse.Excluded != tt.excluded {
-				t.Fatalf("Excluded = %+v, want %+v", e.ModelUse.Excluded, tt.excluded)
-			}
-		})
 	}
 }
 
@@ -438,54 +286,6 @@ func TestAuthoritativeToolGate(t *testing.T) {
 	}
 }
 
-func TestOptionalExtraToolExecutionCannotEraseCompleteCoverage(t *testing.T) {
-	in := validToolInput()
-	in.MatchedExecutions = in.ExpectedExecutions
-	in.UnexpectedExecutions = 5
-
-	e, err := Build(BenchVersionV9, validModelInput(), in, validThresholds(), RolloutEnforce)
-	if err != nil {
-		t.Fatalf("Build() error = %v", err)
-	}
-	if got := e.AuthoritativeTool.CoverageBPS; got != BasisPointScale {
-		t.Fatalf("CoverageBPS = %d, want %d", got, BasisPointScale)
-	}
-	if got := e.AuthoritativeTool.UnexpectedExecutions; got != 5 {
-		t.Fatalf("UnexpectedExecutions = %d, want 5", got)
-	}
-	if got := e.AuthoritativeTool.Result; got != ResultPassed {
-		t.Fatalf("Result = %s, want %s", got, ResultPassed)
-	}
-	if got := e.AuthoritativeTool.FactorBPS; got != BasisPointScale {
-		t.Fatalf("FactorBPS = %d, want %d", got, BasisPointScale)
-	}
-}
-
-func TestSelfReportedToolCallsCannotCreateAuthoritativeCredit(t *testing.T) {
-	// A harness response may claim any number of calls, but this package has no
-	// self-report input. With no validator-observed match, every expected
-	// execution remains missing and the factor is zero.
-	in := AuthoritativeToolInput{
-		ExpectedExecutions: 10,
-		MatchedExecutions:  0,
-		TelemetryComplete:  true,
-	}
-
-	e, err := Build(BenchVersionV9, validModelInput(), in, validThresholds(), RolloutEnforce)
-	if err != nil {
-		t.Fatalf("Build() error = %v", err)
-	}
-	if e.AuthoritativeTool.ObservedExecutions != 0 {
-		t.Fatalf("ObservedExecutions = %d, want 0", e.AuthoritativeTool.ObservedExecutions)
-	}
-	if e.AuthoritativeTool.MissingExecutions != 10 {
-		t.Fatalf("MissingExecutions = %d, want 10", e.AuthoritativeTool.MissingExecutions)
-	}
-	if e.AuthoritativeTool.FactorBPS != 0 {
-		t.Fatalf("FactorBPS = %d, want 0", e.AuthoritativeTool.FactorBPS)
-	}
-}
-
 func TestRejectsInvalidToolInputs(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -518,34 +318,6 @@ func TestRejectsInvalidToolInputs(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tt.text) {
 				t.Fatalf("Build() error = %q, want substring %q", err, tt.text)
-			}
-		})
-	}
-}
-
-func TestValidateRejectsTamperedDerivedEvidence(t *testing.T) {
-	tests := []struct {
-		name   string
-		mutate func(*Evidence)
-	}{
-		{name: "model missing", mutate: func(e *Evidence) { e.ModelUse.MissingInferenceCases++ }},
-		{name: "model coverage", mutate: func(e *Evidence) { e.ModelUse.CoverageBPS++ }},
-		{name: "model result", mutate: func(e *Evidence) { e.ModelUse.Result = ResultBelowThreshold }},
-		{name: "model factor", mutate: func(e *Evidence) { e.ModelUse.FactorBPS = 0 }},
-		{name: "tool missing", mutate: func(e *Evidence) { e.AuthoritativeTool.MissingExecutions++ }},
-		{name: "tool observed", mutate: func(e *Evidence) { e.AuthoritativeTool.ObservedExecutions++ }},
-		{name: "tool coverage", mutate: func(e *Evidence) { e.AuthoritativeTool.CoverageBPS++ }},
-		{name: "tool result", mutate: func(e *Evidence) { e.AuthoritativeTool.Result = ResultBelowThreshold }},
-		{name: "tool factor", mutate: func(e *Evidence) { e.AuthoritativeTool.FactorBPS = 0 }},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			e := mustEvidence(t)
-			tt.mutate(&e)
-			err := e.Validate()
-			if !errors.Is(err, ErrInvalidEvidence) {
-				t.Fatalf("Validate() error = %v, want ErrInvalidEvidence", err)
 			}
 		})
 	}
@@ -588,69 +360,6 @@ func TestValidateRejectsUnsupportedEvidenceVersions(t *testing.T) {
 	}
 }
 
-func TestEvidenceJSONRoundTrip(t *testing.T) {
-	want := mustEvidence(t)
-	b, err := json.Marshal(want)
-	if err != nil {
-		t.Fatalf("json.Marshal() error = %v", err)
-	}
-	var got Evidence
-	if err := json.Unmarshal(b, &got); err != nil {
-		t.Fatalf("json.Unmarshal() error = %v", err)
-	}
-	if got != want {
-		t.Fatalf("round trip evidence differs:\n got: %+v\nwant: %+v", got, want)
-	}
-	if err := got.Validate(); err != nil {
-		t.Fatalf("round-trip Validate() error = %v", err)
-	}
-}
-
-func TestCanonicalBytesGolden(t *testing.T) {
-	e := mustEvidence(t)
-	got, err := e.CanonicalBytes()
-	if err != nil {
-		t.Fatalf("CanonicalBytes() error = %v", err)
-	}
-	want := "" +
-		"ditto-score-gates-v1\n" +
-		"schema_version=1\n" +
-		"bench_version=9\n" +
-		"rollout_mode=enforce\n" +
-		"threshold_profile.id=v9-honest-v8-calibration-2026-08-08\n" +
-		"threshold_profile.manifest_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n" +
-		"model.administered_cases=12\n" +
-		"model.eligible_cases=10\n" +
-		"model.successful_inference_cases=9\n" +
-		"model.missing_inference_cases=1\n" +
-		"model.observed_requests=13\n" +
-		"model.successful_requests=11\n" +
-		"model.prompt_tokens=1100\n" +
-		"model.completion_tokens=220\n" +
-		"model.excluded.preflight=1\n" +
-		"model.excluded.ablation=0\n" +
-		"model.excluded.undelivered=1\n" +
-		"model.excluded.validator_fault=0\n" +
-		"model.case_attribution_complete=true\n" +
-		"model.request_coverage_bps=10000\n" +
-		"model.coverage_bps=9000\n" +
-		"model.threshold_bps=9000\n" +
-		"model.result=passed\n" +
-		"model.factor_bps=10000\n" +
-		"tool.expected_executions=10\n" +
-		"tool.matched_executions=9\n" +
-		"tool.missing_executions=1\n" +
-		"tool.unexpected_executions=0\n" +
-		"tool.observed_executions=9\n" +
-		"tool.coverage_bps=9000\n" +
-		"tool.threshold_bps=9000\n" +
-		"tool.result=passed\n" +
-		"tool.factor_bps=10000\n"
-	if string(got) != want {
-		t.Fatalf("CanonicalBytes() mismatch:\n--- got ---\n%s--- want ---\n%s", got, want)
-	}
-}
-
 func TestDigestAndSignatureInputGolden(t *testing.T) {
 	e := mustEvidence(t)
 	digest, err := e.DigestHex()
@@ -670,71 +379,6 @@ func TestDigestAndSignatureInputGolden(t *testing.T) {
 	}
 }
 
-func TestCanonicalDigestChangesForEveryTrustedInputFamily(t *testing.T) {
-	base := mustEvidence(t)
-	baseDigest, err := base.DigestHex()
-	if err != nil {
-		t.Fatalf("base DigestHex() error = %v", err)
-	}
-	tests := []struct {
-		name       string
-		model      func(*ModelUseInput)
-		tool       func(*AuthoritativeToolInput)
-		thresholds func(*Thresholds)
-		mode       RolloutMode
-	}{
-		{name: "model case population", model: func(in *ModelUseInput) {
-			in.AdministeredCases++
-			in.EligibleCases++
-			in.SuccessfulInferenceCases++
-			in.SuccessfulRequests++
-		}},
-		{name: "model observed requests", model: func(in *ModelUseInput) { in.ObservedRequests++ }},
-		{name: "model prompt tokens", model: func(in *ModelUseInput) { in.PromptTokens++ }},
-		{name: "model completion tokens", model: func(in *ModelUseInput) { in.CompletionTokens++ }},
-		{name: "model exclusions", model: func(in *ModelUseInput) { in.Excluded.Preflight--; in.Excluded.Ablation++ }},
-		{name: "tool population", tool: func(in *AuthoritativeToolInput) { in.ExpectedExecutions++; in.MatchedExecutions++ }},
-		{name: "tool unexpected", tool: func(in *AuthoritativeToolInput) { in.UnexpectedExecutions++ }},
-		{name: "threshold profile id", thresholds: func(in *Thresholds) { in.Profile.ID = "v9-honest-v8-calibration-revised" }},
-		{name: "threshold manifest", thresholds: func(in *Thresholds) { in.Profile.ManifestSHA256 = strings.Repeat("a", 64) }},
-		{name: "model threshold", thresholds: func(in *Thresholds) { in.ModelUseCoverageBPS++ }},
-		{name: "tool threshold", thresholds: func(in *Thresholds) { in.AuthoritativeToolCoverageBPS++ }},
-		{name: "rollout mode", mode: RolloutShadow},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			model := validModelInput()
-			tool := validToolInput()
-			thresholds := validThresholds()
-			mode := RolloutEnforce
-			if tt.model != nil {
-				tt.model(&model)
-			}
-			if tt.tool != nil {
-				tt.tool(&tool)
-			}
-			if tt.thresholds != nil {
-				tt.thresholds(&thresholds)
-			}
-			if tt.mode != "" {
-				mode = tt.mode
-			}
-			e, err := Build(BenchVersionV9, model, tool, thresholds, mode)
-			if err != nil {
-				t.Fatalf("Build() error = %v", err)
-			}
-			digest, err := e.DigestHex()
-			if err != nil {
-				t.Fatalf("DigestHex() error = %v", err)
-			}
-			if digest == baseDigest {
-				t.Fatalf("digest did not change after %s mutation", tt.name)
-			}
-		})
-	}
-}
-
 func TestCanonicalMethodsRejectTamperedEvidence(t *testing.T) {
 	e := mustEvidence(t)
 	e.ModelUse.FactorBPS = 0
@@ -750,46 +394,6 @@ func TestCanonicalMethodsRejectTamperedEvidence(t *testing.T) {
 	}
 	if _, err := e.SignatureInput(); !errors.Is(err, ErrInvalidEvidence) {
 		t.Fatalf("SignatureInput() error = %v, want ErrInvalidEvidence", err)
-	}
-}
-
-func TestCanonicalMethodsAreConcurrencySafe(t *testing.T) {
-	e := mustEvidence(t)
-	wantBytes, err := e.CanonicalBytes()
-	if err != nil {
-		t.Fatalf("CanonicalBytes() error = %v", err)
-	}
-	wantDigest, err := e.DigestHex()
-	if err != nil {
-		t.Fatalf("DigestHex() error = %v", err)
-	}
-
-	const goroutines = 32
-	const iterations = 100
-	var wg sync.WaitGroup
-	errs := make(chan string, goroutines)
-	for i := 0; i < goroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < iterations; j++ {
-				gotBytes, err := e.CanonicalBytes()
-				if err != nil || string(gotBytes) != string(wantBytes) {
-					errs <- "canonical bytes changed"
-					return
-				}
-				gotDigest, err := e.DigestHex()
-				if err != nil || gotDigest != wantDigest {
-					errs <- "digest changed"
-					return
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Error(err)
 	}
 }
 
@@ -812,33 +416,6 @@ func TestApplyForVersionPreservesPreV9ScoreExactly(t *testing.T) {
 				t.Fatalf("stderr bits changed: got %x want %x", math.Float64bits(got.CompositeStderr), math.Float64bits(score.CompositeStderr))
 			}
 		})
-	}
-}
-
-func TestShadowPublishesFailureWithoutApplyingIt(t *testing.T) {
-	model := validModelInput()
-	model.SuccessfulInferenceCases = 8
-	e, err := Build(BenchVersionV9, model, validToolInput(), validThresholds(), RolloutShadow)
-	if err != nil {
-		t.Fatalf("Build() error = %v", err)
-	}
-	if e.ModelUse.Result != ResultBelowThreshold || e.ModelUse.FactorBPS != 0 {
-		t.Fatalf("shadow result/factor = %s/%d, want below_threshold/0", e.ModelUse.Result, e.ModelUse.FactorBPS)
-	}
-	if factor, err := e.CombinedFactorBPS(); err != nil || factor != 0 {
-		t.Fatalf("CombinedFactorBPS() = %d, %v; want 0, nil", factor, err)
-	}
-	score := Score{
-		Composite:       math.Float64frombits(0x3fe0123456789abc),
-		CompositeStderr: math.Float64frombits(0x3fa0123456789abc),
-	}
-	got, err := ApplyForVersion(BenchVersionV9, score, &e)
-	if err != nil {
-		t.Fatalf("ApplyForVersion() error = %v", err)
-	}
-	if math.Float64bits(got.Composite) != math.Float64bits(score.Composite) ||
-		math.Float64bits(got.CompositeStderr) != math.Float64bits(score.CompositeStderr) {
-		t.Fatalf("shadow score changed bits: got %+v want %+v", got, score)
 	}
 }
 

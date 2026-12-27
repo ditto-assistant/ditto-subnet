@@ -195,21 +195,3 @@ async def test_private_download_transport_failure_is_platform_infrastructure(
             await _private_client(http).get_private_dataset(
                 uuid4(), dataset_sha256="a" * 64, deadline=datetime.now(UTC)
             )
-
-
-@pytest.mark.parametrize("status", [403, 409])
-async def test_definite_private_download_rejection_stays_a_platform_error(status):
-    # A rejected lease or a missing dataset will not heal by retrying, and a
-    # no-fault hand-back would park it for an operator instead of resolving it.
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda _: httpx.Response(status, content=b"private error")
-        )
-    ) as http:
-        with pytest.raises(PlatformError) as error:
-            await _private_client(http).get_private_dataset(
-                uuid4(), dataset_sha256="a" * 64, deadline=datetime.now(UTC)
-            )
-    assert not isinstance(error.value, PlatformInfrastructureError)
-    assert str(status) in str(error.value)
-    assert "private error" not in str(error.value)

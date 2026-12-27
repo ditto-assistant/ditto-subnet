@@ -404,13 +404,16 @@ def _utc(value: datetime) -> datetime:
 
 
 async def _exact_retry(
-    session: AsyncSession, body: ReadmissionCommitRequest
+    session: AsyncSession,
+    body: ReadmissionCommitRequest,
+    *,
+    block_hash: str | None = None,
 ) -> ReadmissionCommitResponse | None:
     """The committed readmission this request repeats, if any; else refuse a
     proof the readmission lane already holds for something else."""
     prior = await get_readmission_payment_for_proof(
         session,
-        block_hash=body.payment_block_hash,
+        block_hash=block_hash if block_hash is not None else body.payment_block_hash,
         extrinsic_index=body.payment_extrinsic_index,
     )
     if prior is None:
@@ -543,8 +546,10 @@ async def commit(
                 "outside the 24-hour window"
             )
         payer_coldkey = verified.miner_coldkey
+        effective_block_hash = verified.block_hash.lower()
     else:
         payer_coldkey = paid_by_credit.miner_coldkey
+        effective_block_hash = body.payment_block_hash.lower()
 
     # The payment is good. From here every refusal banks it (or leaves the
     # credit that paid unspent) instead of losing it.
@@ -572,7 +577,9 @@ async def commit(
         except PaymentReplayedError:
             # A concurrent identical commit may have won the proof.
             await _release(session)
-            recovered = await _exact_retry(session, body)
+            recovered = await _exact_retry(
+                session, body, block_hash=effective_block_hash
+            )
             if recovered is not None:
                 return recovered
             raise
@@ -662,6 +669,11 @@ async def _admit(
         )
     sha256 = agent.sha256.lower()
     previous_score_count = stranded.previous_score_count
+    effective_block_hash = (
+        verified.block_hash.lower()
+        if verified is not None
+        else body.payment_block_hash.lower()
+    )
     await _release(session)
 
     async def record_payment(
@@ -687,7 +699,7 @@ async def _admit(
         if paid_by_credit:
             locked = await get_evaluation_payment_for_proof(
                 session,
-                block_hash=body.payment_block_hash,
+                block_hash=effective_block_hash,
                 extrinsic_index=body.payment_extrinsic_index,
                 for_update=True,
             )
@@ -738,7 +750,7 @@ async def _admit(
         body.agent_id,
         result.bench_version,
         "credit" if paid_by_credit else "fresh",
-        body.payment_block_hash,
+        effective_block_hash,
     )
     return ReadmissionCommitResponse(
         agent_id=body.agent_id,
@@ -778,6 +790,7 @@ async def _bank_refusal(
             credit_expires_at=paid_by_credit.expires_at,
         )
     assert verified is not None
+    effective_block_hash = verified.block_hash.lower()
     try:
         async with session.begin():
             await insert_readmission_payment(
@@ -791,13 +804,13 @@ async def _bank_refusal(
             )
     except PaymentReplayedError:
         await _release(session)
-        recovered = await _exact_retry(session, body)
+        recovered = await _exact_retry(session, body, block_hash=effective_block_hash)
         if recovered is not None:
             return recovered
         raise
     banked = await get_evaluation_payment_for_proof(
         session,
-        block_hash=body.payment_block_hash,
+        block_hash=effective_block_hash,
         extrinsic_index=body.payment_extrinsic_index,
     )
     logger.info(

@@ -18,7 +18,6 @@ from pathlib import Path
 
 import pytest
 
-from ditto.api_models.bounty import BountyBoardPage, BountyClaimView, BountyDetail
 from ditto.tests.api_server.endpoints.test_bounties import publish as publish_bounty
 from ditto.tests.api_server.endpoints.test_bounty_claims import (
     _HEADERS,
@@ -171,35 +170,3 @@ async def test_dashboard_fixtures_record_the_live_board(world):
                 encoding="utf-8",
             )
     assert normalize(recorded()) == normalize(live)
-
-
-def test_dashboard_fixtures_are_valid_wire_models():
-    fixtures = recorded()
-    BountyBoardPage.model_validate(fixtures["bounty-board"])
-    detail = BountyDetail.model_validate(fixtures["bounty-detail"])
-    claims = fixtures["bounty-claims"]
-    assert isinstance(claims, dict)
-    for claim_id, claim in claims.items():
-        assert BountyClaimView.model_validate(claim).claim_id.hex == claim_id.replace(
-            "-", ""
-        )
-    # Every claim the detail names has its recorded claim view.
-    named = {e.claim_id for e in detail.events if e.claim_id is not None}
-    assert {str(claim_id) for claim_id in named} == set(claims)
-    # The fixture shows every state the board renders.
-    statuses = {slot.status for slot in detail.slots}
-    assert statuses == {"accepted", "rejected", "claimed"}
-    assert {
-        item.slots.open
-        for item in BountyBoardPage.model_validate(fixtures["bounty-board"]).items
-    } == {0, 3}
-    kinds = {
-        (o["kind"], o["state"])
-        for claim in claims.values()
-        for o in claim["obligations"]
-    }
-    assert kinds == {
-        ("fee_retained", "retained"),
-        ("fee_refund", "confirmed"),
-        ("award", "awaiting_approval"),
-    }

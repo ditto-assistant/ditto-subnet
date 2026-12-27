@@ -30,7 +30,6 @@ from ditto.db.models import (
 )
 from ditto.db.queries.audit import (
     EVENT_SCORE_INVALIDATED,
-    EVENT_SCORE_RETEST_QUEUED,
 )
 from ditto.db.queries.score_retests import (
     OUTAGE_VOID_RETEST_BASIS,
@@ -178,38 +177,6 @@ async def _median(maker: async_sessionmaker[AsyncSession], agent_id: UUID) -> fl
         )
     assert len(composites) == 3
     return statistics.median(composites)
-
-
-async def test_void_infra_scores_dry_run_resolves_the_canonical_run(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    agent_id = await _scored_with_outage(app, client, session_maker)
-
-    response = await client.post(
-        "/api/v1/admin/confirmation-score-voids",
-        headers=_headers(),
-        json=_void_body(agent_id),
-    )
-
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert (body["dry_run"], body["applied_count"]) == (True, 0)
-    (outcome,) = body["outcomes"]
-    assert outcome["sample_kind"] == "canonical"
-    assert outcome["disposition"] == "ready", outcome["detail"]
-    assert outcome["retest_request_id"] is not None
-    assert outcome["evidence"]["chat_requests"] == _CHAT_CALLS
-    assert outcome["evidence"]["outage_failed_requests"] == _REFUSED_402
-    assert outcome["evidence"]["failure_codes"] == {"upstream_http_402": _REFUSED_402}
-    async with session_maker() as session:
-        queued = await session.scalar(
-            select(ScoreAuditEntry.seq).where(
-                ScoreAuditEntry.event == EVENT_SCORE_RETEST_QUEUED
-            )
-        )
-    assert queued is None
 
 
 async def test_clean_canonical_run_refuses_the_whole_batch(

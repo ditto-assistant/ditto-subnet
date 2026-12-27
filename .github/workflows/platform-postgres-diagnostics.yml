@@ -2,6 +2,9 @@ name: Diagnose Platform PostgreSQL
 
 on:
   workflow_dispatch:
+  # Daily disk alert: the run fails while the database disk is 80% full or more.
+  schedule:
+    - cron: "23 13 * * *"
 
 permissions:
   contents: read
@@ -31,5 +34,16 @@ jobs:
           workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
           service_account: ${{ secrets.GCP_PLATFORM_DEPLOY_SA }}
       - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      - name: Fail while the database disk is at or above 80%
+        shell: bash
+        run: |
+          .agents/skills/gcloud-ditto-readonly/scripts/inspect_platform_postgres.sh --disk-only | tee disk.txt
+          used="$(sed -n 's/^disk_used_percent=\([0-9][0-9]*\)$/\1/p' disk.txt)"
+          [[ "$used" =~ ^[0-9]+$ ]] || { echo "::error::could not read the database disk"; exit 1; }
+          if ((used >= 80)); then
+            echo "::error::The Platform database disk is ${used}% full. See platform-host-disk.md."
+            exit 1
+          fi
       - name: Inspect fixed PostgreSQL host without changing state
+        if: always() && github.event_name == 'workflow_dispatch'
         run: .agents/skills/gcloud-ditto-readonly/scripts/inspect_platform_postgres.sh

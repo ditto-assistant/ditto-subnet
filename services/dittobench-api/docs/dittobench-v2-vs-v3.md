@@ -100,7 +100,11 @@ prevent an unfair zero, never raise a score.
    `:{transcript_sha256}` when the row declares them. Verify the row's sr25519
    `signature` against the SS58 public key in `validator_hotkey`; reject the row
    unless that verification succeeds. Then fetch the transcript and check that
-   its SHA-256 equals the signed `transcript_sha256`.
+   its SHA-256 equals the signed `transcript_sha256`. A row scored by a
+   protocol-37 validator also carries a payout receipt on its ledger proof:
+   `ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:{lease}:`
+   `{run_id}:{miner_hotkey}:{n}`, signed by the same hotkey, which binds the
+   hotkey the score pays and the case count it scored.
 5. Re-run the public grader over (dataset, transcript) and compare.
 
 The transcript portion of step 4 was impossible under v2, which did not retain

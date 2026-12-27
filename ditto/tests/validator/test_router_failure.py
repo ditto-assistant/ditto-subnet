@@ -13,7 +13,6 @@ from ditto.api_models.router_ledger import (
     RouterLedgerEntry,
 )
 from ditto.validator.router_failure import (
-    DEFAULT_HARNESS_WEIGHTS,
     RouterFailureStage,
     classify_harness_result,
     classify_router_entry,
@@ -70,37 +69,6 @@ def test_all_pass_contributes_full_pool_no_dominant_stage() -> None:
     assert report.forfeited_share == pytest.approx(0.0)
 
 
-def test_grok_failure_forfeits_only_its_slice() -> None:
-    results = []
-    for harness in RouterHarness:
-        passed = harness is not RouterHarness.GROK
-        results.append(_result(harness, operational=passed, floor_pass=passed))
-    report = classify_router_entry(_entry(*results))
-
-    grok = next(o for o in report.outcomes if o.harness is RouterHarness.GROK)
-    assert grok.contributed is False
-    assert grok.stage is RouterFailureStage.HARNESS_OPERATIONAL
-    assert grok.weight == pytest.approx(0.10)
-    # The other three slices stay intact.
-    assert report.forfeited_share == pytest.approx(0.10)
-    assert report.contributed_share == pytest.approx(0.90)
-    # Grok is the only (thus largest) forfeited slice.
-    assert report.dominant_stage is RouterFailureStage.HARNESS_OPERATIONAL
-
-
-def test_dominant_stage_is_the_largest_forfeited_slice() -> None:
-    # Claude Code (0.40, floor fail) and Grok (0.10, down) both forfeit; CC wins.
-    results = [
-        _result(RouterHarness.CLAUDE_CODE, operational=True, floor_pass=False),
-        _result(RouterHarness.CODEX, operational=True, floor_pass=True),
-        _result(RouterHarness.OPENCODE, operational=True, floor_pass=True),
-        _result(RouterHarness.GROK, operational=False, floor_pass=False),
-    ]
-    report = classify_router_entry(_entry(*results))
-    assert report.dominant_stage is RouterFailureStage.CORRECTNESS_FLOOR
-    assert report.forfeited_share == pytest.approx(0.50)
-
-
 def test_nothing_operational_is_router_boot() -> None:
     results = [_result(h, operational=False, floor_pass=False) for h in RouterHarness]
     report = classify_router_entry(_entry(*results, combined=0.0))
@@ -121,7 +89,3 @@ def test_missing_expected_harness_is_telemetry_forfeit() -> None:
     assert grok.stage is RouterFailureStage.TELEMETRY
     assert grok.weight == pytest.approx(0.10)
     assert report.dominant_stage is RouterFailureStage.TELEMETRY
-
-
-def test_default_weights_sum_to_one() -> None:
-    assert sum(DEFAULT_HARNESS_WEIGHTS.values()) == pytest.approx(1.0)

@@ -1,0 +1,73 @@
+name: Cathedral eval worker CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - workers/cathedral-eval/**
+      - packages/ditto-cathedral-attestation/**
+      - .github/workflows/cathedral-eval-ci.yml
+  pull_request:
+    paths:
+      - workers/cathedral-eval/**
+      - packages/ditto-cathedral-attestation/**
+      - .github/workflows/cathedral-eval-ci.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cathedral-eval-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: workers/cathedral-eval
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the pull request source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Sync the locked environment
+        run: uv sync --locked --python 3.12
+
+      - name: Format, lint and type-check
+        run: |
+          uv run --no-sync ruff format --check .
+          uv run --no-sync ruff check .
+          uv run --no-sync mypy ditto_cathedral_eval tests
+
+      - name: Tests
+        run: uv run --no-sync pytest -q
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the pull request source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the worker image (not pushed)
+        working-directory: .
+        run: docker build --file workers/cathedral-eval/Dockerfile --tag ditto-cathedral-eval:ci .
+
+      - name: The image starts and refuses an empty configuration
+        working-directory: .
+        run: |
+          set +e
+          docker run --rm ditto-cathedral-eval:ci
+          status=$?
+          set -e
+          test "$status" -eq 78

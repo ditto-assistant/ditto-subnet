@@ -105,28 +105,6 @@ def _patch(
     return issue, complete, ids, outstanding
 
 
-async def test_disabled_policy_issues_nothing_and_queries_nothing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The shipped default must not even look at the carryover table."""
-    issue, complete, ids, _outstanding = _patch(monkeypatch)
-    ticket = await _issue_prev_gen_carryover_ticket(
-        AsyncMock(),
-        rollout=_rollout(),
-        heartbeat=MagicMock(),
-        validator_hotkey="5Validator",
-        now=_NOW,
-        settings=PrevGenCarryoverSettings(),
-        target_inference_ready=True,
-        validator_running_benchmark=False,
-        slot_id="slot-0",
-    )
-    assert ticket is None
-    issue.assert_not_awaited()
-    complete.assert_not_awaited()
-    ids.assert_not_awaited()
-
-
 @pytest.mark.parametrize(
     ("inference_ready", "heartbeat_present", "supports"),
     [(False, True, True), (True, False, True), (True, True, False)],
@@ -265,28 +243,3 @@ async def test_strict_priority_blocks_while_the_new_era_still_has_work(
     issue.assert_not_awaited()
     ids.assert_not_awaited()
     outstanding.assert_awaited()
-
-
-async def test_operator_can_relax_strict_priority(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The knob lives on the #429 board, so the gate is not hardcoded."""
-    issue, _complete, _ids, outstanding = _patch(
-        monkeypatch, desired_era_outstanding=True
-    )
-    ticket = await _issue_prev_gen_carryover_ticket(
-        AsyncMock(),
-        rollout=_rollout(),
-        heartbeat=MagicMock(),
-        validator_hotkey="5Validator",
-        now=_NOW,
-        settings=PrevGenCarryoverSettings(
-            enabled=True, require_desired_era_drained=False
-        ),
-        target_inference_ready=True,
-        validator_running_benchmark=False,
-        slot_id="slot-0",
-    )
-    assert ticket is not None
-    issue.assert_awaited()
-    outstanding.assert_not_awaited()

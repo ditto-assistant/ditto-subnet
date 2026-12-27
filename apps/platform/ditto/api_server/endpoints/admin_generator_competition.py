@@ -67,6 +67,7 @@ from ditto.api_server.admin_artifact_download import (
 )
 from ditto.api_server.artifact_audit import client_ip, request_detail
 from ditto.api_server.dependencies import get_session
+from ditto.api_server.dueling_seasons import agent_scoring_stop_refusal
 from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.api_server.generator_competition import (
     DEFAULT_SETTINGS,
@@ -300,6 +301,19 @@ async def create_settings_revision(
                 ),
             )
     current = (await load_settings(session)).settings
+    if not payload.override_dueling_stop:
+        stops = await agent_scoring_stop_refusal(
+            session, current=current, proposed=payload.settings
+        )
+        if stops is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"{stops}. To close uploads only, set uploads_paused and keep "
+                    "mode and dueling_enabled as they are. To stop agent scoring "
+                    "on purpose, pass override_dueling_stop"
+                ),
+            )
     if payload.settings.epochs_per_round != current.epochs_per_round:
         await _retire_rounds_for_interval_change(
             session,

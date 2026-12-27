@@ -184,9 +184,10 @@ CREATE FUNCTION public.bounty_transfer_outcome_only() RETURNS trigger
           END IF;
           IF to_jsonb(NEW) - 'state' - 'block_hash' - 'block_number'
                - 'extrinsic_index' - 'settled_at' - 'abandon_scan_through_block'
+               - 'external_receipt' - 'error_detail'
              IS DISTINCT FROM to_jsonb(OLD) - 'state' - 'block_hash'
                - 'block_number' - 'extrinsic_index' - 'settled_at'
-               - 'abandon_scan_through_block'
+               - 'abandon_scan_through_block' - 'external_receipt' - 'error_detail'
           THEN
             RAISE EXCEPTION 'only a bounty transfer outcome can change';
           END IF;
@@ -985,6 +986,18 @@ CREATE FUNCTION public.guard_hosted_grading_insert() RETURNS trigger
 
 
 --
+-- Name: guard_popi_impact_records_append_only(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.guard_popi_impact_records_append_only() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          RAISE EXCEPTION 'popi_impact_records is append-only';
+        END $$;
+
+
+--
 -- Name: guard_validator_ticket_bench_floor(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1032,6 +1045,61 @@ CREATE FUNCTION public.guard_validator_ticket_purpose() RETURNS trigger
                     USING ERRCODE = 'check_violation';
             END IF;
             RETURN NEW;
+        END;
+        $$;
+
+
+--
+-- Name: guard_watcher_events_append_only(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.guard_watcher_events_append_only() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+            IF TG_OP = 'UPDATE' THEN
+                IF OLD.redacted_at IS NULL
+                   AND NEW.redacted_at IS NOT NULL
+                   AND NEW.summary IS NULL
+                   AND NEW.details IS NULL
+                   AND NEW.seq = OLD.seq
+                   AND NEW.event_id = OLD.event_id
+                   AND NEW.run_id = OLD.run_id
+                   AND NEW.kind = OLD.kind
+                   AND NEW.agent_id IS NOT DISTINCT FROM OLD.agent_id
+                   AND NEW.hotkey IS NOT DISTINCT FROM OLD.hotkey
+                   AND NEW.github_repo IS NOT DISTINCT FROM OLD.github_repo
+                   AND NEW.pr_number IS NOT DISTINCT FROM OLD.pr_number
+                   AND NEW.issue_number IS NOT DISTINCT FROM OLD.issue_number
+                   AND NEW.job_id IS NOT DISTINCT FROM OLD.job_id
+                   AND NEW.external_url IS NOT DISTINCT FROM OLD.external_url
+                   AND NEW.dedupe_key IS NOT DISTINCT FROM OLD.dedupe_key
+                   AND NEW.actor = OLD.actor
+                   AND NEW.client_name IS NOT DISTINCT FROM OLD.client_name
+                   AND NEW.payload_sha256 = OLD.payload_sha256
+                   AND NEW.occurred_at IS NOT DISTINCT FROM OLD.occurred_at
+                   AND NEW.recorded_at = OLD.recorded_at
+                THEN
+                    RETURN NEW;
+                END IF;
+                RAISE EXCEPTION
+                    '% is append-only (only one-time redaction setting '
+                    'redacted_at and nulling summary/details is permitted)',
+                    TG_TABLE_NAME
+                    USING ERRCODE = 'check_violation';
+            END IF;
+            IF TG_OP = 'DELETE' THEN
+                IF OLD.recorded_at < now() - INTERVAL '90 days' THEN
+                    RETURN OLD;
+                END IF;
+                RAISE EXCEPTION
+                    '% is append-only (rows under 90 days old cannot be '
+                    'deleted; redact with redacted_at instead)',
+                    TG_TABLE_NAME
+                    USING ERRCODE = 'check_violation';
+            END IF;
+            RAISE EXCEPTION '% is append-only', TG_TABLE_NAME
+                USING ERRCODE = 'check_violation';
         END;
         $$;
 
@@ -1298,6 +1366,18 @@ CREATE FUNCTION public.scores_stderr_projection_refresh() RETURNS trigger
 
 
 --
+-- Name: sn118_infra_cost_revisions_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sn118_infra_cost_revisions_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          RAISE EXCEPTION 'sn118_infra_cost_revisions is append-only';
+        END $$;
+
+
+--
 -- Name: stamp_review_deadline_activation_created_at(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1309,6 +1389,18 @@ CREATE FUNCTION public.stamp_review_deadline_activation_created_at() RETURNS tri
             RETURN NEW;
         END;
         $$;
+
+
+--
+-- Name: submission_fee_buyback_execution_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.submission_fee_buyback_execution_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+            RAISE EXCEPTION 'submission fee buyback executions are append-only';
+        END $$;
 
 
 --
@@ -1480,6 +1572,7 @@ CREATE TABLE public.agents (
     screened_image_verified_at timestamp with time zone,
     shadow boolean DEFAULT false NOT NULL,
     CONSTRAINT agents_version_positive_check CHECK (((version IS NULL) OR (version > 0))),
+    CONSTRAINT ck_agents_agents_builtin_oracle_check CHECK (((miner_hotkey <> 'ditto:builtin:generator-frontier-oracle'::text) OR ((status = 'rejected'::public.agentstatus) AND (name = 'generator-frontier-oracle'::text) AND (screened_image_id IS NULL)))),
     CONSTRAINT ck_agents_agents_screened_image_fields_check CHECK ((((screened_image_sha256 IS NULL) AND (screened_image_size_bytes IS NULL) AND (screened_image_id IS NULL) AND (screened_image_ref IS NULL) AND (screened_image_upload_id IS NULL) AND (screened_image_verified_at IS NULL)) OR ((length(screened_image_sha256) = 64) AND (screened_image_size_bytes > 0) AND (length(screened_image_id) = 71) AND (length(screened_image_ref) > 0) AND (screened_image_upload_id IS NOT NULL) AND (screened_image_verified_at IS NOT NULL))))
 );
 
@@ -2111,7 +2204,9 @@ CREATE TABLE public.bounty_obligation_approvals (
     policy_revision integer NOT NULL,
     actor text NOT NULL,
     approved_at timestamp with time zone NOT NULL,
-    CONSTRAINT ck_bounty_obligation_approvals_approval CHECK (((round > 0) AND (amount_alpha_rao > 0)))
+    asset text DEFAULT 'alpha'::text NOT NULL,
+    amount_credits bigint,
+    CONSTRAINT ck_bounty_obligation_approvals_approval CHECK (((round > 0) AND (asset = ANY (ARRAY['alpha'::text, 'ditto_credits'::text])) AND (((asset = 'alpha'::text) AND (amount_alpha_rao > 0) AND (amount_credits IS NULL)) OR ((asset = 'ditto_credits'::text) AND (amount_alpha_rao = 0) AND (amount_credits IS NOT NULL) AND (amount_credits > 0)))))
 );
 
 
@@ -2135,7 +2230,9 @@ CREATE TABLE public.bounty_obligations (
     attribution text,
     actor text,
     decision_reason text,
-    CONSTRAINT ck_bounty_obligations_obligation CHECK (((kind = ANY (ARRAY['fee_refund'::text, 'fee_retained'::text, 'award'::text])) AND (amount_alpha_rao > 0) AND (reason = ANY (ARRAY['hold_expired'::text, 'slot_lost'::text, 'identity_changed'::text, 'duplicate_payment'::text, 'cancelled'::text, 'system_fault'::text, 'accepted'::text, 'rejected'::text, 'expired'::text, 'withdrawn'::text, 'accepted_work'::text])) AND ((kind = 'award'::text) = (block_hash IS NULL)) AND ((block_hash IS NULL) = (extrinsic_index IS NULL)) AND ((kind = 'award'::text) = (submission_id IS NOT NULL)) AND ((kind = 'award'::text) = (actor IS NOT NULL)) AND ((kind = 'award'::text) = (decision_reason IS NOT NULL)) AND ((kind = 'award'::text) OR (attribution IS NULL))))
+    asset text DEFAULT 'alpha'::text NOT NULL,
+    amount_credits bigint,
+    CONSTRAINT ck_bounty_obligations_obligation CHECK (((kind = ANY (ARRAY['fee_refund'::text, 'fee_retained'::text, 'award'::text])) AND (asset = ANY (ARRAY['alpha'::text, 'ditto_credits'::text])) AND (((asset = 'alpha'::text) AND (amount_alpha_rao > 0) AND (amount_credits IS NULL)) OR ((asset = 'ditto_credits'::text) AND (kind = 'award'::text) AND (amount_alpha_rao = 0) AND (amount_credits IS NOT NULL) AND (amount_credits > 0))) AND (reason = ANY (ARRAY['hold_expired'::text, 'slot_lost'::text, 'identity_changed'::text, 'duplicate_payment'::text, 'cancelled'::text, 'system_fault'::text, 'accepted'::text, 'rejected'::text, 'expired'::text, 'withdrawn'::text, 'accepted_work'::text])) AND ((kind = 'award'::text) = (block_hash IS NULL)) AND ((block_hash IS NULL) = (extrinsic_index IS NULL)) AND ((kind = 'award'::text) = (submission_id IS NOT NULL)) AND ((kind = 'award'::text) = (actor IS NOT NULL)) AND ((kind = 'award'::text) = (decision_reason IS NOT NULL)) AND ((kind = 'award'::text) OR (attribution IS NULL))))
 );
 
 
@@ -2150,7 +2247,10 @@ CREATE TABLE public.bounty_payout_policies (
     actor text NOT NULL,
     reason text NOT NULL,
     created_at timestamp with time zone NOT NULL,
-    CONSTRAINT ck_bounty_payout_policies_policy CHECK (((revision > 0) AND (single_approver_max_alpha_rao >= 0) AND (dual_approver_max_alpha_rao >= single_approver_max_alpha_rao)))
+    single_approver_max_credits bigint,
+    dual_approver_max_credits bigint,
+    CONSTRAINT ck_bounty_payout_policies_policy CHECK (((revision > 0) AND (single_approver_max_alpha_rao >= 0) AND (dual_approver_max_alpha_rao >= single_approver_max_alpha_rao))),
+    CONSTRAINT ck_bounty_payout_policies_policy_credits CHECK ((((single_approver_max_credits IS NULL) = (dual_approver_max_credits IS NULL)) AND ((single_approver_max_credits IS NULL) OR ((single_approver_max_credits >= 0) AND (dual_approver_max_credits >= single_approver_max_credits)))))
 );
 
 
@@ -2226,6 +2326,9 @@ CREATE TABLE public.bounty_revisions (
     actor text NOT NULL,
     reason text NOT NULL,
     published_at timestamp with time zone NOT NULL,
+    payout_asset text DEFAULT 'alpha'::text NOT NULL,
+    reward_pool_credits bigint,
+    CONSTRAINT ck_bounty_revisions_payout_asset CHECK (((payout_asset = ANY (ARRAY['alpha'::text, 'ditto_credits'::text])) AND (((payout_asset = 'alpha'::text) AND (reward_pool_credits IS NULL)) OR ((payout_asset = 'ditto_credits'::text) AND (reward_pool_credits IS NOT NULL) AND (reward_pool_credits > 0) AND (reward_pool_alpha_rao = 0))))),
     CONSTRAINT ck_bounty_revisions_terms CHECK (((revision > 0) AND (spec_digest ~ '^[0-9a-f]{64}$'::text) AND (entry_fee_alpha_rao >= 0) AND (reward_pool_alpha_rao >= 0) AND ((attempts_per_round >= 1) AND (attempts_per_round <= 10)) AND ((delivery_days >= 1) AND (delivery_days <= 60)) AND ((review_days >= 1) AND (review_days <= 60)) AND ((hold_minutes >= 1) AND (hold_minutes <= 1440)) AND (funding_mode = ANY (ARRAY['rehearsal'::text, 'live'::text]))))
 );
 
@@ -2367,9 +2470,15 @@ CREATE TABLE public.bounty_transfers (
     settled_at timestamp with time zone,
     dispatched_block_number bigint,
     abandon_scan_through_block bigint,
+    asset text DEFAULT 'alpha'::text NOT NULL,
+    payee_ditto_user_id text,
+    ditto_link_source text,
+    idempotency_key text,
+    external_receipt text,
+    error_detail text,
     CONSTRAINT ck_bounty_transfers_bounty_transfers_abandon_scan_block_55bc CHECK (((abandon_scan_through_block IS NULL) OR (abandon_scan_through_block > 0))),
     CONSTRAINT ck_bounty_transfers_bounty_transfers_dispatched_block_positive CHECK (((dispatched_block_number IS NULL) OR (dispatched_block_number > 0))),
-    CONSTRAINT ck_bounty_transfers_transfer CHECK (((state = ANY (ARRAY['dispatched'::text, 'confirmed'::text, 'failed'::text, 'expired'::text, 'uncertain'::text])) AND (round > 0) AND ((state = 'confirmed'::text) = (block_hash IS NOT NULL)) AND ((block_hash IS NULL) = (extrinsic_index IS NULL)) AND ((block_hash IS NULL) = (block_number IS NULL)) AND ((state = ANY (ARRAY['dispatched'::text, 'uncertain'::text])) = (settled_at IS NULL))))
+    CONSTRAINT ck_bounty_transfers_transfer CHECK (((state = ANY (ARRAY['dispatched'::text, 'confirmed'::text, 'failed'::text, 'expired'::text, 'uncertain'::text])) AND (round > 0) AND (asset = ANY (ARRAY['alpha'::text, 'ditto_credits'::text])) AND ((state = ANY (ARRAY['dispatched'::text, 'uncertain'::text])) = (settled_at IS NULL)) AND (((asset = 'alpha'::text) AND ((state = 'confirmed'::text) = (block_hash IS NOT NULL)) AND ((block_hash IS NULL) = (extrinsic_index IS NULL)) AND ((block_hash IS NULL) = (block_number IS NULL)) AND (payee_ditto_user_id IS NULL) AND (ditto_link_source IS NULL) AND (idempotency_key IS NULL) AND (external_receipt IS NULL)) OR ((asset = 'ditto_credits'::text) AND (block_hash IS NULL) AND (block_number IS NULL) AND (extrinsic_index IS NULL) AND (payee_ditto_user_id IS NOT NULL) AND ((length(payee_ditto_user_id) >= 1) AND (length(payee_ditto_user_id) <= 128)) AND (ditto_link_source = ANY (ARRAY['coldkey'::text, 'hotkey'::text])) AND (idempotency_key IS NOT NULL) AND ((length(idempotency_key) >= 8) AND (length(idempotency_key) <= 128)) AND ((state = 'confirmed'::text) = (external_receipt IS NOT NULL))))))
 );
 
 
@@ -2428,6 +2537,219 @@ CREATE SEQUENCE public.burn_settings_revisions_revision_seq
 --
 
 ALTER SEQUENCE public.burn_settings_revisions_revision_seq OWNED BY public.burn_settings_revisions.revision;
+
+
+--
+-- Name: cathedral_eval_attestations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cathedral_eval_attestations (
+    id bigint NOT NULL,
+    lease_id text NOT NULL,
+    agent_id uuid NOT NULL,
+    bench_version integer NOT NULL,
+    purpose text NOT NULL,
+    bundle_sha256 text NOT NULL,
+    bundle jsonb NOT NULL,
+    platform_verdict text NOT NULL,
+    rejection_code text,
+    detail text,
+    verifier_package_version text NOT NULL,
+    composite_micros bigint,
+    composite_stderr_micros bigint,
+    cost_nano_usd bigint,
+    wall_ms bigint,
+    hotel text,
+    measurement text,
+    tenancy text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_cathedral_eval_attestations_cathedral_eval_attestati_0a10 CHECK (((length(verifier_package_version) >= 1) AND (length(verifier_package_version) <= 32))),
+    CONSTRAINT ck_cathedral_eval_attestations_cathedral_eval_attestati_13e7 CHECK (((tenancy IS NULL) OR ((length(tenancy) >= 1) AND (length(tenancy) <= 32)))),
+    CONSTRAINT ck_cathedral_eval_attestations_cathedral_eval_attestati_508f CHECK (((detail IS NULL) OR (length(detail) <= 2000))),
+    CONSTRAINT ck_cathedral_eval_attestations_cathedral_eval_attestati_6d1e CHECK (((rejection_code IS NULL) OR (rejection_code ~ '^[a-z][a-z0-9_]{0,63}$'::text))),
+    CONSTRAINT ck_cathedral_eval_attestations_cathedral_eval_attestati_73b8 CHECK (((hotel IS NULL) OR ((length(hotel) >= 1) AND (length(hotel) <= 128)))),
+    CONSTRAINT ck_cathedral_eval_attestations_cathedral_eval_attestati_bc24 CHECK ((purpose = ANY (ARRAY['shadow'::text, 'canary'::text, 'cutover'::text]))),
+    CONSTRAINT ck_cathedral_eval_attestations_cathedral_eval_attestati_c842 CHECK (((platform_verdict = 'rejected'::text) = (rejection_code IS NOT NULL))),
+    CONSTRAINT ck_cathedral_eval_attestations_cathedral_eval_attestati_cbf6 CHECK ((platform_verdict = ANY (ARRAY['verified'::text, 'rejected'::text]))),
+    CONSTRAINT ck_cathedral_eval_attestations_cathedral_eval_attestati_d7b8 CHECK (((measurement IS NULL) OR (measurement ~ '^[0-9a-f]{96}$'::text))),
+    CONSTRAINT ck_cathedral_eval_attestations_cathedral_eval_attestati_e81a CHECK ((pg_column_size(bundle) <= 16777216)),
+    CONSTRAINT ck_cathedral_eval_attestations_cathedral_eval_attestati_f063 CHECK ((bundle_sha256 ~ '^[0-9a-f]{64}$'::text))
+);
+
+
+--
+-- Name: cathedral_eval_attestations_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.cathedral_eval_attestations ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (
+    SEQUENCE NAME public.cathedral_eval_attestations_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: cathedral_eval_leases; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cathedral_eval_leases (
+    lease_id text NOT NULL,
+    nonce_hex text NOT NULL,
+    agent_id uuid NOT NULL,
+    miner_hotkey text NOT NULL,
+    screened_image_sha256 text NOT NULL,
+    bench_version integer NOT NULL,
+    seed bigint NOT NULL,
+    seed_scope text NOT NULL,
+    dataset_sha256 text,
+    dueling_season_id text,
+    dueling_slice_sha256 text,
+    generator_round_id text,
+    replicate integer NOT NULL,
+    issued_at bigint NOT NULL,
+    deadline bigint NOT NULL,
+    runner_policy_digest text NOT NULL,
+    runner_policy jsonb NOT NULL,
+    weight_eligible boolean NOT NULL,
+    status text DEFAULT 'issued'::text NOT NULL,
+    purpose text NOT NULL,
+    worker_id text NOT NULL,
+    runner_hotkey text NOT NULL,
+    grant_id uuid,
+    exchange_token_digest text,
+    failure_code text,
+    failure_detail text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    finished_at timestamp with time zone,
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_dataset_check CHECK (((dataset_sha256 IS NULL) OR (dataset_sha256 ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_deadline_check CHECK ((deadline > issued_at)),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_failure__2bbe CHECK (((failure_code IS NULL) OR (failure_code ~ '^[a-z][a-z0-9_]{0,63}$'::text))),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_failure__351a CHECK (((failure_detail IS NULL) OR (length(failure_detail) <= 2000))),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_hotkey_check CHECK (((length(miner_hotkey) >= 1) AND (length(miner_hotkey) <= 64))),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_id_check CHECK ((lease_id ~ '^cel_[0-9a-f]{32}$'::text)),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_image_check CHECK ((screened_image_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_nonce_check CHECK ((nonce_hex ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_policy_d_b60e CHECK ((runner_policy_digest ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_policy_s_9986 CHECK ((pg_column_size(runner_policy) <= 65536)),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_purpose_check CHECK ((purpose = ANY (ARRAY['shadow'::text, 'canary'::text, 'cutover'::text]))),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_replicate_check CHECK (((replicate >= 0) AND (replicate <= 15))),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_round_check CHECK (((generator_round_id IS NULL) OR ((length(generator_round_id) >= 1) AND (length(generator_round_id) <= 64)))),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_runner_check CHECK ((runner_hotkey = ('cathedral-runner:'::text || lease_id))),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_season_check CHECK (((dueling_season_id IS NULL) OR ((length(dueling_season_id) >= 1) AND (length(dueling_season_id) <= 64)))),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_seed_scope_check CHECK (((length(seed_scope) >= 1) AND (length(seed_scope) <= 64))),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_shadow_n_5e60 CHECK (((purpose <> 'shadow'::text) OR (NOT weight_eligible))),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_slice_check CHECK (((dueling_slice_sha256 IS NULL) OR (dueling_slice_sha256 ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_status_check CHECK ((status = ANY (ARRAY['issued'::text, 'running'::text, 'submitted'::text, 'verified'::text, 'rejected'::text, 'infra_failed'::text, 'expired'::text]))),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_token_di_841c CHECK (((exchange_token_digest IS NULL) OR (exchange_token_digest ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT ck_cathedral_eval_leases_cathedral_eval_leases_worker_check CHECK (((length(worker_id) >= 1) AND (length(worker_id) <= 128)))
+);
+
+
+--
+-- Name: cathedral_eval_settings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cathedral_eval_settings (
+    id smallint NOT NULL,
+    mode text DEFAULT 'off'::text NOT NULL,
+    canary_agent_ids uuid[] DEFAULT '{}'::uuid[] NOT NULL,
+    max_concurrent_rooms integer DEFAULT 2 NOT NULL,
+    dedicated_hotel_id text,
+    validator_fallback boolean DEFAULT true NOT NULL,
+    fallback_after_minutes integer DEFAULT 60 NOT NULL,
+    score_diff_z double precision DEFAULT '1.64'::double precision NOT NULL,
+    runner_policy jsonb,
+    shadow_sample_per_hour integer DEFAULT 4 NOT NULL,
+    version integer DEFAULT 0 NOT NULL,
+    updated_by text,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    replicates_per_agent integer DEFAULT 3 NOT NULL,
+    CONSTRAINT ck_cathedral_eval_settings_cathedral_eval_settings_cana_6e53 CHECK ((cardinality(canary_agent_ids) <= 64)),
+    CONSTRAINT ck_cathedral_eval_settings_cathedral_eval_settings_fall_4a8c CHECK (((fallback_after_minutes >= 1) AND (fallback_after_minutes <= 10080))),
+    CONSTRAINT ck_cathedral_eval_settings_cathedral_eval_settings_hotel_check CHECK (((dedicated_hotel_id IS NULL) OR ((length(dedicated_hotel_id) >= 1) AND (length(dedicated_hotel_id) <= 128)))),
+    CONSTRAINT ck_cathedral_eval_settings_cathedral_eval_settings_mode_check CHECK ((mode = ANY (ARRAY['off'::text, 'shadow'::text, 'canary'::text, 'cutover'::text]))),
+    CONSTRAINT ck_cathedral_eval_settings_cathedral_eval_settings_poli_7236 CHECK (((runner_policy IS NULL) OR (pg_column_size(runner_policy) <= 65536))),
+    CONSTRAINT ck_cathedral_eval_settings_cathedral_eval_settings_repl_5af6 CHECK (((replicates_per_agent >= 1) AND (replicates_per_agent <= 3))),
+    CONSTRAINT ck_cathedral_eval_settings_cathedral_eval_settings_rooms_check CHECK (((max_concurrent_rooms >= 0) AND (max_concurrent_rooms <= 64))),
+    CONSTRAINT ck_cathedral_eval_settings_cathedral_eval_settings_sample_check CHECK (((shadow_sample_per_hour >= 0) AND (shadow_sample_per_hour <= 120))),
+    CONSTRAINT ck_cathedral_eval_settings_cathedral_eval_settings_sing_1c7f CHECK ((id = 1)),
+    CONSTRAINT ck_cathedral_eval_settings_cathedral_eval_settings_upda_e9c2 CHECK (((updated_by IS NULL) OR ((length(updated_by) >= 1) AND (length(updated_by) <= 320)))),
+    CONSTRAINT ck_cathedral_eval_settings_cathedral_eval_settings_vers_bacf CHECK ((version >= 0)),
+    CONSTRAINT ck_cathedral_eval_settings_cathedral_eval_settings_z_check CHECK (((score_diff_z > (0)::double precision) AND (score_diff_z <= (10)::double precision)))
+);
+
+
+--
+-- Name: cathedral_eval_settings_audit; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cathedral_eval_settings_audit (
+    id bigint NOT NULL,
+    version integer NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    before jsonb NOT NULL,
+    after jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_cathedral_eval_settings_audit_cathedral_eval_setting_153d CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 320))),
+    CONSTRAINT ck_cathedral_eval_settings_audit_cathedral_eval_setting_2926 CHECK ((length(TRIM(BOTH FROM reason)) >= 8)),
+    CONSTRAINT ck_cathedral_eval_settings_audit_cathedral_eval_setting_e1db CHECK ((version >= 1))
+);
+
+
+--
+-- Name: cathedral_eval_settings_audit_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.cathedral_eval_settings_audit ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (
+    SEQUENCE NAME public.cathedral_eval_settings_audit_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: cathedral_eval_settings_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.cathedral_eval_settings_id_seq
+    AS smallint
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: cathedral_eval_settings_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.cathedral_eval_settings_id_seq OWNED BY public.cathedral_eval_settings.id;
+
+
+--
+-- Name: cathedral_eval_validator_verdicts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cathedral_eval_validator_verdicts (
+    bundle_sha256 text NOT NULL,
+    validator_hotkey text NOT NULL,
+    verdict text NOT NULL,
+    code text,
+    protocol integer,
+    reported_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_cathedral_eval_validator_verdicts_cathedral_eval_val_02be CHECK ((verdict = ANY (ARRAY['verified'::text, 'rejected'::text]))),
+    CONSTRAINT ck_cathedral_eval_validator_verdicts_cathedral_eval_val_4713 CHECK (((length(validator_hotkey) >= 1) AND (length(validator_hotkey) <= 64))),
+    CONSTRAINT ck_cathedral_eval_validator_verdicts_cathedral_eval_val_8dbf CHECK (((code IS NULL) OR (code ~ '^[a-z][a-z0-9_]{0,63}$'::text)))
+);
 
 
 --
@@ -4123,6 +4445,38 @@ ALTER SEQUENCE public.core_qualification_policy_revisions_revision_seq OWNED BY 
 
 
 --
+-- Name: database_disk_samples; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.database_disk_samples (
+    id bigint NOT NULL,
+    observed_at timestamp with time zone DEFAULT now() NOT NULL,
+    source text NOT NULL,
+    database_bytes bigint NOT NULL,
+    filesystem_total_bytes bigint,
+    filesystem_available_bytes bigint,
+    wal_bytes bigint,
+    log_bytes bigint,
+    CONSTRAINT ck_database_disk_samples_database_disk_samples_host_check CHECK (((source <> 'host'::text) OR ((filesystem_total_bytes > 0) AND ((filesystem_available_bytes >= 0) AND (filesystem_available_bytes <= filesystem_total_bytes)) AND (filesystem_total_bytes IS NOT NULL) AND (filesystem_available_bytes IS NOT NULL)))),
+    CONSTRAINT ck_database_disk_samples_database_disk_samples_source_check CHECK ((source = ANY (ARRAY['host'::text, 'platform'::text])))
+);
+
+
+--
+-- Name: database_disk_samples_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.database_disk_samples ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (
+    SEQUENCE NAME public.database_disk_samples_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: dueling_season_batteries; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4223,6 +4577,66 @@ CREATE TABLE public.dueling_seasons (
 
 
 --
+-- Name: dueling_slice_archive_settings_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.dueling_slice_archive_settings_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    mode text NOT NULL,
+    max_slices_per_tick integer NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_dueling_slice_archive_settings_revisions_dueling_sli_30b2 CHECK ((mode = ANY (ARRAY['off'::text, 'dry_run'::text, 'copy'::text, 'archive'::text]))),
+    CONSTRAINT ck_dueling_slice_archive_settings_revisions_dueling_sli_8beb CHECK (((max_slices_per_tick >= 1) AND (max_slices_per_tick <= 200))),
+    CONSTRAINT ck_dueling_slice_archive_settings_revisions_dueling_sli_9228 CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_dueling_slice_archive_settings_revisions_dueling_sli_d439 CHECK ((length(TRIM(BOTH FROM reason)) >= 8))
+);
+
+
+--
+-- Name: dueling_slice_archive_settings_revisions_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.dueling_slice_archive_settings_revisions_revision_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: dueling_slice_archive_settings_revisions_revision_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.dueling_slice_archive_settings_revisions_revision_seq OWNED BY public.dueling_slice_archive_settings_revisions.revision;
+
+
+--
+-- Name: dueling_slice_archive_state; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.dueling_slice_archive_state (
+    id smallint NOT NULL,
+    last_tick_at timestamp with time zone NOT NULL,
+    settings_revision integer NOT NULL,
+    mode text NOT NULL,
+    selected integer NOT NULL,
+    copied integer NOT NULL,
+    cleared integer NOT NULL,
+    skipped integer NOT NULL,
+    failed integer NOT NULL,
+    raw_bytes bigint NOT NULL,
+    stored_bytes bigint NOT NULL,
+    last_error text,
+    CONSTRAINT ck_dueling_slice_archive_state_dueling_slice_archive_st_6ef5 CHECK ((id = 1))
+);
+
+
+--
 -- Name: dueling_slice_preparations; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4249,14 +4663,24 @@ CREATE TABLE public.dueling_slice_preparations (
     last_retry_at timestamp with time zone,
     last_retry_actor text,
     last_retry_reason text,
+    archive_key text,
+    archive_raw_bytes bigint,
+    archive_stored_bytes bigint,
+    archive_verified_at timestamp with time zone,
+    bytes_archived_at timestamp with time zone,
+    archive_restored_at timestamp with time zone,
+    archive_attempts integer DEFAULT 0 NOT NULL,
+    archive_error text,
+    archive_retry_at timestamp with time zone,
     CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_0913 CHECK ((attempts >= 0)),
     CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_2b2c CHECK (((slice_bytes IS NULL) OR (((octet_length(slice_bytes) >= 1) AND (octet_length(slice_bytes) <= 33554432)) AND (slice_sha256 = encode(sha256(slice_bytes), 'hex'::text))))),
     CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_4cdf CHECK ((((lease_id IS NULL) = (lease_expires_at IS NULL)) AND ((status <> 'leased'::text) OR (lease_id IS NOT NULL)))),
     CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_6562 CHECK (((slice_sha256 IS NULL) OR (slice_sha256 ~ '^[0-9a-f]{64}$'::text))),
     CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_7a53 CHECK ((status = ANY (ARRAY['pending'::text, 'leased'::text, 'ready'::text, 'failed'::text]))),
-    CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_8022 CHECK ((((status = 'ready'::text) = (slice_sha256 IS NOT NULL)) AND ((status <> 'ready'::text) OR (slice_bytes IS NOT NULL) OR (bytes_pruned_at IS NOT NULL)))),
+    CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_8022 CHECK ((((status = 'ready'::text) = (slice_sha256 IS NOT NULL)) AND ((status <> 'ready'::text) OR (slice_bytes IS NOT NULL) OR (bytes_pruned_at IS NOT NULL) OR (bytes_archived_at IS NOT NULL)))),
     CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_993c CHECK ((run_seed >= 0)),
-    CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_f2e0 CHECK (((retries >= 0) AND ((retries = 0) = (last_retry_at IS NULL))))
+    CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_f2e0 CHECK (((retries >= 0) AND ((retries = 0) = (last_retry_at IS NULL)))),
+    CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_fda8 CHECK ((((archive_key IS NULL) = (archive_verified_at IS NULL)) AND ((archive_key IS NULL) = (archive_raw_bytes IS NULL)) AND ((archive_key IS NULL) = (archive_stored_bytes IS NULL)) AND ((bytes_archived_at IS NULL) OR ((archive_key IS NOT NULL) AND (slice_bytes IS NULL)))))
 );
 
 
@@ -5040,6 +5464,50 @@ ALTER SEQUENCE public.generator_operator_actions_id_seq OWNED BY public.generato
 
 
 --
+-- Name: generator_payment_replay_state; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_payment_replay_state (
+    id smallint NOT NULL,
+    processed_through timestamp with time zone,
+    history_fingerprint text,
+    paying_pins integer DEFAULT 0 NOT NULL,
+    full_replays integer DEFAULT 0 NOT NULL,
+    last_full_replay_at timestamp with time zone,
+    last_full_replay_reason text,
+    last_full_replay_pins integer,
+    last_full_replay_ms integer,
+    last_advanced_at timestamp with time zone,
+    last_advance_pins integer,
+    last_advance_ms integer,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_generator_payment_replay_state_counts CHECK (((paying_pins >= 0) AND (full_replays >= 0))),
+    CONSTRAINT ck_generator_payment_replay_state_reason CHECK (((last_full_replay_reason IS NULL) OR (last_full_replay_reason = ANY (ARRAY['initial'::text, 'history_changed'::text])))),
+    CONSTRAINT ck_generator_payment_replay_state_singleton CHECK ((id = 1))
+);
+
+
+--
+-- Name: generator_payment_replay_state_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.generator_payment_replay_state_id_seq
+    AS smallint
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: generator_payment_replay_state_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.generator_payment_replay_state_id_seq OWNED BY public.generator_payment_replay_state.id;
+
+
+--
 -- Name: generator_prescreen_attempts; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -5053,6 +5521,7 @@ CREATE TABLE public.generator_prescreen_attempts (
     detail text,
     issued_at timestamp with time zone NOT NULL,
     finished_at timestamp with time zone,
+    column_id text,
     CONSTRAINT ck_generator_prescreen_attempts_generator_prescreen_att_4823 CHECK ((status = ANY (ARRAY['leased'::text, 'completed'::text, 'failed'::text])))
 );
 
@@ -5101,8 +5570,11 @@ CREATE TABLE public.generator_prescreens (
     scorer_version text,
     closed_at timestamp with time zone,
     void_reason text,
+    kind text DEFAULT 'prescreen'::text NOT NULL,
+    oracle jsonb,
     CONSTRAINT ck_generator_prescreens_generator_prescreens_cases_check CHECK (((cases_per_column >= 8) AND (cases_per_column <= 80))),
     CONSTRAINT ck_generator_prescreens_generator_prescreens_index_check CHECK ((prescreen_index >= '1099511627776'::bigint)),
+    CONSTRAINT ck_generator_prescreens_generator_prescreens_kind_check CHECK ((kind = ANY (ARRAY['prescreen'::text, 'single_pass'::text]))),
     CONSTRAINT ck_generator_prescreens_generator_prescreens_status_check CHECK ((status = ANY (ARRAY['generating'::text, 'running'::text, 'scoring'::text, 'scored'::text, 'void'::text]))),
     CONSTRAINT ck_generator_prescreens_generator_prescreens_void_reason_check CHECK (((status = 'void'::text) = (void_reason IS NOT NULL)))
 );
@@ -5387,9 +5859,9 @@ CREATE TABLE public.generator_source_releases (
     owner_key text NOT NULL,
     tree_sha256 text NOT NULL,
     source_sha256 text NOT NULL,
-    bench_version integer NOT NULL,
-    first_season_id uuid NOT NULL,
-    last_season_id uuid NOT NULL,
+    bench_version integer,
+    first_season_id uuid,
+    last_season_id uuid,
     seasons integer NOT NULL,
     first_closed_at timestamp with time zone,
     last_revealed_at timestamp with time zone,
@@ -5400,9 +5872,18 @@ CREATE TABLE public.generator_source_releases (
     scorer_version text,
     updated_at timestamp with time zone NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_generator_source_releases_generator_source_releases__2ae6 CHECK ((bench_version >= 16)),
-    CONSTRAINT ck_generator_source_releases_generator_source_releases__507b CHECK (((seasons >= 1) AND (embargo_hours >= 0))),
-    CONSTRAINT ck_generator_source_releases_generator_source_releases__5544 CHECK (((released_at IS NULL) OR (release_at IS NOT NULL)))
+    release_reason text DEFAULT 'pinned'::text NOT NULL,
+    first_paid_at timestamp with time zone,
+    first_paid_round_index bigint,
+    pinned_release_at timestamp with time zone,
+    paid_release_at timestamp with time zone,
+    notice_release_at timestamp with time zone,
+    CONSTRAINT ck_generator_source_releases_bench_floor CHECK (((bench_version IS NULL) OR (bench_version >= 16))),
+    CONSTRAINT ck_generator_source_releases_counts_check CHECK (((seasons >= 0) AND (embargo_hours >= 0))),
+    CONSTRAINT ck_generator_source_releases_generator_source_releases__5544 CHECK (((released_at IS NULL) OR (release_at IS NOT NULL))),
+    CONSTRAINT ck_generator_source_releases_paid_round_check CHECK (((first_paid_round_index IS NULL) OR (first_paid_round_index >= 0))),
+    CONSTRAINT ck_generator_source_releases_reason_check CHECK ((release_reason = ANY (ARRAY['pinned'::text, 'paid'::text, 'pinned_and_paid'::text]))),
+    CONSTRAINT ck_generator_source_releases_reason_shape CHECK ((((release_reason = 'paid'::text) AND (first_season_id IS NULL) AND (last_season_id IS NULL) AND (bench_version IS NULL) AND (seasons = 0) AND (first_paid_at IS NOT NULL)) OR ((release_reason = 'pinned'::text) AND (first_season_id IS NOT NULL) AND (last_season_id IS NOT NULL) AND (bench_version IS NOT NULL) AND (seasons >= 1)) OR ((release_reason = 'pinned_and_paid'::text) AND (first_season_id IS NOT NULL) AND (last_season_id IS NOT NULL) AND (bench_version IS NOT NULL) AND (seasons >= 1) AND (first_paid_at IS NOT NULL))))
 );
 
 
@@ -5464,6 +5945,12 @@ CREATE TABLE public.generator_submissions (
     copy_hold_matched_submission_id uuid,
     copy_hold_cleared_at timestamp with time zone,
     copy_hold_cleared_by text,
+    single_pass_score double precision,
+    single_pass_index bigint,
+    single_pass_attempts integer DEFAULT 0 NOT NULL,
+    single_pass_retry_at timestamp with time zone,
+    single_pass_first_index bigint,
+    single_pass_final_at timestamp with time zone,
     CONSTRAINT ck_generator_submissions_generator_submissions_attempts_check CHECK ((attempts >= 0)),
     CONSTRAINT ck_generator_submissions_generator_submissions_digest_check CHECK (((source_sha256 ~ '^[0-9a-f]{64}$'::text) AND (tree_sha256 ~ '^[0-9a-f]{64}$'::text))),
     CONSTRAINT ck_generator_submissions_generator_submissions_lease_check CHECK ((((lease_id IS NULL) = (lease_expires_at IS NULL)) AND ((lease_id IS NULL) = (lease_run_id IS NULL)))),
@@ -5877,6 +6364,233 @@ CREATE TABLE public.ledger_epoch_snapshots (
     CONSTRAINT ck_ledger_epoch_snapshots_ledger_epoch_snapshots_digest_check CHECK ((length(ledger_digest) = 64)),
     CONSTRAINT ck_ledger_epoch_snapshots_ledger_epoch_snapshots_epoch__f05e CHECK ((epoch_index >= 0)),
     CONSTRAINT ck_ledger_epoch_snapshots_ledger_epoch_snapshots_pinned_2bb4 CHECK ((pinned_block >= last_epoch_block))
+);
+
+
+--
+-- Name: mac_compute_challenges; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mac_compute_challenges (
+    challenge text NOT NULL,
+    miner_hotkey text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    consumed_at timestamp with time zone,
+    CONSTRAINT ck_mac_compute_challenges_mac_compute_challenges_hex_check CHECK ((challenge ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_mac_compute_challenges_mac_compute_challenges_hotkey_check CHECK (((length(miner_hotkey) >= 1) AND (length(miner_hotkey) <= 128)))
+);
+
+
+--
+-- Name: mac_compute_im_settings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mac_compute_im_settings (
+    id smallint NOT NULL,
+    mode text DEFAULT 'shadow'::text NOT NULL,
+    shadow_emission_share_bps integer DEFAULT 1000 NOT NULL,
+    expected_team_id text DEFAULT 'HS4W876DT9'::text NOT NULL,
+    allowed_binary_sha256s jsonb DEFAULT '["65638d4cf2e83ce0b9ee678606142fd2a34fe2f455fa5ea4f5580f782cae3198", "04509447560686e51966dac12f2f5f6f5ba6177ae4a2852a2c871aea20937201"]'::jsonb NOT NULL,
+    require_strict_mdm boolean DEFAULT false NOT NULL,
+    min_tier text DEFAULT 'tier2'::text NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_by text,
+    version integer DEFAULT 0 NOT NULL,
+    scoring_params jsonb DEFAULT '{}'::jsonb NOT NULL,
+    CONSTRAINT ck_mac_compute_im_settings_mac_compute_im_settings_min__4ed7 CHECK ((min_tier = ANY (ARRAY['tier1'::text, 'tier2'::text, 'tier2-mdm'::text]))),
+    CONSTRAINT ck_mac_compute_im_settings_mac_compute_im_settings_mode_check CHECK ((mode = ANY (ARRAY['off'::text, 'shadow'::text, 'hybrid'::text, 'enforce'::text]))),
+    CONSTRAINT ck_mac_compute_im_settings_mac_compute_im_settings_shad_0ae7 CHECK (((shadow_emission_share_bps >= 0) AND (shadow_emission_share_bps <= 10000))),
+    CONSTRAINT ck_mac_compute_im_settings_mac_compute_im_settings_sing_1129 CHECK ((id = 1)),
+    CONSTRAINT ck_mac_compute_im_settings_mac_compute_im_settings_team_92b2 CHECK (((length(expected_team_id) >= 1) AND (length(expected_team_id) <= 64))),
+    CONSTRAINT ck_mac_compute_im_settings_mac_compute_im_settings_upda_dd38 CHECK (((updated_by IS NULL) OR ((length(updated_by) >= 1) AND (length(updated_by) <= 320)))),
+    CONSTRAINT ck_mac_compute_im_settings_mac_compute_im_settings_vers_4832 CHECK ((version >= 0))
+);
+
+
+--
+-- Name: mac_compute_im_settings_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.mac_compute_im_settings_id_seq
+    AS smallint
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: mac_compute_im_settings_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.mac_compute_im_settings_id_seq OWNED BY public.mac_compute_im_settings.id;
+
+
+--
+-- Name: mac_compute_im_settings_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mac_compute_im_settings_revisions (
+    version integer NOT NULL,
+    settings_json jsonb NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_mac_compute_im_settings_revisions_mac_compute_im_set_0328 CHECK ((length(reason) >= 1)),
+    CONSTRAINT ck_mac_compute_im_settings_revisions_mac_compute_im_set_6162 CHECK (((length(actor) >= 1) AND (length(actor) <= 320))),
+    CONSTRAINT ck_mac_compute_im_settings_revisions_mac_compute_im_set_dd27 CHECK ((version >= 0))
+);
+
+
+--
+-- Name: mac_compute_im_settings_revisions_version_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.mac_compute_im_settings_revisions_version_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: mac_compute_im_settings_revisions_version_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.mac_compute_im_settings_revisions_version_seq OWNED BY public.mac_compute_im_settings_revisions.version;
+
+
+--
+-- Name: mac_compute_lease_outcomes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mac_compute_lease_outcomes (
+    event_id text NOT NULL,
+    node_id text NOT NULL,
+    lease_id text NOT NULL,
+    outcome text NOT NULL,
+    duration_seconds double precision,
+    details_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    recorded_by text NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_mac_compute_lease_outcomes_mac_compute_lease_outcome_209d CHECK (((length(event_id) >= 1) AND (length(event_id) <= 128))),
+    CONSTRAINT ck_mac_compute_lease_outcomes_mac_compute_lease_outcome_450a CHECK (((length(recorded_by) >= 1) AND (length(recorded_by) <= 320))),
+    CONSTRAINT ck_mac_compute_lease_outcomes_mac_compute_lease_outcome_5a2e CHECK (((duration_seconds IS NULL) OR (duration_seconds >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_lease_outcomes_mac_compute_lease_outcome_6a66 CHECK (((length(lease_id) >= 1) AND (length(lease_id) <= 128))),
+    CONSTRAINT ck_mac_compute_lease_outcomes_mac_compute_lease_outcome_96fc CHECK ((outcome = ANY (ARRAY['lease_completed'::text, 'lease_failed_start'::text, 'lease_node_lost'::text, 'lease_graceful_drain'::text])))
+);
+
+
+--
+-- Name: mac_compute_nodes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mac_compute_nodes (
+    node_id text NOT NULL,
+    node_fingerprint text NOT NULL,
+    owner_hotkey text NOT NULL,
+    source text DEFAULT 'standalone_miner'::text NOT NULL,
+    public_key_pem text NOT NULL,
+    public_key_base64 text,
+    key_backing text NOT NULL,
+    chip_model text NOT NULL,
+    hardware_model text NOT NULL,
+    unified_memory_bytes bigint DEFAULT '0'::bigint NOT NULL,
+    total_physical_cores integer DEFAULT 0 NOT NULL,
+    metal_gflops double precision DEFAULT '0'::double precision NOT NULL,
+    max_vm_slots integer DEFAULT 0 NOT NULL,
+    available_vm_slots integer DEFAULT 0 NOT NULL,
+    security_tier text DEFAULT 'tier1'::text NOT NULL,
+    tier2_eligible boolean DEFAULT false NOT NULL,
+    tier2_strict_mdm_eligible boolean DEFAULT false NOT NULL,
+    runner_binary_sha256 text,
+    team_identifier text,
+    blocking_reasons jsonb DEFAULT '[]'::jsonb NOT NULL,
+    status text DEFAULT 'active'::text NOT NULL,
+    last_attestation_at timestamp with time zone,
+    last_heartbeat_at timestamp with time zone,
+    uptime_seconds_24h integer DEFAULT 0 NOT NULL,
+    verified_probe_passes integer DEFAULT 0 NOT NULL,
+    shadow_score double precision DEFAULT '0'::double precision NOT NULL,
+    shadow_weight_bps integer DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    uptime_seconds_7d integer DEFAULT 0 NOT NULL,
+    consecutive_uptime_seconds integer DEFAULT 0 NOT NULL,
+    unscheduled_restarts_7d integer DEFAULT 0 NOT NULL,
+    network_latency_ewma_ms double precision,
+    network_latency_p95_ms double precision,
+    network_jitter_ms double precision,
+    network_upload_mbps double precision,
+    network_download_mbps double precision,
+    last_network_probe_at timestamp with time zone,
+    lease_completed_count integer DEFAULT 0 NOT NULL,
+    lease_failed_start_count integer DEFAULT 0 NOT NULL,
+    lease_node_lost_count integer DEFAULT 0 NOT NULL,
+    lease_graceful_drain_count integer DEFAULT 0 NOT NULL,
+    last_node_lost_at timestamp with time zone,
+    score_breakdown_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_binary_sha_check CHECK (((runner_binary_sha256 IS NULL) OR (runner_binary_sha256 ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_chip_model_check CHECK (((length(chip_model) >= 1) AND (length(chip_model) <= 200))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_consec_uptime_ck CHECK ((consecutive_uptime_seconds >= 0)),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_cores_check CHECK ((total_physical_cores >= 0)),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_fingerprint_check CHECK (((length(node_fingerprint) >= 1) AND (length(node_fingerprint) <= 256))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_hardware_model_check CHECK (((length(hardware_model) >= 1) AND (length(hardware_model) <= 128))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_key_backing_check CHECK ((key_backing = ANY (ARRAY['secure-enclave'::text, 'software-fallback'::text]))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_lease_counts_ck CHECK (((lease_completed_count >= 0) AND (lease_failed_start_count >= 0) AND (lease_node_lost_count >= 0) AND (lease_graceful_drain_count >= 0))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_memory_check CHECK ((unified_memory_bytes >= 0)),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_metal_gflops_check CHECK ((metal_gflops >= (0)::double precision)),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_net_download_ck CHECK (((network_download_mbps IS NULL) OR (network_download_mbps >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_net_jitter_ck CHECK (((network_jitter_ms IS NULL) OR (network_jitter_ms >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_net_lat_ewma_ck CHECK (((network_latency_ewma_ms IS NULL) OR (network_latency_ewma_ms >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_net_lat_p95_ck CHECK (((network_latency_p95_ms IS NULL) OR (network_latency_p95_ms >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_net_upload_ck CHECK (((network_upload_mbps IS NULL) OR (network_upload_mbps >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_node_id_check CHECK (((length(node_id) >= 1) AND (length(node_id) <= 128))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_owner_hotkey_check CHECK (((length(owner_hotkey) >= 1) AND (length(owner_hotkey) <= 128))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_probe_passes_check CHECK ((verified_probe_passes >= 0)),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_restarts_7d_ck CHECK ((unscheduled_restarts_7d >= 0)),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_security_tier_check CHECK ((security_tier = ANY (ARRAY['tier1'::text, 'tier2'::text, 'tier2-mdm'::text]))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_shadow_score_check CHECK ((shadow_score >= (0)::double precision)),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_shadow_weight_bps_check CHECK (((shadow_weight_bps >= 0) AND (shadow_weight_bps <= 10000))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_slots_check CHECK (((max_vm_slots >= 0) AND (available_vm_slots >= 0) AND (available_vm_slots <= max_vm_slots))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_source_check CHECK ((source = ANY (ARRAY['ditto_desktop_sidecar'::text, 'standalone_miner'::text]))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_status_check CHECK ((status = ANY (ARRAY['active'::text, 'paused'::text, 'drained'::text, 'revoked'::text]))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_team_id_check CHECK (((team_identifier IS NULL) OR ((length(team_identifier) >= 1) AND (length(team_identifier) <= 64)))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_uptime_7d_ck CHECK (((uptime_seconds_7d >= 0) AND (uptime_seconds_7d <= 604800))),
+    CONSTRAINT ck_mac_compute_nodes_mac_compute_nodes_uptime_check CHECK (((uptime_seconds_24h >= 0) AND (uptime_seconds_24h <= 86400)))
+);
+
+
+--
+-- Name: mac_compute_probe_receipts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mac_compute_probe_receipts (
+    receipt_id uuid NOT NULL,
+    node_id text NOT NULL,
+    probe_type text NOT NULL,
+    passed boolean NOT NULL,
+    challenge text,
+    metal_gflops double precision,
+    latency_ms double precision,
+    details_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    recorded_by text NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    jitter_ms double precision,
+    upload_mbps double precision,
+    download_mbps double precision,
+    CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_3b13 CHECK (((latency_ms IS NULL) OR (latency_ms >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_635d CHECK (((length(recorded_by) >= 1) AND (length(recorded_by) <= 320))),
+    CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_6364 CHECK (((download_mbps IS NULL) OR (download_mbps >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_7b2e CHECK (((upload_mbps IS NULL) OR (upload_mbps >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_88cb CHECK ((probe_type = ANY (ARRAY['liveness'::text, 'attestation'::text, 'benchmark'::text, 'network'::text]))),
+    CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_b762 CHECK (((jitter_ms IS NULL) OR (jitter_ms >= (0)::double precision))),
+    CONSTRAINT ck_mac_compute_probe_receipts_mac_compute_probe_receipt_c159 CHECK (((metal_gflops IS NULL) OR (metal_gflops >= (0)::double precision)))
 );
 
 
@@ -6376,6 +7090,287 @@ CREATE TABLE public.model_context_submissions (
 
 
 --
+-- Name: model_training_credit_charges; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_training_credit_charges (
+    charge_id uuid NOT NULL,
+    submission_id uuid NOT NULL,
+    hotkey text NOT NULL,
+    ditto_user_id text NOT NULL,
+    link_source text NOT NULL,
+    amount_microusd bigint NOT NULL,
+    status text NOT NULL,
+    idempotency_key text NOT NULL,
+    external_receipt text,
+    error_detail text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_model_training_credit_charges_model_training_credit__067e CHECK ((status = ANY (ARRAY['pending'::text, 'charged'::text, 'refund_pending'::text, 'refunded'::text, 'failed'::text, 'uncertain'::text]))),
+    CONSTRAINT ck_model_training_credit_charges_model_training_credit__b03e CHECK ((amount_microusd >= 0))
+);
+
+
+--
+-- Name: model_training_operator_actions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_training_operator_actions (
+    id bigint NOT NULL,
+    action text NOT NULL,
+    subject text NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    detail jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_model_training_operator_actions_model_training_opera_041b CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_model_training_operator_actions_model_training_opera_1fb6 CHECK ((length(TRIM(BOTH FROM reason)) >= 8)),
+    CONSTRAINT ck_model_training_operator_actions_model_training_opera_6b88 CHECK ((action = ANY (ARRAY['rotate_season'::text, 'rescore'::text, 'reject'::text, 'crown'::text])))
+);
+
+
+--
+-- Name: model_training_operator_actions_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.model_training_operator_actions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: model_training_operator_actions_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.model_training_operator_actions_id_seq OWNED BY public.model_training_operator_actions.id;
+
+
+--
+-- Name: model_training_penalties; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_training_penalties (
+    id bigint NOT NULL,
+    hotkey text NOT NULL,
+    coldkey text,
+    submission_id uuid NOT NULL,
+    reason text NOT NULL,
+    until timestamp with time zone NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: model_training_penalties_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.model_training_penalties_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: model_training_penalties_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.model_training_penalties_id_seq OWNED BY public.model_training_penalties.id;
+
+
+--
+-- Name: model_training_runs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_training_runs (
+    run_id uuid NOT NULL,
+    kind text NOT NULL,
+    submission_id uuid,
+    base_id text NOT NULL,
+    season integer NOT NULL,
+    training_score_version integer NOT NULL,
+    status text NOT NULL,
+    score double precision,
+    public_score double precision,
+    holdout_score double precision,
+    paired_z double precision,
+    kl_tok double precision,
+    recitation_share double precision,
+    merged_weights_sha256 text,
+    components jsonb,
+    per_seed jsonb,
+    scorer_id text,
+    scorer_version text,
+    gpu_sku text,
+    attempts integer DEFAULT 0 NOT NULL,
+    lease_id uuid,
+    lease_expires_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    started_at timestamp with time zone,
+    finished_at timestamp with time zone,
+    fault text,
+    work_kind text DEFAULT 'train_and_eval'::text NOT NULL,
+    verification jsonb,
+    CONSTRAINT ck_model_training_runs_model_training_runs_attempts CHECK ((attempts >= 0)),
+    CONSTRAINT ck_model_training_runs_model_training_runs_finished CHECK (((status = ANY (ARRAY['scored'::text, 'verified'::text, 'failed'::text, 'abandoned'::text])) = (finished_at IS NOT NULL))),
+    CONSTRAINT ck_model_training_runs_model_training_runs_kind CHECK ((kind = ANY (ARRAY['submission'::text, 'reference'::text]))),
+    CONSTRAINT ck_model_training_runs_model_training_runs_kind_submission CHECK (((kind = 'submission'::text) = (submission_id IS NOT NULL))),
+    CONSTRAINT ck_model_training_runs_model_training_runs_lease_expiry CHECK (((lease_id IS NULL) = (lease_expires_at IS NULL))),
+    CONSTRAINT ck_model_training_runs_model_training_runs_leased CHECK (((status = 'leased'::text) = (lease_id IS NOT NULL))),
+    CONSTRAINT ck_model_training_runs_model_training_runs_scored CHECK (((status = 'scored'::text) = (score IS NOT NULL))),
+    CONSTRAINT ck_model_training_runs_model_training_runs_status CHECK ((status = ANY (ARRAY['queued'::text, 'leased'::text, 'scored'::text, 'verified'::text, 'failed'::text, 'abandoned'::text]))),
+    CONSTRAINT ck_model_training_runs_model_training_runs_verified_kind CHECK (((status <> 'verified'::text) OR (work_kind = 'verify_spot_check'::text))),
+    CONSTRAINT ck_model_training_runs_model_training_runs_work_kind CHECK ((work_kind = ANY (ARRAY['train_and_eval'::text, 'eval_only'::text, 'verify_spot_check'::text, 'verify_full_retrain'::text])))
+);
+
+
+--
+-- Name: model_training_scorer_heartbeats; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_training_scorer_heartbeats (
+    scorer_id text NOT NULL,
+    scorer_version text,
+    gpu_sku text,
+    last_poll text NOT NULL,
+    first_seen_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_seen_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: model_training_seasons; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_training_seasons (
+    season integer NOT NULL,
+    open_block bigint NOT NULL,
+    open_block_hash text NOT NULL,
+    secret_commitment text NOT NULL,
+    seeds jsonb NOT NULL,
+    bench_version integer NOT NULL,
+    training_score_version integer NOT NULL,
+    king_submission_id uuid,
+    king_scores jsonb DEFAULT '{}'::jsonb NOT NULL,
+    gpu_sku text,
+    settings_revision integer NOT NULL,
+    opened_at timestamp with time zone DEFAULT now() NOT NULL,
+    closes_at timestamp with time zone NOT NULL,
+    closed_at timestamp with time zone,
+    secret text,
+    CONSTRAINT ck_model_training_seasons_model_training_seasons_block_hash CHECK ((open_block_hash ~ '^0x[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_model_training_seasons_model_training_seasons_season CHECK ((season >= 1)),
+    CONSTRAINT ck_model_training_seasons_model_training_seasons_secret CHECK (((secret IS NULL) OR (secret ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT ck_model_training_seasons_model_training_seasons_secret_8e10 CHECK ((secret_commitment ~ '^[0-9a-f]{64}$'::text))
+);
+
+
+--
+-- Name: model_training_settings_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_training_settings_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    scope text NOT NULL,
+    settings jsonb NOT NULL,
+    checksum text NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_model_training_settings_revisions_model_training_set_1760 CHECK ((parent_revision >= 0)),
+    CONSTRAINT ck_model_training_settings_revisions_model_training_set_1a3f CHECK ((length(TRIM(BOTH FROM reason)) >= 8)),
+    CONSTRAINT ck_model_training_settings_revisions_model_training_set_4310 CHECK ((scope = '*'::text)),
+    CONSTRAINT ck_model_training_settings_revisions_model_training_set_6d60 CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_model_training_settings_revisions_model_training_set_edd0 CHECK ((length(checksum) = 64))
+);
+
+
+--
+-- Name: model_training_settings_revisions_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.model_training_settings_revisions_revision_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: model_training_settings_revisions_revision_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.model_training_settings_revisions_revision_seq OWNED BY public.model_training_settings_revisions.revision;
+
+
+--
+-- Name: model_training_submissions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_training_submissions (
+    submission_id uuid NOT NULL,
+    hotkey text NOT NULL,
+    ditto_user_id text,
+    ditto_link_source text,
+    hf_repo text NOT NULL,
+    revision text NOT NULL,
+    manifest jsonb NOT NULL,
+    manifest_sha256 text NOT NULL,
+    recipe jsonb,
+    canonical_recipe_sha256 text,
+    canonical_dataset_sha256 text,
+    canonical_bundle_sha256 text,
+    target_role text NOT NULL,
+    base_id text NOT NULL,
+    kind text NOT NULL,
+    commitment_block bigint NOT NULL,
+    total_bytes bigint NOT NULL,
+    dataset_bytes bigint NOT NULL,
+    example_count integer,
+    stage_count integer,
+    total_steps integer,
+    status text NOT NULL,
+    reject_reason text,
+    release_status text DEFAULT 'private'::text NOT NULL,
+    crowned_season integer,
+    crowned_at timestamp with time zone,
+    release_at timestamp with time zone,
+    released_at timestamp with time zone,
+    screening_detail jsonb,
+    screening_attempts integer DEFAULT 0 NOT NULL,
+    screening_lease_until timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    coldkey text,
+    verification_lane text DEFAULT 'retrain'::text NOT NULL,
+    verification_status text DEFAULT 'not_required'::text NOT NULL,
+    audit_selected boolean,
+    attestation_run_id text,
+    CONSTRAINT ck_model_training_submissions_model_training_submission_1e81 CHECK (((release_status = 'released'::text) = (released_at IS NOT NULL))),
+    CONSTRAINT ck_model_training_submissions_model_training_submission_4cc6 CHECK ((revision ~ '^[0-9a-f]{40}$'::text)),
+    CONSTRAINT ck_model_training_submissions_model_training_submission_6b85 CHECK ((release_status = ANY (ARRAY['private'::text, 'embargoed'::text, 'released'::text]))),
+    CONSTRAINT ck_model_training_submissions_model_training_submission_7a14 CHECK (((length(hf_repo) >= 3) AND (length(hf_repo) <= 200))),
+    CONSTRAINT ck_model_training_submissions_model_training_submission_8183 CHECK ((verification_status = ANY (ARRAY['not_required'::text, 'pending'::text, 'verified'::text, 'skipped'::text, 'failed'::text]))),
+    CONSTRAINT ck_model_training_submissions_model_training_submission_863c CHECK ((verification_lane = ANY (ARRAY['retrain'::text, 'optimistic'::text, 'attested'::text]))),
+    CONSTRAINT ck_model_training_submissions_model_training_submission_95c5 CHECK (((status = 'rejected'::text) = (reject_reason IS NOT NULL))),
+    CONSTRAINT ck_model_training_submissions_model_training_submission_d2f9 CHECK ((manifest_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_model_training_submissions_model_training_submission_eaa8 CHECK (((status = ANY (ARRAY['screening'::text, 'rejected'::text])) OR (canonical_bundle_sha256 IS NOT NULL))),
+    CONSTRAINT ck_model_training_submissions_model_training_submissions_counts CHECK (((commitment_block >= 0) AND (total_bytes > 0) AND (dataset_bytes > 0) AND (screening_attempts >= 0))),
+    CONSTRAINT ck_model_training_submissions_model_training_submissions_hotkey CHECK (((length(hotkey) >= 1) AND (length(hotkey) <= 64))),
+    CONSTRAINT ck_model_training_submissions_model_training_submissions_kind CHECK ((kind = ANY (ARRAY['recipe_data'::text, 'recipe_data_weights'::text]))),
+    CONSTRAINT ck_model_training_submissions_model_training_submissions_role CHECK ((target_role = ANY (ARRAY['executor'::text, 'cpm'::text, 'docpointer'::text, 'tools_head'::text]))),
+    CONSTRAINT ck_model_training_submissions_model_training_submissions_status CHECK ((status = ANY (ARRAY['screening'::text, 'queued'::text, 'scored'::text, 'rejected'::text, 'superseded'::text])))
+);
+
+
+--
 -- Name: name_claim_endorsements; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -6516,6 +7511,297 @@ ALTER TABLE public.owner_submission_cooldown_revisions ALTER COLUMN revision_id 
     NO MAXVALUE
     CACHE 1
 );
+
+
+--
+-- Name: popi_capabilities; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.popi_capabilities (
+    slug text NOT NULL,
+    title text NOT NULL,
+    summary text NOT NULL,
+    blog_post_url text NOT NULL,
+    track text NOT NULL,
+    shipped_at timestamp with time zone DEFAULT now() NOT NULL,
+    created_by text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    generator_semver text,
+    CONSTRAINT ck_popi_capabilities_popi_capabilities_created_by_check CHECK (((length(created_by) >= 1) AND (length(created_by) <= 320))),
+    CONSTRAINT ck_popi_capabilities_popi_capabilities_generator_semver_check CHECK (((generator_semver IS NULL) OR (generator_semver ~ '^[0-9]+\.[0-9]+\.[0-9]+$'::text))),
+    CONSTRAINT ck_popi_capabilities_popi_capabilities_slug_check CHECK ((slug ~ '^[a-z0-9][a-z0-9_-]{1,95}$'::text)),
+    CONSTRAINT ck_popi_capabilities_popi_capabilities_summary_check CHECK (((length(summary) >= 1) AND (length(summary) <= 2000))),
+    CONSTRAINT ck_popi_capabilities_popi_capabilities_title_check CHECK (((length(title) >= 1) AND (length(title) <= 200))),
+    CONSTRAINT ck_popi_capabilities_popi_capabilities_track_check CHECK ((track = ANY (ARRAY['agent'::text, 'generator'::text, 'mac_runner_security'::text]))),
+    CONSTRAINT ck_popi_capabilities_popi_capabilities_url_check CHECK (((length(blog_post_url) >= 1) AND (length(blog_post_url) <= 512)))
+);
+
+
+--
+-- Name: popi_evaluations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.popi_evaluations (
+    evaluation_id uuid NOT NULL,
+    track text NOT NULL,
+    submission_id text NOT NULL,
+    miner_coldkey text NOT NULL,
+    miner_hotkey text NOT NULL,
+    source_sha256 text NOT NULL,
+    stage1_gate_passed boolean NOT NULL,
+    stage1_score double precision,
+    council_status text NOT NULL,
+    recommended_tier text,
+    council_votes_json jsonb DEFAULT '[]'::jsonb NOT NULL,
+    rejection_code text,
+    public_rationale text,
+    cited_blog_url text,
+    cited_submission_id text,
+    gate_slice_eligible boolean DEFAULT false NOT NULL,
+    recorded_by text NOT NULL,
+    evaluated_at timestamp with time zone DEFAULT now() NOT NULL,
+    disclosure_channel text,
+    reproducible_poc_required boolean DEFAULT false NOT NULL,
+    target_repo text,
+    fix_merged boolean DEFAULT false NOT NULL,
+    superseded_at timestamp with time zone,
+    superseded_by text,
+    superseded_reason text,
+    council_prompt_tokens bigint DEFAULT 0 NOT NULL,
+    council_completion_tokens bigint DEFAULT 0 NOT NULL,
+    council_reasoning_tokens bigint DEFAULT 0 NOT NULL,
+    council_cost_microusd bigint DEFAULT 0 NOT NULL,
+    council_billing_mode text,
+    council_metered_votes integer DEFAULT 0 NOT NULL,
+    council_unmetered_votes integer DEFAULT 0 NOT NULL,
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_blog_url_check CHECK (((cited_blog_url IS NULL) OR ((length(cited_blog_url) >= 1) AND (length(cited_blog_url) <= 512)))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_cited_sub_check CHECK (((cited_submission_id IS NULL) OR ((length(cited_submission_id) >= 1) AND (length(cited_submission_id) <= 128)))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_coldkey_check CHECK (((length(miner_coldkey) >= 1) AND (length(miner_coldkey) <= 128))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_council_billing_mode_check CHECK (((council_billing_mode IS NULL) OR (council_billing_mode = ANY (ARRAY['hosted_openrouter'::text, 'direct_provider_key'::text, 'manual_local'::text, 'mixed'::text])))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_council_tokens_non_3c0a CHECK (((council_prompt_tokens >= 0) AND (council_completion_tokens >= 0) AND (council_reasoning_tokens >= 0) AND (council_cost_microusd >= 0) AND (council_metered_votes >= 0) AND (council_unmetered_votes >= 0))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_disclosure_channel_check CHECK (((disclosure_channel IS NULL) OR (disclosure_channel = ANY (ARRAY['public'::text, 'private_advisory_or_encrypted_submission'::text])))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_hotkey_check CHECK (((length(miner_hotkey) >= 1) AND (length(miner_hotkey) <= 128))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_rationale_check CHECK (((public_rationale IS NULL) OR ((length(public_rationale) >= 1) AND (length(public_rationale) <= 2000)))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_recorded_by_check CHECK (((length(recorded_by) >= 1) AND (length(recorded_by) <= 320))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_rejection_code_check CHECK (((rejection_code IS NULL) OR (rejection_code = ANY (ARRAY['BELOW_RESEARCHABILITY_GATE'::text, 'ALREADY_SHIPPED_IN_PRODUCT'::text, 'OVERFIT_OR_BENCH_SPECIFIC'::text, 'NO_MATERIAL_NOVELTY'::text, 'HARNESS_ONLY_OPTIMIZATION'::text])))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_source_sha_check CHECK ((source_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_status_check CHECK ((council_status = ANY (ARRAY['accepted'::text, 'rejected'::text, 'needs_tiebreaker'::text, 'needs_human_review'::text, 'gate_only'::text]))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_submission_check CHECK (((length(submission_id) >= 1) AND (length(submission_id) <= 128))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_superseded_by_check CHECK (((superseded_by IS NULL) OR ((length(superseded_by) >= 1) AND (length(superseded_by) <= 320)))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_superseded_reason_check CHECK (((superseded_reason IS NULL) OR (length(superseded_reason) >= 8))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_target_repo_check CHECK (((target_repo IS NULL) OR ((length(target_repo) >= 1) AND (length(target_repo) <= 200)))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_tier_check CHECK (((recommended_tier IS NULL) OR (recommended_tier = ANY (ARRAY['T1'::text, 'T2'::text, 'T3'::text])))),
+    CONSTRAINT ck_popi_evaluations_popi_evaluations_track_check CHECK ((track = ANY (ARRAY['agent'::text, 'generator'::text, 'mac_runner_security'::text])))
+);
+
+
+--
+-- Name: popi_impact_records; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.popi_impact_records (
+    impact_record_id uuid NOT NULL,
+    submission_id text NOT NULL,
+    source_sha256 text NOT NULL,
+    feature_slug text NOT NULL,
+    evaluation_id uuid,
+    receipt_id uuid,
+    metric text NOT NULL,
+    sample_size integer NOT NULL,
+    off_value double precision NOT NULL,
+    on_value double precision NOT NULL,
+    interval_low double precision NOT NULL,
+    interval_high double precision NOT NULL,
+    confidence_level double precision NOT NULL,
+    blind_on_preferred integer,
+    blind_off_preferred integer,
+    blind_ties integer,
+    eval_set_commitment text NOT NULL,
+    code_revision text NOT NULL,
+    outcome text NOT NULL,
+    blind_result text NOT NULL,
+    thresholds_json jsonb NOT NULL,
+    settings_version integer NOT NULL,
+    supersedes_id uuid,
+    correction_reason text,
+    recorded_by text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_blind_counts_check CHECK ((num_nonnulls(blind_on_preferred, blind_off_preferred, blind_ties) = ANY (ARRAY[0, 3]))),
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_blind_result_check CHECK ((blind_result = ANY (ARRAY['preferred'::text, 'no_clear_preference'::text, 'not_run'::text]))),
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_commitment_check CHECK ((eval_set_commitment ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_correction_check CHECK ((((supersedes_id IS NULL) AND (correction_reason IS NULL)) OR ((supersedes_id IS NOT NULL) AND (length(correction_reason) >= 8)))),
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_interval_check CHECK ((interval_low <= interval_high)),
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_outcome_check CHECK ((outcome = ANY (ARRAY['gain'::text, 'neutral'::text, 'harm'::text, 'not_measured'::text]))),
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_sample_check CHECK ((sample_size >= 1)),
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_source_sha_check CHECK ((source_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_popi_impact_records_popi_impact_records_subject_check CHECK ((num_nonnulls(evaluation_id, receipt_id) = 1))
+);
+
+
+--
+-- Name: popi_receipts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.popi_receipts (
+    receipt_id uuid NOT NULL,
+    track text NOT NULL,
+    miner_coldkey text NOT NULL,
+    miner_hotkey text NOT NULL,
+    submission_id text NOT NULL,
+    source_sha256 text NOT NULL,
+    feature_slug text NOT NULL,
+    feature_title text NOT NULL,
+    feature_summary text NOT NULL,
+    impact_tier text NOT NULL,
+    blog_post_url text NOT NULL,
+    private_merge_attestation_sha text NOT NULL,
+    council_verdict_json jsonb NOT NULL,
+    shipped_at timestamp with time zone NOT NULL,
+    revoked_at timestamp with time zone,
+    revocation_reason text,
+    minted_by text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    disclosure_channel text,
+    target_repo text,
+    generator_semver text,
+    impact_record_id uuid,
+    impact_override_reason text,
+    CONSTRAINT ck_popi_receipts_popi_receipts_attestation_sha_check CHECK ((private_merge_attestation_sha ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_popi_receipts_popi_receipts_coldkey_check CHECK (((length(miner_coldkey) >= 1) AND (length(miner_coldkey) <= 128))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_disclosure_channel_check CHECK (((disclosure_channel IS NULL) OR (disclosure_channel = ANY (ARRAY['public'::text, 'private_advisory_or_encrypted_submission'::text])))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_generator_semver_check CHECK (((generator_semver IS NULL) OR (generator_semver ~ '^[0-9]+\.[0-9]+\.[0-9]+$'::text))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_hotkey_check CHECK (((length(miner_hotkey) >= 1) AND (length(miner_hotkey) <= 128))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_impact_override_reason_check CHECK (((impact_override_reason IS NULL) OR (length(impact_override_reason) >= 8))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_minted_by_check CHECK (((length(minted_by) >= 1) AND (length(minted_by) <= 320))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_revocation_reason_check CHECK (((revocation_reason IS NULL) OR (length(revocation_reason) >= 8))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_slug_check CHECK ((feature_slug ~ '^[a-z0-9][a-z0-9_-]{1,95}$'::text)),
+    CONSTRAINT ck_popi_receipts_popi_receipts_source_sha_check CHECK ((source_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_popi_receipts_popi_receipts_submission_check CHECK (((length(submission_id) >= 1) AND (length(submission_id) <= 128))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_summary_check CHECK (((length(feature_summary) >= 1) AND (length(feature_summary) <= 2000))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_target_repo_check CHECK (((target_repo IS NULL) OR ((length(target_repo) >= 1) AND (length(target_repo) <= 200)))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_tier_check CHECK ((impact_tier = ANY (ARRAY['T1'::text, 'T2'::text, 'T3'::text]))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_title_check CHECK (((length(feature_title) >= 1) AND (length(feature_title) <= 200))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_track_check CHECK ((track = ANY (ARRAY['agent'::text, 'generator'::text, 'mac_runner_security'::text]))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_url_check CHECK (((length(blog_post_url) >= 1) AND (length(blog_post_url) <= 512)))
+);
+
+
+--
+-- Name: popi_settings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.popi_settings (
+    id smallint NOT NULL,
+    mode text DEFAULT 'off'::text NOT NULL,
+    hybrid_popi_share_bps integer DEFAULT 5000 NOT NULL,
+    agent_popi_share_bps integer DEFAULT 6400 NOT NULL,
+    generator_pobi_share_bps integer DEFAULT 1600 NOT NULL,
+    gate_slice_share_bps integer DEFAULT 1200 NOT NULL,
+    taper_curve text DEFAULT 'power_law'::text NOT NULL,
+    taper_tau_days double precision DEFAULT '30'::double precision NOT NULL,
+    taper_power_p double precision DEFAULT '1.5'::double precision NOT NULL,
+    taper_half_life_days double precision DEFAULT '45'::double precision NOT NULL,
+    tier_credits_json jsonb DEFAULT '{"T1": 1.0, "T2": 3.0, "T3": 8.0}'::jsonb NOT NULL,
+    gate_window_days integer DEFAULT 14 NOT NULL,
+    agent_gate_quality_floor double precision DEFAULT '0.7'::double precision NOT NULL,
+    generator_gate_discrimination_floor double precision DEFAULT '0.15'::double precision NOT NULL,
+    disable_continual_retests boolean DEFAULT false NOT NULL,
+    disable_dueling_seasons boolean DEFAULT false NOT NULL,
+    disable_top5_confirmations boolean DEFAULT false NOT NULL,
+    single_pass_generator_gate boolean DEFAULT false NOT NULL,
+    version integer DEFAULT 0 NOT NULL,
+    updated_by text,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    agent_target_active_credits double precision DEFAULT '10'::double precision NOT NULL,
+    generator_target_active_credits double precision DEFAULT '4'::double precision NOT NULL,
+    gate_target_active_submissions integer DEFAULT 5 NOT NULL,
+    min_burn_bps integer DEFAULT 0 NOT NULL,
+    security_popi_share_bps integer DEFAULT 800 NOT NULL,
+    security_target_active_credits double precision DEFAULT '4'::double precision NOT NULL,
+    agent_stage1_quorum integer DEFAULT 3 NOT NULL,
+    security_target_repos jsonb,
+    track_instructions jsonb,
+    council_loop_enabled boolean DEFAULT true NOT NULL,
+    impact_thresholds jsonb,
+    CONSTRAINT ck_popi_settings_popi_settings_agent_bps_check CHECK (((agent_popi_share_bps >= 0) AND (agent_popi_share_bps <= 10000))),
+    CONSTRAINT ck_popi_settings_popi_settings_agent_floor_check CHECK (((agent_gate_quality_floor >= (0)::double precision) AND (agent_gate_quality_floor <= (1.0)::double precision))),
+    CONSTRAINT ck_popi_settings_popi_settings_agent_stage1_quorum_check CHECK (((agent_stage1_quorum >= 1) AND (agent_stage1_quorum <= 3))),
+    CONSTRAINT ck_popi_settings_popi_settings_agent_target_check CHECK (((agent_target_active_credits > (0)::double precision) AND (agent_target_active_credits <= (100000)::double precision))),
+    CONSTRAINT ck_popi_settings_popi_settings_bucket_sum_check CHECK (((((agent_popi_share_bps + generator_pobi_share_bps) + security_popi_share_bps) + gate_slice_share_bps) = 10000)),
+    CONSTRAINT ck_popi_settings_popi_settings_gate_bps_check CHECK (((gate_slice_share_bps >= 0) AND (gate_slice_share_bps <= 10000))),
+    CONSTRAINT ck_popi_settings_popi_settings_gate_target_check CHECK (((gate_target_active_submissions >= 1) AND (gate_target_active_submissions <= 10000))),
+    CONSTRAINT ck_popi_settings_popi_settings_gate_window_check CHECK (((gate_window_days >= 1) AND (gate_window_days <= 365))),
+    CONSTRAINT ck_popi_settings_popi_settings_generator_bps_check CHECK (((generator_pobi_share_bps >= 0) AND (generator_pobi_share_bps <= 10000))),
+    CONSTRAINT ck_popi_settings_popi_settings_generator_floor_check CHECK (((generator_gate_discrimination_floor >= (0)::double precision) AND (generator_gate_discrimination_floor <= (1.0)::double precision))),
+    CONSTRAINT ck_popi_settings_popi_settings_generator_target_check CHECK (((generator_target_active_credits > (0)::double precision) AND (generator_target_active_credits <= (100000)::double precision))),
+    CONSTRAINT ck_popi_settings_popi_settings_hybrid_bps_check CHECK (((hybrid_popi_share_bps >= 0) AND (hybrid_popi_share_bps <= 10000))),
+    CONSTRAINT ck_popi_settings_popi_settings_impact_thresholds_check CHECK (((impact_thresholds IS NULL) OR (jsonb_typeof(impact_thresholds) = 'object'::text))),
+    CONSTRAINT ck_popi_settings_popi_settings_min_burn_bps_check CHECK (((min_burn_bps >= 0) AND (min_burn_bps <= 10000))),
+    CONSTRAINT ck_popi_settings_popi_settings_mode_check CHECK ((mode = ANY (ARRAY['off'::text, 'shadow'::text, 'hybrid'::text, 'enforce'::text]))),
+    CONSTRAINT ck_popi_settings_popi_settings_security_bps_check CHECK (((security_popi_share_bps >= 0) AND (security_popi_share_bps <= 10000))),
+    CONSTRAINT ck_popi_settings_popi_settings_security_target_check CHECK (((security_target_active_credits > (0)::double precision) AND (security_target_active_credits <= (100000)::double precision))),
+    CONSTRAINT ck_popi_settings_popi_settings_security_target_repos_check CHECK (((security_target_repos IS NULL) OR ((jsonb_typeof(security_target_repos) = 'array'::text) AND (jsonb_array_length(security_target_repos) >= 1)))),
+    CONSTRAINT ck_popi_settings_popi_settings_singleton_check CHECK ((id = 1)),
+    CONSTRAINT ck_popi_settings_popi_settings_taper_curve_check CHECK ((taper_curve = ANY (ARRAY['power_law'::text, 'exponential'::text]))),
+    CONSTRAINT ck_popi_settings_popi_settings_taper_half_life_check CHECK (((taper_half_life_days > (0)::double precision) AND (taper_half_life_days <= (3650)::double precision))),
+    CONSTRAINT ck_popi_settings_popi_settings_taper_power_check CHECK (((taper_power_p > (0)::double precision) AND (taper_power_p <= (10)::double precision))),
+    CONSTRAINT ck_popi_settings_popi_settings_taper_tau_check CHECK (((taper_tau_days > (0)::double precision) AND (taper_tau_days <= (3650)::double precision))),
+    CONSTRAINT ck_popi_settings_popi_settings_track_instructions_check CHECK (((track_instructions IS NULL) OR (jsonb_typeof(track_instructions) = 'object'::text))),
+    CONSTRAINT ck_popi_settings_popi_settings_updated_by_check CHECK (((updated_by IS NULL) OR ((length(updated_by) >= 1) AND (length(updated_by) <= 320)))),
+    CONSTRAINT ck_popi_settings_popi_settings_version_check CHECK ((version >= 0))
+);
+
+
+--
+-- Name: popi_settings_audit; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.popi_settings_audit (
+    id bigint NOT NULL,
+    version integer NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    before jsonb NOT NULL,
+    after jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_popi_settings_audit_popi_settings_audit_actor_check CHECK (((length(actor) >= 1) AND (length(actor) <= 320))),
+    CONSTRAINT ck_popi_settings_audit_popi_settings_audit_reason_check CHECK ((length(reason) >= 8)),
+    CONSTRAINT ck_popi_settings_audit_popi_settings_audit_version_check CHECK ((version >= 1))
+);
+
+
+--
+-- Name: popi_settings_audit_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.popi_settings_audit ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (
+    SEQUENCE NAME public.popi_settings_audit_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: popi_settings_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.popi_settings_id_seq
+    AS smallint
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: popi_settings_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.popi_settings_id_seq OWNED BY public.popi_settings.id;
 
 
 --
@@ -6814,6 +8100,7 @@ CREATE TABLE public.scores (
     stderr_projection jsonb,
     dueling_season_id uuid,
     dueling jsonb,
+    payout_signature text,
     CONSTRAINT ck_scores_scores_bench_version_positive CHECK ((bench_version > 0)),
     CONSTRAINT ck_scores_scores_gate_evidence_bench_floor CHECK (((gate_evidence IS NULL) OR (bench_version >= 13))),
     CONSTRAINT scores_composite_check CHECK (((composite >= (0)::double precision) AND (composite <= (1)::double precision))),
@@ -7809,6 +9096,64 @@ CREATE TABLE public.screening_verification_replays (
 
 
 --
+-- Name: sn118_infra_cost_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.sn118_infra_cost_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    configured boolean NOT NULL,
+    items_json jsonb NOT NULL,
+    monthly_total_usd_micros bigint NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_sn118_infra_cost_revisions_sn118_infra_cost_revision_0db6 CHECK ((jsonb_typeof(items_json) = 'array'::text)),
+    CONSTRAINT ck_sn118_infra_cost_revisions_sn118_infra_cost_revision_0e7c CHECK (((revision >= 1) AND (parent_revision >= 0) AND (parent_revision = (revision - 1)))),
+    CONSTRAINT ck_sn118_infra_cost_revisions_sn118_infra_cost_revision_1e9e CHECK (((length(actor) >= 1) AND (length(actor) <= 320))),
+    CONSTRAINT ck_sn118_infra_cost_revisions_sn118_infra_cost_revision_ad2a CHECK ((length(reason) >= 8)),
+    CONSTRAINT ck_sn118_infra_cost_revisions_sn118_infra_cost_revision_ceba CHECK ((monthly_total_usd_micros >= 0))
+);
+
+
+--
+-- Name: sn118_infra_cost_revisions_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.sn118_infra_cost_revisions_revision_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: sn118_infra_cost_revisions_revision_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.sn118_infra_cost_revisions_revision_seq OWNED BY public.sn118_infra_cost_revisions.revision;
+
+
+--
+-- Name: sn118_infra_cost_settings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.sn118_infra_cost_settings (
+    id smallint DEFAULT 1 NOT NULL,
+    revision integer DEFAULT 0 NOT NULL,
+    configured boolean DEFAULT false NOT NULL,
+    items_json jsonb DEFAULT '[]'::jsonb NOT NULL,
+    updated_by text,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_sn118_infra_cost_settings_sn118_infra_cost_settings__5d2e CHECK ((revision >= 0)),
+    CONSTRAINT ck_sn118_infra_cost_settings_sn118_infra_cost_settings__6851 CHECK ((id = 1)),
+    CONSTRAINT ck_sn118_infra_cost_settings_sn118_infra_cost_settings__8909 CHECK ((jsonb_typeof(items_json) = 'array'::text))
+);
+
+
+--
 -- Name: source_emission_collector_cursors; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -7925,6 +9270,89 @@ CREATE SEQUENCE public.submission_deposit_address_revisions_revision_seq
 --
 
 ALTER SEQUENCE public.submission_deposit_address_revisions_revision_seq OWNED BY public.submission_deposit_address_revisions.revision;
+
+
+--
+-- Name: submission_fee_buyback_executions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.submission_fee_buyback_executions (
+    execution_id uuid NOT NULL,
+    policy_revision integer NOT NULL,
+    burn_action text NOT NULL,
+    target_netuid integer NOT NULL,
+    tao_spent_rao bigint NOT NULL,
+    alpha_burned_rao bigint NOT NULL,
+    block_number bigint NOT NULL,
+    block_hash text NOT NULL,
+    extrinsic_index integer NOT NULL,
+    extrinsic_hash text NOT NULL,
+    executor_coldkey text NOT NULL,
+    note text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_2270 CHECK ((burn_action = ANY (ARRAY['burn_alpha'::text, 'recycle_alpha'::text]))),
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_24cf CHECK ((policy_revision >= 0)),
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_267b CHECK ((executor_coldkey ~ '^[1-9A-HJ-NP-Za-km-z]{32,64}$'::text)),
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_2853 CHECK ((alpha_burned_rao >= 1)),
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_2c75 CHECK (((block_number >= 1) AND (extrinsic_index >= 0))),
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_3e80 CHECK ((tao_spent_rao >= 1)),
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_4c83 CHECK ((length(TRIM(BOTH FROM note)) >= 4)),
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_6484 CHECK ((target_netuid >= 1)),
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_9da5 CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120)))
+);
+
+
+--
+-- Name: submission_fee_buyback_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.submission_fee_buyback_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    mode text DEFAULT 'off'::text NOT NULL,
+    buyback_burn_bps integer DEFAULT 0 NOT NULL,
+    burn_action text DEFAULT 'burn_alpha'::text NOT NULL,
+    include_readmissions boolean DEFAULT true NOT NULL,
+    min_sweep_rao bigint DEFAULT '100000000'::bigint NOT NULL,
+    max_sweep_rao bigint DEFAULT '10000000000'::bigint NOT NULL,
+    max_slippage_bps integer DEFAULT 200 NOT NULL,
+    sweep_cadence_hours integer DEFAULT 24 NOT NULL,
+    target_netuid integer DEFAULT 118 NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_0725 CHECK ((parent_revision >= 0)),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_585b CHECK ((mode = ANY (ARRAY['off'::text, 'shadow'::text, 'enforce'::text]))),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_710d CHECK ((length(TRIM(BOTH FROM reason)) >= 8)),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_8356 CHECK ((target_netuid >= 1)),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_9016 CHECK (((sweep_cadence_hours >= 1) AND (sweep_cadence_hours <= 720))),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_956f CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_b534 CHECK (((min_sweep_rao >= 1) AND (max_sweep_rao >= min_sweep_rao))),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_ebcc CHECK (((buyback_burn_bps >= 0) AND (buyback_burn_bps <= 10000))),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_fddc CHECK (((max_slippage_bps >= 10) AND (max_slippage_bps <= 1500))),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_fe5a CHECK ((burn_action = ANY (ARRAY['burn_alpha'::text, 'recycle_alpha'::text])))
+);
+
+
+--
+-- Name: submission_fee_buyback_revisions_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.submission_fee_buyback_revisions_revision_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: submission_fee_buyback_revisions_revision_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.submission_fee_buyback_revisions_revision_seq OWNED BY public.submission_fee_buyback_revisions.revision;
 
 
 --
@@ -8863,6 +10291,7 @@ CREATE TABLE public.validator_heartbeats (
     updater_status jsonb,
     weights_fold jsonb,
     host_specs jsonb,
+    cathedral_verifier jsonb,
     CONSTRAINT validator_heartbeats_code_digest_length_check CHECK ((length(code_digest) = 64)),
     CONSTRAINT validator_heartbeats_protocol_version_check CHECK ((protocol_version > 0)),
     CONSTRAINT validator_heartbeats_signature_length_check CHECK ((length(signature) = 128)),
@@ -9079,7 +10508,7 @@ CREATE TABLE public.validator_tickets (
     CONSTRAINT ck_validator_tickets_validator_tickets_failure_reason CHECK (((failure_reason IS NULL) OR (failure_reason = ANY (ARRAY['infrastructure'::text, 'scoring_error'::text, 'sandbox_oom'::text])))),
     CONSTRAINT ck_validator_tickets_validator_tickets_infra_retry_gran_aa85 CHECK ((infra_retry_grants >= 0)),
     CONSTRAINT ck_validator_tickets_validator_tickets_purpose_revision_df08 CHECK ((purpose_revision >= 0)),
-    CONSTRAINT ck_validator_tickets_validator_tickets_purpose_valid CHECK ((purpose = ANY (ARRAY['legacy_unclassified'::text, 'canonical_quorum'::text, 'continual_retest'::text, 'benchmark_canary'::text, 'generator_round'::text]))),
+    CONSTRAINT ck_validator_tickets_validator_tickets_purpose_valid CHECK ((purpose = ANY (ARRAY['legacy_unclassified'::text, 'canonical_quorum'::text, 'continual_retest'::text, 'benchmark_canary'::text, 'generator_round'::text, 'cathedral_eval'::text]))),
     CONSTRAINT ck_validator_tickets_validator_tickets_seed_nonnegative CHECK (((seed IS NULL) OR (seed >= 0))),
     CONSTRAINT ck_validator_tickets_validator_tickets_slot_id CHECK ((slot_id = ANY (ARRAY['slot-0'::text, 'slot-1'::text, 'slot-2'::text, 'slot-3'::text, 'slot-4'::text, 'slot-5'::text, 'slot-6'::text, 'slot-7'::text]))),
     CONSTRAINT validator_tickets_attempt_count_nonnegative CHECK ((attempt_count >= 0)),
@@ -9140,6 +10569,57 @@ CREATE TABLE public.validator_weights_fold_history (
 
 
 --
+-- Name: watcher_events; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.watcher_events (
+    seq bigint NOT NULL,
+    event_id uuid NOT NULL,
+    run_id text NOT NULL,
+    kind text NOT NULL,
+    summary text,
+    agent_id uuid,
+    hotkey text,
+    github_repo text,
+    pr_number integer,
+    issue_number integer,
+    job_id text,
+    external_url text,
+    dedupe_key text,
+    details jsonb,
+    actor text NOT NULL,
+    client_name text,
+    payload_sha256 text NOT NULL,
+    occurred_at timestamp with time zone,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    redacted_at timestamp with time zone,
+    CONSTRAINT ck_watcher_events_actor CHECK ((length(TRIM(BOTH FROM actor)) >= 1)),
+    CONSTRAINT ck_watcher_events_details CHECK ((((redacted_at IS NULL) AND (details IS NOT NULL)) OR ((redacted_at IS NOT NULL) AND (details IS NULL)))),
+    CONSTRAINT ck_watcher_events_external_url CHECK (((external_url IS NULL) OR (external_url ~~ 'https://%'::text))),
+    CONSTRAINT ck_watcher_events_issue_number CHECK (((issue_number IS NULL) OR (issue_number > 0))),
+    CONSTRAINT ck_watcher_events_kind CHECK ((kind = ANY (ARRAY['observation'::text, 'decision'::text, 'miner_reply'::text, 'issue_filed'::text, 'job_dispatched'::text, 'review_requested'::text, 'skipped'::text, 'error'::text]))),
+    CONSTRAINT ck_watcher_events_payload_sha256 CHECK ((payload_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_watcher_events_pr_number CHECK (((pr_number IS NULL) OR (pr_number > 0))),
+    CONSTRAINT ck_watcher_events_run_id CHECK (((length(TRIM(BOTH FROM run_id)) >= 1) AND (length(TRIM(BOTH FROM run_id)) <= 200))),
+    CONSTRAINT ck_watcher_events_summary CHECK ((((redacted_at IS NULL) AND (summary IS NOT NULL) AND ((length(TRIM(BOTH FROM summary)) >= 1) AND (length(TRIM(BOTH FROM summary)) <= 4000))) OR ((redacted_at IS NOT NULL) AND (summary IS NULL))))
+);
+
+
+--
+-- Name: watcher_events_seq_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.watcher_events ALTER COLUMN seq ADD GENERATED BY DEFAULT AS IDENTITY (
+    SEQUENCE NAME public.watcher_events_seq_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: admin_activity id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -9165,6 +10645,13 @@ ALTER TABLE ONLY public.artifact_release_settings_revisions ALTER COLUMN revisio
 --
 
 ALTER TABLE ONLY public.burn_settings_revisions ALTER COLUMN revision SET DEFAULT nextval('public.burn_settings_revisions_revision_seq'::regclass);
+
+
+--
+-- Name: cathedral_eval_settings id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cathedral_eval_settings ALTER COLUMN id SET DEFAULT nextval('public.cathedral_eval_settings_id_seq'::regclass);
 
 
 --
@@ -9207,6 +10694,13 @@ ALTER TABLE ONLY public.copy_court_settings_revisions ALTER COLUMN revision SET 
 --
 
 ALTER TABLE ONLY public.core_qualification_policy_revisions ALTER COLUMN revision SET DEFAULT nextval('public.core_qualification_policy_revisions_revision_seq'::regclass);
+
+
+--
+-- Name: dueling_slice_archive_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dueling_slice_archive_settings_revisions ALTER COLUMN revision SET DEFAULT nextval('public.dueling_slice_archive_settings_revisions_revision_seq'::regclass);
 
 
 --
@@ -9273,6 +10767,13 @@ ALTER TABLE ONLY public.generator_operator_actions ALTER COLUMN id SET DEFAULT n
 
 
 --
+-- Name: generator_payment_replay_state id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_payment_replay_state ALTER COLUMN id SET DEFAULT nextval('public.generator_payment_replay_state_id_seq'::regclass);
+
+
+--
 -- Name: generator_prescreens prescreen_index; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -9315,6 +10816,20 @@ ALTER TABLE ONLY public.inference_concurrency_settings_revisions ALTER COLUMN re
 
 
 --
+-- Name: mac_compute_im_settings id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_im_settings ALTER COLUMN id SET DEFAULT nextval('public.mac_compute_im_settings_id_seq'::regclass);
+
+
+--
+-- Name: mac_compute_im_settings_revisions version; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_im_settings_revisions ALTER COLUMN version SET DEFAULT nextval('public.mac_compute_im_settings_revisions_version_seq'::regclass);
+
+
+--
 -- Name: model_context_operator_actions id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -9326,6 +10841,34 @@ ALTER TABLE ONLY public.model_context_operator_actions ALTER COLUMN id SET DEFAU
 --
 
 ALTER TABLE ONLY public.model_context_settings_revisions ALTER COLUMN revision SET DEFAULT nextval('public.model_context_settings_revisions_revision_seq'::regclass);
+
+
+--
+-- Name: model_training_operator_actions id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_operator_actions ALTER COLUMN id SET DEFAULT nextval('public.model_training_operator_actions_id_seq'::regclass);
+
+
+--
+-- Name: model_training_penalties id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_penalties ALTER COLUMN id SET DEFAULT nextval('public.model_training_penalties_id_seq'::regclass);
+
+
+--
+-- Name: model_training_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_settings_revisions ALTER COLUMN revision SET DEFAULT nextval('public.model_training_settings_revisions_revision_seq'::regclass);
+
+
+--
+-- Name: popi_settings id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_settings ALTER COLUMN id SET DEFAULT nextval('public.popi_settings_id_seq'::regclass);
 
 
 --
@@ -9385,6 +10928,13 @@ ALTER TABLE ONLY public.screening_review_deadline_activations ALTER COLUMN revis
 
 
 --
+-- Name: sn118_infra_cost_revisions revision; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.sn118_infra_cost_revisions ALTER COLUMN revision SET DEFAULT nextval('public.sn118_infra_cost_revisions_revision_seq'::regclass);
+
+
+--
 -- Name: source_emission_collector_cursors netuid; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -9396,6 +10946,13 @@ ALTER TABLE ONLY public.source_emission_collector_cursors ALTER COLUMN netuid SE
 --
 
 ALTER TABLE ONLY public.submission_deposit_address_revisions ALTER COLUMN revision SET DEFAULT nextval('public.submission_deposit_address_revisions_revision_seq'::regclass);
+
+
+--
+-- Name: submission_fee_buyback_revisions revision; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.submission_fee_buyback_revisions ALTER COLUMN revision SET DEFAULT nextval('public.submission_fee_buyback_revisions_revision_seq'::regclass);
 
 
 --
@@ -9571,6 +11128,46 @@ ALTER TABLE public.benchmark_rollouts
 
 ALTER TABLE ONLY public.burn_settings_revisions
     ADD CONSTRAINT burn_settings_scope_parent_key UNIQUE (scope, parent_revision);
+
+
+--
+-- Name: cathedral_eval_attestations cathedral_eval_attestations_bundle_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cathedral_eval_attestations
+    ADD CONSTRAINT cathedral_eval_attestations_bundle_key UNIQUE (bundle_sha256);
+
+
+--
+-- Name: cathedral_eval_attestations cathedral_eval_attestations_lease_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cathedral_eval_attestations
+    ADD CONSTRAINT cathedral_eval_attestations_lease_key UNIQUE (lease_id);
+
+
+--
+-- Name: cathedral_eval_leases cathedral_eval_leases_nonce_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cathedral_eval_leases
+    ADD CONSTRAINT cathedral_eval_leases_nonce_key UNIQUE (nonce_hex);
+
+
+--
+-- Name: cathedral_eval_settings_audit cathedral_eval_settings_audit_version_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cathedral_eval_settings_audit
+    ADD CONSTRAINT cathedral_eval_settings_audit_version_key UNIQUE (version);
+
+
+--
+-- Name: cathedral_eval_validator_verdicts cathedral_eval_validator_verdicts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cathedral_eval_validator_verdicts
+    ADD CONSTRAINT cathedral_eval_validator_verdicts_pkey PRIMARY KEY (bundle_sha256, validator_hotkey);
 
 
 --
@@ -10286,6 +11883,14 @@ ALTER TABLE ONLY public.dueling_seasons
 
 
 --
+-- Name: dueling_slice_archive_settings_revisions dueling_slice_archive_settings_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dueling_slice_archive_settings_revisions
+    ADD CONSTRAINT dueling_slice_archive_settings_parent_key UNIQUE (parent_revision);
+
+
+--
 -- Name: dueling_slice_preparations dueling_slice_preparations_seed_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10478,6 +12083,14 @@ ALTER TABLE ONLY public.ledger_epoch_snapshots
 
 
 --
+-- Name: mac_compute_nodes mac_compute_nodes_fingerprint_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_nodes
+    ADD CONSTRAINT mac_compute_nodes_fingerprint_uq UNIQUE (node_fingerprint);
+
+
+--
 -- Name: miner_avatar_nonces miner_avatar_nonces_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10587,6 +12200,30 @@ ALTER TABLE ONLY public.miner_sessions
 
 ALTER TABLE ONLY public.model_context_settings_revisions
     ADD CONSTRAINT model_context_settings_scope_parent_key UNIQUE (scope, parent_revision);
+
+
+--
+-- Name: model_training_credit_charges model_training_credit_charges_idem_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_credit_charges
+    ADD CONSTRAINT model_training_credit_charges_idem_key UNIQUE (idempotency_key);
+
+
+--
+-- Name: model_training_penalties model_training_penalties_submission; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_penalties
+    ADD CONSTRAINT model_training_penalties_submission UNIQUE (submission_id);
+
+
+--
+-- Name: model_training_settings_revisions model_training_settings_scope_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_settings_revisions
+    ADD CONSTRAINT model_training_settings_scope_parent_key UNIQUE (scope, parent_revision);
 
 
 --
@@ -10974,6 +12611,38 @@ ALTER TABLE ONLY public.burn_settings_revisions
 
 
 --
+-- Name: cathedral_eval_attestations pk_cathedral_eval_attestations; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cathedral_eval_attestations
+    ADD CONSTRAINT pk_cathedral_eval_attestations PRIMARY KEY (id);
+
+
+--
+-- Name: cathedral_eval_leases pk_cathedral_eval_leases; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cathedral_eval_leases
+    ADD CONSTRAINT pk_cathedral_eval_leases PRIMARY KEY (lease_id);
+
+
+--
+-- Name: cathedral_eval_settings pk_cathedral_eval_settings; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cathedral_eval_settings
+    ADD CONSTRAINT pk_cathedral_eval_settings PRIMARY KEY (id);
+
+
+--
+-- Name: cathedral_eval_settings_audit pk_cathedral_eval_settings_audit; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cathedral_eval_settings_audit
+    ADD CONSTRAINT pk_cathedral_eval_settings_audit PRIMARY KEY (id);
+
+
+--
 -- Name: cla_settings_revisions pk_cla_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -11286,6 +12955,14 @@ ALTER TABLE ONLY public.core_qualification_policy_revisions
 
 
 --
+-- Name: database_disk_samples pk_database_disk_samples; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.database_disk_samples
+    ADD CONSTRAINT pk_database_disk_samples PRIMARY KEY (id);
+
+
+--
 -- Name: dueling_season_batteries pk_dueling_season_batteries; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -11307,6 +12984,22 @@ ALTER TABLE ONLY public.dueling_season_commitment_publications
 
 ALTER TABLE ONLY public.dueling_seasons
     ADD CONSTRAINT pk_dueling_seasons PRIMARY KEY (id);
+
+
+--
+-- Name: dueling_slice_archive_settings_revisions pk_dueling_slice_archive_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dueling_slice_archive_settings_revisions
+    ADD CONSTRAINT pk_dueling_slice_archive_settings_revisions PRIMARY KEY (revision);
+
+
+--
+-- Name: dueling_slice_archive_state pk_dueling_slice_archive_state; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dueling_slice_archive_state
+    ADD CONSTRAINT pk_dueling_slice_archive_state PRIMARY KEY (id);
 
 
 --
@@ -11494,6 +13187,14 @@ ALTER TABLE ONLY public.generator_operator_actions
 
 
 --
+-- Name: generator_payment_replay_state pk_generator_payment_replay_state; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_payment_replay_state
+    ADD CONSTRAINT pk_generator_payment_replay_state PRIMARY KEY (id);
+
+
+--
 -- Name: generator_prescreen_attempts pk_generator_prescreen_attempts; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -11678,6 +13379,54 @@ ALTER TABLE ONLY public.ledger_epoch_snapshots
 
 
 --
+-- Name: mac_compute_challenges pk_mac_compute_challenges; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_challenges
+    ADD CONSTRAINT pk_mac_compute_challenges PRIMARY KEY (challenge);
+
+
+--
+-- Name: mac_compute_im_settings pk_mac_compute_im_settings; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_im_settings
+    ADD CONSTRAINT pk_mac_compute_im_settings PRIMARY KEY (id);
+
+
+--
+-- Name: mac_compute_im_settings_revisions pk_mac_compute_im_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_im_settings_revisions
+    ADD CONSTRAINT pk_mac_compute_im_settings_revisions PRIMARY KEY (version);
+
+
+--
+-- Name: mac_compute_lease_outcomes pk_mac_compute_lease_outcomes; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_lease_outcomes
+    ADD CONSTRAINT pk_mac_compute_lease_outcomes PRIMARY KEY (event_id);
+
+
+--
+-- Name: mac_compute_nodes pk_mac_compute_nodes; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_nodes
+    ADD CONSTRAINT pk_mac_compute_nodes PRIMARY KEY (node_id);
+
+
+--
+-- Name: mac_compute_probe_receipts pk_mac_compute_probe_receipts; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_probe_receipts
+    ADD CONSTRAINT pk_mac_compute_probe_receipts PRIMARY KEY (receipt_id);
+
+
+--
 -- Name: miner_ditto_link_attempts pk_miner_ditto_link_attempts; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -11782,6 +13531,70 @@ ALTER TABLE ONLY public.model_context_submissions
 
 
 --
+-- Name: model_training_credit_charges pk_model_training_credit_charges; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_credit_charges
+    ADD CONSTRAINT pk_model_training_credit_charges PRIMARY KEY (charge_id);
+
+
+--
+-- Name: model_training_operator_actions pk_model_training_operator_actions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_operator_actions
+    ADD CONSTRAINT pk_model_training_operator_actions PRIMARY KEY (id);
+
+
+--
+-- Name: model_training_penalties pk_model_training_penalties; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_penalties
+    ADD CONSTRAINT pk_model_training_penalties PRIMARY KEY (id);
+
+
+--
+-- Name: model_training_runs pk_model_training_runs; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_runs
+    ADD CONSTRAINT pk_model_training_runs PRIMARY KEY (run_id);
+
+
+--
+-- Name: model_training_scorer_heartbeats pk_model_training_scorer_heartbeats; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_scorer_heartbeats
+    ADD CONSTRAINT pk_model_training_scorer_heartbeats PRIMARY KEY (scorer_id);
+
+
+--
+-- Name: model_training_seasons pk_model_training_seasons; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_seasons
+    ADD CONSTRAINT pk_model_training_seasons PRIMARY KEY (season);
+
+
+--
+-- Name: model_training_settings_revisions pk_model_training_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_settings_revisions
+    ADD CONSTRAINT pk_model_training_settings_revisions PRIMARY KEY (revision);
+
+
+--
+-- Name: model_training_submissions pk_model_training_submissions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_submissions
+    ADD CONSTRAINT pk_model_training_submissions PRIMARY KEY (submission_id);
+
+
+--
 -- Name: outage_sweep_runs pk_outage_sweep_runs; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -11795,6 +13608,54 @@ ALTER TABLE ONLY public.outage_sweep_runs
 
 ALTER TABLE ONLY public.owner_submission_cooldown_revisions
     ADD CONSTRAINT pk_owner_submission_cooldown_revisions PRIMARY KEY (revision_id);
+
+
+--
+-- Name: popi_capabilities pk_popi_capabilities; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_capabilities
+    ADD CONSTRAINT pk_popi_capabilities PRIMARY KEY (slug);
+
+
+--
+-- Name: popi_evaluations pk_popi_evaluations; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_evaluations
+    ADD CONSTRAINT pk_popi_evaluations PRIMARY KEY (evaluation_id);
+
+
+--
+-- Name: popi_impact_records pk_popi_impact_records; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_impact_records
+    ADD CONSTRAINT pk_popi_impact_records PRIMARY KEY (impact_record_id);
+
+
+--
+-- Name: popi_receipts pk_popi_receipts; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_receipts
+    ADD CONSTRAINT pk_popi_receipts PRIMARY KEY (receipt_id);
+
+
+--
+-- Name: popi_settings pk_popi_settings; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_settings
+    ADD CONSTRAINT pk_popi_settings PRIMARY KEY (id);
+
+
+--
+-- Name: popi_settings_audit pk_popi_settings_audit; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_settings_audit
+    ADD CONSTRAINT pk_popi_settings_audit PRIMARY KEY (id);
 
 
 --
@@ -12046,6 +13907,22 @@ ALTER TABLE ONLY public.screening_verification_replays
 
 
 --
+-- Name: sn118_infra_cost_revisions pk_sn118_infra_cost_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.sn118_infra_cost_revisions
+    ADD CONSTRAINT pk_sn118_infra_cost_revisions PRIMARY KEY (revision);
+
+
+--
+-- Name: sn118_infra_cost_settings pk_sn118_infra_cost_settings; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.sn118_infra_cost_settings
+    ADD CONSTRAINT pk_sn118_infra_cost_settings PRIMARY KEY (id);
+
+
+--
 -- Name: source_emission_collector_cursors pk_source_emission_collector_cursors; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -12083,6 +13960,22 @@ ALTER TABLE ONLY public.source_emission_vector_bindings
 
 ALTER TABLE ONLY public.submission_deposit_address_revisions
     ADD CONSTRAINT pk_submission_deposit_address_revisions PRIMARY KEY (revision);
+
+
+--
+-- Name: submission_fee_buyback_executions pk_submission_fee_buyback_executions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.submission_fee_buyback_executions
+    ADD CONSTRAINT pk_submission_fee_buyback_executions PRIMARY KEY (execution_id);
+
+
+--
+-- Name: submission_fee_buyback_revisions pk_submission_fee_buyback_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.submission_fee_buyback_revisions
+    ADD CONSTRAINT pk_submission_fee_buyback_revisions PRIMARY KEY (revision);
 
 
 --
@@ -12374,6 +14267,30 @@ ALTER TABLE ONLY public.validator_weights_fold_history
 
 
 --
+-- Name: watcher_events pk_watcher_events; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.watcher_events
+    ADD CONSTRAINT pk_watcher_events PRIMARY KEY (seq);
+
+
+--
+-- Name: popi_impact_records popi_impact_records_supersedes_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_impact_records
+    ADD CONSTRAINT popi_impact_records_supersedes_uq UNIQUE (supersedes_id);
+
+
+--
+-- Name: popi_receipts popi_receipts_submission_feature_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_receipts
+    ADD CONSTRAINT popi_receipts_submission_feature_uq UNIQUE (track, submission_id, feature_slug);
+
+
+--
 -- Name: provider_outage_circuits provider_outage_circuits_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -12635,6 +14552,22 @@ ALTER TABLE ONLY public.screening_review_windows
 
 ALTER TABLE ONLY public.submission_deposit_address_revisions
     ADD CONSTRAINT submission_deposit_address_parent_revision_key UNIQUE (parent_revision);
+
+
+--
+-- Name: submission_fee_buyback_executions submission_fee_buyback_exec_chain_proof_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.submission_fee_buyback_executions
+    ADD CONSTRAINT submission_fee_buyback_exec_chain_proof_key UNIQUE (block_hash, extrinsic_index);
+
+
+--
+-- Name: submission_fee_buyback_revisions submission_fee_buyback_rev_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.submission_fee_buyback_revisions
+    ADD CONSTRAINT submission_fee_buyback_rev_parent_key UNIQUE (parent_revision);
 
 
 --
@@ -13254,6 +15187,14 @@ ALTER TABLE ONLY public.validator_weight_receipts
 
 
 --
+-- Name: watcher_events uq_watcher_events_event_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.watcher_events
+    ADD CONSTRAINT uq_watcher_events_event_id UNIQUE (event_id);
+
+
+--
 -- Name: v13_replay_private_generation_groups v13rpg_replay_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -13563,6 +15504,20 @@ CREATE INDEX bounty_transfer_reconciliations_transfer_idx ON public.bounty_trans
 
 
 --
+-- Name: bounty_transfers_idempotency_key_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX bounty_transfers_idempotency_key_idx ON public.bounty_transfers USING btree (idempotency_key) WHERE ((idempotency_key IS NOT NULL) AND (simulated = false));
+
+
+--
+-- Name: bounty_transfers_live_external_receipt_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX bounty_transfers_live_external_receipt_idx ON public.bounty_transfers USING btree (external_receipt) WHERE ((external_receipt IS NOT NULL) AND (simulated = false));
+
+
+--
 -- Name: bounty_transfers_live_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -13581,6 +15536,48 @@ CREATE UNIQUE INDEX bounty_transfers_live_receipt_idx ON public.bounty_transfers
 --
 
 CREATE UNIQUE INDEX burn_settings_scope_revision_idx ON public.burn_settings_revisions USING btree (scope, revision);
+
+
+--
+-- Name: cathedral_eval_attestations_agent_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX cathedral_eval_attestations_agent_idx ON public.cathedral_eval_attestations USING btree (agent_id, id);
+
+
+--
+-- Name: cathedral_eval_attestations_verdict_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX cathedral_eval_attestations_verdict_idx ON public.cathedral_eval_attestations USING btree (platform_verdict, id);
+
+
+--
+-- Name: cathedral_eval_leases_agent_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX cathedral_eval_leases_agent_idx ON public.cathedral_eval_leases USING btree (agent_id, created_at);
+
+
+--
+-- Name: cathedral_eval_leases_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX cathedral_eval_leases_created_idx ON public.cathedral_eval_leases USING btree (created_at);
+
+
+--
+-- Name: cathedral_eval_leases_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX cathedral_eval_leases_status_idx ON public.cathedral_eval_leases USING btree (status);
+
+
+--
+-- Name: cathedral_eval_validator_verdicts_hotkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX cathedral_eval_validator_verdicts_hotkey_idx ON public.cathedral_eval_validator_verdicts USING btree (validator_hotkey, reported_at);
 
 
 --
@@ -13924,6 +15921,13 @@ CREATE INDEX core_qualification_observations_agent_bench_sequence_idx ON public.
 --
 
 CREATE UNIQUE INDEX core_qualification_policy_bench_revision_idx ON public.core_qualification_policy_revisions USING btree (bench_version, revision);
+
+
+--
+-- Name: database_disk_samples_source_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX database_disk_samples_source_idx ON public.database_disk_samples USING btree (source, observed_at);
 
 
 --
@@ -14368,10 +16372,115 @@ CREATE INDEX ix_private_benchmark_preparation_claim ON public.private_benchmark_
 
 
 --
+-- Name: ix_watcher_events_actor_recorded_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_watcher_events_actor_recorded_at ON public.watcher_events USING btree (actor, recorded_at);
+
+
+--
+-- Name: ix_watcher_events_agent_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_watcher_events_agent_id ON public.watcher_events USING btree (agent_id) WHERE (agent_id IS NOT NULL);
+
+
+--
+-- Name: ix_watcher_events_dedupe_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_watcher_events_dedupe_key ON public.watcher_events USING btree (dedupe_key) WHERE (dedupe_key IS NOT NULL);
+
+
+--
+-- Name: ix_watcher_events_hotkey; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_watcher_events_hotkey ON public.watcher_events USING btree (hotkey) WHERE (hotkey IS NOT NULL);
+
+
+--
+-- Name: ix_watcher_events_kind; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_watcher_events_kind ON public.watcher_events USING btree (kind, seq);
+
+
+--
+-- Name: ix_watcher_events_recorded_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_watcher_events_recorded_at ON public.watcher_events USING btree (recorded_at);
+
+
+--
+-- Name: ix_watcher_events_run_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_watcher_events_run_id ON public.watcher_events USING btree (run_id, seq);
+
+
+--
 -- Name: ledger_epoch_snapshots_recent_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX ledger_epoch_snapshots_recent_idx ON public.ledger_epoch_snapshots USING btree (netuid, epoch_index DESC);
+
+
+--
+-- Name: mac_compute_challenges_hotkey_expires_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mac_compute_challenges_hotkey_expires_idx ON public.mac_compute_challenges USING btree (miner_hotkey, expires_at);
+
+
+--
+-- Name: mac_compute_im_settings_revisions_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mac_compute_im_settings_revisions_created_idx ON public.mac_compute_im_settings_revisions USING btree (created_at);
+
+
+--
+-- Name: mac_compute_lease_outcomes_node_occurred_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mac_compute_lease_outcomes_node_occurred_idx ON public.mac_compute_lease_outcomes USING btree (node_id, occurred_at);
+
+
+--
+-- Name: mac_compute_lease_outcomes_node_outcome_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mac_compute_lease_outcomes_node_outcome_idx ON public.mac_compute_lease_outcomes USING btree (node_id, outcome, occurred_at);
+
+
+--
+-- Name: mac_compute_nodes_owner_hotkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mac_compute_nodes_owner_hotkey_idx ON public.mac_compute_nodes USING btree (owner_hotkey);
+
+
+--
+-- Name: mac_compute_nodes_shadow_score_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mac_compute_nodes_shadow_score_idx ON public.mac_compute_nodes USING btree (shadow_score);
+
+
+--
+-- Name: mac_compute_nodes_status_tier2_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mac_compute_nodes_status_tier2_idx ON public.mac_compute_nodes USING btree (status, tier2_eligible);
+
+
+--
+-- Name: mac_compute_probe_receipts_node_recorded_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mac_compute_probe_receipts_node_recorded_idx ON public.mac_compute_probe_receipts USING btree (node_id, recorded_at);
 
 
 --
@@ -14543,6 +16652,104 @@ CREATE INDEX model_context_submissions_weights_idx ON public.model_context_submi
 
 
 --
+-- Name: model_training_credit_charges_submission_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_credit_charges_submission_idx ON public.model_training_credit_charges USING btree (submission_id, created_at DESC);
+
+
+--
+-- Name: model_training_operator_actions_subject_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_operator_actions_subject_idx ON public.model_training_operator_actions USING btree (subject, created_at DESC);
+
+
+--
+-- Name: model_training_penalties_coldkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_penalties_coldkey_idx ON public.model_training_penalties USING btree (coldkey, until DESC);
+
+
+--
+-- Name: model_training_penalties_hotkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_penalties_hotkey_idx ON public.model_training_penalties USING btree (hotkey, until DESC);
+
+
+--
+-- Name: model_training_runs_open_reference_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX model_training_runs_open_reference_key ON public.model_training_runs USING btree (season, base_id) WHERE ((kind = 'reference'::text) AND (status = ANY (ARRAY['queued'::text, 'leased'::text])));
+
+
+--
+-- Name: model_training_runs_open_submission_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX model_training_runs_open_submission_key ON public.model_training_runs USING btree (submission_id, season) WHERE ((submission_id IS NOT NULL) AND (status = ANY (ARRAY['queued'::text, 'leased'::text])));
+
+
+--
+-- Name: model_training_runs_season_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_runs_season_status_idx ON public.model_training_runs USING btree (season, status, created_at);
+
+
+--
+-- Name: model_training_seasons_open_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX model_training_seasons_open_key ON public.model_training_seasons USING btree (((closed_at IS NULL))) WHERE (closed_at IS NULL);
+
+
+--
+-- Name: model_training_submissions_attestation_run_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX model_training_submissions_attestation_run_key ON public.model_training_submissions USING btree (attestation_run_id) WHERE (attestation_run_id IS NOT NULL);
+
+
+--
+-- Name: model_training_submissions_bundle_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_submissions_bundle_idx ON public.model_training_submissions USING btree (canonical_bundle_sha256);
+
+
+--
+-- Name: model_training_submissions_hotkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_submissions_hotkey_idx ON public.model_training_submissions USING btree (hotkey, created_at DESC);
+
+
+--
+-- Name: model_training_submissions_manifest_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_submissions_manifest_idx ON public.model_training_submissions USING btree (manifest_sha256);
+
+
+--
+-- Name: model_training_submissions_release_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_submissions_release_idx ON public.model_training_submissions USING btree (release_status, release_at);
+
+
+--
+-- Name: model_training_submissions_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_submissions_status_idx ON public.model_training_submissions USING btree (status, created_at);
+
+
+--
 -- Name: name_claim_endorsements_claim_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -14606,6 +16813,83 @@ CREATE INDEX owner_attestations_lo_idx ON public.owner_attestations USING btree 
 
 
 --
+-- Name: popi_capabilities_track_shipped_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_capabilities_track_shipped_idx ON public.popi_capabilities USING btree (track, shipped_at);
+
+
+--
+-- Name: popi_evaluations_evaluated_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_evaluations_evaluated_at_idx ON public.popi_evaluations USING btree (evaluated_at);
+
+
+--
+-- Name: popi_evaluations_gate_slice_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_evaluations_gate_slice_idx ON public.popi_evaluations USING btree (gate_slice_eligible, evaluated_at);
+
+
+--
+-- Name: popi_evaluations_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_evaluations_status_idx ON public.popi_evaluations USING btree (council_status, evaluated_at);
+
+
+--
+-- Name: popi_evaluations_submission_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_evaluations_submission_idx ON public.popi_evaluations USING btree (submission_id);
+
+
+--
+-- Name: popi_evaluations_track_eval_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_evaluations_track_eval_idx ON public.popi_evaluations USING btree (track, evaluated_at);
+
+
+--
+-- Name: popi_impact_records_feature_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_impact_records_feature_idx ON public.popi_impact_records USING btree (submission_id, feature_slug, created_at);
+
+
+--
+-- Name: popi_impact_records_root_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX popi_impact_records_root_uq ON public.popi_impact_records USING btree (submission_id, feature_slug) WHERE (supersedes_id IS NULL);
+
+
+--
+-- Name: popi_receipts_coldkey_shipped_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_receipts_coldkey_shipped_idx ON public.popi_receipts USING btree (miner_coldkey, shipped_at);
+
+
+--
+-- Name: popi_receipts_hotkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_receipts_hotkey_idx ON public.popi_receipts USING btree (miner_hotkey);
+
+
+--
+-- Name: popi_receipts_track_shipped_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_receipts_track_shipped_idx ON public.popi_receipts USING btree (track, shipped_at);
+
+
+--
 -- Name: queue_policy_settings_scope_revision_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -14659,6 +16943,13 @@ CREATE INDEX score_audit_log_agent_id_idx ON public.score_audit_log USING btree 
 --
 
 CREATE INDEX score_audit_log_event_agent_idx ON public.score_audit_log USING btree (event, agent_id);
+
+
+--
+-- Name: score_audit_log_validator_retest_latest_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX score_audit_log_validator_retest_latest_idx ON public.score_audit_log USING btree (validator_hotkey, agent_id, seq DESC) WHERE ((validator_hotkey IS NOT NULL) AND (event = ANY (ARRAY['score_retest_queued'::text, 'score_retest_requested'::text, 'score_invalidated'::text, 'score_retest_released'::text])));
 
 
 --
@@ -14914,6 +17205,13 @@ CREATE INDEX screening_review_usage_recorded_idx ON public.screening_review_usag
 
 
 --
+-- Name: sn118_infra_cost_revisions_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX sn118_infra_cost_revisions_created_idx ON public.sn118_infra_cost_revisions USING btree (created_at);
+
+
+--
 -- Name: srda_policy_activate_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -14953,6 +17251,13 @@ CREATE UNIQUE INDEX srpk_one_active_instance_idx ON public.screener_replay_proce
 --
 
 CREATE INDEX srpn_consumed_at_idx ON public.screener_replay_process_nonces USING btree (consumed_at);
+
+
+--
+-- Name: submission_fee_buyback_exec_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX submission_fee_buyback_exec_created_idx ON public.submission_fee_buyback_executions USING btree (created_at DESC);
 
 
 --
@@ -15999,6 +18304,20 @@ CREATE TRIGGER miner_github_operator_revocations_no_truncate BEFORE TRUNCATE ON 
 
 
 --
+-- Name: popi_impact_records popi_impact_records_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER popi_impact_records_immutable BEFORE DELETE OR UPDATE ON public.popi_impact_records FOR EACH ROW EXECUTE FUNCTION public.guard_popi_impact_records_append_only();
+
+
+--
+-- Name: popi_impact_records popi_impact_records_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER popi_impact_records_no_truncate BEFORE TRUNCATE ON public.popi_impact_records FOR EACH STATEMENT EXECUTE FUNCTION public.guard_popi_impact_records_append_only();
+
+
+--
 -- Name: private_benchmark_datasets private_benchmark_dataset_immutable; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -16066,6 +18385,34 @@ CREATE TRIGGER screening_review_events_immutable BEFORE DELETE OR UPDATE ON publ
 --
 
 CREATE TRIGGER screening_verification_replay_private_receipts_immutable BEFORE DELETE OR UPDATE ON public.screening_verification_replay_private_receipts FOR EACH ROW EXECUTE FUNCTION public.reject_v13_private_generation_mutation();
+
+
+--
+-- Name: sn118_infra_cost_revisions sn118_infra_cost_revisions_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER sn118_infra_cost_revisions_immutable BEFORE DELETE OR UPDATE ON public.sn118_infra_cost_revisions FOR EACH ROW EXECUTE FUNCTION public.sn118_infra_cost_revisions_immutable();
+
+
+--
+-- Name: sn118_infra_cost_revisions sn118_infra_cost_revisions_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER sn118_infra_cost_revisions_no_truncate BEFORE TRUNCATE ON public.sn118_infra_cost_revisions FOR EACH STATEMENT EXECUTE FUNCTION public.sn118_infra_cost_revisions_immutable();
+
+
+--
+-- Name: submission_fee_buyback_executions submission_fee_buyback_executions_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER submission_fee_buyback_executions_immutable BEFORE DELETE OR UPDATE ON public.submission_fee_buyback_executions FOR EACH ROW EXECUTE FUNCTION public.submission_fee_buyback_execution_immutable();
+
+
+--
+-- Name: submission_fee_buyback_executions submission_fee_buyback_executions_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER submission_fee_buyback_executions_no_truncate BEFORE TRUNCATE ON public.submission_fee_buyback_executions FOR EACH STATEMENT EXECUTE FUNCTION public.submission_fee_buyback_execution_immutable();
 
 
 --
@@ -16220,6 +18567,13 @@ CREATE TRIGGER verification_replay_binding_immutable BEFORE UPDATE ON public.scr
 --
 
 CREATE TRIGGER verification_replay_receipt_immutable BEFORE DELETE OR UPDATE ON public.screening_verification_replay_receipts FOR EACH ROW EXECUTE FUNCTION public.reject_verification_replay_receipt_change();
+
+
+--
+-- Name: watcher_events watcher_events_append_only_guard; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER watcher_events_append_only_guard BEFORE DELETE OR UPDATE ON public.watcher_events FOR EACH ROW EXECUTE FUNCTION public.guard_watcher_events_append_only();
 
 
 --
@@ -17183,6 +19537,30 @@ ALTER TABLE ONLY public.bounty_withdrawals
 
 
 --
+-- Name: cathedral_eval_attestations fk_cathedral_eval_attestations_lease_id_cathedral_eval_leases; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cathedral_eval_attestations
+    ADD CONSTRAINT fk_cathedral_eval_attestations_lease_id_cathedral_eval_leases FOREIGN KEY (lease_id) REFERENCES public.cathedral_eval_leases(lease_id) ON DELETE CASCADE;
+
+
+--
+-- Name: cathedral_eval_leases fk_cathedral_eval_leases_agent_id_agents; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cathedral_eval_leases
+    ADD CONSTRAINT fk_cathedral_eval_leases_agent_id_agents FOREIGN KEY (agent_id) REFERENCES public.agents(agent_id) ON DELETE CASCADE;
+
+
+--
+-- Name: cathedral_eval_validator_verdicts fk_cathedral_eval_validator_verdicts_bundle_sha256_cath_d8cc; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cathedral_eval_validator_verdicts
+    ADD CONSTRAINT fk_cathedral_eval_validator_verdicts_bundle_sha256_cath_d8cc FOREIGN KEY (bundle_sha256) REFERENCES public.cathedral_eval_attestations(bundle_sha256) ON DELETE CASCADE;
+
+
+--
 -- Name: cla_signatures fk_cla_signatures_cla_version_cla_versions; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -17564,6 +19942,38 @@ ALTER TABLE ONLY public.model_context_runs
 
 ALTER TABLE ONLY public.model_context_runs
     ADD CONSTRAINT fk_model_context_runs_submission_id_model_context_submissions FOREIGN KEY (submission_id) REFERENCES public.model_context_submissions(submission_id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_training_credit_charges fk_model_training_credit_charges_submission_id_model_tr_9d14; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_credit_charges
+    ADD CONSTRAINT fk_model_training_credit_charges_submission_id_model_tr_9d14 FOREIGN KEY (submission_id) REFERENCES public.model_training_submissions(submission_id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_training_runs fk_model_training_runs_season_model_training_seasons; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_runs
+    ADD CONSTRAINT fk_model_training_runs_season_model_training_seasons FOREIGN KEY (season) REFERENCES public.model_training_seasons(season) ON DELETE CASCADE;
+
+
+--
+-- Name: model_training_runs fk_model_training_runs_submission_id_model_training_submissions; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_runs
+    ADD CONSTRAINT fk_model_training_runs_submission_id_model_training_submissions FOREIGN KEY (submission_id) REFERENCES public.model_training_submissions(submission_id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_training_seasons fk_model_training_seasons_king_submission_id_model_trai_3125; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_seasons
+    ADD CONSTRAINT fk_model_training_seasons_king_submission_id_model_trai_3125 FOREIGN KEY (king_submission_id) REFERENCES public.model_training_submissions(submission_id) ON DELETE SET NULL;
 
 
 --
@@ -17999,6 +20409,22 @@ ALTER TABLE ONLY public.harness_memory_observations
 
 
 --
+-- Name: mac_compute_lease_outcomes mac_compute_lease_outcomes_node_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_lease_outcomes
+    ADD CONSTRAINT mac_compute_lease_outcomes_node_fk FOREIGN KEY (node_id) REFERENCES public.mac_compute_nodes(node_id) ON DELETE CASCADE;
+
+
+--
+-- Name: mac_compute_probe_receipts mac_compute_probe_receipts_node_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mac_compute_probe_receipts
+    ADD CONSTRAINT mac_compute_probe_receipts_node_fk FOREIGN KEY (node_id) REFERENCES public.mac_compute_nodes(node_id) ON DELETE CASCADE;
+
+
+--
 -- Name: miner_device_grants miner_device_grants_client_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -18052,6 +20478,38 @@ ALTER TABLE ONLY public.miner_session_tokens
 
 ALTER TABLE ONLY public.name_claim_endorsements
     ADD CONSTRAINT name_claim_endorsements_claim_id_fkey FOREIGN KEY (claim_id) REFERENCES public.name_claims(claim_id) ON DELETE CASCADE;
+
+
+--
+-- Name: popi_impact_records popi_impact_records_evaluation_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_impact_records
+    ADD CONSTRAINT popi_impact_records_evaluation_fkey FOREIGN KEY (evaluation_id) REFERENCES public.popi_evaluations(evaluation_id);
+
+
+--
+-- Name: popi_impact_records popi_impact_records_receipt_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_impact_records
+    ADD CONSTRAINT popi_impact_records_receipt_fkey FOREIGN KEY (receipt_id) REFERENCES public.popi_receipts(receipt_id);
+
+
+--
+-- Name: popi_impact_records popi_impact_records_supersedes_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_impact_records
+    ADD CONSTRAINT popi_impact_records_supersedes_fkey FOREIGN KEY (supersedes_id) REFERENCES public.popi_impact_records(impact_record_id);
+
+
+--
+-- Name: popi_receipts popi_receipts_impact_record_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_receipts
+    ADD CONSTRAINT popi_receipts_impact_record_fkey FOREIGN KEY (impact_record_id) REFERENCES public.popi_impact_records(impact_record_id);
 
 
 --

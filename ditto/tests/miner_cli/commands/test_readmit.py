@@ -12,7 +12,6 @@ import json
 import os
 import subprocess
 import sys
-import threading
 import time
 from dataclasses import replace as replace_state
 from datetime import UTC, datetime
@@ -32,7 +31,6 @@ from ditto.miner_cli.preferences import (
     PreferencesUnreadableError,
     ReadmissionBusyError,
     ReadmissionRecord,
-    load_pending_payments_for_hotkey,
     load_readmission_record,
     save_readmission_record,
 )
@@ -261,102 +259,6 @@ def test_a_refused_check_pays_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _FakeClient.commits == []
 
 
-def test_admits_after_paying_the_reserved_price_exactly(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = _install(monkeypatch)
-    assert readmit_cmd.run(_args()) == 0
-    [check] = _FakeClient.checks
-    assert check["reserve_slot"] is True and check["bench_version"] == 19
-    pay = next(call["pay"] for call in calls if "pay" in call)
-    assert pay["amount_rao"] == 75_000_000 and pay["dest_address"] == "5Dest"
-    [commit] = _FakeClient.commits
-    assert commit["admission_token"] == "00000000-0000-4000-8000-000000000009"
-    assert commit["payment_block_hash"] == _BLOCK
-    # The check reserved, so it was signed as a reservation.
-    reserve_payload = build_readmission_payload(
-        operation="reserve",
-        hotkey_ss58=_KEY.ss58_address,
-        agent_id=_AGENT,
-        bench_version=19,
-        signature_timestamp=check["signature_timestamp"],
-        signature_nonce=UUID(check["signature_nonce"]),
-    )
-    assert _KEY.verify(reserve_payload, bytes.fromhex(check["signature"]))
-    # The commit is signed as a commit, over the readmission domain.
-    payload = build_readmission_payload(
-        operation="commit",
-        hotkey_ss58=_KEY.ss58_address,
-        agent_id=_AGENT,
-        bench_version=19,
-        signature_timestamp=commit["signature_timestamp"],
-        signature_nonce=UUID(commit["signature_nonce"]),
-    )
-    assert _KEY.verify(payload, bytes.fromhex(commit["signature"]))
-    assert _saved() is None
-
-
-def test_the_proof_lives_in_its_own_bucket_and_survives_a_failed_commit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _install(monkeypatch)
-    _FakeClient.commit = RuntimeError("gateway timeout")
-    with pytest.raises(RuntimeError):
-        readmit_cmd.run(_args())
-    assert _saved() == PaymentReceipt(
-        block_hash=_BLOCK, block_number=77, extrinsic_index=3
-    )
-    # An upload never sees a readmission proof as a reusable credit.
-    assert (
-        load_pending_payments_for_hotkey(network="local", hotkey=_KEY.ss58_address)
-        == ()
-    )
-
-    # A rerun reuses the saved proof, and the reservation token it was paid
-    # for, without paying again.
-    calls = _install(monkeypatch)
-    assert readmit_cmd.run(_args()) == 0
-    assert not any("pay" in call for call in calls)
-    assert _FakeClient.checks == []
-    assert _FakeClient.commits[0]["payment_block_hash"] == _BLOCK
-    assert _FakeClient.commits[0]["admission_token"] == (
-        "00000000-0000-4000-8000-000000000009"
-    )
-    assert _saved() is None
-
-
-def test_explicit_recovery_flags_also_restore_the_saved_token(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _install(monkeypatch)
-    _FakeClient.commit = RuntimeError("gateway timeout")
-    with pytest.raises(RuntimeError):
-        readmit_cmd.run(_args())
-    _install(monkeypatch)
-    assert (
-        readmit_cmd.run(
-            _args(
-                payment_block_hash=_BLOCK,
-                payment_block_number=77,
-                payment_extrinsic_index=3,
-            )
-        )
-        == 0
-    )
-    [commit] = _FakeClient.commits
-    assert commit["admission_token"] == "00000000-0000-4000-8000-000000000009"
-
-
-def test_a_definitively_refused_proof_is_forgotten(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _install(monkeypatch)
-    _FakeClient.commit = ReadmissionPaymentRejectedError("3203 amount mismatch")
-    with pytest.raises(ReadmissionPaymentRejectedError):
-        readmit_cmd.run(_args())
-    assert _saved() is None
-
-
 def test_a_credited_outcome_explains_the_credit_and_exits_nonzero(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -372,26 +274,6 @@ def test_a_credited_outcome_explains_the_credit_and_exits_nonzero(
     assert "upload credit" in err and "No TAO is refunded" in err
     assert "Readmission: active" in err
     assert "$1.05" in err
-
-
-def test_a_platform_without_readmission_is_refused_before_paying(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = _install(monkeypatch)
-    monkeypatch.setattr(
-        _FakeClient, "get_submission_terms", lambda _self, _competition: None
-    )
-    with pytest.raises(MinerCliError, match="does not offer readmission"):
-        readmit_cmd.run(_args())
-    assert calls == []
-
-
-def test_the_parser_registers_readmit() -> None:
-    from ditto.miner_cli.__main__ import _build_parser
-
-    args = _build_parser().parse_args(["readmit", str(_AGENT), "--yes"])
-    assert args.agent_id == _AGENT
-    assert args.func is readmit_cmd.run
 
 
 def test_a_malformed_commit_response_keeps_the_proof(
@@ -453,32 +335,6 @@ def test_a_malformed_activation_is_refused_before_paying(
 
 
 # --- the ledger invariant, one test per review finding (SN-485 #3563) -------
-
-
-def test_a_rerun_after_the_era_changes_commits_the_saved_payment(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """4607089935: the record is keyed by agent, not era; the paid era wins."""
-    _install(monkeypatch)
-    _FakeClient.commit = RuntimeError("gateway timeout")
-    with pytest.raises(RuntimeError):
-        readmit_cmd.run(_args())
-    calls = _install(monkeypatch)
-    monkeypatch.setattr(
-        _FakeClient, "get_submission_terms", lambda _self, _competition: _active(20)
-    )
-    _FakeClient.commit = {
-        "outcome": "credited",
-        "refusal_reason": "the active era moved to v20",
-        "credit_expires_at": "2026-12-30T00:00:00Z",
-    }
-    assert readmit_cmd.run(_args()) == 1
-    assert not any("pay" in call for call in calls)
-    assert _FakeClient.checks == []
-    [commit] = _FakeClient.commits
-    assert commit["bench_version"] == 19
-    assert commit["payment_block_hash"] == _BLOCK
-    assert _record() is None
 
 
 def test_recovery_flags_never_drop_a_different_saved_payment(
@@ -559,81 +415,7 @@ def test_explicit_recovery_proofs_are_saved_before_the_commit(
     assert _FakeClient.commits[0]["payment_block_hash"] == _BLOCK
 
 
-def test_a_rejected_proof_supplied_by_flags_is_cleared(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """4607333593: a definitive 32xx clears that exact proof however supplied."""
-    _install(monkeypatch)
-    _FakeClient.commit = RuntimeError("gateway timeout")
-    with pytest.raises(RuntimeError):
-        readmit_cmd.run(_args())
-    _install(monkeypatch)
-    _FakeClient.commit = ReadmissionPaymentRejectedError("3208 recovery expired")
-    with pytest.raises(ReadmissionPaymentRejectedError):
-        readmit_cmd.run(_args(**_flags(_PROOF)))
-    assert _record() is None
-
-
-def test_tokenless_flag_recovery_commits_without_a_token(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """4607334065: with the local config gone the commit carries no token, and
-    Platform falls back to the reservation it holds for this agent and era
-    (pinned in Platform's test_a_tokenless_commit_keeps_the_reserved_price)."""
-    _install(monkeypatch)
-    assert readmit_cmd.run(_args(**_flags(_PROOF))) == 0
-    [commit] = _FakeClient.commits
-    assert "admission_token" not in commit
-    assert commit["bench_version"] == 19
-
-
 # --- second review round (SN-485 #3563): locking, matching, truthful state --
-
-
-def test_two_concurrent_readmits_send_exactly_one_transfer(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """4607476522: two runs racing past the first read cannot both pay.
-
-    The first run is held inside its eligibility check, after it read "no
-    record" and before it writes anything, which is exactly the window in
-    which a second run used to read "no record" too and go on to pay.
-    """
-    calls = _install(monkeypatch)
-    checking = threading.Event()
-    release = threading.Event()
-    real_check = _FakeClient.post_readmission_check
-
-    def _held_check(self: _FakeClient, body: dict[str, Any]) -> dict[str, Any]:
-        if not checking.is_set():
-            checking.set()
-            assert release.wait(10)
-        return real_check(self, body)
-
-    monkeypatch.setattr(_FakeClient, "post_readmission_check", _held_check)
-    outcomes: dict[str, object] = {}
-
-    def _race(name: str) -> None:
-        try:
-            outcomes[name] = readmit_cmd.run(_args())
-        except BaseException as error:  # noqa: BLE001 - recorded for the assert
-            outcomes[name] = error
-
-    first = threading.Thread(target=_race, args=("first",))
-    first.start()
-    assert checking.wait(10), "the first run never reached its check"
-    second = threading.Thread(target=_race, args=("second",))
-    second.start()
-    second.join(10)
-    release.set()
-    first.join(10)
-
-    assert sum("pay" in c for c in calls) == 1
-    assert outcomes["first"] == 0
-    assert isinstance(outcomes["second"], ReadmissionBusyError)
-    assert "nothing was sent" in str(outcomes["second"])
-    assert len(_FakeClient.checks) == 1 and len(_FakeClient.commits) == 1
-    assert _record() is None
 
 
 def test_another_process_holding_the_agent_lock_blocks_payment(

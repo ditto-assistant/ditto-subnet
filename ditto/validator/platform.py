@@ -14,6 +14,7 @@ import hashlib
 import logging
 import math
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4
@@ -21,6 +22,11 @@ from uuid import UUID, uuid4
 import httpx
 from pydantic import ValidationError
 
+from ditto.api_models.cathedral_eval import (
+    CATHEDRAL_ATTESTATIONS_MAX_PAGE,
+    CathedralAttestationPage,
+    CathedralVerdictReport,
+)
 from ditto.api_models.coding import (
     CodingAuthoringEvidence,
     CodingAuthoringLeaseRequest,
@@ -96,6 +102,7 @@ from ditto.api_models.inference import (
     InferenceExchangeResponse,
 )
 from ditto.api_models.model_context_ledger import ModelContextLedgerResponse
+from ditto.api_models.model_training_ledger import ModelTrainingLedgerResponse
 from ditto.api_models.private_dataset import PrivateDatasetRequest
 from ditto.api_models.receipt_diagnostics import (
     ReceiptDiagnosticObservation,
@@ -148,9 +155,12 @@ from ditto.validator.errors import (
     PlatformHeartbeatRequiredError,
     PlatformInfrastructureError,
     PlatformRetryLaterError,
+    PlatformTransientError,
     WeightReceiptConflictError,
 )
 from ditto.validator.signing import (
+    ledger_payout_receipt_coverage,
+    payout_receipts_required,
     sign_artifact_request,
     sign_coding_authoring_freeze,
     sign_coding_authoring_lease,
@@ -410,12 +420,8 @@ def _decline_reason(resp: httpx.Response) -> str | None:
     return raw if _DECLINE_REASON_PATTERN.fullmatch(raw) else None
 
 
-def _job_retry_after_seconds(response: httpx.Response) -> float | None:
-    """A 503's delta-seconds ``Retry-After``, clamped; ``None`` if unusable.
-
-    HTTP-date values and anything non-numeric, negative, or non-finite are
-    ignored so the caller keeps treating the refusal as a plain failure.
-    """
+def _raw_job_retry_after_seconds(response: httpx.Response) -> float | None:
+    """Parse a 503's unclamped delta-seconds ``Retry-After``, or ``None``."""
     raw = response.headers.get("Retry-After", "").strip()
     if not raw:
         return None
@@ -425,7 +431,23 @@ def _job_retry_after_seconds(response: httpx.Response) -> float | None:
         return None
     if not math.isfinite(seconds) or seconds < 0:
         return None
+    return seconds
+
+
+def _clamp_job_retry_after_seconds(seconds: float) -> float:
     return min(max(seconds, JOB_RETRY_AFTER_MIN_SECONDS), JOB_RETRY_AFTER_MAX_SECONDS)
+
+
+def _job_retry_after_seconds(response: httpx.Response) -> float | None:
+    """A 503's delta-seconds ``Retry-After``, clamped; ``None`` if unusable.
+
+    HTTP-date values and anything non-numeric, negative, or non-finite are
+    ignored so the caller keeps treating the refusal as a plain failure.
+    """
+    seconds = _raw_job_retry_after_seconds(response)
+    if seconds is None:
+        return None
+    return _clamp_job_retry_after_seconds(seconds)
 
 
 def _is_transient_platform_status(status_code: int) -> bool:
@@ -567,7 +589,7 @@ class PlatformClient:
                 url, headers=self._headers, json=payload.model_dump(mode="json")
             )
         except httpx.HTTPError as e:
-            raise PlatformError(f"job request failed: {e}") from e
+            raise PlatformTransientError(f"job request failed: {e!r}") from e
         if resp.status_code == 204:
             _JOB_DECLINE_REASON.set(_decline_reason(resp))
             return None
@@ -581,17 +603,20 @@ class PlatformClient:
             # Platform is preparing something this claim needs (a v16+ dueling
             # slice) and said when to ask again. Typed so the slot waits and
             # re-polls instead of isolating itself for the rest of the sweep.
-            retry_after = _job_retry_after_seconds(resp)
-            if retry_after is not None:
+            raw_retry_after = _raw_job_retry_after_seconds(resp)
+            if raw_retry_after is not None:
+                retry_after = _clamp_job_retry_after_seconds(raw_retry_after)
                 raise PlatformRetryLaterError(
                     f"job request deferred (503, retry after {retry_after:g}s): "
                     f"{resp.text[:200]}",
                     retry_after_seconds=retry_after,
+                    raw_retry_after_seconds=raw_retry_after,
                 )
         if resp.status_code != 200:
-            raise PlatformError(
-                f"job request rejected ({resp.status_code}): {resp.text[:200]}"
-            )
+            detail = f"job request rejected ({resp.status_code}): {resp.text[:200]}"
+            if _is_transient_platform_status(resp.status_code):
+                raise PlatformTransientError(detail)
+            raise PlatformError(detail)
         return JobResponse.model_validate(resp.json())
 
     async def request_coding_authoring_lease(
@@ -2145,12 +2170,14 @@ class PlatformClient:
         if resp.status_code == 503:
             # Same deferral as ``request_job``: a v16+ confirmation lease also
             # waits on the season's dueling slice for its seed.
-            retry_after = _job_retry_after_seconds(resp)
-            if retry_after is not None:
+            raw_retry_after = _raw_job_retry_after_seconds(resp)
+            if raw_retry_after is not None:
+                retry_after = _clamp_job_retry_after_seconds(raw_retry_after)
                 raise PlatformRetryLaterError(
                     f"top-5 confirmation job deferred (503, retry after "
                     f"{retry_after:g}s): {resp.text[:200]}",
                     retry_after_seconds=retry_after,
+                    raw_retry_after_seconds=raw_retry_after,
                 )
         if resp.status_code != 200:
             raise PlatformError(
@@ -2461,12 +2488,25 @@ class PlatformClient:
             raise PlatformError(
                 "ledger carried v9 confirmation receipts without enforce marker"
             )
-        invalid = [entry.agent_id for entry in served if not verify_ledger_entry(entry)]
+        netuid = self._config.netuid
+        invalid = [
+            entry.agent_id
+            for entry in served
+            if not verify_ledger_entry(entry, netuid=netuid)
+        ]
         if invalid:
             sample = ", ".join(str(agent_id) for agent_id in invalid[:3])
             raise PlatformError(
                 "ledger score proof verification failed for "
                 f"{len(invalid)} entr{'y' if len(invalid) == 1 else 'ies'}: {sample}"
+            )
+        if not any(payout_receipts_required(entry.bench_version) for entry in served):
+            # Report-only until MIN_PAYOUT_RECEIPT_BENCH_VERSION is set (#2661).
+            valid, total = ledger_payout_receipt_coverage(served, netuid=netuid)
+            logger.info(
+                "ledger payout receipts: %d of %d quorum proofs carry a valid receipt",
+                valid,
+                total,
             )
         return ledger
 
@@ -2511,6 +2551,78 @@ class PlatformClient:
             return RouterLedgerResponse.model_validate(resp.json())
         except (ValidationError, ValueError) as e:
             raise PlatformError("router ledger response was invalid") from e
+
+    def _ledger_proof_headers(self) -> dict[str, str]:
+        """Fresh hotkey proof-of-possession headers, as the ledger reads use."""
+        requested_at = datetime.now(UTC)
+        nonce = uuid4()
+        return {
+            **self._headers,
+            "X-Validator-Ledger-Nonce": str(nonce),
+            "X-Validator-Ledger-Requested-At": requested_at.isoformat(),
+            "X-Validator-Ledger-Signature": sign_ledger_request(
+                self._keypair,
+                validator_hotkey=self._config.validator_hotkey,
+                nonce=nonce,
+                requested_at=requested_at,
+            ),
+        }
+
+    async def get_cathedral_attestations(
+        self, *, after: str | None, limit: int
+    ) -> CathedralAttestationPage:
+        """Read one page of the Cathedral eval attestation feed.
+
+        ``GET /validator/cathedral-eval/attestations?after=&limit=`` with the
+        same hotkey proof as the scoring-ledger reads. Bundles are verified
+        locally (:mod:`ditto.validator.cathedral_verify`); Platform's own
+        verdict is never trusted.
+        """
+        params: dict[str, str | int] = {
+            "limit": max(1, min(limit, CATHEDRAL_ATTESTATIONS_MAX_PAGE))
+        }
+        if after is not None:
+            params["after"] = after
+        url = f"{self._base}{_PREFIX}/cathedral-eval/attestations"
+        try:
+            resp = await self._client.get(
+                url, params=params, headers=self._ledger_proof_headers()
+            )
+        except httpx.HTTPError as e:
+            raise PlatformError(f"cathedral attestation fetch failed: {e}") from e
+        if resp.status_code != 200:
+            raise PlatformError(
+                "cathedral attestations rejected "
+                f"({resp.status_code}): {resp.text[:200]}"
+            )
+        try:
+            return CathedralAttestationPage.model_validate(resp.json())
+        except (ValidationError, ValueError) as e:
+            raise PlatformError("cathedral attestation page was invalid") from e
+
+    async def post_cathedral_verdicts(
+        self, verdicts: Sequence[CathedralVerdictReport]
+    ) -> None:
+        """Report local verdicts (``POST /validator/cathedral-eval/verdicts``).
+
+        Advisory: Platform compares them with its ingest verdict and alerts on
+        disagreement. Folding never waits on this call.
+        """
+        if not verdicts:
+            return
+        url = f"{self._base}{_PREFIX}/cathedral-eval/verdicts"
+        try:
+            resp = await self._client.post(
+                url,
+                json=[v.model_dump(mode="json") for v in verdicts],
+                headers=self._ledger_proof_headers(),
+            )
+        except httpx.HTTPError as e:
+            raise PlatformError(f"cathedral verdict report failed: {e}") from e
+        if resp.status_code not in (200, 201, 202, 204):
+            raise PlatformError(
+                f"cathedral verdicts rejected ({resp.status_code}): {resp.text[:200]}"
+            )
 
     async def get_generator_ledger(self) -> GeneratorLedgerResponse:
         """Pull the shadow generator-competition ledger (best-effort).
@@ -2580,6 +2692,36 @@ class PlatformClient:
             return ModelContextLedgerResponse.model_validate(resp.json())
         except (ValidationError, ValueError) as e:
             raise PlatformError("model_context ledger response was invalid") from e
+
+    async def get_model_training_ledger(self) -> ModelTrainingLedgerResponse:
+        """Pull the model_training shadow ledger (best-effort)."""
+        url = f"{self._base}{_SCORING_PREFIX}/model-training-ledger"
+        requested_at = datetime.now(UTC)
+        nonce = uuid4()
+        proof_headers = {
+            **self._headers,
+            "X-Validator-Ledger-Nonce": str(nonce),
+            "X-Validator-Ledger-Requested-At": requested_at.isoformat(),
+            "X-Validator-Ledger-Signature": sign_ledger_request(
+                self._keypair,
+                validator_hotkey=self._config.validator_hotkey,
+                nonce=nonce,
+                requested_at=requested_at,
+            ),
+        }
+        try:
+            resp = await self._client.get(url, headers=proof_headers)
+        except httpx.HTTPError as e:
+            raise PlatformError(f"model_training ledger fetch failed: {e}") from e
+        if resp.status_code != 200:
+            raise PlatformError(
+                f"model_training ledger rejected ({resp.status_code}): "
+                f"{resp.text[:200]}"
+            )
+        try:
+            return ModelTrainingLedgerResponse.model_validate(resp.json())
+        except (ValidationError, ValueError) as e:
+            raise PlatformError("model_training ledger response was invalid") from e
 
     async def get_private_dataset(
         self, agent_id: UUID, *, dataset_sha256: str, deadline: datetime
@@ -2697,9 +2839,13 @@ class PlatformClient:
         signature: str,
         report: ScoreReport,
         ticket_deadline: datetime | None = None,
+        payout_signature: str | None = None,
         harness_memory: HarnessMemoryTelemetry | None = None,
     ) -> SubmitScoreResponse:
         """Report a signed score for ``agent_id``.
+
+        ``payout_signature`` is the optional payout receipt (#2661); without it
+        the body is byte-identical to what this client sent before the field.
 
         A 5xx or transport failure after a finished run is Platform
         infrastructure. Resending the identical signed report is free and
@@ -2714,6 +2860,7 @@ class PlatformClient:
                 ticket_deadline=ticket_deadline,
                 signature=signature,
                 report=report,
+                payout_signature=payout_signature,
                 harness_memory=harness_memory,
             )
         except ValueError as error:

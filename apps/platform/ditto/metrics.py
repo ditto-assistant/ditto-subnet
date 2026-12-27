@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from prometheus_client import Counter, Histogram
+from prometheus_client import Counter, Gauge, Histogram
 
 # Fires whenever a *signed, authenticated* heartbeat kept its liveness columns
 # (``seen_at`` / ``reported_at``) but had its work payload dropped because the
@@ -152,13 +152,55 @@ INFERENCE_COST_CEILING_WOULD_DECLINE = Counter(
     ("lane",),
 )
 
-# Fires on every 429 from the opt-in per-client-IP limit on unauthenticated
-# routes (``DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE``). ``route`` is the limited
-# router -- ``upload``, ``retrieval``, ``public``, or ``cla`` -- a closed set.
-# The client address stays off the label so a flood cannot inflate cardinality. A steady
-# non-zero rate on ``upload`` is worth a look: miners share that path.
+# Fires on every 429 from the per-client-IP rate limit on unauthenticated /
+# wallet-signed routes (``DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE`` and
+# ``DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE``). ``route`` is the closed
+# router label set from ``middleware/public_rate_limit.py``. The client address
+# stays off the label so a flood cannot inflate cardinality. A steady non-zero
+# rate on ``upload`` is worth a look: miners share that path.
 PUBLIC_RATE_LIMITED = Counter(
     "ditto_public_rate_limited_total",
     "Unauthenticated requests refused by the per-client-IP rate limit, by router.",
     ("route",),
+)
+# The anonymous public-read admission gate (middleware/public_read_admission.py).
+# A sustained shed rate means public load is past its share of the DB pool; the
+# authenticated control plane is still served.
+PUBLIC_READ_SHED = Counter(
+    "ditto_public_read_shed_total",
+    "Anonymous public reads answered 503 because their admission lane was full.",
+    ("lane",),
+)
+DB_POOL_CHECKOUT_TIMEOUTS = Counter(
+    "ditto_db_pool_checkout_timeouts_total",
+    "Requests that waited the full pool timeout without getting a DB connection.",
+    ("pool",),
+)
+PUBLIC_READ_IN_FLIGHT = Gauge(
+    "ditto_public_read_in_flight",
+    "Anonymous public reads currently admitted, by admission lane.",
+    ("lane",),
+)
+
+# Fires on every PUT /validator/agent/{id}/transcript/{run_id} request,
+# labelled with a closed low-cardinality outcome (stored, already_stored,
+# invalid_signature, stale_signature, replay_nonce, invalid_payload,
+# payload_too_large, missing_score, undeclared_digest, hash_mismatch).
+VALIDATOR_TRANSCRIPT_UPLOADS = Counter(
+    "ditto_validator_transcript_uploads_total",
+    "Validator transcript upload attempts, by verification and storage outcome.",
+    ("outcome",),
+)
+
+# Within-quorum composite spread (max - min) recorded at every quorum
+# finalization (initial, rollout-era, and replacement). Observational only:
+# never alters finalized scores, statuses, or weights.
+VALIDATOR_QUORUM_SPREAD = Histogram(
+    "ditto_validator_quorum_spread",
+    "Within-quorum max-minus-min validator composite spread at finalization.",
+    buckets=(0.0, 0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 1.0),
+)
+VALIDATOR_QUORUM_EXTREME_SPREAD = Counter(
+    "ditto_validator_quorum_extreme_spread_total",
+    "Quorum finalizations where max-minus-min composite spread met or exceeded 0.15.",
 )

@@ -27,6 +27,17 @@ export function refreshAllEndpoints(): void {
   liveRefreshes.forEach((refresh) => refresh());
 }
 
+/** Register a custom resource refresh callback with `refreshAllEndpoints`.
+ * Returns an unregister function and automatically unregisters on owner cleanup. */
+export function registerRefresh(refresh: () => void): () => void {
+  liveRefreshes.add(refresh);
+  const unregister = (): void => {
+    liveRefreshes.delete(refresh);
+  };
+  if (getOwner()) onCleanup(unregister);
+  return unregister;
+}
+
 /**
  * True while an agent card owns the surface (monolith load() 10086–10095,
  * #648). An agent deep link is an entity-first surface: the global board,

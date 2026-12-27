@@ -26,7 +26,9 @@ from ditto.miner_cli.commands import link_github as link_github_cmd
 from ditto.miner_cli.commands import login as login_cmd
 from ditto.miner_cli.commands import logs as logs_cmd
 from ditto.miner_cli.commands import model_context as model_context_cmd
+from ditto.miner_cli.commands import model_training as model_training_cmd
 from ditto.miner_cli.commands import name_claim as name_claim_cmd
+from ditto.miner_cli.commands import popi as popi_cmd
 from ditto.miner_cli.commands import practice as practice_cmd
 from ditto.miner_cli.commands import readmit as readmit_cmd
 from ditto.miner_cli.commands import seed_billing as seed_billing_cmd
@@ -156,7 +158,9 @@ def _build_parser() -> argparse.ArgumentParser:
     cla_cmd.add_subparser(subparsers, parents=[sub_parent])
     bounty_cmd.add_subparser(subparsers, parents=[sub_parent])
     generator_cmd.add_subparser(subparsers, parents=[sub_parent])
+    popi_cmd.add_subparser(subparsers, parents=[sub_parent])
     model_context_cmd.add_subparser(subparsers, parents=[sub_parent])
+    model_training_cmd.add_subparser(subparsers, parents=[sub_parent])
 
     return parser
 

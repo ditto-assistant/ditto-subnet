@@ -11,7 +11,9 @@ import type {
   BountyDetail,
   BountyEventKind,
   BountyEventView,
+  BountyFeeReceipt,
   BountyObligationView,
+  BountyPayoutAsset,
   BountySlotStatus,
   BountySlotView,
   BountySummary,
@@ -31,6 +33,30 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
  * so every one it serves is exact here. */
 export function alphaAmount(rao: number): string {
   return alpha(Number.isSafeInteger(rao) ? String(rao) : null);
+}
+
+/** Exact Ditto credits for an integer credit amount. */
+export function creditsAmount(credits: number | null | undefined): string {
+  if (credits === null || credits === undefined || !Number.isSafeInteger(credits) || credits < 0) {
+    return "Unknown";
+  }
+  return `${credits.toLocaleString("en-US")} credits`;
+}
+
+function isCreditsAsset(asset?: BountyPayoutAsset): boolean {
+  return asset === "ditto_credits";
+}
+
+function rewardPoolAmount(summary: BountySummary): string {
+  return isCreditsAsset(summary.payout_asset)
+    ? creditsAmount(summary.reward_pool_credits)
+    : alphaAmount(summary.reward_pool_alpha_rao);
+}
+
+function awardedAmount(summary: BountySummary): string {
+  return isCreditsAsset(summary.payout_asset)
+    ? creditsAmount(summary.awarded_credits ?? 0)
+    : alphaAmount(summary.awarded_alpha_rao);
 }
 
 const githubIssue = (repo: string, issue: number) => `https://github.com/${repo}/issues/${issue}`;
@@ -74,7 +100,7 @@ const EVENT_LABEL: Record<BountyEventKind, string> = {
   fee_retained: "Fee retained",
   award_recorded: "Award recorded",
   obligation_approved: "Payment approved",
-  transfer_dispatched: "Payment sent",
+  transfer_dispatched: "Payment dispatched",
   transfer_confirmed: "Payment confirmed",
   transfer_failed: "Payment failed",
   transfer_uncertain: "Payment unconfirmed",
@@ -168,13 +194,19 @@ export function BountiesPage(): JSX.Element {
   );
 }
 
-function RehearsalBadge(props: { mode: BountySummary["funding_mode"] }): JSX.Element {
+function FundingBadge(props: {
+  mode: BountySummary["funding_mode"];
+  asset?: BountyPayoutAsset;
+}): JSX.Element {
+  const live = () => props.mode === "live";
+  const label = () => {
+    if (!live()) return "Rehearsal";
+    return isCreditsAsset(props.asset) ? "Live Credits" : "Live Alpha";
+  };
   return (
-    <Show when={props.mode === "rehearsal"}>
-      <span class="bounty-badge rehearsal" title="Fees and payments are simulated">
-        Rehearsal
-      </span>
-    </Show>
+    <span class="bounty-badge" classList={{ live: live(), rehearsal: !live() }}>
+      {label()}
+    </span>
   );
 }
 
@@ -212,25 +244,42 @@ function BountyBoard(props: {
   );
   const data = () => (board.error() ? undefined : board.data());
   const rehearsal = () => data()?.items.some((item) => item.funding_mode === "rehearsal");
+  const liveAlpha = () =>
+    data()?.items.some(
+      (item) => item.funding_mode === "live" && !isCreditsAsset(item.payout_asset),
+    );
+  const liveCredits = () =>
+    data()?.items.some((item) => item.funding_mode === "live" && isCreditsAsset(item.payout_asset));
   return (
     <>
       <header class="bounty-intro">
         <h2>Build bounties</h2>
         <p>
-          Scoped work on Ditto repositories, paid in alpha. Each bounty&apos;s terms are a signed
-          revision: its scope, acceptance evidence, entry fee, reward pool, slots and deadlines.
-          Claims, submissions, review decisions and payments are recorded here as they happen.
+          Scoped work on Ditto repositories. Each bounty&apos;s terms are a signed revision: its
+          scope, acceptance evidence, entry fee, reward pool, slots and deadlines. Claims,
+          submissions, review decisions and payments are recorded here as they happen.
         </p>
         <p>
-          To take part, claim a slot with the miner CLI and pay the entry fee to the bounty&apos;s
-          escrow. The <a href={GUIDE_URL}>contributor guide</a> covers linking GitHub, the CLA,
-          claiming, submitting and appeals.
+          The <a href={GUIDE_URL}>contributor guide</a> covers linking GitHub, the CLA, rehearsing a
+          claim, submitting work and appeals.
         </p>
       </header>
       <Show when={rehearsal()}>
         <p class="bounty-notice" role="note">
           Rehearsal bounties exercise the whole workflow with simulated fees and payments. No alpha
           moves, and a rehearsal award is not a payment.
+        </p>
+      </Show>
+      <Show when={liveAlpha()}>
+        <p class="bounty-notice live" role="note">
+          Live Alpha bounties use real SN118 alpha. Open the bounty to review its signed escrow
+          details and the steps for confirming a fee.
+        </p>
+      </Show>
+      <Show when={liveCredits()}>
+        <p class="bounty-notice live" role="note">
+          Live Credits bounties use real SN118 alpha entry fees and pay approved awards in Ditto
+          credits to the contributor&apos;s linked Ditto account.
         </p>
       </Show>
       <Show when={board.error()}>
@@ -288,7 +337,7 @@ function BountyBoard(props: {
                             {item.current_round}
                           </small>
                           <span class="bounty-flags">
-                            <RehearsalBadge mode={item.funding_mode} />
+                            <FundingBadge mode={item.funding_mode} asset={item.payout_asset} />
                             <Show when={item.claims_paused}>
                               <span class="bounty-badge">Claims paused</span>
                             </Show>
@@ -302,8 +351,8 @@ function BountyBoard(props: {
                         </td>
                         <td>{alphaAmount(item.entry_fee_alpha_rao)}</td>
                         <td>
-                          {alphaAmount(item.reward_pool_alpha_rao)}
-                          <small>{alphaAmount(item.awarded_alpha_rao)} awarded</small>
+                          {rewardPoolAmount(item)}
+                          <small>{awardedAmount(item)} awarded</small>
                         </td>
                         <td>
                           <SlotCounts summary={item} />
@@ -411,11 +460,31 @@ function BountyDetailBody(props: { view: BountyDetail }): JSX.Element {
             {summary().repo}#{summary().issue}
           </a>{" "}
           · revision {summary().current_revision} · round {summary().current_round}{" "}
-          <RehearsalBadge mode={summary().funding_mode} />
+          <FundingBadge mode={summary().funding_mode} asset={summary().payout_asset} />
           <Show when={summary().claims_paused}>
             <span class="bounty-badge">Claims paused</span>
           </Show>
         </p>
+        <Show when={summary().funding_mode === "live"}>
+          <p class="bounty-notice live" role="note">
+            Arrange a slot hold with the bounty operator before sending the entry fee. While the
+            hold is active, transfer the exact fee in SN118 alpha on Finney from the claim’s payee
+            coldkey to the escrow in the signed terms below. Submit the finalized receipt with the
+            claim to confirm the fee.{" "}
+            <Show
+              when={isCreditsAsset(summary().payout_asset)}
+              fallback={
+                <>
+                  Operators settle approved awards and refunds to the claim’s payee coldkey and
+                  record the finalized receipt.
+                </>
+              }
+            >
+              Operators settle approved awards in Ditto credits to the contributor’s linked Ditto
+              account and refund entry fees in SN118 alpha to the claim’s payee coldkey.
+            </Show>
+          </p>
+        </Show>
         <Show when={summary().funding_mode === "rehearsal"}>
           <p class="bounty-notice" role="note">
             This is a rehearsal bounty. Fees and payments are simulated and no alpha moves.
@@ -431,11 +500,11 @@ function BountyDetailBody(props: { view: BountyDetail }): JSX.Element {
           </div>
           <div>
             <dt>Reward pool</dt>
-            <dd>{alphaAmount(summary().reward_pool_alpha_rao)}</dd>
+            <dd>{rewardPoolAmount(summary())}</dd>
           </div>
           <div>
             <dt>Awarded</dt>
-            <dd>{alphaAmount(summary().awarded_alpha_rao)}</dd>
+            <dd>{awardedAmount(summary())}</dd>
           </div>
           <Show when={current()}>
             {(revision) => (
@@ -745,6 +814,18 @@ function ClaimBody(props: { view: BountyClaimView }): JSX.Element {
           </dd>
         </div>
       </dl>
+      <Show when={!simulated() && view().receipts.length > 0}>
+        <h4>Entry fee receipts</h4>
+        <ul>
+          <For each={view().receipts}>
+            {(receipt) => (
+              <li>
+                <ChainReceipt receipt={receipt} />
+              </li>
+            )}
+          </For>
+        </ul>
+      </Show>
       <Show when={view().submissions.length > 0}>
         <h4>Submissions</h4>
         <ol class="bounty-submissions">
@@ -831,11 +912,24 @@ function ClaimBody(props: { view: BountyClaimView }): JSX.Element {
   );
 }
 
+function ChainReceipt(props: { receipt: BountyFeeReceipt }): JSX.Element {
+  return (
+    <small class="bounty-mono bounty-receipt">
+      Block {props.receipt.block_number}, extrinsic {props.receipt.extrinsic_index} ·{" "}
+      <code>{props.receipt.block_hash}</code>
+    </small>
+  );
+}
+
 function ObligationRow(props: { owed: BountyObligationView }): JSX.Element {
   const owed = () => props.owed;
+  const formattedAmount = () =>
+    isCreditsAsset(owed().asset)
+      ? creditsAmount(owed().amount_credits)
+      : alphaAmount(owed().amount_alpha_rao);
   return (
     <li>
-      <strong>{OBLIGATION_LABEL[owed().kind]}</strong> {alphaAmount(owed().amount_alpha_rao)}
+      <strong>{OBLIGATION_LABEL[owed().kind]}</strong> {formattedAmount()}
       {owed().simulated ? " (simulated)" : ""} · {OBLIGATION_STATE[owed().state]}
       <Show when={owed().state === "awaiting_approval"}>
         {" "}
@@ -845,6 +939,9 @@ function ObligationRow(props: { owed: BountyObligationView }): JSX.Element {
         >
           ({owed().approvals} of {owed().approvals_required} approvals)
         </Show>
+      </Show>
+      <Show when={owed().payout_hold_reason === "payee_ditto_account_unlinked"}>
+        <span class="bounty-reason">Payout held: link a Ditto account to receive credits</span>
       </Show>
       <small class="bounty-mono" title={owed().payee_coldkey}>
         to {shortKey(owed().payee_coldkey)}
@@ -858,11 +955,15 @@ function ObligationRow(props: { owed: BountyObligationView }): JSX.Element {
             {(transfer) => (
               <li>
                 {TRANSFER_STATE[transfer.state]}
-                {transfer.simulated ? " (simulated)" : ""} · sent {athDate(transfer.dispatched_at)}
+                {transfer.simulated ? " (simulated) · sent " : " · recorded "}
+                {athDate(transfer.dispatched_at)}
                 <Show when={transfer.receipt}>
+                  {(receipt) => <ChainReceipt receipt={receipt()} />}
+                </Show>
+                <Show when={!transfer.receipt && transfer.external_receipt}>
                   {(receipt) => (
-                    <small class="bounty-mono" title={receipt().block_hash}>
-                      block {receipt().block_number}, extrinsic {receipt().extrinsic_index}
+                    <small class="bounty-mono bounty-receipt">
+                      Receipt <code>{receipt()}</code>
                     </small>
                   )}
                 </Show>

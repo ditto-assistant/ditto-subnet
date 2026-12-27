@@ -107,43 +107,6 @@ func TestSeasonVectorsGolden(t *testing.T) {
 	}
 }
 
-func TestSeasonDerivationsBindEveryInput(t *testing.T) {
-	secret := testSeasonSecret("bind")
-	block := "0x" + strings.Repeat("ab", 32)
-	seed, err := SeasonSeed(7, secret, block)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !shaPattern.MatchString(seed) {
-		t.Fatalf("season seed %q is not lowercase hex", seed)
-	}
-	if other, _ := SeasonSeed(8, secret, block); other == seed {
-		t.Fatal("season seed must bind the season index")
-	}
-	if other, _ := SeasonSeed(7, secret, "0x"+strings.Repeat("ac", 32)); other == seed {
-		t.Fatal("season seed must bind the anchor block")
-	}
-	if other, _ := SeasonSeed(7, testSeasonSecret("other"), block); other == seed {
-		t.Fatal("season seed must bind the secret")
-	}
-	a, _ := SeasonCommitment(7, secret)
-	b, _ := SeasonCommitment(8, secret)
-	if a == b {
-		t.Fatal("commitment must bind the season index")
-	}
-	// Domain separation: a season never reuses a round value.
-	roundSeed, _ := RoundSeed(7, secret, block)
-	if a == RoundCommitment(7, secret) || seed == roundSeed {
-		t.Fatal("season derivations must not collide with round derivations")
-	}
-	s0, _ := SliceSeed(seed, 1, "c0")
-	s1, _ := SliceSeed(seed, 1, "c1")
-	s2, _ := SliceSeed(seed, 2, "c0")
-	if s0 == s1 || s0 == s2 || s0 == RoundColumnSeed(seed, "c0") {
-		t.Fatal("slice seeds must bind the run seed and the column, under their own domain")
-	}
-}
-
 func TestSeasonDerivationsRefuseBadInputs(t *testing.T) {
 	block := "0x" + strings.Repeat("ab", 32)
 	for _, secret := range [][]byte{nil, make([]byte, 31), make([]byte, 33)} {

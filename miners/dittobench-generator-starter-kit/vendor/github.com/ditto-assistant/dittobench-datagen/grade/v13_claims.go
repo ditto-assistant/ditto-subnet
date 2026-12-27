@@ -328,13 +328,82 @@ type analysis struct {
 	lex       claimLexicon
 }
 
+// phraseIndex pre-splits a phrase list once and buckets entries by their first
+// word, preserving the original (longest-first) order within each bucket so
+// matchAt is semantically identical to matchPhraseAt without re-splitting
+// phrases or re-trimming words on every token of a large reply.
+type phraseIndex struct {
+	byFirst map[string][][]string
+}
+
+func compilePhrases(phrases []string) phraseIndex {
+	if len(phrases) == 0 {
+		return phraseIndex{}
+	}
+	byFirst := make(map[string][][]string, len(phrases))
+	for _, p := range phrases {
+		parts := strings.Fields(p)
+		if len(parts) == 0 {
+			continue
+		}
+		byFirst[parts[0]] = append(byFirst[parts[0]], parts)
+	}
+	return phraseIndex{byFirst: byFirst}
+}
+
+func (idx phraseIndex) matchAt(trimmed []string, i int) int {
+	if len(idx.byFirst) == 0 || i >= len(trimmed) {
+		return 0
+	}
+	candidates := idx.byFirst[trimmed[i]]
+	for _, parts := range candidates {
+		if i+len(parts) > len(trimmed) {
+			continue
+		}
+		ok := true
+		for k := 1; k < len(parts); k++ {
+			if trimmed[i+k] != parts[k] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return len(parts)
+		}
+	}
+	return 0
+}
+
+type phraseMatchers struct {
+	protected          phraseIndex
+	semanticValues     phraseIndex
+	postposedRejection phraseIndex
+	gerundNegation     phraseIndex
+	rejection          phraseIndex
+	boundary           phraseIndex
+	correction         phraseIndex
+}
+
+func newPhraseMatchers(lex claimLexicon) phraseMatchers {
+	return phraseMatchers{
+		protected:          compilePhrases(lex.protected),
+		semanticValues:     compilePhrases(lex.semanticValues),
+		postposedRejection: compilePhrases(lex.postposedRejection),
+		gerundNegation:     compilePhrases(lex.gerundNegation),
+		rejection:          compilePhrases(lex.rejection),
+		boundary:           compilePhrases(lex.boundary),
+		correction:         compilePhrases(lex.correction),
+	}
+}
+
 // analyzeV13 segments a reply for the claim engine.
 func analyzeV13(slot, finalText string, lex claimLexicon) analysis {
 	an := analysis{slot: foldV13(slot), prose: foldV13(finalText), lex: lex}
+	pm := newPhraseMatchers(lex)
 	sentences := splitSentencesV13(an.prose)
 	an.sentences = sentences
 	for si, sent := range sentences {
-		if si > 0 && startsWithPhrase(sent.text, lex.correction) &&
+		if si > 0 && startsWithPhraseIdx(sent.text, pm.correction) &&
 			!(lex.protectedCorrection && isClaimValueSentence(sent.text, lex.semanticValues)) {
 			for i := range an.segments {
 				if an.segments[i].sentence == si-1 {
@@ -342,7 +411,7 @@ func analyzeV13(slot, finalText string, lex claimLexicon) analysis {
 				}
 			}
 		}
-		for _, seg := range segmentSentenceV13(sent.text, lex) {
+		for _, seg := range segmentSentenceV13(sent.text, lex, &pm) {
 			seg.sentence = si
 			seg.echo = seg.echo || sent.interrogative
 			an.segments = append(an.segments, seg)
@@ -394,8 +463,12 @@ func isASCIIDigit(c byte) bool { return c >= '0' && c <= '9' }
 
 // segmentSentenceV13 splits one sentence into clauses by rejection openers,
 // contrast/boundary connectives, commas, dashes, and parentheses.
-func segmentSentenceV13(sentence string, lex claimLexicon) []segment {
+func segmentSentenceV13(sentence string, lex claimLexicon, pm *phraseMatchers) []segment {
 	words := strings.Fields(sentence)
+	trimmed := make([]string, len(words))
+	for i, w := range words {
+		trimmed[i] = strings.Trim(w, "\"'(),;:!?¿¡«»")
+	}
 	var out []segment
 	var cur []string
 	rejected := false
@@ -457,9 +530,9 @@ func segmentSentenceV13(sentence string, lex claimLexicon) []segment {
 	// cur does not end in one (v14 post-posed rejection).
 	valueStart := -1
 	for i := 0; i < len(words); {
-		if n := matchPhraseAt(words, i, lex.protected); n > 0 {
+		if n := pm.protected.matchAt(trimmed, i); n > 0 {
 			valueStart = -1
-			if matchPhraseAt(words, i, lex.semanticValues) == n {
+			if pm.semanticValues.matchAt(trimmed, i) == n {
 				valueStart = len(cur)
 			}
 			cur = append(cur, words[i:i+n]...)
@@ -472,7 +545,7 @@ func segmentSentenceV13(sentence string, lex claimLexicon) []segment {
 			}
 			continue
 		}
-		if n := matchPhraseAt(words, i, lex.postposedRejection); n > 0 && valueStart >= 0 {
+		if n := pm.postposedRejection.matchAt(trimmed, i); n > 0 && valueStart >= 0 {
 			// "pausing isn't possible": the clause up to the value keeps its
 			// status; the value itself is rejected.
 			value := append([]string(nil), cur[valueStart:]...)
@@ -486,7 +559,7 @@ func segmentSentenceV13(sentence string, lex claimLexicon) []segment {
 			continue
 		}
 		valueStart = -1
-		if n := matchPhraseAt(words, i, lex.gerundNegation); n > 0 && !strings.ContainsAny(words[i+n-1], ",;:)") && matchPhraseAt(words, i+n, lex.semanticValues) > 0 {
+		if n := pm.gerundNegation.matchAt(trimmed, i); n > 0 && !strings.ContainsAny(words[i+n-1], ",;:)") && pm.semanticValues.matchAt(trimmed, i+n) > 0 {
 			// "avoid pausing it": the negator opens a rejected span over the
 			// value it governs, like a rejection connective.
 			flush()
@@ -495,14 +568,14 @@ func segmentSentenceV13(sentence string, lex claimLexicon) []segment {
 			i += n
 			continue
 		}
-		if n := matchPhraseAt(words, i, lex.rejection); n > 0 {
+		if n := pm.rejection.matchAt(trimmed, i); n > 0 {
 			// A connective may overlap an intrinsic semantic phrase:
 			// "is not happening" contains the status "not happening".
 			// Leave its prefix in the clause and consume the protected phrase
 			// on the next iteration. An outer "not" still rejects the phrase.
 			overlap := false
 			for j := i + 1; j < i+n; j++ {
-				if k := matchPhraseAt(words, j, lex.protected); k > 0 && j+k > i+n {
+				if k := pm.protected.matchAt(trimmed, j); k > 0 && j+k > i+n {
 					overlap = true
 					break
 				}
@@ -520,7 +593,7 @@ func segmentSentenceV13(sentence string, lex claimLexicon) []segment {
 			i += n
 			continue
 		}
-		if n := matchPhraseAt(words, i, lex.boundary); n > 0 {
+		if n := pm.boundary.matchAt(trimmed, i); n > 0 {
 			flush()
 			rejected = false
 			afterContrast = true
@@ -534,6 +607,18 @@ func segmentSentenceV13(sentence string, lex claimLexicon) []segment {
 	}
 	flush()
 	return out
+}
+
+func startsWithPhraseIdx(text string, idx phraseIndex) bool {
+	words := strings.Fields(text)
+	if len(words) == 0 {
+		return false
+	}
+	trimmed := make([]string, len(words))
+	for i, w := range words {
+		trimmed[i] = strings.Trim(w, "\"'(),;:!?¿¡«»")
+	}
+	return idx.matchAt(trimmed, 0) > 0
 }
 
 // matchPhraseAt returns how many words of phrases match at words[i] (longest

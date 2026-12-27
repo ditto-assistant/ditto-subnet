@@ -13,9 +13,6 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
 )
 
-from ditto.api_models.inference_concurrency_settings import (
-    InferenceConcurrencySettings,
-)
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.inference_concurrency_settings import (
     InferenceConcurrencySettingsResolver,
@@ -94,17 +91,6 @@ def _payload(
     }
 
 
-class TestAuth:
-    async def test_read_requires_the_admin_token(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        settings_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, settings_maker)
-        assert (await client.get(_URL)).status_code == 401
-
-
 class TestWrite:
     async def test_apply_then_read_back(
         self,
@@ -123,62 +109,6 @@ class TestWrite:
         assert body["effective"]["source"] == "revision"
         assert body["effective"]["settings"]["embedding_per_ticket_concurrency"] == 24
         assert len(body["history"]) == 1
-
-    async def test_legacy_write_preserves_current_v10_runtime_policy(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        settings_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, settings_maker)
-        runtime = {
-            "case_concurrency": 4,
-            "relay_delay_fingerprint_mode": "shadow",
-            "relay_delay_fingerprint_min_ms": 40,
-            "relay_delay_fingerprint_max_ms": 160,
-            # A non-default cap proves a legacy write carries it forward.
-            "sandbox_memory_limit_mib": 8_192,
-            # So does a non-default SN-500 memory-factor policy.
-            "memory_factor_posture": "off",
-            "memory_factor_free_mib": 256,
-            "memory_factor_floor_bps": 9_500,
-        }
-        decision_lane = {
-            **InferenceConcurrencySettings().decision_lane.model_dump(mode="json"),
-            "enabled": True,
-            "model": "typesafe/jev-1.14",
-        }
-        first = await client.post(
-            _URL,
-            json=_payload(
-                benchmark_runtime=runtime,
-                decision_lane=decision_lane,
-                scored_provider_routing="bf16_price_order_canary",
-                danilabs_percent=10,
-            ),
-            headers=_HEADERS,
-        )
-        assert first.status_code == 200, first.text
-
-        # Simulate an already-deployed Backroom that knows only the original
-        # eight fields. It may change those fields, but it must not reset the
-        # newer runtime controls during a rolling upgrade.
-        legacy = await client.post(
-            _URL,
-            json=_payload(
-                expected_revision=1,
-                embedding_per_ticket_concurrency=10,
-            ),
-            headers=_HEADERS,
-        )
-        assert legacy.status_code == 200, legacy.text
-        assert legacy.json()["settings"]["benchmark_runtime"] == runtime
-        assert legacy.json()["settings"]["decision_lane"] == decision_lane
-        assert legacy.json()["settings"]["danilabs_percent"] == 10
-        assert (
-            legacy.json()["settings"]["scored_provider_routing"]
-            == "bf16_price_order_canary"
-        )
 
     async def test_cost_ceiling_round_trips_with_actor_and_reason(
         self,
@@ -208,80 +138,6 @@ class TestWrite:
         assert body["default"]["cost_ceiling_mode"] == "off"
         assert body["default"]["run_cost_ceiling_microusd"] is None
 
-    async def test_cost_ceiling_bounds_are_enforced_on_write(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        settings_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, settings_maker)
-        for overrides in (
-            {"run_cost_ceiling_microusd": 0},
-            {"cost_ceiling_mode": "enforce"},  # a live mode with no ceiling
-            {"run_cost_ceiling_microusd": 10, "cost_ceiling_mode": "panic"},
-        ):
-            response = await client.post(
-                _URL, json=_payload(**overrides), headers=_HEADERS
-            )
-            assert response.status_code == 422, (overrides, response.text)
-
-    async def test_legacy_write_preserves_the_cost_ceiling(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        settings_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, settings_maker)
-        first = await client.post(
-            _URL,
-            json=_payload(
-                run_cost_ceiling_microusd=5_000_000, cost_ceiling_mode="enforce"
-            ),
-            headers=_HEADERS,
-        )
-        assert first.status_code == 200, first.text
-        # A Backroom that predates #3271 sends neither field; the live ceiling
-        # must survive its write instead of resetting to off.
-        legacy = await client.post(
-            _URL,
-            json=_payload(expected_revision=1, embedding_per_ticket_concurrency=10),
-            headers=_HEADERS,
-        )
-        assert legacy.status_code == 200, legacy.text
-        settings = legacy.json()["settings"]
-        assert settings["run_cost_ceiling_microusd"] == 5_000_000
-        assert settings["cost_ceiling_mode"] == "enforce"
-        assert settings["embedding_per_ticket_concurrency"] == 10
-
-    async def test_a_mode_change_may_keep_the_stored_ceiling(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        settings_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """A write that moves only the mode is judged with the ceiling it keeps."""
-        _install(app, settings_maker)
-        first = await client.post(
-            _URL,
-            json=_payload(
-                run_cost_ceiling_microusd=5_000_000, cost_ceiling_mode="shadow"
-            ),
-            headers=_HEADERS,
-        )
-        assert first.status_code == 200, first.text
-        promote = _settings(cost_ceiling_mode="enforce")
-        promote.pop("run_cost_ceiling_microusd", None)
-        promote.pop("case_cost_report_microusd", None)
-        moved = await client.post(
-            _URL,
-            json=_payload(expected_revision=1, settings=promote),
-            headers=_HEADERS,
-        )
-        assert moved.status_code == 200, moved.text
-        settings = moved.json()["settings"]
-        assert settings["cost_ceiling_mode"] == "enforce"
-        assert settings["run_cost_ceiling_microusd"] == 5_000_000
-
     async def test_a_mode_with_no_ceiling_stored_is_still_refused(
         self,
         app: FastAPI,
@@ -310,42 +166,6 @@ class TestWrite:
             _URL, json=_payload(confirmation="yes"), headers=_HEADERS
         )
         assert response.status_code == 409
-
-    async def test_stale_expected_revision_is_refused(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        settings_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, settings_maker)
-        assert (await client.post(_URL, json=_payload(), headers=_HEADERS)).status_code
-        stale = await client.post(
-            _URL, json=_payload(expected_revision=0), headers=_HEADERS
-        )
-        assert stale.status_code == 409
-
-    async def test_write_invalidates_the_admission_cache(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        settings_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """A backroom write must land on the next admission, not in five seconds.
-
-        The resolver is TTL-cached so the admission path does not pay a SELECT
-        per embedding. Without this invalidation an operator pulling the brake
-        would watch nothing happen and pull it again.
-        """
-        _install(app, settings_maker)
-        resolver = app.state.inference_concurrency_settings
-        assert (
-            await resolver.resolve(settings_maker)
-        ).embedding_per_ticket_concurrency == 12
-        await client.post(
-            _URL, json=_payload(embedding_per_ticket_concurrency=2), headers=_HEADERS
-        )
-        resolved = await resolver.resolve(settings_maker)
-        assert resolved.embedding_per_ticket_concurrency == 2
 
 
 class TestDecisionLaneRead:

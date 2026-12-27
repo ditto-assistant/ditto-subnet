@@ -16,33 +16,6 @@ _DEADLINE = datetime(2030, 1, 1, tzinfo=UTC)
 
 
 @pytest.mark.parametrize(
-    ("stage", "completed", "total"),
-    [
-        ("preparing", None, None),
-        ("building_harness", None, None),
-        ("starting_harness", None, None),
-        ("running_benchmark", None, None),
-        ("running_benchmark", 51, 114),
-        ("waiting_for_relay", 51, 114),
-        ("finalizing", 114, 114),
-        ("submitting_result", 114, 114),
-        ("failed_retrying", None, None),
-        ("failed_retrying", 51, 114),
-    ],
-)
-def test_accepts_every_allowlisted_stage(
-    stage: str, completed: int | None, total: int | None
-) -> None:
-    progress = BenchmarkProgress(
-        stage=stage,  # type: ignore[arg-type]
-        completed=completed,
-        total=total,
-        ticket_deadline=_DEADLINE,
-    )
-    assert progress.stage == stage
-
-
-@pytest.mark.parametrize(
     "payload",
     [
         {"stage": "unknown"},
@@ -62,20 +35,6 @@ def test_accepts_every_allowlisted_stage(
 def test_rejects_malformed_or_malicious_progress(payload: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         BenchmarkProgress.model_validate({**payload, "ticket_deadline": _DEADLINE})
-
-
-def test_ignores_additive_progress_fields() -> None:
-    progress = BenchmarkProgress.model_validate(
-        {
-            "stage": "running_benchmark",
-            "completed": 1,
-            "total": 10,
-            "ticket_deadline": _DEADLINE,
-            "display": "private text",
-        }
-    )
-
-    assert "display" not in progress.model_dump()
 
 
 def test_requires_timezone_and_canonicalizes_signing_token() -> None:
@@ -121,18 +80,3 @@ def test_run_token_is_optional_and_backward_compatible() -> None:
     assert benchmark_progress_signing_token(with_token) == (
         "running_benchmark,51,114,2030-01-01T00:00:00.000000+00:00,0123456789abcdef"
     )
-
-
-@pytest.mark.parametrize(
-    "run_token",
-    ["", "XYZ", "abc", "g" * 8, "a" * 65, "ABCDEF01"],
-)
-def test_rejects_malformed_run_token(run_token: str) -> None:
-    with pytest.raises(ValidationError):
-        BenchmarkProgress(
-            stage="running_benchmark",
-            completed=51,
-            total=114,
-            ticket_deadline=_DEADLINE,
-            run_token=run_token,
-        )

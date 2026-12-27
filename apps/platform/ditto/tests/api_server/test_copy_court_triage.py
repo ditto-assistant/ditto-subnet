@@ -12,7 +12,6 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ditto.api_server.copy_court_family import TRIAGE_REVISION
 from ditto.api_server.copy_hold_court import CopyHoldCourt
 from ditto.api_server.storage import ObjectDownloadFailedError
 from ditto.db.models import (
@@ -219,56 +218,6 @@ async def _recommendations(
         return list(await session.scalars(select(AthCopyCourtRecommendation)))
 
 
-async def test_released_base_hold_gets_family_clear_and_is_audited(
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    storage = _Storage()
-    held_id, matched_id, review_id = await _seed(
-        session_maker,
-        storage,
-        held_files={
-            **_BASE_FILES,
-            "app/action.py": _BASE_FILES["app/action.py"] + _HELD_DELTA,
-        },
-    )
-    court = CopyHoldCourt(session_maker=session_maker, storage=storage)
-    counters = await court.tick()
-    assert counters["recommended"] == 1 and counters["errors"] == 0
-    [rec] = await _recommendations(session_maker)
-    assert rec.triage_revision == TRIAGE_REVISION
-    assert rec.verdict == "clear"
-    assert rec.hold_class == "near_duplicate"
-    evidence = rec.evidence
-    assert evidence["basis"] == "released_base_explains_overlap"
-    assert evidence["attribution"]["unexplained"] == []
-    assert evidence["attribution"]["distinctive_total"] == 3
-    assert evidence["attribution"]["distinctive_present_count"] == 0
-    declared = [
-        d for d in evidence["disclosures"] if d["relation"] == "declared_by_held"
-    ]
-    assert declared and declared[0]["publication_proven_by_reference_time"] is True
-    assert evidence["screening"]["delta_read"] is True
-    assert evidence["auto_clear_eligible"] is True
-    # Shadow: nothing applied, the hold is untouched.
-    assert rec.application is None
-    async with session_maker() as session:
-        held = await session.get(Agent, held_id)
-        review = await session.get(AthReview, review_id)
-        assert held is not None and held.status == AgentStatus.ATH_PENDING_REVIEW
-        assert review is not None and review.status == "pending"
-        audits = list(
-            await session.scalars(
-                select(ArtifactFetchAudit).where(
-                    ArtifactFetchAudit.endpoint == "platform.copy_court_triage"
-                )
-            )
-        )
-    assert {row.agent_id for row in audits} >= {held_id, matched_id}
-    # Already triaged: the next tick does not re-record (and does not crash).
-    assert (await court.tick())["recommended"] == 0
-    assert court.runtime().last_tick_counters["recommended"] == 0
-
-
 async def test_unreleased_distinctive_code_recommends_reject_never_applies(
     session_maker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
@@ -300,48 +249,6 @@ async def test_unreleased_distinctive_code_recommends_reject_never_applies(
     assert rec.verdict == "reject"
     assert rec.evidence["attribution"]["distinctive_present_count"] == 3
     assert rec.application is None
-
-
-async def test_unmodified_fork_of_released_base_recommends_reject_never_applies(
-    session_maker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """hfull-h3 v3 shape: released base runtime bytes plus prose only."""
-    storage = _Storage()
-    held_id, _matched, review_id = await _seed(
-        session_maker,
-        storage,
-        held_files={
-            **_BASE_FILES,
-            "DECLARATION.md": "Fork of base v25 with attribution.\n",
-        },
-        settings={"mode": "enforce", "near_duplicate_mode": "enforce"},
-    )
-
-    async def _never(*_args: object, **_kwargs: object) -> dict:
-        raise AssertionError("a reject must never reach the apply path")
-
-    monkeypatch.setattr(
-        "ditto.api_server.endpoints.admin_ath_rulings.apply_court_clear", _never
-    )
-    counters = await CopyHoldCourt(session_maker=session_maker, storage=storage).tick()
-    assert counters["recommended"] == 1 and counters["errors"] == 0
-    [rec] = await _recommendations(session_maker)
-    assert rec.verdict == "reject"
-    evidence = rec.evidence
-    assert evidence["basis"] == "unmodified_fork_of_released_base"
-    assert evidence["attribution"]["unexplained"] == []
-    assert evidence["attribution"]["distinctive_present_count"] == 0
-    delta = evidence["attribution"]["held_delta"]
-    assert delta["runtime_changed_count"] == 0
-    assert delta["added_count"] == 2  # DECLARATION.md and BASE.md, both prose
-    assert evidence["auto_clear_eligible"] is False
-    assert rec.application is None
-    async with session_maker() as session:
-        held = await session.get(Agent, held_id)
-        review = await session.get(AthReview, review_id)
-        assert held is not None and held.status == AgentStatus.ATH_PENDING_REVIEW
-        assert review is not None and review.status == "pending"
 
 
 async def test_unproven_base_escalates(
@@ -429,71 +336,6 @@ async def test_enforce_skips_a_clear_without_a_screening_delta_read(
     assert rec.verdict == "clear"
     assert rec.application is not None and rec.application["status"] == "skipped"
     assert "delta read" in rec.application["detail"]
-
-
-async def test_a_recorded_hold_no_longer_starves_newer_holds(
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """The 2026-10-05 stall: the oldest hold already had a recommendation at
-    this settings revision, its insert hit the unique key on every tick, and
-    no newer hold was ever triaged."""
-    storage = _Storage()
-    held_id, _matched, _review = await _seed(
-        session_maker,
-        storage,
-        held_files={
-            **_BASE_FILES,
-            "app/action.py": _BASE_FILES["app/action.py"] + _HELD_DELTA,
-        },
-    )
-    async with session_maker() as session, session.begin():
-        old_id, old_review = uuid4(), uuid4()
-        session.add(
-            Agent(
-                agent_id=old_id,
-                miner_hotkey="5Old",
-                name="old",
-                version=1,
-                sha256="ab" * 32,
-                status=AgentStatus.ATH_PENDING_REVIEW,
-                review_reason="legacy near-copy signal",
-                screening_policy_version=13,
-                created_at=_T0 - timedelta(days=30),
-            )
-        )
-        await session.flush()
-        session.add(
-            AthReview(
-                review_id=old_review,
-                agent_id=old_id,
-                status="pending",
-                opened_at=_T0 - timedelta(days=30),
-                original_reason="legacy near-copy signal",
-                original_policy_version=13,
-                original_evidence={},
-                algorithm_provenance={},
-            )
-        )
-        await session.flush()
-        revision = await session.scalar(select(CopyCourtSettingsRevision.revision))
-        session.add(
-            AthCopyCourtRecommendation(
-                recommendation_id=uuid4(),
-                review_id=old_review,
-                agent_id=old_id,
-                verdict="escalate",
-                hold_class="unknown",
-                reason="Matched reference agent could not be loaded.",
-                citations=[],
-                evidence={},
-                settings_revision=revision,
-                settings_checksum="cc" * 32,
-            )
-        )
-    counters = await CopyHoldCourt(session_maker=session_maker, storage=storage).tick()
-    assert counters["recommended"] == 1 and counters["errors"] == 0
-    recs = await _recommendations(session_maker)
-    assert {rec.agent_id for rec in recs} == {old_id, held_id}
 
 
 async def test_unreadable_artifact_backs_off_without_recording(

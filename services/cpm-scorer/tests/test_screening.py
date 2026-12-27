@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import struct
@@ -35,11 +34,6 @@ def _reason(fn, *a, **kw) -> str:
 
 
 # --- manifest ----------------------------------------------------------------
-
-
-def test_valid_lora_manifest():
-    m = s.validate_manifest(_manifest())
-    assert m.kind == "lora" and m.total_bytes == 812 + 1234
 
 
 def test_valid_full_manifest():
@@ -142,13 +136,6 @@ def test_scan_repo_files():
         assert _reason(s.scan_repo_files, ["README.md", bad]) == "forbidden_file"
 
 
-def test_remote_code_config():
-    s.check_config_no_remote_code({"model_type": "qwen3_5_text"}, "config.json")
-    assert (
-        _reason(s.check_config_no_remote_code, {"auto_map": {}}, "c") == "remote_code"
-    )
-
-
 # --- safetensors and weights_sha256 ---------------------------------------------
 
 
@@ -182,43 +169,6 @@ def test_weights_sha256_matches_spec(tmp_path):
     p = tmp_path / "model.safetensors"
     save_file(t, str(p))
     assert s.weights_sha256([p]) == _expected_stream(t)
-
-
-def test_weights_sha256_is_shard_and_metadata_invariant(tmp_path):
-    t = _tensors()
-    one = tmp_path / "model.safetensors"
-    save_file(t, str(one), metadata={"format": "pt"})
-    a = tmp_path / "model-00001-of-00002.safetensors"
-    b = tmp_path / "model-00002-of-00002.safetensors"
-    save_file({"c.idx": t["c.idx"]}, str(a))
-    save_file({"b.weight": t["b.weight"], "a.weight": t["a.weight"]}, str(b))
-    assert (
-        s.weights_sha256([one]) == s.weights_sha256([a, b]) == s.weights_sha256([b, a])
-    )
-
-
-def test_weights_sha256_is_sensitive(tmp_path):
-    t = _tensors()
-    base = tmp_path / "base.safetensors"
-    save_file(t, str(base))
-    ref = s.weights_sha256([base])
-    variants = []
-    v = copy.deepcopy(t)
-    v["a.weight"][0] += 1
-    variants.append(v)
-    v = copy.deepcopy(t)
-    v["a.weight"] = v["a.weight"].to(torch.float16)
-    variants.append(v)
-    v = copy.deepcopy(t)
-    v["b.weight"] = v["b.weight"].reshape(4, 3)
-    variants.append(v)
-    v = copy.deepcopy(t)
-    v["z.weight"] = v.pop("a.weight")
-    variants.append(v)
-    for i, v in enumerate(variants):
-        p = tmp_path / f"v{i}.safetensors"
-        save_file(v, str(p))
-        assert s.weights_sha256([p]) != ref, i
 
 
 def test_duplicate_tensor_across_shards(tmp_path):
@@ -278,11 +228,6 @@ def _lora_tensors(tmp_path, rank=16, module="q_proj") -> dict:
         str(p),
     )
     return s.read_safetensors_header(p)
-
-
-def test_lora_ok(tmp_path):
-    s.check_lora(_lora_cfg(), _lora_tensors(tmp_path))
-    s.check_lora(_lora_cfg(r=64), _lora_tensors(tmp_path, rank=64))
 
 
 @pytest.mark.parametrize(

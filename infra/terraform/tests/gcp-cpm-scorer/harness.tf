@@ -16,11 +16,11 @@ locals {
   platform_api_sa_email = "ditto-platform-api@ditto-app-dev.iam.gserviceaccount.com"
 }
 
-# screener-fleet-x509.tf owns the shared pool-admin grant; its count includes
+# screener-fleet-x509.tf owns the shared pool-viewer grant; its count includes
 # cpm_scorer_aws_account_id (ditto/tests/test_cpm_scorer_deploy.py).
-resource "google_project_iam_member" "screener_fleet_x509_pool_admin" {
+resource "google_project_iam_member" "screener_fleet_x509_pool_viewer" {
   count   = var.cpm_scorer_aws_account_id != "" ? 1 : 0
   project = var.project
-  role    = "roles/iam.workloadIdentityPoolAdmin"
+  role    = "roles/iam.workloadIdentityPoolViewer"
   member  = "serviceAccount:github-actions-terraform-apply@${var.project}.iam.gserviceaccount.com"
 }

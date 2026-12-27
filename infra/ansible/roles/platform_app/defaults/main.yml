@@ -113,11 +113,14 @@ platform_inference_relay_ports: []
 # uploads back to Python without disturbing the already-live inference plane.
 platform_upload_admission_relay_enabled: false
 
-# Defense-in-depth limit for unauthenticated Platform reads and uploads. The
-# Python API owns this limiter; when positive, Caddy keeps the two Go upload
+# Defense-in-depth tiered rate limit for unauthenticated / wallet-signed
+# Platform reads and expensive writes (ditto-subnet#447). The Python API owns
+# this limiter; when either knob is positive, Caddy keeps the two Go upload
 # admission routes on Python as well so they cannot bypass the same setting.
-# Deliberate operator activation only, after sizing for legitimate shared IPs.
+# Deliberate operator activation via host_vars; Backroom's admin bearer
+# bypasses both tiers.
 platform_public_rate_limit_per_minute: 0
+platform_expensive_write_rate_limit_per_minute: 0
 
 # Hard cap on a request body before Caddy proxies it. 32 MiB is the default
 # application ceiling and the transcript cap, and it covers the default 20 MiB
@@ -230,6 +233,10 @@ secret_github_deploy_key: platform-github-deploy-key
 # Secret Manager; Terraform only grants this VM's runtime identity read access.
 secret_admin_api_token: ADMIN_API_PASSWORD
 secret_backroom_platform_operator_proof: ""
+# Optional bearer token shared with the Cathedral eval worker
+# (DITTO_CATHEDRAL_EVAL_WORKER_TOKEN, >= 32 chars). Empty leaves the worker
+# lease endpoints dark (503) until a secret version is installed and wired.
+secret_cathedral_eval_worker_token: ""
 # Manual bridge activation is separate from Gamma weights and recurring timers.
 platform_treasury_manual_enabled: false
 platform_treasury_manual_project: sn118-gamma-custody

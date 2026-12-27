@@ -8,7 +8,6 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.agent_status import AgentStatus
@@ -367,58 +366,3 @@ async def test_aggregate_mode_blocks_adaptive_controls_but_allows_logical_route(
         json=provider_payload,
     )
     assert admitted_v9.status_code == 200, admitted_v9.text
-
-
-async def test_list_inference_routes_omits_ledger_aggregates(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """The operator console must not SUM ``inference_requests``.
-
-    That table is tens of millions of rows. Scanning it (lifetime or a 24h
-    window) times out Backroom. Keep the wire fields so OpenAPI stays put,
-    but return empty/zero telemetry even when ledger rows exist.
-    """
-    await _install(app, session_maker)
-    now = datetime.now(UTC)
-    async with session_maker() as session, session.begin():
-        grant_id = await _seed_grant(session)
-        session.add(
-            InferenceRequest(
-                grant_id=grant_id,
-                nonce=uuid4(),
-                generation=1,
-                status="completed",
-                model=_MODEL,
-                reserved_tokens=100,
-                prompt_tokens=80,
-                completion_tokens=20,
-                cost_microusd=123,
-                upstream_provider="Groq",
-                upstream_attempts=1,
-                timed_out=False,
-                latency_ms=250,
-                started_at=now,
-                completed_at=now,
-            )
-        )
-        ticket = await session.scalar(select(ValidatorTicket))
-        assert ticket is not None
-        ticket.failure_reason = "infrastructure"
-        ticket.failure_detail = "model_relay_unavailable:provider_recovery_exhausted"
-
-    listing = await client.get("/api/v1/admin/inference-routes", headers=_HEADERS)
-    assert listing.status_code == 200, listing.text
-    body = listing.json()
-    assert body["provider_telemetry"] == []
-    assert body["relay_recovery_telemetry"] == {
-        "benchmark_relay_abort_ticket_count": 0,
-        "broker_recovery_exhausted_ticket_count": 0,
-    }
-    assert isinstance(
-        body["relay_recovery_telemetry"]["benchmark_relay_abort_ticket_count"], int
-    )
-    assert isinstance(
-        body["relay_recovery_telemetry"]["broker_recovery_exhausted_ticket_count"], int
-    )

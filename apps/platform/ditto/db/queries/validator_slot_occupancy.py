@@ -32,6 +32,27 @@ async def lock_validator_slot(
         )
 
 
+async def try_lock_validator_slot(
+    session: AsyncSession, *, validator_hotkey: str, slot_id: str
+) -> bool:
+    """Non-blocking counterpart to :func:`lock_validator_slot`.
+
+    Used when a caller already holds row locks (e.g. ``validator_tickets``
+    ``FOR UPDATE`` inside ``activate_next_score_retest``) and must serialize
+    against slot-level allocators without risking a lock-order inversion.
+    """
+    if session.get_bind().dialect.name != "postgresql":
+        return True
+    locked = await session.scalar(
+        select(
+            func.pg_try_advisory_xact_lock(
+                func.hashtextextended(f"{validator_hotkey}:{slot_id}", 0)
+            )
+        )
+    )
+    return bool(locked)
+
+
 async def live_ordinary_slot_ticket(
     session: AsyncSession,
     *,
@@ -81,4 +102,5 @@ __all__ = [
     "live_ordinary_slot_ticket",
     "live_v9_confirmation_slot_ticket",
     "lock_validator_slot",
+    "try_lock_validator_slot",
 ]

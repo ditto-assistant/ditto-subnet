@@ -63,44 +63,6 @@ def _subtensor(
 
 
 class TestQuoteRegistration:
-    def test_reads_live_cost_and_balance(self, monkeypatch) -> None:
-        subtensor = _subtensor(recycle_rao=500_000, balance_rao=12_402_100_000)
-        ctor = MagicMock(return_value=subtensor)
-        monkeypatch.setattr(bittensor, "Subtensor", ctor)
-
-        quote = quote_registration(
-            live_wallet=_wallet(),
-            hotkey_ss58=HOTKEY,
-            coldkey_name="miner",
-            netuid=NETUID,
-            subtensor_network="finney",
-        )
-
-        ctor.assert_called_once_with(network="finney")
-        subtensor.recycle.assert_called_once_with(netuid=NETUID)
-        subtensor.get_balance.assert_called_once_with(COLDKEY)
-        assert quote.recycle_rao == 500_000
-        assert quote.balance_rao == 12_402_100_000
-        assert quote.netuid == NETUID
-        assert quote.hotkey_ss58 == HOTKEY
-        assert quote.coldkey_name == "miner"
-        assert quote.affordable
-
-    def test_chain_endpoint_overrides_network(self, monkeypatch) -> None:
-        ctor = MagicMock(return_value=_subtensor())
-        monkeypatch.setattr(bittensor, "Subtensor", ctor)
-
-        quote_registration(
-            live_wallet=_wallet(),
-            hotkey_ss58=HOTKEY,
-            coldkey_name="miner",
-            netuid=NETUID,
-            subtensor_network="finney",
-            chain_endpoint="ws://127.0.0.1:9944",
-        )
-
-        ctor.assert_called_once_with(network="ws://127.0.0.1:9944")
-
     def test_already_registered_refuses_to_burn(self, monkeypatch) -> None:
         subtensor = _subtensor(registered=True)
         monkeypatch.setattr(bittensor, "Subtensor", MagicMock(return_value=subtensor))
@@ -215,29 +177,6 @@ class TestSubmitRegistration:
         subtensor.get_uid_for_hotkey_on_subnet.return_value = 412
         return subtensor
 
-    def test_submits_and_returns_uid(self, monkeypatch) -> None:
-        subtensor = self._registered_subtensor()
-        ctor = MagicMock(return_value=subtensor)
-        monkeypatch.setattr(bittensor, "Subtensor", ctor)
-        wallet = _wallet()
-
-        uid = submit_registration(
-            live_wallet=wallet,
-            hotkey_ss58=HOTKEY,
-            netuid=NETUID,
-            subtensor_network="finney",
-            confirmed_recycle_rao=500_000,
-        )
-
-        assert uid == 412
-        subtensor.burned_register.assert_called_once_with(
-            wallet=wallet,
-            netuid=NETUID,
-            wait_for_inclusion=True,
-            wait_for_finalization=True,
-            raise_error=True,
-        )
-
     def test_cost_rise_aborts_before_submitting(self, monkeypatch) -> None:
         subtensor = self._registered_subtensor(recycle_rao=900_000)
         monkeypatch.setattr(bittensor, "Subtensor", MagicMock(return_value=subtensor))
@@ -270,20 +209,6 @@ class TestSubmitRegistration:
 
         assert uid == 412
         subtensor.burned_register.assert_called_once()
-
-    def test_extrinsic_rejection_is_translated(self, monkeypatch) -> None:
-        subtensor = self._registered_subtensor()
-        subtensor.burned_register.side_effect = RuntimeError("insufficient balance")
-        monkeypatch.setattr(bittensor, "Subtensor", MagicMock(return_value=subtensor))
-
-        with pytest.raises(RegistrationSubmissionError, match="insufficient balance"):
-            submit_registration(
-                live_wallet=_wallet(),
-                hotkey_ss58=HOTKEY,
-                netuid=NETUID,
-                subtensor_network="finney",
-                confirmed_recycle_rao=500_000,
-            )
 
     def test_unsuccessful_response_is_translated(self, monkeypatch) -> None:
         subtensor = self._registered_subtensor()

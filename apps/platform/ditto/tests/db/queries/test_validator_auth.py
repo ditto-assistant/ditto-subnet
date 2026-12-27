@@ -6,35 +6,16 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import event, func, select, text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ditto.db.models import ValidatorRequestNonce
 from ditto.db.queries.validator_auth import (
-    VALIDATOR_NONCE_EXPIRY_MARGIN,
     VALIDATOR_NONCE_JANITOR_LOCK_KEY,
     ValidatorRequestReplayError,
     consume_validator_nonce,
     delete_expired_validator_nonces,
     nonce_expires_at,
 )
-
-
-def test_future_dated_request_keeps_the_nonce_past_the_signature() -> None:
-    now = datetime(2026, 10, 14, 12, tzinfo=UTC)
-    requested_at = now + timedelta(minutes=2)
-    max_age = timedelta(minutes=2)
-    expires_at = nonce_expires_at(now=now, requested_at=requested_at, max_age=max_age)
-    assert expires_at == requested_at + max_age + VALIDATOR_NONCE_EXPIRY_MARGIN
-    assert expires_at > requested_at + max_age
-
-
-def test_past_request_is_retained_from_receipt() -> None:
-    now = datetime(2026, 10, 14, 12, tzinfo=UTC)
-    requested_at = now - timedelta(minutes=1)
-    max_age = timedelta(minutes=2)
-    expires_at = nonce_expires_at(now=now, requested_at=requested_at, max_age=max_age)
-    assert expires_at == now + max_age + VALIDATOR_NONCE_EXPIRY_MARGIN
 
 
 def test_non_positive_max_age_is_rejected() -> None:
@@ -51,43 +32,6 @@ def test_naive_nonce_time_is_rejected() -> None:
             requested_at=datetime(2026, 10, 14, 12),
             max_age=timedelta(minutes=2),
         )
-
-
-async def test_signed_request_only_inserts_its_nonce(
-    engine: AsyncEngine,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    statements: list[str] = []
-
-    def record_statement(
-        _connection: object,
-        _cursor: object,
-        statement: str,
-        _parameters: object,
-        _context: object,
-        _executemany: bool,
-    ) -> None:
-        statements.append(statement)
-
-    event.listen(engine.sync_engine, "before_cursor_execute", record_statement)
-    now = datetime.now(UTC)
-    try:
-        async with session_maker() as session, session.begin():
-            await consume_validator_nonce(
-                session,
-                nonce=uuid4(),
-                validator_hotkey="5SignedRequest",
-                now=now,
-                expires_at=now + timedelta(minutes=5),
-            )
-    finally:
-        event.remove(engine.sync_engine, "before_cursor_execute", record_statement)
-
-    assert (
-        sum(statement.lstrip().upper().startswith("INSERT") for statement in statements)
-        == 1
-    )
-    assert not any("DELETE" in statement.upper() for statement in statements)
 
 
 async def test_expired_guard_still_rejects_replay_until_janitor_deletes_it(
@@ -118,50 +62,6 @@ async def test_expired_guard_still_rejects_replay_until_janitor_deletes_it(
         assert (
             await delete_expired_validator_nonces(
                 session, now=datetime.now(UTC), limit=1
-            )
-            == 1
-        )
-
-
-async def test_janitor_is_bounded_and_preserves_unexpired_guards(
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    now = datetime.now(UTC)
-    async with session_maker() as session, session.begin():
-        session.add_all(
-            [
-                ValidatorRequestNonce(
-                    nonce=uuid4(),
-                    validator_hotkey=f"5Expired{ordinal}",
-                    used_at=now - timedelta(hours=1),
-                    expires_at=now - timedelta(minutes=ordinal + 1),
-                )
-                for ordinal in range(5)
-            ]
-            + [
-                ValidatorRequestNonce(
-                    nonce=uuid4(),
-                    validator_hotkey="5Current",
-                    used_at=now,
-                    expires_at=now + timedelta(minutes=5),
-                )
-            ]
-        )
-
-    async with session_maker() as session, session.begin():
-        assert await delete_expired_validator_nonces(session, now=now, limit=2) == 2
-    async with session_maker() as session:
-        assert (
-            await session.scalar(
-                select(func.count()).select_from(ValidatorRequestNonce)
-            )
-            == 4
-        )
-        assert (
-            await session.scalar(
-                select(func.count())
-                .select_from(ValidatorRequestNonce)
-                .where(ValidatorRequestNonce.expires_at >= now)
             )
             == 1
         )

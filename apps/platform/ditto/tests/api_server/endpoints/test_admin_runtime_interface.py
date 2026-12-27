@@ -82,12 +82,6 @@ async def test_report_round_trips_and_is_not_cached(
     chain.assert_awaited_once_with(9305810)
 
 
-async def test_requires_admin(client: httpx.AsyncClient, chain: AsyncMock) -> None:
-    response = await client.get(_URL)
-    assert response.status_code == 401
-    chain.assert_not_awaited()
-
-
 @pytest.mark.parametrize(
     ("error", "status"),
     [

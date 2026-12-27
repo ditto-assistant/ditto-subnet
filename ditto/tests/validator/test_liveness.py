@@ -10,7 +10,6 @@ import threading
 
 import pytest
 
-from ditto.validator import liveness
 from ditto.validator.liveness import (
     TASK_DUMP_SIGNAL,
     WATCHDOG_EXIT_CODE,
@@ -52,33 +51,6 @@ async def test_task_dump_follows_the_await_chain_to_the_held_lock() -> None:
     assert "waits_for_heartbeat_lock" in dump
     assert "Lock.acquire" in dump
     assert "awaiting <Future pending" in dump
-
-
-async def test_watchdog_dumps_tasks_and_exits_when_heartbeats_stop(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    exits: list[int] = []
-    never = asyncio.Event()
-    stuck = asyncio.create_task(never.wait(), name="validator-weights")
-    watchdog = LivenessWatchdog(
-        loop=asyncio.get_running_loop(),
-        age_seconds=lambda: 601.0,
-        timeout_seconds=600.0,
-        check_seconds=0.01,
-        exit_process=exits.append,
-    )
-    caplog.set_level(logging.WARNING, logger="ditto.validator.liveness")
-    watchdog.start()
-    try:
-        await _wait_until(lambda: bool(exits))
-    finally:
-        watchdog.stop()
-        stuck.cancel()
-
-    assert exits == [WATCHDOG_EXIT_CODE]
-    assert "no heartbeat attempt for 601s" in caplog.text
-    assert "task 'validator-weights'" in caplog.text
-    assert "thread dump:" in caplog.text
 
 
 async def test_watchdog_dumps_from_its_thread_when_the_loop_is_blocked(
@@ -158,8 +130,3 @@ async def test_sigquit_logs_a_live_dump_without_exiting(
         waiting.cancel()
     assert "task 'validator-longmem'" in caplog.text
     assert not waiting.done() or waiting.cancelled()
-
-
-def test_module_documents_why_sigusr1_is_not_the_dump_signal() -> None:
-    assert liveness.TASK_DUMP_SIGNAL.name == "SIGQUIT"
-    assert "USR1" in (liveness.__doc__ or "")

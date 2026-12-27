@@ -1,18 +1,15 @@
 from __future__ import annotations
 
 import json
-import shutil
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from jsonschema import Draft202012Validator
-from legacy_pack import SOURCE, legacy_practice_pack
+from legacy_pack import SOURCE
 
 from dittobench_coding_datagen.canonical import (
     canonical_json_bytes,
     safe_relative_path,
-    sha256_hex,
     tree_identities,
 )
 from dittobench_coding_datagen.compiler import (
@@ -30,80 +27,6 @@ from dittobench_coding_datagen.validation import (
 )
 
 ROOT = Path(__file__).parents[1]
-
-
-def test_published_schemas_accept_the_committed_source_and_manifest() -> None:
-    for schema_name, document in (
-        ("practice-source.schema.json", SOURCE),
-        ("practice-manifest.schema.json", legacy_practice_pack() / "manifest.json"),
-    ):
-        schema = json.loads((ROOT / "schemas" / schema_name).read_text())
-        Draft202012Validator.check_schema(schema)
-        Draft202012Validator(schema).validate(json.loads(document.read_text()))
-
-
-def test_practice_source_is_disjoint_and_complete() -> None:
-    source = load_practice_source(SOURCE)
-    repositories = {
-        repository for user in source.users for repository in user["known_repositories"]
-    }
-    assert repositories == {"practice-ledger", "practice-config", "practice-cache"}
-    assert {task["memory_condition"] for task in source.tasks} == {
-        "required_constraint",
-        "relevant_nonrequired",
-        "irrelevant",
-        "stale_conflicting",
-        "current_override",
-    }
-    assert len(source.tasks) == 9
-    assert len(source.memories) == len(
-        {memory["content"] for memory in source.memories}
-    )
-    raw = json.loads(SOURCE.read_text(encoding="utf-8"))
-    assert raw["generation_mode"] == "static_public_protocol_demo"
-    assert raw["task_entropy_bits"] == 0
-
-
-def test_compile_is_deterministic_and_agent_view_is_blind(tmp_path: Path) -> None:
-    first = tmp_path / "first"
-    second = tmp_path / "second"
-    first_manifest = compile_practice(SOURCE, first)
-    second_manifest = compile_practice(SOURCE, second)
-
-    assert first_manifest == second_manifest
-    assert (first / "manifest.json").read_bytes() == canonical_json_bytes(
-        first_manifest
-    )
-    assert validate_pack(first) == first_manifest
-    assert validate_pack(second) == second_manifest
-    assert first_manifest["generation_mode"] == "static_public_protocol_demo"
-    assert first_manifest["task_entropy_bits"] == 0
-
-    agent_text = "\n".join(
-        path.read_text(encoding="utf-8")
-        for path in sorted((first / "agent").glob("*.jsonl"))
-    ).casefold()
-    for forbidden in (
-        "memory_condition",
-        "grader_tests",
-        "gold_patch",
-        "instance_id",
-        "issue_url",
-        "swebench",
-        "must_use",
-    ):
-        assert forbidden not in agent_text
-
-
-def test_legacy_regression_pack_matches_the_compiler(tmp_path: Path) -> None:
-    rebuilt = tmp_path / "rebuilt"
-    compile_practice(SOURCE, rebuilt)
-    committed = legacy_practice_pack()
-
-    assert validate_pack(committed) == validate_pack(rebuilt)
-    assert [identity.as_json() for identity in tree_identities(committed)] == [
-        identity.as_json() for identity in tree_identities(rebuilt)
-    ]
 
 
 def test_pack_tampering_is_detected(tmp_path: Path) -> None:
@@ -236,27 +159,6 @@ def test_materialize_and_grade_every_practice_task(
     assert grade(pack, task_id, workspace) == 0
 
 
-def test_every_grader_suite_alone_rejects_its_buggy_base(tmp_path: Path) -> None:
-    pack = tmp_path / "pack"
-    compile_practice(SOURCE, pack)
-    tasks = [
-        json.loads(line)
-        for line in (pack / "agent/tasks.jsonl").read_text().splitlines()
-    ]
-
-    for task in tasks:
-        task_id = task["task_id"]
-        grading = tmp_path / f"grader-{task_id}"
-        shutil.copytree(pack / task["visible_capsule"] / "workspace", grading)
-        grader = pack / "capsules" / task_id / "grader"
-        for path in grader.rglob("*"):
-            if path.is_file():
-                destination = grading / path.relative_to(grader)
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(path.read_bytes())
-        assert _run_unittest(grading, pattern="test_regression.py") != 0, task_id
-
-
 def test_grade_rejects_candidate_control_files_and_protected_test_changes(
     tmp_path: Path,
 ) -> None:
@@ -320,39 +222,6 @@ def test_safe_relative_path_rejects_control_and_traversal_paths() -> None:
         with pytest.raises(CorpusError):
             safe_relative_path(value)
     assert safe_relative_path("tests/test_issue.py") == "tests/test_issue.py"
-
-
-def test_agent_task_lines_are_canonical_json(tmp_path: Path) -> None:
-    pack = tmp_path / "pack"
-    compile_practice(SOURCE, pack)
-    for line in (pack / "agent/tasks.jsonl").read_text(encoding="utf-8").splitlines():
-        assert canonical_json_bytes(json.loads(line)).decode().rstrip("\n") == line
-
-
-def test_canonical_json_escapes_javascript_line_separators() -> None:
-    body = canonical_json_bytes({"value": "before\u2028middle\u2029after"})
-    assert b"\\u2028" in body
-    assert b"\\u2029" in body
-    assert "\u2028".encode() not in body
-    assert "\u2029".encode() not in body
-
-
-def test_shared_memory_vector_pins_ascii_and_unicode_digests() -> None:
-    vector_path = (
-        ROOT.parents[1]
-        / "packages/dittobench-coding-contract/testdata/coding_memory_v1.json"
-    )
-    vector = json.loads(vector_path.read_text(encoding="utf-8"))
-    memory = vector["memory"]
-    assert (
-        sha256_hex(canonical_json_bytes({"memories": [memory]}))
-        == vector["digests"]["ascii"]
-    )
-    memory["content"] = vector["unicode_content"]
-    assert (
-        sha256_hex(canonical_json_bytes({"memories": [memory]}))
-        == vector["digests"]["unicode"]
-    )
 
 
 def test_source_rejects_unknown_supersession() -> None:

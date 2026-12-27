@@ -77,7 +77,7 @@ locals {
   nvidia_container_toolkit_version = "1.20.2-1"
   docker_apt_key_sha256            = "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570"
   gpu_probe_image                  = "docker.io/nvidia/cuda:13.2.1-base-ubuntu24.04@sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5"
-  expected_gpu                     = "NVIDIA L4"
+  expected_gpu                     = var.size == "gpu-l40s" ? "NVIDIA L40S" : "NVIDIA L4"
   model_pull_requirements          = file("${path.module}/files/model-pull-requirements.txt")
   # Uploaded to the code bucket; the user data pins each one's SHA-256. The
   # boot config rides there too: its file pins alone would crowd the user
@@ -129,32 +129,37 @@ locals {
   # Non-secret runtime contract the boot units read (files/prepare.py). The
   # model keys name the directories the run-*.sh wrappers mount. Every source
   # is an anonymous Hugging Face Hub API pull ("hippius": hub.hippius.com).
+  tools_head_v1_models = {
+    tools_head = { source = "hippius", kind = "qwen35_pinned", repository = var.tools_head_repository, revision = var.tools_head_revision, sha256 = var.tools_head_sha256 }
+  }
+  docpointer_v1_models = {
+    docpointer_base  = { source = "huggingface", kind = "qwen3_embedding", repository = local.docpointer_base_repository, revision = local.docpointer_base_revision, sha256 = local.docpointer_base_sha256 }
+    docpointer_query = { source = "hippius", kind = "qwen3_embedding", repository = var.docpointer_query_repository, revision = var.docpointer_query_revision, sha256 = var.docpointer_query_sha256 }
+  }
   docpointer_v2_models = {
     docpointer_v2 = { source = "hippius", kind = "qwen3_embedding", repository = var.docpointer_v2_repository, revision = var.docpointer_v2_revision, sha256 = var.docpointer_v2_sha256 }
     tools_head_v2 = { source = "hippius", kind = "qwen3_embedding", repository = var.tools_head_v2_repository, revision = var.tools_head_v2_revision, sha256 = var.tools_head_v2_sha256 }
   }
   executor_config = {
-    region            = var.region
-    hostname          = var.executor_hostname
-    api_key_secret_id = local.secrets.api_key.name
+    region               = var.region
+    hostname             = var.executor_hostname
+    api_key_secret_id    = local.secrets.api_key.name
+    enable_tools_head_v1 = var.enable_tools_head_v1
     # Caddy routes POST /v1/embeddings naming one of these to the doc pointer.
-    docpointer_models = var.enable_docpointer_v2 ? [
-      var.docpointer_base_served_name,
-      var.docpointer_query_served_name,
-      var.docpointer_v2_served_name,
-      var.tools_head_v2_served_name,
-    ] : [var.docpointer_base_served_name, var.docpointer_query_served_name]
+    docpointer_models = concat(
+      var.enable_docpointer_v1 ? [var.docpointer_base_served_name, var.docpointer_query_served_name] : [],
+      var.enable_docpointer_v2 ? [var.docpointer_v2_served_name, var.tools_head_v2_served_name] : [],
+    )
     models = merge(
       var.enable_executor ? {
         executor = { source = "hippius", kind = "qwen35_pinned", repository = var.executor_model_repository, revision = var.executor_model_revision, sha256 = var.executor_model_sha256 }
       } : {},
+      var.enable_tools_head_v1 ? local.tools_head_v1_models : {},
       {
-        tools_head       = { source = "hippius", kind = "qwen35_pinned", repository = var.tools_head_repository, revision = var.tools_head_revision, sha256 = var.tools_head_sha256 }
-        cpm              = { source = "hippius", kind = "span_adapter", repository = var.cpm_repository, revision = var.cpm_revision, base = "cpm_base", sha256 = var.cpm_sha256, rule_sha256 = var.cpm_rule_sha256 }
-        cpm_base         = { source = "huggingface", kind = "qwen35_pinned", repository = local.cpm_base_repository, revision = local.cpm_base_revision, sha256 = local.cpm_base_sha256 }
-        docpointer_base  = { source = "huggingface", kind = "qwen3_embedding", repository = local.docpointer_base_repository, revision = local.docpointer_base_revision, sha256 = local.docpointer_base_sha256 }
-        docpointer_query = { source = "hippius", kind = "qwen3_embedding", repository = var.docpointer_query_repository, revision = var.docpointer_query_revision, sha256 = var.docpointer_query_sha256 }
+        cpm      = { source = "hippius", kind = "span_adapter", repository = var.cpm_repository, revision = var.cpm_revision, base = "cpm_base", sha256 = var.cpm_sha256, rule_sha256 = var.cpm_rule_sha256 }
+        cpm_base = { source = "huggingface", kind = "qwen35_pinned", repository = local.cpm_base_repository, revision = local.cpm_base_revision, sha256 = local.cpm_base_sha256 }
       },
+      var.enable_docpointer_v1 ? local.docpointer_v1_models : {},
       var.enable_docpointer_v2 ? local.docpointer_v2_models : {},
     )
   }
@@ -284,6 +289,39 @@ resource "aws_s3_bucket_public_access_block" "code" {
   restrict_public_buckets = true
 }
 
+# Refuse plain-HTTP requests (SOC 2; Vanta "S3 buckets allow only HTTPS
+# traffic"). The host and Terraform already use HTTPS, so this changes no
+# working path.
+data "aws_iam_policy_document" "code_https_only" {
+  count = local.executor_count
+
+  statement {
+    sid       = "DenyInsecureTransport"
+    effect    = "Deny"
+    actions   = ["s3:*"]
+    resources = [aws_s3_bucket.code[0].arn, "${aws_s3_bucket.code[0].arn}/*"]
+
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "code" {
+  count  = local.executor_count
+  bucket = aws_s3_bucket.code[0].id
+  policy = data.aws_iam_policy_document.code_https_only[0].json
+
+  depends_on = [aws_s3_bucket_public_access_block.code]
+}
+
 resource "aws_s3_bucket_server_side_encryption_configuration" "code" {
   count  = local.executor_count
   bucket = aws_s3_bucket.code[0].id
@@ -326,14 +364,18 @@ locals {
     caddy_image                      = var.caddy_image
     served_model_name                = var.served_model_name
     max_model_len                    = var.max_model_len
+    executor_max_num_seqs            = var.executor_max_num_seqs
     tools_head_served_name           = var.tools_head_served_name
     cpm_served_name                  = var.cpm_served_name
     executor_kv_cache_bytes          = floor(var.executor_kv_cache_gib * 1073741824)
+    executor_gpu_memory_utilization  = var.executor_gpu_memory_utilization
     embed_kv_cache_bytes             = floor(var.embed_kv_cache_gib * 1073741824)
     cpm_gpu_memory_gib               = var.cpm_gpu_memory_gib
     cpm_server_py_sha256             = sha256(local.boot_code["cpm_server.py"])
     docpointer_server_py_sha256      = sha256(local.boot_code["docpointer_server.py"])
     enable_executor                  = var.enable_executor
+    enable_docpointer_v1             = var.enable_docpointer_v1
+    enable_tools_head_v1             = var.enable_tools_head_v1
     enable_docpointer_v2             = var.enable_docpointer_v2
     docpointer_base_served_name      = var.docpointer_base_served_name
     docpointer_query_served_name     = var.docpointer_query_served_name

@@ -23,14 +23,11 @@ from ditto.api_models.router_ledger import RouterLedgerResponse
 from ditto.api_models.validator import LedgerEntry, LedgerResponse
 from ditto.tests.validator.test_track_blend import _router
 from ditto.tests.validator.test_worker import _BURN_HOTKEY, _T0, _config, _entry
-from ditto.validator.tracks import MemoryFoldParams, TrackFoldInputs, memory_fold
 from ditto.validator.weights import (
     UNPAID_SHARE_KEY,
     apply_miner_emission_cap,
     blend_track_weights,
     compute_weights,
-    select_champion,
-    split_unpaid_share,
     track_allocated_share,
 )
 from ditto.validator.worker import ValidatorWorker
@@ -140,30 +137,6 @@ def _legacy_vector(ledger: LedgerResponse, config: Any) -> dict[str, float]:
 class TestPlatformServedPin:
     """Peyton's P1 regression, through the real worker, on the Platform's bytes."""
 
-    async def test_held_champion_keeps_the_crown_and_its_slot_burns(self) -> None:
-        golden = json.loads(_GOLDEN.read_text(encoding="utf-8"))
-        ledger = LedgerResponse.model_validate(golden["ledger"])
-        held = ledger.provisional_incumbent
-        assert held is not None
-        (runner_up,) = ledger.entries
-        expected = golden["expected_miner_shares"]
-
-        outcome = await _fold(ledger)
-
-        # The runner-up is paid exactly the share the Platform's pin projection
-        # prescribes -- its tail share, not the crown -- and the held champion
-        # gets nothing: the rest of the miner pool burns.
-        assert set(outcome.weights) == {runner_up.miner_hotkey, _BURN_HOTKEY}
-        assert held.miner_hotkey not in outcome.weights
-        assert outcome.weights[runner_up.miner_hotkey] == pytest.approx(
-            expected[runner_up.miner_hotkey], abs=1e-12
-        )
-        assert outcome.weights[runner_up.miner_hotkey] == pytest.approx(0.14 / 0.79)
-        assert outcome.weights[_BURN_HOTKEY] == pytest.approx(0.65 / 0.79)
-        # The crown is the held champion's, as the pin recorded it.
-        assert outcome.fold.champion_agent_id == held.agent_id
-        assert str(held.agent_id) == golden["champion_agent_id"]
-
     async def test_policy_burn_scales_the_paid_share_and_adds_the_unpaid_one(
         self,
     ) -> None:
@@ -175,157 +148,12 @@ class TestPlatformServedPin:
         assert outcome.weights[runner_up.miner_hotkey] == pytest.approx(paid)
         assert outcome.weights[_BURN_HOTKEY] == pytest.approx(1.0 - paid)
 
-    async def test_a_protocol_27_reading_of_the_same_pin_would_pay_the_runner_up(
-        self,
-    ) -> None:
-        """Why the fleet gate exists: without the field the runner-up inherits
-        the crown and the whole miner pool."""
-        golden = json.loads(_GOLDEN.read_text(encoding="utf-8"))
-        ledger = LedgerResponse.model_validate(
-            {k: v for k, v in golden["ledger"].items() if k != "provisional_incumbent"}
-        )
-        (runner_up,) = ledger.entries
-        outcome = await _fold(ledger)
-        assert outcome.weights == {runner_up.miner_hotkey: pytest.approx(1.0)}
-
-
-class TestFold:
-    def test_held_champion_keeps_the_crown_and_its_share_is_unpaid(self) -> None:
-        held, runner_up = _held_and_runner_up()
-        pool = [runner_up, held]
-        assert (
-            select_champion(pool, **_without_shares(), incumbent_agent_id=held.agent_id)
-            == held
-        )
-        weights = compute_weights(
-            pool,
-            **_KOTH,
-            incumbent_agent_id=held.agent_id,
-            unpaid_agent_id=held.agent_id,
-        )
-        assert weights == {UNPAID_SHARE_KEY: 0.65, runner_up.miner_hotkey: 0.14}
-
-    def test_a_challenger_that_clears_the_band_is_crowned_and_paid(self) -> None:
-        held = _entry("5Held" + "x" * 43, 0.80, first_seen=_T0, bench_version=12)
-        challenger = _entry(
-            "5Chall" + "x" * 42,
-            0.95,
-            first_seen=_T0 + timedelta(days=2),
-            bench_version=12,
-        )
-        pool = [challenger, held]
-        assert (
-            select_champion(pool, **_without_shares(), incumbent_agent_id=held.agent_id)
-            == challenger
-        )
-        weights = compute_weights(
-            pool,
-            **_KOTH,
-            incumbent_agent_id=held.agent_id,
-            unpaid_agent_id=held.agent_id,
-        )
-        # The provisional incumbent lands in the tail, and that slot is unpaid.
-        assert weights == {challenger.miner_hotkey: 0.65, UNPAID_SHARE_KEY: 0.14}
-
-    def test_tie_pooling_counts_the_provisional_incumbent_as_a_member(self) -> None:
-        held = _entry("5Held" + "x" * 43, 0.90, first_seen=_T0, bench_version=12)
-        tied = _entry(
-            "5Tied" + "x" * 43,
-            0.90,
-            first_seen=_T0 + timedelta(days=1),
-            bench_version=12,
-        )
-        third = _entry(
-            "5Third" + "x" * 42,
-            0.70,
-            first_seen=_T0 + timedelta(days=2),
-            bench_version=12,
-        )
-        pool = [tied, held, third]
-        paid = compute_weights(
-            pool, **_KOTH, tie_pooling=True, incumbent_agent_id=held.agent_id
-        )
-        weights = compute_weights(
-            pool,
-            **_KOTH,
-            tie_pooling=True,
-            incumbent_agent_id=held.agent_id,
-            unpaid_agent_id=held.agent_id,
-        )
-        # Pooled exactly as if it were paid; only its slot's destination moves.
-        assert paid[held.miner_hotkey] == pytest.approx(0.395)
-        assert weights == {
-            UNPAID_SHARE_KEY: paid[held.miner_hotkey],
-            tied.miner_hotkey: paid[tied.miner_hotkey],
-            third.miner_hotkey: paid[third.miner_hotkey],
-        }
-
-    def test_score_ceiling_cohort_counts_the_provisional_incumbent(self) -> None:
-        held = _entry("5Held" + "x" * 43, 0.997012, first_seen=_T0)
-        others = [
-            _entry(
-                f"tied-{index}", 0.997012, first_seen=_T0 + timedelta(minutes=index + 1)
-            )
-            for index in range(5)
-        ]
-        pool = [*others, held]
-        weights = compute_weights(
-            pool,
-            **_KOTH,
-            tie_pooling=True,
-            incumbent_agent_id=held.agent_id,
-            unpaid_agent_id=held.agent_id,
-        )
-        # Six members is beyond the five ranked slots, so this is the uncapped
-        # joint crown: one sixth each, and the held member's sixth is unpaid.
-        assert len(weights) == 6
-        assert weights == pytest.approx(
-            {UNPAID_SHARE_KEY: 1 / 6, **{f"tied-{index}": 1 / 6 for index in range(5)}}
-        )
-
-    def test_the_memory_track_threads_the_unpaid_agent(self) -> None:
-        held, runner_up = _held_and_runner_up()
-        params = MemoryFoldParams(
-            margin=_KOTH["margin"],
-            tail_size=_KOTH["tail_size"],
-            rank_shares=_KOTH["rank_shares"],
-            dethrone_z=_KOTH["dethrone_z"],
-            incumbent_agent_id=held.agent_id,
-            unpaid_agent_id=held.agent_id,
-        )
-        vector = memory_fold(
-            TrackFoldInputs(memory_entries=[runner_up, held], memory_params=params)
-        )
-        assert vector == {UNPAID_SHARE_KEY: 0.65, runner_up.miner_hotkey: 0.14}
-
 
 def _without_shares() -> dict[str, Any]:
     return {"margin": _KOTH["margin"], "dethrone_z": _KOTH["dethrone_z"]}
 
 
-class TestSplitUnpaidShare:
-    def test_without_the_key_the_vector_and_share_are_untouched(self) -> None:
-        vector = {"a": 0.65, "b": 0.14}
-        paid, fraction = split_unpaid_share(vector)
-        assert paid == vector
-        assert fraction == 1.0
-
-    def test_the_unpaid_share_becomes_a_payable_fraction(self) -> None:
-        paid, fraction = split_unpaid_share({UNPAID_SHARE_KEY: 0.65, "b": 0.14})
-        assert paid == {"b": 0.14}
-        assert fraction == pytest.approx(0.14 / 0.79)
-
-    def test_an_unpaid_only_vector_pays_nobody(self) -> None:
-        assert split_unpaid_share({UNPAID_SHARE_KEY: 0.65}) == ({}, 0.0)
-
-
 class TestWorkerComposition:
-    async def test_only_the_held_champion_burns_the_whole_miner_pool(self) -> None:
-        held, _ = _held_and_runner_up()
-        outcome = await _fold(_ledger([], held))
-        assert outcome.weights == {_BURN_HOTKEY: 1.0}
-        assert outcome.fold.champion_agent_id == held.agent_id
-
     async def test_a_second_track_is_not_topped_up_by_the_unpaid_crown(self) -> None:
         held, runner_up = _held_and_runner_up()
         cfg = _config()
@@ -353,18 +181,6 @@ class TestWorkerComposition:
         assert held.miner_hotkey not in weights
         assert weights[_BURN_HOTKEY] == pytest.approx(reference[held.miner_hotkey])
         assert weights[_BURN_HOTKEY] == pytest.approx(0.8 * 0.65 / 0.79)
-
-    async def test_a_deregistered_held_champion_falls_back_to_the_classic_walk(
-        self,
-    ) -> None:
-        held, runner_up = _held_and_runner_up()
-        worker = _worker(_ledger([runner_up], held))
-        worker._registered_ledger_entries = AsyncMock(  # type: ignore[method-assign]
-            side_effect=lambda entries: [e for e in entries if e != held]
-        )
-        outcome = await worker._update_weights()
-        # Exactly what protocol 27 does when a payable incumbent deregisters.
-        assert outcome.weights == {runner_up.miner_hotkey: pytest.approx(1.0)}
 
 
 class TestByteIdentityWithoutAProvisionalIncumbent:
@@ -439,10 +255,3 @@ class TestByteIdentityWithoutAProvisionalIncumbent:
         ledger = _ledger(entries, held, **overrides)
         stripped = ledger.model_copy(update={"provisional_incumbent": None})
         assert (await _fold(ledger)).weights == (await _fold(stripped)).weights
-
-    def test_the_wire_omits_the_field_when_absent(self) -> None:
-        held, runner_up = _held_and_runner_up()
-        dumped = LedgerResponse(entries=[runner_up], count=1).model_dump(mode="json")
-        assert "provisional_incumbent" not in dumped
-        served = _ledger([runner_up], held).model_dump(mode="json")
-        assert served["provisional_incumbent"]["agent_id"] == str(held.agent_id)

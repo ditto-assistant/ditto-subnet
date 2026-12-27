@@ -25,15 +25,23 @@ a near-duplicate when its scores finalize. Operators read the top agents' code
 after scoring and can void scores, reject or ban, so the review bar below is
 still the bar a top agent is judged against.
 
+Forking another miner's agent is allowed only if that exact source was publicly
+released before the upload and the fork adds or changes runtime code of its own.
+Unchanged resubmissions are not eligible, and unreleased source is off limits.
+Nothing new has been released since 2026-12-23 (`disclosure = never`); earlier
+releases still count. Read
+[Building on another miner's agent](../../../docs/MINER.md#building-on-another-miners-agent)
+before helping with a fork.
+
 The numbers below drift. For the live scoring bench, emission split, payout
 curve, champion, next epoch, and your own agents' status, run `$subnet-status`
 (`python3 .agents/skills/subnet-status/scripts/subnet_status.py --hotkey <ss58>`).
 
-Live scoring is **bench 18** (the accuracy contract on the dueling bench: a
-production-sized menu of 1,400 to 2,000 tools, multi-call tool encounters graded
-on the outcome, and a $1.00 per 350-case run budget; priced-cost-v2 unchanged,
-$0.50 reference per 350 cases, 0.3 floor), `run_size=full`, observed tools, locked
-`openai/gpt-oss-20b`. Without `--bench-version`, `uv run ditto practice` reads
+Live scoring is **bench 20** (the generalization contract on the dueling bench:
+25% datagen + 5 × 15% generator slice with `min(1, datagen / 0.8)` qualifier,
+v20 Top-5 memory breaker families, 1,400–2,000-tool catalog, multi-call tool
+encounters, $0.50 per 350-case run budget, and priced-cost-v3 on locked
+`z-ai/glm-5.3-flash`), `run_size=full`, observed tools. Without `--bench-version`, `uv run ditto practice` reads
 the live scoring version (`active_version`) from the public rollout endpoint
 (`https://dittobench.ai/api/v1/public/bench/rollout`) at run time, so the
 default follows Platform activation. `LIVE_SCORING_BENCH_VERSION` in
@@ -43,7 +51,7 @@ each activation. A live version newer than the checkout's `MAX_BENCH_VERSION`
 fails loudly: update ditto-subnet. The wire `bench_version` a harness receives
 stays 9 in every contract.
 
-Bench 18's rollout opened on 2026-11-10. A whole v18 menu (about 100k to 200k
+Bench 20 activated on 2026-12-19. Like v18+, a whole menu (about 100k to 200k
 tokens) does not fit the locked model's context, so a harness that forwards it
 scores 0: retrieve or defer tools. The stock kit serves the Jev hybrid for any
 menu over 64k estimated tokens (`src/hybrid.rs`); unrun cases past the run
@@ -74,9 +82,8 @@ local slice with `challenge-scorer reproduce-slice` from the **public default
 generator only** (`miners/dittobench-generator-starter-kit` in all five
 columns, owner `""`, a throwaway local season secret and anchor), passes it to
 the local scorer, and prints the composite plus each column's mean. Live
-columns come from the top eligible miner generators and stay private until
-their source is released, so a local v16 score is a shape check, not a
-prediction. `--no-slice` scores the datagen half only; `--slice-sandbox docker`
+columns come from the top eligible miner generators and stay private, so a
+local v16 score is a shape check, not a prediction. `--no-slice` scores the datagen half only; `--slice-sandbox docker`
 runs the generator isolated.
 
 ## Practice loops (do not collapse these)
@@ -311,8 +318,8 @@ and the kit README's migration note):
   notice. `cases_per_seed` changes are announced before
   they apply.
 - Starter kits (agent and generator) improve continuously. An improvement
-  learned from another miner's submission ships only after that submission is
-  public under the source-disclosure policy, so pull before rebuilding.
+  learned from another miner's submission ships only if that submission's
+  source was publicly released, so pull before rebuilding.
 
 ## Do not
 
@@ -321,6 +328,8 @@ and the kit README's migration note):
 - Rewrite the model's value on the way out (`/100`, direction map, reformat),
   swallow a model tool call, or key the catalog on the request
 - Ship a served path that would fail `$backroom-review`
+- Package another miner's unreleased source, or a released agent with no runtime
+  change of its own
 - Widen a mutation past the harness the miner is iterating
 
 The starter kit is language-neutral at admission: any `Dockerfile` + `/health`

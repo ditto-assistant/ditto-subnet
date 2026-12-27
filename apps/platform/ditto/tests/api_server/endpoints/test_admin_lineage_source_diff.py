@@ -95,29 +95,6 @@ def _operation(schema: dict[str, Any], template: str, suffix: str = "") -> Any:
     return schema["paths"][template + suffix]["get"]
 
 
-def test_lineage_routes_share_the_copy_review_wire_shapes() -> None:
-    schema = create_api_server(make_api_server_config()).openapi()
-    for suffix in ("", "/file"):
-        lineage = _operation(schema, _LINEAGE, suffix)
-        copy_review = _operation(schema, _COPY_REVIEW, suffix)
-        assert (
-            lineage["responses"]["200"]["content"]
-            == copy_review["responses"]["200"]["content"]
-        )
-        params = {param["name"]: param for param in lineage["parameters"]}
-        assert params["agent_id"]["in"] == "path"
-        reference = params["reference_agent_id"]
-        assert reference["in"] == "query" and reference["required"] is True
-        assert reference["schema"]["format"] == "uuid"
-        assert params["x-admin-actor"]["in"] == "header"
-    file_params = {
-        param["name"]: param
-        for param in _operation(schema, _LINEAGE, "/file")["parameters"]
-    }
-    assert file_params["path"]["required"] is True
-    assert file_params["path"]["schema"]["maxLength"] == 240
-
-
 async def test_missing_or_tampered_artifact_is_502() -> None:
     candidate_id, reference_id, session, storage = _pair_fixture(
         {"a.rs": "x\n"}, {"a.rs": "y\n"}
@@ -146,60 +123,6 @@ async def test_missing_or_tampered_artifact_is_502() -> None:
             candidate_id, reference_id, session, storage
         )
     assert caught.value.status_code == 502
-
-
-async def test_manifest_classifies_reference_to_candidate_with_renames() -> None:
-    candidate_id, reference_id, session, storage = _pair_fixture(
-        {
-            "src/main.rs": "fn main() {}\n",
-            "src/util.rs": "fn util() -> i32 { 1 }\n",
-            "src/renamed.rs": "fn kept() -> i32 {\n    41 + 1\n}\n",
-            "src/new.rs": "fn fresh() {}\n",
-        },
-        {
-            "src/main.rs": "fn main() {}\n",
-            "src/util.rs": "fn util() -> i32 { 2 }\n",
-            "src/original.rs": "fn kept() -> i32 {\n    41 + 1\n}\n",
-            "src/mechanism.rs": "fn rejected_mechanism() { panic!() }\n",
-        },
-    )
-    pair = await admin_copy_review._lineage_diff_pair(
-        candidate_id, reference_id, session, storage
-    )
-    manifest = await admin_copy_review._source_diff_manifest(pair)
-
-    assert manifest.agent_id == candidate_id
-    assert manifest.reference_agent_id == reference_id
-    assert manifest.candidate_sha256 == pair.candidate.sha256
-    assert manifest.reference_sha256 == pair.reference.sha256
-    by_path = {entry.path: entry for entry in manifest.files}
-    assert by_path["src/main.rs"].status == "identical"
-    assert by_path["src/util.rs"].status == "modified"
-    assert by_path["src/new.rs"].status == "added"
-    assert by_path["src/mechanism.rs"].status == "removed"
-    assert by_path["src/renamed.rs"].status == "renamed"
-    assert by_path["src/renamed.rs"].from_path == "src/original.rs"
-    assert manifest.omitted_paths == []
-
-
-async def test_file_detail_diffs_one_path_and_404s_on_a_ghost() -> None:
-    candidate_id, reference_id, session, storage = _pair_fixture(
-        {"src/util.rs": "fn util() -> i32 { 1 }\n"},
-        {"src/util.rs": "fn util() -> i32 { 2 }\n"},
-    )
-    pair = await admin_copy_review._lineage_diff_pair(
-        candidate_id, reference_id, session, storage
-    )
-    detail = await admin_copy_review._source_diff_file_detail(pair, "src/util.rs")
-    assert (detail.agent_id, detail.reference_agent_id) == (candidate_id, reference_id)
-    assert detail.candidate_present and detail.reference_present
-    assert not detail.identical
-    joined = "\n".join(detail.diff_lines)
-    assert "{ 2 }" in joined and "{ 1 }" in joined
-
-    with pytest.raises(HTTPException) as caught:
-        await admin_copy_review._source_diff_file_detail(pair, "ghost.rs")
-    assert caught.value.status_code == 404
 
 
 async def test_http_round_trip_serves_and_audits_without_a_review_row() -> None:

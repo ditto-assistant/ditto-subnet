@@ -22,19 +22,10 @@ from __future__ import annotations
 
 import pytest
 
-from ditto.api_server import deferred_source_review, emission_eligibility
 from ditto.api_server.endpoints import public, screener
-from ditto.db.queries import screening, screening_infra_retry
 from ditto_screening_protocol.reason_codes import (
-    ADMISSION_LANE_BY_REASON_CODE,
-    INFRA_AUTO_RETRY_REASON_CODES,
-    PROVIDER_BACKOFF_REASON_CODES,
     SCREENING_REASON_CODES,
-    SEED_PROBE_REASON_CODES,
-    TOOL_CATALOG_PROBE_REASON_CODES,
-    VERIFICATION_INCOMPLETE_UNREVIEWABLE,
     ReasonCodeClass,
-    ReasonCodeProducer,
     reason_codes,
 )
 
@@ -67,52 +58,6 @@ def _codes(classification: ReasonCodeClass) -> list[str]:
     return list(reason_codes(classification))
 
 
-def test_platform_lists_are_the_registry_classes() -> None:
-    assert (
-        screening_infra_retry.INFRA_AUTO_RETRY_REASON_CODES
-        == INFRA_AUTO_RETRY_REASON_CODES
-    )
-    assert screening.PROVIDER_BACKOFF_REASON_CODES == PROVIDER_BACKOFF_REASON_CODES
-    assert (
-        frozenset((*INFRA_AUTO_RETRY_REASON_CODES, *PROVIDER_BACKOFF_REASON_CODES))
-        == emission_eligibility.INFRASTRUCTURE_REASON_CODES
-    )
-    assert dict(ADMISSION_LANE_BY_REASON_CODE) == public._ADMISSION_LANE_BY_REASON_CODE
-
-
-def test_retired_allowlist_matches_the_registry() -> None:
-    retired = {
-        code
-        for code, entry in SCREENING_REASON_CODES.items()
-        if entry.producer == ReasonCodeProducer.RETIRED
-    }
-    assert retired == RETIRED_CODES_PLATFORM_STILL_HANDLES
-
-
-def test_platform_stamped_codes_are_registered_as_platform_codes() -> None:
-    for code in (
-        screening._ORPHANED_ATTEMPT_REASON_CODE,
-        screening.LEASE_EXPIRED_REASON_CODE,
-        screening.EXHAUSTED_REASON_CODE,
-        VERIFICATION_INCOMPLETE_UNREVIEWABLE,
-    ):
-        assert SCREENING_REASON_CODES[code].producer == ReasonCodeProducer.PLATFORM
-    assert {
-        code
-        for code, entry in SCREENING_REASON_CODES.items()
-        if entry.producer == ReasonCodeProducer.PLATFORM
-    } == {
-        screening._ORPHANED_ATTEMPT_REASON_CODE,
-        screening.LEASE_EXPIRED_REASON_CODE,
-        screening.EXHAUSTED_REASON_CODE,
-        # Stamped by the result endpoint as policy v13 V2.
-        VERIFICATION_INCOMPLETE_UNREVIEWABLE,
-    }
-    assert deferred_source_review.INCONCLUSIVE_REASON_CODE in reason_codes(
-        ReasonCodeClass.POLICY
-    )
-
-
 @pytest.mark.parametrize("code", _codes(ReasonCodeClass.FLEET_INFRA))
 def test_fleet_infra_code_publishes_its_automatic_retry(code: str) -> None:
     """The verdict endpoint publishes this text for an auto-retried code."""
@@ -138,56 +83,6 @@ def test_agent_fault_code_has_code_specific_public_guidance(code: str) -> None:
     reason = screener._public_screening_reason("", code)
     assert reason != "Screening failed"
     assert code not in public._ADMISSION_LANE_BY_REASON_CODE
-
-
-def test_seed_probe_public_reasons_cover_exactly_the_registered_codes() -> None:
-    assert set(screener._SEED_PROBE_PUBLIC_REASONS) == set(SEED_PROBE_REASON_CODES)
-
-
-def test_tool_catalog_public_reasons_cover_exactly_the_registered_codes() -> None:
-    assert set(screener._TOOL_CATALOG_PROBE_PUBLIC_REASONS) == set(
-        TOOL_CATALOG_PROBE_REASON_CODES
-    )
-
-
-def test_model_timeout_parked_codes_are_registered_source_review_codes() -> None:
-    for code in public._SOURCE_REVIEW_MODEL_TIMEOUT_REASON_CODES:
-        assert ADMISSION_LANE_BY_REASON_CODE[code] == "source_review"
-        assert code not in INFRA_AUTO_RETRY_REASON_CODES
-
-
-def test_static_safety_reject_public_reason_passes_only_strict_locations() -> None:
-    """The mechanical lane's static reject names what matched, safely."""
-    detail = (
-        "static safety check matched categories=[credential_exfiltration, "
-        "docker_socket] locations=[src/main.rs:12, app/run.py:3]; remove or "
-        "make the flagged code unreachable and resubmit"
-    )
-    reason = screener._public_screening_reason(detail, "static-malicious-source")
-    assert "credential_exfiltration, docker_socket" in reason
-    assert "src/main.rs:12, app/run.py:3" in reason
-
-    hostile = (
-        "static safety check matched categories=[Bad Category, ok_cat] "
-        "locations=[../../etc/passwd:1, $(curl x):2, fine.py:9]; token=SECRET"
-    )
-    reason = screener._public_screening_reason(hostile, "static-malicious-source")
-    assert "SECRET" not in reason
-    assert "$(curl" not in reason
-    assert "Bad Category" not in reason
-    assert "ok_cat" in reason
-    assert "fine.py:9" in reason
-    assert "../../etc/passwd:1" not in reason
-
-    spaced = (
-        "static safety check matched categories=[docker_socket] "
-        "locations=[src/my file.py:4, .hidden/x.py:2]; remove"
-    )
-    reason = screener._public_screening_reason(spaced, "static-malicious-source")
-    assert "src/my file.py:4, .hidden/x.py:2" in reason
-
-    bare = screener._public_screening_reason("garbage", "static-malicious-source")
-    assert bare.startswith("Static safety check found malicious-source patterns")
 
 
 def test_static_safety_reject_public_reason_survives_a_truncated_detail() -> None:

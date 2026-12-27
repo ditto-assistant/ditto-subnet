@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 from typing import IO, Any
+from urllib.parse import quote
 from uuid import UUID
 
 import httpx
@@ -472,7 +473,7 @@ class ApiClient:
         result: dict[str, Any] = response.json()
         return result
 
-    # ---- /generator (generator competition, shadow) ---------------------
+    # ---- /generator (generator competition) -----------------------------
 
     def post_generator_submission(self, body: dict[str, Any]) -> dict[str, Any]:
         response = self._request("POST", "/api/v1/generator/submissions", json=body)
@@ -533,6 +534,115 @@ class ApiClient:
         result: dict[str, Any] = response.json()
         return result
 
+    def get_generator_submission(self, *, submission_id: str) -> dict[str, Any]:
+        response = self._request(
+            "GET", f"/api/v1/generator/submissions/{submission_id}"
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="generator submission")
+            )
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_generator_queue(self) -> dict[str, Any]:
+        response = self._request("GET", "/api/v1/generator/queue")
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="generator queue"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    def list_generator_rounds(
+        self, *, limit: int = 10, offset: int = 0
+    ) -> dict[str, Any]:
+        response = self._request(
+            "GET",
+            "/api/v1/generator/rounds",
+            params={"limit": limit, "offset": offset},
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="generator rounds"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_generator_round(self, *, round_index: int) -> dict[str, Any]:
+        response = self._request("GET", f"/api/v1/generator/rounds/{round_index}")
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="generator round"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    # ---- /public/popi (Proof of Product Improvement) ---------------------
+
+    def get_popi_leaderboard(self, *, limit: int = 100) -> dict[str, Any]:
+        """Fetch the public PoPI/PoBI leaderboard and dynamic burn summary."""
+        response = self._request(
+            "GET",
+            "/api/v1/public/popi/leaderboard",
+            params={"limit": limit},
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="popi leaderboard"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_popi_capabilities(
+        self,
+        *,
+        track: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Fetch the Public Shipped-Capabilities Catalog."""
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        if track is not None:
+            params["track"] = track
+        response = self._request(
+            "GET",
+            "/api/v1/public/popi/capabilities",
+            params=params,
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="popi capabilities"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_popi_receipts(
+        self,
+        *,
+        track: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Fetch active public PoPI receipts with their impact labels."""
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        if track is not None:
+            params["track"] = track
+        response = self._request("GET", "/api/v1/public/popi/receipts", params=params)
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="popi receipts"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_popi_evaluations(
+        self,
+        *,
+        submission_id: str,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Fetch public PoPI evaluation and rejection records for a submission."""
+        encoded = quote(submission_id, safe="")
+        response = self._request(
+            "GET",
+            f"/api/v1/public/popi/evaluations/{encoded}",
+            params={"limit": limit, "offset": offset},
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="popi evaluations"))
+        result: dict[str, Any] = response.json()
+        return result
+
     # ---- /model-context (CPM competition, shadow) ------------------------
 
     def get_model_context_upload_terms(
@@ -579,6 +689,64 @@ class ApiClient:
         if response.status_code != 200:
             raise ApiResponseError(
                 _format_error(response, prefix="model-context board")
+            )
+        result: dict[str, Any] = response.json()
+        return result
+
+    # ---- /model-training (Data + Methodology + Weights, shadow) ----------
+
+    def get_model_training_upload_terms(self) -> dict[str, Any]:
+        response = self._request("GET", "/api/v1/model-training/upload-terms")
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="model-training upload terms")
+            )
+        result: dict[str, Any] = response.json()
+        return result
+
+    def post_model_training_submission(self, body: dict[str, Any]) -> dict[str, Any]:
+        response = self._request(
+            "POST", "/api/v1/model-training/submissions", json=body
+        )
+        if response.status_code not in (200, 201):
+            message = _format_error(response, prefix="model-training submit")
+            if response.status_code in _RETRYABLE_UPLOAD_STATUS_CODES:
+                raise TransientApiError(message)
+            raise ApiResponseError(message)
+        result: dict[str, Any] = response.json()
+        return result
+
+    def list_model_training_submissions(
+        self, *, hotkey: str, limit: int = 25
+    ) -> dict[str, Any]:
+        response = self._request(
+            "GET",
+            "/api/v1/model-training/submissions",
+            params={"hotkey": hotkey, "limit": limit},
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="model-training submissions")
+            )
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_model_training_board(self) -> dict[str, Any]:
+        response = self._request("GET", "/api/v1/model-training/board")
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="model-training board")
+            )
+        result: dict[str, Any] = response.json()
+        return result
+
+    def list_model_training_releases(self, *, limit: int = 25) -> dict[str, Any]:
+        response = self._request(
+            "GET", "/api/v1/model-training/releases", params={"limit": limit}
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="model-training releases")
             )
         result: dict[str, Any] = response.json()
         return result

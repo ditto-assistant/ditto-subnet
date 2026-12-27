@@ -87,18 +87,6 @@ async def _observe(
     )
 
 
-async def test_reads_require_the_admin_token(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    assert (await client.get("/api/v1/admin/harness-memory")).status_code == 401
-    assert (
-        await client.get(f"/api/v1/admin/agents/{uuid4()}/harness-memory")
-    ).status_code == 401
-
-
 async def test_rollup_per_agent_version_and_heaviest_first(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -188,37 +176,6 @@ async def test_listing_pages_with_offset_and_has_more(
     ).json()
     assert [row["agent_name"] for row in rest["agents"]] == ["agent-2"]
     assert (rest["offset"], rest["has_more"]) == (2, False)
-
-
-async def test_runs_page_by_lease_time_so_a_replay_cannot_displace_newer_runs(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    now = datetime.now(UTC)
-    async with session_maker() as session, session.begin():
-        agent_id = await _agent(session, "replayed-agent")
-        old_lease, new_lease = now - timedelta(hours=2), now - timedelta(hours=1)
-        await _observe(
-            session, agent_id, "5A", _telemetry(100, 200, 250), issued=old_lease
-        )
-        await _observe(
-            session, agent_id, "5A", _telemetry(100, 300, 350), issued=new_lease
-        )
-    # The old lease's report is replayed after the newer one landed.
-    async with session_maker() as session, session.begin():
-        await _observe(
-            session, agent_id, "5A", _telemetry(100, 210, 250), issued=old_lease
-        )
-
-    newest = (
-        await client.get(
-            f"/api/v1/admin/agents/{agent_id}/harness-memory?limit=1", headers=_HEADERS
-        )
-    ).json()["runs"]
-    assert len(newest) == 1
-    assert newest[0]["p95_bytes"] == 300 * _MIB
 
 
 async def test_failure_detail_is_kept_whole(

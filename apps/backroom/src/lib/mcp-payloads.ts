@@ -292,6 +292,9 @@ export function compactValidatorFleet(response: ValidatorFleetObservability) {
     online_window_seconds: response.online_window_seconds,
     stale_window_seconds: response.stale_window_seconds,
     require_source_free_screened_images: response.require_source_free_screened_images,
+    ...(response.run_health_window_hours === undefined
+      ? {}
+      : { run_health_window_hours: response.run_health_window_hours }),
     reported_count: response.reported_count ?? validators.length,
     online_count: response.online_count ?? validators.filter((row) => row.online).length,
     serving_count: servingCount,

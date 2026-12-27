@@ -38,6 +38,14 @@ const (
 	// >= 19 qualifier is 1. Below it the whole composite scales by
 	// datagen_raw / floor, so the public bench cannot be skipped.
 	DuelingDatagenQualifierFloor = 0.80
+	// DuelingRealizedMinBenchVersion is the first bench version whose dueling
+	// slice columns may carry scorer-side realization metadata, semantic
+	// decoys, and per-case red-team baseline weights (rx_i).
+	DuelingRealizedMinBenchVersion = 20
+	// DuelingRxSolvedWeight is the default per-case weight rx_i when the
+	// automated red-team baseline still solves a realized case. Unsolved cases
+	// keep weight 1.0.
+	DuelingRxSolvedWeight = 0.25
 )
 
 // DuelingBenchVersion reports whether bench version v carries a generator
@@ -48,6 +56,11 @@ func DuelingBenchVersion(v int) bool { return v >= DuelingMinBenchVersion }
 // held-out columns at DuelingHeldOutColumnWeight and applies the datagen
 // qualifier. A floor, like every dueling gate.
 func DuelingHeldOutBenchVersion(v int) bool { return v >= DuelingHeldOutMinBenchVersion }
+
+// DuelingRealizedBenchVersion reports whether bench version v supports
+// scorer-side slice realization, semantic decoys, and rx-weighted column
+// scoring. A floor, like every dueling gate.
+func DuelingRealizedBenchVersion(v int) bool { return v >= DuelingRealizedMinBenchVersion }
 
 // DuelingColumnWeightForVersion is one counted column's share of the composite
 // at bench version v: 0.1 on bench 16..18 and 0.15 from bench 19. Every
@@ -102,12 +115,33 @@ type DuelingDetails struct {
 	DatagenQualifier *float64               `json:"datagen_qualifier,omitempty"`
 	Columns          []DuelingColumnDetails `json:"columns"`
 	CompositeStderr  float64                `json:"composite_stderr"`
+	// Realization summarizes bench >= 20 slice realization, semantic decoys,
+	// and red-team rx discounting across the slice columns. Omitted below
+	// bench 20 so historical reports stay byte-identical.
+	Realization *DuelingRealizationDetails `json:"realization,omitempty"`
+}
+
+// DuelingRealizationDetails is the aggregate realization audit block carried
+// inside details.dueling from bench 20. No case text leaves the scorer.
+type DuelingRealizationDetails struct {
+	Posture         string `json:"posture"`
+	Model           string `json:"model,omitempty"`
+	RealizedColumns int    `json:"realized_columns"`
+	FallbackRecords int    `json:"fallback_records"`
+	DecoyRecords    int    `json:"decoy_records"`
+	DroppedCases    int    `json:"dropped_cases"`
+	RxDiscounted    int    `json:"rx_discounted"`
 }
 
 // DuelingColumnDetails is one slice column's per-run statistics. N counts the
 // column's executed cases after the slice dedupe; Sum and SumSq are the sums of
 // their scores and squared scores, a failed /run counting as 0. OwnerKey is ""
 // for the public default generator (including a substituted column).
+//
+// From bench 20, when any case in the column carries an rx_i weight < 1.0,
+// Sum = Σ rx_i * s_i, SumSq = Σ rx_i * s_i², and RxWeightSum = Σ rx_i. When
+// every case has rx_i = 1.0 (including all bench 16..19 runs), RxWeightSum is
+// 0 (omitted) and col_c = Sum / N bit for bit.
 type DuelingColumnDetails struct {
 	ColumnID            string  `json:"column_id"`
 	OwnerKey            string  `json:"owner_key"`
@@ -121,4 +155,9 @@ type DuelingColumnDetails struct {
 	// because its priced-cost budget was spent (scored 0, inside N). Monitoring
 	// only: column statistics never feed generator pay.
 	BudgetExhausted int `json:"budget_exhausted,omitempty"`
+	// RxWeightSum is Σ rx_i over executed cases when rx discounting is active
+	// (bench >= 20). Omitted when 0 (unweighted / pre-v20).
+	RxWeightSum float64 `json:"rx_weight_sum,omitempty"`
+	// RxDiscounted counts executed cases in this column with rx_i < 1.0.
+	RxDiscounted int `json:"rx_discounted,omitempty"`
 }

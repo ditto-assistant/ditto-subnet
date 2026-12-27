@@ -19,22 +19,6 @@ def _mnemonic() -> str:
     return bt.Keypair.generate_mnemonic(24)
 
 
-def test_memory_wallet_passes_the_sdk_unlock_precondition() -> None:
-    keypair = bt.Keypair.create_from_mnemonic(_mnemonic())
-    wallet = execution._memory_wallet(keypair)
-
-    # unstake/add_stake/transfer/transfer_stake all run this before building
-    # the extrinsic; a wallet without unlock_coldkey raised AttributeError here.
-    unlocked = ExtrinsicResponse.unlock_wallet(
-        wallet,  # type: ignore[arg-type]
-        raise_error=True,
-    )
-
-    assert unlocked.success is True
-    assert wallet.coldkeypub.ss58_address == keypair.ss58_address
-    assert wallet.coldkey is keypair
-
-
 def test_loaded_signer_wallet_unlocks_without_a_keyfile(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

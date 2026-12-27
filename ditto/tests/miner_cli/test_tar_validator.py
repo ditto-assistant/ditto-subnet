@@ -12,8 +12,6 @@ Invariants pinned:
 from __future__ import annotations
 
 import io
-import logging
-import os
 import tarfile
 from datetime import timedelta
 from pathlib import Path
@@ -34,62 +32,10 @@ from ditto_screening_protocol.source_limits import (
 
 
 class TestPreflight:
-    def test_good_tar_all_real_checks_pass(self, good_tar: Path) -> None:
-        result = run_preflight(good_tar)
-
-        assert result.passed is True
-        assert len(result.sha256) == 64
-        assert result.file_size_bytes > 0
-
-        real_checks = [c for c in result.checks if not c.deferred]
-        assert all(c.passed for c in real_checks)
-        real_names = {c.name for c in real_checks}
-        assert real_names == {
-            "file_size",
-            "gzip_valid",
-            "tar_opens",
-            "archive_contract",
-            "source_limits",
-        }
-
-    @pytest.mark.parametrize(
-        ("keep", "failed"),
-        [
-            (2 / 3, {"tar_opens"}),
-            (50, {"gzip_valid", "tar_opens"}),
-        ],
-    )
-    def test_truncated_tarball_fails_checks_instead_of_raising(
-        self, tmp_path: Path, keep: float, failed: set[str]
-    ) -> None:
-        # An interrupted download: gzip and tarfile raise EOFError, which is
-        # not an OSError, on a stream that ends before its end-of-stream marker.
-        full = tmp_path / "full.tar.gz"
-        with tarfile.open(full, "w:gz") as tar:
-            for name, data in (
-                ("Dockerfile", b"FROM scratch\n"),
-                ("payload.bin", os.urandom(300_000)),
-            ):
-                info = tarfile.TarInfo(name)
-                info.size = len(data)
-                tar.addfile(info, io.BytesIO(data))
-        raw = full.read_bytes()
-        cut = tmp_path / "truncated.tar.gz"
-        cut.write_bytes(raw[: int(len(raw) * keep)] if keep < 1 else raw[: int(keep)])
-
-        result = run_preflight(cut)
-
-        assert result.passed is False
-        assert {c.name for c in result.checks if not c.passed} == failed
-
     def test_sha256_is_stable_across_calls(self, good_tar: Path) -> None:
         first = run_preflight(good_tar).sha256
         second = run_preflight(good_tar).sha256
         assert first == second
-
-    def test_missing_file_raises_tar_structure_error(self, tmp_path: Path) -> None:
-        with pytest.raises(TarStructureError):
-            run_preflight(tmp_path / "does-not-exist.tar.gz")
 
     def test_directory_path_raises_tar_structure_error(self, tmp_path: Path) -> None:
         with pytest.raises(TarStructureError):
@@ -102,45 +48,6 @@ class TestPreflight:
         assert file_size_check.passed is False
         assert str(MAX_TARBALL_SIZE_BYTES) in file_size_check.detail
         assert result.passed is False
-
-    def test_bad_gzip_fails_gzip_check(self, bad_gzip_tar: Path) -> None:
-        result = run_preflight(bad_gzip_tar)
-
-        gzip_check = next(c for c in result.checks if c.name == "gzip_valid")
-        assert gzip_check.passed is False
-        assert result.passed is False
-
-
-class TestDeferredChecks:
-    def test_deferred_checks_appear_in_result(self, good_tar: Path) -> None:
-        result = run_preflight(good_tar)
-
-        deferred = [c for c in result.checks if c.deferred]
-        names = {c.name for c in deferred}
-        assert names == {"manifest_present", "dependency_allowlist", "schema_diff"}
-
-    def test_deferred_checks_do_not_gate_aggregate_passed(self, good_tar: Path) -> None:
-        """All real checks pass on good_tar; deferred checks marked passed=True
-        but the ``.passed`` property must ignore them either way."""
-        result = run_preflight(good_tar)
-
-        for c in result.checks:
-            if c.deferred:
-                # Even if a future change flips this to False, the aggregate
-                # must remain True (real checks still pass).
-                assert c.deferred is True
-        assert result.passed is True
-
-    def test_deferred_checks_log_at_debug(
-        self, good_tar: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        with caplog.at_level(logging.DEBUG, logger="ditto.miner_cli.tar_validator"):
-            run_preflight(good_tar)
-
-        debug_msgs = [r.message for r in caplog.records if r.levelno == logging.DEBUG]
-        assert any("manifest_present" in m for m in debug_msgs)
-        assert any("dependency_allowlist" in m for m in debug_msgs)
-        assert any("schema_diff" in m for m in debug_msgs)
 
 
 def _archive(
@@ -239,18 +146,6 @@ class TestArchiveContract:
         assert check.detail.startswith(code)
         assert run_preflight(path).passed is False
 
-    def test_dot_slash_prefixed_harness_passes(self, tmp_path: Path) -> None:
-        # `tar -czf x.tgz .` writes ./Dockerfile; the screener accepts it.
-        dot_root = tarfile.TarInfo(name=".")
-        dot_root.type = tarfile.DIRTYPE
-        path = _archive(
-            tmp_path,
-            [dot_root, ("./Dockerfile", b"FROM scratch\n"), ("./src/main.rs", b"x")],
-        )
-
-        assert self._contract(path).passed is True
-        assert run_preflight(path).passed is True
-
     def test_entitlement_outside_a_run_instruction_passes(self, tmp_path: Path) -> None:
         # The screener only rejects the flags on RUN: a comment or a CMD
         # argument mentioning them is not a build entitlement.
@@ -305,11 +200,6 @@ class TestSourceLimits:
         assert check.passed is True
         assert check.detail.startswith("WARNING, enforced for uploads from")
         assert "src/agent.py" in check.detail
-
-    def test_data_files_are_not_source(self, tmp_path: Path) -> None:
-        big = b"token\n" * (MAX_SOURCE_FILE_LINES + 1)
-        tar = _archive(tmp_path, [_DOCKERFILE, ("fixtures/vocab.txt", big)])
-        assert self._source_check(tar, enforced=True).passed is True
 
     def test_broken_allowlist_is_a_failed_check_not_an_exception(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

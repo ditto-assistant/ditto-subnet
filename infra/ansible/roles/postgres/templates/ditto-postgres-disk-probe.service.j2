@@ -1,0 +1,26 @@
+[Unit]
+Description=Record Ditto PostgreSQL host disk usage for Platform
+# After= only: this must never start or stop PostgreSQL.
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=postgres
+Group=postgres
+Environment=POSTGRES_DISK_PROBE_DATA_DIR=/var/lib/postgresql/{{ pg_version }}/main
+Environment=POSTGRES_DISK_PROBE_LOG_DIR={{ postgres_log_gc_dir }}
+Environment=POSTGRES_DISK_PROBE_DATABASE={{ postgres_disk_probe_database }}
+Environment=POSTGRES_DISK_PROBE_WARN_PERCENT={{ postgres_disk_probe_warn_percent }}
+ExecStart={{ postgres_disk_probe_bin }}
+SyslogIdentifier=ditto-postgres-disk-probe
+TimeoutStartSec=5min
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateNetwork=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+UMask=0077

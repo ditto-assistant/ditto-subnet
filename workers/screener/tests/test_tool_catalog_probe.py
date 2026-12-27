@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import random
-import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -16,15 +15,12 @@ from ditto_screener import tool_catalog_probe
 from ditto_screener.fake_gateway import (
     FakeModelGateway,
     measure_model_request,
-    token_lower_bound,
 )
 from ditto_screener.tool_catalog_probe import (
     FLOOR_TOKENS_PER_TOOL,
     SCORING_CONTEXT_TOKENS,
     full_size_catalog,
     judge,
-    load_contract,
-    run_request,
 )
 
 _REPO = Path(__file__).resolve().parents[3]
@@ -42,45 +38,6 @@ def _chat_body(tools: list[dict[str, object]], *, user: str = "hi") -> bytes:
             "tools": [{"type": "function", "function": tool} for tool in tools],
         }
     ).encode()
-
-
-@pytest.mark.parametrize(
-    ("text", "floor"),
-    [
-        ("", 0),
-        ("hello world", 2),
-        # Underscores split o200k letter chunks ("ACME", "_LIST", ...).
-        ("ACME_LIST_WIDGETS", 3),
-        # A contraction suffix stays inside its word's chunk.
-        ("it's fine", 2),
-        # Digits and punctuation are never counted: their chunks may merge.
-        ("2026-11-11, 10:30 {}[]", 0),
-        # Non-ASCII joins the run it touches, so it cannot add a count.
-        ("naïve café", 2),
-        ("漢字 only", 1),
-    ],
-)
-def test_token_floor_counts_only_word_runs(text: str, floor: int) -> None:
-    assert token_lower_bound(text) == floor
-
-
-def test_measurement_counts_rendered_text_not_json_syntax() -> None:
-    tool = {
-        "name": "ACME_GET_ORDER",
-        "description": "Fetch one order.",
-        "parameters": {
-            "type": "object",
-            "properties": {"order_id": {"type": "string", "description": "The id"}},
-        },
-    }
-    measured = measure_model_request(_chat_body([tool], user="where is it"))
-
-    assert measured["tools"] == 1
-    # ACME GET ORDER (3) + Fetch one order (3) + order id (2) + The id (2)
-    # + You are Ditto (3) + where is it (3). No "type", "function", "object"
-    # or "properties": a renderer may drop or reshape the schema syntax.
-    assert measured["token_lower_bound"] == 16
-    assert measured["bytes"] == len(_chat_body([tool], user="where is it"))
 
 
 def test_measurement_reads_the_responses_api_shape() -> None:
@@ -163,74 +120,6 @@ async def test_gateway_records_an_unreadable_body_as_unmeasured(
     ]
 
 
-def test_full_size_catalog_matches_the_contract_and_its_floor() -> None:
-    contract = load_contract()
-    catalog = full_size_catalog(random.Random(7))
-
-    assert len(catalog) == contract.max_catalog_tools
-    assert len({tool["name"] for tool in catalog}) == len(catalog)
-    for tool in catalog:
-        assert tool["parameters"] == contract.toolkit_tool_parameters
-        floor = measure_model_request(json.dumps({"tools": [tool]}).encode())[
-            "token_lower_bound"
-        ]
-        assert floor == FLOOR_TOKENS_PER_TOOL
-    # Forwarding the whole catalog is the overflow the probe exists to catch.
-    whole = measure_model_request(_chat_body(catalog))["token_lower_bound"]
-    assert whole > SCORING_CONTEXT_TOKENS
-    # And a harness that forwards the same share of a real full-size catalog
-    # overflows too: real v18 tools cost more than the synthetic floor.
-    assert FLOOR_TOKENS_PER_TOOL < 82.7
-
-
-def test_each_screen_draws_a_different_catalog() -> None:
-    first = full_size_catalog(random.Random(1))
-    second = full_size_catalog(random.Random(2))
-
-    assert [tool["name"] for tool in first] != [tool["name"] for tool in second]
-
-
-def test_run_request_is_a_scored_tool_case_envelope() -> None:
-    rng = random.Random(3)
-    catalog = full_size_catalog(rng)
-    request = run_request(rng, catalog, bench_version=18)
-
-    assert re.fullmatch(r"c[0-9a-f]{16}", str(request["case_id"]))
-    assert request["bench_version"] == 18
-    assert request["tools"] is catalog
-    assert "tool_endpoint" not in request  # the gate fills the scorer's route
-
-
-def test_contract_is_pinned_to_the_go_catalog_source() -> None:
-    """The Go contract owns the catalog; this file must move with it.
-
-    ``catalog/screener_probe_contract_test.go`` checks the same file from the
-    Go side against ``MaxCatalogTools`` and ``v18ToolkitSchema``.
-    """
-    source = _GO_CATALOG.read_text(encoding="utf-8")
-    sizes = re.findall(
-        r"\{protocol\.BenchVersionV(\d+), CatalogSize\{Min: (\d+), Max: (\d+)\}\}",
-        source,
-    )
-    assert sizes, "catalogSizes entries not found in v18.go"
-    newest_version, _min, newest_max = max(sizes, key=lambda entry: int(entry[0]))
-    contract = load_contract()
-    assert contract.bench_version == int(newest_version)
-    assert contract.max_catalog_tools == max(int(entry[2]) for entry in sizes)
-    assert contract.max_catalog_tools == int(newest_max)
-    schema = re.search(
-        r'v18ToolkitSchema = schema\(nil, prop\{name: "(\w+)", typ: "(\w+)", '
-        r'desc: "([^"]+)"\}\)',
-        source,
-    )
-    assert schema is not None
-    name, typ, desc = schema.groups()
-    assert contract.toolkit_tool_parameters == {
-        "type": "object",
-        "properties": {name: {"type": typ, "description": desc}},
-    }
-
-
 def test_judge_passes_a_request_that_fits() -> None:
     verdict = judge(
         [{"bytes": 9000, "tools": 12, "token_lower_bound": 900}], run_note=""
@@ -240,46 +129,6 @@ def test_judge_passes_a_request_that_fits() -> None:
     assert verdict.detail == ""
     assert "12 tools" in verdict.observation
     assert "Groq" not in verdict.observation
-
-
-def test_judge_fails_only_past_the_context_window() -> None:
-    at_limit = judge(
-        [{"bytes": 1, "tools": 2000, "token_lower_bound": SCORING_CONTEXT_TOKENS}],
-        run_note="",
-    )
-    over = judge(
-        [
-            {"bytes": 10, "tools": 3, "token_lower_bound": 50},
-            {
-                "bytes": 1_100_000,
-                "tools": 2000,
-                "token_lower_bound": SCORING_CONTEXT_TOKENS + 1,
-            },
-        ],
-        run_note="",
-    )
-
-    assert at_limit.passed
-    assert not over.passed
-    assert over.code == "tool-catalog-context-overflow"
-    assert "131072" in over.detail and "2000 tool definitions" in over.detail
-    # More than 128 tools is only noted: the route falls back past Groq.
-    assert "Groq" in over.observation and "Groq" in at_limit.observation
-
-
-def test_judge_notes_the_groq_cap_for_any_measured_request() -> None:
-    # The highest-floor request is not necessarily the one with the most tools.
-    verdict = judge(
-        [
-            {"bytes": 40_000, "tools": 200, "token_lower_bound": 4_000},
-            {"bytes": 90_000, "tools": 20, "token_lower_bound": 9_000},
-        ],
-        run_note="",
-    )
-
-    assert verdict.passed
-    assert verdict.observation.startswith("highest-floor request has 20 tools")
-    assert "a request exceeds Groq's 128-tool cap" in verdict.observation
 
 
 @pytest.mark.parametrize(

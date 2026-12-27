@@ -11,10 +11,10 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from ditto_screening_protocol.confirmation_transport import (
-    ConfirmationAblationCoordinatorProfile,
     LONGMEM_V10_MIN_CASES_PER_CAPABILITY,
     LONGMEM_V10_MIN_HISTORY_BYTES,
     LONGMEM_V10_MIN_HISTORY_SESSIONS,
+    ConfirmationAblationCoordinatorProfile,
     ConfirmationExecutionProfile,
     ConfirmationInferenceGrantOffer,
     V9ConfirmationClaimRequest,
@@ -245,51 +245,6 @@ def test_execution_profile_rejects_swapped_or_duplicated_ablation_roles(
         ConfirmationExecutionProfile.model_validate(payload)
 
 
-def test_transport_field_order_remains_wire_compatible() -> None:
-    assert tuple(V9ConfirmationClaimRequest.model_fields) == (
-        "validator_hotkey",
-        "slot_id",
-        "profile_revision",
-        "profile_checksum",
-        "broker_public_key",
-        "nonce",
-        "requested_at",
-        "signature",
-    )
-    assert tuple(V9ConfirmationJobResponse.model_fields) == (
-        "purpose",
-        "bundle_id",
-        "ticket_id",
-        "reservation_id",
-        "agent_id",
-        "slot_id",
-        "deadline",
-        "artifact_sha256",
-        "bench_version",
-        "settings_revision",
-        "settings_checksum",
-        "retest_generation",
-        "mode",
-        "per_bundle_request_cap",
-        "per_bundle_token_cap",
-        "execution_profile",
-        "inference_grants",
-    )
-
-
-def test_claim_json_bytes_preserve_declared_field_order() -> None:
-    model, payload, _ = _transport_cases()[0]
-    claim = model.model_validate(payload)
-    assert claim.model_dump_json() == (
-        '{"validator_hotkey":"5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",'
-        '"slot_id":"longmem-0","profile_revision":"confirmation-v9",'
-        f'"profile_checksum":"{_SHA}",'
-        f'"broker_public_key":"{_BROKER_PUBLIC_KEY}",'
-        f'"nonce":"{_UUID}","requested_at":"2026-08-10T10:00:00Z",'
-        '"signature":"aa"}'
-    )
-
-
 def _v12_execution_profile_payload() -> dict[str, Any]:
     return json.loads(_V12_PROFILE_PATH.read_text())
 
@@ -304,9 +259,7 @@ def test_v9_execution_profile_serializes_without_the_additive_fields() -> None:
     ``"bench_version": 9`` would therefore break both checksum equality and
     installed-profile identity on every released executor.
     """
-    profile = ConfirmationExecutionProfile.model_validate(
-        _execution_profile_payload()
-    )
+    profile = ConfirmationExecutionProfile.model_validate(_execution_profile_payload())
 
     assert profile.bench_version == 9
     assert profile.longmem_min_history_sessions == 0

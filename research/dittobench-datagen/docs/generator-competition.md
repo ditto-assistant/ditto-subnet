@@ -627,36 +627,81 @@ attestations and params → the score `ScoreCases` gives with the attestations).
 The scorer needs no change, and an older scorer can never silently drop
 attestations.
 
-### Witness 1: the frontier oracle (`challenge.OracleContext`)
+### Witness 1: the frontier oracle (`challenge.OraclePack`, oracle contract v2)
 
-A subnet-run reference solver answers each unsolved case from a small,
-deterministic context, graded by the production grader at the pack's declared
-policy. Passing (score ≥ `solve_threshold`) attests the case.
+An oracle built into the scorer answers each unsolved case from **the same
+memory the panel searched**, graded by the production grader at the pack's
+declared policy. Passing (score ≥ `solve_threshold`) attests the case.
 
-The context is **not** the user's whole visible memory: a pack may seed 2,000
-pairs of up to 4,000 characters each, which does not fit any prompt. It is
-also **not** the cited evidence alone: the generator writes the answer key, so a
-case citing a decoy or a superseded fact as its evidence, with a gold answer to
-match, would be "answered" by repeating the planted fact. `OracleContext`
-therefore builds, per case:
+`challenge.OraclePack(pack, case_ids)` keeps the column pack's memory waves
+byte for byte (every user, every wave, in order) and keeps only the candidate
+cases, unchanged (same user, `run_after_wave`, question and grading). The
+oracle seeds those waves exactly as a panel run does and answers each case
+after its wave, so it has to retrieve the answer from the question alone,
+among every fact the panel agents saw, decoys included. A pass therefore means
+what frontier credit claims: the oracle solved the case from the
+memory the panel had. Since a generator cannot change what the oracle sees
+without changing what the panel sees, it has no oracle memory to steer
+(see below for how the oracle reads it). Citing
+a decoy as evidence earns nothing either: the oracle never reads the answer
+key.
 
-1. every evidence pair the case cites (at most 8);
-2. the visible pairs (same user, seeded at or before `run_after_wave`) that
-   state a declared `distractor_answers`, `forbidden_answer`, or `dump_guard`
-   value: the competitors the generator itself declares;
-3. the visible pairs ranked highest by BM25 against the question and evidence
-   text, until `OracleCompetitorPairs` (24) competitors are chosen;
-4. all in chronological order with timestamps, and no pair id, session id, or
-   evidence marker.
+**Contract v1 is retired (round 26244).** v1 gave the oracle a per-case
+window of at most 32 pairs (`OracleContext`): the cited evidence, pairs
+stating a declared competitor, and the top BM25 pairs ranked against the
+question **and the cited evidence text**. That window was a public,
+deterministic function of the pack, ranked with the answer key no panel agent
+has. A generator reimplemented it, dry-ran each case's window, and placed its
+lure decoys just outside every window and inside what panel agents must
+search. The oracle then answered from a curated context (62 of 63 cases at
+1.0) while the panel failed, and the cases scored as frontier. v2 removes the
+window and the answer-key ranking. A scorer advertises v2 as
+the feature `generator-frontier-oracle-full-memory-v1`. The validator forwards
+it as `scorer_benchmarks.generator_frontier_oracle_full_memory`, and Platform
+leases oracle jobs only to validators that forward it (and the built-in oracle's
+version, see "Who the oracle is"). So no oracle answers on the v1 window. Until
+a validator advertises both, oracle lanes wait and are held for operator action
+(`frontier_hold_reason`) at `frontier_oracle_timeout_hours` rather than
+auto-settling to zero credit.
 
-So a context holds at most `OracleMaxPairs` (32) pairs however large the
-haystack is, and the oracle still has to choose the right fact among the
-closest competitors. A pass is a uniqueness witness, not a grounding check
-(validation already proves the gold appears in the cited text).
-`ContextSHA256` commits to the exact context, and `VerifyOracleContext`
-re-derives it from the pack and hashes the supplied context itself (a context
-with altered memories or question is refused even if it carries the canonical
-digest), so every attestation can be reproduced from the revealed round.
+The contract fixes what the oracle *seeds*. What its model is *shown* has to be
+unpredictable too. An oracle that answered from a deterministic, question-ranked
+window would rebuild the v1 hole: with BM25 over the question, a decoy worded to
+share no term with the question scores 0. It never reaches the oracle's prompt,
+while a panel agent with semantic search still finds it and is misled. So the
+built-in oracle (`services/dittobench-api/internal/frontieroracle`) ranks
+nothing. A user's memory that fits its 96,000-character prompt budget is
+answered in one call. A larger one (the usual case: a column user holds ~170 KB)
+is cut into chronological chunks of that size. The model reads **every** chunk
+and copies out the relevant records, and the answering call sees those excerpts.
+No record is dropped before a model has read it.
+
+A fair question can need notes that do not name its topic: "Spent 40 minutes on
+the kiln." and, later that day, "Needed 35 more minutes." So a day's notes are
+never split across two chunks unless that day alone is over the budget, and the
+model is told to copy the unnamed follow-ups with the note they continue.
+
+The one thing left to model is the oracle's model. That is the panel's locked
+scoring model too, so wording that misleads it misleads the panel, unless the
+wording is tuned to the oracle's prompts. That is what the next rule forbids.
+Frontier credit is now harder to earn than under v1: a valid case that only a
+curated window made easy stays unsolved. That is the intended meaning.
+
+A full-memory read costs about the user's memory size in prompt tokens per
+case: ~45K for a typical column user, and ~3M for a 64-case column. A case the
+oracle could not answer (a failed model call, or no time left on its lease) is a
+fault: no attestation, no frontier credit, and never a wrong answer.
+
+**Modelling the oracle is not allowed.** A generator must not reimplement,
+dry-run, or otherwise model the frontier oracle's
+context, retrieval, prompt or model in order to decide what to place in
+memory or how to word it. Examples: computing which pairs a reference harness
+would retrieve and moving decoys relative to that set, or tuning wording
+against the oracle's prompts. Under v2 this buys little: the oracle
+seeds what the panel seeds, and reads all of it. It is
+still steering a witness, and source that does it is grounds for an operator
+reject, like a copy. Generators that model *panel* retrieval to make cases hard are fair game:
+that is the competition.
 
 The oracle is not a panel member. It never counts toward `solvers`, the mean,
 or `min_solver_owners`, and it is not an agent miners compete with. It only
@@ -665,9 +710,10 @@ moves a case from `unsolved` to `frontier`.
 ### Witness 2: the sampled operator audit (`challenge.FrontierAuditSample`)
 
 The oracle can be wrong in one direction that matters: a case it passes that is
-still not a fair memory question. The examples are a contradicting fact worded
-too differently to rank in its 24 competitors, or text that only breaks miner
-harnesses (for example a prompt injection planted in memory). For each column
+still not a fair memory question. The examples are a case whose wording
+happens to suit the reference harness's retrieval but not a fair reading, or
+text that only breaks miner harnesses (for example a prompt injection planted
+in memory). For each column
 with oracle-attested cases, Platform picks `frontier_audit_cases` of them with
 
 ```
@@ -694,48 +740,48 @@ when caught, not just the broken cases' share.
 
 ### Who the oracle is
 
-The oracle is a subnet-run reference **harness**, named by the Platform
-setting `frontier_oracle_agent_id`: a screened agent image like any other, run
-by validators on a Platform-issued ticket with ticket inference. Only its
-memory changes. `challenge.OraclePack(pack, case_ids)` derives a pack with one
-memory graph per candidate case, seeded with that case's `OracleContext` and
-nothing else, keeping each case's question, gold answer and grading policy. All
-graphs are seeded before any case runs, so cases run concurrently. The oracle
-is then graded by the production grader exactly as a panel agent would be.
-Reusing the harness path means the oracle needs no new inference credential,
-sandbox, or grader. A stronger oracle is an operator choice of a different
-reference agent, not a contract change.
+The oracle is the subnet's own code. It ships inside the scorer and answers in
+the scorer's process, on a Platform-issued ticket with ticket inference. Nobody
+uploads it: it has no image, hotkey, fee, screening or score, and **no uploaded
+agent can be the oracle**. An uploaded one was somebody's: it could sit on the
+panel whose unsolved cases it judged, and its owner could have a generator in
+the queue. So the settings that named an uploaded oracle and an uploaded
+escalation agent are gone. The operator's one switch is `frontier_oracle`:
+`builtin` or `off`.
 
-### The oracle's model
+**Its version is its identity.** `frontieroracle.Version` names the oracle's
+prompts, its chunking and its model (`z-ai/glm-5.3-flash`, on the pinned route
+`llm.FrontierOracleModel`; the bench contract's model is too weak a witness and
+its window overflowed on whole rounds, SN-496). A change to any of them raises
+it, together with `BUILTIN_ORACLE_VERSION` in Platform and the validator (a test
+pins the three). The scorer advertises `generator-frontier-oracle-builtin-<n>`,
+the validator forwards it as `generator_frontier_oracle_builtin`, and Platform
+leases an oracle job only to a validator that forwards the version it counts.
+The job names the version, and a scorer with another refuses it. With no such
+validator online, work waits.
 
-A witness no stronger than the panel attests little. So the oracle need not
-answer on the bench contract's harness model: the revisioned setting
-`frontier_oracle_model` names the model the oracle and the escalation agent
-answer on. Its only value is `z-ai/glm-5.3-flash`, which has a 1M-token
-context and costs about the same per token as gpt-oss-20b. Unset, the oracle
-runs on the contract model, as before. The setting exists because of SN-496:
-gpt-oss-20b's 131072-token window overflowed on whole rounds, and every run
-then scored 0.0 without faulting.
+**Platform's side** is one reserved `agents` row per version
+(`ditto.db.builtin_oracle`), because tickets, grants, attempts and heartbeats all
+name one. Its hotkey is not an SS58 address, so nobody can sign for it or upload
+under it, and a database constraint pins it to `rejected` with no image, so it
+can never be scored, ranked, paid, seated or copy-checked. The version is in the
+row's id, so every attempt, grant, receipt and stored answer already says which
+oracle gave it.
 
-- **Scorer.** dittobench-api pins the route as `llm.FrontierOracleModel` and
-  `llm.FrontierOracleProfileRevision`. That revision is Platform's aggregate
-  OpenRouter route identity for the model; a test re-derives it. Only a
-  `generator-frontier-oracle-v1` run at bench v9 or later may bind a session
-  on it. Relay preflight accepts it only on such a session, never from relay
-  JSON, so panel, scored and dueling runs stay on the contract model. The
-  scorer advertises `generator-frontier-oracle-model:<model>`, and the
-  validator forwards that as `generator_frontier_oracle_models`.
-- **Platform.** Each round freezes the model into its frontier lane when it
-  scores (`oracle_model` in the round's frontier view). An oracle job on a
-  pinned model is leased only to a validator that advertises the model, on a
-  grant minted on that model. Platform's inference `allowed_models` must
-  include the model. Its discovery loop then creates the model's aggregate
-  route; v18 needs no route calibration. The model's reasoning is pinned to
-  the contract shape: medium effort, excluded from the response.
-- **Rollout.** Release the scorer and validator, then add the model to
-  `allowed_models`. Write `frontier_oracle_model` only once validators
-  advertise it. Until then, rounds pinned to it wait for a capable validator
-  and settle without credit at `frontier_oracle_timeout_hours`.
+**Only the current oracle's answers count.** A single pass answered by another
+one (an uploaded agent, or an earlier version) reopens by itself: its answers,
+passes included, are set aside with their receipts, and the cases are asked
+again at no cost to the miner. An open round lane is held until an operator
+re-runs it, and a settled one is reported as `retired_oracle` by the
+affected-dataset report.
+
+**An oracle that solves nothing is not believed.** If it answered at least 8 of
+a column's cases (`SUSPICIOUS_ORACLE_CASES`) and solved none, those answers fail
+nothing until an operator rules on them. In rounds 26162-26314 that happened to
+3 of the 228 columns with 8 or more answered cases, against 68 of 256 with
+fewer, so it is rare enough to look at and rarely an honest result. An automatic
+second run would not help: the wrong oracle that prompted this rule made every
+model call successfully and was wrong each time.
 
 ### Lifecycle (Platform)
 
@@ -744,10 +790,10 @@ attestations. The lane that produces them:
 
 1. **Score.** The round closes and scores exactly as before: its `unsolved`
    cases are the frontier candidates.
-2. **Oracle.** If `frontier_weight > 0`, an oracle agent is configured and
-   any column has unsolved cases, Platform leases one oracle job for the
-   round's candidates (dataset mode `generator-frontier-oracle-v1`, the
-   candidate round case ids) to a validator that advertises the mode. The
+2. **Oracle.** If `frontier_weight > 0`, `frontier_oracle` is on and any column
+   has unsolved cases, Platform leases one oracle job for the round's candidates
+   (dataset mode `generator-frontier-oracle-v1`, the candidate round case ids)
+   to a validator whose scorer has the current built-in oracle. The
    validator posts signed per-case scores. Only unsolved cases are sent, so
    the cost tracks how hard the round was, not its size. A case the oracle
    passes is attested; a faulted case is not. Platform refuses a report as an
@@ -756,11 +802,8 @@ attestations. The lane that produces them:
    upstream (`ORACLE_MAX_FAILED_CHAT_FRACTION`, read from the lease's own
    inference grant). That takes at least `MIN_ORACLE_FAILED_CALLS` (5) failed
    calls, unless every call failed. Every failure code counts, not only the
-   outage class the miner-score gates use: the oracle is the subnet's own
-   harness, so a refused call of any kind leaves a generator's case unjudged. An oracle whose model calls were refused still answers
-   `/run`, so without this gate its 0.0 scores would settle the round as if
-   every candidate had beaten it (SN-496). The same gate applies to the
-   escalation run.
+   outage class the miner-score gates use: the oracle is the subnet's own,
+   so a refused call of any kind leaves a generator's case unjudged (SN-496).
 3. **Audit.** For each column with attested cases, Platform draws
    `FrontierAuditSample(round_seed, column, attested, frontier_audit_cases)`
    into a Backroom audit. With `frontier_audit_cases = 0` there is no audit.
@@ -772,50 +815,10 @@ attestations. The lane that produces them:
    unattested score, so frontier credit never reaches the ledger before its
    audit, and operator silence never withholds it forever.
 
-### Escalation: a stronger second witness (Platform, off by default)
-
-A case the panel and the oracle both fail stays `unsolved`, so a hard but
-valid case scores like a broken one. The escalation tier re-checks a capped
-sample of those cases with a stronger subnet-run reference agent
-(`frontier_escalation_agent_id`, unset by default). It is Platform-only: the
-same dataset mode (`generator-frontier-oracle-v1`), the same bounded
-`OracleContext`, the same validator capability and the same
-`FrontierCases`/`apply_frontier` contract, so no bench or pack version
-changes. "Stronger" means a different reference harness. Both runs answer on
-the round's frozen `frontier_oracle_model`: the contract model when unset (see
-"The oracle's model").
-
-1. When the oracle reports, the cases it answered and failed (never faulted
-   ones) are the escalation pool. A column whose oracle failures exceed
-   `frontier_escalation_max_failed_fraction` (default 0.25) of its scored
-   cases is skipped whole: a column that mostly beats the oracle looks broken,
-   and flooding a pack with unsolvable cases buys no escalation.
-2. From each remaining column the `frontier_escalation_max_cases_per_column`
-   (default 4) cases with the lowest
-   `sha256("dittobench-frontier-escalation/v1" ‖ 0 ‖ round_seed ‖ 0 ‖ column_id ‖ 0 ‖ case_id)`
-   are taken, then the `frontier_escalation_max_cases` (default 8) lowest
-   across the round. The round seed is secret until reveal, so a generator
-   cannot steer the choice, and the caps bound the round's spend.
-3. The lane stays `oracle_pending` while one lease runs the escalation agent
-   on exactly those cases. A case it scores at least
-   `frontier_escalation_solve_threshold` on (default 1.0, a full answer, not
-   a partial) is attested.
-4. The audits then open over every attested case, the oracle's and the
-   escalation's, with the same secret-seed sample: one invalid case voids the
-   column's frontier credit, escalated or not. An escalated attestation scores
-   exactly as any frontier case. An escalation that does not report within
-   `frontier_oracle_timeout_hours` or `MAX_ORACLE_ATTEMPTS` leases adds
-   nothing; the oracle's attestations still go to audit. An operator settle
-   during the escalation run closes it the same way: the oracle's
-   attestations draw their audit sample before the lane settles.
-
-The escalation agent must differ from the oracle and from every reference
-agent, so a panel agent never re-rolls its own failed attempt into an
-attestation.
-
 The oracle job and the audit window run after scoring and never hold a round
 open. A round whose oracle job does not complete within
-`frontier_oracle_timeout_hours` settles with no attestations.
+`frontier_oracle_timeout_hours` or `MAX_ORACLE_ATTEMPTS` is held for operator
+action (`frontier_hold_reason`) rather than auto-settling to zero credit.
 
 Dueling seasons read the same verdicts. A frontier case is not unsolved, so it
 does not count against a column's `u / (n − dup) ≤ 0.20` eligibility. That is
@@ -834,16 +837,11 @@ recorded as an operator action), and a forced settle
 `frontier` count and the round's `frontier_state`.
 
 New settings (Platform, revisioned): `frontier_weight` (operator default 1.0),
-`frontier_oracle_agent_id` (unset: no oracle, frontier off),
-`frontier_audit_cases` (default 3), `frontier_audit_grace_hours` (default 24),
-`frontier_oracle_timeout_hours` (default 12), `frontier_oracle_model` (unset:
-the contract model), and the escalation tier's
-`frontier_escalation_agent_id` (unset: off), `frontier_escalation_solve_threshold`
-(1.0), `frontier_escalation_max_cases` (8), `frontier_escalation_max_cases_per_column`
-(4) and `frontier_escalation_max_failed_fraction` (0.25). `skip_unchanged_rounds`
-compares `frontier_weight` with the other score parameters,
-`frontier_oracle_model` only while set, and the escalation fields only while
-escalation runs.
+`frontier_oracle` (`builtin` for a new policy; a revision that predates it reads
+as `off`), `frontier_audit_cases` (default 3), `frontier_audit_grace_hours`
+(default 24) and `frontier_oracle_timeout_hours` (default 12).
+`skip_unchanged_rounds` compares them, and the oracle's version, with the other
+score parameters while frontier scoring runs.
 
 ## Copies
 
@@ -931,6 +929,25 @@ turns it on in Backroom (`set_generator_competition_settings`).
 - **Older CLIs.** A CLI that predates the fee sends no proof and gets
   `402` telling the miner to upgrade.
 
+## Closing uploads
+
+`uploads_paused` in the generator settings closes new miner uploads and
+nothing else. `POST /generator/submissions` answers 403, `GET
+/generator/upload-terms` lists the pause in `blockers` and quotes no fee, and
+`GET /public/submission-terms/generator` reads `accepting: false` with a
+`closed_reason` and `fee.required: false`. `ditto generator upload` stops there
+and sends no payment. A refused upload never spends a proof. A hotkey that
+re-sends the exact archive it uploaded before the pause, paid or free, still
+gets that submission back.
+Seasons, slices, qualification, rounds, pre-screens and the ledger keep running
+on the generators already uploaded.
+
+Do not use `mode=off` for this. It also stops dueling seasons, and every bench
+v16+ agent run leases only with a dueling slice, so agent scoring stops (this
+happened on 2026-12-23). Platform refuses a write that would do that, by
+`mode=off` or `dueling_enabled=false`, unless it carries
+`override_dueling_stop` (Backroom `overrideDuelingStop`).
+
 ## Submission terms
 
 `GET /api/v1/public/submission-terms` (and `/{competition}`) states what each
@@ -946,8 +963,17 @@ submission contract only; build bounties have their own terms.
 
 ## Privacy
 
-Generator source, an open round's secret, seed, and dataset, probe seeds, and
-case content are never served publicly or to agent miners. Validators receive
+Generator source is never served publicly or to agent miners while the source
+release policy has `disclosure = never`, which is the owner's decision of
+2026-12-23. Under a public policy there is one exception, for a generator that
+was paid or pinned: a generator that earned generator weight in a
+ledger epoch, or held a dueling column, has its exact archive published after
+the source release embargo (`dueling-bench.md`, "Delayed reproducibility
+(decided)": `release_at` is the earlier of `first_paid_at + embargo_hours` and
+the pinned clock, never less than `embargo_hours` after the release row's
+public countdown first appeared). A generator that was neither stays private. An open round's
+secret, seed, and dataset, probe seeds, and case content are never served
+publicly or to agent miners. Validators receive
 the round dataset only while they hold a round lease, at the same trust level
 as today's private datasets. A round's secret, seed, and dataset digest become
 public after `privacy_window_rounds`. Operators can download a closed round's

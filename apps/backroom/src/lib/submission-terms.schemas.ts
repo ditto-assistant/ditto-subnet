@@ -38,6 +38,7 @@ export const SUBMISSION_TERMS_COMPETITIONS = [
   'memory',
   'generator',
   'model_context',
+  'model_training',
 ] as const satisfies readonly GeneratedCompetitionSubmissionTerms['competition'][]
 
 const limitSource = platformEnum<GeneratedArtifactLimit['source']>()([
@@ -68,6 +69,7 @@ export const artifactContractSchema = z.object({
     'agent_harness_tarball',
     'generator_source_archive',
     'model_weights_repo',
+    'model_training_bundle',
   ]),
   format: z.string(),
   contract_version: z.string().nullable().default(null),
@@ -108,6 +110,8 @@ export const competitionSubmissionTermsSchema = z.object({
     SUBMISSION_TERMS_COMPETITIONS,
   ),
   accepting: z.boolean(),
+  // Why uploads are closed; a Platform that predates it omits it.
+  closed_reason: z.string().nullable().optional().default(null),
   deliverable: artifactContractSchema,
   cooldown: submissionCooldownTermsSchema,
   fee: submissionFeeTermsSchema,

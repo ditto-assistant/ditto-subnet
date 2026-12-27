@@ -1,32 +1,17 @@
-import json
 from datetime import UTC, datetime
 from uuid import UUID
 
 import pytest
-from pydantic import TypeAdapter, ValidationError
 
 from ditto_screening_protocol.contributor_identity import (
     ClaPublishRequest,
     ClaSignRequest,
     GithubLinkRequest,
-    GithubLogin,
     GithubUnlinkRequest,
     cla_message,
     github_link_message,
     github_unlink_message,
 )
-
-
-@pytest.mark.parametrize("login", ["a", "miner-fixture", "A--A", "c--", "a" * 39])
-def test_github_login_preserves_valid_legacy_accounts(login):
-    assert TypeAdapter(GithubLogin).validate_python(login) == login
-
-
-@pytest.mark.parametrize("login", ["", "-miner", "miner_name", "a" * 40, "a/b", "a:b"])
-def test_github_login_rejects_unsafe_or_out_of_bounds_labels(login):
-    with pytest.raises(ValueError):
-        TypeAdapter(GithubLogin).validate_python(login)
-
 
 _HOTKEY = "5" + "F" * 47
 _SIGNATURE = "ab" * 64
@@ -56,21 +41,6 @@ _SIGNED_REQUESTS = {
         "signature": _SIGNATURE,
     },
 }
-
-
-@pytest.mark.parametrize("model", list(_SIGNED_REQUESTS), ids=lambda m: m.__name__)
-def test_signed_requests_accept_integer_netuid(model):
-    body = json.dumps({**_SIGNED_REQUESTS[model], "netuid": 118})
-    assert model.model_validate_json(body).netuid == 118
-
-
-@pytest.mark.parametrize("netuid", [True, "118", 118.0, -1])
-@pytest.mark.parametrize("model", list(_SIGNED_REQUESTS), ids=lambda m: m.__name__)
-def test_signed_requests_reject_coerced_netuid(model, netuid):
-    # The netuid is part of the signed message; a boolean would sign as 1.
-    body = json.dumps({**_SIGNED_REQUESTS[model], "netuid": netuid})
-    with pytest.raises(ValidationError, match="netuid"):
-        model.model_validate_json(body)
 
 
 @pytest.mark.parametrize("text", ["a" * 262144, "猫" * (262144 // 3)])

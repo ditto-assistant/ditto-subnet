@@ -2,7 +2,8 @@ import { ARCHIVE_CHUNK_TIMEOUT_MS, archiveChunkSchema } from '../lib/admin.schem
 import {
   closeGeneratorRoundInputSchema,
   defaultGeneratorResponseSchema,
-  generatorRoundDatasetSchema,
+  generatorRoundDatasetChunkSchema,
+  generatorRoundDatasetInputSchema,
   generatorRoundDetailSchema,
   generatorRoundIndexInputSchema,
   generatorRoundListSchema,
@@ -12,6 +13,9 @@ import {
   generatorScorerStatusSchema,
   listGeneratorRoundsInputSchema,
   generatorPrescreenListSchema,
+  generatorSinglePassDetailSchema,
+  generatorSinglePassInputSchema,
+  generatorSinglePassStatusSchema,
   listGeneratorPrescreensInputSchema,
   registerDefaultGeneratorInputSchema,
   defaultGeneratorUploadResponseSchema,
@@ -56,6 +60,7 @@ import {
   reselectGeneratorFrontierAffectedInputSchema,
   rerunGeneratorFrontierInputSchema,
   ruleGeneratorFrontierAuditInputSchema,
+  ruleGeneratorOracleInputSchema,
   settleGeneratorFrontierInputSchema,
   GENERATOR_SETTINGS_SCOPE,
 } from '../lib/generator-competition.schemas'
@@ -79,7 +84,9 @@ export async function fetchGeneratorSettings() {
 function settingsRefusal(cause: unknown) {
   if (!(cause instanceof PlatformAdminError)) return null
   if (cause.status !== 409 && cause.status !== 422) return null
-  const recovery = /confirmation/i.test(cause.message)
+  const recovery = /override_dueling_stop/.test(cause.message)
+    ? 'Nothing was applied. To close uploads, resubmit with uploads_paused=true and mode and dueling_enabled unchanged. Only to stop agent scoring on purpose, resubmit with overrideDuelingStop=true.'
+    : /confirmation/i.test(cause.message)
     ? 'Nothing was applied: the confirmation must be "APPLY GENERATOR COMPETITION <MODE>" naming the mode this revision applies.'
     : /generator scorer/i.test(cause.message)
       ? 'Nothing was applied: the live generator scorer (get_generator_scorer) refuses that cases_per_seed. Redeploy the scorer first, or resubmit with overrideScorerCapability=true to apply it anyway (rounds void with an infra reason and qualifications wait until a capable scorer polls).'
@@ -122,6 +129,7 @@ export async function setGeneratorSettings(rawInput: unknown, actor: string) {
         actor,
         confirmation: input.confirmation,
         ...(input.overrideScorerCapability ? { override_scorer_capability: true } : {}),
+        ...(input.overrideDuelingStop ? { override_dueling_stop: true } : {}),
       },
     })
   } catch (cause) {
@@ -386,6 +394,18 @@ export async function listGeneratorPrescreens(rawInput: unknown) {
   )
 }
 
+export async function fetchGeneratorSinglePass(rawInput: unknown) {
+  const { batchIndex, limit, offset } = generatorSinglePassInputSchema.parse(rawInput)
+  if (batchIndex !== undefined) {
+    return generatorSinglePassDetailSchema.parse(
+      await platformAdminRequest(`${BASE}/single-pass/${batchIndex}`),
+    )
+  }
+  return generatorSinglePassStatusSchema.parse(
+    await platformAdminRequest(`${BASE}/single-pass?limit=${limit}&offset=${offset}`),
+  )
+}
+
 export async function fetchGeneratorRound(rawInput: unknown) {
   const { roundIndex } = generatorRoundIndexInputSchema.parse(rawInput)
   return generatorRoundDetailSchema.parse(await platformAdminRequest(`${BASE}/rounds/${roundIndex}`))
@@ -411,9 +431,13 @@ export async function tickGeneratorRounds(rawInput: unknown, actor: string) {
 }
 
 export async function fetchGeneratorRoundDataset(rawInput: unknown) {
-  const { roundIndex } = generatorRoundIndexInputSchema.parse(rawInput)
-  return generatorRoundDatasetSchema.parse(
-    await platformAdminRequest(`${BASE}/rounds/${roundIndex}/dataset`),
+  const { roundIndex, offset, limit } = generatorRoundDatasetInputSchema.parse(rawInput)
+  // A bounded idempotent read: one retry absorbs a slow Platform moment.
+  return generatorRoundDatasetChunkSchema.parse(
+    await platformAdminRequest(
+      `${BASE}/rounds/${roundIndex}/dataset/chunk?offset=${offset}&limit=${limit}`,
+      { retries: 1 },
+    ),
   )
 }
 
@@ -528,7 +552,7 @@ export async function registerDefaultGenerator(rawInput: unknown, actor: string)
 
 // --- frontier cases ----------------------------------------------------------
 
-type FrontierWriteKind = 'rule' | 'settle' | 'rerun' | 'reselect'
+type FrontierWriteKind = 'rule' | 'settle' | 'rerun' | 'reselect' | 'oracle'
 
 // Keep Platform's refusal text and name what was not applied. A 409 is a
 // state conflict (already ruled or settled, no open audit, a case outside the
@@ -545,7 +569,9 @@ export function frontierRefusal(kind: FrontierWriteKind, cause: unknown) {
         ? 'Nothing was re-run'
         : kind === 'reselect'
           ? 'Nothing was re-selected'
-          : 'Nothing was settled'
+          : kind === 'oracle'
+            ? 'No oracle ruling was recorded'
+            : 'Nothing was settled'
   const recovery =
     cause.status === 422
       ? kind === 'rule'
@@ -557,7 +583,9 @@ export function frontierRefusal(kind: FrontierWriteKind, cause: unknown) {
           ? 're-read get_generator_round_frontier: only held or zero-credit settled rounds with no live oracle lease can be re-run.'
           : kind === 'reselect'
             ? 're-read preview_generator_frontier_affected_datasets: check blockers (mode, frontier_enabled, challenger_columns) and pass the exact confirmation phrase with dryRun=false.'
-            : 're-read get_generator_round_frontier: the round may already be settled or have no frontier lane.'
+            : kind === 'oracle'
+              ? 're-read get_generator_single_pass: accept needs answers from the current oracle, and rerun needs any answers and no open oracle run.'
+              : 're-read get_generator_round_frontier: the round may already be settled or have no frontier lane.'
   return new Error(`${cause.message}. ${nothing}: ${recovery}`)
 }
 
@@ -610,6 +638,27 @@ export async function ruleGeneratorFrontierAudit(rawInput: unknown, actor: strin
           body: {
             valid: input.valid,
             invalid_case_ids: input.invalidCaseIds,
+            reason: input.reason,
+            actor,
+            confirmation: input.confirmation,
+          },
+        },
+      ),
+    ),
+  )
+}
+
+export async function ruleGeneratorOracle(rawInput: unknown, actor: string) {
+  const input = ruleGeneratorOracleInputSchema.parse(rawInput)
+  return frontierWrite('oracle', async () =>
+    generatorSinglePassDetailSchema.parse(
+      await platformAdminRequest(
+        `${BASE}/single-pass/${input.batchIndex}/columns/${encodeURIComponent(input.columnId)}/oracle-ruling`,
+        {
+          method: 'POST',
+          actor,
+          body: {
+            ruling: input.ruling,
             reason: input.reason,
             actor,
             confirmation: input.confirmation,

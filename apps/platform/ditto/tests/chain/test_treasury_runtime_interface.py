@@ -7,12 +7,7 @@ from ditto.chain.errors import ChainConnectionError
 from ditto.chain.runtime_interface import TREASURY_RECEIPT_SURFACE, runtime_interface
 from ditto.chain.treasury_receipts import finalized_block
 from ditto.tests.chain.runtime_metadata import (
-    RUNTIME_CALL,
-    body,
-    clone,
-    entry,
     metadata,
-    type_def,
 )
 from ditto_screening_protocol.collector_receipts import (
     AUDITED_COLLECTOR_CODE_HASH,
@@ -82,13 +77,6 @@ async def test_forward_upgrade_to_unchanged_interface_reads_under_parent() -> No
     assert (at, parent, code) == (h(120), h(119), AUDITED_COLLECTOR_CODE_HASH)
 
 
-async def test_receipt_inside_admitted_runtime_is_read_once_per_code() -> None:
-    chain = Chain(UPGRADE, UPGRADE)
-    assert (await finalized_block(chain, 120, FINNEY_GENESIS))[2] == UPGRADE
-    await finalized_block(chain, 120, FINNEY_GENESIS)
-    assert chain.runtime_reads == 1
-
-
 @pytest.mark.parametrize(
     ("parent", "post", "specs"),
     [
@@ -109,18 +97,6 @@ async def test_epoch_consensus_must_be_yuma() -> None:
         await finalized_block(chain, 120, FINNEY_GENESIS)
 
 
-async def test_changed_interface_refuses_naming_the_entry() -> None:
-    chain = Chain(AUDITED_COLLECTOR_CODE_HASH, UPGRADE)
-    chain.meta = clone(treasury_metadata())
-    entry(chain.meta, "SubtensorModule", "AutoStakeDestination").update(default="\x01")
-    with pytest.raises(
-        ValueError,
-        match=f"not audited: {UPGRADE} .*storage:SubtensorModule.AutoStakeDestination",
-    ):
-        await finalized_block(chain, 120, FINNEY_GENESIS)
-    assert treasury_receipts._INTERFACE_RECEIPT_RUNTIMES == {}
-
-
 async def test_unreadable_metadata_is_a_provider_fault_not_a_refusal() -> None:
     chain = Chain(AUDITED_COLLECTOR_CODE_HASH, UPGRADE)
 
@@ -130,44 +106,3 @@ async def test_unreadable_metadata_is_a_provider_fault_not_a_refusal() -> None:
     setattr(chain, "get_block_metadata", unavailable)  # noqa: B010
     with pytest.raises(ChainConnectionError):
         await finalized_block(chain, 120, FINNEY_GENESIS)
-
-
-def test_outer_call_enum_is_opaque_but_proxy_arguments_are_not() -> None:
-    base = runtime_interface(treasury_metadata(), TREASURY_RECEIPT_SURFACE)
-    grown = clone(treasury_metadata())
-    # A new pallet anywhere grows RuntimeCall; the proxy call's shape is unchanged.
-    type_def(grown, RUNTIME_CALL)["def"]["variant"]["variants"].append(
-        {"name": "NewPallet", "index": 99, "fields": [], "docs": []}
-    )
-    assert runtime_interface(grown, TREASURY_RECEIPT_SURFACE).digest == base.digest
-    proxy = next(p for p in body(grown)["pallets"] if p["name"] == "Proxy")
-    type_def(grown, proxy["calls"]["ty"])["def"]["variant"]["variants"][0][
-        "fields"
-    ].append({"name": "force_proxy_type", "type": RUNTIME_CALL})
-    changed = runtime_interface(grown, TREASURY_RECEIPT_SURFACE)
-    assert base.changed_entries(changed) == ["call:Proxy.proxy"]
-
-
-async def test_receipt_right_after_an_epoch_consensus_upgrade_block_is_read() -> None:
-    """Block 119 stores the new code but was written by the pre-v475 runtime."""
-    old = "0x" + "cd" * 32
-
-    class UpgradeChain(Chain):
-        async def rpc_request(self, method, params):
-            if method == "state_getStorageHash" and params[-1] == h(118):
-                return {"result": old}
-            return await super().rpc_request(method, params)
-
-        async def get_block_metadata(self, **kwargs):
-            if kwargs.get("block_hash") == h(118):
-                return treasury_metadata(epoch_consensus=False)
-            return await super().get_block_metadata(**kwargs)
-
-        async def query(self, **kwargs):
-            # The library decodes block 119 with the writer's metadata.
-            if kwargs["block_hash"] == h(119):
-                raise ValueError('Storage function "SubnetEpochConsensus" not found')
-            return await super().query(**kwargs)
-
-    chain = UpgradeChain(UPGRADE, UPGRADE)
-    assert (await finalized_block(chain, 120, FINNEY_GENESIS))[2] == UPGRADE

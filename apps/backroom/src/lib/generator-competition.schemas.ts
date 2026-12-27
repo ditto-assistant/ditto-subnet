@@ -45,6 +45,11 @@ export function frontierAuditConfirmation(roundIndex: number, columnId: string, 
   return `RULE FRONTIER AUDIT ${roundIndex} ${columnId} ${valid ? 'VALID' : 'INVALID'}`
 }
 
+// Platform oracle_ruling_confirmation.
+export function oracleRulingConfirmation(batchIndex: number, columnId: string, ruling: string) {
+  return `RULE ORACLE ${batchIndex} ${columnId} ${ruling.toUpperCase()}`
+}
+
 export function frontierSettleConfirmation(roundIndex: number) {
   return `SETTLE GENERATOR FRONTIER ${roundIndex}`
 }
@@ -109,10 +114,14 @@ export const generatorCompetitionSettingsSchema = z.object({
   // A competitionFees generator fee_required override decides instead when
   // set. Ships off.
   upload_fee_required: z.boolean(),
+  // Close new miner uploads (no fee is charged) and nothing else: seasons,
+  // slices, qualification, rounds and the ledger keep running. Required on a
+  // write, so an omitted field can never reopen uploads.
+  uploads_paused: z.boolean(),
   // Dueling bench (v16+): open seasons that pin up to five eligible
   // generators into every bench v16+ agent run. Ships off; seasons open only
-  // while a v16+ contract is active or rolling out (shadow seasons) and the
-  // source release policy discloses.
+  // while a v16+ contract is active or rolling out (shadow seasons). The
+  // source release policy does not gate them.
   dueling_enabled: z.boolean(),
   // Generator rounds per dueling season (default 1). Platform refuses to
   // enable dueling with rounds_per_season x epochs_per_round < 2.
@@ -141,36 +150,15 @@ export const generatorCompetitionSettingsSchema = z.object({
   season_catchup_budget_usd: z.number().min(0).max(200).default(10),
   season_catchup_run_cost_usd: z.number().gt(0).max(20).default(0.5),
   // Frontier cases: a case no two panel owners solved that the frontier
-  // oracle (frontier_oracle_agent_id, a subnet-run reference agent answering
-  // from a bounded context) passed and no failed sampled audit voided earns
-  // frontier_weight of full credit instead of the unsolved penalty. Off while
-  // frontier_oracle_agent_id is null (the default); a write that omits these
-  // keeps the shipped defaults.
+  // oracle, built into the scorer, passed and no failed sampled audit voided
+  // earns frontier_weight of full credit instead of the unsolved penalty. Off
+  // for a Platform or revision that predates frontier_oracle; a write that
+  // omits it keeps it off.
   frontier_weight: z.number().min(0).max(1).default(1),
-  frontier_oracle_agent_id: uuid.nullable().default(null),
+  frontier_oracle: z.enum(['off', 'builtin']).default('off'),
   frontier_audit_cases: z.number().int().min(0).max(16).default(3),
   frontier_audit_grace_hours: z.number().int().min(1).max(336).default(24),
   frontier_oracle_timeout_hours: z.number().int().min(1).max(168).default(12),
-  // The model the frontier oracle (and the escalation agent) answers on
-  // instead of the bench contract's harness model: exactly the route the
-  // scorer pins. Null (the default, and the reading of a revision that
-  // predates it) keeps the contract model. Set, an oracle job leases only to
-  // validators whose scorer advertises the model (SN-496).
-  frontier_oracle_model: z.enum(['z-ai/glm-5.3-flash']).nullable().default(null),
-  // Frontier escalation (ships off: inference spend): a stronger reference
-  // agent re-checks a capped, secret-seed sample of the cases the oracle
-  // failed (at most frontier_escalation_max_cases per round and
-  // frontier_escalation_max_cases_per_column per column, none from a column
-  // whose oracle failures exceed frontier_escalation_max_failed_fraction of
-  // its cases). A pass at frontier_escalation_solve_threshold (default 1.0, a
-  // full answer) is attested and audited like an oracle pass. Off while
-  // frontier_escalation_agent_id is null; a Platform or revision that
-  // predates the tier reads as off.
-  frontier_escalation_agent_id: uuid.nullable().default(null),
-  frontier_escalation_solve_threshold: z.number().gt(0).max(1).default(1),
-  frontier_escalation_max_cases: z.number().int().min(1).max(64).default(8),
-  frontier_escalation_max_cases_per_column: z.number().int().min(1).max(16).default(4),
-  frontier_escalation_max_failed_fraction: z.number().gt(0).max(1).default(0.25),
   // Pre-screens (ships off: inference spend): batches of up to
   // prescreen_columns never-scored generators, prescreen_cases cases each, on
   // the top prescreen_panel_size runnable owners while no round needs the
@@ -179,6 +167,19 @@ export const generatorCompetitionSettingsSchema = z.object({
   prescreen_cases: z.number().int().min(8).max(80).default(16),
   prescreen_panel_size: z.number().int().min(1).max(16).default(3),
   prescreen_columns: z.number().int().min(1).max(8).default(4),
+  // Single-pass scorer (ships off: inference spend): each never-scored
+  // generator's first round_score, from one round-sized panel run, while
+  // popi_settings.single_pass_generator_gate pauses rounds. Its only
+  // switch: mode is not read. A Platform or revision that predates it reads as off.
+  single_pass_mode: z.enum(GENERATOR_MODES).default('off'),
+  single_pass_columns: z.number().int().min(1).max(8).default(3),
+  single_pass_max_attempts: z.number().int().min(1).max(10).default(3),
+  // Checks before a pass score is final: a second pass when the floor is
+  // within the margin, and the frontier oracle on the unsolved cases that
+  // decide a generator, bounded in cases and runs per pass.
+  single_pass_close_margin: z.number().min(0).max(0.15).default(0.05),
+  single_pass_oracle_max_cases: z.number().int().min(0).max(80).default(80),
+  single_pass_oracle_max_attempts: z.number().int().min(1).max(10).default(4),
   // Generator unreleased-copy hold (SN-520 / SN-479): off skips evaluation,
   // shadow records signals only, enforce places an operator review hold (never
   // an auto-reject) on flagged cross-owner copies of earlier unreleased
@@ -188,6 +189,15 @@ export const generatorCompetitionSettingsSchema = z.object({
   // Policy switch (SN-487 / SN-443): enforce at most one paid board entry /
   // column per operator or shared codebase. Ships off; no behavior change when off.
   one_paid_entry_per_operator: z.boolean().default(false),
+  // Bench v20 scorer-side seeded realization, semantic decoys, and red-team
+  // rx per-case discounting. Ships off; a Platform or revision that predates
+  // them reads the defaults.
+  realizer_posture: z.enum(GENERATOR_MODES).default('off'),
+  rx_solved_weight: z.number().min(0).max(1).default(0.25),
+  realizer_decoys_per_case: z.number().int().min(0).max(8).default(2),
+  realizer_equivalence_audit_rate: z.number().min(0).max(1).default(0.05),
+  realizer_max_disagreement: z.number().min(0).max(1).default(0.02),
+  realizer_model: z.string().nullable().default(null),
 })
 
 // The shortest safe dueling season in subnet epochs (dueling-bench.md
@@ -200,6 +210,8 @@ export const MIN_DUELING_SEASON_EPOCHS = 2
 // (setGeneratorSettings checks the stored revision).
 const generatorSettingsReadSchema = generatorCompetitionSettingsSchema.extend({
   upload_fee_required: z.boolean().default(false),
+  // A Platform or revision that predates the pause reads as open.
+  uploads_paused: z.boolean().default(false),
   // A revision written before the field reads as the shipped 3, as Platform
   // reads it.
   min_round_validators: z.number().int().min(1).max(32).default(3),
@@ -242,6 +254,7 @@ export const setGeneratorSettingsInputSchema = z
     reason: auditReasonSchema(8),
     confirmation: z.string(),
     overrideScorerCapability: z.boolean().default(false),
+    overrideDuelingStop: z.boolean().default(false),
   })
   .superRefine((input, context) => {
     const expected = generatorSettingsConfirmation(input.settings.mode)
@@ -705,6 +718,8 @@ const roundPanelSlotSchema = z.object({
   // Set when the agent became ineligible while the round ran.
   dropped_reason: z.string().nullable().optional().default(null),
   dropped_at: z.string().nullable().optional().default(null),
+  // Took a dropped agent's seat (single-pass batches only).
+  replacement: z.boolean().default(false),
 })
 
 const skippedPanelAgentSchema = z.object({
@@ -882,6 +897,7 @@ export const generatorRoundLoopSchema = z.object({
       last_error: z.string().nullable(),
       last_actions: z.array(z.string()),
       ticks: z.number().int(),
+      last_skip_reason: z.string().nullable().optional().default(null),
     })
     .nullable(),
   schedule: roundScheduleSchema.nullable(),
@@ -899,6 +915,7 @@ export const generatorRoundLoopSchema = z.object({
     .nullable()
     .optional()
     .default(null),
+  single_pass_generator_gate: z.boolean().nullable().optional().default(null),
 })
 
 const generatorScorerHeartbeatSchema = z.object({
@@ -938,12 +955,30 @@ export const generatorRoundTickSchema = z.object({
   error: z.string().nullable().optional(),
 })
 
-export const generatorRoundDatasetSchema = z.object({
+// One page of a closed round's dataset (Platform
+// GeneratorRoundDatasetChunkResponse). A whole dataset (5.4 MB for an
+// 8-column round, 7.2 MB as base64) exceeds the 1 MiB one MCP tool result may
+// carry and did not reliably arrive inside the 20 s Platform budget, so the
+// tool pages it by byte offset; 512 KiB encodes to ~683 KiB.
+export const GENERATOR_ROUND_DATASET_CHUNK_MAX_BYTES = 512 * 1024
+
+export const generatorRoundDatasetInputSchema = z.object({
+  roundIndex: z.number().int().nonnegative(),
+  offset: z.number().int().min(0).default(0),
+  limit: z.number().int().min(1).max(GENERATOR_ROUND_DATASET_CHUNK_MAX_BYTES)
+    .default(GENERATOR_ROUND_DATASET_CHUNK_MAX_BYTES),
+})
+
+export const generatorRoundDatasetChunkSchema = z.object({
   round_index: z.number().int(),
   dataset_sha256: sha256,
   seed: sha256,
   size_bytes: z.number().int(),
-  dataset_base64: z.string(),
+  offset: z.number().int(),
+  chunk_bytes: z.number().int(),
+  chunk_sha256: sha256,
+  next_offset: z.number().int().nullable(),
+  chunk_base64: z.string(),
 })
 
 export const defaultGeneratorResponseSchema = z.object({
@@ -968,23 +1003,161 @@ export const listGeneratorPrescreensInputSchema = listGeneratorRoundsInputSchema
 // One pre-screen batch (Platform GeneratorPrescreenView). Its index is at or
 // above 2**40, apart from round indexes; it is never paid and only orders the
 // challenger queue.
+const prescreenBatchSchema = z.object({
+  prescreen_index: z.number().int(),
+  kind: z.enum(['prescreen', 'single_pass']).default('prescreen'),
+  status: z.enum(['generating', 'running', 'scoring', 'scored', 'void']),
+  opened_at: z.string(),
+  expires_at: z.string(),
+  closed_at: z.string().nullable().optional().default(null),
+  settings_revision: z.number().int(),
+  cases_per_column: z.number().int(),
+  bench_version: z.number().int(),
+  columns: z.array(columnSlotSchema),
+  panel: z.array(roundPanelSlotSchema),
+  dataset_sha256: z.string().nullable().optional().default(null),
+  lease_attempts: z.number().int().default(0),
+  void_reason: z.string().nullable().optional().default(null),
+})
+
 export const generatorPrescreenListSchema = z.object({
-  prescreens: z.array(z.object({
-    prescreen_index: z.number().int(),
-    status: z.enum(['generating', 'running', 'scoring', 'scored', 'void']),
-    opened_at: z.string(),
-    expires_at: z.string(),
-    closed_at: z.string().nullable().optional().default(null),
-    settings_revision: z.number().int(),
-    cases_per_column: z.number().int(),
-    bench_version: z.number().int(),
-    columns: z.array(columnSlotSchema),
-    panel: z.array(roundPanelSlotSchema),
-    dataset_sha256: z.string().nullable().optional().default(null),
-    lease_attempts: z.number().int().default(0),
-    void_reason: z.string().nullable().optional().default(null),
-  })),
+  prescreens: z.array(prescreenBatchSchema),
   counts_by_status: z.record(z.string(), z.number().int()),
+})
+
+export const ruleGeneratorOracleInputSchema = z
+  .object({
+    batchIndex: z.number().int().positive(),
+    columnId: z.string().min(1).max(32),
+    ruling: z.enum(['accept', 'rerun']),
+    reason: auditReasonSchema(8),
+    confirmation: z.string(),
+  })
+  .superRefine((input, context) => {
+    const expected = oracleRulingConfirmation(input.batchIndex, input.columnId, input.ruling)
+    if (input.confirmation !== expected) {
+      context.addIssue({
+        code: 'custom',
+        message: `confirmation must be exactly ${expected}`,
+        path: ['confirmation'],
+      })
+    }
+  })
+
+// batchIndex reads one batch's evidence; without it, the lane's status.
+export const generatorSinglePassInputSchema = z.object({
+  batchIndex: z.number().int().positive().optional(),
+  limit: z.number().int().min(1).max(50).default(10),
+  offset: z.number().int().min(0).default(0),
+})
+
+export const generatorSinglePassStatusSchema = z.object({
+  mode: z.enum(GENERATOR_MODES),
+  single_pass_generator_gate: z.boolean(),
+  blockers: z.array(z.string()),
+  // Online validators whose scorer has the oracle Platform counts.
+  frontier_oracle: z.enum(['off', 'builtin']).default('off'),
+  oracle_validators: z.number().int().default(0),
+  cases_per_generator: z.number().int(),
+  panel_size: z.number().int(),
+  generators_per_batch: z.number().int(),
+  waiting: z.array(z.object({
+    submission_id: uuid,
+    miner_hotkey: z.string(),
+    owner_key: z.string(),
+    paid: z.boolean(),
+    submitted_at: z.string(),
+    attempts: z.number().int(),
+    retry_at: z.string().nullable(),
+    exhausted: z.boolean(),
+    second_pass: z.boolean().default(false),
+    panel_owner: z.boolean().default(false),
+  })),
+  floor: z.number().nullable().default(null),
+  checks: z.array(z.object({
+    submission_id: uuid,
+    miner_hotkey: z.string(),
+    step: z.enum(['rerun', 'oracle', 'second_pass', 'final']),
+    score: z.number(),
+    ceiling: z.number(),
+    passes: z.array(z.object({
+      batch_index: z.number().int(),
+      column_id: z.string(),
+      independent_agents: z.number().int(),
+      panel_score: z.number(),
+      score: z.number(),
+      ceiling: z.number(),
+      unsolved: z.number().int(),
+      attested: z.number().int(),
+      unanswered: z.number().int(),
+      // Which oracle answered (builtin-v<n>), and the ones whose stored
+      // answers no longer count.
+      oracle: z.string().nullable().default(null),
+      failed: z.number().int().default(0),
+      oracle_unbelieved: z.boolean().default(false),
+      retired_oracles: z.array(z.string()).default([]),
+      oracle_runs: z.number().int(),
+      oracle_running: z.boolean(),
+      oracle_retry_at: z.string().nullable(),
+      oracle_held: z.string().nullable(),
+    })),
+  })).default([]),
+  recorded: z.number().int(),
+  unapplied: z.number().int(),
+  failed_in_shadow: z.array(uuid).default([]),
+  batches: z.array(prescreenBatchSchema),
+})
+
+export const generatorSinglePassDetailSchema = z.object({
+  batch: prescreenBatchSchema,
+  seed: z.string().nullable(),
+  score_params: z.record(z.string(), z.number()),
+  columns: z.array(z.object({
+    column_id: z.string(),
+    submission_id: uuid,
+    miner_hotkey: z.string(),
+    source_sha256: z.string(),
+    generated: z.boolean().nullable(),
+    generation_error: z.string().nullable(),
+    status: z.string().nullable(),
+    independent_agents: z.number().int().nullable().default(null),
+    score: z.number().nullable(),
+    frontier_ceiling: z.number().nullable(),
+    round_score: z.number().nullable(),
+    families: z.array(z.object({
+      family: z.string(),
+      cases: z.number().int(),
+      credit: z.number(),
+      discriminating: z.number().int(),
+      trivial: z.number().int(),
+      unsolved: z.number().int(),
+      duplicate: z.number().int(),
+      insufficient_panel: z.number().int(),
+    })),
+  })),
+  attempts: z.array(z.object({
+    agent_id: uuid,
+    validator_hotkey: z.string(),
+    ticket_deadline: z.string(),
+    slot_id: z.string(),
+    status: z.enum(['leased', 'completed', 'failed']),
+    detail: z.string().nullable(),
+    issued_at: z.string(),
+    finished_at: z.string().nullable(),
+    column_id: z.string().nullable().default(null),
+  })),
+  results: z.array(z.object({
+    agent_id: uuid,
+    validator_hotkey: z.string(),
+    run_id: z.string(),
+    answered: z.number().int(),
+    faulted: z.number().int(),
+    mean_score: z.number().nullable(),
+    recorded_at: z.string(),
+    excluded_reason: z.string().nullable().optional().default(null),
+  })),
+  panel_cost_usd: z.number(),
+  oracle_cost_usd: z.number().default(0),
 })
 
 export const generatorRoundIndexInputSchema = z.object({
@@ -1084,8 +1257,10 @@ export const generatorFrontierSchema = z.object({
   round_index: z.number().int(),
   state: frontierState,
   oracle_agent_id: uuid,
-  // The model the oracle and escalation runs answer on (SN-496); null is the
-  // bench contract's harness model, as is a Platform that predates the field.
+  // builtin-v<n>, or the uploaded agent an older lane had. A lane whose oracle
+  // is not current is held; re-run it.
+  oracle_name: z.string().nullable().default(null),
+  oracle_current: z.boolean().default(true),
   oracle_model: z.string().nullable().default(null),
   frontier_weight: z.number(),
   audit_cases: z.number().int(),
@@ -1105,29 +1280,6 @@ export const generatorFrontierSchema = z.object({
       ),
     })
     .nullable(),
-  // The escalation tier's re-check of oracle-failed cases; null with
-  // escalation off (and from a Platform that predates it).
-  escalation: z
-    .object({
-      agent_id: uuid,
-      solve_threshold: z.number(),
-      oracle_failed: z.number().int(),
-      selected: z.array(z.string()),
-      skipped_columns: z.record(z.string(), z.string()).default({}),
-      attempts: z.number().int(),
-      deadline: z.string().nullable().optional().default(null),
-      outcome: z.string(),
-      validator_hotkey: z.string().nullable().optional().default(null),
-      run_id: z.string().nullable().optional().default(null),
-      recorded_at: z.string().nullable().optional().default(null),
-      passed: z.array(z.string()).default([]),
-      results: z
-        .array(z.object({ case_id: z.string(), score: z.number(), fault: z.boolean() }))
-        .default([]),
-    })
-    .nullable()
-    .optional()
-    .default(null),
   attested: z.record(z.string(), z.array(z.string())),
   audits: z.array(generatorFrontierAuditSchema),
   applied: z.record(z.string(), z.array(z.string())).nullable().optional(),
@@ -1269,6 +1421,7 @@ export const rerunGeneratorFrontierInputSchema = z
 const frontierAffectedReasonSchema = z.enum([
   'frontier_held',
   'zero_credit_settled',
+  'retired_oracle',
   'no_frontier_lane',
 ])
 
