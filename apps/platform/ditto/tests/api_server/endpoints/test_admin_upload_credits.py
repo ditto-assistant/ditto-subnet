@@ -8,7 +8,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from sqlalchemy import func, select, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_server.popi_economics import _load_fee_counts_and_rao
@@ -19,6 +19,7 @@ from ditto.db.models import (
     EvaluationPayment,
     UploadCreditGrant,
 )
+from ditto.db.queries.upload_credit_grants import grant_upload_credit
 from ditto.tests.api_server.endpoints.test_admin_upload_payments import (
     _COLDKEY,
     _HEADERS,
@@ -28,6 +29,7 @@ from ditto.tests.api_server.endpoints.test_admin_upload_payments import (
     _seed_agent,
     _seed_payment,
 )
+from ditto.tests.api_server.endpoints.test_bounty_migrations import alembic
 
 _REASON = "The upload never reached a validator."
 
@@ -243,3 +245,70 @@ async def test_the_database_guards_the_record_and_the_amount(
                 await session.execute(text(statement))
     async with session_maker() as session:
         assert await session.get(Agent, agent_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_downgrade_with_a_grant_changes_nothing(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    _install(app, session_maker)
+    checks = text(
+        "SELECT conname, convalidated, pg_get_constraintdef(oid) FROM pg_constraint "
+        "WHERE conrelid = 'evaluation_payments'::regclass ORDER BY conname"
+    )
+
+    async def state() -> list:
+        async with session_maker() as session:
+            return [tuple(row) for row in await session.execute(checks)]
+
+    before = await state()
+    try:
+        # Without a grant it runs both ways and restores the same checks.
+        down = alembic("downgrade", "b27e5d90f1c4")
+        assert down.returncode == 0, down.stderr
+        assert await state() != before
+        assert alembic("upgrade", "7c94e1b6d2a8").returncode == 0
+        assert await state() == before
+
+        agent_id = await _upload(session_maker)
+        assert (await _grant(client, agent_id)).status_code == 200
+        refused = alembic("downgrade", "b27e5d90f1c4")
+        assert refused.returncode != 0
+        assert "nothing was changed" in refused.stderr, refused.stderr
+        assert await state() == before
+        assert await _grant_count(session_maker) == 1
+    finally:
+        restored = alembic("upgrade", "head")
+        assert restored.returncode == 0, restored.stderr
+
+
+@pytest.mark.asyncio
+async def test_another_rows_conflict_is_not_reported_as_a_second_grant(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    agent_id = await _upload(session_maker)
+    async with session_maker() as session:
+        payment = await session.get(EvaluationPayment, (_proof(str(agent_id)), 12))
+        assert payment is not None
+        other = EvaluationPayment(
+            block_hash=_proof("other"),
+            extrinsic_index=12,
+            agent_id=agent_id,  # already paid for by the first payment
+            miner_hotkey=_HOTKEY,
+            miner_coldkey=_COLDKEY,
+            amount_rao=1,
+            dest_address="5Dest",
+            timestamp=datetime.now(UTC),
+        )
+        with session.no_autoflush, pytest.raises(IntegrityError):
+            session.add(other)
+            await grant_upload_credit(
+                session,
+                agent_id=agent_id,
+                reason=_REASON,
+                granted_by="operator",
+                operator_proof="missing",
+                now=datetime.now(UTC),
+            )

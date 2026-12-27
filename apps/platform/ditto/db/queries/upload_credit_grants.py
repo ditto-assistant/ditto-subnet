@@ -25,6 +25,10 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 GRANT_EXTRINSIC_INDEX = 0
+_ONE_GRANT_CONSTRAINTS = frozenset(
+    {"upload_credit_grants_pkey", "upload_credit_grants_proof_key"}
+)
+"""Both keys come from the original upload, so either one means a second grant."""
 GRANT_DEST_ADDRESS = "operator-credit"
 """Stored where a payment has its receiving address. No TAO went anywhere."""
 
@@ -137,7 +141,12 @@ async def grant_upload_credit(
         await session.flush()
     except SAIntegrityError as error:
         cause = error.orig.__cause__ if error.orig is not None else None
-        if isinstance(cause, UniqueViolationError):
+        # The flush can also write other pending rows; only these keys
+        # mean a second grant.
+        if (
+            isinstance(cause, UniqueViolationError)
+            and getattr(cause, "constraint_name", None) in _ONE_GRANT_CONSTRAINTS
+        ):
             raise UploadCreditRefusedError("already_granted") from error
         raise
     session.add(

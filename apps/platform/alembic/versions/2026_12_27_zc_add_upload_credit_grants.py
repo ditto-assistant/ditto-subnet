@@ -114,8 +114,19 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # Fails while a granted credit exists: dropping its record would lose who
-    # granted it and why.
+    # Refuse before any change while a granted credit exists: dropping its record
+    # would lose who granted it and why. The validation below runs in its own
+    # transaction, so failing there would leave the old checks half restored.
+    op.execute(
+        """DO $$
+        BEGIN
+          LOCK TABLE upload_credit_grants, evaluation_payments
+            IN SHARE ROW EXCLUSIVE MODE;
+          IF EXISTS (SELECT 1 FROM upload_credit_grants) THEN
+            RAISE EXCEPTION 'upload credits were granted; nothing was changed';
+          END IF;
+        END $$"""
+    )
     _replace_checks(
         origin="credit_origin IS NULL OR credit_origin = 'readmission'",
         amount="amount_rao > 0",
