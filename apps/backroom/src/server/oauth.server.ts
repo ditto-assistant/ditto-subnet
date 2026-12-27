@@ -113,6 +113,10 @@ async function exchangeGoogleCode(code: string, attempt: OAuthAttempt) {
   return payload.id_token
 }
 
+function stringClaim(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
 async function verifyGoogleIdentity(idToken: string, attempt: OAuthAttempt) {
   let payload
   try {
@@ -129,7 +133,8 @@ async function verifyGoogleIdentity(idToken: string, attempt: OAuthAttempt) {
   if (payload.nonce !== attempt.nonce || !payload.sub || !payload.iat) {
     throw new Error('Google identity verification failed')
   }
-  const email = payload.email?.trim().toLowerCase() ?? ''
+  // Profile claims are unvalidated JSON: anything but a string counts as absent.
+  const email = stringClaim(payload.email).trim().toLowerCase()
   if (
     payload.hd !== 'omniaura.ai' ||
     !isVerifiedOmniauraEmail(email, payload.email_verified === true)
@@ -139,8 +144,8 @@ async function verifyGoogleIdentity(idToken: string, attempt: OAuthAttempt) {
   return {
     uid: payload.sub,
     email,
-    name: payload.name?.trim() ?? '',
-    picture: payload.picture ?? '',
+    name: stringClaim(payload.name).trim(),
+    picture: stringClaim(payload.picture),
   }
 }
 
