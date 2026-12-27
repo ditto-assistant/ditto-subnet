@@ -2,6 +2,34 @@
 
 <!-- version list -->
 
+## v0.581.4 (2026-12-27)
+
+### Bug Fixes
+
+- **platform**: Make the anti-copy fingerprint backfill fast, ordered and stoppable
+  ([#4015](https://github.com/ditto-assistant/ditto-subnet/pull/4015),
+  [`7ac570a`](https://github.com/ditto-assistant/ditto-subnet/commit/7ac570a16a3a51a23a65074431c944b146df7418))
+
+### Chores
+
+- Refresh starter-kit anti-copy reference
+  ([#3630](https://github.com/ditto-assistant/ditto-subnet/pull/3630),
+  [`c99e439`](https://github.com/ditto-assistant/ditto-subnet/commit/c99e43900423e481820ae909a2ddaeec8a31535a))
+
+- **deps**: Bump Backroom build tooling
+  ([#3997](https://github.com/ditto-assistant/ditto-subnet/pull/3997),
+  [`ec6c140`](https://github.com/ditto-assistant/ditto-subnet/commit/ec6c1403ffcd8801aed8d420eed01b1ce339083d))
+
+- **deps**: Bump Backroom runtime packages
+  ([#4007](https://github.com/ditto-assistant/ditto-subnet/pull/4007),
+  [`7e6212e`](https://github.com/ditto-assistant/ditto-subnet/commit/7e6212eded0fba6ba5a549ee400ee2c00e7c7b80))
+
+### Continuous Integration
+
+- Build with Go 1.27.5 ([#4006](https://github.com/ditto-assistant/ditto-subnet/pull/4006),
+  [`5b3b203`](https://github.com/ditto-assistant/ditto-subnet/commit/5b3b203d06432e3f1434eb2cdf2c3cfeffa3ef42))
+
+
 ## v0.581.3 (2026-12-27)
 
 ### Bug Fixes
