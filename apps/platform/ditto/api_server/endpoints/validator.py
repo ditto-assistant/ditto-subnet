@@ -9030,8 +9030,12 @@ async def submit_score(
                 )
                 # Historical backfill finalizes against its own frozen era.
                 # Never compare a v6 artifact to the active v7 anti-copy pool.
+                # Every season of that era, though: the ranking window drops an
+                # agent's scores within hours, and its source does not expire.
                 eligible = await list_eligible_ledger(
-                    session, bench_version=ticket.bench_version
+                    session,
+                    bench_version=ticket.bench_version,
+                    include_expired_seasons=True,
                 )
                 miner_coldkey = await get_miner_coldkey_for_agent(
                     session, agent_id=agent_id
