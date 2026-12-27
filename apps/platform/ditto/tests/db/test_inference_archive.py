@@ -2,26 +2,51 @@
 
 from __future__ import annotations
 
+import importlib.util
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import func, select, update
 
+from ditto.api_models.agent_status import AgentStatus
+from ditto.api_models.ticket_status import TicketStatus
 from ditto.db.inference_archive import (
     ARCHIVE_COLUMNS,
     ArchiveCursor,
     ArchiveError,
     ArchivePolicy,
+    ArchiveState,
+    fetch_verified_batch,
+    prune_verified_keys,
     run_archive,
+    run_prune,
     serialize_batch_rows,
     verify_gzip_archive,
-    verify_remote_manifest,
+)
+from ditto.db.models import (
+    Agent,
+    BenchmarkRollout,
+    InferenceGrant,
+    InferenceRequest,
+    ValidatorTicket,
 )
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from types import ModuleType
+
+    from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+
+def _cli() -> ModuleType:
+    path = Path(__file__).parents[3] / "scripts" / "archive_inference_requests.py"
+    spec = importlib.util.spec_from_file_location("archive_cli", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class _MemoryStorage:
@@ -42,6 +67,7 @@ def _make_row(*, started_at: datetime, status: str = "completed") -> dict[str, A
     return {
         "grant_id": uuid4(),
         "nonce": uuid4(),
+        "bench_version": 19,
         "generation": 1,
         "status": status,
         "request_kind": "chat",
@@ -69,6 +95,8 @@ def test_policy_rejects_short_retention_and_bad_prefix() -> None:
         ArchivePolicy(retention_days=6)
     with pytest.raises(ValueError, match="batch_size"):
         ArchivePolicy(batch_size=0)
+    with pytest.raises(ValueError, match="prune_lag_hours"):
+        ArchivePolicy(prune_lag_hours=23)
     with pytest.raises(ValueError, match="prefix"):
         ArchivePolicy(prefix="a/../b")
 
@@ -93,125 +121,304 @@ def test_cursor_round_trip(tmp_path: Path) -> None:
     assert loaded == cursor
 
 
-@pytest.mark.asyncio
-async def test_dry_run_scans_without_uploading_or_deleting(
-    tmp_path: Path,
-) -> None:
-    now = datetime(2026, 12, 5, tzinfo=UTC)
-    old = now - timedelta(days=45)
-    rows = [_make_row(started_at=old + timedelta(seconds=i)) for i in range(3)]
-    cursor_file = tmp_path / "cursor.json"
+_NOW = datetime(2026, 12, 26, tzinfo=UTC)
+_ACTIVE = 20
+_POLICY = ArchivePolicy(batch_size=2, sleep_ms=0)
 
-    with (
-        patch(
-            "ditto.db.inference_archive.fetch_archivable_batch",
-            new=AsyncMock(side_effect=[rows]),
-        ),
-        patch(
-            "ditto.db.inference_archive.prune_verified_keys",
-            new=AsyncMock(),
-        ) as mock_prune,
-    ):
-        report = await run_archive(
-            AsyncMock(),
-            storage=None,
-            policy=ArchivePolicy(batch_size=10, sleep_ms=0),
-            now=now,
-            cursor_file=cursor_file,
-            apply=False,
-            prune=False,
+
+@pytest.fixture
+async def _active_bench(session: AsyncSession) -> None:
+    async with session.begin():
+        session.add(
+            BenchmarkRollout(
+                rollout_id=uuid4(),
+                from_version=_ACTIVE - 1,
+                desired_version=_ACTIVE,
+                status="activated",
+                cohort_size=5,
+                created_at=_NOW - timedelta(days=20),
+                activated_at=_NOW - timedelta(days=19),
+            )
         )
 
-    assert report.dry_run is True
-    assert report.rows_scanned == 3
-    assert report.rows_archived == 0
-    assert report.rows_pruned == 0
-    assert mock_prune.await_count == 0
-    assert not cursor_file.exists()
 
-
-@pytest.mark.asyncio
-async def test_apply_and_prune_verifies_roundtrip_and_resumes_cursor(
-    tmp_path: Path,
-) -> None:
-    now = datetime(2026, 12, 5, tzinfo=UTC)
-    old = now - timedelta(days=40)
-    batch1 = [_make_row(started_at=old + timedelta(seconds=i)) for i in range(2)]
-    batch2 = [_make_row(started_at=old + timedelta(seconds=10))]
-    storage = _MemoryStorage()
-    cursor_file = tmp_path / "cursor.json"
-
-    with (
-        patch(
-            "ditto.db.inference_archive.fetch_archivable_batch",
-            new=AsyncMock(side_effect=[batch1, batch2]),
-        ),
-        patch(
-            "ditto.db.inference_archive.prune_verified_keys",
-            new=AsyncMock(side_effect=[2, 1]),
-        ) as mock_prune,
-    ):
-        report = await run_archive(
-            AsyncMock(),
-            storage=storage,
-            policy=ArchivePolicy(batch_size=2, max_batches=5, sleep_ms=0),
-            now=now,
-            cursor_file=cursor_file,
-            apply=True,
-            prune=True,
+async def _seed_grant(
+    session: AsyncSession,
+    *,
+    started_at: datetime,
+    rows: int = 1,
+    status: str = "completed",
+    bench_version: int = _ACTIVE - 1,
+    expires_at: datetime | None = None,
+) -> UUID:
+    agent_id, grant_id = uuid4(), uuid4()
+    async with session.begin():
+        session.add(
+            Agent(
+                agent_id=agent_id,
+                miner_hotkey=f"miner-{agent_id}",
+                name="miner",
+                sha256=uuid4().hex * 2,
+                status=AgentStatus.SCORED,
+            )
         )
+        await session.flush()
+        session.add(
+            ValidatorTicket(
+                agent_id=agent_id,
+                bench_version=bench_version,
+                validator_hotkey="validator",
+                slot_id="slot-0",
+                status=TicketStatus.SCORED,
+                issued_at=started_at,
+                deadline=started_at + timedelta(hours=3),
+            )
+        )
+        await session.flush()
+        session.add(
+            InferenceGrant(
+                grant_id=grant_id,
+                agent_id=agent_id,
+                bench_version=bench_version,
+                validator_hotkey="validator",
+                slot_id="slot-0",
+                ticket_deadline=started_at + timedelta(hours=3),
+                status="revoked",
+                generation=1,
+                allowed_models=["m"],
+                request_budget=10,
+                token_budget=1000,
+                embedding_model="e",
+                embedding_profile="p",
+                embedding_provider="p",
+                embedding_dimensions=768,
+                embedding_request_budget=10,
+                embedding_token_budget=1000,
+                request_count=0,
+                prompt_tokens=0,
+                completion_tokens=0,
+                cost_microusd=0,
+                active_requests=0,
+                expires_at=expires_at or started_at + timedelta(hours=3),
+                created_at=started_at,
+                updated_at=started_at,
+            )
+        )
+        await session.flush()
+        session.add_all(
+            InferenceRequest(
+                grant_id=grant_id,
+                nonce=uuid4(),
+                generation=1,
+                status=status,
+                request_kind="chat",
+                model="m",
+                reserved_tokens=16,
+                # Equal timestamps make the cursor's tie-break matter.
+                started_at=started_at,
+                completed_at=None if status == "started" else started_at,
+            )
+            for _ in range(rows)
+        )
+    return grant_id
 
-    assert report.dry_run is False
-    assert report.batches_processed == 2
-    assert report.rows_archived == 3
-    assert report.rows_verified == 3
-    assert report.rows_pruned == 3
-    assert len(report.manifest_keys) == 2
-    assert mock_prune.await_count == 2
-    assert ArchiveCursor.load(cursor_file) == report.last_cursor
 
-    for key in report.manifest_keys:
-        verified = await verify_remote_manifest(storage, manifest_key=key)
-        assert verified.row_count in (1, 2)
+async def _grants_left(session: AsyncSession) -> dict[UUID, int]:
+    async with session.begin():
+        rows = await session.execute(
+            select(InferenceRequest.grant_id, func.count()).group_by(
+                InferenceRequest.grant_id
+            )
+        )
+        return dict(rows.tuples().all())
 
 
-@pytest.mark.asyncio
-async def test_corrupted_remote_archive_blocks_prune_and_cursor_advance(
-    tmp_path: Path,
+async def test_archive_takes_only_settled_rows_of_expired_grants(
+    engine: AsyncEngine, session: AsyncSession, tmp_path: Path, _active_bench: None
 ) -> None:
-    now = datetime(2026, 12, 5, tzinfo=UTC)
-    old = now - timedelta(days=40)
-    batch = [_make_row(started_at=old)]
-    cursor_file = tmp_path / "cursor.json"
+    old = _NOW - timedelta(days=45)
+    done = await _seed_grant(session, started_at=old, rows=5)
+    await _seed_grant(session, started_at=old, status="started")
+    await _seed_grant(session, started_at=_NOW - timedelta(days=5))
+    # An old row on a grant that is still usable: its nonce must stay on record.
+    await _seed_grant(session, started_at=old, expires_at=_NOW + timedelta(hours=1))
+    before = await _grants_left(session)
+    storage, state = _MemoryStorage(), ArchiveState(tmp_path / "state")
+
+    dry = await run_archive(engine, storage=None, policy=_POLICY, state=state, now=_NOW)
+    assert (dry.dry_run, dry.rows_scanned, dry.rows_archived) == (True, 5, 0)
+    assert not storage.objects and not (tmp_path / "state").exists()
+
+    report = await run_archive(
+        engine, storage=storage, policy=_POLICY, state=state, now=_NOW, apply=True
+    )
+    assert (report.batches_processed, report.rows_archived) == (3, 5)
+    keys: set[tuple[str, str]] = set()
+    for manifest_key in report.manifest_keys:
+        manifest, batch = await fetch_verified_batch(storage, manifest_key=manifest_key)
+        assert manifest.max_bench_version == _ACTIVE - 1
+        keys |= batch
+    assert len(keys) == 5 and {grant for grant, _ in keys} == {str(done)}
+    # Archiving never deletes, and a second run resumes after the last row.
+    assert await _grants_left(session) == before
+    again = await run_archive(
+        engine, storage=storage, policy=_POLICY, state=state, now=_NOW, apply=True
+    )
+    assert again.rows_scanned == 0
+
+
+async def test_prune_waits_for_the_lag_then_deletes_archived_rows(
+    engine: AsyncEngine, session: AsyncSession, tmp_path: Path, _active_bench: None
+) -> None:
+    old = _NOW - timedelta(days=45)
+    done = await _seed_grant(session, started_at=old, rows=3)
+    storage, state = _MemoryStorage(), ArchiveState(tmp_path)
+    await run_archive(
+        engine, storage=storage, policy=_POLICY, state=state, now=_NOW, apply=True
+    )
+    # Same age and just as deletable, but nobody archived it.
+    unarchived = await _seed_grant(session, started_at=old)
+
+    early = await run_prune(
+        engine,
+        storage=storage,
+        policy=_POLICY,
+        state=state,
+        now=_NOW + timedelta(hours=47),
+        apply=True,
+    )
+    assert (early.batches_too_recent, early.rows_pruned) == (2, 0)
+
+    later = _NOW + timedelta(hours=49)
+    dry = await run_prune(
+        engine, storage=storage, policy=_POLICY, state=state, now=later
+    )
+    assert (dry.rows_verified, dry.rows_pruned) == (3, 0)
+    assert await _grants_left(session) == {done: 3, unarchived: 1}
+
+    report = await run_prune(
+        engine, storage=storage, policy=_POLICY, state=state, now=later, apply=True
+    )
+    assert (report.batches_pruned, report.rows_pruned) == (2, 3)
+    assert await _grants_left(session) == {unarchived: 1}
+    assert state.pending() == []
+
+
+async def test_prune_keeps_active_bench_rows_for_outage_voids(
+    engine: AsyncEngine, session: AsyncSession, tmp_path: Path, _active_bench: None
+) -> None:
+    active = await _seed_grant(
+        session, started_at=_NOW - timedelta(days=45), rows=2, bench_version=_ACTIVE
+    )
+    storage, state = _MemoryStorage(), ArchiveState(tmp_path)
+    await run_archive(
+        engine, storage=storage, policy=_POLICY, state=state, now=_NOW, apply=True
+    )
+    report = await run_prune(
+        engine,
+        storage=storage,
+        policy=_POLICY,
+        state=state,
+        now=_NOW + timedelta(days=3),
+        apply=True,
+    )
+    assert (report.batches_held_for_active_bench, report.rows_pruned) == (1, 0)
+    assert await _grants_left(session) == {active: 2}
+    assert len(state.pending()) == 1
+
+    # The delete itself refuses too, whatever the batch log says.
+    (batch,) = state.pending()
+    _, keys = await fetch_verified_batch(storage, manifest_key=batch.manifest_key)
+    assert await prune_verified_keys(
+        engine,
+        cutoff=_NOW,
+        active_bench_version=_ACTIVE,
+        keys=sorted(keys),
+        policy=_POLICY,
+    ) == (0, 2)
+
+
+async def test_a_grant_renewed_after_archiving_keeps_its_rows(
+    engine: AsyncEngine, session: AsyncSession, tmp_path: Path, _active_bench: None
+) -> None:
+    old = _NOW - timedelta(days=45)
+    renewed = await _seed_grant(session, started_at=old)
+    expired = await _seed_grant(session, started_at=old)
+    storage, state = _MemoryStorage(), ArchiveState(tmp_path)
+    await run_archive(
+        engine, storage=storage, policy=_POLICY, state=state, now=_NOW, apply=True
+    )
+    later = _NOW + timedelta(days=3)
+    async with session.begin():
+        await session.execute(
+            update(InferenceGrant)
+            .where(InferenceGrant.grant_id == renewed)
+            .values(expires_at=later + timedelta(hours=1))
+        )
+    report = await run_prune(
+        engine, storage=storage, policy=_POLICY, state=state, now=later, apply=True
+    )
+    assert (report.batches_partly_held, report.batches_pruned) == (1, 0)
+    assert await _grants_left(session) == {renewed: 1}
+    assert expired not in await _grants_left(session)
+    assert len(state.pending()) == 1
+
+
+async def test_a_damaged_archive_blocks_the_cursor_and_the_prune(
+    engine: AsyncEngine, session: AsyncSession, tmp_path: Path, _active_bench: None
+) -> None:
+    grant = await _seed_grant(session, started_at=_NOW - timedelta(days=45))
 
     class _CorruptingStorage(_MemoryStorage):
         async def get_object(self, *, key: str) -> bytes:
             data = self.objects[key]
+            if key.endswith(".json"):
+                return data
             return data[:-1] + bytes([data[-1] ^ 0xFF])
 
-    with (
-        patch(
-            "ditto.db.inference_archive.fetch_archivable_batch",
-            new=AsyncMock(return_value=batch),
-        ),
-        patch(
-            "ditto.db.inference_archive.prune_verified_keys",
-            new=AsyncMock(),
-        ) as mock_prune,
-        pytest.raises(ArchiveError, match="SHA-256 mismatch"),
-    ):
+    broken, state = _CorruptingStorage(), ArchiveState(tmp_path)
+    with pytest.raises(ArchiveError, match="SHA-256 mismatch"):
         await run_archive(
-            AsyncMock(),
-            storage=_CorruptingStorage(),
-            policy=ArchivePolicy(batch_size=10, sleep_ms=0),
-            now=now,
-            cursor_file=cursor_file,
-            apply=True,
-            prune=True,
+            engine, storage=broken, policy=_POLICY, state=state, now=_NOW, apply=True
         )
+    assert state.load_cursor() is None and state.pending() == []
 
-    assert mock_prune.await_count == 0
-    assert not cursor_file.exists()
+    good = _MemoryStorage()
+    await run_archive(
+        engine, storage=good, policy=_POLICY, state=state, now=_NOW, apply=True
+    )
+    broken.objects = good.objects
+    with pytest.raises(ArchiveError, match="SHA-256 mismatch"):
+        await run_prune(
+            engine,
+            storage=broken,
+            policy=_POLICY,
+            state=state,
+            now=_NOW + timedelta(days=3),
+            apply=True,
+        )
+    assert await _grants_left(session) == {grant: 1}
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--verify-manifest", "k", "--prune"],
+        ["--verify-manifest", "k", "--apply"],
+        ["--verify-manifest", "", "--prune", "--state-dir", "s"],
+        ["--apply"],
+        ["--prune"],
+    ],
+)
+def test_cli_rejects_unsafe_flag_combinations(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as error:
+        _cli()._parse_args(argv)
+    assert error.value.code == 2
+
+
+def test_cli_defaults_to_a_dry_run() -> None:
+    args = _cli()._parse_args([])
+    assert not args.apply and not args.prune
 
 
 def test_verify_gzip_rejects_mismatched_key_set() -> None:
@@ -223,6 +430,8 @@ def test_verify_gzip_rejects_mismatched_key_set() -> None:
     manifest = ArchiveBatchManifest(
         format_version=1,
         batch_id="test",
+        archived_at=now.isoformat(),
+        max_bench_version=19,
         cutoff=now.isoformat(),
         min_started_at=now.isoformat(),
         max_started_at=now.isoformat(),
@@ -248,6 +457,8 @@ def test_verify_gzip_rejects_mismatched_key_set() -> None:
     bad_manifest = ArchiveBatchManifest(
         format_version=1,
         batch_id="truncated",
+        archived_at=now.isoformat(),
+        max_bench_version=19,
         cutoff=now.isoformat(),
         min_started_at=now.isoformat(),
         max_started_at=now.isoformat(),

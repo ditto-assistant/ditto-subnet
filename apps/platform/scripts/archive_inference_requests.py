@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
-"""Operator CLI for resumable S3 archival and bounded pruning of inference_requests.
+"""Operator CLI for resumable S3 archival and pruning of inference_requests.
 
-Defaults to ``--dry-run``. Pass ``--apply`` to upload and read-back verify
-gzipped JSONL batches to S3/Hippius, and add ``--prune`` to delete verified
-settled rows in bounded batches. Use ``--verify-manifest <key>`` to rehearse
-integrity verification against an archived batch without touching Postgres.
+Every mode is a dry run until ``--apply`` is given.
+
+- default: archive settled rows of expired grants (never deletes);
+- ``--prune``: delete batches an earlier run archived, once they are at least
+  ``--prune-lag-hours`` old, after downloading and verifying them again;
+- ``--verify-manifest <key>``: check one archived batch, without Postgres.
+
+Runbook: ``docs/inference-request-archive.md``.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import os
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from ditto.api_server.hippius import (
     DEFAULT_ENDPOINT,
@@ -25,8 +32,10 @@ from ditto.api_server.hippius import (
 from ditto.db.factory import create_db_engine
 from ditto.db.inference_archive import (
     ArchivePolicy,
+    ArchiveState,
     HippiusArchiveStorage,
     run_archive,
+    run_prune,
     verify_remote_manifest,
 )
 
@@ -57,38 +66,53 @@ def _archive_storage_config() -> HippiusConfig:
     )
 
 
-def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--retention-days", type=int, default=30)
-    parser.add_argument("--batch-size", type=int, default=5_000)
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    defaults = ArchivePolicy()
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--retention-days", type=int, default=defaults.retention_days)
+    parser.add_argument("--batch-size", type=int, default=defaults.batch_size)
     parser.add_argument("--max-batches", type=int, default=20)
-    parser.add_argument("--sleep-ms", type=int, default=100)
-    parser.add_argument("--prefix", default="inference-requests-archive")
-    parser.add_argument("--cursor-file", type=Path, default=None)
+    parser.add_argument("--sleep-ms", type=int, default=defaults.sleep_ms)
+    parser.add_argument("--prune-lag-hours", type=int, default=defaults.prune_lag_hours)
+    parser.add_argument("--prefix", default=defaults.prefix)
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=None,
+        help="Directory for the cursor and batch log. Keep it between runs.",
+    )
     parser.add_argument(
         "--apply",
         action="store_true",
-        help="Upload and verify batches in S3 (default is dry-run).",
+        help="Upload (or, with --prune, delete). The default is a dry run.",
     )
     parser.add_argument(
         "--prune",
         action="store_true",
-        help="Delete verified archived rows from Postgres (requires --apply).",
+        help="Prune batches archived by an earlier run instead of archiving.",
     )
     parser.add_argument(
         "--verify-manifest",
         default=None,
         help="Verify one archived manifest key in S3 without querying Postgres.",
     )
-    args = parser.parse_args()
-    if args.prune and not args.apply:
-        parser.error("--prune requires --apply")
+    args = parser.parse_args(argv)
+    if args.verify_manifest is not None and (args.apply or args.prune):
+        parser.error("--verify-manifest cannot be combined with --apply or --prune")
+    if (args.apply or args.prune) and args.state_dir is None:
+        parser.error("--apply and --prune require --state-dir")
     return args
+
+
+def _jsonable(value: Any) -> Any:
+    return value.isoformat() if isinstance(value, datetime) else str(value)
 
 
 async def _main() -> None:
     args = _parse_args()
-    if args.verify_manifest:
+    if args.verify_manifest is not None:
         async with HippiusClient(_archive_storage_config()) as client:
             manifest = await verify_remote_manifest(
                 HippiusArchiveStorage(client), manifest_key=args.verify_manifest
@@ -111,52 +135,30 @@ async def _main() -> None:
         retention_days=args.retention_days,
         batch_size=args.batch_size,
         max_batches=args.max_batches,
+        prune_lag_hours=args.prune_lag_hours,
         sleep_ms=args.sleep_ms,
         prefix=args.prefix,
     )
+    state = ArchiveState(args.state_dir) if args.state_dir is not None else None
     engine = create_db_engine()
     try:
-        if args.apply:
+        report: Any
+        if args.prune or args.apply:
+            assert state is not None
             async with HippiusClient(_archive_storage_config()) as client:
-                report = await run_archive(
+                run = run_prune if args.prune else run_archive
+                report = await run(
                     engine,
                     storage=HippiusArchiveStorage(client),
                     policy=policy,
-                    cursor_file=args.cursor_file,
-                    apply=True,
-                    prune=args.prune,
+                    state=state,
+                    apply=args.apply,
                 )
         else:
-            report = await run_archive(
-                engine,
-                storage=None,
-                policy=policy,
-                cursor_file=args.cursor_file,
-                apply=False,
-                prune=args.prune,
-            )
+            report = await run_archive(engine, storage=None, policy=policy, state=state)
     finally:
         await engine.dispose()
-
-    print(
-        json.dumps(
-            {
-                "cutoff": report.cutoff.isoformat(),
-                "dry_run": report.dry_run,
-                "prune": report.prune,
-                "batches_processed": report.batches_processed,
-                "rows_scanned": report.rows_scanned,
-                "rows_archived": report.rows_archived,
-                "rows_verified": report.rows_verified,
-                "rows_pruned": report.rows_pruned,
-                "last_cursor": (
-                    report.last_cursor.to_dict() if report.last_cursor else None
-                ),
-                "manifest_keys": list(report.manifest_keys),
-            },
-            sort_keys=True,
-        )
-    )
+    print(json.dumps(dataclasses.asdict(report), default=_jsonable, sort_keys=True))
 
 
 if __name__ == "__main__":
