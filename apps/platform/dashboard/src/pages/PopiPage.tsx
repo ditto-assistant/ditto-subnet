@@ -324,8 +324,10 @@ export function PopiPage(): JSX.Element {
     return list.reduce((acc, r) => acc + r.current_effective_credit, 0);
   };
 
+  // Reading data() after a failed request throws, so check the error first.
+  const catalog = () => (capabilities.error() ? undefined : capabilities.data());
   const filteredCapabilities = createMemo(() => {
-    const items = capabilities.error() ? [] : (capabilities.data()?.items ?? []);
+    const items = catalog()?.items ?? [];
     const q = capQuery().trim().toLowerCase();
     const track = capTrack();
     return items.filter((item) => {
@@ -1003,10 +1005,10 @@ export function PopiPage(): JSX.Element {
             </button>
           </div>
         </div>
-        <Show when={(capabilities.data()?.count ?? 0) > (capabilities.data()?.items.length ?? 0)}>
+        <Show when={(catalog()?.count ?? 0) > (catalog()?.items.length ?? 0)}>
           <p class="popi-note" role="status">
-            Showing {capabilities.data()?.items.length} of {capabilities.data()?.count} entries. The
-            API returns the rest with <code>offset</code>.
+            Showing {catalog()?.items.length} of {catalog()?.count} entries. The API returns the
+            rest with <code>offset</code>.
           </p>
         </Show>
         <Show when={capabilities.error()}>
