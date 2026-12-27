@@ -432,6 +432,15 @@ export const recordPopiImpactInputSchema = z
     path: ['interval_low'],
   })
 
+/** Backroom hashes this into the merge proof. Neither value leaves Backroom. */
+const mergeProofSchema = z
+  .object({
+    repo: z.string().max(200).regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
+    commit: z.string().regex(/^[0-9a-fA-F]{40}$/, 'use the full 40-character merge commit'),
+  })
+  .strict()
+export type MergeProof = z.infer<typeof mergeProofSchema>
+
 export const mintPopiReceiptInputSchema = z
   .object({
     track: popiTrack,
@@ -444,7 +453,7 @@ export const mintPopiReceiptInputSchema = z
     feature_summary: z.string().min(1).max(2000),
     impact_tier: popiImpactTier,
     blog_post_url: z.string().min(1).max(512).optional(),
-    private_merge_attestation_sha: sha256.optional(),
+    merge: mergeProofSchema.optional(),
     council_verdict: z
       .object({
         consensus: z.enum(['unanimous_accept', 'tiebreaker_accept', 'human_override']),
@@ -526,7 +535,7 @@ export const updatePopiReceiptInputSchema = z
     expectedVersion: z.number().int().min(1),
     // Left out keeps the value; null clears it.
     blog_post_url: z.string().min(1).max(512).nullable().optional(),
-    private_merge_attestation_sha: sha256.nullable().optional(),
+    merge: mergeProofSchema.nullable().optional(),
     shipped_at: z.string().nullable().optional(),
     reason: z.string().min(8),
     confirmation: z.string().min(1).max(128),

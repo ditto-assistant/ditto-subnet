@@ -277,6 +277,22 @@ A record must also meet the thresholds in force on the day of minting.
 
 Add, correct or clear them with `update_popi_receipt`. Pass `expectedVersion` from `list_popi_receipts`, a `reason`, and `confirmation: "UPDATE POPI RECEIPT <receipt_id>"`. A field left out is kept, and `null` clears it. Nothing else on a receipt can be updated.
 
+**Merge proof.** There is one format: the SHA-256 of the text `<owner>/<repo>:<full merge commit>`, all lowercase, with no trailing newline. Pass `merge` with the `repo` and the full 40-character `commit`, and Backroom computes it. The tools do not accept a digest typed by hand. Backroom sends only the digest to Platform, so the repo and commit are never stored or shown. Before you mint or update, check that the commit is on the repo's main branch: Backroom cannot check that for you.
+
+A made-up example:
+
+```bash
+printf 'example-org/example-repo:0123456789abcdef0123456789abcdef01234567' | shasum -a 256
+# f849777b7bbf13e5d0042274a3d069fd5f4f5d53bb24b74dff3e1a654526f72e
+```
+
+Two receipts from the same merge get the same proof.
+
+Receipts minted before 2026-12-27 are correct and stay as they are, but most use one of two older texts:
+
+- Agent receipts: `<owner>/<repo>:<commit>#<pull request>`, with `:<name>` added when two receipts share a pull request.
+- Security receipts: `<owner>/<repo>@<commit>:<advisory id>`.
+
 **Payout clock.** The taper counts from `taper_started_at`, which is set when the receipt is minted. A database trigger refuses any change to it. Receipts minted before 2026-12-27 keep the date they already tapered from.
 
 **Receipt log.** Every mint, update and revocation is added to `popi_receipt_audit`, which is append-only. `GET /api/v1/public/popi/receipt-audit` and the PoPI page show it with your reason but not your email. Private repo names and commit hashes are removed from the public text, but still write reasons for the public.

@@ -32,6 +32,7 @@ import {
   updatePopiReceiptInputSchema,
   updatePopiTrackInstructionsInputSchema,
   upsertPopiCapabilityInputSchema,
+  type MergeProof,
 } from '../lib/popi.schemas'
 import { platformAdminRequest } from './ditto.server'
 
@@ -273,14 +274,19 @@ export async function recordPopiImpact(rawInput: unknown, actor: string) {
 }
 
 export async function updatePopiReceipt(rawInput: unknown, actor: string) {
-  const { receiptId, expectedVersion, ...fields } =
+  const { receiptId, expectedVersion, merge, ...fields } =
     updatePopiReceiptInputSchema.parse(rawInput)
+  // Left out keeps the stored proof; null clears it.
+  const proof =
+    merge === undefined
+      ? {}
+      : { private_merge_attestation_sha: merge && (await mergeProofDigest(merge)) }
   const payload = await platformAdminRequest(
     `${BASE}/receipts/${encodeURIComponent(receiptId)}/update`,
     {
       method: 'POST',
       actor,
-      body: { ...fields, expected_version: expectedVersion, actor },
+      body: { ...fields, ...proof, expected_version: expectedVersion, actor },
     },
   )
   return popiReceiptRowSchema.parse(payload)
@@ -309,12 +315,26 @@ export async function listPopiReceiptAudit(rawInput: unknown = {}) {
   )
 }
 
+/**
+ * The one merge proof format: SHA-256 of "<owner>/<repo>:<full merge commit>",
+ * all lowercase, with no trailing newline.
+ */
+export async function mergeProofDigest({ repo, commit }: MergeProof) {
+  const text = `${repo}:${commit}`.toLowerCase()
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
 export async function mintPopiReceipt(rawInput: unknown, actor: string) {
-  const input = mintPopiReceiptInputSchema.parse(rawInput)
+  const { merge, ...input } = mintPopiReceiptInputSchema.parse(rawInput)
   const payload = await platformAdminRequest(`${BASE}/receipts`, {
     method: 'POST',
     actor,
-    body: { ...input, actor },
+    body: {
+      ...input,
+      ...(merge ? { private_merge_attestation_sha: await mergeProofDigest(merge) } : {}),
+      actor,
+    },
   })
   return popiReceiptRowSchema.parse(payload)
 }
