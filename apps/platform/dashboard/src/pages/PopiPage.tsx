@@ -3,6 +3,7 @@ import type { JSX } from "solid-js";
 
 import { ReceiptLog } from "../components/popi/ReceiptLog";
 import { DocsLink } from "../components/DocsLink";
+import { PopiContributions } from "../components/popi/PopiContributions";
 import { registerRefresh, useEndpoint } from "../data/useEndpoint";
 import { getJSON } from "../lib/api";
 import { clamp01, fmtBpsPct, num, pct, relTime } from "../lib/format";
@@ -16,6 +17,7 @@ import type {
   PopiPublicLeaderboardResponse,
   PopiReceiptPage,
   PopiReceiptRow,
+  PopiReceiptTrack,
   PopiRejectionCode,
   PopiTrack,
   PopiTrackInstruction,
@@ -84,7 +86,8 @@ const COMPETITION_TRACKS: ReadonlyArray<{
   },
 ];
 
-const TRACK_LABELS: Record<PopiTrack, string> = {
+const TRACK_LABELS: Record<PopiReceiptTrack, string> = {
+  merged_contribution: "Merged contribution",
   agent: "Agent PoPI",
   generator: "Generator PoBI",
   mac_runner_security: "Mac Runner Security",
@@ -942,6 +945,8 @@ export function PopiPage(): JSX.Element {
           </ul>
         </details>
       </section>
+
+      <PopiContributions />
 
       {/* 3a. Append-only receipt log */}
       <section class="popi-section" aria-label="Receipt log">

@@ -984,6 +984,16 @@ describe('Backroom MCP tools', () => {
         'update_popi_receipt',
         'list_popi_receipt_audit',
         'list_popi_ready_to_reward',
+        'revoke_popi_receipt',
+        'get_popi_contribution_preview',
+        'list_popi_contributions',
+        'list_popi_contribution_tasks',
+        'publish_popi_contribution_task',
+        'close_popi_contribution_task',
+        'register_popi_contribution',
+        'check_popi_contribution',
+        'decide_popi_contribution',
+        'mint_popi_contribution',
         'get_mac_compute_status',
         'get_mac_compute_settings',
         'list_mac_compute_nodes',
@@ -1282,8 +1292,11 @@ describe('Backroom MCP tools', () => {
     // The dueling slice archive trio (one read, two guarded writes) brings it to
     // 272,464 bytes.
     // Optional receipt shipping details (update_popi_receipt and
-    // list_popi_receipt_audit) bring it to 274,555 bytes; keep ~1 KB headroom.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(275_500)
+    // list_popi_receipt_audit) bring it to 274,555 bytes.
+    // Merged-contribution PoPI (three reads, six guarded writes, its policy on
+    // set_popi_settings) and revoke_popi_receipt bring it to
+    // 283,875 bytes; keep ~1 KB headroom.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(284_900)
     const retiredTools = [
       'get_l2_report_canary',
       'get_l2_report_canary_preflight',
@@ -1338,7 +1351,8 @@ describe('Backroom MCP tools', () => {
     }
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     expect(descriptions.reduce((total, value) => total + value.length, 0)).toBeLessThanOrEqual(
-      19_200,
+      // Ten one-line contribution summaries bring the total to 19,422.
+      19_500,
     )
     expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(400)
     const collectParamDescriptions = (node: unknown, out: Array<string>) => {

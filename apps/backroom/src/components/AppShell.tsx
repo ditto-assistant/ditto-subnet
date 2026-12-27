@@ -11,6 +11,7 @@ import {
   Flame,
   FlaskConical,
   Gauge,
+  GitMerge,
   Layers,
   LogOut,
   Network,
@@ -47,6 +48,12 @@ const navigation = [
     label: 'PoPI economics',
     description: 'SN118 P&L & cost meters',
     icon: BarChart3,
+  },
+  {
+    to: '/popi-contributions' as const,
+    label: 'Merged contributions',
+    description: 'PoPI preview, not paid',
+    icon: GitMerge,
   },
   {
     to: '/benchmark-rollout' as const,

@@ -183,6 +183,13 @@ export const WRITE_TOOL_NAMES = new Set([
   'record_popi_impact',
   'mint_popi_receipt',
   'update_popi_receipt',
+  'revoke_popi_receipt',
+  'publish_popi_contribution_task',
+  'close_popi_contribution_task',
+  'register_popi_contribution',
+  'check_popi_contribution',
+  'decide_popi_contribution',
+  'mint_popi_contribution',
   'set_mac_compute_settings',
   'authorize_confirmation_bundle_retest',
 ])
