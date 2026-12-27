@@ -2,6 +2,75 @@
 
 <!-- version list -->
 
+## v0.579.0 (2026-12-27)
+
+### Bug Fixes
+
+- Remove vulnerable SSH client from Pylon image
+  ([#3423](https://github.com/ditto-assistant/ditto-subnet/pull/3423),
+  [`e7fb4c8`](https://github.com/ditto-assistant/ditto-subnet/commit/e7fb4c8a64535f256f088e7ffc1466465150a2bf))
+
+- **dashboard**: Stop the retest card printing NaN as the current score
+  ([#3989](https://github.com/ditto-assistant/ditto-subnet/pull/3989),
+  [`cc2587b`](https://github.com/ditto-assistant/ditto-subnet/commit/cc2587bf742b838ae3813ce4c2046384293a3dff))
+
+- **infra**: Bound Platform pm2 logs with hourly copytruncate logrotate
+  ([#3711](https://github.com/ditto-assistant/ditto-subnet/pull/3711),
+  [`3c40294`](https://github.com/ditto-assistant/ditto-subnet/commit/3c40294a119a4172a6a179b12bf9475c42ec508a))
+
+- **platform**: Keep shadow submissions out of the validator ledger
+  ([#3990](https://github.com/ditto-assistant/ditto-subnet/pull/3990),
+  [`f11c213`](https://github.com/ditto-assistant/ditto-subnet/commit/f11c2130b93b16e318e79e582381b92839ac2edd))
+
+- **screener**: Retry a failed public replay lease renewal
+  ([#3993](https://github.com/ditto-assistant/ditto-subnet/pull/3993),
+  [`2bc9b61`](https://github.com/ditto-assistant/ditto-subnet/commit/2bc9b61c94544bfc9e987fb8e0ece7fd7b90290d))
+
+### Chores
+
+- **deps**: Bump dashboard minor/patch group and sync both lockfiles
+  ([#3992](https://github.com/ditto-assistant/ditto-subnet/pull/3992),
+  [`0970106`](https://github.com/ditto-assistant/ditto-subnet/commit/09701066529673eb73d2e2f0be56c50c7fcbf0a0))
+
+- **deps**: Bump go-schnorrkel to 1.1.1 in services/dittobench-api
+  ([#3970](https://github.com/ditto-assistant/ditto-subnet/pull/3970),
+  [`7b3d057`](https://github.com/ditto-assistant/ditto-subnet/commit/7b3d057e559c1e1fc04e37b3d6874c31e6b60449))
+
+- **deps**: Bump golang to 1.27.5-alpine in services/dittobench-api
+  ([#3971](https://github.com/ditto-assistant/ditto-subnet/pull/3971),
+  [`4219244`](https://github.com/ditto-assistant/ditto-subnet/commit/4219244d69bb458a9b0489c7f3dc036d15f02623))
+
+- **deps**: Bump model-relay Go modules and regenerate sqlc
+  ([#3991](https://github.com/ditto-assistant/ditto-subnet/pull/3991),
+  [`ed19eb4`](https://github.com/ditto-assistant/ditto-subnet/commit/ed19eb4c1e66112393c30fc3d3d24e0f639d9f8c))
+
+- **deps**: Bump python minor/patch group in services/cpm-scorer
+  ([#3976](https://github.com/ditto-assistant/ditto-subnet/pull/3976),
+  [`21bc545`](https://github.com/ditto-assistant/ditto-subnet/commit/21bc5455b1a9635c50620f3c175c3c4bd229b404))
+
+- **deps**: Bump python minor/patch group in workers/screener
+  ([#3977](https://github.com/ditto-assistant/ditto-subnet/pull/3977),
+  [`a3ad69c`](https://github.com/ditto-assistant/ditto-subnet/commit/a3ad69cc9eff6e3c055117e719280a46f4383a5f))
+
+- **deps**: Bump starter-kit crates except ort
+  ([#3994](https://github.com/ditto-assistant/ditto-subnet/pull/3994),
+  [`0e30b6e`](https://github.com/ditto-assistant/ditto-subnet/commit/0e30b6e60bf5d6394f3d4bc2c027e0d0cea11ac2))
+
+- **deps-dev**: Bump ruff to 0.17.8 in research/dittobench-coding-datagen
+  ([#3974](https://github.com/ditto-assistant/ditto-subnet/pull/3974),
+  [`3e8a6ab`](https://github.com/ditto-assistant/ditto-subnet/commit/3e8a6aba542b26bf5e77e89ce0d80d0331547a10))
+
+- **deps-dev**: Bump ruff to 0.17.8 in services/screener-orchestrator
+  ([#3972](https://github.com/ditto-assistant/ditto-subnet/pull/3972),
+  [`49d4060`](https://github.com/ditto-assistant/ditto-subnet/commit/49d4060594e734d9e480b213ff900c0ce20b85ad))
+
+### Features
+
+- **platform**: Support TLS and mTLS SSLContext for asyncpg and Alembic
+  ([#3712](https://github.com/ditto-assistant/ditto-subnet/pull/3712),
+  [`628fe1d`](https://github.com/ditto-assistant/ditto-subnet/commit/628fe1db1a7c36b82ad6e3929e13e9c18b4d3ead))
+
+
 ## v0.578.1 (2026-12-26)
 
 ### Bug Fixes
