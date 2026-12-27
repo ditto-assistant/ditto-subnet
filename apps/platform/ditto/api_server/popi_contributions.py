@@ -79,6 +79,10 @@ NOTES: Final[dict[str, str]] = {
     "hotkey_owner_changed": (
         "The linked hotkey's owner on chain is not the coldkey in the link. Link again."
     ),
+    "hotkey_has_no_owner": (
+        "The linked hotkey has no owner on chain. Register it on chain first; "
+        "linking again does not help."
+    ),
     "payee_is_subnet_owner": "The linked hotkey belongs to the subnet owner.",
     "cla_not_published": (
         "No contributor agreement is published yet, so no contribution can "
@@ -340,8 +344,6 @@ async def register_contribution(
         raise HTTPException(
             422, "the pull request was opened before the task was published"
         )
-    if task.closed_at is not None and pull.created_at >= task.closed_at:
-        raise HTTPException(422, "the pull request was opened after the task closed")
     if pull.author_is_bot:
         raise HTTPException(422, "the pull request's author is not a person")
     contribution = PopiContribution(
@@ -357,9 +359,18 @@ async def register_contribution(
     )
     try:
         async with maker() as session, session.begin():
+            # The task may have closed while GitHub answered.
+            current = await session.get(
+                PopiContributionTask, task.task_id, with_for_update=True
+            )
+            assert current is not None  # Tasks are never deleted.
+            if current.closed_at is not None and pull.created_at >= current.closed_at:
+                raise HTTPException(
+                    422, "the pull request was opened after the task closed"
+                )
             session.add(contribution)
             await session.flush()
-            return contribution_view(contribution, task, None)
+            return contribution_view(contribution, current, None)
     except IntegrityError as exc:
         raise HTTPException(409, "this pull request is already registered") from exc
 
@@ -462,6 +473,7 @@ async def check_contribution(
             hold_ends=hold_ends,
             now=now,
             linked=payee is not None,
+            hotkey_has_owner=owner is not None,
             owner_matches=payee is not None and owner == payee.coldkey,
             is_subnet_owner=owner is not None and owner == subnet_owner,
             cla_published=version is not None,
@@ -522,6 +534,7 @@ def _blockers(
     hold_ends: datetime | None,
     now: datetime,
     linked: bool,
+    hotkey_has_owner: bool,
     owner_matches: bool,
     is_subnet_owner: bool,
     cla_published: bool,
@@ -543,7 +556,8 @@ def _blockers(
         "history_not_readable": merge is not None and not merge.history_complete,
         "hold_open": hold_ends is not None and now < hold_ends,
         "no_github_link": not linked,
-        "hotkey_owner_changed": linked and not owner_matches,
+        "hotkey_has_no_owner": linked and not hotkey_has_owner,
+        "hotkey_owner_changed": hotkey_has_owner and not owner_matches,
         "payee_is_subnet_owner": is_subnet_owner,
         "cla_not_published": not cla_published,
         "cla_not_signed": cla_published and linked and not cla_signed,

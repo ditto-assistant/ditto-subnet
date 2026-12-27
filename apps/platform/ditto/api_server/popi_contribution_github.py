@@ -320,15 +320,20 @@ async def _undone_ratio(
             weight = len(added) + len(removed)
         total += weight
         if file["status"] == "removed":
-            undone += weight if path in current else 0
+            if path in current:
+                undone += weight
+                certain = certain and patch is not None
             continue
         before, after = merged.get(path), current.get(path)
         if before is None or before == after or before in current_blobs:
             continue
-        if after is None:
-            undone += weight
-        elif patch is None:
+        # Without a patch the file's size is unknown, so its weight of one cannot
+        # stand for how much of the pull request it was.
+        if patch is None:
             certain = False
+            undone += weight if after is None else 0
+        elif after is None:
+            undone += weight
         else:
             changed.append((added, removed, before, after))
     if len(changed) > _MAX_CHANGED_BLOBS:

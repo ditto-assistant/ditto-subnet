@@ -28,12 +28,12 @@ from ditto.api_server.popi_contribution_github import (
     ditto_review_verdict,
     labelled_revert,
 )
-from ditto.chain import ChainConnectionError
+from ditto.chain import ChainConnectionError, ExtrinsicNotFoundError
 from ditto.db.models import PopiContributionCheck, PopiSettings
 from ditto.tests.api_server.endpoints.test_admin_artifact_release_settings import (
     _HEADERS as _ADMIN_TOKEN,
 )
-from ditto.tests.api_server.endpoints.test_bounty_claims import ALICE, World
+from ditto.tests.api_server.endpoints.test_bounty_claims import ALICE, BOB, World
 from ditto.tests.api_server.endpoints.test_contributor_cla import (
     publish as publish_cla,
 )
@@ -285,7 +285,9 @@ async def test_the_hold_and_the_merge_only_need_time(fx: Fixture) -> None:
             "reverted",
         ),
         (
-            lambda fx: fx.world.owners.update({ALICE.hotkey.ss58_address: "someone"}),
+            lambda fx: fx.world.owners.update(
+                {ALICE.hotkey.ss58_address: BOB.coldkey.ss58_address}
+            ),
             "hotkey_owner_changed",
         ),
         (
@@ -340,6 +342,30 @@ async def test_an_unlabelled_partial_revert_is_flagged_for_a_person(
     assert (await fx.check(contribution))["flags"] == []
     fx.repo.trees[NOW_SHA] = {}
     assert codes(await fx.check(contribution), "flags") == {"later_commits_undid_part"}
+
+
+@pytest.mark.parametrize("status", ["added", "removed"])
+async def test_undoing_a_file_github_shows_no_diff_for_is_uncertain(
+    fx: Fixture, status: str
+) -> None:
+    contribution = await _ready(fx)
+    # Many shown lines, so the unknown file alone stays under the ratio.
+    lines = [f"line number {i}" for i in range(20)]
+    fx.repo.files = [
+        {
+            "filename": "one.py",
+            "status": "added",
+            "patch": "\n".join(f"+{line}" for line in lines),
+        },
+        {"filename": "big.bin", "status": status},
+    ]
+    kept, undone = {"one.py": "blob1"}, {"one.py": "blob1"}
+    (kept if status == "added" else undone)["big.bin"] = "blob3"
+    fx.repo.trees = {MERGE: kept, NOW_SHA: kept}
+    assert (await fx.check(contribution))["flags"] == []
+    fx.repo.trees[NOW_SHA] = undone
+    check = await fx.check(contribution)
+    assert codes(check, "flags") == {"later_changes_not_fully_compared"}
 
 
 async def test_co_authors_are_recorded_by_account(fx: Fixture) -> None:
@@ -411,6 +437,38 @@ async def test_a_closed_task_takes_no_later_work(fx: Fixture) -> None:
     assert (await fx.client.post(url, headers=HEADERS, json=body)).status_code == 409
     refused = await fx.register()
     assert refused.status_code == 422 and "after the task closed" in refused.text
+
+
+async def test_a_task_that_closes_while_github_answers_takes_no_later_work(
+    fx: Fixture,
+) -> None:
+    task = (await fx.publish()).json()
+    read = fx.repo.get
+
+    async def close_then_read(path: str, params: dict | None = None) -> Any:
+        closed = await fx.client.post(
+            f"{ADMIN}/tasks/{task['task_id']}/close",
+            headers=HEADERS,
+            json={"reason": "No longer wanted"},
+        )
+        assert closed.status_code == 200
+        return await read(path, params)
+
+    fx.world.app.state.github_link.public_json = close_then_read
+    refused = await fx.register()
+    assert refused.status_code == 422 and "after the task closed" in refused.text
+
+
+async def test_a_hotkey_without_an_owner_is_not_called_a_changed_owner(
+    fx: Fixture,
+) -> None:
+    contribution = await _ready(fx)
+    fx.world.app.state.chain.get_coldkey_for_hotkey = AsyncMock(
+        side_effect=ExtrinsicNotFoundError("no Owner entry")
+    )
+    check = await fx.check(contribution)
+    assert codes(check) == {"hotkey_has_no_owner"}
+    assert "linking again does not help" in check["blockers"][0]["message"]
 
 
 async def test_publishing_is_guarded(fx: Fixture) -> None:
