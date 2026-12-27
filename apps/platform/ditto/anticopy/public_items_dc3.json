@@ -1,6 +1,6 @@
 {
   "version": "dc3",
-  "items": 320488,
+  "items": 327379,
   "sources": [
     {
       "repo": "ditto-assistant/ditto-subnet",
@@ -8,7 +8,7 @@
         "miners",
         "research/dittobench-datagen"
       ],
-      "head": "119673aedd651d3e1585b956fcdd6acfc40ebfed"
+      "head": "5b3b203d06432e3f1434eb2cdf2c3cfeffa3ef42"
     },
     {
       "repo": "ditto-assistant/ditto-harness",
