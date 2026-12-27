@@ -252,6 +252,7 @@ async def append_stranded_admission(
                     func.coalesce(func.max(BenchmarkRolloutMember.position), 0)
                 ).where(BenchmarkRolloutMember.rollout_id == rollout.rollout_id)
             )
+            or 0
         )
         + 1
     )

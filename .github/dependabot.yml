@@ -86,6 +86,12 @@ updates:
         update-types:
           - minor
           - patch
+    ignore:
+      # Copy detection compares fingerprints with the scorer's vendored Rust grammar
+      # (v0.21.2). Another grammar, or a parser that treats it differently, silently
+      # splits the comparison pool, so both move by hand together with the scorer.
+      - dependency-name: tree-sitter
+      - dependency-name: tree-sitter-rust
 
   - package-ecosystem: npm
     directory: /apps/platform
