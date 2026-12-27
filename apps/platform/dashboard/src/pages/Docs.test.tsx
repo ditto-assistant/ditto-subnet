@@ -343,6 +343,7 @@ describe("buying guide", () => {
     const [risk, interest] = within(intro).getAllByRole("note");
     expect(risk).toHaveTextContent("You can lose everything you put in");
     expect(interest).toHaveTextContent("runs subnet 118");
+    expect(interest).toHaveTextContent("our team holds $DITTO");
   });
 });
 
