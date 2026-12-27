@@ -22,6 +22,7 @@
     platform_logrotate_delaycompress: "{{ defaults.platform_logrotate_delaycompress }}"
     platform_logrotate_paths:
       - /opt/ditto-subnet/apps/platform/logs/*.log
+      - /opt/ditto-platform-relay/releases/*/logs/*.log
       - /opt/ditto-platform/logs/*.log
     rendered_conf: "{{ lookup('template', role_dir ~ '/templates/ditto-platform-api.logrotate.j2') }}"
     rendered_service: "{{ lookup('template', role_dir ~ '/templates/ditto-platform-logrotate.service.j2') }}"
@@ -31,6 +32,7 @@
       ansible.builtin.assert:
         that:
           - "'/opt/ditto-subnet/apps/platform/logs/*.log' in rendered_conf"
+          - "'/opt/ditto-platform-relay/releases/*/logs/*.log' in rendered_conf"
           - "'/opt/ditto-platform/logs/*.log' in rendered_conf"
           - "'su deploy ditto' in rendered_conf"
           - "'copytruncate' in rendered_conf"

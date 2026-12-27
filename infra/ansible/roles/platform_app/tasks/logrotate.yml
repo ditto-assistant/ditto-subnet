@@ -4,7 +4,7 @@
 # plus an hourly systemd timer so `maxsize` bounds intra-day log bursts.
 
 - name: Reject an unbounded or malformed Platform logrotate policy
-  tags: [platform-logrotate]
+  tags: [platform-logrotate, platform-logrotate-policy]
   ansible.builtin.assert:
     that:
       - platform_logrotate_frequency in ['hourly', 'daily', 'weekly']
