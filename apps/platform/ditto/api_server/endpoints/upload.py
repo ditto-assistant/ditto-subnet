@@ -868,12 +868,8 @@ async def upload_agent(
             block_hash=payment_block_hash,
             extrinsic_index=payment_extrinsic_index,
         )
-    granted_credit = payment_record is not None and is_granted_credit(payment_record)
-    if (
-        payment_record is not None
-        and not granted_credit
-        and payment_record.miner_hotkey != hotkey
-    ):
+    granted_credit = bool(payment_record and is_granted_credit(payment_record))
+    if payment_record and not granted_credit and payment_record.miner_hotkey != hotkey:
         raise PaymentReplayedError("payment credit belongs to a different hotkey")
     if payment_record:
         try:
