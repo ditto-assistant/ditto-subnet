@@ -170,6 +170,19 @@ Two things still need the backfill:
 - A sketch that was almost entirely kit code can keep fewer than eight hashes and
   is then not compared until it is recomputed.
 
+## Partial fingerprints
+
+When a work guard stops the fingerprint of an archive, the platform stores what it
+could read under a separate `partial` key. A partial sketch says what an archive
+contains, never what it lacks, so it may only raise a suspicion. It never excuses
+a match, never clears an agent and never makes one bulk-eligible: the comparisons
+read top-level fields, which a partial result does not have.
+
+Comparing them is switched off (`PARTIAL_HOLDS_ENABLED`). Before switching it on,
+run `Backfill Platform anti-copy fingerprints` with `partial-replay`, which counts
+the holds it would cause among past agents and saves nothing. The backfill saves
+partial results for old rows only with `--partial`.
+
 ## No-copy-opportunity withdrawal
 
 Every rule above answers whether a submission arrived carrying another owner's

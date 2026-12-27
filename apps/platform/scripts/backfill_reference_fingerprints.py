@@ -34,14 +34,14 @@ import signal
 import sys
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from multiprocessing import get_context
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from sqlalchemy import case, func, or_, select, update
+from sqlalchemy import ColumnElement, and_, case, func, or_, select, update
 
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_server import fingerprint
@@ -49,6 +49,7 @@ from ditto.api_server.endpoints.upload import DEFAULT_MAX_TARBALL_SIZE_BYTES
 from ditto.api_server.fingerprint import (
     _FP_VERSION,
     _LINE_VERSION,
+    partial_sketch,
     reference_corpus_provenance,
 )
 from ditto.api_server.storage import (
@@ -87,6 +88,8 @@ class StaleRow:
 
     agent_id: UUID
     tier: int
+    missing: bool = False
+    """Whether nothing comparable is stored at all."""
 
 
 @dataclass
@@ -183,19 +186,32 @@ async def list_stale(session: AsyncSession) -> tuple[int, list[StaleRow]]:
         (Agent.status.in_([AgentStatus.REJECTED, AgentStatus.SCREENING_FAILED]), 2),
         else_=0,
     )
-    current = (
-        (content["v"].as_string() == str(_FP_VERSION))
-        & (content["corpus"].as_string() == corpus)
-        & (content["lines"]["v"].as_string() == _LINE_VERSION)
-        & (content["lines"]["corpus"].as_string() == corpus)
+
+    def is_current(sketch: Any) -> ColumnElement[bool]:
+        return and_(
+            sketch["v"].as_string() == str(_FP_VERSION),
+            sketch["corpus"].as_string() == corpus,
+            sketch["lines"]["v"].as_string() == _LINE_VERSION,
+            sketch["lines"]["corpus"].as_string() == corpus,
+        )
+
+    current = or_(
+        func.coalesce(is_current(content), False),
+        func.coalesce(is_current(content["partial"]), False),
     )
     total = await session.scalar(select(func.count()).select_from(Agent)) or 0
     rows = await session.execute(
-        select(Agent.agent_id, tier.label("tier"))
-        .where(func.coalesce(current, False).is_(False))
+        select(
+            Agent.agent_id,
+            tier.label("tier"),
+            content["v"].as_string().is_(None).label("missing"),
+        )
+        .where(~current)
         .order_by(tier, Agent.created_at.desc(), Agent.agent_id)
     )
-    return total, [StaleRow(agent_id=r.agent_id, tier=r.tier) for r in rows]
+    return total, [
+        StaleRow(agent_id=r.agent_id, tier=r.tier, missing=r.missing) for r in rows
+    ]
 
 
 async def _recompute(
@@ -205,6 +221,7 @@ async def _recompute(
     storage: Any,
     pool: ProcessPoolExecutor,
     progress: Progress,
+    partial: bool = False,
 ) -> None:
     """Take rows from the shared iterator until it is empty."""
     loop = asyncio.get_running_loop()
@@ -224,7 +241,7 @@ async def _recompute(
         content, normalized, prompt = await loop.run_in_executor(
             pool, _compute, tar_bytes
         )
-        if content is None:
+        if content is None or (partial_sketch(content) is not None and not partial):
             progress.unfingerprintable += 1
         else:
             async with session_maker() as session, session.begin():
@@ -252,7 +269,9 @@ async def _heartbeat(progress: Progress, stale_by_tier: Counter[int]) -> None:
         print(progress.line("progress", stale_by_tier), flush=True)
 
 
-async def _run(*, apply: bool, limit: int | None, workers: int) -> int:
+async def _run(
+    *, apply: bool, limit: int | None, workers: int, partial: bool = False
+) -> int:
     engine = create_db_engine()
     session_maker = create_session_maker(engine)
     try:
@@ -285,6 +304,7 @@ async def _run(*, apply: bool, limit: int | None, workers: int) -> int:
                             storage=store,
                             pool=pool,
                             progress=progress,
+                            partial=partial,
                         )
                     )
                     for _ in range(workers + 1)
@@ -314,16 +334,16 @@ async def _run(*, apply: bool, limit: int | None, workers: int) -> int:
         await engine.dispose()
 
 
-async def _run_until_signalled(**kwargs: Any) -> int:
+async def run_until_signalled(run: Coroutine[Any, Any, int]) -> int:
     """Turn SIGTERM and SIGHUP into an orderly stop that reaps the workers."""
-    task = asyncio.create_task(_run(**kwargs))
+    task = asyncio.create_task(run)
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGTERM, signal.SIGHUP):
         loop.add_signal_handler(signum, task.cancel)
     try:
         return await task
     except asyncio.CancelledError:
-        logger.warning("fingerprint backfill stopped; run it again to resume")
+        logger.warning("stopped on request")
         return 130
 
 
@@ -332,6 +352,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--apply", action="store_true", help="persist recomputed fingerprint metadata"
+    )
+    parser.add_argument(
+        "--partial",
+        action="store_true",
+        help="with --apply, also save partial fingerprints",
     )
     parser.add_argument("--limit", type=int, help="maximum stale artifacts to process")
     parser.add_argument(
@@ -346,7 +371,14 @@ def main() -> int:
     if args.workers <= 0:
         parser.error("--workers must be positive")
     return asyncio.run(
-        _run_until_signalled(apply=args.apply, limit=args.limit, workers=args.workers)
+        run_until_signalled(
+            _run(
+                apply=args.apply,
+                limit=args.limit,
+                workers=args.workers,
+                partial=args.partial,
+            )
+        )
     )
 
 

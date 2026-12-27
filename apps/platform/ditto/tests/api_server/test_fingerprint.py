@@ -24,6 +24,7 @@ from ditto.api_server.fingerprint import (
     compute_normalized_source_hash,
     compute_prompt_fingerprint,
     content_similarity,
+    partial_sketch,
     to_current_corpus,
 )
 
@@ -291,3 +292,73 @@ class TestToCurrentCorpus:
         assert converted is not None
         assert (converted["card"], converted["m"]) == (5, [])
         assert content_similarity(old, old | {"corpus": "older"}) == (0.0, 0.0)
+
+
+class TestPartialFingerprint:
+    """An archive over a work guard is described in part, and only on request."""
+
+    @pytest.fixture(autouse=True)
+    def _small_guards(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(fingerprint_module, "_MAX_FILE_BYTES", 20_000)
+        monkeypatch.setattr(fingerprint_module, "_MAX_TOTAL_BYTES", 40_000)
+
+    def test_one_large_file_does_not_hide_the_rest(self) -> None:
+        source = _rust_file(40, "authored")
+        plain = compute_content_fingerprint(_tar_gz({"a.rs": source}))
+        assert plain is not None and plain["m"]
+        for files in (
+            {"a.rs": source, "big.bin": b"x" * 30_000},
+            {"big.bin": b"x" * 30_000, "a.rs": source},
+        ):
+            stored = compute_content_fingerprint(_tar_gz(files))
+            sketch = partial_sketch(stored)
+            assert sketch is not None
+            assert sketch["m"] == plain["m"]
+            assert sketch["lines"]["m"] == plain["lines"]["m"]
+
+    def test_the_smallest_files_are_kept_when_the_total_is_exceeded(self) -> None:
+        source = _rust_file(40, "authored")
+        filler = {f"{i}.txt": bytes([65 + i]) * 15_000 for i in range(5)}
+        stored = compute_content_fingerprint(_tar_gz({**filler, "z.rs": source}))
+        sketch = partial_sketch(stored)
+        plain = compute_content_fingerprint(_tar_gz({"z.rs": source}))
+        assert sketch is not None and plain is not None
+        assert set(plain["lines"]["m"]) <= set(sketch["lines"]["m"])
+
+    def test_scanning_stops_before_an_archive_expands_without_bound(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(fingerprint_module, "_MAX_SCAN_BYTES", 50_000)
+        archive = _tar_gz(
+            {"bomb": b"\0" * 200_000, "after.rs": _rust_file(40, "authored")}
+        )
+        assert compute_content_fingerprint(archive) is None
+
+    def test_a_file_across_the_scan_limit_is_not_read(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        first = _rust_file(40, "authored")
+        archive = _tar_gz(
+            {
+                "a.rs": first,
+                "across.rs": _rust_file(40, "beyond"),
+                "big.bin": b"x" * 30_000,
+            }
+        )
+        monkeypatch.setattr(fingerprint_module, "_MAX_SCAN_BYTES", len(first) + 2_000)
+        sketch = partial_sketch(compute_content_fingerprint(archive))
+        plain = compute_content_fingerprint(_tar_gz({"a.rs": first}))
+        assert sketch is not None and plain is not None
+        assert sketch["lines"]["m"] == plain["lines"]["m"]
+
+    def test_other_readers_see_no_fingerprint(self) -> None:
+        source = _rust_file(40, "authored")
+        stored = compute_content_fingerprint(
+            _tar_gz({"a.rs": source, "big.bin": b"x" * 30_000})
+        )
+        plain = compute_content_fingerprint(_tar_gz({"a.rs": source}))
+        assert stored is not None
+        assert not {"v", "m", "corpus", "card", "lines"} & set(stored)
+        assert content_similarity(stored, plain) == (0.0, 0.0)
+        assert content_similarity(stored, stored) == (0.0, 0.0)
+        assert partial_sketch(plain) is None and partial_sketch(None) is None

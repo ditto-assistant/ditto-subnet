@@ -18,7 +18,11 @@ from ditto.api_server.fingerprint import (
     content_similarity,
     reference_corpus_provenance,
 )
-from ditto.api_server.scoring_gate import PublicSourceRelease, ReviewDecision
+from ditto.api_server.scoring_gate import (
+    PARTIAL_HOLDS_ENABLED,
+    PublicSourceRelease,
+    ReviewDecision,
+)
 from ditto.api_server.scoring_gate import (
     evaluate_duplicate_signals as _evaluate_duplicate_signals,
 )
@@ -3140,3 +3144,120 @@ class TestPublicReleaseOverlapExemption:
         assert decision.held is True
         assert decision.duplicate_of == unreleased_sibling.agent_id
         assert decision.no_copy_opportunity is None
+
+
+class TestPartialHolds:
+    """A partial fingerprint may raise a suspicion. It never excuses or clears."""
+
+    _SHARED = frozenset(f"{i:016x}" for i in range(30))
+    _CORPUS = reference_corpus_provenance()["corpus_id"]
+
+    def _full(self, values: frozenset[str] = _SHARED) -> dict:
+        return {**_sk(set(values)), "corpus": self._CORPUS}
+
+    def _partial(self, values: frozenset[str] = _SHARED) -> dict:
+        return {"partial": self._full(values), "languages": {}}
+
+    def _decide(
+        self, fingerprint: dict | None, *, on: bool = True, **kwargs: object
+    ) -> ReviewDecision:
+        return evaluate_duplicate_signals(
+            **{
+                "agent_id": uuid4(),
+                "submitted_at": _CHALLENGER_SEEN,
+                "miner_hotkey": "5Challenger",
+                "sha256": "bb" * 32,
+                "composite": 0.8,
+                "size_bytes": 524288,
+                "content_fingerprint": fingerprint,
+                "partial_holds": on,
+                **kwargs,
+            }
+        )
+
+    def test_it_is_switched_off(self) -> None:
+        assert PARTIAL_HOLDS_ENABLED is False
+
+    @pytest.mark.parametrize("side", ["candidate", "reference", "both"])
+    def test_a_match_holds_only_when_switched_on(self, side: str) -> None:
+        candidate = self._full() if side == "reference" else self._partial()
+        incumbent = _entry(
+            composite=0.4,
+            size_bytes=9_000_000,
+            content_fingerprint=self._full()
+            if side == "candidate"
+            else self._partial(),
+        )
+        assert self._decide(candidate, on=False, eligible=[incumbent]).held is False
+        decision = self._decide(candidate, eligible=[incumbent])
+        assert decision.held is True
+        assert decision.duplicate_of == incumbent.agent_id
+        assert (decision.reason or "").endswith("; partial fingerprint")
+
+    def test_a_partial_non_match_changes_nothing(self) -> None:
+        other = frozenset(f"{i:016x}" for i in range(100, 130))
+        incumbent = _entry(composite=0.4, content_fingerprint=self._full(other))
+        for on in (False, True):
+            decision = self._decide(self._partial(), on=on, eligible=[incumbent])
+            assert decision == ReviewDecision(held=False)
+
+    @pytest.mark.parametrize("alibi", ["public_release", "self_lineage"])
+    @pytest.mark.parametrize("complete", [True, False])
+    @pytest.mark.parametrize("candidate_partial", [True, False])
+    def test_only_a_complete_fingerprint_excuses(
+        self, alibi: str, complete: bool, candidate_partial: bool
+    ) -> None:
+        released = alibi == "public_release"
+        excuse = _entry(
+            miner="5Published" if released else "5Challenger",
+            composite=0.1,
+            size_bytes=1,
+            content_fingerprint=self._full() if complete else self._partial(),
+            first_seen=_FIRST_SEEN - timedelta(days=2),
+        )
+        incumbent = _entry(composite=0.4, content_fingerprint=self._full())
+        decision = self._decide(
+            self._partial() if candidate_partial else self._full(),
+            eligible=[incumbent],
+            eligible_history=[excuse],
+            owner_history=[] if released else [excuse],
+            public_release_candidates=[excuse] if released else [],
+            public_source_releases=[
+                PublicSourceRelease(agent_id=excuse.agent_id, available_at=_FIRST_SEEN)
+            ]
+            if released
+            else [],
+        )
+        assert decision.held is not complete
+
+    def test_the_hold_names_the_prompt_overlap(self) -> None:
+        prompt = {**self._full(), "v": "p2"}
+        incumbent = _entry(
+            composite=0.4,
+            content_fingerprint=self._partial(),
+            prompt_fingerprint=prompt,
+        )
+        decision = self._decide(
+            self._full(), eligible=[incumbent], prompt_fingerprint=prompt
+        )
+        assert "prompt jaccard 1.000" in (decision.reason or "")
+
+    def test_a_complete_match_is_reported_first(self) -> None:
+        partial = _entry(composite=0.4, content_fingerprint=self._partial())
+        complete = _entry(
+            composite=0.4,
+            content_fingerprint=self._full(),
+            first_seen=_FIRST_SEEN + timedelta(minutes=5),
+        )
+        decision = self._decide(self._full(), eligible=[partial, complete])
+        assert decision.duplicate_of == complete.agent_id
+        assert "partial" not in (decision.reason or "")
+
+    def test_the_size_fallback_still_applies(self) -> None:
+        incumbent = _entry(composite=0.8, content_fingerprint=self._partial())
+        missing = _entry(composite=0.8, content_fingerprint=None)
+        for on in (False, True):
+            for reference in (incumbent, missing):
+                decision = self._decide(None, on=on, eligible=[reference])
+                assert decision.held is True
+                assert (decision.reason or "").startswith("near-duplicate")
