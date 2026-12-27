@@ -6,6 +6,7 @@ import {
   retryPopiEvaluationInputSchema,
   setPopiSettingsInputSchema,
   setSn118InfraCostsInputSchema,
+  updatePopiReceiptInputSchema,
   updatePopiTrackInstructionsInputSchema,
   upsertPopiCapabilityInputSchema,
 } from '../lib/popi.schemas'
@@ -25,6 +26,7 @@ import {
   retryPopiEvaluation,
   setPopiSettings,
   setSn118InfraCosts,
+  updatePopiReceipt,
   updatePopiTrackInstructions,
   upsertPopiCapability,
 } from './popi.service'
@@ -1135,6 +1137,59 @@ describe('popi.service', () => {
         items: [{ key: 'INVALID KEY', label: 'Bad', category: 'other', monthly_usd_micros: 100 }],
         reason: 'Invalid slug key should fail',
         confirmation: INFRA_COST_CONFIRMATION,
+      }).success,
+    ).toBe(false)
+  })
+
+  it('mints without shipping details and sends only the fields an update names', async () => {
+    const minted = mintPopiReceiptInputSchema.parse({
+      track: 'agent',
+      miner_coldkey: 'ck1',
+      miner_hotkey: 'hk1',
+      submission_id: 'sub-2',
+      source_sha256: 'b'.repeat(64),
+      feature_slug: 'graph-recall',
+      feature_title: 'Graph Recall',
+      feature_summary: 'Time-aware episodic recall.',
+      impact_tier: 'T2',
+      council_verdict: { consensus: 'human_override' },
+      confirmation: 'MINT POPI RECEIPT graph-recall',
+    })
+    expect(minted).not.toHaveProperty('shipped_at')
+    expect(minted).not.toHaveProperty('blog_post_url')
+
+    const receiptId = '11111111-2222-4333-8444-555555555555'
+    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(Response.json({ receipt_id: receiptId, version: 3 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await updatePopiReceipt(
+      {
+        receiptId,
+        expectedVersion: 2,
+        shipped_at: null,
+        reason: 'The flag was turned off again',
+        confirmation: `UPDATE POPI RECEIPT ${receiptId}`,
+      },
+      'op@heyditto.ai',
+    )
+    const [url, init] = fetchMock.mock.calls[0]!
+    expect(String(url)).toContain(`/api/v1/admin/popi/receipts/${receiptId}/update`)
+    expect(JSON.parse(String(init.body))).toEqual({
+      expected_version: 2,
+      shipped_at: null,
+      reason: 'The flag was turned off again',
+      confirmation: `UPDATE POPI RECEIPT ${receiptId}`,
+      actor: 'op@heyditto.ai',
+    })
+    expect(
+      updatePopiReceiptInputSchema.safeParse({
+        receiptId,
+        expectedVersion: 2,
+        impact_tier: 'T3',
+        reason: 'Not an updatable field',
+        confirmation: `UPDATE POPI RECEIPT ${receiptId}`,
       }).success,
     ).toBe(false)
   })

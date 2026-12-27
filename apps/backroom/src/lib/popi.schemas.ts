@@ -249,6 +249,12 @@ export const popiEvaluationPageSchema = z.object({
 
 export const popiCapabilityRowSchema = z.record(z.string(), z.unknown())
 export const popiReceiptRowSchema = z.record(z.string(), z.unknown())
+export const popiReceiptAuditPageSchema = z.object({
+  items: z.array(z.record(z.string(), z.unknown())),
+  count: z.number().int(),
+  limit: z.number().int(),
+  offset: z.number().int(),
+})
 export const popiImpactRowSchema = z.record(z.string(), z.unknown())
 export const popiEvaluationRowSchema = z.record(z.string(), z.unknown())
 
@@ -437,8 +443,8 @@ export const mintPopiReceiptInputSchema = z
     feature_title: z.string().min(1).max(200),
     feature_summary: z.string().min(1).max(2000),
     impact_tier: popiImpactTier,
-    blog_post_url: z.string().min(1).max(512),
-    private_merge_attestation_sha: sha256,
+    blog_post_url: z.string().min(1).max(512).optional(),
+    private_merge_attestation_sha: sha256.optional(),
     council_verdict: z
       .object({
         consensus: z.enum(['unanimous_accept', 'tiebreaker_accept', 'human_override']),
@@ -459,7 +465,29 @@ export const mintPopiReceiptInputSchema = z
     generator_semver: semver.optional(),
     impact_override_reason: z.string().min(8).max(2000).optional(),
     impact_override_confirmation: z.string().max(128).optional(),
+    reason: z.string().min(8).optional(),
     confirmation: z.string().min(1).max(128),
+  })
+  .strict()
+
+export const updatePopiReceiptInputSchema = z
+  .object({
+    receiptId: z.string().uuid(),
+    expectedVersion: z.number().int().min(1),
+    // Left out keeps the value; null clears it.
+    blog_post_url: z.string().min(1).max(512).nullable().optional(),
+    private_merge_attestation_sha: sha256.nullable().optional(),
+    shipped_at: z.string().nullable().optional(),
+    reason: z.string().min(8),
+    confirmation: z.string().min(1).max(128),
+  })
+  .strict()
+
+export const listPopiReceiptAuditInputSchema = z
+  .object({
+    receiptId: z.string().uuid().optional(),
+    limit: z.number().int().min(1).max(200).default(50),
+    offset: z.number().int().min(0).max(100000).default(0),
   })
   .strict()
 

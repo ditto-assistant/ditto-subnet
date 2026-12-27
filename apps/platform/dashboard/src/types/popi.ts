@@ -169,6 +169,8 @@ export interface PopiImpactSummary {
   feature_slug: string | null;
 }
 
+export type PopiReceiptState = "confirmed" | "merged" | "live";
+
 export interface PopiReceiptRow {
   receipt_id: string;
   track: PopiTrack;
@@ -183,10 +185,16 @@ export interface PopiReceiptRow {
   tier_credit: number;
   current_taper: number;
   current_effective_credit: number;
-  blog_post_url: string;
-  private_merge_attestation_sha: string;
+  /** Absent only from an API older than the optional shipping details. */
+  state?: PopiReceiptState;
+  state_label?: string;
+  blog_post_url: string | null;
+  private_merge_attestation_sha: string | null;
   council_verdict_json: Record<string, unknown>;
-  shipped_at: string;
+  shipped_at: string | null;
+  taper_started_at?: string;
+  version?: number;
+  redacted_for_responsible_disclosure?: boolean;
   revoked_at: string | null;
   revocation_reason: string | null;
   disclosure_channel?: PopiDisclosureChannel | null;
@@ -210,10 +218,10 @@ export interface PopiCapabilityRow {
   slug: string;
   title: string;
   summary: string;
-  blog_post_url: string;
+  blog_post_url: string | null;
   track: PopiTrack;
   generator_semver?: string | null;
-  shipped_at: string;
+  shipped_at: string | null;
   created_by: string;
   created_at: string;
 }

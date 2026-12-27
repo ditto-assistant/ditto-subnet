@@ -57,7 +57,7 @@ curl -sf https://dittobench.ai/api/v1/public/popi/receipts | jq '{count}'
 
 Before the Multi-Model Council evaluates miner submissions, seed `popi_capabilities` with capabilities **already live in HeyDitto and DittoBench** so the council can deterministically issue `ALREADY_SHIPPED_IN_PRODUCT` rejections with a public blog citation (and zero private backend internals).
 
-> **Note:** Future `mint_popi_receipt` calls automatically upsert `popi_capabilities` with the minted `feature_slug`, `feature_title`, `feature_summary`, and `blog_post_url`.
+> **Note:** `mint_popi_receipt` adds the feature to `popi_capabilities` in the same state as the receipt. Only a live feature is listed as shipped. The council reads every state, so a rewarded feature blocks a later copy before it ships.
 
 ### 2.1 Initial Catalog Seed List
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Any
 from uuid import uuid4
 
@@ -188,7 +189,7 @@ async def _mint(api: AsyncClient, **extra: Any) -> Response:
         "feature_summary": "Summary.",
         "impact_tier": "T1",
         "blog_post_url": "https://heyditto.ai/blog/feature-one",
-        "private_merge_attestation_sha": "1" * 64,
+        "private_merge_attestation_sha": sha256(b"merge").hexdigest(),
         # The council override must not get around the impact rule.
         "council_verdict": {"consensus": "human_override", "votes": []},
         "actor": "op@heyditto.ai",

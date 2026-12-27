@@ -1241,3 +1241,27 @@ def test_estimate_council_cost_microusd_exact_match_only() -> None:
     )
     assert unmetered_usage.cost_microusd is None
     assert unmetered_usage.cost_source == "unmetered"
+
+
+async def test_rewarded_feature_blocks_a_copy_before_it_ships() -> None:
+    cap = _make_capability("rewarded-feature").model_copy(
+        update={"state": "confirmed", "shipped_at": None, "blog_post_url": None}
+    )
+    vote = _vote_json(
+        decision="reject",
+        rejection_code="ALREADY_SHIPPED_IN_PRODUCT",
+        cited_capability_slug="rewarded-feature",
+        rationale="Same mechanism as the catalog entry.",
+    )
+    client = FakeCouncilClient({"gemini": vote, "openai": vote})
+    result = await PopiCouncilEvaluator(CouncilConfig(), client=client).evaluate(
+        _make_artifact(), [cap]
+    )
+    prompt = client.calls[0][2]
+    assert "status=already rewarded, not merged yet" in prompt
+    assert result.rejection_code == "ALREADY_SHIPPED_IN_PRODUCT"
+    assert result.cited_blog_url is None
+    # No post to link to, so the miner is told which feature was duplicated.
+    assert result.public_rationale.startswith(
+        f"Duplicates {cap.title} (rewarded-feature): already rewarded"
+    )

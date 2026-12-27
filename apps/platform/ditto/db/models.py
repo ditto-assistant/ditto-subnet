@@ -18549,18 +18549,28 @@ class PopiSettingsAudit(Base):
 
 
 class PopiCapability(Base):
-    """Public Shipped-Capabilities Catalog updated when PoPI/PoBI receipts ship."""
+    """Public capability catalog: shipped features and rewarded ones not yet live."""
 
     __tablename__ = "popi_capabilities"
 
     slug: Mapped[str] = mapped_column(Text, primary_key=True)
     title: Mapped[str] = mapped_column(Text, nullable=False)
     summary: Mapped[str] = mapped_column(Text, nullable=False)
-    blog_post_url: Mapped[str] = mapped_column(Text, nullable=False)
+    blog_post_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     track: Mapped[str] = mapped_column(Text, nullable=False)
     generator_semver: Mapped[str | None] = mapped_column(Text, nullable=True)
-    shipped_at: Mapped[datetime] = mapped_column(
-        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    state: Mapped[str] = mapped_column(
+        Text, nullable=False, default="live", server_default=text("'live'")
+    )
+    # Set only when ``state`` is ``live``.
+    shipped_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    # The receipt whose shipping details this entry follows.
+    receipt_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True),
+        ForeignKey("popi_receipts.receipt_id", name="popi_capabilities_receipt_fkey"),
+        nullable=True,
     )
     created_by: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -18572,6 +18582,11 @@ class PopiCapability(Base):
             "generator_semver IS NULL OR "
             "generator_semver ~ '^[0-9]+\\.[0-9]+\\.[0-9]+$'",
             name="popi_capabilities_generator_semver_check",
+        ),
+        CheckConstraint(
+            "state IN ('confirmed', 'merged', 'live') "
+            "AND (state = 'live') = (shipped_at IS NOT NULL)",
+            name="popi_capabilities_state_check",
         ),
         Index("popi_capabilities_track_shipped_idx", "track", "shipped_at"),
     )
@@ -18592,11 +18607,21 @@ class PopiReceipt(Base):
     feature_title: Mapped[str] = mapped_column(Text, nullable=False)
     feature_summary: Mapped[str] = mapped_column(Text, nullable=False)
     impact_tier: Mapped[str] = mapped_column(Text, nullable=False)
-    blog_post_url: Mapped[str] = mapped_column(Text, nullable=False)
-    private_merge_attestation_sha: Mapped[str] = mapped_column(Text, nullable=False)
+    blog_post_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    private_merge_attestation_sha: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
     council_verdict_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    shipped_at: Mapped[datetime] = mapped_column(
-        TIMESTAMP(timezone=True), nullable=False
+    shipped_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    # Payout clock. A trigger refuses any change to it and to the other columns
+    # that decide who is paid and how much.
+    taper_started_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
     )
     revoked_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
@@ -18662,6 +18687,7 @@ class PopiReceipt(Base):
             "private_merge_attestation_sha ~ '^[0-9a-f]{64}$'",
             name="popi_receipts_attestation_sha_check",
         ),
+        CheckConstraint("version >= 1", name="popi_receipts_version_check"),
         CheckConstraint(
             "revocation_reason IS NULL OR length(revocation_reason) >= 8",
             name="popi_receipts_revocation_reason_check",
@@ -18696,6 +18722,43 @@ class PopiReceipt(Base):
         Index("popi_receipts_track_shipped_idx", "track", "shipped_at"),
         Index("popi_receipts_coldkey_shipped_idx", "miner_coldkey", "shipped_at"),
         Index("popi_receipts_hotkey_idx", "miner_hotkey"),
+    )
+
+
+class PopiReceiptAudit(Base):
+    """Append-only log of every mint, update and revocation of a receipt."""
+
+    __tablename__ = "popi_receipt_audit"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    receipt_id: Mapped[UUID] = mapped_column(
+        SaUUID(as_uuid=True),
+        ForeignKey("popi_receipts.receipt_id", name="popi_receipt_audit_receipt_fkey"),
+        nullable=False,
+    )
+    receipt_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    action: Mapped[str] = mapped_column(Text, nullable=False)
+    changes: Mapped[list] = mapped_column(JSONB, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    operator: Mapped[str] = mapped_column(Text, nullable=False)
+    operator_role: Mapped[str] = mapped_column(Text, nullable=False)
+    backfilled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "action IN ('mint', 'update', 'revoke')",
+            name="popi_receipt_audit_action_check",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(changes) = 'array'", name="popi_receipt_audit_changes_check"
+        ),
+        CheckConstraint("length(reason) >= 8", name="popi_receipt_audit_reason_check"),
+        Index("popi_receipt_audit_receipt_idx", "receipt_id", "id"),
     )
 
 

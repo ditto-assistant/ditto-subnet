@@ -4,6 +4,7 @@ import {
   listPopiEvaluationsInputSchema,
   listPopiImpactInputSchema,
   listPopiPendingCandidatesInputSchema,
+  listPopiReceiptAuditInputSchema,
   listPopiReceiptsInputSchema,
   mintPopiReceiptInputSchema,
   popiCapabilityPageSchema,
@@ -14,6 +15,7 @@ import {
   popiImpactPageSchema,
   popiImpactRowSchema,
   popiPendingCandidatePageSchema,
+  popiReceiptAuditPageSchema,
   popiReceiptPageSchema,
   popiReceiptRowSchema,
   popiSettingsViewSchema,
@@ -25,6 +27,7 @@ import {
   setPopiSettingsInputSchema,
   setSn118InfraCostsInputSchema,
   sn118InfraCostScheduleViewSchema,
+  updatePopiReceiptInputSchema,
   updatePopiTrackInstructionsInputSchema,
   upsertPopiCapabilityInputSchema,
 } from '../lib/popi.schemas'
@@ -265,6 +268,32 @@ export async function recordPopiImpact(rawInput: unknown, actor: string) {
     body: { ...input, actor },
   })
   return popiImpactRowSchema.parse(payload)
+}
+
+export async function updatePopiReceipt(rawInput: unknown, actor: string) {
+  const { receiptId, expectedVersion, ...fields } =
+    updatePopiReceiptInputSchema.parse(rawInput)
+  const payload = await platformAdminRequest(
+    `${BASE}/receipts/${encodeURIComponent(receiptId)}/update`,
+    {
+      method: 'POST',
+      actor,
+      body: { ...fields, expected_version: expectedVersion, actor },
+    },
+  )
+  return popiReceiptRowSchema.parse(payload)
+}
+
+export async function listPopiReceiptAudit(rawInput: unknown = {}) {
+  const input = listPopiReceiptAuditInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    limit: String(input.limit),
+    offset: String(input.offset),
+  })
+  if (input.receiptId) params.set('receipt_id', input.receiptId)
+  return popiReceiptAuditPageSchema.parse(
+    await platformAdminRequest(`${BASE}/receipt-audit?${params}`),
+  )
 }
 
 export async function mintPopiReceipt(rawInput: unknown, actor: string) {

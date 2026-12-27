@@ -1,7 +1,7 @@
 """Prompt-injection-hardened Multi-Model Council evaluator for SN118 PoPI / PoBI.
 
 Evaluates Stage-1 gate-passing Agent and Generator submissions against the
-public PoPI rubric and the live Public Shipped-Capabilities Catalog using
+public PoPI rubric and the public catalog of shipped and rewarded features using
 two or more independent model families grading **blind** to each other.
 
 Design invariants:
@@ -64,6 +64,7 @@ from ditto.api_models.popi import (
     PopiEvaluationRecordRequest,
     PopiEvaluationRow,
     PopiImpactTier,
+    PopiReceiptState,
     PopiRejectionCode,
     PopiTrack,
 )
@@ -158,6 +159,11 @@ _PRIVATE_INTERNAL_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"\bpkg/(?:api|services|codemode|internal)/[A-Za-z0-9_./:-]+"),
     re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._-]{16,})"),
 )
+_CATALOG_STATUS: Final[dict[PopiReceiptState, str]] = {
+    "confirmed": "already rewarded, not merged yet",
+    "merged": "already rewarded, merged, not live yet",
+    "live": "live",
+}
 _JSON_FENCE_RE: Final = re.compile(
     r"^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$", flags=re.IGNORECASE
 )
@@ -670,7 +676,7 @@ def _security_rubric_for_repo(target_repo: str) -> str:
         "rationale.\n"
         "- novelty_score (1-5): Does the submission uncover a previously unknown "
         "vulnerability or add a genuinely new defense-in-depth control not already "
-        "in the Public Shipped-Capabilities Catalog?\n"
+        "in the Public Capabilities Catalog?\n"
         "- generalizability_score (1-5): Is the PoC/fix reproducible, root-cause "
         "accurate, and backed by regression tests?\n"
         f"- product_fit_score (1-5): Does the patch cleanly harden {target_repo} "
@@ -749,7 +755,7 @@ def build_council_prompts(
         rubric_block = (
             "RUBRIC:\n"
             "- novelty_score (1-5): Does the diff introduce a genuinely new, "
-            "non-trivial mechanism not already in the Public Shipped-Capabilities "
+            "non-trivial mechanism not already in the Public Capabilities "
             "Catalog?\n"
             "- generalizability_score (1-5): Does the mechanism generalize to real "
             "users / production workloads rather than overfitting to benchmark "
@@ -781,7 +787,8 @@ def build_council_prompts(
         "- rejection_code (REQUIRED when decision == 'reject', MUST be null "
         "when decision == 'accept'):\n"
         "  - ALREADY_SHIPPED_IN_PRODUCT: Substantially duplicates an item in "
-        "the Public Shipped-Capabilities Catalog (set cited_capability_slug).\n"
+        "the Public Capabilities Catalog, whether it is live or was already "
+        "rewarded and is not live yet (set cited_capability_slug).\n"
         "  - OVERFIT_OR_BENCH_SPECIFIC: Relies on benchmark templates, "
         "hardcoded app/entity tables, or narrow test-suite artifacts.\n"
         "  - NO_MATERIAL_NOVELTY: Trivial tweaks, cosmetic refactors, or "
@@ -806,7 +813,8 @@ def build_council_prompts(
 
     if capabilities:
         catalog_lines = [
-            f"- slug={cap.slug} | track={cap.track} | title={cap.title} | "
+            f"- slug={cap.slug} | track={cap.track} | "
+            f"status={_CATALOG_STATUS[cap.state]} | title={cap.title} | "
             f"summary={cap.summary[:240]}"
             for cap in capabilities
         ]
@@ -816,7 +824,8 @@ def build_council_prompts(
 
     user_prompt = (
         f"TRACK: {track}\n\n"
-        f"PUBLIC SHIPPED-CAPABILITIES CATALOG (authoritative prior art):\n"
+        "PUBLIC CAPABILITIES CATALOG (authoritative prior art: live features and "
+        "features already rewarded to a miner):\n"
         f"{catalog_block}\n\n"
         f"<{diff_tag}>\n"
         f"{bundle.code_diff}\n"
@@ -1552,6 +1561,14 @@ def _select_cited_capability(
     return best_slug, catalog_by_slug[best_slug].blog_post_url
 
 
+def _name_unpublished_citation(rationale: str, cited: PopiCapabilityRow | None) -> str:
+    """Say which feature was duplicated when there is no blog post to link to."""
+    if cited is None or cited.blog_post_url is not None:
+        return rationale
+    note = f"Duplicates {cited.title} ({cited.slug}): {_CATALOG_STATUS[cited.state]}. "
+    return sanitize_public_rationale(note + rationale, max_len=2000)
+
+
 def _synthesize_public_rationale(
     *,
     consensus: CouncilConsensus,
@@ -1766,11 +1783,14 @@ class PopiCouncilEvaluator:
                 council_status="rejected",
                 recommended_tier=None,
                 rejection_code=rej_code,
-                public_rationale=_synthesize_public_rationale(
-                    consensus="unanimous_reject",
-                    votes=votes,
-                    failures=(),
-                    nonce=bundle.nonce,
+                public_rationale=_name_unpublished_citation(
+                    _synthesize_public_rationale(
+                        consensus="unanimous_reject",
+                        votes=votes,
+                        failures=(),
+                        nonce=bundle.nonce,
+                    ),
+                    catalog_by_slug.get(cited_slug or ""),
                 ),
                 cited_capability_slug=cited_slug,
                 cited_blog_url=cited_url,
@@ -1874,11 +1894,14 @@ class PopiCouncilEvaluator:
                 council_status="rejected",
                 recommended_tier=None,
                 rejection_code=rej_code,
-                public_rationale=_synthesize_public_rationale(
-                    consensus="tiebreaker_reject",
-                    votes=all_votes,
-                    failures=(),
-                    nonce=bundle.nonce,
+                public_rationale=_name_unpublished_citation(
+                    _synthesize_public_rationale(
+                        consensus="tiebreaker_reject",
+                        votes=all_votes,
+                        failures=(),
+                        nonce=bundle.nonce,
+                    ),
+                    catalog_by_slug.get(cited_slug or ""),
                 ),
                 cited_capability_slug=cited_slug,
                 cited_blog_url=cited_url,
@@ -1913,7 +1936,7 @@ class PopiCouncilEvaluator:
         dry_run: bool = False,
         now: datetime | None = None,
     ) -> tuple[CouncilEvaluationResult, PopiEvaluationRow | None]:
-        """Load live capabilities from Postgres, run council, and optionally persist."""
+        """Load the catalog from Postgres, run council, and optionally persist."""
         capabilities = await load_live_capabilities(session)
         settings, _ = await popi_lane.load_settings(session)
         result = await self.evaluate(
@@ -1936,12 +1959,16 @@ class PopiCouncilEvaluator:
 async def load_live_capabilities(
     session: AsyncSession,
 ) -> list[PopiCapabilityRow]:
-    """Load the live Public Shipped-Capabilities Catalog from Postgres."""
+    """Load the current catalog: live features and rewarded ones not yet live.
+
+    A rewarded security fix that has not landed is left out, because judges write
+    public rationales.
+    """
     cap_rows = (
         await session.scalars(
-            select(PopiCapability).order_by(
-                PopiCapability.shipped_at.desc(), PopiCapability.slug.asc()
-            )
+            select(PopiCapability)
+            .where(popi_lane.describable_capability())
+            .order_by(PopiCapability.shipped_at.desc(), PopiCapability.slug.asc())
         )
     ).all()
     return [popi_lane.capability_to_row(c) for c in cap_rows]
