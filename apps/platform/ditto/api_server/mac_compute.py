@@ -2,13 +2,14 @@
 
 Implements:
 1. Pure-Python ``cryptography`` ECDSA-P256-SHA256 verification of ``mac-runner``
-   ``v1.26.0`` / ``v1.26.1`` ``AttestationReport`` payloads (supporting both
+   ``AttestationReport`` payloads (supporting both
    Apple ``JSONEncoder``'s escaped ``\\/`` canonicalization and unescaped ``/``).
 2. Fail-closed independent host security posture verification (SIP, SSV,
    Full Boot Security, Hardened Runtime, no ``get-task-allow``, no debugger,
    Secure Enclave key backing, VM lockdown compliance, Team ID & binary SHA-256
    pinning, and optional strict MDM).
-3. Single-use replay-protected 32-byte hex challenges.
+3. Single-use replay-protected 32-byte hex challenges, and heartbeats signed by
+   the registered node key with a strictly increasing sequence.
 4. Deterministic Shadow Weight Engine (IM v2) combining:
    - Apple Silicon hardware & capacity scoring with anti-gaming caps
    - Multi-window uptime (24h + 7d), consecutive streak ramp, and unscheduled
@@ -50,6 +51,7 @@ from ditto.api_models.mac_compute import (
     MacComputeChallengeResponse,
     MacComputeHeartbeatRequest,
     MacComputeHotkeyWeightRow,
+    MacComputeJobIsolation,
     MacComputeLeaderboardResponse,
     MacComputeLeaseOutcomePage,
     MacComputeLeaseOutcomeRequest,
@@ -89,6 +91,10 @@ LEASE_OUTCOME_LOOKBACK_DAYS: Final = 30
 # Heartbeats arrive every 30s. A node silent for this long is offline: it earns
 # no shadow weight and its slots are not counted as capacity.
 NODE_OFFLINE_AFTER_SECONDS: Final = 900
+HEARTBEAT_SIGNATURE_DOMAIN: Final = "mac-runner:sn118-heartbeat:v1"
+HEARTBEAT_MAX_AGE_MS: Final = 120_000
+HEARTBEAT_MAX_FUTURE_MS: Final = 60_000
+_ISOLATION_BLOCK_PREFIX: Final = "job-isolation-"
 
 _TIER_RANK: Final[dict[str, int]] = {
     "tier1": 1,
@@ -178,6 +184,7 @@ class AttestationVerificationResult:
     tier2_strict_mdm_eligible: bool
     runner_binary_sha256: str | None
     team_identifier: str | None
+    job_isolation: MacComputeJobIsolation
     blocking_reasons: tuple[str, ...]
     failure_reasons: tuple[str, ...]
 
@@ -399,6 +406,7 @@ def verify_mac_runner_attestation(
     )
     effective_binary_sha: str | None = top_binary_sha_norm
     team_identifier: str | None = None
+    job_isolation: MacComputeJobIsolation = "unattested"
 
     if not isinstance(posture, dict):
         tier2_blocks.append("missing-host-security-posture")
@@ -492,8 +500,22 @@ def verify_mac_runner_attestation(
             tier2_blocks.append("debugger-attached-p-traced")
         if posture.get("secureEnclaveKeyBacked") is not True:
             tier2_blocks.append("posture-secure-enclave-flag-false")
-        if posture.get("vmLockdownCompliant") is not True:
-            tier2_blocks.append("vm-tier2-lockdown-not-enforced")
+
+        # 7e-2. Runners before v1.30 set vmLockdownCompliant even with no VM, so
+        # Tier 2 also needs the explicit statement of where jobs run.
+        raw_isolation = posture.get("jobIsolation")
+        if raw_isolation == "virtual-machine":
+            job_isolation = "virtual-machine"
+            if posture.get("vmLockdownCompliant") is not True:
+                tier2_blocks.append(f"{_ISOLATION_BLOCK_PREFIX}vm-not-locked-down")
+        elif raw_isolation == "os-sandbox":
+            job_isolation = "os-sandbox"
+            tier2_blocks.append(f"{_ISOLATION_BLOCK_PREFIX}os-sandbox-only")
+        elif raw_isolation == "none":
+            job_isolation = "none"
+            tier2_blocks.append(f"{_ISOLATION_BLOCK_PREFIX}no-job-runtime")
+        else:
+            tier2_blocks.append(f"{_ISOLATION_BLOCK_PREFIX}not-attested")
 
         # 7f. Optional Strict MDM posture
         mdm = posture.get("mdm")
@@ -523,7 +545,11 @@ def verify_mac_runner_attestation(
     )
     active_failures: list[str] = list(crypto_failures)
     if _TIER_RANK[required_tier] >= _TIER_RANK["tier2"]:
-        active_failures.extend(tier2_blocks)
+        # A sound host whose jobs are not VM-isolated may register so its work is
+        # recorded. It is listed as Tier 1, which node_meets_policy scores at zero.
+        active_failures.extend(
+            b for b in tier2_blocks if not b.startswith(_ISOLATION_BLOCK_PREFIX)
+        )
     if _TIER_RANK[required_tier] >= _TIER_RANK["tier2-mdm"]:
         active_failures.extend(mdm_blocks)
 
@@ -555,6 +581,7 @@ def verify_mac_runner_attestation(
         tier2_strict_mdm_eligible=tier2_strict_mdm_eligible,
         runner_binary_sha256=effective_binary_sha,
         team_identifier=team_identifier,
+        job_isolation=job_isolation,
         blocking_reasons=_dedupe(blocking),
         failure_reasons=_dedupe(active_failures),
     )
@@ -1209,6 +1236,7 @@ def node_to_row(
         runner_binary_sha256=node.runner_binary_sha256,
         team_identifier=node.team_identifier,
         blocking_reasons=list(node.blocking_reasons or []),
+        job_isolation=node.job_isolation,  # type: ignore[arg-type]
         status=effective_node_status(node, now=now),  # type: ignore[arg-type]
         last_attestation_at=node.last_attestation_at,
         last_heartbeat_at=node.last_heartbeat_at,
@@ -1338,13 +1366,13 @@ async def register_node(
             .where(MacComputeNode.node_fingerprint == verdict.node_fingerprint)
             .with_for_update()
         )
-        if by_fp is not None and by_fp.node_id != verdict.node_id:
-            if by_fp.owner_hotkey != payload.miner_hotkey:
-                raise HTTPException(
-                    status_code=409,
-                    detail="hardware fingerprint already registered to another hotkey",
-                )
-            existing = by_fp
+        if by_fp is not None:
+            # The fingerprint and hotkey are both public, so neither proves the
+            # caller holds the registered key. Never re-key a node on them.
+            raise HTTPException(
+                status_code=409,
+                detail="hardware fingerprint already registered with another node key",
+            )
 
     if existing is None:
         node = MacComputeNode(
@@ -1368,6 +1396,7 @@ async def register_node(
             runner_binary_sha256=verdict.runner_binary_sha256,
             team_identifier=verdict.team_identifier,
             blocking_reasons=list(verdict.blocking_reasons),
+            job_isolation=verdict.job_isolation,
             status="active",
             last_attestation_at=ts,
             last_heartbeat_at=ts,
@@ -1410,6 +1439,7 @@ async def register_node(
         existing.runner_binary_sha256 = verdict.runner_binary_sha256
         existing.team_identifier = verdict.team_identifier
         existing.blocking_reasons = list(verdict.blocking_reasons)
+        existing.job_isolation = verdict.job_isolation
         if existing.status != "revoked":
             existing.status = "active"
         existing.last_attestation_at = ts
@@ -1422,13 +1452,70 @@ async def register_node(
     return node_to_row(node, settings=settings, fleet=fleet, now=ts)
 
 
+def heartbeat_signing_bytes(payload: MacComputeHeartbeatRequest) -> bytes:
+    """Bytes the node key signs. Field order and spelling are the wire contract."""
+    slots = payload.max_vm_slots
+    return "\n".join(
+        (
+            HEARTBEAT_SIGNATURE_DOMAIN,
+            f"node_id={payload.node_id}",
+            f"miner_hotkey={payload.miner_hotkey}",
+            f"sequence={payload.sequence}",
+            f"available_vm_slots={payload.available_vm_slots}",
+            f"max_vm_slots={'' if slots is None else slots}",
+            f"paused={int(payload.paused)}",
+            f"draining={int(payload.draining)}",
+            f"unscheduled_restart={int(payload.unscheduled_restart)}",
+            f"challenge={payload.challenge or ''}",
+        )
+    ).encode("ascii")
+
+
+def _verify_heartbeat(
+    node: MacComputeNode, payload: MacComputeHeartbeatRequest, *, now: datetime
+) -> None:
+    """Require a fresh, never-seen heartbeat signed by the node's registered key."""
+    pub_key, _, _, _ = _load_p256_public_key(
+        public_key_base64=node.public_key_base64, public_key_pem=node.public_key_pem
+    )
+    try:
+        if pub_key is None:
+            raise ValueError("node has no usable public key")
+        pub_key.verify(
+            base64.b64decode(payload.signature_base64, validate=True),
+            heartbeat_signing_bytes(payload),
+            ec.ECDSA(hashes.SHA256()),
+        )
+    except (InvalidSignature, ValueError):
+        raise HTTPException(
+            status_code=403, detail="heartbeat signature is invalid"
+        ) from None
+
+    age_ms = int(now.timestamp() * 1000) - payload.sequence
+    if age_ms > HEARTBEAT_MAX_AGE_MS or age_ms < -HEARTBEAT_MAX_FUTURE_MS:
+        raise HTTPException(
+            status_code=403,
+            detail="heartbeat sequence is not current; check the Mac's clock",
+        )
+    if payload.sequence <= int(node.last_heartbeat_sequence):
+        raise HTTPException(
+            status_code=409, detail="heartbeat sequence already used (replay)"
+        )
+
+
+def _accrue_window(current: int, *, step: int, missed: int, window: int) -> int:
+    """Add observed time and let unobserved time age out of a rolling window."""
+    kept = int(current * max(0.0, 1.0 - missed / window))
+    return min(window, kept + step)
+
+
 async def heartbeat_node(
     session: AsyncSession,
     payload: MacComputeHeartbeatRequest,
     *,
     now: datetime | None = None,
 ) -> MacComputeNodeRow:
-    """Update slots, continuity, drain/pause state, and optional attestation."""
+    """Verify a signed heartbeat, then update slots, uptime and drain/pause state."""
     ts = _as_utc(now or datetime.now(UTC))
     settings, _ = await load_settings(session)
     node = await session.get(MacComputeNode, payload.node_id, with_for_update=True)
@@ -1440,6 +1527,8 @@ async def heartbeat_node(
         )
     if node.status == "revoked":
         raise HTTPException(status_code=403, detail="Mac Compute node is revoked")
+    _verify_heartbeat(node, payload, now=ts)
+    node.last_heartbeat_sequence = payload.sequence
 
     if payload.attestation_report is not None:
         if payload.challenge is None:
@@ -1474,6 +1563,7 @@ async def heartbeat_node(
         node.runner_binary_sha256 = verdict.runner_binary_sha256
         node.team_identifier = verdict.team_identifier
         node.blocking_reasons = list(verdict.blocking_reasons)
+        node.job_isolation = verdict.job_isolation
         node.last_attestation_at = ts
 
     if payload.max_vm_slots is not None:
@@ -1481,8 +1571,6 @@ async def heartbeat_node(
     node.available_vm_slots = min(
         node.max_vm_slots, max(0, int(payload.available_vm_slots))
     )
-    if payload.metal_gflops is not None:
-        node.metal_gflops = float(payload.metal_gflops)
 
     # Multi-window uptime & continuity accrual
     delta = 0
@@ -1490,35 +1578,22 @@ async def heartbeat_node(
         prev = _as_utc(node.last_heartbeat_at)
         delta = max(0, int((ts - prev).total_seconds()))
 
-    restart_triggered = bool(payload.unscheduled_restart)
-
-    if payload.unscheduled_restarts_7d is not None:
-        node.unscheduled_restarts_7d = int(payload.unscheduled_restarts_7d)
-    elif restart_triggered:
+    if payload.unscheduled_restart:
         node.unscheduled_restarts_7d = int(node.unscheduled_restarts_7d) + 1
 
     # Cap per-heartbeat accrual at 300s so stale nodes cannot jump to 24h/7d in one hop
-    step = min(delta, 300) if not restart_triggered else 0
-
-    if payload.uptime_seconds_24h is not None:
-        node.uptime_seconds_24h = int(payload.uptime_seconds_24h)
-    elif not payload.paused and not payload.draining:
-        node.uptime_seconds_24h = min(86_400, int(node.uptime_seconds_24h) + step)
-
-    if payload.uptime_seconds_7d is not None:
-        node.uptime_seconds_7d = int(payload.uptime_seconds_7d)
-    elif payload.uptime_seconds_24h is not None:
-        node.uptime_seconds_7d = min(
-            604_800, max(int(node.uptime_seconds_7d), int(payload.uptime_seconds_24h))
-        )
-    elif not payload.paused and not payload.draining:
-        node.uptime_seconds_7d = min(604_800, int(node.uptime_seconds_7d) + step)
-
-    if payload.consecutive_uptime_seconds is not None:
-        node.consecutive_uptime_seconds = int(payload.consecutive_uptime_seconds)
-    elif restart_triggered:
+    counted = not (payload.unscheduled_restart or payload.paused or payload.draining)
+    step = min(delta, 300) if counted else 0
+    missed = delta - step
+    node.uptime_seconds_24h = _accrue_window(
+        int(node.uptime_seconds_24h), step=step, missed=missed, window=86_400
+    )
+    node.uptime_seconds_7d = _accrue_window(
+        int(node.uptime_seconds_7d), step=step, missed=missed, window=604_800
+    )
+    if payload.unscheduled_restart:
         node.consecutive_uptime_seconds = 0
-    elif not payload.paused and not payload.draining:
+    else:
         node.consecutive_uptime_seconds = int(node.consecutive_uptime_seconds) + step
 
     if payload.draining:

@@ -19626,12 +19626,18 @@ class MacComputeNode(Base):
     blocking_reasons: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, default=list
     )
+    job_isolation: Mapped[str] = mapped_column(
+        Text, nullable=False, default="unattested", server_default="unattested"
+    )
     status: Mapped[str] = mapped_column(Text, nullable=False, default="active")
     last_attestation_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
     )
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
+    )
+    last_heartbeat_sequence: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
     )
     uptime_seconds_24h: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     uptime_seconds_7d: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

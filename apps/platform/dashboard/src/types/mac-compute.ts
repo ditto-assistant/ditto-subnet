@@ -5,6 +5,7 @@ export type MacComputeMode = "off" | "shadow" | "hybrid" | "enforce";
 export type MacComputeTier = "tier1" | "tier2" | "tier2-mdm";
 export type MacComputeNodeSource = "ditto_desktop_sidecar" | "standalone_miner";
 export type MacComputeKeyBacking = "secure-enclave" | "software-fallback";
+export type MacComputeJobIsolation = "virtual-machine" | "os-sandbox" | "none" | "unattested";
 export type MacComputeNodeStatus = "active" | "offline" | "paused" | "drained" | "revoked";
 
 export interface MacComputeScoreBreakdown {
@@ -45,6 +46,7 @@ export interface MacComputeNodeRow {
   runner_binary_sha256: string | null;
   team_identifier: string | null;
   blocking_reasons: string[];
+  job_isolation?: MacComputeJobIsolation;
   status: MacComputeNodeStatus;
   last_attestation_at: string | null;
   last_heartbeat_at: string | null;

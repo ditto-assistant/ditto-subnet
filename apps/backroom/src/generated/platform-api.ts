@@ -38431,7 +38431,10 @@ export interface components {
         };
         /**
          * MacComputeHeartbeatRequest
-         * @description Periodic liveness/slot heartbeat with continuity & optional fresh attestation.
+         * @description Liveness/slot heartbeat signed by the node's registered attestation key.
+         *
+         *     ``node_id`` and ``miner_hotkey`` are public, so the signature is what proves
+         *     the sender. Uptime is measured by the server and cannot be supplied here.
          */
         MacComputeHeartbeatRequest: {
             attestation_report?: components["schemas"]["MacComputeAttestationReportWire"] | null;
@@ -38439,8 +38442,6 @@ export interface components {
             available_vm_slots: number;
             /** Challenge */
             challenge?: string | null;
-            /** Consecutive Uptime Seconds */
-            consecutive_uptime_seconds?: number | null;
             /**
              * Draining
              * @default false
@@ -38448,8 +38449,6 @@ export interface components {
             draining: boolean;
             /** Max Vm Slots */
             max_vm_slots?: number | null;
-            /** Metal Gflops */
-            metal_gflops?: number | null;
             /** Miner Hotkey */
             miner_hotkey: string;
             /** Node Id */
@@ -38459,17 +38458,15 @@ export interface components {
              * @default false
              */
             paused: boolean;
+            /** Sequence */
+            sequence: number;
+            /** Signature Base64 */
+            signature_base64: string;
             /**
              * Unscheduled Restart
              * @default false
              */
             unscheduled_restart: boolean;
-            /** Unscheduled Restarts 7D */
-            unscheduled_restarts_7d?: number | null;
-            /** Uptime Seconds 24H */
-            uptime_seconds_24h?: number | null;
-            /** Uptime Seconds 7D */
-            uptime_seconds_7d?: number | null;
         };
         /**
          * MacComputeHostCapabilities
@@ -38695,6 +38692,12 @@ export interface components {
             consecutive_uptime_seconds: number;
             /** Hardware Model */
             hardware_model: string;
+            /**
+             * Job Isolation
+             * @default unattested
+             * @enum {string}
+             */
+            job_isolation: "virtual-machine" | "os-sandbox" | "none" | "unattested";
             /**
              * Key Backing
              * @enum {string}

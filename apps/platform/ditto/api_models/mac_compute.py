@@ -20,6 +20,9 @@ MacComputeTier = Literal["tier1", "tier2", "tier2-mdm"]
 MacComputeNodeSource = Literal["ditto_desktop_sidecar", "standalone_miner"]
 MacComputeKeyBacking = Literal["secure-enclave", "software-fallback"]
 MacComputeNodeStatus = Literal["active", "offline", "paused", "drained", "revoked"]
+# Where a node says its jobs run. Only ``virtual-machine`` separates a job from the
+# operator's account; ``unattested`` covers runners too old to report it.
+MacComputeJobIsolation = Literal["virtual-machine", "os-sandbox", "none", "unattested"]
 MacComputeProbeType = Literal["liveness", "attestation", "benchmark", "network"]
 MacComputeLeaseOutcomeType = Literal[
     "lease_completed",
@@ -380,30 +383,24 @@ class MacComputeRegisterRequest(BaseModel):
 
 
 class MacComputeHeartbeatRequest(BaseModel):
-    """Periodic liveness/slot heartbeat with continuity & optional fresh attestation."""
+    """Liveness/slot heartbeat signed by the node's registered attestation key.
+
+    ``node_id`` and ``miner_hotkey`` are public, so the signature is what proves
+    the sender. Uptime is measured by the server and cannot be supplied here.
+    """
 
     model_config = ConfigDict(extra="ignore")
 
-    node_id: Annotated[str, Field(min_length=1, max_length=128)]
-    miner_hotkey: Annotated[str, Field(min_length=1, max_length=128)]
+    node_id: Annotated[str, Field(pattern=r"^node-[0-9a-f]{32}$")]
+    miner_hotkey: Annotated[str, Field(pattern=r"^[!-~]{1,128}$")]
     available_vm_slots: Annotated[int, Field(ge=0, le=64)]
     max_vm_slots: Annotated[int | None, Field(default=None, ge=0, le=64)] = None
     paused: bool = False
     draining: bool = False
     unscheduled_restart: bool = False
-    uptime_seconds_24h: Annotated[int | None, Field(default=None, ge=0, le=86400)] = (
-        None
-    )
-    uptime_seconds_7d: Annotated[int | None, Field(default=None, ge=0, le=604800)] = (
-        None
-    )
-    consecutive_uptime_seconds: Annotated[int | None, Field(default=None, ge=0)] = None
-    unscheduled_restarts_7d: Annotated[
-        int | None, Field(default=None, ge=0, le=10_000)
-    ] = None
-    metal_gflops: Annotated[
-        float | None, Field(default=None, ge=0.0, allow_inf_nan=False)
-    ] = None
+    # Sender's Unix time in milliseconds. Must increase with every heartbeat.
+    sequence: Annotated[int, Field(gt=0, le=2**53 - 1)]
+    signature_base64: Annotated[str, Field(min_length=1, max_length=1024)]
     challenge: _Hex64 | None = None
     attestation_report: MacComputeAttestationReportWire | None = None
 
@@ -431,6 +428,7 @@ class MacComputeNodeRow(BaseModel):
     runner_binary_sha256: str | None = None
     team_identifier: str | None = None
     blocking_reasons: list[str] = Field(default_factory=list)
+    job_isolation: MacComputeJobIsolation = "unattested"
     status: MacComputeNodeStatus
     last_attestation_at: datetime | None = None
     last_heartbeat_at: datetime | None = None
