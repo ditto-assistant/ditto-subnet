@@ -368,6 +368,7 @@ async def adopt_carryover_agent(
                     func.coalesce(func.max(BenchmarkRolloutCarryover.position), 0)
                 ).where(BenchmarkRolloutCarryover.rollout_id == rollout.rollout_id)
             )
+            or 0
         )
         + 1
     )

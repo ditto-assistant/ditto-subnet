@@ -62,26 +62,31 @@ PREFERRED = {"on_preferred": 140, "off_preferred": 60, "ties": 0}
         (NEUTRAL, "neutral"),
         (HARM, "harm"),
         # Exactly 2 points, which is not exact in binary floating point.
-        (GAIN | {"on_value": 0.72, "interval_low": 0.001}, "gain"),
+        ({**GAIN, "on_value": 0.72, "interval_low": 0.001}, "gain"),
         # Real but smaller than the smallest gain that counts.
-        (GAIN | {"on_value": 0.71, "interval_low": 0.001}, "neutral"),
+        ({**GAIN, "on_value": 0.71, "interval_low": 0.001}, "neutral"),
         # Interval touches zero.
-        (GAIN | {"interval_low": 0.0}, "neutral"),
-        (HARM | {"interval_high": 0.0}, "not_measured"),
+        ({**GAIN, "interval_low": 0.0}, "neutral"),
+        ({**HARM, "interval_high": 0.0}, "not_measured"),
         # A small drop whose interval excludes zero is still a drop.
         (
-            HARM | {"on_value": 0.696, "interval_low": -0.007, "interval_high": -0.001},
+            {
+                **HARM,
+                "on_value": 0.696,
+                "interval_low": -0.007,
+                "interval_high": -0.001,
+            },
             "harm",
         ),
         # Too little data is never neutral, and never a gain.
-        (NEUTRAL | {"sample_size": 999}, "not_measured"),
-        (GAIN | {"sample_size": 999}, "not_measured"),
-        (GAIN | {"confidence_level": 0.90}, "not_measured"),
+        ({**NEUTRAL, "sample_size": 999}, "not_measured"),
+        ({**GAIN, "sample_size": 999}, "not_measured"),
+        ({**GAIN, "confidence_level": 0.90}, "not_measured"),
         # A drop of exactly 1 point is allowed; more than that is not.
-        (NEUTRAL | {"interval_low": -0.01, "interval_high": 0.01}, "neutral"),
+        ({**NEUTRAL, "interval_low": -0.01, "interval_high": 0.01}, "neutral"),
         # Enough samples, but too noisy to rule out a 1 point drop.
-        (NEUTRAL | {"interval_low": -0.011, "interval_high": 0.011}, "not_measured"),
-        (NEUTRAL | {"interval_low": -0.04, "interval_high": 0.04}, "not_measured"),
+        ({**NEUTRAL, "interval_low": -0.011, "interval_high": 0.011}, "not_measured"),
+        ({**NEUTRAL, "interval_low": -0.04, "interval_high": 0.04}, "not_measured"),
     ],
 )
 def test_outcomes(changes: dict[str, Any], expected: str) -> None:
@@ -221,7 +226,7 @@ async def test_unmeasured_agent_receipt_is_refused_and_writes_nothing(
         (NEUTRAL, None, 409),
         (NEUTRAL, {"on_preferred": 100, "off_preferred": 100}, 409),
         (HARM, PREFERRED, 409),
-        (GAIN | {"sample_size": 50}, PREFERRED, 409),
+        ({**GAIN, "sample_size": 50}, PREFERRED, 409),
     ],
 )
 async def test_mint_follows_the_measured_outcome(
@@ -438,7 +443,7 @@ async def test_invalid_records_are_refused(
 ) -> None:
     evaluation_id = await _evaluation(api)
     resp = await _record(
-        api, GAIN | {"evaluation_id": evaluation_id, "feature_slug": SLUG} | bad
+        api, {**GAIN, "evaluation_id": evaluation_id, "feature_slug": SLUG} | bad
     )
     assert resp.status_code == 422
 

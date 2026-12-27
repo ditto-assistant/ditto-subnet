@@ -1583,40 +1583,39 @@ async def record_result(
         scores_map = dict(season.king_scores or {})
         scores_map[run.base_id] = float(payload.score)
         season.king_scores = scores_map
-    elif sub is not None:
-        if sub.status in ACTIVE_STATUSES:
-            sub.status = "scored"
-            sub.updated_at = now
-            king_score = (season.king_scores or {}).get(sub.base_id)
-            eligible = is_crown_eligible(
-                score=float(payload.score),
-                king_score=float(king_score) if king_score is not None else None,
-                paired_z=payload.paired_z,
-                kl_tok=payload.kl_tok,
-                recitation_share=payload.recitation_share,
-                crown_margin=settings.crown_margin,
-                min_crown_z=settings.min_crown_z,
-                min_kl_tok=settings.min_kl_tok,
-                max_kl_tok=settings.max_kl_tok,
-                max_recitation_share=settings.max_recitation_share,
+    elif sub is not None and sub.status in ACTIVE_STATUSES:
+        sub.status = "scored"
+        sub.updated_at = now
+        king_score = (season.king_scores or {}).get(sub.base_id)
+        eligible = is_crown_eligible(
+            score=float(payload.score),
+            king_score=float(king_score) if king_score is not None else None,
+            paired_z=payload.paired_z,
+            kl_tok=payload.kl_tok,
+            recitation_share=payload.recitation_share,
+            crown_margin=settings.crown_margin,
+            min_crown_z=settings.min_crown_z,
+            min_kl_tok=settings.min_kl_tok,
+            max_kl_tok=settings.max_kl_tok,
+            max_recitation_share=settings.max_recitation_share,
+        )
+        if run.work_kind == "verify_full_retrain":
+            run.verification = {
+                **dict(run.verification or {}),
+                "passed": True,
+                "probe_kl_tok": payload.probe_kl_tok,
+            }
+            sub.verification_status = "verified"
+        elif run.work_kind == "eval_only" and sub.verification_lane == "optimistic":
+            next_work_kind = await _after_optimistic_eval(
+                session,
+                submission=sub,
+                run=run,
+                season=season,
+                settings=settings,
+                eligible=eligible,
+                now=now,
             )
-            if run.work_kind == "verify_full_retrain":
-                run.verification = {
-                    **dict(run.verification or {}),
-                    "passed": True,
-                    "probe_kl_tok": payload.probe_kl_tok,
-                }
-                sub.verification_status = "verified"
-            elif run.work_kind == "eval_only" and sub.verification_lane == "optimistic":
-                next_work_kind = await _after_optimistic_eval(
-                    session,
-                    submission=sub,
-                    run=run,
-                    season=season,
-                    settings=settings,
-                    eligible=eligible,
-                    now=now,
-                )
     return ResultOutcome(
         run=run,
         eligible=eligible

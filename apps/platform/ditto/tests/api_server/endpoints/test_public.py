@@ -3616,7 +3616,7 @@ class TestPublicActivity:
             cause_detail="lease_unavailable",
         ).model_dump(mode="json")
         concern_site = "src/PRIVATE_CONCERN_SITE.rs"
-        concern_notes = [
+        concern_notes: list[dict[str, object]] = [
             {
                 "kind": "concern",
                 "category": "none",

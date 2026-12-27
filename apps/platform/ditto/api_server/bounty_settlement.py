@@ -443,6 +443,7 @@ async def award_claim(
                         BountyObligation.asset == "alpha",
                     )
                 )
+                or 0
             )
             if awarded + amount_alpha_rao > pool:
                 raise HTTPException(

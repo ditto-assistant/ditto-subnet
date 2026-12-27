@@ -352,16 +352,15 @@ def _validate_example_for_method(
                 f"line {line_no}: DPO example requires 'prompt', 'chosen', "
                 "and 'rejected'",
             )
-    elif method == "grpo":
-        if not (
-            isinstance(obj.get("prompt"), (str, list))
-            and any(k in obj for k in ("verifier", "ground_truth"))
-        ):
-            raise ArtifactRejected(
-                "invalid_grpo_example",
-                f"line {line_no}: GRPO example requires 'prompt' and "
-                "verifier/ground-truth metadata",
-            )
+    elif method == "grpo" and not (
+        isinstance(obj.get("prompt"), (str, list))
+        and any(k in obj for k in ("verifier", "ground_truth"))
+    ):
+        raise ArtifactRejected(
+            "invalid_grpo_example",
+            f"line {line_no}: GRPO example requires 'prompt' and "
+            "verifier/ground-truth metadata",
+        )
 
 
 def _safe_bundle_path(root: Path, rel_path: str) -> Path:
