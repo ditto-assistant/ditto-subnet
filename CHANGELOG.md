@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.582.0 (2026-12-27)
+
+### Features
+
+- **platform,backroom**: Make receipt shipping details optional and log every change
+  ([#4021](https://github.com/ditto-assistant/ditto-subnet/pull/4021),
+  [`17d1ad6`](https://github.com/ditto-assistant/ditto-subnet/commit/17d1ad63962ae026795d63c6f531363874ff2832))
+
+
 ## v0.581.4 (2026-12-27)
 
 ### Bug Fixes
