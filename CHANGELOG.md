@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.592.0 (2026-12-27)
+
+### Features
+
+- **platform**: Let an operator give one free upload credit
+  ([#4046](https://github.com/ditto-assistant/ditto-subnet/pull/4046),
+  [`bb195a2`](https://github.com/ditto-assistant/ditto-subnet/commit/bb195a2187f25d48ffcdb2e80fbe3b9d5bcca868))
+
+
 ## v0.591.0 (2026-12-27)
 
 ### Features
