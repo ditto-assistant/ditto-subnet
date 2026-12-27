@@ -107,10 +107,30 @@ NOTES: Final[dict[str, str]] = {
     "later_changes_not_fully_compared": (
         "Some later changes to the same files could not be compared."
     ),
+    "link_moved": (
+        "The author's GitHub account is now linked to a different hotkey or "
+        "coldkey. The receipt still pays the one it was minted to."
+    ),
     "co_authors_not_all_identified": (
         "Some co-authors have no GitHub account in the commit record."
     ),
 }
+# Blockers that mean something was lost once a contribution had been eligible. The
+# merge and the hold cannot come undone.
+LOST_CODES: Final = frozenset(
+    {
+        "reverted",
+        "merge_not_on_default_branch",
+        "history_not_readable",
+        "author_is_staff",
+        "no_github_link",
+        "hotkey_owner_changed",
+        "hotkey_has_no_owner",
+        "payee_is_subnet_owner",
+        "cla_not_published",
+        "cla_not_signed",
+    }
+)
 WAITING_CODES: Final = frozenset({"not_merged", "hold_open"})
 
 

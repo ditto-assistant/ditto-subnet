@@ -101,8 +101,12 @@ look:
 - `co_authors_not_all_identified`: a co-author has no GitHub account in the record,
   so the conflict check cannot see them. Ask before you approve.
 
-Checks run only when someone runs them. A revert after a receipt is minted shows up
-at the next check, as `receipt_needs_review`.
+Platform also checks every open contribution and every active receipt once a day. If
+one was reverted, or lost a GitHub link or agreement, Backroom lists the reason under
+`attention`, and a scheduled workflow opens one public issue for the owner that gives
+only a count. It does the same when a daily check has not worked for 36 hours. **A
+person decides what to do:** nothing is revoked and no payout changes by itself.
+Rejecting the work or revoking the receipt clears the alert.
 
 If new evidence changes who is paid, what was merged, Ditto's verdict or the flags,
 earlier approvals stop counting. A new proposal or a rejection does the same.

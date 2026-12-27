@@ -147,10 +147,17 @@ export function PopiContributionsPanel({
                   {item.receipt_revoked && ' (revoked)'}
                 </p>
               )}
-              {item.receipt_needs_review && (
-                <p role="alert" className="mt-1 font-medium text-[var(--red)]">
-                  A later check no longer supports this receipt. Review it for revocation.
-                </p>
+              {item.attention.length > 0 && (
+                <div role="alert" className="mt-1 font-medium text-[var(--red)]">
+                  {item.receipt_needs_review
+                    ? 'A later check no longer supports this receipt. Review it for revocation.'
+                    : 'This contribution lost something it had. Review it.'}
+                  <ul className="list-disc pl-5">
+                    {item.attention.map((reason) => (
+                      <li key={reason.code}>{reason.message}</li>
+                    ))}
+                  </ul>
+                </div>
               )}
             </li>
           ))}

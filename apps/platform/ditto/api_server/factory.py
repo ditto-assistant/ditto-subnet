@@ -762,6 +762,22 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             if run_background_tasks:
                 await popi_council_loop.start()
 
+            from ditto.api_server.popi_contribution_recheck import (
+                ContributionRecheckLoop,
+            )
+
+            # Appends a daily check of open contributions and active receipts.
+            # Never revokes, decides or changes a payout.
+            contribution_recheck = ContributionRecheckLoop(
+                session_maker=app.state.session_maker,
+                github=app.state.github_link,
+                chain=app.state.chain,
+                netuid=app.state.config.chain.netuid,
+            )
+            stack.push_async_callback(contribution_recheck.aclose)
+            if run_background_tasks:
+                await contribution_recheck.start()
+
             validator_names = app.state.validator_names
             stack.push_async_callback(validator_names.aclose)
             # Built with the app (tests swap it); its pooled public lookup

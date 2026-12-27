@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ditto.api_models.http_errors import HttpErrorEnvelope
 from ditto.api_models.popi_contributions import (
     PopiContributionDecisionRequest,
+    PopiContributionHealth,
     PopiContributionMintRequest,
     PopiContributionPage,
     PopiContributionPreview,
@@ -25,6 +26,7 @@ from ditto.api_models.popi_contributions import (
     PopiContributionTaskView,
     PopiContributionView,
 )
+from ditto.api_server import popi_contribution_recheck as recheck
 from ditto.api_server import popi_contribution_rewards as rewards
 from ditto.api_server import popi_contributions as contributions
 from ditto.api_server.dependencies import get_session
@@ -212,6 +214,15 @@ async def public_popi_contribution_preview(
     """What merged contributions would have received. Nothing here is paid."""
     response.headers["Cache-Control"] = PUBLIC_CACHE_CONTROL
     return await _preview(request, session)
+
+
+@public_router.get("/health", response_model=PopiContributionHealth)
+async def public_popi_contribution_health(
+    response: Response, session: SessionDep
+) -> PopiContributionHealth:
+    """How many contributions need a person, without saying which."""
+    response.headers["Cache-Control"] = PUBLIC_CACHE_CONTROL
+    return await recheck.health(session)
 
 
 @public_router.get("/tasks", response_model=PopiContributionTaskPage)

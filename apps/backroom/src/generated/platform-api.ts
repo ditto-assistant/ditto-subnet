@@ -11056,6 +11056,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/public/popi/contributions/health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Public Popi Contribution Health
+         * @description How many contributions need a person, without saying which.
+         */
+        get: operations["public_popi_contribution_health_api_v1_public_popi_contributions_health_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/public/popi/contributions/preview": {
         parameters: {
             query?: never;
@@ -43519,6 +43539,25 @@ export interface components {
             /** Tier */
             tier?: ("T1" | "T2" | "T3") | null;
         };
+        /**
+         * PopiContributionHealth
+         * @description Public counts for an alert. They never say which contribution or whose.
+         */
+        PopiContributionHealth: {
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
+            /** Digest */
+            digest?: string | null;
+            /** Needs Attention */
+            needs_attention: number;
+            /** Overdue Checks */
+            overdue_checks: number;
+            /** Watched */
+            watched: number;
+        };
         /** PopiContributionMintRequest */
         PopiContributionMintRequest: {
             /** Confirmation */
@@ -43814,6 +43853,8 @@ export interface components {
          */
         PopiContributionView: {
             approval: components["schemas"]["PopiContributionApprovalView"];
+            /** Attention */
+            attention?: components["schemas"]["PopiContributionNote"][];
             /**
              * Contribution Id
              * Format: uuid
@@ -86011,6 +86052,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    public_popi_contribution_health_api_v1_public_popi_contributions_health_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiContributionHealth"];
                 };
             };
         };

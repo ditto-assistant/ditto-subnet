@@ -239,6 +239,8 @@ class PopiContributionView(BaseModel):
     receipt_revoked: bool = False
     # A receipt that a later check no longer supports.
     receipt_needs_review: bool = False
+    # Reverts and lost links or agreements that a person has to judge.
+    attention: list[PopiContributionNote] = Field(default_factory=list)
 
 
 class PopiContributionPage(BaseModel):
@@ -248,6 +250,21 @@ class PopiContributionPage(BaseModel):
     count: int
     limit: int
     offset: int
+
+
+class PopiContributionHealth(BaseModel):
+    """Public counts for an alert. They never say which contribution or whose."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    as_of: datetime
+    # Contributions that can still get a receipt or have an active one.
+    watched: int
+    needs_attention: int
+    # Not read for 36 hours, though each is due every 24.
+    overdue_checks: int
+    # Changes when the set of problems does. ``None`` when there are none.
+    digest: str | None = None
 
 
 class PopiContributionPreviewEntry(BaseModel):

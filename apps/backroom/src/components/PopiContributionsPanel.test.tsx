@@ -2,7 +2,7 @@
 
 import { cleanup, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { ContributionPreview } from '../lib/popi-contributions.schemas'
+import { type ContributionPreview, contributionSchema } from '../lib/popi-contributions.schemas'
 import { PopiContributionsPanel } from './PopiContributionsPanel'
 
 const page = { items: [], count: 0, limit: 200, offset: 0 }
@@ -57,6 +57,56 @@ describe('PopiContributionsPanel', () => {
     expect(screen.getByText('Hotkey not registered on SN118')).toBeTruthy()
     expect(screen.getByText('3.75% of PoPI')).toBeTruthy()
     expect(container.textContent?.toLowerCase()).not.toContain('earned')
+  })
+
+  it('says why a receipt needs a person and that one has to decide', () => {
+    const item = contributionSchema.parse({
+      contribution_id: 'c',
+      task: {
+        task_id: 't',
+        repo: 'ditto-assistant/ditto-subnet',
+        issue_number: 1,
+        issue_url: 'https://github.com/ditto-assistant/ditto-subnet/issues/1',
+        slug: 'fix-one',
+        title: 'Fix one',
+        scope: 'Scope.',
+        acceptance_evidence: 'A test.',
+        max_tier: 'T2',
+        task_digest: 'd',
+        published_at: '2026-12-10T00:00:00Z',
+      },
+      repo: 'ditto-assistant/ditto-subnet',
+      pr_number: 7,
+      pr_url: 'https://github.com/ditto-assistant/ditto-subnet/pull/7',
+      github_user_id: 1,
+      github_login: 'dev',
+      pr_created_at: '2026-12-11T00:00:00Z',
+      registered_by: 'operator@example.com',
+      registered_at: '2026-12-11T00:00:00Z',
+      approval: {
+        rejected: false,
+        ditto_review_counts: true,
+        human_approvals: 1,
+        human_approvals_required: 1,
+        rule: 'One person.',
+        approved: true,
+      },
+      decisions: [],
+      receipt_id: 'r',
+      receipt_revoked: false,
+      receipt_needs_review: true,
+      attention: [{ code: 'reverted', message: 'A later commit reverted it.' }],
+    })
+    render(
+      <PopiContributionsPanel
+        preview={preview}
+        contributions={{ ...page, items: [item], count: 1 }}
+        tasks={page}
+      />,
+    )
+    const alert = screen.getByRole('alert')
+    expect(alert.textContent).toContain('Review it for revocation')
+    expect(alert.textContent).toContain('A later commit reverted it.')
   })
 
   it('does not pass off an unknown registration as a registered hotkey', () => {

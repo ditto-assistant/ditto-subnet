@@ -1,0 +1,55 @@
+name: PoPI contribution monitor
+
+# Tells the owner when Platform's daily recheck finds that a merged contribution
+# was reverted or lost its GitHub link or agreement, or when the recheck stops.
+# It reads public counts only and changes nothing in Platform.
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: popi-contribution-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    if: github.repository == 'ditto-assistant/ditto-subnet' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: prod
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Report contributions that need a look
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Optional. Without it the public issue is still opened and assigned.
+          SLACK_OPS_WEBHOOK_URL: ${{ secrets.SLACK_OPS_WEBHOOK_URL }}
+        run: python3 -I scripts/popi_contribution_monitor.py
+
+      - name: Open an issue when the monitor itself fails
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          # The next run that works closes it by this title.
+          FAILED_TITLE: PoPI contribution monitor failed
+        run: |
+          set -euo pipefail
+          open="$(gh api --method GET "repos/$REPOSITORY/issues" \
+            -f state=open -f 'creator=github-actions[bot]' -F per_page=100 \
+            --jq '[.[] | select(.title == env.FAILED_TITLE)] | length')"
+          if [ "$open" -eq 0 ]; then
+            gh api --method POST "repos/$REPOSITORY/issues" \
+              -f title="$FAILED_TITLE" -f 'assignees[]=Peyton-Spencer' \
+              -f body="The monitor for merged contributions could not run, so a revert or a lost link could go unnoticed. See the workflow run. This issue closes itself when the monitor works again." \
+              --silent
+          fi
