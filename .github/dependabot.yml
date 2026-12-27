@@ -23,6 +23,11 @@ updates:
         update-types:
           - minor
           - patch
+    ignore:
+      # 0.31 moved the default API endpoint off api.wandb.ai, so an upgrade redirects
+      # validator telemetry. Take it deliberately, not in a group.
+      - dependency-name: wandb
+        versions: [">=0.31.0"]
 
   - package-ecosystem: gomod
     directory: /services/dittobench-api
