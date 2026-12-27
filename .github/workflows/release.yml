@@ -431,7 +431,7 @@ jobs:
       - name: Install Go for model-relay verification
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.5"
           cache-dependency-path: services/model-relay/go.sum
 
       - name: Gate model-relay release on exact merge source
@@ -506,7 +506,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.5"
           cache-dependency-path: services/dittobench-api/go.sum
 
       - name: Gate DittoBench API release on exact merge source
@@ -536,7 +536,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.5"
           cache-dependency-path: research/dittobench-datagen/go.mod
 
       - name: Gate DittoBench datagen release on exact merge source
@@ -618,7 +618,7 @@ jobs:
       - name: Install Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.5"
           cache: false
 
       - name: Gate CPM scorer release on exact merge source
@@ -1919,7 +1919,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.5"
           cache-dependency-path: services/dittobench-api/go.sum
       - name: Build the immutable scorer bundle
         env:
@@ -2060,7 +2060,7 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.5"
           cache-dependency-path: research/dittobench-datagen/go.mod
 
       - name: Verify the monorepo-tagged generate service
