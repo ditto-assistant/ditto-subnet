@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.590.1 (2026-12-27)
+
+### Bug Fixes
+
+- **platform**: Compare new agents with every season's agents in the copy gate
+  ([#4043](https://github.com/ditto-assistant/ditto-subnet/pull/4043),
+  [`babf541`](https://github.com/ditto-assistant/ditto-subnet/commit/babf5411da12b35f27c36a45ba843ea5bab255e6))
+
+
 ## v0.590.0 (2026-12-27)
 
 ### Features
