@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.581.2 (2026-12-27)
+
+### Performance Improvements
+
+- **model-relay**: Stop queuing on ticket and route rows
+  ([#1747](https://github.com/ditto-assistant/ditto-subnet/pull/1747),
+  [`a85fc09`](https://github.com/ditto-assistant/ditto-subnet/commit/a85fc0906aa314b10f7f2e5288441523a0069b4c))
+
+
 ## v0.581.1 (2026-12-27)
 
 ### Bug Fixes
