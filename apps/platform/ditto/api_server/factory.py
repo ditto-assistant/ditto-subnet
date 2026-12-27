@@ -208,6 +208,9 @@ from ditto.api_server.endpoints.admin_operator_diagnostic import (
     router as admin_operator_diagnostic_router,
 )
 from ditto.api_server.endpoints.admin_popi import router as admin_popi_router
+from ditto.api_server.endpoints.admin_popi_contributions import (
+    router as admin_popi_contributions_router,
+)
 from ditto.api_server.endpoints.edge import router as edge_router
 from ditto.api_server.endpoints.mac_compute import router as mac_compute_router
 from ditto.api_server.endpoints.public_popi import router as public_popi_router
@@ -1166,6 +1169,7 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(cathedral_eval_endpoints.public_router, prefix="/api/v1")
     # SN118 Proof of Product Improvement (PoPI / PoBI); default mode=off.
     app.include_router(admin_popi_router, prefix="/api/v1")
+    app.include_router(admin_popi_contributions_router, prefix="/api/v1")
     app.include_router(public_popi_router, prefix="/api/v1")
     # SN118 Shadow-Mode Mac Compute Sub-IM; default mode=shadow (0% live emissions).
     app.include_router(admin_mac_compute_router, prefix="/api/v1")

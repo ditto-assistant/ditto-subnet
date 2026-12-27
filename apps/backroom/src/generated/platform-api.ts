@@ -4453,6 +4453,88 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/popi/contributions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Popi Contributions
+         * @description Registered pull requests with their latest check, newest first.
+         */
+        get: operations["list_popi_contributions_api_v1_admin_popi_contributions_get"];
+        put?: never;
+        /**
+         * Register Popi Contribution
+         * @description Name a pull request for a task; its author and dates come from GitHub.
+         */
+        post: operations["register_popi_contribution_api_v1_admin_popi_contributions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/contributions/tasks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Popi Contribution Tasks */
+        get: operations["list_popi_contribution_tasks_api_v1_admin_popi_contributions_tasks_get"];
+        put?: never;
+        /**
+         * Publish Popi Contribution Task
+         * @description Publish a task for an open issue. Its terms can never be edited.
+         */
+        post: operations["publish_popi_contribution_task_api_v1_admin_popi_contributions_tasks_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/contributions/tasks/{task_id}/close": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Close Popi Contribution Task */
+        post: operations["close_popi_contribution_task_api_v1_admin_popi_contributions_tasks__task_id__close_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/contributions/{contribution_id}/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check Popi Contribution
+         * @description Read GitHub, the author's link and the agreement again, and record it.
+         */
+        post: operations["check_popi_contribution_api_v1_admin_popi_contributions__contribution_id__check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/popi/economics": {
         parameters: {
             query?: never;
@@ -43175,6 +43257,63 @@ export interface components {
             unmetered_bundles_count: number;
         };
         /**
+         * PopiContributionCheckView
+         * @description One reading of GitHub, the identity link and the contributor agreement.
+         */
+        PopiContributionCheckView: {
+            /** Blockers */
+            blockers: components["schemas"]["PopiContributionNote"][];
+            /**
+             * Check Id
+             * Format: uuid
+             */
+            check_id: string;
+            /**
+             * Checked At
+             * Format: date-time
+             */
+            checked_at: string;
+            /** Coldkey */
+            coldkey?: string | null;
+            /** Ditto Approved */
+            ditto_approved: boolean;
+            /** Evidence */
+            evidence: {
+                [key: string]: unknown;
+            };
+            /** Evidence Sha256 */
+            evidence_sha256: string;
+            /** Flags */
+            flags: components["schemas"]["PopiContributionNote"][];
+            /** Hold Ends At */
+            hold_ends_at?: string | null;
+            /** Hotkey */
+            hotkey?: string | null;
+            /** Merge Commit Sha */
+            merge_commit_sha?: string | null;
+            /** Merged At */
+            merged_at?: string | null;
+            /** Merged Head Sha */
+            merged_head_sha?: string | null;
+            /** Reverted */
+            reverted: boolean;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "blocked" | "waiting" | "ready";
+        };
+        /**
+         * PopiContributionNote
+         * @description One reason a contribution is blocked, waiting or needs a closer look.
+         */
+        PopiContributionNote: {
+            /** Code */
+            code: string;
+            /** Message */
+            message: string;
+        };
+        /**
          * PopiContributionOperator
          * @description The GitHub account behind one Backroom login, for conflict checks.
          */
@@ -43183,6 +43322,17 @@ export interface components {
             actor: string;
             /** Github User Id */
             github_user_id: number;
+        };
+        /** PopiContributionPage */
+        PopiContributionPage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["PopiContributionView"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
         };
         /**
          * PopiContributionPolicy
@@ -43226,6 +43376,136 @@ export interface components {
             target_active_credits: number;
             /** Target Repos */
             target_repos?: string[];
+        };
+        /**
+         * PopiContributionRegisterRequest
+         * @description Name a pull request for a task. Everything else is read from GitHub.
+         */
+        PopiContributionRegisterRequest: {
+            /** Pr Number */
+            pr_number: number;
+            /**
+             * Task Id
+             * Format: uuid
+             */
+            task_id: string;
+        };
+        /** PopiContributionTaskCloseRequest */
+        PopiContributionTaskCloseRequest: {
+            /** Reason */
+            reason: string;
+        };
+        /** PopiContributionTaskPage */
+        PopiContributionTaskPage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["PopiContributionTaskView"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /**
+         * PopiContributionTaskRequest
+         * @description Publish one task. Its terms can never be edited afterwards.
+         */
+        PopiContributionTaskRequest: {
+            /** Acceptance Evidence */
+            acceptance_evidence: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Issue Number */
+            issue_number: number;
+            /**
+             * Max Tier
+             * @enum {string}
+             */
+            max_tier: "T1" | "T2" | "T3";
+            /** Reason */
+            reason: string;
+            /** Repo */
+            repo: string;
+            /** Scope */
+            scope: string;
+            /** Slug */
+            slug: string;
+            /** Title */
+            title: string;
+        };
+        /**
+         * PopiContributionTaskView
+         * @description The public terms of a published task.
+         */
+        PopiContributionTaskView: {
+            /** Acceptance Evidence */
+            acceptance_evidence: string;
+            /** Closed At */
+            closed_at?: string | null;
+            /** Issue Number */
+            issue_number: number;
+            /** Issue Url */
+            issue_url: string;
+            /**
+             * Max Tier
+             * @enum {string}
+             */
+            max_tier: "T1" | "T2" | "T3";
+            /**
+             * Published At
+             * Format: date-time
+             */
+            published_at: string;
+            /** Repo */
+            repo: string;
+            /** Scope */
+            scope: string;
+            /** Slug */
+            slug: string;
+            /** Task Digest */
+            task_digest: string;
+            /**
+             * Task Id
+             * Format: uuid
+             */
+            task_id: string;
+            /** Title */
+            title: string;
+        };
+        /**
+         * PopiContributionView
+         * @description Operator view of one pull request offered for one task.
+         */
+        PopiContributionView: {
+            /**
+             * Contribution Id
+             * Format: uuid
+             */
+            contribution_id: string;
+            /** Github Login */
+            github_login: string;
+            /** Github User Id */
+            github_user_id: number;
+            latest_check?: components["schemas"]["PopiContributionCheckView"] | null;
+            /**
+             * Pr Created At
+             * Format: date-time
+             */
+            pr_created_at: string;
+            /** Pr Number */
+            pr_number: number;
+            /** Pr Url */
+            pr_url: string;
+            /**
+             * Registered At
+             * Format: date-time
+             */
+            registered_at: string;
+            /** Registered By */
+            registered_by: string;
+            /** Repo */
+            repo: string;
+            task: components["schemas"]["PopiContributionTaskView"];
         };
         /**
          * PopiCouncilBillingModeCost
@@ -72459,6 +72739,359 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_popi_contributions_api_v1_admin_popi_contributions_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiContributionPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    register_popi_contribution_api_v1_admin_popi_contributions_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiContributionRegisterRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiContributionView"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_popi_contribution_tasks_api_v1_admin_popi_contributions_tasks_get: {
+        parameters: {
+            query?: {
+                include_closed?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiContributionTaskPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    publish_popi_contribution_task_api_v1_admin_popi_contributions_tasks_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiContributionTaskRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiContributionTaskView"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+        };
+    };
+    close_popi_contribution_task_api_v1_admin_popi_contributions_tasks__task_id__close_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiContributionTaskCloseRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiContributionTaskView"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+        };
+    };
+    check_popi_contribution_api_v1_admin_popi_contributions__contribution_id__check_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                contribution_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiContributionView"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
                 };
             };
         };

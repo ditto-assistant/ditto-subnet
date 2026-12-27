@@ -6,6 +6,7 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from http.cookiejar import CookieJar, DefaultCookiePolicy
+from typing import Any
 from urllib.parse import urlencode, urlsplit
 
 import httpx
@@ -28,6 +29,8 @@ TOKEN_REVOCATION_DEADLINE_SECONDS = 15
 _SIGN_IN_TOKEN_ERRORS = frozenset({"bad_verification_code", "unverified_user_email"})
 # One public identity lookup, connection to body, before a bounty claim.
 PUBLIC_IDENTITY_DEADLINE_SECONDS = 30
+# One read of public repository data, connection to body.
+PUBLIC_READ_DEADLINE_SECONDS = 30
 # Backroom and the dashboard read account ids as JavaScript numbers, so a
 # larger id could be stored but never read back exactly.
 MAX_GITHUB_USER_ID = 2**53 - 1
@@ -70,6 +73,10 @@ class GithubProviderUnavailable(GithubLinkRejected):
     status, a malformed body. A provider fault to retry, never a decision by
     the miner or a verdict on an identity.
     """
+
+
+class GithubResourceMissing(Exception):
+    """GitHub answered that the public resource does not exist."""
 
 
 class GithubLinkClient:
@@ -333,4 +340,43 @@ class GithubLinkClient:
             # Provider exceptions and bodies can carry secrets. Discard them.
             raise GithubProviderUnavailable(
                 "GitHub account identity is unavailable; retry before claiming"
+            ) from None
+
+    async def public_json(
+        self, path: str, params: dict[str, str | int] | None = None
+    ) -> Any:
+        """Read public repository data with the app's own rate budget.
+
+        ``path`` starts with ``/`` and is built by the caller from validated
+        values. A missing resource raises ``GithubResourceMissing``. Everything
+        else that is not a usable answer, redirects included, raises
+        ``GithubProviderUnavailable``.
+        """
+        if not self.config.client_id or not self.config.client_secret:
+            raise GithubProviderUnavailable(
+                "reading GitHub requires configured OAuth app credentials"
+            )
+        try:
+            async with asyncio.timeout(PUBLIC_READ_DEADLINE_SECONDS):
+                response = await self._public_client().get(
+                    f"https://api.github.com{path}",
+                    params=params,
+                    auth=httpx.BasicAuth(
+                        self.config.client_id, self.config.client_secret
+                    ),
+                    headers={
+                        "Accept": "application/vnd.github+json",
+                        "X-GitHub-Api-Version": "2022-11-28",
+                    },
+                )
+            if response.status_code == 404:
+                raise GithubResourceMissing(path)
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise ValueError("unexpected status")
+            return response.json()
+        except (TimeoutError, httpx.HTTPError, ValueError):
+            # Provider exceptions and bodies can carry secrets. Discard them.
+            raise GithubProviderUnavailable(
+                "GitHub could not answer; retry later"
             ) from None

@@ -1,4 +1,4 @@
-"""Shared operator-proof test hook scoped strictly to bounty endpoint tests."""
+"""Shared operator-proof test hook for bounty and contribution endpoint tests."""
 
 from __future__ import annotations
 
@@ -13,6 +13,10 @@ import pytest
 from fastapi import FastAPI
 
 BOUNTY_TEST_OPERATOR_PROOF_SECRET = "synthetic-bounty-proof-secret-for-unit-tests-only"
+
+
+_PROOF_TEST_FILES = ("test_bount", "test_popi_contribution")
+_PROOF_PATHS = ("/api/v1/admin/bounties", "/api/v1/admin/popi/contributions")
 
 
 def sign_operator_proof(
@@ -35,7 +39,7 @@ def sign_operator_proof(
 def _bounty_operator_proof_env(
     request: pytest.FixtureRequest,
 ) -> Iterator[None]:
-    if not request.path.name.startswith("test_bount"):
+    if not request.path.name.startswith(_PROOF_TEST_FILES):
         yield
         return
     prev = os.environ.get("BACKROOM_PLATFORM_OPERATOR_PROOF_SECRET")
@@ -55,15 +59,15 @@ def _bounty_operator_proof_env(
 async def client(
     app: FastAPI, request: pytest.FixtureRequest
 ) -> AsyncIterator[httpx.AsyncClient]:
-    """Attach Backroom operator proofs to bounty admin writes in bounty test files."""
-    is_bounty_test = request.path.name.startswith("test_bount")
+    """Attach Backroom operator proofs to admin writes in the files that need them."""
+    is_bounty_test = request.path.name.startswith(_PROOF_TEST_FILES)
 
     async def _attach_bounty_proof(req: httpx.Request) -> None:
         if not is_bounty_test:
             return
         if req.method.upper() == "GET":
             return
-        if not req.url.path.startswith("/api/v1/admin/bounties"):
+        if not req.url.path.startswith(_PROOF_PATHS):
             return
         if "x-backroom-operator-proof" in req.headers:
             return
