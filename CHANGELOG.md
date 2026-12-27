@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.595.1 (2026-12-27)
+
+### Bug Fixes
+
+- **platform**: Require signed Mac heartbeats and honest isolation labels
+  ([#4053](https://github.com/ditto-assistant/ditto-subnet/pull/4053),
+  [`e005df8`](https://github.com/ditto-assistant/ditto-subnet/commit/e005df82162af15c14a9b5a340ad121ad6677db2))
+
+
 ## v0.595.0 (2026-12-27)
 
 ### Features
