@@ -27,6 +27,13 @@ from pydantic import (
 PopiMode = Literal["off", "shadow", "hybrid", "enforce"]
 PopiTrack = Literal["agent", "generator", "mac_runner_security"]
 POPI_TRACKS: tuple[PopiTrack, ...] = ("agent", "generator", "mac_runner_security")
+# Merged contributions have receipts but no submission, council evaluation or
+# track manifest, so requests that take a ``PopiTrack`` can never name them. That
+# includes the ordinary mint request.
+MERGED_CONTRIBUTION_TRACK: Literal["merged_contribution"] = "merged_contribution"
+PopiReceiptTrack = Literal[
+    "agent", "generator", "mac_runner_security", "merged_contribution"
+]
 PopiDisclosureChannel = Literal["public", "private_advisory_or_encrypted_submission"]
 PopiTaperCurve = Literal["power_law", "exponential"]
 PopiImpactTier = Literal["T1", "T2", "T3"]
@@ -513,6 +520,103 @@ class PopiImpactThresholds(BaseModel):
     ] = 0.60
 
 
+DEFAULT_CONTRIBUTION_REPO = "ditto-assistant/ditto-subnet"
+# GitHub account ids of people with write or admin access to that repository.
+# GitHub hides private organisation membership, so the list is explicit.
+DEFAULT_CONTRIBUTION_STAFF_GITHUB_IDS: tuple[int, ...] = (
+    177026,
+    1734084,
+    6766068,
+    9583972,
+    25784745,
+    71854660,
+    83975216,
+)
+_GithubUserId = Annotated[int, Field(gt=0, le=2**53 - 1)]
+
+
+class PopiContributionOperator(BaseModel):
+    """The GitHub account behind one Backroom login, for conflict checks."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    actor: Annotated[
+        str,
+        StringConstraints(
+            strip_whitespace=True, to_lower=True, min_length=1, max_length=320
+        ),
+    ]
+    github_user_id: _GithubUserId
+
+
+class PopiContributionPolicy(BaseModel):
+    """Operator policy for merged contributions.
+
+    ``owner_confirmed`` stays ``False`` until the subnet owner approves these
+    numbers. The bucket cannot be given a share before then.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    owner_confirmed: bool = False
+    target_repos: Annotated[list[_TargetRepo], Field(min_length=1, max_length=32)] = (
+        Field(default_factory=lambda: [DEFAULT_CONTRIBUTION_REPO])
+    )
+    hold_days: Annotated[
+        int, Field(ge=7, le=90, description="Days a merge must stand unreverted.")
+    ] = 7
+    target_active_credits: Annotated[float, Field(gt=0.0, le=100_000.0)] = 4.0
+    max_active_credits_per_person: Annotated[
+        float,
+        Field(
+            gt=0.0,
+            le=100_000.0,
+            description=(
+                "Active credits one person can hold at a time. GitHub accounts "
+                "and coldkeys that share a receipt count as one person."
+            ),
+        ),
+    ] = 12.0
+    preview_share_bps: Annotated[
+        int,
+        Field(
+            ge=0,
+            le=BASIS_POINT_SCALE,
+            description="Pretend share for the preview. It never affects payouts.",
+        ),
+    ] = 500
+    staff_github_user_ids: Annotated[list[_GithubUserId], Field(max_length=200)] = (
+        Field(default_factory=lambda: list(DEFAULT_CONTRIBUTION_STAFF_GITHUB_IDS))
+    )
+    operators: Annotated[list[PopiContributionOperator], Field(max_length=50)] = Field(
+        default_factory=list
+    )
+
+    @field_validator("target_repos")
+    @classmethod
+    def _canonical_repos(cls, value: list[str]) -> list[str]:
+        # GitHub ignores case in repository names.
+        return list(dict.fromkeys(repo.lower() for repo in value))
+
+    @field_validator("operators")
+    @classmethod
+    def _one_account_per_operator(
+        cls, value: list[PopiContributionOperator]
+    ) -> list[PopiContributionOperator]:
+        actors = {operator.actor for operator in value}
+        accounts = {operator.github_user_id for operator in value}
+        if len(actors) != len(value) or len(accounts) != len(value):
+            raise ValueError(
+                "each operator needs one Backroom login and one GitHub account"
+            )
+        return value
+
+
+def contribution_share_confirmation(share_bps: int) -> str:
+    """Exact extra phrase required to give the contribution bucket a share."""
+    return f"PAY CONTRIBUTION BUCKET {share_bps}"
+
+
 def popi_settings_confirmation(mode: PopiMode) -> str:
     """Exact confirmation phrase required to mutate PoPI settings."""
     return f"APPLY POPI {mode.upper()}"
@@ -529,6 +633,7 @@ class PopiSettingsValues(BaseModel):
     generator_pobi_share_bps: _Bps = 1600
     security_popi_share_bps: _Bps = 800
     gate_slice_share_bps: _Bps = 1200
+    contribution_popi_share_bps: _Bps = 0
     agent_target_active_credits: Annotated[float, Field(gt=0.0, le=100_000.0)] = 10.0
     generator_target_active_credits: Annotated[float, Field(gt=0.0, le=100_000.0)] = 4.0
     security_target_active_credits: Annotated[float, Field(gt=0.0, le=100_000.0)] = 4.0
@@ -560,6 +665,9 @@ class PopiSettingsValues(BaseModel):
     )
     impact_thresholds: PopiImpactThresholds = Field(
         default_factory=PopiImpactThresholds
+    )
+    contribution_policy: PopiContributionPolicy = Field(
+        default_factory=PopiContributionPolicy
     )
 
     @field_validator("security_target_repos")
@@ -611,11 +719,13 @@ class PopiSettingsValues(BaseModel):
             + self.generator_pobi_share_bps
             + self.security_popi_share_bps
             + self.gate_slice_share_bps
+            + self.contribution_popi_share_bps
         )
         if total != BASIS_POINT_SCALE:
             raise ValueError(
                 "agent_popi_share_bps + generator_pobi_share_bps "
                 "+ security_popi_share_bps + gate_slice_share_bps "
+                "+ contribution_popi_share_bps "
                 f"must equal {BASIS_POINT_SCALE}, got {total}"
             )
         return self
@@ -643,6 +753,10 @@ class PopiSettingsUpdate(BaseModel):
     reason: Annotated[str, Field(min_length=8)]
     actor: Annotated[str, Field(min_length=1, max_length=320)] = "admin_api"
     confirmation: Annotated[str, Field(min_length=1, max_length=128)]
+    # Needed only to raise the contribution bucket above its current share.
+    contribution_share_confirmation: Annotated[
+        str | None, Field(default=None, max_length=128)
+    ] = None
 
 
 class PopiSettingsAuditRow(BaseModel):
@@ -941,7 +1055,7 @@ class PopiReceiptRow(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     receipt_id: UUID
-    track: PopiTrack
+    track: PopiReceiptTrack
     miner_coldkey: str
     miner_hotkey: str
     submission_id: str
@@ -1289,7 +1403,7 @@ class PopiPendingCandidatePage(BaseModel):
 
 
 class PopiMinerWeightRow(BaseModel):
-    """Per-miner weight breakdown across the 4 PoPI emission buckets."""
+    """Per-miner weight breakdown across the PoPI emission buckets."""
 
     model_config = ConfigDict(extra="ignore", frozen=True)
 
@@ -1298,11 +1412,13 @@ class PopiMinerWeightRow(BaseModel):
     agent_popi_weight: float
     generator_pobi_weight: float
     security_popi_weight: float = 0.0
+    contribution_popi_weight: float = 0.0
     gate_slice_weight: float
     total_weight: float
     active_agent_receipts: int
     active_generator_receipts: int
     active_security_receipts: int = 0
+    active_contribution_receipts: int = 0
     gate_slice_submissions: int
 
 
