@@ -494,7 +494,7 @@ export const popiReadyToRewardPageSchema = z.object({
         label: z.string(),
         outcome_detail: z.string(),
       }),
-      catalog_state: z.enum(['confirmed', 'merged', 'live']).optional(),
+      catalog_state: z.enum(['confirmed', 'merged', 'live']).nullish(),
       mint_request: z.object({
         track: z.literal('agent'),
         miner_coldkey: z.string(),
@@ -504,7 +504,7 @@ export const popiReadyToRewardPageSchema = z.object({
         feature_slug: z.string(),
         feature_title: z.string(),
         feature_summary: z.string(),
-        impact_tier: popiImpactTier.optional(),
+        impact_tier: popiImpactTier.nullish(),
         council_verdict: z.object({
           consensus: z.enum(['unanimous_accept', 'tiebreaker_accept', 'human_override']),
           votes: z.array(councilVoteInputSchema),

@@ -1,5 +1,6 @@
 import { For, Show, createResource, type JSX } from "solid-js";
 import { getJSON } from "../../lib/api";
+import { API_BASE } from "../../lib/config";
 import { relTime } from "../../lib/format";
 import type { PopiReceiptAuditPage, PopiReceiptAuditRow } from "../../types/popi";
 
@@ -83,7 +84,7 @@ export function ReceiptLog(props: { receiptId?: string }): JSX.Element {
             <Show when={data().count > data().items.length}>
               <p class="popi-note">
                 Showing the newest {data().items.length} of {data().count}. Read the rest at{" "}
-                <a href="/api/v1/public/popi/receipt-audit?limit=200">/popi/receipt-audit</a>.
+                <a href={API_BASE + "/public/popi/receipt-audit?limit=200"}>/popi/receipt-audit</a>.
               </p>
             </Show>
           </>

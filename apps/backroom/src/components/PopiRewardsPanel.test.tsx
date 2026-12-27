@@ -2,7 +2,11 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mintPopiReceiptInputSchema, type PopiReadyToRewardPage } from '../lib/popi.schemas'
+import {
+  mintPopiReceiptInputSchema,
+  popiReadyToRewardPageSchema,
+  type PopiReadyToRewardPage,
+} from '../lib/popi.schemas'
 import { PopiRewardsPanel } from './PopiRewardsPanel'
 
 const listMock = vi.fn()
@@ -85,5 +89,33 @@ describe('PopiRewardsPanel', () => {
       (screen.getByRole('button', { name: 'Mint receipt' }) as HTMLButtonElement).disabled,
     ).toBe(true)
     expect((screen.getByLabelText('Title') as HTMLInputElement).disabled).toBe(true)
+  })
+
+  it('removes a minted card even when the list was refreshed meanwhile', async () => {
+    const item = page.items[0]!
+    const withNulls = {
+      ...page,
+      items: [
+        {
+          ...item,
+          catalog_state: null,
+          mint_request: { ...item.mint_request, impact_tier: null },
+        },
+      ],
+    }
+    listMock.mockResolvedValue(popiReadyToRewardPageSchema.parse(withNulls))
+    let finish: (value: { receipt_id: string }) => void = () => undefined
+    mintMock.mockReturnValue(new Promise((resolve) => (finish = resolve)))
+    render(<PopiRewardsPanel initialPage={page} readOnly={false} />)
+    fireEvent.change(screen.getByLabelText('Tier'), { target: { value: 'T2' } })
+    fireEvent.change(screen.getByLabelText(/to confirm/), {
+      target: { value: 'MINT POPI RECEIPT feature-one' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Mint receipt' }))
+    const refresh = screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement
+    fireEvent.click(refresh)
+    await waitFor(() => expect(refresh.disabled).toBe(false))
+    finish({ receipt_id: 'rcpt-1' })
+    expect(await screen.findByText(/Nothing is ready/)).toBeTruthy()
   })
 })

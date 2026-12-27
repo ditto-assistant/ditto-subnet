@@ -41,7 +41,9 @@ export function PopiRewardsPanel({
   const minted = (item: PopiReadyToRewardItem, receiptId: string) => {
     setPage((current) => ({
       ...current,
-      items: current.items.filter((other) => other !== item),
+      items: current.items.filter(
+        (other) => other.impact.impact_record_id !== item.impact.impact_record_id,
+      ),
       count: current.count - 1,
     }))
     setSuccess(

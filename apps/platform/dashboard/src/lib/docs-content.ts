@@ -894,7 +894,7 @@ uv run ditto link-github status`,
               ],
               [
                 "[`/popi/capabilities`](/api/v1/public/popi/capabilities)",
-                "Shipped features. Add `include_unshipped=true` for rewarded ones that are not live yet.",
+                "Shipped features. Add `include_unshipped=true` for rewarded ones that are not live yet. Security fixes that are not merged are left out.",
               ],
               [
                 "[`/popi/receipts`](/api/v1/public/popi/receipts)",

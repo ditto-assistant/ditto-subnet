@@ -1003,6 +1003,12 @@ export function PopiPage(): JSX.Element {
             </button>
           </div>
         </div>
+        <Show when={(capabilities.data()?.count ?? 0) > (capabilities.data()?.items.length ?? 0)}>
+          <p class="popi-note" role="status">
+            Showing {capabilities.data()?.items.length} of {capabilities.data()?.count} entries. The
+            API returns the rest with <code>offset</code>.
+          </p>
+        </Show>
         <Show when={capabilities.error()}>
           <p role="alert">Shipped capabilities catalog could not be loaded.</p>
         </Show>
