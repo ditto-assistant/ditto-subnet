@@ -45,12 +45,16 @@ so re-scoring the same agent yields the same verdict.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from math import ceil
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
-from ditto.api_server.fingerprint import content_similarity, line_similarity
+from ditto.api_server.fingerprint import (
+    content_similarity,
+    line_similarity,
+    to_current_corpus,
+)
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -275,32 +279,56 @@ def _utc(dt: datetime) -> datetime:
 
 
 def _fingerprint_versions_incompatible(a: dict | None, b: dict | None) -> bool:
-    """Whether two present sketches use incomparable algorithms or corpora."""
+    """Whether two present sketches use incomparable algorithms."""
     return bool(
         a
         and b
         and a.get("v") is not None
         and b.get("v") is not None
-        and (a.get("v") != b.get("v") or a.get("corpus") != b.get("corpus"))
+        and a.get("v") != b.get("v")
     )
 
 
-def _fingerprint_corpora_incompatible(a: dict | None, b: dict | None) -> bool:
-    """Whether equal-version sketches subtract different reference corpora.
+_Row = TypeVar("_Row", bound="LedgerRow | OwnerHistoryRow")
 
-    A corpus mismatch is transition metadata, not evidence that either submission
-    copied the other.  It commonly occurs while a refreshed official starter-kit
-    corpus is being backfilled.  The pair must be skipped rather than sent to ATH
-    review; exact-byte comparison still runs before this check and same-corpus
-    lexical comparisons remain active.
+
+def _rows_on_current_corpus(rows: Sequence[_Row]) -> list[_Row]:
+    """The same rows with every lexical sketch on the deployed reference corpus.
+
+    A starter-kit refresh leaves older rows on an older corpus until the backfill
+    reaches them. Such a pair used to be skipped without a record, so for as long
+    as rows were stale the gate neither saw the copy nor the released source that
+    excused one. Converting every row on entry keeps the whole decision, including
+    residual sizes and overlap coverage, on one corpus.
     """
-    return bool(
-        a
-        and b
-        and a.get("v") is not None
-        and a.get("v") == b.get("v")
-        and a.get("corpus") != b.get("corpus")
-    )
+    return [
+        row
+        if (fp := to_current_corpus(row.content_fingerprint)) is row.content_fingerprint
+        else replace(row, content_fingerprint=fp)
+        for row in rows
+    ]
+
+
+def _same_source_across_corpora(
+    normalized: str | None,
+    fingerprint: dict | None,
+    row: LedgerRow | OwnerHistoryRow,
+) -> bool:
+    """Whether a row that is not recomputed yet carries this same source.
+
+    ``normalized_source_hash`` binds its reference corpus into the digest, so it
+    cannot be converted the way a sketch can, and equal source hashes unequal
+    until the backfill reaches the row. An identical converted line sketch (which
+    ignores comments and file layout, like the hash) stands in for it.
+
+    Only ever used to *excuse* a match: a sketch is a sample, so it may miss a
+    small edit, and that must not accuse anyone.
+    """
+    if normalized is None or row.normalized_source_hash is None:
+        return False
+    if normalized.split(":")[:-1] == row.normalized_source_hash.split(":")[:-1]:
+        return False  # one corpus: the hashes themselves are the answer
+    return line_similarity(fingerprint, row.content_fingerprint)[0] == 1.0
 
 
 def _structural_note(
@@ -367,8 +395,8 @@ def _lexical_strength(
     copy refactored across modules ranks, withdraws, and attributes exactly like
     one edited in place.
 
-    Returns ``0.0`` for an uncomparable pair (missing / cross-version /
-    cross-corpus sketch), which is what :func:`content_similarity` already
+    Returns ``0.0`` for an uncomparable pair (missing / cross-version sketch),
+    which is what :func:`content_similarity` already
     reports and what "no evidence" should score.
     """
     j, c = content_similarity(a, b)
@@ -883,6 +911,12 @@ def evaluate_duplicate_signals(
     *inconclusive* branch is deliberately untouched: it fires on the absence of a
     comparison, so there is no match for a published artifact to account for.
     """
+    content_fingerprint = to_current_corpus(content_fingerprint)
+    eligible = _rows_on_current_corpus(eligible)
+    eligible_history = _rows_on_current_corpus(eligible_history)
+    owner_history = _rows_on_current_corpus(owner_history)
+    public_release_candidates = _rows_on_current_corpus(public_release_candidates)
+
     other_miners = [
         e
         for e in eligible
@@ -1025,6 +1059,9 @@ def evaluate_duplicate_signals(
                 published.sha256 == sha256
                 if signal == "exact_byte"
                 else published.normalized_source_hash == normalized_source_hash
+                or _same_source_across_corpora(
+                    normalized_source_hash, content_fingerprint, published
+                )
             )
             if not same:
                 continue
@@ -1305,9 +1342,7 @@ def evaluate_duplicate_signals(
         """
 
         def member(row: LedgerRow | OwnerHistoryRow) -> bool:
-            if _fingerprint_corpora_incompatible(
-                content_fingerprint, row.content_fingerprint
-            ) or _fingerprint_versions_incompatible(
+            if _fingerprint_versions_incompatible(
                 content_fingerprint, row.content_fingerprint
             ):
                 return False
@@ -1386,8 +1421,17 @@ def evaluate_duplicate_signals(
                     outcome = _attribute(
                         e,
                         signal="normalized_source",
+                        # Another owner joins this cluster only on the hash; this
+                        # owner's own row may also join on the stand-in, which
+                        # can only withdraw the hold.
                         in_cluster=lambda row: (
                             row.normalized_source_hash == normalized_source_hash
+                            or (
+                                _same_owner(row)
+                                and _same_source_across_corpora(
+                                    normalized_source_hash, content_fingerprint, row
+                                )
+                            )
                         ),
                         reason_for=lambda t: (
                             f"normalized-source (repack) match of agent {t.agent_id}"
@@ -1412,14 +1456,6 @@ def evaluate_duplicate_signals(
     #    ``_DEFAULT_SCORE_TOL``. The composite delta is still reported in the
     #    audit reason as context for the reviewer.
     for e in earlier_unattested:
-        # A refreshed starter-kit corpus changes what is subtracted from the
-        # sketch.  During the bounded metadata backfill, old and new corpus IDs
-        # coexist.  That pair is incomparable, but incomparability is not copy
-        # evidence and must not itself create an operator hold.
-        if _fingerprint_corpora_incompatible(
-            content_fingerprint, e.content_fingerprint
-        ):
-            continue
         if _fingerprint_versions_incompatible(
             content_fingerprint, e.content_fingerprint
         ):
@@ -1437,7 +1473,7 @@ def evaluate_duplicate_signals(
                 duplicate_of=e.agent_id,
                 reason=(
                     f"anti-copy comparison inconclusive with agent {e.agent_id}: "
-                    "incompatible lexical fingerprint version or corpus; "
+                    "incompatible lexical fingerprint version; "
                     "individual operator review required"
                 ),
             )

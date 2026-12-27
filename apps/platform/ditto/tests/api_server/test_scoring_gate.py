@@ -7,6 +7,8 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
+import pytest
+
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_server.fingerprint import (
     _FP_VERSION,
@@ -14,8 +16,9 @@ from ditto.api_server.fingerprint import (
     _MINHASH_K,
     _PROMPT_VERSION,
     content_similarity,
+    reference_corpus_provenance,
 )
-from ditto.api_server.scoring_gate import PublicSourceRelease
+from ditto.api_server.scoring_gate import PublicSourceRelease, ReviewDecision
 from ditto.api_server.scoring_gate import (
     evaluate_duplicate_signals as _evaluate_duplicate_signals,
 )
@@ -632,61 +635,122 @@ class TestEvaluateAntidup:
         assert "comparison inconclusive" in (decision.reason or "")
         assert "lexical" in (decision.reason or "")
 
-    def test_reference_corpus_transition_does_not_create_a_hold(self) -> None:
-        incumbent_fp = _sk({f"{i:016x}" for i in range(30)})
-        incumbent_fp["corpus"] = "starter-history-before-refresh"
-        challenger_fp = _sk({f"{i:016x}" for i in range(30)})
-        challenger_fp["corpus"] = "starter-history-after-refresh"
-        incumbent = _entry(
-            composite=0.80,
-            size_bytes=500000,
-            content_fingerprint=incumbent_fp,
-        )
-
-        decision = evaluate_duplicate_signals(
-            agent_id=uuid4(),
-            submitted_at=_CHALLENGER_SEEN,
-            miner_hotkey="5Independent",
-            sha256="bb" * 32,
-            composite=0.805,
-            size_bytes=500100,
-            content_fingerprint=challenger_fp,
-            eligible=[incumbent],
-        )
-
-        assert decision.held is False
-
-    def test_corpus_transition_still_checks_same_corpus_references(self) -> None:
+    @pytest.mark.parametrize("stale_side", ["reference", "candidate", "both"])
+    def test_reference_refresh_does_not_hide_a_copy(self, stale_side: str) -> None:
+        # From 2026-11-11 to 2026-12-27 such a pair was skipped without a record.
         shared = {f"{i:016x}" for i in range(30)}
-        stale_fp = _sk(shared)
-        stale_fp["corpus"] = "starter-history-before-refresh"
-        current_fp = _sk(shared)
-        current_fp["corpus"] = "starter-history-after-refresh"
-        stale = _entry(
-            composite=0.80,
-            content_fingerprint=stale_fp,
-            first_seen=_FIRST_SEEN,
+        current = reference_corpus_provenance()["corpus_id"]
+        reference_fp = _sk(shared)
+        candidate_fp = _sk(shared)
+        reference_fp["corpus"] = current if stale_side == "candidate" else "older"
+        candidate_fp["corpus"] = current if stale_side == "reference" else "oldest"
+        incumbent = _entry(composite=0.80, content_fingerprint=reference_fp)
+
+        def decide(fingerprint: dict) -> ReviewDecision:
+            return evaluate_duplicate_signals(
+                agent_id=uuid4(),
+                submitted_at=_CHALLENGER_SEEN,
+                miner_hotkey="5Independent",
+                sha256="bb" * 32,
+                composite=0.805,
+                size_bytes=500100,
+                content_fingerprint=fingerprint,
+                eligible=[incumbent],
+            )
+
+        decision = decide(candidate_fp)
+        assert decision.held is True
+        assert decision.duplicate_of == incumbent.agent_id
+        assert "content near-duplicate" in (decision.reason or "")
+        # A corpus mismatch is still not evidence by itself.
+        distinct = _sk({f"{i:016x}" for i in range(100, 130)})
+        distinct["corpus"] = candidate_fp["corpus"]
+        assert decide(distinct).held is False
+
+    @pytest.mark.parametrize("alibi", ["public_release", "self_lineage"])
+    def test_an_alibi_on_an_older_corpus_still_excuses_the_match(
+        self, alibi: str
+    ) -> None:
+        # Eight agents were held by mistake in November because the released
+        # source that explained the match was on the previous corpus.
+        shared = {f"{i:016x}" for i in range(30)}
+        current = reference_corpus_provenance()["corpus_id"]
+        fresh = {**_sk(shared), "corpus": current}
+        excuse = _entry(
+            miner="5Published" if alibi == "public_release" else "5Challenger",
+            composite=0.5,
+            content_fingerprint={**_sk(shared), "corpus": "older"},
+            first_seen=_FIRST_SEEN - timedelta(days=2),
         )
-        current = _entry(
-            composite=0.80,
-            content_fingerprint=current_fp,
-            first_seen=_FIRST_SEEN + timedelta(minutes=1),
-        )
+        incumbent = _entry(composite=0.80, content_fingerprint=fresh)
+        released = alibi == "public_release"
 
         decision = evaluate_duplicate_signals(
             agent_id=uuid4(),
             submitted_at=_CHALLENGER_SEEN,
-            miner_hotkey="5Copier",
+            miner_hotkey="5Challenger",
             sha256="bb" * 32,
             composite=0.805,
             size_bytes=None,
-            content_fingerprint=current_fp,
-            eligible=[stale, current],
+            content_fingerprint=fresh,
+            eligible=[incumbent],
+            eligible_history=[] if released else [excuse],
+            public_release_candidates=[excuse] if released else [],
+            public_source_releases=[
+                PublicSourceRelease(agent_id=excuse.agent_id, available_at=_FIRST_SEEN)
+            ]
+            if released
+            else [],
         )
 
-        assert decision.held is True
-        assert decision.duplicate_of == current.agent_id
-        assert "content near-duplicate" in (decision.reason or "")
+        assert decision.held is False
+        assert decision.no_copy_opportunity is not None
+        assert decision.no_copy_opportunity.kind == alibi
+        assert decision.no_copy_opportunity.source_agent_id == excuse.agent_id
+
+    @pytest.mark.parametrize("excused", [True, False])
+    def test_a_repack_match_is_excused_by_the_same_source_on_an_older_corpus(
+        self, excused: bool
+    ) -> None:
+        shared = {f"{i:016x}" for i in range(30)}
+        current = reference_corpus_provenance()["corpus_id"]
+
+        def fingerprint(corpus: str, values: set[str]) -> dict:
+            lines = {**_sk(values), "v": "l1", "corpus": corpus}
+            return {**_sk(values), "corpus": corpus, "lines": lines}
+
+        published = _entry(
+            miner="5Published",
+            composite=0.5,
+            content_fingerprint=fingerprint(
+                "older", shared if excused else {f"{i:016x}" for i in range(12, 42)}
+            ),
+            normalized_source_hash="nsh2:older:aa",
+            first_seen=_FIRST_SEEN - timedelta(days=2),
+        )
+        incumbent = _entry(
+            composite=0.80,
+            content_fingerprint=fingerprint(current, shared),
+            normalized_source_hash=f"nsh2:{current}:bb",
+        )
+        decision = evaluate_duplicate_signals(
+            agent_id=uuid4(),
+            submitted_at=_CHALLENGER_SEEN,
+            miner_hotkey="5Challenger",
+            sha256="bb" * 32,
+            composite=0.805,
+            size_bytes=None,
+            normalized_source_hash=f"nsh2:{current}:bb",
+            content_fingerprint=fingerprint(current, shared),
+            eligible=[incumbent],
+            public_release_candidates=[published],
+            public_source_releases=[
+                PublicSourceRelease(
+                    agent_id=published.agent_id, available_at=_FIRST_SEEN
+                )
+            ],
+        )
+        assert decision.held is not excused
 
     def test_cross_version_far_score_is_not_held(self) -> None:
         legacy = _sk({f"{i:016x}" for i in range(30)})

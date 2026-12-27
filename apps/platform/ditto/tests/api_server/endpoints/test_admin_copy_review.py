@@ -530,7 +530,7 @@ async def _seed_current_comparison(
         reference = await session.get(Agent, original_id)
         assert candidate is not None and reference is not None
         candidate.content_fingerprint = _fingerprint("c")
-        reference.content_fingerprint = _fingerprint("r", corpus=reference_corpus)
+        reference.content_fingerprint = _fingerprint("b", corpus=reference_corpus)
         candidate.size_bytes = 500_001
         reference.size_bytes = 500_000
         # The endpoint must use AthReview.original_duplicate_of, not this mutable

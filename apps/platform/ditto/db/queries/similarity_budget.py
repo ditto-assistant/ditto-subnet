@@ -85,13 +85,10 @@ from 14 distinct production miners, median residual Jaccard is 0.000 and the
 byte-identical scaffold files score near zero here, because the scaffold is not
 in the sketch.
 
-The comparison is only meaningful within one corpus generation, so
-:func:`ditto.api_server.fingerprint.content_similarity` refuses to compare
-across sketch versions or reference-corpus ids and returns ``(0.0, 0.0)``.
-Production currently holds two corpus generations. For a *concurrency* gate that
-is the safe direction and costs almost nothing: concurrent submissions are
-near-contemporaneous and therefore share a generation, and a cross-generation
-pair is simply not grouped.
+A reference refresh leaves older rows on an older corpus until the backfill
+reaches them. :func:`ditto.api_server.fingerprint.content_similarity` brings both
+sides to the deployed corpus first, so such a pair is still grouped. It refuses to
+compare across sketch versions and returns ``(0.0, 0.0)``.
 
 No migration
 ============

@@ -228,11 +228,18 @@ async def test_dry_run_counts_then_apply_updates_only_fingerprints(
 
 
 @pytest.mark.usefixtures("object_storage")
-async def test_missing_artifact_fails_the_run(session: AsyncSession) -> None:
-    await _seed(session, stored=_stored("old"))
+@pytest.mark.parametrize(("missing", "code"), [(1, 0), (6, 1)])
+async def test_failed_downloads_are_reported_and_many_fail_the_run(
+    session: AsyncSession, missing: int, code: int
+) -> None:
+    for _ in range(missing):
+        await _seed(session, stored=_stored("old"))
     result = _run("--apply")
-    assert result.returncode == 1
-    assert "updated=0 unfingerprintable=0 download_failed=1" in result.stdout
+    assert result.returncode == code
+    assert f"download_failed={missing}" in result.stdout
+    assert f"::warning::fingerprint backfill could not download {missing} " in (
+        result.stdout
+    )
 
 
 async def test_a_dropped_download_does_not_end_the_pass(script: ModuleType) -> None:
