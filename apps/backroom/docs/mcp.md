@@ -745,16 +745,24 @@ as it re-derives the live email level, so an expired session ends read, artifact
 and write access at once. `get_backroom_access` reports that access-token
 `expires_at`. Signed artifact download URLs stay on their own short lifetime
 and are not extended with the session. There is no refresh path for the
-identity itself — when the session ends, the operator authorizes again.
+identity itself — when the session ends, the operator authorizes again. A
+refresh answered with `invalid_grant` also revokes the grant and its access
+tokens, so restoring a staff member's access does not revive the connection.
+
+Every grant and token is bound to one resource, `<origin>/mcp`. Changing that
+value in `src/server.ts` signs out every existing connection, and
+`fixtures/oauth-state-provider-0.8.3.json` holds stored state from an earlier
+provider version to catch that. Redirect URIs must be `https`, or `http` on a
+loopback host.
 
 ### Dedicated treasury receipt observer
 
 An observer must explicitly request **only** `backroom:treasury:observe`. This
 scope is excluded from both OAuth discovery metadata and the ordinary 401
 scope bundle: general MCP clients may request every advertised scope, while
-mixing observer access with read, source or write is refused. All root and
-`/mcp` authorization-server and protected-resource metadata advertise only
-the three ordinary scopes. The staff member
+mixing observer access with read, source or write is refused. The root and
+`/mcp` authorization-server metadata and the `/mcp` protected-resource metadata
+advertise only the three ordinary scopes. The staff member
 must explicitly select receipt observation and remain write-level at consent,
 code exchange, refresh and each MCP request. The original seven-day staff
 session and token TTL limits still apply; blocking, removing write entitlement

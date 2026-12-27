@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "@cloudflare/vite-plugin": "^1.72.3",
-    "@cloudflare/workers-oauth-provider": "^0.8.3",
+    "@cloudflare/workers-oauth-provider": "1.4.2",
     "@modelcontextprotocol/sdk": "^1.32.3",
     "@tailwindcss/vite": "^4.3.5",
     "@tanstack/react-devtools": "0.10.17",

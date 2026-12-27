@@ -1,0 +1,142 @@
+{
+  "providerVersion": "0.8.3",
+  "issuedAt": 1798286400000,
+  "full": {
+    "clientId": "_U6U8qbz9FlVxub1",
+    "accessToken": "staff-1:0IyOywdrUfn8mZ3D:v6p_3RkTtJ_56Mtju49ZC4wpodXX7ldW",
+    "refreshToken": "staff-1:0IyOywdrUfn8mZ3D:EPDWU5pNxxXyFahgA1Rcz8zS_E54jMDB"
+  },
+  "observer": {
+    "clientId": "JxMzKM44BMGC73r9",
+    "accessToken": "staff-1:9-gLu4Pt2G_scJCr:Qe0MWTWWpb4HV-mkMUjZptpoiyozfrIS",
+    "refreshToken": "staff-1:9-gLu4Pt2G_scJCr:sVL7HxSnuVTFVL42nJaEXinSbUhH3fuZ"
+  },
+  "kv": {
+    "client:_U6U8qbz9FlVxub1": {
+      "clientId": "_U6U8qbz9FlVxub1",
+      "redirectUris": [
+        "http://127.0.0.1:8899/callback"
+      ],
+      "clientName": "Codex",
+      "grantTypes": [
+        "authorization_code",
+        "refresh_token"
+      ],
+      "responseTypes": [
+        "code"
+      ],
+      "registrationDate": 1798286400,
+      "tokenEndpointAuthMethod": "none"
+    },
+    "client:JxMzKM44BMGC73r9": {
+      "clientId": "JxMzKM44BMGC73r9",
+      "redirectUris": [
+        "http://127.0.0.1:8899/callback"
+      ],
+      "clientName": "Codex",
+      "grantTypes": [
+        "authorization_code",
+        "refresh_token"
+      ],
+      "responseTypes": [
+        "code"
+      ],
+      "registrationDate": 1798286400,
+      "tokenEndpointAuthMethod": "none"
+    },
+    "grant:staff-1:0IyOywdrUfn8mZ3D": {
+      "id": "0IyOywdrUfn8mZ3D",
+      "clientId": "_U6U8qbz9FlVxub1",
+      "userId": "staff-1",
+      "scope": [
+        "backroom:read",
+        "backroom:artifact:read",
+        "backroom:write"
+      ],
+      "metadata": {
+        "clientName": "Codex",
+        "email": "peyton@omniaura.ai",
+        "accessLevel": "full",
+        "requestedScopes": [
+          "backroom:read",
+          "backroom:artifact:read",
+          "backroom:write"
+        ],
+        "authorizedAt": "2026-12-26T12:00:00.000Z"
+      },
+      "encryptedProps": "mVn9lKxvl+Ql9NK3t3YtTtJzDLcrzjJbDX2hUEwNUtHL3cgnn59ndaWXw7ibHDbgXgnPCDPOvT3Kj4NZUvRQAL2d0whUf0Pb4i9R9p2ykAChicJBe/dTO4qnek6ViF1gd+SdbW51YPLR6P6KTrr9VtCGv8A1pf/AoPEWt+nB/oXt65ivPT9Faxetzx2rlePTe06DfHK4/tvF9A92WOdtUcRrfbXXuWSG+w77O9Qrh2HTu65BFcEJ3TvjN4RW9lzDccjfJuDWjdAZIMtAPb7CCm4G9Az7gjA7yEgAWjCXelrYmks4871ajK+06MH3BBzcgMAgTW5J/1WB0KJ2aP1GrAzS7bC8CFDqXYvc9ihMcfSXkOXZzyGipMLw",
+      "createdAt": 1798286400,
+      "authCodeId": "6f64025d64f52a96eafe8c18be43fa478fce021aa77c97043159e43a157bbe11",
+      "resource": "https://backroom.dittobench.ai/mcp",
+      "refreshTokenId": "16af8813abb76bcf5b078f9f84f126f40a86e58e5d8d70d4931f98540a3a01a9",
+      "refreshTokenWrappedKey": "dJhV9kwFFxTw4tNLm8HF8hslUe9e91VXYFgEQ81vKPzQxpSi357ylw==",
+      "expiresAt": 1798891200
+    },
+    "token:staff-1:0IyOywdrUfn8mZ3D:50c67c81742d55a9c839a376146e4c298903c570e8ef7dfb606610c5ff79c28b": {
+      "id": "50c67c81742d55a9c839a376146e4c298903c570e8ef7dfb606610c5ff79c28b",
+      "grantId": "0IyOywdrUfn8mZ3D",
+      "userId": "staff-1",
+      "createdAt": 1798286400,
+      "expiresAt": 1798372800,
+      "audience": "https://backroom.dittobench.ai/mcp",
+      "scope": [
+        "backroom:read",
+        "backroom:artifact:read",
+        "backroom:write"
+      ],
+      "wrappedEncryptionKey": "ZKnqnw5xrRV9CjOdYP8NA8zJOQ9WeC46MyibrA3FtaZ3RO2CX36uwg==",
+      "grant": {
+        "clientId": "_U6U8qbz9FlVxub1",
+        "scope": [
+          "backroom:read",
+          "backroom:artifact:read",
+          "backroom:write"
+        ],
+        "encryptedProps": "Gcn31/YGh9OHcgZUP5ms/F8G3/leYb3OiSQpe4I+xgEGxiuZGoxLw9OiGCkJup2ToZ/GKzsNIRzW261prDIi3BnBfHGbEtRp3ls2fgtxdMv739Ri1hapRUOqfvz5qC57earlcu5QEQqP0h10bRejSaHMl9faQMGaWdaCokSsJexdCo1/qoRbMIYlcXKtBFMkQHCQ/0k2g1GnaIsBET5RWFEj6GeIhlzpYF9LAt3DH2Q+J9J2l5LDAyG+7Rutgw6/NLTS2uDfKWyD9j+edc9kZ8zfktnuEP9ta1G70cd7Et1AYFS+RTbvsBzWFYwUTq+679nE4q/BNayObhq7N4JEJpN7Vj3TR9bPOEXjsiTbB4pLtIOgjcWsJZ3RoPQbXiSKOOwDLkyv/jVbA7X6D78xMUmkMk3IC0SSAHwOACvZcDe9cpBwV3dHLEUvtbRJDxmwii4W+e6fWRpLvNtVbvxyb4+QPE1uIUB4n+PthjSdlbV9BZ1C06pxDySVD7lKMPjyUOdlT3BrfA=="
+      }
+    },
+    "grant:staff-1:9-gLu4Pt2G_scJCr": {
+      "id": "9-gLu4Pt2G_scJCr",
+      "clientId": "JxMzKM44BMGC73r9",
+      "userId": "staff-1",
+      "scope": [
+        "backroom:treasury:observe"
+      ],
+      "metadata": {
+        "clientName": "Codex",
+        "email": "peyton@omniaura.ai",
+        "accessLevel": "treasury-observer",
+        "requestedScopes": [
+          "backroom:treasury:observe"
+        ],
+        "authorizedAt": "2026-12-26T12:00:00.000Z"
+      },
+      "encryptedProps": "GWxeJJrzmSYkGUyhXb8PAeLQ0B6bl3EOMMNndwsaQ3pk/diiEn9FWnP+4BCdsCQ4RMT6Dx0tndva9YNHWDCLrtb9Ymh2Xsc4/P8rz6kBAIZm0FHMX/NVGUW7E17FN7rHL7va6drP49PsepZSKd3agK125F9E4fofcOf3fJf3Ahb5vyoNL1UAVLUAK1l1CgplQyyMNcGUzMHpgSQL0KmKf38og4qi0FzePazRxlW11jvnbnQRbPZ1mz9InYk/kM76wf60N1B+DgX7+ryQK5p9ONbUlbCJiQB+mWeep7xjSewWXnfeb49ixhOUFmuffUReycnsXXjvUWafG/tF",
+      "createdAt": 1798286400,
+      "authCodeId": "c354cbb8903b9fd0b1f5337f5713f9720bada23cfcd0611f41175f5bf47b77d4",
+      "resource": "https://backroom.dittobench.ai/mcp",
+      "refreshTokenId": "14e4b013422a5fc41baae9276c7c6f228cfce73c0d9834ba0c077c1270398747",
+      "refreshTokenWrappedKey": "T/aNsleJmJ4H2V51nrm6pMWkcVBjKU4KwiYh7V3h2OinCQE/930dzA==",
+      "expiresAt": 1798891200
+    },
+    "token:staff-1:9-gLu4Pt2G_scJCr:0efa5e2f8dd7963b795ae8868c09b106c1ae8849cbf9d26e31a4c9bea4d5d7d7": {
+      "id": "0efa5e2f8dd7963b795ae8868c09b106c1ae8849cbf9d26e31a4c9bea4d5d7d7",
+      "grantId": "9-gLu4Pt2G_scJCr",
+      "userId": "staff-1",
+      "createdAt": 1798286400,
+      "expiresAt": 1798372800,
+      "audience": "https://backroom.dittobench.ai/mcp",
+      "scope": [
+        "backroom:treasury:observe"
+      ],
+      "wrappedEncryptionKey": "poNpz9IBlNGAasOuKoYtG1KOI+oFojQlAMX854YqSoTODemQyTF8Mg==",
+      "grant": {
+        "clientId": "JxMzKM44BMGC73r9",
+        "scope": [
+          "backroom:treasury:observe"
+        ],
+        "encryptedProps": "kUpTz/D9LR2q/AibC55G4sFvf6JuXSh9Mr41GGWGkwfmqEhLYBctEHMT9UvgUIbW8np2pww6p9VNHL530zHSGlRCba8Iz4Yffhfkag65WWvkbMxMc5dbmkEDUfm1lpmjHAAkxB7LN/zFPxzJLPNSj1wDEzO0ecvbEtWf1e3nbN3++QS2ZOrJGlQ4TB59K7OMdXe5WJmWcYINfdIcpdWOLdj0p2XmKoAIjXadGwh/BnyB4f7Sm9kAI/5wJJyTXydOpgCDTaMB6nsX1Dpov5cB6q+RVlkIWHCcF5InLNB5qQ0XIiIiCsI7AWWzyfIiuZyI/15oCzUI9LfsFm995zQ0d6QZx25sY2+Sp2HkAfjb0E0sI5txuuBK6fjof/YWi9JaRRMOtkOP2fGuOelV0TIOq/t4VGsylJsm/ckHSjak8Fjh9r1WnITzudEsYqr6hnZjq4Uia3lXU+kRQEuxw58MSnYEOn/kB5BzgA=="
+      }
+    }
+  }
+}

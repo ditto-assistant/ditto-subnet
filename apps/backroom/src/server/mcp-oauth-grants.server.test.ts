@@ -15,6 +15,7 @@ import worker from '../server'
 // loader cannot resolve the Workers-runtime module the provider library and the
 // MCP handler both import.
 import type { BackroomSession } from '../lib/auth.types'
+import legacyState from './fixtures/oauth-state-provider-0.8.3.json'
 import { sealToken } from './crypto.server'
 import { BackroomMcpHandler } from './mcp-handler.server'
 import { BACKROOM_TREASURY_OBSERVE_SCOPE as OBSERVE } from './treasury-observer-access.server'
@@ -106,8 +107,7 @@ function harness() {
     tokenEndpoint: '/token',
     clientRegistrationEndpoint: '/register',
     scopesSupported: FULL,
-    allowImplicitFlow: false,
-    allowPlainPKCE: false,
+    resourceMetadata: { resource: `${origin}/mcp` },
     refreshTokenTTL: 7 * 24 * 60 * 60,
     tokenExchangeCallback: (callback) => mcpTokenExchange(callback, Date.now(), env),
   }
@@ -222,7 +222,7 @@ async function connect(
   return { details, ...body }
 }
 
-async function refresh(h: Harness, clientId: string, refreshToken: string, scope?: string) {
+async function refresh(h: Harness, clientId: string, refreshToken: string, scope?: string, resource?: string) {
   return worker.fetch(
     new Request(`${origin}/token`, {
       method: 'POST',
@@ -232,6 +232,7 @@ async function refresh(h: Harness, clientId: string, refreshToken: string, scope
         refresh_token: refreshToken,
         client_id: clientId,
         ...(scope ? { scope } : {}),
+        ...(resource ? { resource } : {}),
       }),
     }),
     h.env,
@@ -272,9 +273,82 @@ async function registerClient(h: Harness) {
   return client.clientId
 }
 
-describe('Backroom MCP OAuth grants (issue #2080)', () => {
+// Stored state written by provider 0.8.3 through this same Worker. Staff
+// connections in production KV look like this, so an upgrade that cannot read
+// it signs every operator and agent out.
+describe('connections created by provider 0.8.3', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ now: legacyState.issuedAt + 60 * 60_000, toFake: ['Date'] })
+  })
+  afterEach(() => vi.useRealTimers())
+
+  function legacyHarness() {
+    const h = harness()
+    for (const [key, value] of Object.entries(legacyState.kv)) h.kv.store.set(key, JSON.stringify(value))
+    return h
+  }
+
   it.each([
-    '/.well-known/oauth-protected-resource',
+    ['full', FULL],
+    ['observer', [OBSERVE]],
+  ] as const)('keep a %s access token and refresh token working', async (kind, scopes) => {
+    const h = legacyHarness()
+    const { clientId, accessToken, refreshToken } = legacyState[kind]
+    expect((await tokenProps(h, accessToken)).grant.props.scopes).toEqual(scopes)
+
+    const call = await worker.fetch(
+      new Request(`${origin}/mcp`, { headers: { Authorization: `Bearer ${accessToken}` } }),
+      h.env,
+      h.ctx,
+    )
+    expect(call.status).not.toBe(401)
+
+    // Clients repeat their resource on refresh; older ones omit it.
+    for (const resource of [`${origin}/mcp`, undefined]) {
+      const fresh = legacyHarness()
+      const renewed = await refresh(fresh, clientId, refreshToken, undefined, resource)
+      expect(renewed.status).toBe(200)
+      const body = (await renewed.json()) as { access_token: string; scope: string }
+      expect(body.scope.split(' ')).toEqual(scopes)
+      expect((await tokenProps(fresh, body.access_token)).grant.props.scopes).toEqual(scopes)
+    }
+  })
+
+  it('stay listed and revocable', async () => {
+    const h = legacyHarness()
+    const env = { ...h.env, OAUTH_PROVIDER: h.oauth }
+    const cookie = await sessionCookie({ expiresAt: Date.now() + 60 * 60_000 })
+    const listed = await listMcpGrants(new Request(`${origin}/oauth/grants`, { headers: { Cookie: cookie } }), env)
+    const { grants } = (await listed.json()) as { grants: Array<{ id: string; clientId: string }> }
+    expect(grants.map((grant) => grant.clientId).sort()).toEqual(
+      [legacyState.full.clientId, legacyState.observer.clientId].sort(),
+    )
+    const grantId = grants.find((grant) => grant.clientId === legacyState.full.clientId)?.id
+    const revoked = await revokeMcpGrant(
+      new Request(`${origin}/oauth/grants/revoke`, {
+        method: 'POST',
+        headers: { Origin: origin, 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({ grantId }),
+      }),
+      env,
+    )
+    expect(revoked.status).toBe(200)
+    expect(await h.oauth.unwrapToken(legacyState.full.accessToken)).toBeNull()
+    expect(await h.oauth.unwrapToken(legacyState.observer.accessToken)).not.toBeNull()
+  })
+})
+
+describe('Backroom MCP OAuth grants (issue #2080)', () => {
+  it('serves resource metadata only for the resource clients may request', async () => {
+    const h = harness()
+    const metadata = (path: string) => worker.fetch(new Request(`${origin}${path}`), h.env, h.ctx)
+    const served = await metadata('/.well-known/oauth-protected-resource/mcp')
+    expect(await served.json()).toMatchObject({ resource: `${origin}/mcp` })
+    // The bare origin is not a resource here: /authorize has always refused it.
+    expect((await metadata('/.well-known/oauth-protected-resource')).status).toBe(404)
+  })
+
+  it.each([
     '/.well-known/oauth-protected-resource/mcp',
     '/.well-known/oauth-authorization-server',
     '/.well-known/oauth-authorization-server/mcp',
@@ -373,12 +447,16 @@ describe('Backroom MCP OAuth grants (issue #2080)', () => {
       body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: clientId }) })
     // Alternating bindings cannot leave a global provider closure with the
     // previous request's elevated authority. Refusal must use this request.
-    const denied = await worker.fetch(refreshRequest(), { ...h.env, BACKROOM_ADMIN_EMAILS: '' }, h.ctx)
-    expect(denied.status).toBe(400)
-    expect(await denied.json()).toMatchObject({ error: 'invalid_grant' })
     const allowed = await worker.fetch(refreshRequest(), h.env, h.ctx)
     expect(allowed.status).toBe(200)
     expect(await allowed.json()).toMatchObject({ scope: OBSERVE })
+    const denied = await worker.fetch(refreshRequest(), { ...h.env, BACKROOM_ADMIN_EMAILS: '' }, h.ctx)
+    expect(denied.status).toBe(400)
+    expect(await denied.json()).toMatchObject({ error: 'invalid_grant' })
+    // A refused refresh ends the grant for good, so restoring the staff
+    // member's access later does not silently bring the connection back.
+    expect((await h.oauth.listUserGrants(session.uid)).items).toEqual([])
+    expect((await worker.fetch(refreshRequest(), h.env, h.ctx)).status).toBe(400)
   })
 
   it('revokes dedicated access/refresh and replaces prior full grants for the same client', async () => {

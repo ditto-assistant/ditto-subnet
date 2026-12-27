@@ -126,7 +126,19 @@ const defaultHandler = {
   },
 }
 
-function createOAuthProvider(env: BackroomEnv) {
+/**
+ * The one resource every Backroom grant and token is bound to. It has to stay
+ * exactly what `beginMcpAuthorization` requires clients to request: a different
+ * value here signs out every existing connection. The provider accepts plain
+ * http only on a loopback host, so any other origin is always named as https.
+ */
+function mcpResource(requestUrl: string) {
+  const url = new URL(requestUrl)
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+  return `${loopback ? url.origin : `https://${url.host}`}/mcp`
+}
+
+function createOAuthProvider(env: BackroomEnv, requestUrl: string) {
   return new OAuthProvider<BackroomEnv>({
     apiRoute: '/mcp',
     apiHandler: BackroomMcpHandler,
@@ -135,13 +147,12 @@ function createOAuthProvider(env: BackroomEnv) {
     tokenEndpoint: '/token',
     clientRegistrationEndpoint: '/register',
     scopesSupported: discoveryScopes,
+    requiredScopes: discoveryScopes,
     resourceMetadata: {
-      scopes_supported: discoveryScopes,
+      resource: mcpResource(requestUrl),
       bearer_methods_supported: ['header'],
       resource_name: 'SN118 Backroom MCP',
     },
-    allowImplicitFlow: false,
-    allowPlainPKCE: false,
     allowTokenExchangeGrant: false,
     disallowPublicClientRegistration: false,
     clientIdMetadataDocumentEnabled: true,
@@ -178,7 +189,7 @@ function applySecurityHeaders(response: Response, request: Request) {
 export default {
   async fetch(request: Request, env: BackroomEnv, ctx: ExecutionContext) {
     const oauthEnv = cacheOAuthTokenReads(env, request, ctx)
-    const response = await createOAuthProvider(env).fetch(request, oauthEnv, ctx)
+    const response = await createOAuthProvider(env, request.url).fetch(request, oauthEnv, ctx)
     if (new URL(request.url).pathname === '/mcp' && response.status === 401) {
       const challenged = new Response(response.body, response)
       const challenge = challenged.headers.get('WWW-Authenticate') ?? 'Bearer'
@@ -197,6 +208,8 @@ export default {
     env: BackroomEnv,
     ctx: ExecutionContext,
   ) {
-    ctx.waitUntil(createOAuthProvider(env).purgeExpiredData(env, { batchSize: 100 }))
+    // A scheduled run has no request URL, and purging never reads the resource,
+    // but the provider will not start without one.
+    ctx.waitUntil(createOAuthProvider(env, 'https://backroom.invalid').purgeExpiredData(env, { batchSize: 100 }))
   },
 } satisfies ExportedHandler<BackroomEnv>
