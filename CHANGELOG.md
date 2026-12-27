@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.584.0 (2026-12-27)
+
+### Features
+
+- **platform,backroom,miner-cli**: Show the receipt log and what is ready to reward
+  ([#4023](https://github.com/ditto-assistant/ditto-subnet/pull/4023),
+  [`ee159fb`](https://github.com/ditto-assistant/ditto-subnet/commit/ee159fbbac9ff8e6e4db5f37f677608991c10307))
+
+
 ## v0.583.1 (2026-12-27)
 
 ### Bug Fixes
