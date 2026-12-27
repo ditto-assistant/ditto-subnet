@@ -122,13 +122,15 @@ for backend in nft legacy; do
       exit 1
     }
   done
-  docker exec "$name" sh -c 'case "$(cat /run/ditto-sandbox-firewall-backend)" in legacy) export PATH="/usr/local/sbin/.iptables-legacy:$PATH";; esac; iptables -w 5 -D INPUT -i ditto-sandbox0 -j DITTO-SANDBOX-EGRESS; iptables -w 5 -t nat -I PREROUTING 1 -j ACCEPT'
+  docker exec "$name" sh -c 'case "$(cat /run/ditto-sandbox-firewall-backend)" in legacy) export PATH="/usr/local/sbin/.iptables-legacy:$PATH";; esac; iptables -w 5 -D INPUT -i ditto-sandbox0 -j DITTO-SANDBOX-EGRESS; iptables -w 5 -I DOCKER-USER 1 -j ACCEPT; iptables -w 5 -t nat -I PREROUTING 1 -j ACCEPT'
   if docker exec "$name" /usr/local/sbin/dockerd --ditto-healthcheck; then echo 'health missed missing hook' >&2; exit 1; fi
   docker exec "$name" sh -c 'rm /run/test-reconcile-paused; touch /run/test-resume-reconcile'
   n=0
   until docker exec "$name" /usr/local/sbin/dockerd --ditto-healthcheck >/dev/null 2>&1 && docker exec "$name" test -f /run/test-reconcile-paused; do
     n=$((n + 1)); if [ "$n" -ge 90 ]; then docker logs "$name"; exit 1; fi; sleep 1
   done
+  # The displacing rules are still there, now behind our hooks.
+  docker exec "$name" sh -c 'case "$(cat /run/ditto-sandbox-firewall-backend)" in legacy) export PATH="/usr/local/sbin/.iptables-legacy:$PATH";; esac; [ "$(iptables -w 5 -S DOCKER-USER | sed -n 4p)" = "-A DOCKER-USER -j ACCEPT" ]'
   # A displaced pair leaves lower-priority copies after safe repair. Losing
   # either leading hook repeatedly must not duplicate the surviving hook.
   for bridge in ditto-sandbox0 'dtj+' ditto-sandbox0 'dtj+'; do

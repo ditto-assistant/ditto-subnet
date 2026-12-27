@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: sandbox-firewall-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   firewall:
     runs-on: ubuntu-24.04
