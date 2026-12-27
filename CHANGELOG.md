@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.596.0 (2026-12-27)
+
+### Features
+
+- **platform**: Accept Mac job results from Ditto's backend
+  ([#4054](https://github.com/ditto-assistant/ditto-subnet/pull/4054),
+  [`79e2c80`](https://github.com/ditto-assistant/ditto-subnet/commit/79e2c8034068fefe334a14bf01a210ab314df5e1))
+
+
 ## v0.595.1 (2026-12-27)
 
 ### Bug Fixes
