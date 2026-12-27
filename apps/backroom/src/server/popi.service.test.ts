@@ -287,7 +287,7 @@ describe('popi.service', () => {
         feature_summary: 'Time-aware episodic recall.',
         impact_tier: 'T2',
         blog_post_url: 'https://heyditto.ai/blog/graph-recall',
-        private_merge_attestation_sha: '1'.repeat(64),
+        merge: { repo: 'example-org/example-repo', commit: '1'.repeat(40) },
         council_verdict: {
           consensus: 'unanimous_accept',
           votes: [
@@ -388,7 +388,7 @@ describe('popi.service', () => {
       feature_summary: 'Time-aware episodic recall.',
       impact_tier: 'T2' as const,
       blog_post_url: 'https://heyditto.ai/blog/graph-recall',
-      private_merge_attestation_sha: '1'.repeat(64),
+      merge: { repo: 'example-org/example-repo', commit: '1'.repeat(40) },
       confirmation: 'MINT POPI RECEIPT graph-recall',
     }
 
@@ -529,7 +529,7 @@ describe('popi.service', () => {
         feature_summary: 'Reusable failure-mode family.',
         impact_tier: 'T2',
         blog_post_url: 'https://heyditto.ai/blog/dittobench-20-1-0',
-        private_merge_attestation_sha: '2'.repeat(64),
+        merge: { repo: 'example-org/example-repo', commit: '2'.repeat(40) },
         council_verdict: { consensus: 'human_override', votes: [] },
         generator_semver: '20.1.0',
         confirmation: 'MINT POPI RECEIPT calendar-conflict-sim',
@@ -591,7 +591,7 @@ describe('popi.service', () => {
         feature_summary: 'Summary.',
         impact_tier: 'T1',
         blog_post_url: 'https://heyditto.ai/blog/gen-semver-check',
-        private_merge_attestation_sha: '2'.repeat(64),
+        merge: { repo: 'example-org/example-repo', commit: '2'.repeat(40) },
         council_verdict: { consensus: 'human_override', votes: [] },
         generator_semver: '20.1',
         confirmation: 'MINT POPI RECEIPT gen-semver-check',
@@ -1192,5 +1192,62 @@ describe('popi.service', () => {
         confirmation: `UPDATE POPI RECEIPT ${receiptId}`,
       }).success,
     ).toBe(false)
+  })
+
+  it('computes the merge proof and never forwards the repo or commit', async () => {
+    const merge = {
+      repo: 'Example-Org/example-repo',
+      commit: '0123456789ABCDEF0123456789abcdef01234567',
+    }
+    // printf 'example-org/example-repo:0123456789abcdef0123456789abcdef01234567' | shasum -a 256
+    const digest = 'f849777b7bbf13e5d0042274a3d069fd5f4f5d53bb24b74dff3e1a654526f72e'
+    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
+    const fetchMock = vi.fn(async () => Response.json({ receipt_id: 'r', version: 2 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const body = (call: number) =>
+      JSON.parse(String((fetchMock.mock.calls[call] as unknown as [string, RequestInit])[1].body))
+    const receiptId = '11111111-2222-4333-8444-555555555555'
+    const update = {
+      receiptId,
+      expectedVersion: 1,
+      reason: 'The change was merged',
+      confirmation: `UPDATE POPI RECEIPT ${receiptId}`,
+    }
+    await updatePopiReceipt({ ...update, merge }, 'op@heyditto.ai')
+    await updatePopiReceipt({ ...update, merge: null }, 'op@heyditto.ai')
+    await updatePopiReceipt({ ...update, shipped_at: null }, 'op@heyditto.ai')
+    const mint = {
+      track: 'agent',
+      miner_coldkey: 'ck1',
+      miner_hotkey: 'hk1',
+      submission_id: 'sub-2',
+      source_sha256: 'b'.repeat(64),
+      feature_slug: 'graph-recall',
+      feature_title: 'Graph Recall',
+      feature_summary: 'Time-aware episodic recall.',
+      impact_tier: 'T2',
+      council_verdict: { consensus: 'human_override' },
+      confirmation: 'MINT POPI RECEIPT graph-recall',
+    }
+    await mintPopiReceipt({ ...mint, merge }, 'op@heyditto.ai')
+
+    expect(body(0).private_merge_attestation_sha).toBe(digest)
+    expect(body(1).private_merge_attestation_sha).toBeNull()
+    expect(body(2)).not.toHaveProperty('private_merge_attestation_sha')
+    expect(body(3).private_merge_attestation_sha).toBe(digest)
+    for (const call of [0, 1, 3]) {
+      expect(body(call)).not.toHaveProperty('merge')
+      expect(JSON.stringify(body(call)).toLowerCase()).not.toContain('example-repo')
+    }
+
+    // A short commit or a digest typed by hand is refused.
+    for (const bad of [
+      { merge: { ...merge, commit: '0123456' } },
+      { merge: { ...merge, repo: 'example-repo' } },
+      { private_merge_attestation_sha: digest },
+    ]) {
+      expect(updatePopiReceiptInputSchema.safeParse({ ...update, ...bad }).success).toBe(false)
+      expect(mintPopiReceiptInputSchema.safeParse({ ...mint, ...bad }).success).toBe(false)
+    }
   })
 })
