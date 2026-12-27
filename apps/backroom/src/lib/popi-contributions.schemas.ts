@@ -75,6 +75,8 @@ export const contributionSchema = z.object({
   receipt_id: z.string().nullable().optional(),
   receipt_revoked: z.boolean(),
   receipt_needs_review: z.boolean(),
+  // Older Platform builds do not send it.
+  attention: z.array(note).default([]),
 })
 
 export const contributionPageSchema = z.object({

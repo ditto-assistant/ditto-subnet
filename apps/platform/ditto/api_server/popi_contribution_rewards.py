@@ -162,6 +162,60 @@ async def _receipts(
     return {row.contribution_id: row for row in rows if row.contribution_id is not None}
 
 
+def attention_codes(
+    check: PopiContributionCheck | None,
+    receipt: PopiReceipt | None,
+    *,
+    was_linked: bool,
+    was_signed: bool,
+) -> list[str]:
+    """Why a person should look again. It never blocks or changes anything.
+
+    An active receipt needs everything that made it eligible. Work without one
+    is only news when it was reverted or lost a link or agreement it once had;
+    what it never had is an ordinary blocker.
+    """
+    if check is None or (receipt is not None and receipt.revoked_at is not None):
+        return []
+    found = [code for code in check.blockers if code in contributions.LOST_CODES]
+    if receipt is None:
+        lost_link = {"no_github_link", "hotkey_owner_changed", "hotkey_has_no_owner"}
+        lost_agreement = {"cla_not_signed", "cla_not_published"}
+        return [
+            code
+            for code in found
+            if code in ("reverted", "merge_not_on_default_branch")
+            or (was_linked and code in lost_link)
+            or (was_signed and code in lost_agreement)
+        ]
+    if check.hotkey is not None and (check.hotkey, check.coldkey) != (
+        receipt.miner_hotkey,
+        receipt.miner_coldkey,
+    ):
+        found.append("link_moved")
+    if "later_commits_undid_part" in check.flags:
+        found.append("later_commits_undid_part")
+    return found
+
+
+async def check_history(
+    session: AsyncSession, contribution_ids: Sequence[UUID]
+) -> dict[UUID, tuple[bool, bool]]:
+    """Whether any check ever found a link, and ever found a signed agreement."""
+    if not contribution_ids:
+        return {}
+    rows = await session.execute(
+        select(
+            PopiContributionCheck.contribution_id,
+            func.bool_or(PopiContributionCheck.github_link_id.is_not(None)),
+            func.bool_or(PopiContributionCheck.cla_signature_id.is_not(None)),
+        )
+        .where(PopiContributionCheck.contribution_id.in_(contribution_ids))
+        .group_by(PopiContributionCheck.contribution_id)
+    )
+    return {key: (linked, signed) for key, linked, signed in rows}
+
+
 async def views(
     session: AsyncSession,
     rows: Sequence[tuple[PopiContribution, PopiContributionTask]],
@@ -170,11 +224,18 @@ async def views(
     latest = await contributions.latest_checks(session, ids)
     decisions, checks = await _decisions(session, ids)
     receipts = await _receipts(session, ids)
+    history = await check_history(session, ids)
     result = []
     for contribution, task in rows:
         key = contribution.contribution_id
         check, receipt = latest.get(key), receipts.get(key)
         revoked = receipt is not None and receipt.revoked_at is not None
+        was_linked, was_signed = history.get(key, (False, False))
+        attention = attention_codes(
+            check, receipt, was_linked=was_linked, was_signed=was_signed
+        )
+        if approval_state(task, check, decisions[key], checks).rejected and not receipt:
+            attention = []
         result.append(
             PopiContributionView(
                 contribution_id=key,
@@ -197,14 +258,8 @@ async def views(
                 ],
                 receipt_id=receipt.receipt_id if receipt else None,
                 receipt_revoked=revoked,
-                receipt_needs_review=receipt is not None
-                and not revoked
-                and check is not None
-                and bool(
-                    {"reverted", "merge_not_on_default_branch", "author_is_staff"}
-                    & set(check.blockers)
-                    or "later_commits_undid_part" in check.flags
-                ),
+                receipt_needs_review=receipt is not None and bool(attention),
+                attention=contributions.notes(attention),
             )
         )
     return result

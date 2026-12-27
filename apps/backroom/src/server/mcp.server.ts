@@ -4486,7 +4486,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'List merged-contribution pull requests',
       description:
-        'Registered pull requests, newest first: the task, author, latest check (blockers, flags for a person to look at, GitHub evidence), where the approver rule stands, every decision, and the receipt. receipt_needs_review means a later check found a revert or a staff author; revoke it with revoke_popi_receipt. Requires backroom:read.',
+        'Registered pull requests, newest first: the task, author, latest check (blockers, flags for a person to look at, GitHub evidence), where the approver rule stands, every decision, and the receipt. Platform rechecks each one daily. attention lists reverts and lost links or agreements for a person to judge; receipt_needs_review marks a receipt with any. Nothing is revoked by itself; use revoke_popi_receipt. Requires backroom:read.',
       inputSchema: listContributionsInputSchema,
       annotations: toolAnnotations('read'),
     },
