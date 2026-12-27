@@ -733,6 +733,7 @@ describe('Backroom MCP tools', () => {
         'get_benchmark_rollout_control',
         'get_benchmark_rollout_qualification',
         'list_stranded_previous_era_submissions',
+        'get_bench_switch_carryover',
         'admit_stranded_submission',
         'grant_upload_credit',
         'get_stranded_admissions',

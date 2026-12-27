@@ -8002,10 +8002,16 @@ export const listStuckSubmissionsInputSchema = z.object({
 // The miner-facing `era_changed` reason (SN-485), quoted on operator rows so
 // Backroom names the same cause the dashboard shows. Read-only projection.
 export const eraChangeSchema = z.object({
-  reason: z.literal('not_admitted_to_active_bench'),
+  reason: z.enum([
+    'not_admitted_to_active_bench',
+    'agent_failure',
+    'replaced_by_newer_upload',
+    'carryover_full',
+    'cannot_run_on_new_bench',
+  ]),
   bench_version: z.number().int().positive(),
   scored_bench_version: z.number().int().positive().nullish().default(null),
-  next_step: z.literal('resubmit'),
+  next_step: z.enum(['resubmit', 'wait_for_review']),
 })
 
 export const stuckSubmissionSchema = z.object({

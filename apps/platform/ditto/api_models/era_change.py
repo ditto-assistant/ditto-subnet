@@ -20,8 +20,14 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-EraChangeReason = Literal["not_admitted_to_active_bench"]
-EraChangeNextStep = Literal["resubmit"]
+EraChangeReason = Literal[
+    "not_admitted_to_active_bench",
+    "agent_failure",
+    "replaced_by_newer_upload",
+    "carryover_full",
+    "cannot_run_on_new_bench",
+]
+EraChangeNextStep = Literal["resubmit", "wait_for_review"]
 
 
 class PublicEraChange(BaseModel):
@@ -38,7 +44,14 @@ class PublicEraChange(BaseModel):
                 "one (not the rollout cohort, a previous-generation carryover, "
                 "an operator admission or an audited contract refresh). "
                 "Validators score only the active version, so it is not scored "
-                "or ranked there. This is not a rejection."
+                "or ranked there. This is not a rejection. The other reasons "
+                "say more about a submission that was still waiting for scores "
+                "at the bench switch. 'agent_failure': its own run failed on "
+                "the earlier bench. 'replaced_by_newer_upload': its owner sent "
+                "a newer submission. 'carryover_full': it had a right to a free "
+                "move, but the free places were used. 'cannot_run_on_new_bench': "
+                "it had a right to a free move, but its image or dataset record "
+                "does not fit the active bench."
             )
         ),
     ]
@@ -64,7 +77,8 @@ class PublicEraChange(BaseModel):
         Field(
             description=(
                 "'resubmit': upload a new version to compete on the active "
-                "bench version."
+                "bench version. 'wait_for_review': Ditto reviews this "
+                "submission for a free upload credit, so do not pay again yet."
             )
         ),
     ]

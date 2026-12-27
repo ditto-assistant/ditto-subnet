@@ -35,6 +35,7 @@ from ditto.db.models import (
     BenchmarkRolloutAudit,
     BenchmarkRolloutCarryover,
     BenchmarkRolloutMember,
+    BenchSwitchSettlement,
     InferenceProviderRoute,
     InferenceRoutingPolicy,
     Score,
@@ -2726,6 +2727,7 @@ async def _activate_earned_rollout(
     rollout.status = "activated"
     rollout.activated_at = now
     rollout.blocked_reason = None
+    session.add(BenchSwitchSettlement(rollout_id=rollout.rollout_id, created_at=now))
     await _audit(
         session,
         rollout,
@@ -2855,6 +2857,7 @@ async def maybe_activate_rollout(
     rollout.status = "activated"
     rollout.activated_at = now
     rollout.blocked_reason = None
+    session.add(BenchSwitchSettlement(rollout_id=rollout.rollout_id, created_at=now))
     ordered_suppressed_tail_ids = sorted(suppressed_tail_ids, key=str)
     if suppressed_tail_ids:
         await _audit(

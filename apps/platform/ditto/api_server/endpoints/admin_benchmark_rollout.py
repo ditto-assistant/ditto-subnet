@@ -44,11 +44,20 @@ from ditto.api_server.queue_policy_settings import (
 )
 from ditto.db.models import (
     Agent,
+    BenchmarkRollout,
     BenchmarkRolloutMember,
+    BenchSwitchSettlement,
     InferenceProviderRoute,
     InferenceRoutingPolicy,
     ValidatorHeartbeat,
 )
+from ditto.db.queries.bench_switch import (
+    BENCH_SWITCH_CARRYOVER_LIMIT,
+    bench_switch_verdicts,
+    stored_verdicts,
+    upload_identities,
+)
+from ditto.db.queries.benchmark_admission import activated_rollout_for_version
 from ditto.db.queries.benchmark_era_stranded import stranded_previous_era_agents
 from ditto.db.queries.benchmark_rollout import (
     MIN_SCOREABLE_BENCH_VERSION,
@@ -798,6 +807,110 @@ async def get_stranded_previous_era(
             StrandedEraAgentRow(**asdict(item))
             for item in items[offset : offset + limit]
         ],
+    )
+
+
+class BenchSwitchUploadRow(BaseModel):
+    """One upload that was still waiting for scores at a bench switch."""
+
+    agent_id: UUID
+    agent_name: str
+    miner_hotkey: str
+    miner_coldkey: str | None
+    fee_paid_rao: int | None
+    score_count: int
+    outcome: Literal["carried", "closed", "needs_credit"]
+    reason: Literal[
+        "no_fair_try",
+        "agent_failure",
+        "replaced_by_newer_upload",
+        "carryover_full",
+        "cannot_run_on_new_bench",
+    ]
+    credit_granted: bool
+
+
+class BenchSwitchResponse(BaseModel):
+    """What a bench switch did, or would do now, with waiting uploads."""
+
+    #: ``preview``: the switch is still open, so the rows can change.
+    #: ``pending``: it activated and settles when the old leases are done; the
+    #: rows are what it would do now. ``settled``: the stored decisions.
+    #: ``not_tracked``: it activated before this existed and is never settled.
+    state: Literal["preview", "pending", "settled", "not_tracked"]
+    from_version: int
+    desired_version: int
+    activated_at: datetime | None
+    settled_at: datetime | None
+    carryover_limit: int
+    counts: dict[str, int]
+    uploads: list[BenchSwitchUploadRow]
+
+
+@router.get("/switch-carryover", response_model=BenchSwitchResponse)
+async def get_bench_switch_carryover(
+    _: AdminDep,
+    session: SessionDep,
+    desired_version: Annotated[int | None, Query(ge=1)] = None,
+) -> BenchSwitchResponse:
+    """Which waiting uploads a bench switch carries, closes or owes a credit.
+
+    Defaults to the open switch, else the newest activated one. Read-only.
+    Registered before ``/{desired_version}`` so the literal path wins.
+    """
+    rollout: BenchmarkRollout | None
+    if desired_version is not None:
+        rollout = await rollout_for_desired_version(
+            session, desired_version=desired_version
+        )
+    else:
+        rollout = await open_rollout(session) or await activated_rollout_for_version(
+            session, bench_version=await active_bench_version(session)
+        )
+    if rollout is None:
+        raise HTTPException(status_code=404, detail="no benchmark switch found")
+    settlement = await session.get(BenchSwitchSettlement, rollout.rollout_id)
+    state: Literal["preview", "pending", "settled", "not_tracked"]
+    if settlement is not None:
+        state = "settled" if settlement.settled_at is not None else "pending"
+    elif rollout.status in ("collecting", "blocked_ineligible"):
+        state = "preview"
+    else:
+        state = "not_tracked"
+    verdicts = []
+    if state == "settled":
+        verdicts = await stored_verdicts(session, rollout_id=rollout.rollout_id)
+    elif state != "not_tracked":
+        verdicts = await bench_switch_verdicts(session, rollout=rollout)
+    known = await upload_identities(
+        session, agent_ids=[row.agent_id for row in verdicts]
+    )
+    uploads = [
+        BenchSwitchUploadRow(
+            agent_id=row.agent_id,
+            agent_name=known[row.agent_id].agent_name,
+            miner_hotkey=row.miner_hotkey,
+            miner_coldkey=known[row.agent_id].miner_coldkey,
+            fee_paid_rao=known[row.agent_id].amount_rao,
+            score_count=row.score_count,
+            outcome=row.outcome,
+            reason=row.reason,
+            credit_granted=known[row.agent_id].credit_granted,
+        )
+        for row in verdicts
+    ]
+    return BenchSwitchResponse(
+        state=state,
+        from_version=rollout.from_version,
+        desired_version=rollout.desired_version,
+        activated_at=rollout.activated_at,
+        settled_at=settlement.settled_at if settlement is not None else None,
+        carryover_limit=BENCH_SWITCH_CARRYOVER_LIMIT,
+        counts={
+            outcome: sum(row.outcome == outcome for row in uploads)
+            for outcome in ("carried", "closed", "needs_credit")
+        },
+        uploads=uploads,
     )
 
 

@@ -453,6 +453,7 @@ import {
 import { competitionImprovementMetricsInputSchema } from '../lib/competition-improvement.schemas'
 import {
   admitStrandedSubmissionInputSchema,
+  benchSwitchCarryoverInputSchema,
   strandedAdmissionsInputSchema,
   strandedPreviousEraInputSchema,
 } from '../lib/benchmark-era-stranded.schemas'
@@ -511,6 +512,7 @@ import {
   fetchMinerFeeSummary,
   fetchReadmissions,
   admitStrandedSubmission,
+  fetchBenchSwitchCarryover,
   fetchOwnerCooldowns,
   setOwnerCooldown,
   revokeOwnerCooldown,
@@ -1054,7 +1056,7 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_agent_harness_memory: 'One agent harness memory rollup and per-run peak/P50/P95.',
   get_miner_owner_footprint: 'Payment links (common-control signal, not ownership).',
   get_upload_payment_proof: 'What one upload-fee proof funded.',
-  get_upload_credits: 'Upload credits, or one preview.',
+  get_upload_credits: 'Upload credits.',
   grant_upload_credit: 'Grant one free upload, once ever. Write.',
   get_inference_concurrency_settings: 'Hosted inference budgets/concurrency, relay policy, history.',
   get_decision_lane: 'Dark decision-model lane: switch, model, price, walls, usage.',
@@ -1174,6 +1176,7 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_confirmation_bundle: 'One confirmation root, signature, evidence, tickets, projections.',
   get_benchmark_rollout_control: 'Rollout control: versions, start_ready, cohort, targets.',
   list_stranded_previous_era_submissions: 'Scored prior-bench agents active era never admits.',
+  get_bench_switch_carryover: 'Bench switch lists.',
   admit_stranded_submission: 'Admit one stranded prior-bench agent; guards + phrase. Write.',
   get_stranded_admissions: 'Audited stranded admissions and lease progress.',
   get_miner_fee_summary: 'Miner fees by collection address.',
@@ -5270,6 +5273,18 @@ export function createBackroomMcpServer(props: McpGrantProps) {
           items: { pin: ['agent_id'] },
         }),
       ),
+  )
+
+  registerTool(
+    'get_bench_switch_carryover',
+    {
+      title: 'Get bench switch carryover',
+      description:
+        'What a bench switch did, or would do now, with uploads that were still waiting for scores on the closed bench. Defaults to the open switch, else the newest activated one; desiredVersion picks another. state: preview (the switch is open, so rows can change), pending (activated; it settles by itself when the old leases are done), settled (stored decisions) or not_tracked (it activated before this existed and is never settled). Each upload has an outcome. carried: it never got a fair try, so it moved to the new bench for free and gets a new quorum of three runs; its old scores stay on the old bench. closed: agent_failure (its own run failed for a named agent cause) or replaced_by_newer_upload (its owner sent a newer one). needs_credit: it had a right to move, but the free places were used (carryover_full, carryover_limit per switch) or its image or dataset record does not fit the new bench (cannot_run_on_new_bench). Work through needs_credit rows with get_upload_credits and grant_upload_credit; credit_granted shows which are done, and until then the miner sees that Ditto reviews the upload and not to pay again. Failures without a named agent cause count as possibly ours, so they do not close an upload. Requires backroom:read and changes nothing.',
+      inputSchema: benchSwitchCarryoverInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) => result(await fetchBenchSwitchCarryover(input)),
   )
 
   registerTool(

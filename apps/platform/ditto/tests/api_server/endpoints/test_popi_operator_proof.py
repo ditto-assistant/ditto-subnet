@@ -163,7 +163,9 @@ BAD_PROOFS: dict[str, tuple[Headers, str]] = {
         "invalid",
     ),
     "from the future": (
-        lambda path, body: _proof(path, body, timestamp=int(time.time()) + 301),
+        # Well past the 300 s limit: every second until the check runs brings a
+        # future proof closer to valid.
+        lambda path, body: _proof(path, body, timestamp=int(time.time()) + 600),
         "invalid",
     ),
     "for another operator": (

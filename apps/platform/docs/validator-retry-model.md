@@ -503,6 +503,12 @@ adoption replaces it on the next read (SN-485). The operator stuck list and
 is older than the active bench says `bench vN is no longer served` instead of
 "retry is queued".
 
+Since 2026-12-27 a bench switch settles the uploads that were still waiting when
+it activated: it carries up to 25 for free, closes the ones that failed on their
+own or were replaced, and lists the rest for an upload credit
+(`ditto/db/queries/bench_switch.py`). `era_change.reason` then says which one it
+was. Uploads from earlier switches are not touched.
+
 ### Eligibility
 
 A submission may be retired only when all of these hold:

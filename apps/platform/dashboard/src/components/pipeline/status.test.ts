@@ -257,6 +257,34 @@ describe("status vocabulary (row 10)", () => {
         "on its own.",
     );
 
+    const review = {
+      ...waiting,
+      era_change: {
+        ...waiting.era_change,
+        reason: "carryover_full" as const,
+        next_step: "wait_for_review" as const,
+      },
+    };
+    expect(eraChangedLabel(review)).toBe("Era changed · under review for a free upload");
+    expect(validationDetail(review)).toContain("Do not pay again before that review.");
+    const unfit = {
+      ...review,
+      era_change: { ...review.era_change, reason: "cannot_run_on_new_bench" as const },
+    };
+    expect(validationDetail(unfit)).toContain(
+      "its image or dataset record does not fit bench v18.",
+    );
+    const failed = {
+      ...waiting,
+      era_change: { ...waiting.era_change, reason: "agent_failure" as const },
+    };
+    expect(validationDetail(failed)).toContain("its own run failed on the earlier benchmark");
+    const replaced = {
+      ...waiting,
+      era_change: { ...waiting.era_change, reason: "replaced_by_newer_upload" as const },
+    };
+    expect(validationDetail(replaced)).toContain("its owner sent a newer submission");
+
     const finalized = {
       ...waiting,
       era_change: { ...waiting.era_change, scored_bench_version: 17 },

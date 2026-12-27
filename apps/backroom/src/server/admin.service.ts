@@ -642,6 +642,8 @@ import {
 } from '../lib/competition-improvement.schemas'
 import {
   admitStrandedSubmissionInputSchema,
+  benchSwitchCarryoverInputSchema,
+  benchSwitchCarryoverSchema,
   strandedAdmissionResponseSchema,
   strandedAdmissionsInputSchema,
   strandedAdmissionsSchema,
@@ -4042,6 +4044,14 @@ export async function fetchStrandedPreviousEra(rawInput: unknown) {
     `/api/v1/admin/benchmark-rollout/stranded-previous-era?${params.toString()}`,
   )
   return strandedPreviousEraSchema.parse(payload)
+}
+
+export async function fetchBenchSwitchCarryover(rawInput: unknown) {
+  const { desiredVersion } = benchSwitchCarryoverInputSchema.parse(rawInput ?? {})
+  const query = desiredVersion === undefined ? '' : `?desired_version=${desiredVersion}`
+  return benchSwitchCarryoverSchema.parse(
+    await platformAdminRequest(`/api/v1/admin/benchmark-rollout/switch-carryover${query}`),
+  )
 }
 
 export async function fetchStrandedAdmissions(rawInput: unknown) {

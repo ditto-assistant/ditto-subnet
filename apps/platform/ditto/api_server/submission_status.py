@@ -26,9 +26,10 @@ from sqlalchemy import ColumnElement, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.agent_status import AgentStatus
-from ditto.api_models.era_change import PublicEraChange
+from ditto.api_models.era_change import EraChangeReason, PublicEraChange
 from ditto.api_models.ticket_status import TicketStatus
 from ditto.db.models import Agent, BenchmarkRollout, ValidatorTicket
+from ditto.db.queries.bench_switch import switch_closure_reasons
 from ditto.db.queries.benchmark_admission import (
     admission_rollout_for_active_version,
     benchmark_admission_predicate,
@@ -121,27 +122,35 @@ def era_change(
     bench_version: int,
     rollout: BenchmarkRollout | None,
     previous_era_scored: bool,
+    switch_reason: EraChangeReason | None = None,
 ) -> PublicEraChange:
     """The reason and next step on one ``era_changed`` row.
 
     ``previous_era_scored`` marks a row that finalized on the admission
     rollout's source version. Its scores there stay visible, so the payload
-    names that version.
+    names that version. ``switch_reason`` is what the bench switch recorded for
+    a row that was still waiting (:func:`switch_closure_reasons`).
     """
     return PublicEraChange(
-        reason="not_admitted_to_active_bench",
+        reason=switch_reason or "not_admitted_to_active_bench",
         bench_version=bench_version,
         scored_bench_version=(
             rollout.from_version
             if previous_era_scored and rollout is not None
             else None
         ),
-        next_step="resubmit",
+        next_step=(
+            "wait_for_review"
+            if switch_reason in ("carryover_full", "cannot_run_on_new_bench")
+            else "resubmit"
+        ),
     )
 
 
 def era_change_label(change: PublicEraChange) -> str:
     """The dashboard chip, quoted by operator surfaces."""
+    if change.next_step == "wait_for_review":
+        return "Era changed · under review for a free upload"
     return f"Era changed · resubmit for v{change.bench_version}"
 
 
@@ -155,7 +164,11 @@ def era_change_blocking_reason(change: PublicEraChange) -> str:
     return (
         f"historical submission is not admitted to the v{version} validator "
         f"queue ({change.reason}); miners see '{era_change_label(change)}', "
-        f"next step: resubmit to compete on v{version}"
+        + (
+            "next step: decide about an upload credit"
+            if change.next_step == "wait_for_review"
+            else f"next step: resubmit to compete on v{version}"
+        )
     )
 
 
@@ -257,6 +270,9 @@ async def closed_submission_statuses(
     withdrawn = await removed_agent_ids(
         session, agent_ids=closed, bench_version=active_version
     )
+    reasons = await switch_closure_reasons(
+        session, agent_ids=closed, bench_version=active_version
+    )
     for agent_id in closed:
         result[agent_id] = (
             ClosedSubmissionStatus(status="not_queued")
@@ -267,6 +283,7 @@ async def closed_submission_statuses(
                     bench_version=active_version,
                     rollout=rollout,
                     previous_era_scored=False,
+                    switch_reason=reasons.get(agent_id),
                 ),
             )
         )
