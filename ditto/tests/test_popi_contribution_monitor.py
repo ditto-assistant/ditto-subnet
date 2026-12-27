@@ -47,7 +47,8 @@ def _health(attention: int, overdue: int = 0, digest: str = "a") -> dict[str, An
 
 
 def test_one_issue_speaks_again_only_when_the_problems_change() -> None:
-    github, sent = Github(), []
+    github = Github()
+    sent: list[str] = []
 
     def run(health: dict[str, Any] | None) -> str:
         return monitor.report(monitor.describe(health), github, sent.append)
