@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v0.595.0 (2026-12-27)
+
+### Features
+
+- **infra**: Serve Executor v6.4-9B-FP8 on aws-fast-executor L4
+  ([#4052](https://github.com/ditto-assistant/ditto-subnet/pull/4052),
+  [`6cd04a0`](https://github.com/ditto-assistant/ditto-subnet/commit/6cd04a0a83f94620ba75ca0f77c703bb4f5618f2))
+
+- **platform,backroom**: Let operators decline a PoPI reward
+  ([#4051](https://github.com/ditto-assistant/ditto-subnet/pull/4051),
+  [`8ce6c5a`](https://github.com/ditto-assistant/ditto-subnet/commit/8ce6c5a55448ee7274d73db629545f6c04e6078e))
+
+
 ## v0.594.1 (2026-12-27)
 
 ### Bug Fixes
