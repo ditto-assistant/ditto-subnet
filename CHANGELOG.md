@@ -2,6 +2,37 @@
 
 <!-- version list -->
 
+## v0.580.0 (2026-12-27)
+
+### Bug Fixes
+
+- **infra**: Narrow the team sudo grant to exact ditto units
+  ([#3995](https://github.com/ditto-assistant/ditto-subnet/pull/3995),
+  [`db25688`](https://github.com/ditto-assistant/ditto-subnet/commit/db256880fc40c246a91b0d896641d6c5374a319c))
+
+### Chores
+
+- **deps**: Bump platform Python group except fastapi, bittensor and tree-sitter
+  ([#4002](https://github.com/ditto-assistant/ditto-subnet/pull/4002),
+  [`195859a`](https://github.com/ditto-assistant/ditto-subnet/commit/195859a3b2f71d07d7b94aae3b5e742585a377e5))
+
+- **deps**: Bump root Python group except wandb
+  ([#4003](https://github.com/ditto-assistant/ditto-subnet/pull/4003),
+  [`c708cb5`](https://github.com/ditto-assistant/ditto-subnet/commit/c708cb5a84ba7e1293fc393b155668b7de309b17))
+
+### Documentation
+
+- **bounty**: Add an issue template and mark claiming as implemented
+  ([#3998](https://github.com/ditto-assistant/ditto-subnet/pull/3998),
+  [`fe24ca6`](https://github.com/ditto-assistant/ditto-subnet/commit/fe24ca661a3cc991aff8520488048595b2838ab4))
+
+### Features
+
+- **starter-kit**: Batch seed embeddings
+  ([#707](https://github.com/ditto-assistant/ditto-subnet/pull/707),
+  [`37cad86`](https://github.com/ditto-assistant/ditto-subnet/commit/37cad86f2d24212ca594f83955072fe5ae37392d))
+
+
 ## v0.579.0 (2026-12-27)
 
 ### Bug Fixes
