@@ -1,6 +1,7 @@
 import { For, Show, createMemo, createResource, createSignal } from "solid-js";
 import type { JSX } from "solid-js";
 
+import { ReceiptLog } from "../components/popi/ReceiptLog";
 import { DocsLink } from "../components/DocsLink";
 import { registerRefresh, useEndpoint } from "../data/useEndpoint";
 import { getJSON } from "../lib/api";
@@ -8,6 +9,7 @@ import { clamp01, fmtBpsPct, num, pct, relTime } from "../lib/format";
 import type {
   PopiBucketUtilization,
   PopiCapabilityPage,
+  PopiCapabilityRow,
   PopiCouncilStatus,
   PopiEvaluationPage,
   PopiMode,
@@ -61,7 +63,7 @@ const COMPETITION_TRACKS: ReadonlyArray<{
     bucketKey: "agent_popi",
     title: "Agent PoPI",
     summary:
-      "Generalizable HeyDitto agent product improvements (memory, retrieval, tool routing, reasoning) that clear Stage-1 quality and ship to Ditto.",
+      "Generalizable HeyDitto agent product improvements (memory, retrieval, tool routing, reasoning) that clear Stage-1 quality and measurably help.",
     disclosureNote: "Public submission · evaluated on DittoBench + Multi-Model Council",
   },
   {
@@ -92,13 +94,13 @@ const DEFAULT_TRACK_INSTRUCTIONS: Record<PopiTrack, PopiTrackInstruction> = {
   agent: {
     title: "Agent PoPI",
     summary:
-      "Generalizable HeyDitto agent product improvements (memory, retrieval, tool routing, reasoning) that clear Stage-1 DittoBench quality and ship to Ditto.",
+      "Generalizable HeyDitto agent product improvements (memory, retrieval, tool routing, reasoning) that clear Stage-1 DittoBench quality and measurably help.",
     submission_channel: "dittobench_agent_upload",
     submission_url: "https://dittobench.ai/reviews",
     skill_repo_url:
       "https://github.com/ditto-assistant/ditto-subnet/blob/main/.agents/skills/mine/SKILL.md",
     how_to_submit: [
-      "Check already-shipped agent capabilities via GET /api/v1/public/popi/capabilities?track=agent.",
+      "Check shipped and already rewarded features via GET /api/v1/public/popi/capabilities?track=agent&include_unshipped=true.",
       "Implement a generalizable improvement on the SN118 starter kit and rehearse locally on DittoBench.",
       "Include DECLARATION.md and upload via the SN118 miner CLI (`ditto upload`).",
     ],
@@ -263,6 +265,18 @@ async function fetchAllActiveReceipts(): Promise<AllReceiptsResult> {
   return { items, totalCount, truncated: items.length < totalCount };
 }
 
+function ReceiptHistory(props: { receiptId: string }): JSX.Element {
+  const [open, setOpen] = createSignal(false);
+  return (
+    <details class="popi-history" onToggle={(ev) => setOpen(ev.currentTarget.open)}>
+      <summary>History</summary>
+      <Show when={open()}>
+        <ReceiptLog receiptId={props.receiptId} />
+      </Show>
+    </details>
+  );
+}
+
 export function PopiPage(): JSX.Element {
   const leaderboard = useEndpoint<PopiPublicLeaderboardResponse>(
     "/public/popi/leaderboard?limit=100",
@@ -272,7 +286,9 @@ export function PopiPage(): JSX.Element {
   registerRefresh(() => {
     void Promise.resolve(refetchReceipts()).catch(() => undefined);
   });
-  const capabilities = useEndpoint<PopiCapabilityPage>("/public/popi/capabilities?limit=200");
+  const capabilities = useEndpoint<PopiCapabilityPage>(
+    "/public/popi/capabilities?limit=200&include_unshipped=true",
+  );
 
   const [expandedMiner, setExpandedMiner] = createSignal<string | null>(null);
   const [copiedSkillTrack, setCopiedSkillTrack] = createSignal<PopiTrack | null>(null);
@@ -322,6 +338,17 @@ export function PopiPage(): JSX.Element {
       );
     });
   });
+
+  const isLive = (cap: PopiCapabilityRow) => cap.shipped_at !== null;
+  const capabilityGroups = createMemo(() =>
+    [
+      { title: "Shipped", items: filteredCapabilities().filter(isLive) },
+      {
+        title: "Rewarded, not live yet",
+        items: filteredCapabilities().filter((cap) => !isLive(cap)),
+      },
+    ].filter((group) => group.items.length > 0),
+  );
 
   async function onLookupSubmit(ev: SubmitEvent): Promise<void> {
     ev.preventDefault();
@@ -722,6 +749,7 @@ export function PopiPage(): JSX.Element {
                                               )}
                                             </Show>
                                           </div>
+                                          <ReceiptHistory receiptId={receipt.receipt_id} />
                                         </div>
                                       );
                                     }}
@@ -757,9 +785,10 @@ export function PopiPage(): JSX.Element {
           </span>
         </div>
         <p class="popi-note" data-testid="popi-impact-rule">
-          New Agent PoPI receipts need a test of the feature on and off. "Impact not measured" means
-          there is no result yet, or too little data to tell. It says nothing about whether the
-          feature helps, and existing receipts stay active.
+          You are paid once an improvement is confirmed. Merging, shipping and the write-up follow,
+          and each receipt shows how far it is. New Agent PoPI receipts need a test of the feature
+          on and off. "Impact not measured" means there is no result yet, or too little data to
+          tell. It says nothing about whether the feature helps, and existing receipts stay active.
         </p>
         <div class="popi-tracks-grid">
           <For each={COMPETITION_TRACKS}>
@@ -912,12 +941,22 @@ export function PopiPage(): JSX.Element {
         </details>
       </section>
 
-      {/* 3. Public Shipped-Capabilities Catalog ("Already Shipped" Map) */}
+      {/* 3a. Append-only receipt log */}
+      <section class="popi-section" aria-label="Receipt log">
+        <div class="popi-section-title">
+          <h3>Receipt Log</h3>
+          <span>Every mint, update and revocation, newest first. Entries cannot be edited.</span>
+        </div>
+        <ReceiptLog />
+      </section>
+
+      {/* 3b. Prior-art catalog: shipped and already rewarded features */}
       <section class="popi-section" aria-label="Shipped capabilities catalog">
         <div class="popi-section-title">
-          <h3>Already Shipped Catalog</h3>
+          <h3>Prior-Art Catalog</h3>
           <span>
-            Public HeyDitto &amp; DittoBench capabilities · zero private backend code exposed
+            Shipped features and rewarded ones that are not live yet. The council rejects copies of
+            both.
           </span>
         </div>
         <div class="popi-controls">
@@ -972,55 +1011,68 @@ export function PopiPage(): JSX.Element {
           fallback={
             <p class="popi-note">
               {capabilities.loading()
-                ? "Loading shipped capabilities…"
-                : "No shipped capabilities match the current filter."}
+                ? "Loading the catalog…"
+                : "No capabilities match the current filter."}
             </p>
           }
         >
-          <div class="popi-catalog-grid">
-            <For each={filteredCapabilities()}>
-              {(cap) => {
-                const blogHref = safeExternalUrl(cap.blog_post_url);
-                return (
-                  <article class="popi-cap-card">
-                    <div class="popi-cap-head">
-                      <div>
-                        <strong>{cap.title}</strong>
-                        <span class="popi-subtext popi-mono">{cap.slug}</span>
-                      </div>
-                      <div class="popi-cap-badges">
-                        <Show when={cap.generator_semver}>
-                          {(semver) => (
-                            <span class="popi-badge semver" data-testid="popi-capability-semver">
-                              v{semver()}
-                            </span>
-                          )}
-                        </Show>
-                        <span class="popi-badge status-neutral">
-                          {TRACK_LABELS[cap.track] ?? cap.track}
-                        </span>
-                      </div>
-                    </div>
-                    <p class="popi-cap-summary">{cap.summary}</p>
-                    <div class="popi-cap-foot">
-                      <Show when={cap.shipped_at}>
-                        {(shippedAt) => (
-                          <span title={shippedAt()}>Shipped {relTime(shippedAt())}</span>
-                        )}
-                      </Show>
-                      <Show when={blogHref}>
-                        {(href) => (
-                          <a href={href()} target="_blank" rel="noopener noreferrer">
-                            Read blog post ↗
-                          </a>
-                        )}
-                      </Show>
-                    </div>
-                  </article>
-                );
-              }}
-            </For>
-          </div>
+          <For each={capabilityGroups()}>
+            {(group) => (
+              <>
+                <h4 class="popi-catalog-group">{group.title}</h4>
+                <div class="popi-catalog-grid">
+                  <For each={group.items}>
+                    {(cap) => {
+                      const blogHref = safeExternalUrl(cap.blog_post_url);
+                      return (
+                        <article class="popi-cap-card">
+                          <div class="popi-cap-head">
+                            <div>
+                              <strong>{cap.title}</strong>
+                              <span class="popi-subtext popi-mono">{cap.slug}</span>
+                            </div>
+                            <div class="popi-cap-badges">
+                              <Show when={cap.generator_semver}>
+                                {(semver) => (
+                                  <span
+                                    class="popi-badge semver"
+                                    data-testid="popi-capability-semver"
+                                  >
+                                    v{semver()}
+                                  </span>
+                                )}
+                              </Show>
+                              <Show when={!isLive(cap)}>
+                                <span class="popi-badge status-warn">{cap.state_label}</span>
+                              </Show>
+                              <span class="popi-badge status-neutral">
+                                {TRACK_LABELS[cap.track] ?? cap.track}
+                              </span>
+                            </div>
+                          </div>
+                          <p class="popi-cap-summary">{cap.summary}</p>
+                          <div class="popi-cap-foot">
+                            <Show when={cap.shipped_at}>
+                              {(shippedAt) => (
+                                <span title={shippedAt()}>Shipped {relTime(shippedAt())}</span>
+                              )}
+                            </Show>
+                            <Show when={blogHref}>
+                              {(href) => (
+                                <a href={href()} target="_blank" rel="noopener noreferrer">
+                                  Read blog post ↗
+                                </a>
+                              )}
+                            </Show>
+                          </div>
+                        </article>
+                      );
+                    }}
+                  </For>
+                </div>
+              </>
+            )}
+          </For>
         </Show>
       </section>
 

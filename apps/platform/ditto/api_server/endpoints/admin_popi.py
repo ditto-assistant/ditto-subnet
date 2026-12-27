@@ -34,6 +34,7 @@ from ditto.api_models.popi import (
     PopiImpactRecordRow,
     PopiPendingCandidatePage,
     PopiPublicTracksResponse,
+    PopiReadyToRewardPage,
     PopiReceiptAuditPage,
     PopiReceiptMintRequest,
     PopiReceiptPage,
@@ -60,6 +61,7 @@ from ditto.api_server.popi_council_loop import (
     PendingCandidatesCursorError,
     build_pending_candidates_page,
 )
+from ditto.api_server.popi_ready import build_ready_to_reward
 from ditto.api_server.pricing import PriceOracle
 from ditto.db.models import PopiCapability, PopiEvaluation, PopiReceipt
 
@@ -239,6 +241,21 @@ async def mint_popi_receipt(
 ) -> PopiReceiptRow:
     async with session.begin():
         return await lane.mint_receipt(session, payload)
+
+
+@router.get(
+    "/ready-to-reward",
+    response_model=PopiReadyToRewardPage,
+    response_model_exclude_none=True,
+)
+async def list_popi_ready_to_reward(
+    _admin: AdminDep,
+    session: SessionDep,
+    limit: LimitQuery = 50,
+    offset: OffsetQuery = 0,
+) -> PopiReadyToRewardPage:
+    """Accepted evaluations with a qualifying impact record and a mint draft."""
+    return await build_ready_to_reward(session, limit=limit, offset=offset)
 
 
 @router.get("/receipt-audit", response_model=PopiReceiptAuditPage)

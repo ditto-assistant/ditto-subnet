@@ -148,10 +148,14 @@ import { updateSubmissionDepositAddressInputSchema } from '../lib/submission-dep
 import { setSubmissionFeeBuybackInputSchema } from '../lib/submission-fee-buyback.schemas'
 import {
   getPopiEconomicsInputSchema,
+  listPopiReadyToRewardInputSchema,
+  mintPopiReceiptInputSchema,
   setSn118InfraCostsInputSchema,
 } from '../lib/popi.schemas'
 import {
   fetchPopiEconomics,
+  listPopiReadyToReward as listPopiReadyToRewardService,
+  mintPopiReceipt as mintPopiReceiptService,
   fetchSn118InfraCosts,
   setSn118InfraCosts as setSn118InfraCostsService,
 } from './popi.service'
@@ -917,6 +921,25 @@ export const readScreeningBaselineDiffFile = createServerFn({ method: 'GET' })
     setResponseHeader('Cache-Control', 'no-store')
     setResponseHeader('Vary', 'Cookie, Authorization')
     return fetchQuarantineBaselineDiffFile(data, context.session.email)
+  })
+
+export const listPopiReadyToReward = createServerFn({ method: 'GET' })
+  .middleware([authMiddleware])
+  .validator(listPopiReadyToRewardInputSchema)
+  .handler(({ data }) => {
+    setResponseHeader('Cache-Control', 'no-store')
+    setResponseHeader('Vary', 'Cookie, Authorization')
+    return listPopiReadyToRewardService(data)
+  })
+
+export const mintPopiReceipt = createServerFn({ method: 'POST' })
+  .middleware([writeAuthMiddleware, sameOriginMiddleware])
+  .validator(mintPopiReceiptInputSchema)
+  .handler(async ({ context, data }) => {
+    setResponseHeader('Cache-Control', 'no-store')
+    setResponseHeader('Vary', 'Cookie, Authorization')
+    const receipt = await mintPopiReceiptService(data, context.session.email)
+    return { receipt_id: String(receipt.receipt_id) }
   })
 
 export const getPopiEconomics = createServerFn({ method: 'GET' })

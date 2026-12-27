@@ -93,6 +93,7 @@ import {
   listPopiEvaluations,
   listPopiImpact,
   listPopiPendingCandidates,
+  listPopiReadyToReward,
   listPopiReceiptAudit,
   listPopiReceipts,
   mintPopiReceipt,
@@ -126,6 +127,7 @@ import {
   listPopiEvaluationsInputSchema,
   listPopiImpactInputSchema,
   listPopiPendingCandidatesInputSchema,
+  listPopiReadyToRewardInputSchema,
   listPopiReceiptAuditInputSchema,
   listPopiReceiptsInputSchema,
   mintPopiReceiptInputSchema,
@@ -1074,6 +1076,7 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_popi_tracks: 'PoPI tracks & guides.',
   list_popi_receipts: 'PoPI receipts.',
   list_popi_receipt_audit: 'PoPI receipt log.',
+  list_popi_ready_to_reward: 'Ready to mint.',
   list_popi_capabilities: 'Capability catalog.',
   list_popi_evaluations: 'PoPI evaluations.',
   upsert_popi_capability: 'Upsert capability. Write.',
@@ -4388,6 +4391,23 @@ export function createBackroomMcpServer(props: McpGrantProps) {
       annotations: toolAnnotations('write', true),
     },
     async (input) => write(() => updatePopiReceipt(input, props.session.email)),
+  )
+
+  registerTool(
+    'list_popi_ready_to_reward',
+    {
+      title: 'List improvements ready to reward',
+      description:
+        'List accepted agent evaluations whose current impact record qualifies today and that have no receipt. Each item has the impact numbers, catalog_state when the feature is already in the catalog (possible prior art), a mint_request prefilled for mint_popi_receipt, and the confirmation phrase. Rewrite feature_title and feature_summary in plain words, and set impact_tier if it is missing. Mints nothing. Requires backroom:read.',
+      inputSchema: listPopiReadyToRewardInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) =>
+      result(
+        compacted(await listPopiReadyToReward(input), {
+          items: { pin: ['evaluation_id', 'mint_request', 'confirmation'] },
+        }),
+      ),
   )
 
   registerTool(

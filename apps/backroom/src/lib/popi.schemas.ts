@@ -470,6 +470,56 @@ export const mintPopiReceiptInputSchema = z
   })
   .strict()
 
+export const listPopiReadyToRewardInputSchema = z
+  .object({
+    limit: z.number().int().min(1).max(200).default(50),
+    offset: z.number().int().min(0).max(100000).default(0),
+  })
+  .strict()
+
+export const popiReadyToRewardPageSchema = z.object({
+  items: z.array(
+    z.object({
+      evaluation_id: z.string(),
+      evaluated_at: z.string(),
+      impact: z.object({
+        impact_record_id: z.string(),
+        metric: z.string(),
+        sample_size: z.number(),
+        off_value: z.number(),
+        on_value: z.number(),
+        effect: z.number(),
+        interval_low: z.number(),
+        interval_high: z.number(),
+        label: z.string(),
+        outcome_detail: z.string(),
+      }),
+      catalog_state: z.enum(['confirmed', 'merged', 'live']).optional(),
+      mint_request: z.object({
+        track: z.literal('agent'),
+        miner_coldkey: z.string(),
+        miner_hotkey: z.string(),
+        submission_id: z.string(),
+        source_sha256: z.string(),
+        feature_slug: z.string(),
+        feature_title: z.string(),
+        feature_summary: z.string(),
+        impact_tier: popiImpactTier.optional(),
+        council_verdict: z.object({
+          consensus: z.enum(['unanimous_accept', 'tiebreaker_accept', 'human_override']),
+          votes: z.array(councilVoteInputSchema),
+        }),
+      }),
+      confirmation: z.string(),
+    }),
+  ),
+  count: z.number().int(),
+  limit: z.number().int(),
+  offset: z.number().int(),
+})
+export type PopiReadyToRewardPage = z.infer<typeof popiReadyToRewardPageSchema>
+export type PopiReadyToRewardItem = PopiReadyToRewardPage['items'][number]
+
 export const updatePopiReceiptInputSchema = z
   .object({
     receiptId: z.string().uuid(),

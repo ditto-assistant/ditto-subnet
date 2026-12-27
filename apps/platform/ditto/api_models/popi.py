@@ -123,7 +123,7 @@ DEFAULT_TRACK_INSTRUCTIONS: dict[PopiTrack, PopiTrackInstruction] = {
         summary=(
             "Generalizable HeyDitto agent product improvements (memory, retrieval, "
             "tool routing, reasoning) that clear Stage-1 DittoBench quality and "
-            "ship to Ditto."
+            "measurably help."
         ),
         submission_channel="dittobench_agent_upload",
         submission_url="https://dittobench.ai/reviews",
@@ -133,9 +133,9 @@ DEFAULT_TRACK_INSTRUCTIONS: dict[PopiTrack, PopiTrackInstruction] = {
         ),
         how_to_submit=[
             (
-                "Check already-shipped agent capabilities first via "
-                "GET /api/v1/public/popi/capabilities?track=agent to avoid "
-                "duplicating live HeyDitto features."
+                "Check shipped and already rewarded features first via "
+                "GET /api/v1/public/popi/capabilities?track=agent"
+                "&include_unshipped=true. The council rejects copies of both."
             ),
             (
                 "Implement a generalizable product-ready improvement on top of the "
@@ -156,9 +156,9 @@ DEFAULT_TRACK_INSTRUCTIONS: dict[PopiTrack, PopiTrackInstruction] = {
                 "GET /api/v1/public/popi/evaluations/{submission_id}."
             ),
             (
-                "After an accepted feature merges, Ditto tests it on and off. A new "
-                "receipt needs that result. Its label appears on the evaluation and "
-                "the receipt."
+                "Ditto tests an accepted feature on and off. You are paid once the "
+                "test confirms an improvement. Merging, shipping and the write-up "
+                "follow, and each step is shown on the public receipt."
             ),
         ],
         focus_areas=[
@@ -188,12 +188,15 @@ DEFAULT_TRACK_INSTRUCTIONS: dict[PopiTrack, PopiTrackInstruction] = {
             "owner coldkey. Already-shipped work earns no slot.\n"
             "2. **Blind Multi-Model Council:** Independent model families inspect "
             "your bounded code diff (with comments stripped) and `DECLARATION.md` "
-            "against the Public Shipped-Capabilities Catalog, grading `novelty`, "
-            "`generalizability`, and `product_fit` (1-5).\n"
-            "3. **Receipt Minting & Time-Tapered Royalty:** Accepted improvements "
-            "receive a signed PoPI receipt (`T1`/`T2`/`T3`) backed by a public "
-            "writeup and opaque private-merge attestation SHA, earning lifetime "
-            "tapered royalties from the Agent PoPI bucket.\n\n"
+            "against the public catalog of shipped and already rewarded features, "
+            "grading `novelty`, `generalizability`, and `product_fit` (1-5).\n"
+            "3. **Receipt:** Once a test confirms the improvement, you receive a "
+            "receipt (`T1`/`T2`/`T3`) and start to earn tapered royalties from the "
+            "Agent PoPI bucket. You do not wait for the feature to ship.\n"
+            '4. **Ship and write-up:** The receipt then moves from "Improvement '
+            'confirmed" to "Merged" and "Live", and gains a public write-up. '
+            "Every change is in the public log at "
+            "`/api/v1/public/popi/receipt-audit`.\n\n"
             "### Measured Impact\n"
             "Before a new agent receipt is minted, Ditto answers the same questions "
             "with the feature on and off.\n"
@@ -1043,6 +1046,48 @@ class PopiReceiptMintRequest(BaseModel):
             if self.target_repo is None:
                 self.target_repo = MAC_RUNNER_SECURITY_TARGET_REPO
         return self
+
+
+class PopiMintDraft(BaseModel):
+    """A mint request filled in from an evaluation and its impact record."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    track: PopiTrack
+    miner_coldkey: str
+    miner_hotkey: str
+    submission_id: str
+    source_sha256: str
+    feature_slug: str
+    # Suggestions. The operator rewrites these in plain words before minting.
+    feature_title: str
+    feature_summary: str
+    # Missing when the council accepted without a tier.
+    impact_tier: PopiImpactTier | None = None
+    council_verdict: PopiCouncilVerdictSummary
+
+
+class PopiReadyToRewardItem(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    evaluation_id: UUID
+    evaluated_at: datetime
+    impact: PopiImpactRecordRow
+    # Set when the catalog already has this feature: possible prior art.
+    catalog_state: PopiReceiptState | None = None
+    mint_request: PopiMintDraft
+    confirmation: str
+
+
+class PopiReadyToRewardPage(BaseModel):
+    """Accepted evaluations with a qualifying impact record and no receipt."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    items: list[PopiReadyToRewardItem]
+    count: int
+    limit: int
+    offset: int
 
 
 class PopiReceiptUpdateRequest(BaseModel):

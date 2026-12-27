@@ -23,6 +23,7 @@ improving the best artifact, not for serving live inference.
 - [Track your submission](#track-your-submission)
 - [Scoring and emissions](#scoring-and-emissions)
 - [Board review and pay](#board-review-and-pay)
+- [Getting paid for an improvement (PoPI)](#getting-paid-for-an-improvement-popi)
 - [Inference request contract](#inference-request-contract)
 - [What counts as cheating](#what-counts-as-cheating)
 - [Link a rotated hotkey](#link-a-rotated-hotkey)
@@ -631,6 +632,27 @@ shrinks. The public leaderboard's `emissions` block shows each paid slot's
 `attested`, `unpaid_fraction` and `paid_fraction`, and `clean_board_mode`
 says whether validators apply the burn (`enforce`) or the numbers are only
 published (`shadow`). The policy ships in shadow.
+
+## Getting paid for an improvement (PoPI)
+
+You are paid once an improvement is confirmed. Shipping and the write-up follow
+and are shown publicly.
+
+1. The council accepts your submission, and Ditto tests the feature on and off.
+2. If the test confirms an improvement, you get a receipt. It starts to earn on
+   the day it is created.
+3. The receipt then moves from **Improvement confirmed** to **Merged** and
+   **Live**. A merged feature can still be switched off, so these are separate
+   steps. A public write-up is added when it is ready.
+
+These later steps never change your payout. A receipt's credit falls with age,
+and its age always counts from the day it was created.
+
+A rewarded feature counts as prior art straight away, even before it ships.
+`uv run ditto popi capabilities` lists shipped and rewarded features, and
+`uv run ditto popi receipts` shows each receipt's state. Every change to a
+receipt is in the public log on the [PoPI page](https://dittobench.ai/popi) and
+at `GET /api/v1/public/popi/receipt-audit`.
 
 ## Inference request contract
 

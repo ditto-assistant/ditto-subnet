@@ -164,6 +164,14 @@ def _assess_record(
     )
 
 
+def qualifies(record: PopiImpactRecord, thresholds: PopiImpactThresholds) -> bool:
+    """Whether a record allows a mint now, under its own and today's thresholds."""
+    return (
+        is_mintable(record.outcome, record.blind_result)
+        and _assess_record(record, thresholds).mintable
+    )
+
+
 def impact_label(outcome: str, blind_result: str) -> str:
     if outcome == "gain":
         return "Measured gain"
@@ -204,7 +212,7 @@ def receipt_impact_summary(
     return impact_summary(record)
 
 
-def _record_to_row(
+def record_to_row(
     record: PopiImpactRecord, *, superseded_by_id: UUID | None
 ) -> PopiImpactRecordRow:
     return PopiImpactRecordRow(
@@ -395,7 +403,7 @@ async def record_impact(
             status_code=409,
             detail="another impact record for this feature was just added; reload it",
         ) from exc
-    return _record_to_row(record, superseded_by_id=None)
+    return record_to_row(record, superseded_by_id=None)
 
 
 async def list_impact_records(
@@ -431,7 +439,7 @@ async def list_impact_records(
         )
     ).all()
     return PopiImpactRecordPage(
-        items=[_record_to_row(r, superseded_by_id=newer_id) for r, newer_id in rows],
+        items=[record_to_row(r, superseded_by_id=newer_id) for r, newer_id in rows],
         count=count,
         limit=limit,
         offset=offset,

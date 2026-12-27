@@ -505,3 +505,76 @@ async def test_thresholds_are_audited_and_apply_when_minting(
     assert confirmed["settings"]["impact_thresholds"] == approved
     skill = (await api.get(f"{PUBLIC}/tracks/agent/SKILL.md")).text
     assert "proposed and may change" not in skill
+
+
+async def test_ready_to_reward_offers_a_mint_that_works_as_is(
+    api: AsyncClient,
+) -> None:
+    async def ready() -> list[dict[str, Any]]:
+        resp = await api.get(f"{ADMIN}/ready-to-reward", headers=ADMIN_HEADERS)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["count"] == len(resp.json()["items"])
+        return resp.json()["items"]
+
+    async def evaluate(submission_id: str, status: str) -> str:
+        vote = {
+            "novelty": 4,
+            "generalizability": 4,
+            "product_fit": 4,
+            "verdict": "accept",
+            "impact_tier": "T2",
+            "rationale": "Links records by time.",
+        }
+        resp = await api.post(
+            f"{ADMIN}/evaluations",
+            headers=ADMIN_HEADERS,
+            json={
+                "track": "agent",
+                "submission_id": submission_id,
+                "miner_coldkey": "ck",
+                "miner_hotkey": "hk",
+                "source_sha256": SHA,
+                "stage1_gate_passed": True,
+                "council_votes": [
+                    vote | {"model_family": "gemini", "model_id": "g"},
+                    vote | {"model_family": "openai", "model_id": "o"},
+                ],
+                "override_status": status,
+                "override_tier": "T2" if status == "accepted" else None,
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        return resp.json()["evaluation_id"]
+
+    accepted = await evaluate(SUB, "accepted")
+    pending = await evaluate("sub-pending", "needs_human_review")
+    assert await ready() == []  # accepted, but not measured
+    first = await _record(api, HARM, evaluation_id=accepted, feature_slug=SLUG)
+    await _record(api, GAIN, evaluation_id=pending, feature_slug=SLUG)
+    assert await ready() == []  # measured a drop; the other is not accepted
+    await _record(
+        api,
+        GAIN,
+        evaluation_id=accepted,
+        feature_slug=SLUG,
+        supersedes_id=first.json()["impact_record_id"],
+        correction_reason="Fixed and measured again",
+    )
+    [item] = await ready()
+    assert item["evaluation_id"] == accepted
+    assert item["impact"]["outcome"] == "gain"
+    draft = item["mint_request"]
+    assert draft["feature_title"] == "Feature one"
+    assert draft["feature_summary"] == "Links records by time."
+    assert draft["council_verdict"]["consensus"] == "unanimous_accept"
+    assert "shipped_at" not in draft
+
+    minted = await api.post(
+        f"{ADMIN}/receipts",
+        headers=ADMIN_HEADERS,
+        json=draft | {"confirmation": item["confirmation"], "actor": "op@x.ai"},
+    )
+    assert minted.status_code == 201, minted.text
+    assert minted.json()["state"] == "confirmed"
+    assert minted.json()["impact_tier"] == "T2"
+    assert await ready() == []

@@ -214,6 +214,31 @@ export interface PopiReceiptPage {
   offset: number;
 }
 
+export interface PopiReceiptChange {
+  field: string;
+  old: string | null;
+  new: string | null;
+}
+
+export interface PopiReceiptAuditRow {
+  id: number;
+  receipt_id: string;
+  receipt_version: number;
+  action: "mint" | "update" | "revoke";
+  changes: PopiReceiptChange[];
+  reason: string;
+  operator_role: string;
+  backfilled: boolean;
+  created_at: string;
+}
+
+export interface PopiReceiptAuditPage {
+  items: PopiReceiptAuditRow[];
+  count: number;
+  limit: number;
+  offset: number;
+}
+
 export interface PopiCapabilityRow {
   slug: string;
   title: string;
@@ -221,6 +246,8 @@ export interface PopiCapabilityRow {
   blog_post_url: string | null;
   track: PopiTrack;
   generator_semver?: string | null;
+  state?: PopiReceiptState;
+  state_label?: string;
   shipped_at: string | null;
   created_by: string;
   created_at: string;

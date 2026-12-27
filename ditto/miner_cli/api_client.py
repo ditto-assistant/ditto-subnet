@@ -593,8 +593,12 @@ class ApiClient:
         limit: int = 100,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """Fetch the Public Shipped-Capabilities Catalog."""
-        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        """Fetch shipped features and rewarded ones that are not live yet."""
+        params: dict[str, Any] = {
+            "limit": limit,
+            "offset": offset,
+            "include_unshipped": "true",
+        }
         if track is not None:
             params["track"] = track
         response = self._request(

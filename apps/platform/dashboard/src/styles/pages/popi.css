@@ -555,6 +555,44 @@
   gap: 14px;
 }
 
+.popi-catalog-group {
+  margin: 18px 0 10px;
+  font-size: 14px;
+}
+
+.popi-history {
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.popi-history summary {
+  cursor: pointer;
+  color: var(--text-dim);
+}
+
+.popi-log {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  font-size: 12px;
+}
+
+.popi-log > li {
+  border-top: 1px solid var(--border);
+  padding: 10px 0;
+}
+
+.popi-log p {
+  margin: 4px 0;
+}
+
+.popi-log ul {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+
 .popi-cap-card {
   border: 1px solid var(--border);
   border-radius: 8px;

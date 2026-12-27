@@ -3,6 +3,7 @@ import { useServerFn } from '@tanstack/react-start'
 import { useState } from 'react'
 import {
   Activity,
+  Award,
   BarChart3,
   Bot,
   CircleDollarSign,
@@ -34,6 +35,12 @@ const navigation = [
     label: 'Miner fees',
     description: 'Submission revenue ledger',
     icon: CircleDollarSign,
+  },
+  {
+    to: '/popi-rewards' as const,
+    label: 'Ready to reward',
+    description: 'Confirmed PoPI improvements',
+    icon: Award,
   },
   {
     to: '/popi-economics' as const,
