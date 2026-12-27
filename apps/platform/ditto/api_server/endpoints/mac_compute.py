@@ -72,10 +72,12 @@ async def require_lease_reporter(
     request: Request, authorization: Annotated[str | None, Header()] = None
 ) -> None:
     expected = request.app.state.config.mac_compute_reporter_token
-    if expected is None:
+    if not expected:
         raise HTTPException(503, "Mac Compute job reporting is not configured")
-    supplied = (authorization or "").removeprefix("Bearer ")
-    if not secrets.compare_digest(supplied.encode(), expected.encode()):
+    scheme, _, supplied = (authorization or "").partition(" ")
+    if scheme != "Bearer" or not secrets.compare_digest(
+        supplied.encode(), expected.encode()
+    ):
         raise HTTPException(401, "invalid Mac Compute reporter token")
 
 

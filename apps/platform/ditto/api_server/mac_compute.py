@@ -1034,9 +1034,8 @@ async def score_fleet(
                 MacComputeLeaseOutcome.outcome.in_(
                     ("lease_node_lost", "lease_failed_start")
                 ),
-                MacComputeLeaseOutcome.details_json["self_requested"]
-                .as_boolean()
-                .is_not(True),
+                # Containment never fails on an odd value, unlike a boolean cast.
+                ~MacComputeLeaseOutcome.details_json.contains({"self_requested": True}),
             )
         )
     ).all()
@@ -1572,6 +1571,17 @@ def restarts_7d(hours: Mapping[str, int], *, now: datetime) -> int:
     )
 
 
+def _check_heartbeat_sender(
+    node: MacComputeNode, payload: MacComputeHeartbeatRequest
+) -> None:
+    if node.owner_hotkey != payload.miner_hotkey:
+        raise HTTPException(
+            status_code=403, detail="node does not belong to miner_hotkey"
+        )
+    if node.status == "revoked":
+        raise HTTPException(status_code=403, detail="Mac Compute node is revoked")
+
+
 async def heartbeat_node(
     session: AsyncSession,
     payload: MacComputeHeartbeatRequest,
@@ -1584,6 +1594,7 @@ async def heartbeat_node(
     known = await session.get(MacComputeNode, payload.node_id)
     if known is None:
         raise HTTPException(status_code=404, detail="Mac Compute node not found")
+    _check_heartbeat_sender(known, payload)
     _verify_heartbeat(known, payload, now=ts)
     await lock_fleet(session)
     settings, _ = await load_settings(session)
@@ -1592,12 +1603,7 @@ async def heartbeat_node(
     )
     if node is None:
         raise HTTPException(status_code=404, detail="Mac Compute node not found")
-    if node.owner_hotkey != payload.miner_hotkey:
-        raise HTTPException(
-            status_code=403, detail="node does not belong to miner_hotkey"
-        )
-    if node.status == "revoked":
-        raise HTTPException(status_code=403, detail="Mac Compute node is revoked")
+    _check_heartbeat_sender(node, payload)
     _verify_heartbeat(node, payload, now=ts)
 
     if payload.attestation_report is not None and payload.challenge is not None:
