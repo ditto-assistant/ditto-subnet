@@ -7269,6 +7269,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/upload-credits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Upload Credits
+         * @description Every granted credit, newest first, and whether it was used.
+         */
+        get: operations["list_upload_credits_api_v1_admin_upload_credits_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/upload-credits/{agent_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Preview Upload Credit
+         * @description Show whether one upload can get a credit. Changes nothing.
+         */
+        get: operations["preview_upload_credit_api_v1_admin_upload_credits__agent_id__get"];
+        put?: never;
+        /**
+         * Create Upload Credit
+         * @description Grant one credit. An upload can get only one, ever.
+         */
+        post: operations["create_upload_credit_api_v1_admin_upload_credits__agent_id__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/upload-payments/{block_hash}/{extrinsic_index}": {
         parameters: {
             query?: never;
@@ -61092,6 +61136,118 @@ export interface components {
             /** Subtensor Network */
             subtensor_network?: string | null;
         };
+        /** UploadCreditGrantList */
+        UploadCreditGrantList: {
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** Grants */
+            grants: components["schemas"]["UploadCreditGrantView"][];
+        };
+        /** UploadCreditGrantRequest */
+        UploadCreditGrantRequest: {
+            /** Actor */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Sha256 */
+            expected_sha256: string;
+            /** Reason */
+            reason: string;
+        };
+        /**
+         * UploadCreditGrantView
+         * @description One grant and what became of its credit.
+         */
+        UploadCreditGrantView: {
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /**
+             * Granted At
+             * Format: date-time
+             */
+            granted_at: string;
+            /** Granted By */
+            granted_by: string;
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /**
+             * Operator Proof
+             * @enum {string}
+             */
+            operator_proof: "verified" | "missing" | "invalid" | "unavailable";
+            /**
+             * Original Agent Id
+             * Format: uuid
+             */
+            original_agent_id: string;
+            /** Original Agent Name */
+            original_agent_name: string;
+            /** Original Amount Rao */
+            original_amount_rao: number;
+            /** Reason */
+            reason: string;
+            /** Spent Agent Id */
+            spent_agent_id?: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "unspent" | "spent" | "expired";
+            /** Upload Flags */
+            upload_flags: string;
+        };
+        /**
+         * UploadCreditPreview
+         * @description What a grant would do for one upload. Reading this changes nothing.
+         */
+        UploadCreditPreview: {
+            /** Agent Status */
+            agent_status: string;
+            /** Artifact Sha256 */
+            artifact_sha256: string;
+            /** Can Grant */
+            can_grant: boolean;
+            /** Confirmation */
+            confirmation: string;
+            /** Expires After Days */
+            expires_after_days: number;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            grant?: components["schemas"]["UploadCreditGrantView"] | null;
+            /** Miner Coldkey */
+            miner_coldkey: string | null;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /**
+             * Original Agent Id
+             * Format: uuid
+             */
+            original_agent_id: string;
+            /** Original Agent Name */
+            original_agent_name: string;
+            /** Original Amount Rao */
+            original_amount_rao: number | null;
+            /** Refusal */
+            refusal: ("no_recorded_payment" | "already_granted" | "hotkey_banned") | null;
+            /** Score Count */
+            score_count: number;
+            /**
+             * Submitted At
+             * Format: date-time
+             */
+            submitted_at: string;
+        };
         /**
          * UploadPaymentProofAgent
          * @description The agent upload a proof funded, or the identical upload behind a credit.
@@ -79218,6 +79374,110 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AdminUnreleasedCopySignalList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_upload_credits_api_v1_admin_upload_credits_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UploadCreditGrantList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_upload_credit_api_v1_admin_upload_credits__agent_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UploadCreditPreview"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_upload_credit_api_v1_admin_upload_credits__agent_id__post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UploadCreditGrantRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UploadCreditGrantView"];
                 };
             };
             /** @description Validation Error */

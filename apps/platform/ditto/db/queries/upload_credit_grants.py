@@ -1,0 +1,213 @@
+"""Operator-granted upload credits: preview, grant, list.
+
+A grant gives the owner of one earlier upload one free upload. It writes two rows
+in one transaction: the append-only :class:`UploadCreditGrant` record and the
+``evaluation_payments`` credit the miner spends through the normal upload path.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from datetime import datetime
+from typing import TYPE_CHECKING, Literal
+from uuid import UUID
+
+from asyncpg.exceptions import UniqueViolationError
+from sqlalchemy import and_, func, select
+from sqlalchemy.exc import IntegrityError as SAIntegrityError
+
+from ditto.db.models import Agent, EvaluationPayment, Score, UploadCreditGrant
+from ditto.db.queries.bans import is_hotkey_banned
+from ditto.db.queries.payments import CREDIT_ORIGIN_OPERATOR_GRANT, credit_expires_at
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+GRANT_EXTRINSIC_INDEX = 0
+_ONE_GRANT_CONSTRAINTS = frozenset(
+    {"upload_credit_grants_pkey", "upload_credit_grants_proof_key"}
+)
+"""Both keys come from the original upload, so either one means a second grant."""
+GRANT_DEST_ADDRESS = "operator-credit"
+"""Stored where a payment has its receiving address. No TAO went anywhere."""
+
+GrantRefusal = Literal[
+    "unknown_upload", "no_recorded_payment", "already_granted", "hotkey_banned"
+]
+GrantState = Literal["unspent", "spent", "expired"]
+
+
+class UploadCreditRefusedError(Exception):
+    def __init__(self, refusal: GrantRefusal) -> None:
+        super().__init__(refusal)
+        self.refusal: GrantRefusal = refusal
+
+
+@dataclass(frozen=True)
+class UploadCreditTarget:
+    """The original upload and whether a credit may be granted for it."""
+
+    agent: Agent
+    payment: EvaluationPayment | None
+    grant: UploadCreditGrant | None
+    score_count: int
+    refusal: GrantRefusal | None
+
+
+@dataclass(frozen=True)
+class UploadCreditGrantRow:
+    grant: UploadCreditGrant
+    agent_name: str
+    state: GrantState
+    expires_at: datetime
+    spent_agent_id: UUID | None
+
+
+def grant_reference(agent_id: UUID) -> str:
+    """The credit's reference. The same upload always gives the same one."""
+    digest = hashlib.sha256(f"ditto-upload-credit:{agent_id}".encode()).hexdigest()
+    return f"0x{digest}"
+
+
+async def upload_credit_target(
+    session: AsyncSession, *, agent_id: UUID
+) -> UploadCreditTarget | None:
+    agent = await session.get(Agent, agent_id)
+    if agent is None:
+        return None
+    payment = await session.scalar(
+        select(EvaluationPayment).where(EvaluationPayment.agent_id == agent_id)
+    )
+    grant = await session.get(UploadCreditGrant, agent_id)
+    refusal: GrantRefusal | None = None
+    if grant is not None:
+        refusal = "already_granted"
+    elif payment is None:
+        refusal = "no_recorded_payment"
+    elif await is_hotkey_banned(session, hotkey=agent.miner_hotkey):
+        refusal = "hotkey_banned"
+    return UploadCreditTarget(
+        agent=agent,
+        payment=payment,
+        grant=grant,
+        score_count=int(
+            await session.scalar(
+                select(func.count(Score.agent_id)).where(Score.agent_id == agent_id)
+            )
+            or 0
+        ),
+        refusal=refusal,
+    )
+
+
+async def grant_upload_credit(
+    session: AsyncSession,
+    *,
+    agent_id: UUID,
+    reason: str,
+    granted_by: str,
+    operator_proof: str,
+    now: datetime,
+) -> UploadCreditGrant:
+    """Store one grant and its credit, in the caller's transaction.
+
+    The credit goes to the hotkey that sent the original upload.
+
+    Raises:
+        UploadCreditRefusedError: the upload cannot get a credit. A concurrent
+            second grant loses on the primary key and gets ``already_granted``.
+    """
+    target = await upload_credit_target(session, agent_id=agent_id)
+    if target is None:
+        raise UploadCreditRefusedError("unknown_upload")
+    if target.refusal is not None:
+        raise UploadCreditRefusedError(target.refusal)
+    assert target.payment is not None
+    grant = UploadCreditGrant(
+        original_agent_id=agent_id,
+        block_hash=grant_reference(agent_id),
+        extrinsic_index=GRANT_EXTRINSIC_INDEX,
+        miner_hotkey=target.payment.miner_hotkey,
+        miner_coldkey=target.payment.miner_coldkey,
+        original_amount_rao=target.payment.amount_rao,
+        reason=reason,
+        granted_by=granted_by,
+        operator_proof=operator_proof,
+        granted_at=now,
+    )
+    session.add(grant)
+    try:
+        await session.flush()
+    except SAIntegrityError as error:
+        cause = error.orig.__cause__ if error.orig is not None else None
+        # The flush can also write other pending rows; only these keys
+        # mean a second grant.
+        if (
+            isinstance(cause, UniqueViolationError)
+            and getattr(cause, "constraint_name", None) in _ONE_GRANT_CONSTRAINTS
+        ):
+            raise UploadCreditRefusedError("already_granted") from error
+        raise
+    session.add(
+        EvaluationPayment(
+            block_hash=grant.block_hash,
+            extrinsic_index=grant.extrinsic_index,
+            credit_for_agent_id=agent_id,
+            credit_origin=CREDIT_ORIGIN_OPERATOR_GRANT,
+            miner_hotkey=grant.miner_hotkey,
+            miner_coldkey=grant.miner_coldkey,
+            amount_rao=0,
+            dest_address=GRANT_DEST_ADDRESS,
+            timestamp=now,
+        )
+    )
+    await session.flush()
+    return grant
+
+
+async def list_upload_credit_grants(
+    session: AsyncSession,
+    *,
+    now: datetime,
+    limit: int,
+    offset: int = 0,
+    agent_id: UUID | None = None,
+) -> list[UploadCreditGrantRow]:
+    """Grants, newest first, with what became of each credit."""
+    statement = (
+        select(UploadCreditGrant, Agent.name, EvaluationPayment)
+        .join(Agent, Agent.agent_id == UploadCreditGrant.original_agent_id)
+        .join(
+            EvaluationPayment,
+            and_(
+                EvaluationPayment.block_hash == UploadCreditGrant.block_hash,
+                EvaluationPayment.extrinsic_index == UploadCreditGrant.extrinsic_index,
+            ),
+        )
+        .order_by(
+            UploadCreditGrant.granted_at.desc(), UploadCreditGrant.original_agent_id
+        )
+        .limit(limit)
+        .offset(offset)
+    )
+    if agent_id is not None:
+        statement = statement.where(UploadCreditGrant.original_agent_id == agent_id)
+    rows = []
+    for grant, name, credit in (await session.execute(statement)).tuples():
+        expires_at = credit_expires_at(credit)
+        state: GrantState = "unspent"
+        if credit.agent_id is not None:
+            state = "spent"
+        elif expires_at <= now:
+            state = "expired"
+        rows.append(
+            UploadCreditGrantRow(
+                grant=grant,
+                agent_name=name,
+                state=state,
+                expires_at=expires_at,
+                spent_agent_id=credit.agent_id,
+            )
+        )
+    return rows

@@ -58,6 +58,7 @@ from ditto.db.models import (
 from ditto.db.queries.benchmark_admission import admission_rollout_for_active_version
 from ditto.db.queries.benchmark_rollout import active_bench_version
 from ditto.db.queries.inference_costs import load_inference_grant_costs
+from ditto.db.queries.payments import FEE_PAID
 from ditto.db.queries.queue_order import awaiting_scoring_predicates
 
 logger = logging.getLogger(__name__)
@@ -336,6 +337,7 @@ async def _load_fee_counts_and_rao(
             ).where(
                 EvaluationPayment.timestamp >= window_start,
                 EvaluationPayment.timestamp < window_end,
+                FEE_PAID,
             )
         )
     ).one()

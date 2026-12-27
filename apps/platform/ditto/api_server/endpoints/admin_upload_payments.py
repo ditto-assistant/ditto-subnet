@@ -64,8 +64,7 @@ async def get_upload_payment_proof(
         agent = await session.get(
             Agent, payment.agent_id if funded else payment.credit_for_agent_id
         )
-        # The same window the upload paths enforce on a credit: 24 h, or 30
-        # days for a credit a refused readmission banked.
+        # The same window the upload paths enforce on a credit.
         expires_at = credit_expires_at(payment)
         return UploadPaymentProofView(
             block_hash=payment.block_hash,

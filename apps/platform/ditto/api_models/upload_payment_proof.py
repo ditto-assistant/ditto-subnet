@@ -56,7 +56,8 @@ class UploadPaymentProofView(BaseModel):
     extrinsic_index: int
     #: ``unrecorded``: no upload consumed the proof and no credit holds it.
     #: ``funded_agent``: ``agent`` is the upload it paid for. ``reusable_credit``:
-    #: a byte-identical upload left it unspent, ``agent`` is that earlier upload,
+    #: a byte-identical upload left it unspent (or an operator granted it, with
+    #: ``amount_rao`` 0), ``agent`` is that earlier upload,
     #: and the same hotkey may spend it until ``recovery_expires_at``.
     #: ``funded_generator``: it paid for ``generator_submission_id``.
     #: ``funded_readmission``: it paid the readmission in ``readmission``.
@@ -74,9 +75,9 @@ class UploadPaymentProofView(BaseModel):
     #: The readmission lane's record: for ``funded_readmission``, and for a
     #: ``reusable_credit`` a refused readmission banked.
     readmission: UploadPaymentProofReadmission | None = None
-    #: Credits only: block time plus the recovery window (24 hours, or 30 days
-    #: for a credit a refused readmission banked). At or after it, an upload
-    #: that spends the credit is refused with 3208.
+    #: Credits only: block time plus the recovery window (24 hours, 30 days for
+    #: a credit a refused readmission banked, 90 for an operator grant). At or
+    #: after it, an upload that spends the credit is refused with 3208.
     recovery_expires_at: datetime | None = None
     recovery_expired: bool | None = None
     generated_at: datetime

@@ -218,14 +218,14 @@ def _ensure_payment_recovery_fresh(block_timestamp: datetime) -> None:
 
 
 def _ensure_credit_fresh(credit: EvaluationPayment) -> None:
-    """A credit expires on its own clock: 24 h, or 30 days for a credit a
-    refused readmission banked (SN-485)."""
+    """A credit expires on its own clock: 24 h, 30 days for a credit a refused
+    readmission banked (SN-485), or 90 days for one an operator granted."""
     if credit_expired(credit):
         window = credit_ttl(credit)
         span = "24-hour" if window <= timedelta(hours=24) else f"{window.days}-day"
         raise PaymentRecoveryExpired(
-            f"payment at {_as_utc(credit.timestamp).isoformat()} is outside the "
-            f"{span} window"
+            f"payment credit from {_as_utc(credit.timestamp).isoformat()} is outside "
+            f"the {span} window"
         )
 
 

@@ -128,6 +128,7 @@ export const WRITE_TOOL_NAMES = new Set([
   'qualify_scored_benchmark_rollout',
   'expand_benchmark_rollout_cohort',
   'admit_stranded_submission',
+  'grant_upload_credit',
   'start_benchmark_rollout',
   'issue_benchmark_canary',
   'cancel_benchmark_canary',

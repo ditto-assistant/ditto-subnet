@@ -2020,7 +2020,10 @@ class EvaluationPayment(Base):
     ``credit_for_agent_id`` was refused after payment; such a credit stays
     spendable for 30 days. Kept after an upload spends the credit; a
     readmission that spends it moves the proof to ``readmission_payments``,
-    whose ``credit_audit`` keeps this origin."""
+    whose ``credit_audit`` keeps this origin. ``operator_grant``: an operator
+    gave the owner of ``credit_for_agent_id`` one free upload (see
+    :class:`UploadCreditGrant`); no TAO moved, so ``amount_rao`` is 0, the block
+    hash is a reference and not a chain block, and fee reports skip the row."""
 
     miner_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
     """Signer hotkey on the payment extrinsic. FK-bound to ``agents.miner_hotkey``."""
@@ -2029,7 +2032,7 @@ class EvaluationPayment(Base):
     """Coldkey that owns the hotkey at payment time. Snapshot for audit."""
 
     amount_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    """Payment amount in rao (1 TAO = 1e9 rao)."""
+    """Payment amount in rao (1 TAO = 1e9 rao). 0 only for an operator grant."""
 
     accepted_under_legacy_fee_amnesty: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False
@@ -2076,10 +2079,15 @@ class EvaluationPayment(Base):
             name="evaluation_payments_assignment_xor_credit",
         ),
         CheckConstraint(
-            "credit_origin IS NULL OR credit_origin = 'readmission'",
+            "credit_origin IS NULL OR credit_origin IN "
+            "('readmission', 'operator_grant')",
             name="evaluation_payments_credit_origin_check",
         ),
-        CheckConstraint("amount_rao > 0", name="evaluation_payments_amount_rao_check"),
+        CheckConstraint(
+            "CASE WHEN credit_origin = 'operator_grant' THEN amount_rao = 0 "
+            "ELSE amount_rao > 0 END",
+            name="evaluation_payments_amount_rao_check",
+        ),
         CheckConstraint(
             "tao_usd_rate IS NULL OR tao_usd_rate > 0",
             name="evaluation_payments_tao_usd_rate_positive",
@@ -2095,6 +2103,66 @@ class EvaluationPayment(Base):
             "evaluation_payments_available_credit_idx",
             "miner_hotkey",
             postgresql_where=text("agent_id IS NULL"),
+        ),
+    )
+
+
+class UploadCreditGrant(Base):
+    """One free upload an operator gave the owner of an earlier upload.
+
+    The primary key is the original upload, so the database refuses a second
+    grant for it. The spendable credit is the ``evaluation_payments`` row with
+    the same ``(block_hash, extrinsic_index)``, written in the same transaction.
+    A trigger makes this table append-only: it is the audit record of who gave
+    what, to whom, and why.
+    """
+
+    __tablename__ = "upload_credit_grants"
+
+    original_agent_id: Mapped[UUID] = mapped_column(
+        SaUUID(as_uuid=True), primary_key=True
+    )
+    block_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    """The credit's reference. Shaped like a block hash, but not a chain block."""
+    extrinsic_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    miner_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    """The only hotkey that may spend the credit."""
+    miner_coldkey: Mapped[str] = mapped_column(Text, nullable=False)
+    """Payment-time owner of the original upload."""
+    original_amount_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    """Fee the original upload paid."""
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    granted_by: Mapped[str] = mapped_column(Text, nullable=False)
+    operator_proof: Mapped[str] = mapped_column(Text, nullable=False)
+    """Whether ``granted_by`` was proved: the operator proof outcome."""
+    granted_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "block_hash", "extrinsic_index", name="upload_credit_grants_proof_key"
+        ),
+        ForeignKeyConstraint(
+            ["original_agent_id"],
+            ["agents.agent_id"],
+            ondelete="RESTRICT",
+            name="upload_credit_grants_original_agent_id_fkey",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) >= 8", name="upload_credit_grants_reason_check"
+        ),
+        CheckConstraint(
+            "length(trim(granted_by)) > 0",
+            name="upload_credit_grants_granted_by_check",
+        ),
+        CheckConstraint(
+            "operator_proof IN ('verified', 'missing', 'invalid', 'unavailable')",
+            name="upload_credit_grants_operator_proof_check",
+        ),
+        CheckConstraint(
+            "original_amount_rao >= 0",
+            name="upload_credit_grants_original_amount_rao_check",
         ),
     )
 

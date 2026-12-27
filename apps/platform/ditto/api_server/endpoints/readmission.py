@@ -79,6 +79,7 @@ from ditto.db.queries.bans import is_hotkey_banned
 from ditto.db.queries.benchmark_rollout import RolloutConflictError
 from ditto.db.queries.contributor_identity import lock_identity_writes
 from ditto.db.queries.payments import (
+    CREDIT_ORIGIN_OPERATOR_GRANT,
     READMISSION_CREDIT_TTL,
     ReadmissionAlreadyAdmittedError,
     ReadmissionTargetError,
@@ -465,6 +466,14 @@ async def commit(
     if credit is not None and credit_expired(credit):
         raise PaymentRecoveryExpired(
             f"payment credit at {_utc(credit.timestamp).isoformat()} has expired"
+        )
+    if credit is not None and credit.credit_origin == CREDIT_ORIGIN_OPERATOR_GRANT:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "this credit pays for a new upload, not a readmission; it was not "
+                "spent, so use it with ditto upload"
+            ),
         )
     if credit is None and await get_generator_payment_for_proof(
         session,
