@@ -36,6 +36,7 @@ from ditto.api_models.popi import (
     build_security_track_policy,
 )
 from ditto.api_server import popi as lane
+from ditto.api_server import popi_declines
 from ditto.api_server.dependencies import get_session
 from ditto.db.models import PopiCapability, PopiEvaluation, PopiReceipt
 
@@ -229,9 +230,13 @@ async def public_popi_submission_evaluations(
     ).all()
     count = int(await session.scalar(count_stmt) or 0)
     impact = (await lane.load_current_impact(session, rows)).values()
+    decisions = await popi_declines.load(session, [submission_id])
     return PopiEvaluationPage(
         items=[
-            lane.evaluation_to_row(e, public_view=True, impact=impact) for e in rows
+            lane.evaluation_to_row(
+                e, public_view=True, impact=impact, decisions=decisions
+            )
+            for e in rows
         ],
         count=count,
         limit=limit,

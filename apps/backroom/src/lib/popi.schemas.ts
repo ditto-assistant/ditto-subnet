@@ -214,6 +214,7 @@ export const popiStatusResponseSchema = z.object({
   pending_tiebreaker_count: z.number().int(),
   pending_human_review_count: z.number().int(),
   accepted_unminted_count: z.number().int(),
+  accepted_declined_count: z.number().int().default(0),
   effective_bucket_shares: z.record(z.string(), z.number()),
   burn_fraction: z.number().min(0).max(1).default(0),
   effective_burn_bps: z.number().int().min(0).max(10000).default(0),
@@ -328,6 +329,17 @@ export const retryPopiEvaluationInputSchema = z
     evaluationId: z.string().uuid(),
     reason: z.string().min(8),
     confirmation: z.string().min(1).max(128),
+  })
+  .strict()
+
+export const decidePopiRewardInputSchema = z
+  .object({
+    evaluationId: z.string().uuid(),
+    action: z.enum(['decline', 'undo']),
+    featureSlug: slug.optional(),
+    publicReason: z.string().min(8).max(500).optional(),
+    reason: z.string().min(8),
+    confirmation: z.string().min(1).max(256),
   })
   .strict()
 

@@ -4676,6 +4676,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/popi/evaluations/{evaluation_id}/reward-decision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Decide Popi Reward
+         * @description Decline the reward for accepted work, or undo that.
+         */
+        post: operations["decide_popi_reward_api_v1_admin_popi_evaluations__evaluation_id__reward_decision_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/popi/impact": {
         parameters: {
             query?: never;
@@ -44479,6 +44499,8 @@ export interface components {
             miner_coldkey: string;
             /** Miner Hotkey */
             miner_hotkey: string;
+            /** Not Rewarded */
+            not_rewarded?: components["schemas"]["PopiRewardDecline"][];
             /** Public Rationale */
             public_rationale?: string | null;
             /** Recommended Tier */
@@ -44497,6 +44519,8 @@ export interface components {
              * @default false
              */
             reproducible_poc_required: boolean;
+            /** Reward Decisions */
+            reward_decisions?: components["schemas"]["PopiRewardDecisionRow"][];
             /** Source Sha256 */
             source_sha256: string;
             /** Stage1 Gate Passed */
@@ -45570,6 +45594,88 @@ export interface components {
             shipped_at?: string | null;
         };
         /**
+         * PopiRewardDecisionRequest
+         * @description Decline the reward for an accepted evaluation, or undo that.
+         *
+         *     ``feature_slug`` limits the decision to one credited feature. Leave it out to
+         *     cover the whole submission.
+         */
+        PopiRewardDecisionRequest: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "decline" | "undo";
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Feature Slug */
+            feature_slug?: string | null;
+            /** Public Reason */
+            public_reason?: string | null;
+            /** Reason */
+            reason: string;
+        };
+        /**
+         * PopiRewardDecisionRow
+         * @description One entry of the reward decision log. Backroom only.
+         */
+        PopiRewardDecisionRow: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "decline" | "undo";
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Evaluation Id
+             * Format: uuid
+             */
+            evaluation_id: string;
+            /** Feature Slug */
+            feature_slug?: string | null;
+            /** Id */
+            id: number;
+            /** Operator */
+            operator: string;
+            /** Operator Proof */
+            operator_proof: string;
+            /** Public Reason */
+            public_reason?: string | null;
+            /** Reason */
+            reason: string;
+        };
+        /**
+         * PopiRewardDecline
+         * @description A decision in force not to reward accepted work. Not a council rejection.
+         */
+        PopiRewardDecline: {
+            /**
+             * Covers
+             * @enum {string}
+             */
+            covers: "submission" | "feature";
+            /**
+             * Decided At
+             * Format: date-time
+             */
+            decided_at: string;
+            /** Feature Slug */
+            feature_slug?: string | null;
+            /** Label */
+            label: string;
+            /** Public Reason */
+            public_reason: string;
+        };
+        /**
          * PopiSecurityRubricTier
          * @description One severity tier in the PoPI mac_runner_security pentest rubric.
          */
@@ -45837,6 +45943,11 @@ export interface components {
          * @description Unified Backroom MCP observability view for the PoPI migration.
          */
         PopiStatusResponse: {
+            /**
+             * Accepted Declined Count
+             * @default 0
+             */
+            accepted_declined_count: number;
             /** Accepted Unminted Count */
             accepted_unminted_count: number;
             /** Active Agent Receipts */
@@ -74142,6 +74253,43 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["PopiEvaluationRetryRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiEvaluationRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    decide_popi_reward_api_v1_admin_popi_evaluations__evaluation_id__reward_decision_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                evaluation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiRewardDecisionRequest"];
             };
         };
         responses: {

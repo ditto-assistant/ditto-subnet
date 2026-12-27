@@ -44,6 +44,7 @@ from ditto.api_models.popi import (
     PopiReceiptRevokeRequest,
     PopiReceiptRow,
     PopiReceiptUpdateRequest,
+    PopiRewardDecisionRequest,
     PopiSettingsUpdate,
     PopiSettingsView,
     PopiStatusResponse,
@@ -56,8 +57,8 @@ from ditto.api_models.popi_economics import (
     Sn118InfraCostUpdateRequest,
 )
 from ditto.api_server import popi as lane
+from ditto.api_server import popi_declines, popi_impact
 from ditto.api_server import popi_economics as economics
-from ditto.api_server import popi_impact
 from ditto.api_server.dependencies import get_price_oracle, get_session
 from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.api_server.operator_proof import OperatorIdentity, observe_operator_proof
@@ -454,8 +455,11 @@ async def list_popi_evaluations(
     ).all()
     count = int(await session.scalar(count_stmt) or 0)
     impact = (await lane.load_current_impact(session, rows)).values()
+    decisions = await popi_declines.load(session, {e.submission_id for e in rows})
     return PopiEvaluationPage(
-        items=[lane.evaluation_to_row(e, impact=impact) for e in rows],
+        items=[
+            lane.evaluation_to_row(e, impact=impact, decisions=decisions) for e in rows
+        ],
         count=count,
         limit=limit,
         offset=offset,
@@ -499,3 +503,23 @@ async def retry_popi_evaluation(
     if loop is not None:
         loop.clear_backoff(row.track, row.submission_id, row.source_sha256)
     return row
+
+
+@router.post(
+    "/evaluations/{evaluation_id}/reward-decision", response_model=PopiEvaluationRow
+)
+async def decide_popi_reward(
+    evaluation_id: UUID,
+    payload: PopiRewardDecisionRequest,
+    _admin: AdminDep,
+    operator: OperatorDep,
+    session: SessionDep,
+) -> PopiEvaluationRow:
+    """Decline the reward for accepted work, or undo that."""
+    async with session.begin():
+        return await lane.decide_reward(
+            session,
+            evaluation_id,
+            _signed(payload, operator),
+            operator_proof=operator.outcome,
+        )

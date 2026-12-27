@@ -1200,6 +1200,24 @@ export function PopiPage(): JSX.Element {
                         </div>
                       </Show>
 
+                      <For each={ev.not_rewarded ?? []}>
+                        {(decline) => (
+                          <div class="popi-eval-rationale" data-testid="popi-not-rewarded">
+                            <span class="popi-badge status-warn">{decline.label}</span>{" "}
+                            <span title={decline.decided_at}>
+                              Decided {relTime(decline.decided_at)}
+                            </span>
+                            <p style={{ "margin-top": "8px", "margin-bottom": "0" }}>
+                              {decline.public_reason}
+                            </p>
+                            <p class="popi-note">
+                              The council's verdict stands, and this does not count against a later
+                              version.
+                            </p>
+                          </div>
+                        )}
+                      </For>
+
                       <div class="popi-eval-links">
                         <span class="popi-mono" title={ev.source_sha256}>
                           source_sha256 {shortHash(ev.source_sha256, 12, 8)}

@@ -126,6 +126,18 @@ describe('PoPI writes carry the signed-in operator', () => {
       `/receipts/${ID}/revoke`,
     ],
     [
+      'decide_popi_reward',
+      {
+        evaluationId: ID,
+        action: 'decline',
+        featureSlug: 'feature-one',
+        publicReason: 'Too little room for a clear gain',
+        reason: 'Owner decided after the trial',
+        confirmation: `DECLINE POPI REWARD ${ID} feature-one`,
+      },
+      `/evaluations/${ID}/reward-decision`,
+    ],
+    [
       'upsert_popi_capability',
       {
         slug: 'feature-one',

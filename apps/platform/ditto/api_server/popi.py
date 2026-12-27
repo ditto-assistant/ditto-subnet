@@ -70,6 +70,7 @@ from ditto.api_models.popi import (
     PopiReceiptRow,
     PopiReceiptState,
     PopiReceiptUpdateRequest,
+    PopiRewardDecisionRequest,
     PopiSettingsAuditRow,
     PopiSettingsUpdate,
     PopiSettingsValues,
@@ -84,8 +85,9 @@ from ditto.api_models.popi import (
     default_track_instructions,
     popi_settings_confirmation,
 )
-from ditto.api_server import popi_impact
+from ditto.api_server import popi_declines, popi_impact
 from ditto.api_server.operator_proof import OperatorProofOutcome
+from ditto.api_server.popi_declines import RewardDecisions
 from ditto.db.models import (
     Agent,
     GeneratorSubmission,
@@ -95,6 +97,7 @@ from ditto.db.models import (
     PopiImpactRecord,
     PopiReceipt,
     PopiReceiptAudit,
+    PopiRewardDecision,
     PopiSettings,
     PopiSettingsAudit,
 )
@@ -1166,7 +1169,9 @@ def evaluation_to_row(
     *,
     public_view: bool = False,
     impact: Collection[PopiImpactRecord] = (),
+    decisions: Mapping[popi_declines.SubmissionKey, RewardDecisions] | None = None,
 ) -> PopiEvaluationRow:
+    rewards = (decisions or {}).get((ev.track, ev.submission_id), popi_declines.NONE)
     votes = [PopiCouncilVote.model_validate(v) for v in (ev.council_votes_json or [])]
     redact = (
         public_view and ev.track == "mac_runner_security" and not bool(ev.fix_merged)
@@ -1232,6 +1237,16 @@ def evaluation_to_row(
             and record.submission_id == ev.submission_id
             and record.source_sha256 == ev.source_sha256
         ],
+        not_rewarded=popi_declines.public_declines(
+            rewards,
+            show_slug=not public_view,
+            withheld=(
+                "Withheld under responsible disclosure until the fix is merged."
+                if redact
+                else None
+            ),
+        ),
+        reward_decisions=([] if public_view else popi_declines.log_rows(rewards.log)),
     )
 
 
@@ -1440,6 +1455,12 @@ async def mint_receipt(
             status_code=400,
             detail=f"confirmation must match exact phrase: {expected_phrase!r}",
         )
+    await popi_declines.require_not_declined(
+        session,
+        track=payload.track,
+        submission_id=payload.submission_id,
+        feature_slug=payload.feature_slug,
+    )
     values, _ = await load_settings(session)
     target_repo = payload.target_repo
     if payload.track == "mac_runner_security":
@@ -1986,6 +2007,102 @@ async def retry_evaluation(
     return evaluation_to_row(ev)
 
 
+async def decide_reward(
+    session: AsyncSession,
+    evaluation_id: UUID,
+    payload: PopiRewardDecisionRequest,
+    *,
+    operator_proof: OperatorProofOutcome,
+    now: datetime | None = None,
+) -> PopiEvaluationRow:
+    """Decline the reward for accepted work, or undo that. Appends one log row.
+
+    The evaluation itself is not written, so the verdict, votes, gate slice and
+    every receipt stay as they are.
+    """
+    verb = "DECLINE POPI REWARD" if payload.action == "decline" else "UNDO POPI DECLINE"
+    slug = payload.feature_slug
+    expected_phrase = f"{verb} {evaluation_id}" + (f" {slug}" if slug else "")
+    if payload.confirmation != expected_phrase:
+        raise HTTPException(
+            status_code=400,
+            detail=f"confirmation must match exact phrase: {expected_phrase!r}",
+        )
+    if payload.public_reason and _PRIVATE_REASON_RE.search(payload.public_reason):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "public_reason must not contain an email address, a private "
+                "repository or a commit hash"
+            ),
+        )
+    ev = await session.get(PopiEvaluation, evaluation_id)
+    if ev is None:
+        raise HTTPException(status_code=404, detail="PoPI evaluation not found")
+    key = (ev.track, ev.submission_id)
+    await popi_declines.lock(session, track=ev.track, submission_id=ev.submission_id)
+    decisions = (await popi_declines.load(session, [ev.submission_id])).get(
+        key, RewardDecisions()
+    )
+    if payload.action == "undo":
+        if slug not in decisions.active:
+            raise HTTPException(
+                status_code=409, detail="there is no decline like this to undo"
+            )
+    else:
+        await _require_declinable(session, ev, slug, decisions)
+    row = PopiRewardDecision(
+        evaluation_id=evaluation_id,
+        track=ev.track,
+        submission_id=ev.submission_id,
+        feature_slug=slug,
+        action=payload.action,
+        public_reason=payload.public_reason,
+        reason=payload.reason,
+        operator=payload.actor,
+        operator_proof=operator_proof,
+        created_at=now or datetime.now(UTC),
+    )
+    session.add(row)
+    await session.flush()
+    decisions.add(row)
+    impact = (await load_current_impact(session, [ev])).values()
+    return evaluation_to_row(ev, impact=impact, decisions={key: decisions})
+
+
+async def _require_declinable(
+    session: AsyncSession,
+    ev: PopiEvaluation,
+    slug: str | None,
+    decisions: RewardDecisions,
+) -> None:
+    problem: str | None = None
+    # Read again under the lock: a retry may have replaced the evaluation.
+    await session.refresh(ev)
+    rewarded = set(
+        await session.scalars(
+            select(PopiReceipt.feature_slug).where(
+                PopiReceipt.track == ev.track,
+                PopiReceipt.submission_id == ev.submission_id,
+                PopiReceipt.revoked_at.is_(None),
+            )
+        )
+    )
+    if ev.council_status != "accepted" or ev.superseded_at is not None:
+        problem = "only a current, accepted evaluation can be declined"
+    elif decisions.whole or slug in decisions.active:
+        problem = "this is already declined"
+    elif slug is None and rewarded:
+        problem = (
+            "part of this submission has a receipt; give the feature_slug of the "
+            "part to decline"
+        )
+    elif slug in rewarded:
+        problem = "this feature has a receipt; revoke the receipt instead"
+    if problem is not None:
+        raise HTTPException(status_code=409, detail=problem)
+
+
 async def load_active_gate_evaluations(
     session: AsyncSession,
     *,
@@ -2124,18 +2241,21 @@ async def build_status(
         )
         or 0
     )
-    accepted_subs = set(
-        (
-            await session.scalars(
-                select(PopiEvaluation.submission_id).where(
+    accepted = {
+        (track, submission_id)
+        for track, submission_id in (
+            await session.execute(
+                select(PopiEvaluation.track, PopiEvaluation.submission_id).where(
                     PopiEvaluation.council_status == "accepted",
                     PopiEvaluation.superseded_at.is_(None),
                 )
             )
-        ).all()
-    )
+        ).tuples()
+    }
+    decisions = await popi_declines.load(session, {sub for _, sub in accepted})
+    declined = {key for key in accepted if decisions.get(key, popi_declines.NONE).whole}
     minted_subs = {r.submission_id for r in active_receipts}
-    accepted_unminted = len(accepted_subs - minted_subs)
+    accepted_unminted = len({sub for _, sub in accepted - declined} - minted_subs)
 
     audit_rows = (
         await session.scalars(
@@ -2175,6 +2295,7 @@ async def build_status(
         pending_tiebreaker_count=pending_tiebreaker,
         pending_human_review_count=pending_human,
         accepted_unminted_count=accepted_unminted,
+        accepted_declined_count=len(declined),
         effective_bucket_shares=computed.effective_bucket_shares,
         burn_fraction=computed.burn_fraction,
         effective_burn_bps=computed.effective_burn_bps,

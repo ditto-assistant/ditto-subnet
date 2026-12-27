@@ -462,6 +462,8 @@ def _run_status(args: argparse.Namespace) -> int:
         if raw_track == "agent" and (council == "accepted" or ev.get("impact")):
             labels = [str(i.get("label") or "-") for i in ev.get("impact") or []]
             print(f"  Impact: {'; '.join(labels) or 'Impact not measured'}")
+        for decline in ev.get("not_rewarded") or []:
+            print(f"  {decline.get('label')}: {decline.get('public_reason')}")
         if ev.get("rejection_code"):
             print(f"  Rejection Code: {ev['rejection_code']}")
         if ev.get("public_rationale"):

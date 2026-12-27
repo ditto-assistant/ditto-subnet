@@ -19291,6 +19291,50 @@ class PopiEvaluation(Base):
     )
 
 
+class PopiRewardDecision(Base):
+    """Append-only log of declined rewards and undone declines."""
+
+    __tablename__ = "popi_reward_decisions"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    evaluation_id: Mapped[UUID] = mapped_column(
+        SaUUID(as_uuid=True),
+        ForeignKey(
+            "popi_evaluations.evaluation_id",
+            name="popi_reward_decisions_evaluation_fkey",
+        ),
+        nullable=False,
+    )
+    track: Mapped[str] = mapped_column(Text, nullable=False)
+    submission_id: Mapped[str] = mapped_column(Text, nullable=False)
+    # ``NULL`` covers the whole submission.
+    feature_slug: Mapped[str | None] = mapped_column(Text, nullable=True)
+    action: Mapped[str] = mapped_column(Text, nullable=False)
+    public_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    operator: Mapped[str] = mapped_column(Text, nullable=False)
+    operator_proof: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "(action = 'decline' AND public_reason IS NOT NULL) "
+            "OR (action = 'undo' AND public_reason IS NULL)",
+            name="popi_reward_decisions_action_check",
+        ),
+        CheckConstraint(
+            "length(reason) >= 8", name="popi_reward_decisions_reason_check"
+        ),
+        CheckConstraint(
+            "operator_proof IN ('verified', 'missing', 'invalid', 'unavailable')",
+            name="popi_reward_decisions_operator_proof_check",
+        ),
+        Index("popi_reward_decisions_submission_idx", "track", "submission_id", "id"),
+    )
+
+
 class Sn118InfraCostSettings(Base):
     """Singleton CAS-guarded operator fixed infrastructure cost schedule."""
 

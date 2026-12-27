@@ -425,6 +425,13 @@ uv run ditto popi status <agent-id>`,
         ),
       ),
       faq(
+        "faq-not-rewarded",
+        "The council accepted my work. Why does it say “Not rewarded”?",
+        p(
+          "A maintainer decided not to pay for it, for example because a trial showed too little gain. The reason is shown with your submission on the [PoPI page](/popi). The council's verdict stands, the feature does not count as shipped, and a better version is judged fresh.",
+        ),
+      ),
+      faq(
         "faq-not-measured",
         "What does “Impact not measured” mean?",
         p(

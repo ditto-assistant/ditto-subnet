@@ -1361,6 +1361,63 @@ class PopiEvaluationRetryRequest(BaseModel):
     confirmation: Annotated[str, Field(min_length=1, max_length=128)]
 
 
+class PopiRewardDecisionRequest(BaseModel):
+    """Decline the reward for an accepted evaluation, or undo that.
+
+    ``feature_slug`` limits the decision to one credited feature. Leave it out to
+    cover the whole submission.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["decline", "undo"]
+    feature_slug: _Slug | None = None
+    # Shown to the miner. Declines only.
+    public_reason: Annotated[
+        str | None,
+        StringConstraints(strip_whitespace=True, min_length=8, max_length=500),
+    ] = None
+    # Backroom only.
+    reason: _AuditReason
+    actor: Annotated[str, Field(min_length=1, max_length=320)] = "admin_api"
+    confirmation: Annotated[str, Field(min_length=1, max_length=256)]
+
+    @model_validator(mode="after")
+    def _public_reason_goes_with_decline(self) -> PopiRewardDecisionRequest:
+        if (self.action == "decline") != (self.public_reason is not None):
+            raise ValueError("public_reason is required to decline and only then")
+        return self
+
+
+class PopiRewardDecisionRow(BaseModel):
+    """One entry of the reward decision log. Backroom only."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    id: int
+    evaluation_id: UUID
+    action: Literal["decline", "undo"]
+    feature_slug: str | None = None
+    public_reason: str | None = None
+    reason: str
+    operator: str
+    operator_proof: str
+    created_at: datetime
+
+
+class PopiRewardDecline(BaseModel):
+    """A decision in force not to reward accepted work. Not a council rejection."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    label: str
+    covers: Literal["submission", "feature"]
+    # Backroom only: the feature may not be announced.
+    feature_slug: str | None = None
+    public_reason: str
+    decided_at: datetime
+
+
 class PopiEvaluationRow(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
@@ -1399,6 +1456,10 @@ class PopiEvaluationRow(BaseModel):
     council_unmetered_votes: int = 0
     # Current impact label per measured feature. Empty means none recorded.
     impact: list[PopiImpactSummary] = Field(default_factory=list)
+    # Operator decisions in force not to reward this. The verdict above stands.
+    not_rewarded: list[PopiRewardDecline] = Field(default_factory=list)
+    # Backroom only: every decline and undo for this submission, oldest first.
+    reward_decisions: list[PopiRewardDecisionRow] = Field(default_factory=list)
 
 
 class PopiEvaluationPage(BaseModel):
@@ -1553,7 +1614,10 @@ class PopiStatusResponse(BaseModel):
     gate_slice_active_submissions: int
     pending_tiebreaker_count: int
     pending_human_review_count: int
+    # Accepted submissions with no receipt that nobody has declined.
     accepted_unminted_count: int
+    # Accepted submissions declined as a whole.
+    accepted_declined_count: int = 0
     effective_bucket_shares: dict[str, float]
     burn_fraction: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
     effective_burn_bps: _Bps = 0

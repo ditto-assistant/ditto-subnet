@@ -181,6 +181,7 @@ export const WRITE_TOOL_NAMES = new Set([
   'upsert_popi_capability',
   'record_popi_evaluation',
   'retry_popi_evaluation',
+  'decide_popi_reward',
   'record_popi_impact',
   'mint_popi_receipt',
   'update_popi_receipt',
