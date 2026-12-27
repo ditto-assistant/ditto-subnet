@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -170,13 +171,17 @@ func (d *LocalDocker) loadScreenedImage(ctx context.Context, src Source, workdir
 	priorID := d.inspectImageID(ctx, src.ScreenedImageRef)
 	loadOut, err := exec.CommandContext(ctx, "docker", "image", "load", "--input", path).CombinedOutput()
 	if err != nil {
-		_ = d.restoreImageRef(ctx, src.ScreenedImageRef, priorID)
+		if restoreErr := d.restoreImageRef(context.WithoutCancel(ctx), src.ScreenedImageRef, priorID); restoreErr != nil {
+			log.Printf("sandbox image cleanup failed: %v", restoreErr)
+		}
 		return "", tail(string(loadOut), 4000), fmt.Errorf("docker image load failed: %w", err)
 	}
 	cleanupSourceRef := true
 	defer func() {
 		if cleanupSourceRef {
-			_ = d.restoreImageRef(context.Background(), src.ScreenedImageRef, priorID)
+			if err := d.restoreImageRef(context.Background(), src.ScreenedImageRef, priorID); err != nil {
+				log.Printf("sandbox image cleanup failed: %v", err)
+			}
 		}
 	}()
 	if !archiveTagged {
@@ -234,7 +239,16 @@ func (d *LocalDocker) loadScreenedImage(ctx context.Context, src Source, workdir
 	if err != nil {
 		return "", tail(string(loadOut), 4000), err
 	}
-	localRef := "dittobench-sub:" + safeTag(src) + "-" + identity
+	localRef := agentImagePrefix + safeTag(src) + "-" + identity
+	d.images.hold(localRef)
+	kept := false
+	defer func() {
+		if !kept {
+			// The caller gets no reference on failure, so nobody else would
+			// remove the image.
+			d.Release(context.Background(), localRef)
+		}
+	}()
 	if out, err := exec.CommandContext(ctx, "docker", "image", "tag", src.ScreenedImageRef, localRef).CombinedOutput(); err != nil {
 		return "", tail(string(out), 4000), fmt.Errorf("tag screened image: %s: %w", strings.TrimSpace(string(out)), err)
 	}
@@ -244,6 +258,7 @@ func (d *LocalDocker) loadScreenedImage(ctx context.Context, src Source, workdir
 		return "", tail(string(loadOut), 4000), fmt.Errorf("remove loaded archive ref: %w", err)
 	}
 	cleanupSourceRef = false
+	kept = true
 	return localRef, tail(string(loadOut), 2000), nil
 }
 
@@ -921,11 +936,7 @@ func (d *LocalDocker) inspectImageID(ctx context.Context, ref string) string {
 
 func (d *LocalDocker) restoreImageRef(ctx context.Context, ref, priorID string) error {
 	if priorID == "" {
-		out, err := exec.CommandContext(ctx, "docker", "image", "rm", ref).CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("docker image rm %s: %s: %w", ref, strings.TrimSpace(string(out)), err)
-		}
-		return nil
+		return removeImageRef(ctx, ref)
 	}
 	out, err := exec.CommandContext(ctx, "docker", "image", "tag", priorID, ref).CombinedOutput()
 	if err != nil {

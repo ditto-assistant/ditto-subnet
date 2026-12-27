@@ -307,6 +307,8 @@ func main() {
 		log.Printf("optional practice sandbox cleanup skipped: %v", err)
 	}
 
+	go sandboxRuntime.RunAgentImageSweeper(context.Background(), sandbox.AgentImageSweepInterval)
+
 	memorySlots := make(chan struct{}, maxConcurrentMemoryPhases)
 	s := &server{
 		store:                  store.New(),
