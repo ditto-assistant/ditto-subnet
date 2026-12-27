@@ -4477,6 +4477,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/popi/contributions/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Popi Contribution Preview
+         * @description The public preview without the public cache in front of it.
+         */
+        get: operations["get_popi_contribution_preview_api_v1_admin_popi_contributions_preview_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/popi/contributions/tasks": {
         parameters: {
             query?: never;
@@ -4529,6 +4549,49 @@ export interface paths {
          * @description Read GitHub, the author's link and the agreement again, and record it.
          */
         post: operations["check_popi_contribution_api_v1_admin_popi_contributions__contribution_id__check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/contributions/{contribution_id}/decisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Decide Popi Contribution
+         * @description Propose a tier, approve the proposed tier, or reject the contribution.
+         */
+        post: operations["decide_popi_contribution_api_v1_admin_popi_contributions__contribution_id__decisions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/contributions/{contribution_id}/mint": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Mint Popi Contribution
+         * @description Check everything again and mint the approved tier.
+         *
+         *     Refused until the owner confirms the policy. The receipt pays nothing while
+         *     the bucket's share is 0.
+         */
+        post: operations["mint_popi_contribution_api_v1_admin_popi_contributions__contribution_id__mint_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -10985,6 +11048,46 @@ export interface paths {
          *     count as prior art when the council reviews a submission.
          */
         get: operations["public_popi_capabilities_api_v1_public_popi_capabilities_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/popi/contributions/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Public Popi Contribution Preview
+         * @description What merged contributions would have received. Nothing here is paid.
+         */
+        get: operations["public_popi_contribution_preview_api_v1_public_popi_contributions_preview_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/popi/contributions/tasks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Public Popi Contribution Tasks
+         * @description Published tasks. Work on anything else does not count.
+         */
+        get: operations["public_popi_contribution_tasks_api_v1_public_popi_contributions_tasks_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -43277,6 +43380,38 @@ export interface components {
             unmetered_bundles_count: number;
         };
         /**
+         * PopiContributionApprovalView
+         * @description Where the contribution stands against the approver rule.
+         */
+        PopiContributionApprovalView: {
+            /**
+             * Approved
+             * @default false
+             */
+            approved: boolean;
+            /**
+             * Ditto Review Counts
+             * @default false
+             */
+            ditto_review_counts: boolean;
+            /**
+             * Human Approvals
+             * @default 0
+             */
+            human_approvals: number;
+            /** Human Approvals Required */
+            human_approvals_required: number;
+            /** Proposed Tier */
+            proposed_tier?: ("T1" | "T2" | "T3") | null;
+            /**
+             * Rejected
+             * @default false
+             */
+            rejected: boolean;
+            /** Rule */
+            rule: string;
+        };
+        /**
          * PopiContributionCheckView
          * @description One reading of GitHub, the identity link and the contributor agreement.
          */
@@ -43322,6 +43457,77 @@ export interface components {
              * @enum {string}
              */
             status: "blocked" | "waiting" | "ready";
+        };
+        /**
+         * PopiContributionDecisionRequest
+         * @description Propose a tier, approve it, or reject the contribution.
+         *
+         *     ``check_id`` names the check the operator read, so a decision can never apply
+         *     to evidence that changed in the meantime.
+         */
+        PopiContributionDecisionRequest: {
+            /**
+             * Check Id
+             * Format: uuid
+             */
+            check_id: string;
+            /** Council Votes */
+            council_votes?: components["schemas"]["PopiCouncilVote"][] | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "propose_tier" | "approve" | "reject";
+            /** Reason */
+            reason: string;
+            /** Tier */
+            tier?: ("T1" | "T2" | "T3") | null;
+        };
+        /** PopiContributionDecisionView */
+        PopiContributionDecisionView: {
+            /** Actor */
+            actor: string;
+            /**
+             * Check Id
+             * Format: uuid
+             */
+            check_id: string;
+            /** Council Votes */
+            council_votes?: components["schemas"]["PopiCouncilVote"][] | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Decision Id
+             * Format: uuid
+             */
+            decision_id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "propose_tier" | "approve" | "reject";
+            /** Reason */
+            reason: string;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "operator" | "council";
+            /** Tier */
+            tier?: ("T1" | "T2" | "T3") | null;
+        };
+        /** PopiContributionMintRequest */
+        PopiContributionMintRequest: {
+            /** Confirmation */
+            confirmation: string;
+            /**
+             * Tier
+             * @enum {string}
+             */
+            tier: "T1" | "T2" | "T3";
         };
         /**
          * PopiContributionNote
@@ -43396,6 +43602,116 @@ export interface components {
             target_active_credits: number;
             /** Target Repos */
             target_repos?: string[];
+        };
+        /**
+         * PopiContributionPreview
+         * @description Public preview of the merged-contribution bucket.
+         */
+        PopiContributionPreview: {
+            /** Agreement Published */
+            agreement_published: boolean;
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
+            /** Awaiting Tier */
+            awaiting_tier: number;
+            /** Entries */
+            entries: components["schemas"]["PopiContributionPreviewEntry"][];
+            /** Hold Days */
+            hold_days: number;
+            /**
+             * Label
+             * @default Preview, not paid
+             */
+            label: string;
+            /** Max Active Credits Per Person */
+            max_active_credits_per_person: number;
+            /**
+             * Notice
+             * @default This bucket pays nothing. The numbers show what each contribution would have received if the bucket had the pretend share below. They are not a promise and nobody is owed them.
+             */
+            notice: string;
+            /** Open Tasks */
+            open_tasks: number;
+            /** Paid Share Bps */
+            paid_share_bps: number;
+            /** Policy Owner Confirmed */
+            policy_owner_confirmed: boolean;
+            /** Preview Share Bps */
+            preview_share_bps: number;
+            /**
+             * Registration Notice
+             * @default PoPI pays only hotkeys registered on SN118. While a hotkey is not registered, its share goes to the other registered PoPI miners, in every bucket. It is not held back and is not paid later.
+             */
+            registration_notice: string;
+            /** Target Active Credits */
+            target_active_credits: number;
+            /** Target Repos */
+            target_repos: string[];
+            /** Tier Credits */
+            tier_credits: {
+                [key: string]: number;
+            };
+        };
+        /**
+         * PopiContributionPreviewEntry
+         * @description What one merged pull request would have received. Nothing is owed.
+         */
+        PopiContributionPreviewEntry: {
+            /** Active Credit */
+            active_credit: number;
+            /** Blockers */
+            blockers: components["schemas"]["PopiContributionNote"][];
+            /**
+             * Checked At
+             * Format: date-time
+             */
+            checked_at: string;
+            /** Counted Credit */
+            counted_credit: number;
+            /** Github Login */
+            github_login: string;
+            /** Hold Ends At */
+            hold_ends_at?: string | null;
+            /** Hotkey */
+            hotkey?: string | null;
+            /** Hotkey Registered */
+            hotkey_registered?: boolean | null;
+            /**
+             * Merged At
+             * Format: date-time
+             */
+            merged_at: string;
+            /** Pr Number */
+            pr_number: number;
+            /** Pr Url */
+            pr_url: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "blocked" | "waiting" | "ready";
+            /** Task Slug */
+            task_slug: string;
+            /** Task Title */
+            task_title: string;
+            /**
+             * Tier
+             * @enum {string}
+             */
+            tier: "T1" | "T2" | "T3";
+            /**
+             * Tier Basis
+             * @enum {string}
+             */
+            tier_basis: "proposed" | "approved" | "receipt";
+            /**
+             * Would Have Received Share
+             * @description Pretend fraction of the PoPI pool.
+             */
+            would_have_received_share: number;
         };
         /**
          * PopiContributionRegisterRequest
@@ -43497,11 +43813,14 @@ export interface components {
          * @description Operator view of one pull request offered for one task.
          */
         PopiContributionView: {
+            approval: components["schemas"]["PopiContributionApprovalView"];
             /**
              * Contribution Id
              * Format: uuid
              */
             contribution_id: string;
+            /** Decisions */
+            decisions?: components["schemas"]["PopiContributionDecisionView"][];
             /** Github Login */
             github_login: string;
             /** Github User Id */
@@ -43516,6 +43835,18 @@ export interface components {
             pr_number: number;
             /** Pr Url */
             pr_url: string;
+            /** Receipt Id */
+            receipt_id?: string | null;
+            /**
+             * Receipt Needs Review
+             * @default false
+             */
+            receipt_needs_review: boolean;
+            /**
+             * Receipt Revoked
+             * @default false
+             */
+            receipt_revoked: boolean;
             /**
              * Registered At
              * Format: date-time
@@ -72929,6 +73260,37 @@ export interface operations {
             };
         };
     };
+    get_popi_contribution_preview_api_v1_admin_popi_contributions_preview_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiContributionPreview"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_popi_contribution_tasks_api_v1_admin_popi_contributions_tasks_get: {
         parameters: {
             query?: {
@@ -73128,6 +73490,161 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PopiContributionView"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+        };
+    };
+    decide_popi_contribution_api_v1_admin_popi_contributions__contribution_id__decisions_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                contribution_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiContributionDecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiContributionView"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+        };
+    };
+    mint_popi_contribution_api_v1_admin_popi_contributions__contribution_id__mint_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                contribution_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiContributionMintRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiContributionView"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
                 };
             };
             /** @description Forbidden */
@@ -85475,6 +85992,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PopiCapabilityPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    public_popi_contribution_preview_api_v1_public_popi_contributions_preview_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiContributionPreview"];
+                };
+            };
+        };
+    };
+    public_popi_contribution_tasks_api_v1_public_popi_contributions_tasks_get: {
+        parameters: {
+            query?: {
+                include_closed?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiContributionTaskPage"];
                 };
             };
             /** @description Validation Error */

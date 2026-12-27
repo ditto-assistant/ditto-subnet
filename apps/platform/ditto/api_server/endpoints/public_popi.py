@@ -65,6 +65,7 @@ async def public_popi_leaderboard(
         receipts=active_receipts,
         gate_evaluations=gate_evals,
         settings=values,
+        links=await lane.paid_contributor_links(session, values),
         as_of=now,
     )
     cap_count = int(
