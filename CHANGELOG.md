@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v0.590.0 (2026-12-27)
+
+### Features
+
+- **platform,backroom**: Recheck merged contributions daily and alert on lost ones
+  ([#4039](https://github.com/ditto-assistant/ditto-subnet/pull/4039),
+  [`a7136bc`](https://github.com/ditto-assistant/ditto-subnet/commit/a7136bce06cbe4d10b22dbb0d2d32a306aee5e12))
+
+- **platform,backroom,infra**: Add a switch to require verified operators on PoPI writes
+  ([#4041](https://github.com/ditto-assistant/ditto-subnet/pull/4041),
+  [`92e64f4`](https://github.com/ditto-assistant/ditto-subnet/commit/92e64f4f73c2d371dd93bec3e870d21496f4a23b))
+
+
 ## v0.589.1 (2026-12-27)
 
 ### Bug Fixes
