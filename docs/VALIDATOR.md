@@ -1179,14 +1179,21 @@ and 6.25% burn. These are conditional examples, not observations of live state.
 When Platform serves a PoPI weight envelope in `hybrid` mode, the competitive
 miner pool is split before KOTH and the track shares apply. With
 `p = hybrid_popi_share_bps / 10_000` (default 5000, so `p = 0.5`), PoPI
-receipts take `p` of the pool, and KOTH and the track shares divide only the
-other `1 - p`. The blend is `apply_popi_weight_envelope` in
+recipients take `p` of the pool, and KOTH and the track shares divide only the
+other `1 - p`. PoPI recipients are the registered hotkeys with positive weight
+in the envelope: receipt earners in the track buckets and gate-slice earners
+in the gate bucket (`compute_popi_weights` in
+`apps/platform/ditto/api_server/popi.py`). A gate-slice earner needs no
+receipt. The blend is `apply_popi_weight_envelope` in
 `ditto/validator/weights.py`, and [PoPI migration](popi-migration.md) covers
 the rollout.
 
 Unused PoPI capacity burns. It does not pass to KOTH. With `e` the envelope's
-`burn_fraction`, the PoPI part pays `p * (1 - e)` and `p * e` burns. With no
-eligible PoPI receipt the whole `p` burns. That burn lowers `P`:
+`burn_fraction`, which is the capacity of every PoPI bucket, gate bucket
+included, that its recipients do not use, plus any `min_burn_bps` floor. The
+PoPI part pays `p * (1 - e)` and `p * e` burns. When the envelope has no PoPI
+recipient at all, neither a receipt earner nor a gate-slice earner, the whole
+`p` burns. That burn lowers `P`:
 
 ```
 P = a * u * (1 - popi_burn)
@@ -1195,32 +1202,39 @@ P = a * u * (1 - popi_burn)
 Here `a` is the share claimed by tracks that folded a miner
 (`track_allocated_share`). `u` is the payable fraction left after a
 provisional incumbent's unpaid share (`split_unpaid_share`). `popi_burn` is
-`p * e`, or `p` when no PoPI receipt is eligible. KOTH and track miners then
-collectively receive `(1 - S) * (1 - B) * a * u * (1 - p)`, and PoPI receipts
-`(1 - S) * (1 - B) * a * u * p * (1 - e)`.
+`p * e`, or `p` when the envelope has no PoPI recipient. KOTH and track
+miners then collectively receive `(1 - S) * (1 - B) * a * u * (1 - p)`, and
+PoPI recipients `(1 - S) * (1 - B) * a * u * p * (1 - e)`.
 
 `a` and `u` scale the whole blended pool, PoPI part included. A provisional
 incumbent's unpaid share also lowers PoPI payouts. When no track folds a miner
-(`a = 0`), the whole remainder burns even if PoPI receipts exist.
+(`a = 0`), the whole remainder burns even if PoPI recipients exist.
 
 With `S = 0`, `B = 0`, `a = u = 1` and the default `p = 0.5`:
 
-| PoPI state | KOTH and tracks | PoPI receipts | Burn |
+| PoPI state | KOTH and tracks | PoPI recipients | Burn |
 |---|---:|---:|---:|
 | `e = 0` | 50% | 50% | 0% |
 | `e = 0.4` | 50% | 30% | 20% |
-| No eligible receipt | 50% | 0% | 50% |
+| No PoPI recipient | 50% | 0% | 50% |
+
+Gate-only activity is not the empty case. With no receipt but the default
+gate bucket (`gate_slice_share_bps` 1200, `min_burn_bps` 0) fully used,
+`e = 0.88`, so the split is 50% KOTH and tracks, 6% gate-slice earners and
+44% burn.
 
 With the 75% service example above, multiply each miner and burn figure by
 0.25. These are conditional examples, not observations of live state.
 
 The other modes: `shadow` changes no weight, and `enforce` replaces the KOTH
 and track vector with the PoPI vector, so `P = a * u * (1 - e)`, and with no
-eligible receipt the whole remainder burns. `off`, or no envelope, leaves the
+PoPI recipient the whole remainder burns. `off`, or no envelope, leaves the
 vector unchanged.
 
 The service fraction is configurable in the signed epoch policy, not a
-hardcoded 75% default. See [service treasury v2](sn118-service-treasury-v2.md)
+hardcoded 75% default. `S` is the epoch pin's `service_bps`: the signed
+allocation for a fixed policy, or the in-range value frozen when the epoch was
+pinned for a ranged one. See [service treasury v2](sn118-service-treasury-v2.md)
 and the [allocation-range change](https://github.com/ditto-assistant/ditto-subnet/pull/2845).
 Gamma names the service allocation/collector here; it does not establish a
 separate token denomination.
@@ -1228,8 +1242,13 @@ separate token denomination.
 To investigate unexpected rewards, use authorized Backroom reads to identify
 the epoch's signed policy and digest, activation epoch, burn setting, consumer
 adoption, submitted vector, and finalized emission receipts. A shadow proposal
-or a public forecast alone does not prove applied on-chain routing. Changing
-an approved allocation requires a replacement signed policy and matching
-validator/Pylon guards for a future epoch; editing a compiled default cannot
-replace an already pinned policy. Collector journals and transfer controls are
-separate from emission allocation.
+or a public forecast alone does not prove applied on-chain routing. Under a
+ranged policy, an allocation-only change inside every bucket's signed range
+needs no new signature or guard rollout. It is saved directly, and the next
+epoch pin freezes it ([Gamma signed allocation range](sn118-gamma-signed-range.md)).
+A value outside the signed range, any change under a fixed policy, or a
+wallet or collector change requires a replacement signed policy and matching
+validator/Pylon guards for a future epoch. Either way an epoch that is already
+pinned keeps its value, and editing a compiled default cannot replace a pinned
+policy. Collector journals and transfer controls are separate from emission
+allocation.
