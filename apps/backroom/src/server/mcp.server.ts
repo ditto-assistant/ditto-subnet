@@ -33,6 +33,8 @@ import {
 } from '../lib/watcher.schemas'
 import { fetchUploadPaymentProof } from './upload-payment-proof.service'
 import { uploadPaymentProofInputSchema } from '../lib/upload-payment-proof.schemas'
+import { fetchUploadCredits, grantUploadCredit } from './upload-credit.service'
+import { getUploadCreditsInputSchema, grantUploadCreditInputSchema } from '../lib/upload-credit.schemas'
 import { fetchInfraVoids, fetchProviderOutages, voidInfraScores } from './infra-voids.service'
 import {
   getProviderOutagesInputSchema, listInfraVoidsInputSchema, voidInfraScoresInputSchema,
@@ -1052,6 +1054,8 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_agent_harness_memory: 'One agent harness memory rollup and per-run peak/P50/P95.',
   get_miner_owner_footprint: 'Payment links (common-control signal, not ownership).',
   get_upload_payment_proof: 'What one upload-fee proof funded.',
+  get_upload_credits: 'Upload credits, or one preview.',
+  grant_upload_credit: 'Grant one free upload, once ever. Write.',
   get_inference_concurrency_settings: 'Hosted inference budgets/concurrency, relay policy, history.',
   get_decision_lane: 'Dark decision-model lane: switch, model, price, walls, usage.',
   get_inference_ledger_cost_distribution: 'Per-run ledger cost by bench version.',
@@ -2759,11 +2763,35 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Get upload payment proof',
       description:
-        'Answer "what happened to this upload fee?" for one finalized payment proof, keyed as the miner CLI prints it: blockHash and extrinsicIndex (the block number is not needed). state is funded_agent (agent is the upload it paid for; an exact retry of that upload returns it, and any other upload citing the proof is refused 3207), reusable_credit (a byte-identical upload left it unspent and agent is that earlier upload, or a readmission refused after payment banked it and readmission says why, outcome credited, with a 30-day window; the same hotkey can spend it on a different artifact until recovery_expires_at, then 3208), funded_generator (it paid for generator_submission_id), funded_readmission (it paid the SN-485 readmission in readmission: agent_id, bench_version, outcome, funding and credit_audit when an earlier credit paid; any upload citing it is refused 3207), or unrecorded (no upload consumed it and no credit holds it; Platform accepts it for a hotkey its signer owns until 24 hours after its block time, then 3208). recorded_at is when Platform verified the proof. Platform records only: this never re-reads the chain, so confirm an unrecorded proof\'s block hash, signer, destination, amount and ExtrinsicSuccess on chain before telling a miner it is spendable. miner_coldkey is the payment-time signer, not proof of current ownership. Requires backroom:read and changes nothing.',
+        'Answer "what happened to this upload fee?" for one finalized payment proof, keyed as the miner CLI prints it: blockHash and extrinsicIndex (the block number is not needed). state is funded_agent (agent is the upload it paid for; an exact retry of that upload returns it, and any other upload citing the proof is refused 3207), reusable_credit (a byte-identical upload left it unspent and agent is that earlier upload, or a readmission refused after payment banked it and readmission says why, outcome credited, with a 30-day window, or an operator granted it: amount_rao 0, 90-day window, see get_upload_credits; the same hotkey can spend it on a different artifact until recovery_expires_at, then 3208), funded_generator (it paid for generator_submission_id), funded_readmission (it paid the SN-485 readmission in readmission: agent_id, bench_version, outcome, funding and credit_audit when an earlier credit paid; any upload citing it is refused 3207), or unrecorded (no upload consumed it and no credit holds it; Platform accepts it for a hotkey its signer owns until 24 hours after its block time, then 3208). recorded_at is when Platform verified the proof. Platform records only: this never re-reads the chain, so confirm an unrecorded proof\'s block hash, signer, destination, amount and ExtrinsicSuccess on chain before telling a miner it is spendable. miner_coldkey is the payment-time signer, not proof of current ownership. Requires backroom:read and changes nothing.',
       inputSchema: uploadPaymentProofInputSchema,
       annotations: toolAnnotations('read'),
     },
     async (input) => result(await fetchUploadPaymentProof(input)),
+  )
+
+  registerTool(
+    'get_upload_credits',
+    {
+      title: 'Get upload credits',
+      description:
+        'With agentId: preview a credit for that upload. can_grant says whether grant_upload_credit would accept it, and refusal says why not (no_recorded_payment, already_granted with the earlier grant in grant, hotkey_banned). It also returns the artifact_sha256 and confirmation the grant needs, the fee the upload paid, its status and score_count: check those first, because a credit is for an upload that never got a fair try. Without agentId: list every granted credit, newest first, with the original upload, owner, reason, granted_by, operator_proof (verified means Backroom proved who granted it) and state: unspent, spent (spent_agent_id is the upload it paid for) or expired. upload_flags is what the miner adds to ditto upload to spend it. Requires backroom:read and changes nothing.',
+      inputSchema: getUploadCreditsInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) => result(await fetchUploadCredits(input)),
+  )
+
+  registerTool(
+    'grant_upload_credit',
+    {
+      title: 'Grant one upload credit',
+      description:
+        'Give the owner of ONE earlier upload one free upload, for an upload that paid a fee and never got a fair try. No TAO moves. The credit covers the whole fee of one new upload, whatever the fee is that day and whatever the old upload paid. Only the hotkey of the original upload can spend it, within 90 days, by adding upload_flags to ditto upload; that hotkey must still be registered on SN118 to upload, so tell the owner to register it again if it is not. It pays for an upload only, never for a readmission. An upload can get ONE credit ever: the database refuses a second one, also after the first is spent or expired, and a grant cannot be undone. The record (original upload, fee, owner, reason, who granted it) is append-only, and fee reports do not count the credit. Call get_upload_credits with the agentId first. Guards: expectedSha256 is the upload\'s artifact SHA-256 and confirmation is "CREDIT {agentId}" with the lowercase agent UUID. Requires backroom:write.',
+      inputSchema: grantUploadCreditInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) => write(() => grantUploadCredit(props.session.email, input)),
   )
 
   registerTool(

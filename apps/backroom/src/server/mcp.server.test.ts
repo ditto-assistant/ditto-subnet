@@ -734,6 +734,7 @@ describe('Backroom MCP tools', () => {
         'get_benchmark_rollout_qualification',
         'list_stranded_previous_era_submissions',
         'admit_stranded_submission',
+        'grant_upload_credit',
         'get_stranded_admissions',
         'list_readmissions',
         'get_burn_settings',
@@ -903,6 +904,7 @@ describe('Backroom MCP tools', () => {
         'get_miner_owner_footprint',
         'get_miner_fee_summary',
         'get_upload_payment_proof',
+        'get_upload_credits',
         'get_score_history',
         'get_screened_image_rebuild',
         'get_validator_score_replacement',
@@ -1296,7 +1298,9 @@ describe('Backroom MCP tools', () => {
     // Merged-contribution PoPI (three reads, six guarded writes, its policy on
     // set_popi_settings) and revoke_popi_receipt bring it to
     // 283,875 bytes; keep ~1 KB headroom.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(284_900)
+    // Upload credits (one read, one guarded write) bring it to 285,764 bytes;
+    // keep ~1 KB headroom.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(286_800)
     const retiredTools = [
       'get_l2_report_canary',
       'get_l2_report_canary_preflight',

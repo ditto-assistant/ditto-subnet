@@ -1232,15 +1232,38 @@ upload and readmission ledger as CSV, one row per payment proof, with exact rao,
 UTC times and the captured TAO/USD rate (blank when none was captured).
 Generator upload fees are in neither.
 
+## Upload credits
+
+`grant_upload_credit` gives the owner of one earlier upload one free upload. Use
+it for an upload that paid a fee and never got a fair try. No TAO moves, and the
+credit covers the full fee of the new upload even when the old fee was lower.
+
+1. Call `get_upload_credits` with the `agentId`. It shows the fee paid, the
+   status, the score count, whether a credit is allowed, and the values the
+   grant needs.
+2. Call `grant_upload_credit` with that `expectedSha256`, a `reason`, and the
+   confirmation `CREDIT <agentId>`.
+3. Give the miner the returned `upload_flags`. They add them to `ditto upload`
+   and pay nothing.
+
+The credit belongs to the hotkey of the original upload and expires after 90
+days. That hotkey must be registered on SN118 when the miner uploads. An upload
+can get one credit, ever: the database refuses a second one, and a grant cannot
+be undone. Platform keeps an append-only record of the original upload, its
+owner and fee, the reason, who granted the credit, and whether Backroom proved
+that operator. `get_upload_credits` without an `agentId` lists every credit and
+whether it was used. Fee totals and the fee export do not count credits.
+
 ## Upload payment proofs
 
 When a miner reports a 3201, 3207 or 3208 after paying, call
 `get_upload_payment_proof` with the block hash and extrinsic index the CLI
 printed. It reads Platform's payment records only and answers in one `state`:
 `funded_agent` (the upload it paid for), `reusable_credit` (left by a
-byte-identical upload, or by a readmission refused after payment; spendable by
-the same hotkey until `recovery_expires_at`, 24 hours or 30 days for a
-readmission credit), `funded_generator`, `funded_readmission` (it paid the
+byte-identical upload, by a readmission refused after payment, or by an
+operator grant with `amount_rao` 0; spendable by the same hotkey until
+`recovery_expires_at`: 24 hours, 30 days for a readmission credit, 90 days for a
+grant), `funded_generator`, `funded_readmission` (it paid the
 SN-485 readmission in `readmission`), or `unrecorded` (no upload consumed
 it). `readmission` carries the readmission lane's record (outcome, funding,
 refusal reason, and `credit_audit` when a credit paid). A funded proof is spent: do not grant a second credit for it. The tool

@@ -317,7 +317,8 @@ def _rows_on_current_corpus(rows: Sequence[_Row]) -> list[_Row]:
 PARTIAL_HOLDS_ENABLED = False
 """Whether a match on a partial fingerprint may open a review.
 
-Off until a replay over past agents has shown how many wrong holds it causes.
+Off. A replay over past agents found mostly wrong holds. Before this is turned
+on, the public-source excuse must be fixed and the replay run again.
 """
 
 

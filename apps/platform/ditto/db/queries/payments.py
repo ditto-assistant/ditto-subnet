@@ -60,12 +60,23 @@ _READMISSION_PAYMENT_REPLAY_CONSTRAINT = "readmission_payments_pkey"
 _READMISSION_ADMITTED_ONCE_CONSTRAINT = "readmission_payments_admitted_once"
 
 CREDIT_ORIGIN_READMISSION = "readmission"
+CREDIT_ORIGIN_OPERATOR_GRANT = "operator_grant"
 UPLOAD_CREDIT_TTL = timedelta(hours=24)
 """How long a byte-identical-upload credit stays spendable (the upload
 recovery window)."""
 READMISSION_CREDIT_TTL = timedelta(days=30)
 """How long a credit banked by a readmission refused after payment stays
 spendable (SN-485 O5: at least 30 days, not 24 hours)."""
+OPERATOR_GRANT_CREDIT_TTL = timedelta(days=90)
+"""How long a credit an operator granted stays spendable. Longer than the
+others: a grant cannot be repeated for the same upload, and the owner may have
+to register a hotkey again first."""
+
+FEE_PAID = EvaluationPayment.credit_origin.is_distinct_from(
+    CREDIT_ORIGIN_OPERATOR_GRANT
+)
+"""Rows that recorded a transfer. Every fee count and total filters on this; an
+owner lookup must not, because a granted upload has an owner too."""
 
 ReadmissionOutcome = Literal["admitted", "credited"]
 
@@ -108,6 +119,8 @@ def credit_ttl(payment: EvaluationPayment) -> timedelta:
     """How long ``payment`` stays spendable as a credit, by its origin."""
     if payment.credit_origin == CREDIT_ORIGIN_READMISSION:
         return READMISSION_CREDIT_TTL
+    if payment.credit_origin == CREDIT_ORIGIN_OPERATOR_GRANT:
+        return OPERATOR_GRANT_CREDIT_TTL
     return UPLOAD_CREDIT_TTL
 
 

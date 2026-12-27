@@ -51,8 +51,8 @@ export const uploadPaymentProofSchema = z.object({
   generator_submission_id: z.string().uuid().nullable(),
   // A Platform that predates SN-485 omits it.
   readmission: readmissionRecordSchema.nullable().default(null),
-  // Credits only: block time plus the recovery window (24 hours, or 30 days
-  // for a credit a refused readmission banked).
+  // Credits only: block time plus the recovery window (24 hours, 30 days for
+  // a credit a refused readmission banked, 90 for an operator grant).
   recovery_expires_at: z.string().nullable(),
   recovery_expired: z.boolean().nullable(),
   generated_at: z.string(),

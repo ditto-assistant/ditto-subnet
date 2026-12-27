@@ -35,6 +35,7 @@ from ditto.db.models import (
     ReadmissionPayment,
     SubmissionDepositAddressRevision,
 )
+from ditto.db.queries.payments import FEE_PAID
 from ditto.db.queries.readmission import readmission_fee_totals
 from ditto.db.queries.submission_deposit_address import (
     effective_submission_deposit_address,
@@ -69,7 +70,7 @@ async def _address_history(
     """Fees per collection address, plus configured addresses never paid."""
     lanes: list[dict[str, tuple[int, int, datetime, datetime]]] = []
     for table, only in (
-        (EvaluationPayment, None),
+        (EvaluationPayment, FEE_PAID),
         (ReadmissionPayment, _READMISSION_ONLY),
     ):
         statement = select(
@@ -78,9 +79,8 @@ async def _address_history(
             func.sum(table.amount_rao),
             func.min(table.timestamp),
             func.max(table.timestamp),
-        ).group_by(table.dest_address)
-        if only is not None:
-            statement = statement.where(only)
+        )
+        statement = statement.where(only).group_by(table.dest_address)
         lanes.append(
             {
                 address: (int(count), int(amount), first, last)
@@ -134,7 +134,7 @@ async def get_miner_fee_summary(
                 func.count(distinct(EvaluationPayment.miner_coldkey)),
                 func.min(EvaluationPayment.timestamp),
                 func.max(EvaluationPayment.timestamp),
-            )
+            ).where(FEE_PAID)
         )
     ).one()
 
@@ -148,7 +148,10 @@ async def get_miner_fee_summary(
                 priced_count,
                 func.coalesce(func.sum(_usd_value()), 0),
             )
-            .where(EvaluationPayment.timestamp >= generated_at - timedelta(days=30))
+            .where(
+                EvaluationPayment.timestamp >= generated_at - timedelta(days=30),
+                FEE_PAID,
+            )
             .group_by(day)
             .order_by(day)
         )
@@ -240,7 +243,7 @@ async def export_miner_fees(_: AdminDep, session: SessionDep) -> Response:
             EvaluationPayment.amount_rao,
             EvaluationPayment.tao_usd_rate,
             EvaluationPayment.accepted_under_legacy_fee_amnesty.label("amnesty"),
-        ),
+        ).where(FEE_PAID),
         select(
             literal("readmission"),
             ReadmissionPayment.timestamp,

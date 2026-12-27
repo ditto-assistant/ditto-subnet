@@ -1056,6 +1056,18 @@ CREATE FUNCTION public.guard_popi_receipt_payout_fields() RETURNS trigger
 
 
 --
+-- Name: guard_upload_credit_grants_append_only(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.guard_upload_credit_grants_append_only() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          RAISE EXCEPTION 'upload_credit_grants is append-only';
+        END $$;
+
+
+--
 -- Name: guard_validator_ticket_bench_floor(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -5227,9 +5239,13 @@ CREATE TABLE public.evaluation_payments (
     accepted_under_legacy_fee_amnesty boolean NOT NULL,
     credit_origin text,
     CONSTRAINT ck_evaluation_payments_evaluation_payments_assignment_x_e252 CHECK (((agent_id IS NOT NULL) <> (credit_for_agent_id IS NOT NULL))),
-    CONSTRAINT ck_evaluation_payments_evaluation_payments_credit_origin_check CHECK (((credit_origin IS NULL) OR (credit_origin = 'readmission'::text))),
+    CONSTRAINT ck_evaluation_payments_evaluation_payments_credit_origin_check CHECK (((credit_origin IS NULL) OR (credit_origin = ANY (ARRAY['readmission'::text, 'operator_grant'::text])))),
     CONSTRAINT ck_evaluation_payments_evaluation_payments_tao_usd_rate_8029 CHECK (((tao_usd_rate IS NULL) OR (tao_usd_rate > (0)::numeric))),
-    CONSTRAINT evaluation_payments_amount_rao_check CHECK ((amount_rao > 0)),
+    CONSTRAINT evaluation_payments_amount_rao_check CHECK (
+CASE
+    WHEN (credit_origin = 'operator_grant'::text) THEN (amount_rao = 0)
+    ELSE (amount_rao > 0)
+END),
     CONSTRAINT evaluation_payments_extrinsic_index_check CHECK ((extrinsic_index >= 0))
 );
 
@@ -10205,6 +10221,28 @@ CREATE TABLE public.upload_admission_reservations (
 
 
 --
+-- Name: upload_credit_grants; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.upload_credit_grants (
+    original_agent_id uuid NOT NULL,
+    block_hash text NOT NULL,
+    extrinsic_index integer NOT NULL,
+    miner_hotkey text NOT NULL,
+    miner_coldkey text NOT NULL,
+    original_amount_rao bigint NOT NULL,
+    reason text NOT NULL,
+    granted_by text NOT NULL,
+    operator_proof text NOT NULL,
+    granted_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_upload_credit_grants_upload_credit_grants_granted_by_check CHECK ((length(TRIM(BOTH FROM granted_by)) > 0)),
+    CONSTRAINT ck_upload_credit_grants_upload_credit_grants_operator_p_e099 CHECK ((operator_proof = ANY (ARRAY['verified'::text, 'missing'::text, 'invalid'::text, 'unavailable'::text]))),
+    CONSTRAINT ck_upload_credit_grants_upload_credit_grants_original_a_e176 CHECK ((original_amount_rao >= 0)),
+    CONSTRAINT ck_upload_credit_grants_upload_credit_grants_reason_check CHECK ((length(TRIM(BOTH FROM reason)) >= 8))
+);
+
+
+--
 -- Name: upload_readmissions; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -14977,6 +15015,22 @@ ALTER TABLE ONLY public.unreleased_copy_settings_revisions
 
 
 --
+-- Name: upload_credit_grants upload_credit_grants_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.upload_credit_grants
+    ADD CONSTRAINT upload_credit_grants_pkey PRIMARY KEY (original_agent_id);
+
+
+--
+-- Name: upload_credit_grants upload_credit_grants_proof_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.upload_credit_grants
+    ADD CONSTRAINT upload_credit_grants_proof_key UNIQUE (block_hash, extrinsic_index);
+
+
+--
 -- Name: upload_readmissions upload_readmissions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -18884,6 +18938,20 @@ CREATE TRIGGER treasury_verified_receipts_immutable BEFORE DELETE OR UPDATE ON p
 
 
 --
+-- Name: upload_credit_grants upload_credit_grants_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER upload_credit_grants_immutable BEFORE DELETE OR UPDATE ON public.upload_credit_grants FOR EACH ROW EXECUTE FUNCTION public.guard_upload_credit_grants_append_only();
+
+
+--
+-- Name: upload_credit_grants upload_credit_grants_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER upload_credit_grants_no_truncate BEFORE TRUNCATE ON public.upload_credit_grants FOR EACH STATEMENT EXECUTE FUNCTION public.guard_upload_credit_grants_append_only();
+
+
+--
 -- Name: v13_group_package_registrations v13_group_package_registrations_immutable; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -21338,6 +21406,14 @@ ALTER TABLE ONLY public.submission_source_reviews
 
 ALTER TABLE ONLY public.screening_verification_replays
     ADD CONSTRAINT svrp_process_key_fk FOREIGN KEY (process_key_sha256) REFERENCES public.screener_replay_process_keys(key_sha256);
+
+
+--
+-- Name: upload_credit_grants upload_credit_grants_original_agent_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.upload_credit_grants
+    ADD CONSTRAINT upload_credit_grants_original_agent_id_fkey FOREIGN KEY (original_agent_id) REFERENCES public.agents(agent_id) ON DELETE RESTRICT;
 
 
 --

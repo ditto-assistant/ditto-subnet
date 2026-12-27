@@ -214,6 +214,9 @@ from ditto.api_server.endpoints.admin_popi_contributions import (
 from ditto.api_server.endpoints.admin_popi_contributions import (
     router as admin_popi_contributions_router,
 )
+from ditto.api_server.endpoints.admin_upload_credits import (
+    router as admin_upload_credits_router,
+)
 from ditto.api_server.endpoints.edge import router as edge_router
 from ditto.api_server.endpoints.mac_compute import router as mac_compute_router
 from ditto.api_server.endpoints.public_popi import router as public_popi_router
@@ -1084,6 +1087,7 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(upload_router, prefix="/api/v1")
     app.include_router(readmission_endpoints.router, prefix="/api/v1")
     app.include_router(admin_readmissions_endpoints.router, prefix="/api/v1")
+    app.include_router(admin_upload_credits_router, prefix="/api/v1")
     app.include_router(generator_router, prefix="/api/v1")
     app.include_router(generator_scorer_router, prefix="/api/v1")
     app.include_router(model_context_router, prefix="/api/v1")
