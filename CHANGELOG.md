@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.585.0 (2026-12-27)
+
+### Features
+
+- **platform**: Verify merged contributions from GitHub
+  ([#4024](https://github.com/ditto-assistant/ditto-subnet/pull/4024),
+  [`6d7e095`](https://github.com/ditto-assistant/ditto-subnet/commit/6d7e0958b71b11477bf734cb54ce0959337e0473))
+
+
 ## v0.584.0 (2026-12-27)
 
 ### Features
