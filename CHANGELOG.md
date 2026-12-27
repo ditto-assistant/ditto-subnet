@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.589.0 (2026-12-27)
+
+### Documentation
+
+- **popi**: Explain merged contributions and their operator steps
+  ([#4037](https://github.com/ditto-assistant/ditto-subnet/pull/4037),
+  [`3b37e77`](https://github.com/ditto-assistant/ditto-subnet/commit/3b37e77520470195a62a3b38730f110099c308a1))
+
+### Features
+
+- **platform,backroom**: Record the verified operator on PoPI writes
+  ([#4038](https://github.com/ditto-assistant/ditto-subnet/pull/4038),
+  [`c185d96`](https://github.com/ditto-assistant/ditto-subnet/commit/c185d96f8f113d1f7fff204ff24e3f2f9c21f2ad))
+
+
 ## v0.588.0 (2026-12-27)
 
 ### Bug Fixes
