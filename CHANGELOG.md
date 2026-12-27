@@ -2,6 +2,45 @@
 
 <!-- version list -->
 
+## v0.583.1 (2026-12-27)
+
+### Bug Fixes
+
+- **ci**: Retry the release's read of a tag it just pushed
+  ([#4022](https://github.com/ditto-assistant/ditto-subnet/pull/4022),
+  [`63837c1`](https://github.com/ditto-assistant/ditto-subnet/commit/63837c130df82dff14c07f9795ced33037a089df))
+
+### Chores
+
+- **deps**: Bump dashboard solid-query to 5.108.9
+  ([#4017](https://github.com/ditto-assistant/ditto-subnet/pull/4017),
+  [`60f303b`](https://github.com/ditto-assistant/ditto-subnet/commit/60f303b54228656a333279fe4c4ef5380a034f99))
+
+- **deps**: Bump filelock and async-substrate-interface
+  ([#4018](https://github.com/ditto-assistant/ditto-subnet/pull/4018),
+  [`0486d5f`](https://github.com/ditto-assistant/ditto-subnet/commit/0486d5fca4abd908c07837f5355a19294b0c437b))
+
+- **deps**: Bump platform filelock, python-multipart and playwright
+  ([#4019](https://github.com/ditto-assistant/ditto-subnet/pull/4019),
+  [`45e29ce`](https://github.com/ditto-assistant/ditto-subnet/commit/45e29ce6401baac45cb335c6455c6fef89c9a876))
+
+- **deps**: Bump python minor/patch group in workers/screener
+  ([#4013](https://github.com/ditto-assistant/ditto-subnet/pull/4013),
+  [`e1d9e0a`](https://github.com/ditto-assistant/ditto-subnet/commit/e1d9e0a7dcbeed61d640cf3f9be56364bb86b870))
+
+- **deps**: Bump starter-kit clap to 4.6.10
+  ([#4020](https://github.com/ditto-assistant/ditto-subnet/pull/4020),
+  [`a067891`](https://github.com/ditto-assistant/ditto-subnet/commit/a0678917af12bce0f98a790d33d0d34ea5e595cf))
+
+- **deps**: Refresh golang 1.27.5-bookworm digest in services/dittobench-api
+  ([#4010](https://github.com/ditto-assistant/ditto-subnet/pull/4010),
+  [`66f4056`](https://github.com/ditto-assistant/ditto-subnet/commit/66f4056875432952d9e4a0733ee6769082a56b2c))
+
+- **deps**: Refresh node 24.24.0 image digests in services/dittobench-api
+  ([#4009](https://github.com/ditto-assistant/ditto-subnet/pull/4009),
+  [`dd4a1ee`](https://github.com/ditto-assistant/ditto-subnet/commit/dd4a1ee873baaeaca2938aa06c9ba7d6dbcb9a3e))
+
+
 ## v0.583.0 (2026-12-27)
 
 ### Features
