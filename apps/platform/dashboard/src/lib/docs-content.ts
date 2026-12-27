@@ -165,18 +165,18 @@ const CONTENT: Record<DocsSection, Omit<DocsSectionContent, "id">> = {
           ),
           {
             kind: "table",
-            caption: "SN118 emission split, read from Finney on 23 December 2026",
+            caption: "SN118 emission split, read from Finney on 27 December 2026",
             head: ["Recipient", "Share"],
             rows: [
-              ["Burn", "37.5%"],
+              ["Burn", "45%"],
               ["Miners", "25%"],
               ["Subnet owner", "18%"],
               ["Validators", "12%"],
-              ["Gamma", "7.5%"],
+              ["Gamma", "0%"],
             ],
           },
           p(
-            "This table is a dated reading, not a live one. For the current split, read `SubtensorModule.SubnetEmissionWeights` for netuid 118. The slots are burn, recycle, owner, validator, and miner. The part missing from 100% is Gamma.",
+            "This table is a dated reading, not a live one. For the current split, read `SubtensorModule.SubnetEmissionWeights` for netuid 118. The slots are burn, recycle, owner, validator, and miner. Any part missing from 100% is Gamma.",
           ),
         ],
       },
