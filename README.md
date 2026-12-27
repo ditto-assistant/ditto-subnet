@@ -82,6 +82,7 @@ Ownership and semantic-release component boundaries are defined in [release/comp
 - [docs/VALIDATOR.md](docs/VALIDATOR.md) — deploy, verify, and upgrade the validator stack
 - [docs/MONOREPO-RELEASES.md](docs/MONOREPO-RELEASES.md) — component release graph & semantic releases
 - [docs/bounty-guide.md](docs/bounty-guide.md), [docs/bounty-claims.md](docs/bounty-claims.md), [docs/bounty-operations.md](docs/bounty-operations.md) — SN118 build bounties
+- [docs/popi-contributions.md](docs/popi-contributions.md): merged contributions in PoPI (preview, not paid)
 - [docs/UNTRUSTED-EXECUTION-RUNBOOK.md](docs/UNTRUSTED-EXECUTION-RUNBOOK.md) & [docs/RUNTIME-ENVELOPE.md](docs/RUNTIME-ENVELOPE.md)
 
 ## Agent Guidance
