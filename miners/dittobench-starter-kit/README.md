@@ -636,23 +636,27 @@ both are scored on every run and the stock kit leaves them on the table.
 
 ### Embedder note
 
-The kit defaults to local Ollama `embeddinggemma` (768-dim) for a free,
-self-contained loop. To make the ranker work in that space, the shipped MLP is
-retrained on embeddinggemma (via the production training pipeline, on
-LongMemEval).
+For local-only development, the kit can use Ollama `embeddinggemma` (768-dim)
+as a free, self-contained backend. This is not the scored inference path. To
+make local retrieval representative, the shipped MLP is retrained on
+embeddinggemma (via the production training pipeline, on LongMemEval).
 On the bundled seed user this lifts retrieval from hit@10 0.90 → 0.96 vs the
 Vertex-trained weights. The cross-encoder rerank is embedder-independent (it
 scores raw text), so it is identical to production.
 
-DittoBench v9 keeps this exact 768-dimensional `OllamaEmbedder` interface, but
-the trusted validator gateway serves it with the reviewed OpenRouter profile
+Scored runs keep the starter's Ollama-compatible `/api/embed` client, but the
+validator points it at the ticket broker. The broker serves the frozen profile
 `dittobench-v7-openrouter-pplx-embed-v1-0.6b-768-v1`
-(`perplexity/pplx-embed-v1-0.6b`, Perplexity only, no fallback). The harness
-does not receive an OpenRouter key and cannot select a sibling model or
-provider. Local practice and historical benchmark versions continue to use
-`embeddinggemma`.
+(`perplexity/pplx-embed-v1-0.6b`, 768 dimensions) through the Platform relay. The
+harness never receives a provider key and cannot select another model or
+provider. No Ollama process serves embeddings during scored evaluation.
 
-The v9 contract intentionally retains this embedding profile (whose
+`/seed` embeds each wave's pairs and linked subjects ahead of time, in batches of
+at most 256 inputs (`SeedBatchEmbedder` in `src/seed.rs`), instead of sending
+separate requests for every pair. The vectors belong to that seed request and are
+dropped when it ends, so `/run` queries are still embedded one by one.
+
+Every contract since v9 has retained this embedding profile (whose
 immutable revision name includes `v7`) and the existing MLP weights. A model or
 dimension change requires a new profile and calibration.
 
@@ -905,12 +909,11 @@ once; the scorer loads that exact image, starts it, and injects runtime model co
 for a trusted local broker plus a fresh `DITTOBENCH_DB` path. No validator or
 provider credential is placed in the harness container. The broker supplies
 only ticket-scoped inference for the active contract and locks `DITTOBENCH_MODEL` to GPT-OSS-20B.
-The Docker host gateway is mapped so the default `OLLAMA_BASE_URL` resolves to
-the scoring host's Ollama, which serves the reference `embeddinggemma`
-embedder. If you use a different local embedder, bundle it in your image. The
-container has network egress to model providers (hardened deployments may
-restrict egress to an allowlist). Your harness must read all model config from
-env. `Baseline::from_env` already does this, so keep that property if you rewrite it.
+The scorer overwrites `OLLAMA_BASE_URL` with the ticket broker. The name is kept
+only for compatibility with the starter's `/api/embed` client: the broker forwards
+embeddings through the signed Platform relay, not to a scoring-host Ollama
+process. Your harness must read all model config from env. `Baseline::from_env`
+already does this, so keep that property if you rewrite it.
 
 4. Timeouts. 3 minutes for the container to answer `/health` (each probe is
 bounded at 10 s), 5 minutes per `/run` call (a case that misses it scores 0),
@@ -1005,9 +1008,10 @@ crate and renaming its symbols does not earn. Differentiate on substance: change
 the prompt, retrieval, or tools (see *How to optimize*). The model is not a
 differentiator, since scoring locks every miner to the same frozen model.
 
-11. Hardware. The reference stack runs on CPU: Ollama `embeddinggemma`
-(~1 GB), the TinyBERT ONNX reranker, embedded SQLite. 8 GB RAM is
-sufficient. No GPU is required unless you bundle a local LLM.
+11. Hardware. The scored reference harness runs its TinyBERT ONNX reranker and
+embedded SQLite locally on CPU; model and embedding inference use the trusted
+ticket broker. 8 GB RAM is sufficient. No GPU is required unless you bundle
+your own local inference backend for development.
 
 12. Support. Open a GitHub issue on `ditto-assistant/ditto-subnet`.
 
