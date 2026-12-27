@@ -1532,8 +1532,8 @@ class TestRunOnce:
             "signature": kwargs["payout_signature"],
         }
         assert verify_score_payout(**receipt)
-        assert not verify_score_payout(**(receipt | {"miner_hotkey": "5Other"}))
-        assert not verify_score_payout(**(receipt | {"n": report.n + 1}))
+        assert not verify_score_payout(**{**receipt, "miner_hotkey": "5Other"})
+        assert not verify_score_payout(**{**receipt, "n": report.n + 1})
 
     async def test_unbindable_payout_receipt_never_costs_the_score(self) -> None:
         """The receipt is optional: a field it cannot bind drops only the

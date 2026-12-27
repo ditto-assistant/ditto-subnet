@@ -631,7 +631,7 @@ def test_release_uses_the_hash_locked_host_semantic_release_cli() -> None:
     project = tomllib.loads(PYPROJECT_PATH.read_text())
 
     assert project["dependency-groups"]["release"] == [
-        "python-semantic-release==10.6.1",
+        "python-semantic-release==10.7.0",
         "GitPython>=3.2.1",
     ]
     assert not any(
