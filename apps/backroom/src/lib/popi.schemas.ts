@@ -110,6 +110,23 @@ const popiImpactThresholdsSchema = z.object({
   min_blind_preference: z.number().gt(0.5).max(1),
 })
 
+const githubUserId = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)
+
+// Merged-contribution policy. Its numbers are pending owner confirmation until
+// owner_confirmed is true, and Platform gives the bucket no share before that.
+const popiContributionPolicySchema = z.object({
+  owner_confirmed: z.boolean(),
+  target_repos: z.array(targetRepo).min(1).max(32),
+  hold_days: z.number().int().min(7).max(90),
+  target_active_credits: z.number().gt(0).max(100000),
+  max_active_credits_per_person: z.number().gt(0).max(100000),
+  preview_share_bps: z.number().int().min(0).max(10000),
+  staff_github_user_ids: z.array(githubUserId).max(200),
+  operators: z
+    .array(z.object({ actor: z.string().min(1).max(320), github_user_id: githubUserId }))
+    .max(50),
+})
+
 export const popiSettingsValuesSchema = z.object({
   mode: popiMode,
   hybrid_popi_share_bps: z.number().int().min(0).max(10000),
@@ -117,6 +134,7 @@ export const popiSettingsValuesSchema = z.object({
   generator_pobi_share_bps: z.number().int().min(0).max(10000),
   security_popi_share_bps: z.number().int().min(0).max(10000),
   gate_slice_share_bps: z.number().int().min(0).max(10000),
+  contribution_popi_share_bps: z.number().int().min(0).max(10000).optional(),
   agent_target_active_credits: z.number().gt(0).max(100000),
   generator_target_active_credits: z.number().gt(0).max(100000),
   security_target_active_credits: z.number().gt(0).max(100000),
@@ -145,6 +163,7 @@ export const popiSettingsValuesSchema = z.object({
   security_target_repos: z.array(targetRepo).min(1).max(32).optional(),
   track_instructions: popiTrackInstructionsMapSchema.optional(),
   impact_thresholds: popiImpactThresholdsSchema.optional(),
+  contribution_policy: popiContributionPolicySchema.optional(),
 })
 
 export const popiSettingsViewSchema = z.object({
@@ -273,6 +292,14 @@ export const listPopiReceiptsInputSchema = z
   })
   .strict()
 
+export const revokePopiReceiptInputSchema = z
+  .object({
+    receiptId: z.string().uuid(),
+    reason: z.string().min(8),
+    confirmation: z.string().min(1).max(128),
+  })
+  .strict()
+
 export const listPopiCapabilitiesInputSchema = z
   .object({
     track: popiTrack.optional(),
@@ -317,10 +344,16 @@ export const setPopiSettingsInputSchema = z
   .object({
     expectedVersion: z.number().int().min(0),
     settings: popiSettingsValuesSchema
-      .omit({ track_instructions: true, impact_thresholds: true, council_loop_enabled: true })
+      .omit({
+        track_instructions: true,
+        impact_thresholds: true,
+        council_loop_enabled: true,
+        contribution_policy: true,
+      })
       .extend({
         council_loop_enabled: z.boolean(),
         impact_thresholds: popiImpactThresholdsSchema.partial().strict(),
+        contribution_policy: popiContributionPolicySchema.partial().strict(),
         track_instructions: z.partialRecord(
           popiTrack,
           popiTrackInstructionPatchSchema,
@@ -329,6 +362,7 @@ export const setPopiSettingsInputSchema = z
       .partial(),
     reason: z.string().min(8),
     confirmation: z.string().min(1).max(128),
+    contributionShareConfirmation: z.string().min(1).max(128).optional(),
   })
   .strict()
 
@@ -343,7 +377,7 @@ export const updatePopiTrackInstructionsInputSchema = z
   })
   .strict()
 
-const councilVoteInputSchema = z
+export const councilVoteInputSchema = z
   .object({
     model_family: z.string().min(1).max(64),
     model_id: z.string().min(1).max(128),

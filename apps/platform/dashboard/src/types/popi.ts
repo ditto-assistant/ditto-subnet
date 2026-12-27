@@ -3,6 +3,7 @@
 
 export type PopiMode = "off" | "shadow" | "hybrid" | "enforce";
 export type PopiTrack = "agent" | "generator" | "mac_runner_security";
+export type PopiReceiptTrack = PopiTrack | "merged_contribution";
 export type PopiDisclosureChannel = "public" | "private_advisory_or_encrypted_submission";
 export type PopiTaperCurve = "power_law" | "exponential";
 export type PopiImpactTier = "T1" | "T2" | "T3";
@@ -171,9 +172,73 @@ export interface PopiImpactSummary {
 
 export type PopiReceiptState = "confirmed" | "merged" | "live";
 
+export interface PopiContributionNote {
+  code: string;
+  message: string;
+}
+
+export interface PopiContributionPreviewEntry {
+  pr_url: string;
+  pr_number: number;
+  github_login: string;
+  task_slug: string;
+  task_title: string;
+  tier: PopiImpactTier;
+  tier_basis: "proposed" | "approved" | "receipt";
+  status: "blocked" | "waiting" | "ready";
+  blockers: PopiContributionNote[];
+  checked_at: string;
+  merged_at: string;
+  hold_ends_at?: string | null;
+  hotkey?: string | null;
+  hotkey_registered?: boolean | null;
+  active_credit: number;
+  counted_credit: number;
+  would_have_received_share: number;
+}
+
+export interface PopiContributionPreview {
+  as_of: string;
+  label: string;
+  notice: string;
+  registration_notice: string;
+  paid_share_bps: number;
+  preview_share_bps: number;
+  policy_owner_confirmed: boolean;
+  agreement_published: boolean;
+  target_repos: string[];
+  hold_days: number;
+  max_active_credits_per_person: number;
+  target_active_credits: number;
+  tier_credits: Record<PopiImpactTier, number>;
+  open_tasks: number;
+  awaiting_tier: number;
+  entries: PopiContributionPreviewEntry[];
+}
+
+export interface PopiContributionTask {
+  task_id: string;
+  repo: string;
+  issue_number: number;
+  issue_url: string;
+  slug: string;
+  title: string;
+  scope: string;
+  acceptance_evidence: string;
+  max_tier: PopiImpactTier;
+  published_at: string;
+}
+
+export interface PopiContributionTaskPage {
+  items: PopiContributionTask[];
+  count: number;
+  limit: number;
+  offset: number;
+}
+
 export interface PopiReceiptRow {
   receipt_id: string;
-  track: PopiTrack;
+  track: PopiReceiptTrack;
   miner_coldkey: string;
   miner_hotkey: string;
   submission_id: string;

@@ -100,12 +100,35 @@ import {
   recordPopiEvaluation,
   recordPopiImpact,
   retryPopiEvaluation,
+  revokePopiReceipt,
   setPopiSettings,
   setSn118InfraCosts,
   updatePopiReceipt,
   updatePopiTrackInstructions,
   upsertPopiCapability,
 } from './popi.service'
+import {
+  checkContribution,
+  closeContributionTask,
+  decideContribution,
+  fetchContributionPreview,
+  listContributions,
+  listContributionTasks,
+  mintContribution,
+  publishContributionTask,
+  registerContribution,
+} from './popi-contributions.service'
+import {
+  checkContributionInputSchema,
+  closeContributionTaskInputSchema,
+  contributionPreviewInputSchema,
+  decideContributionInputSchema,
+  listContributionsInputSchema,
+  listContributionTasksInputSchema,
+  mintContributionInputSchema,
+  publishContributionTaskInputSchema,
+  registerContributionInputSchema,
+} from '../lib/popi-contributions.schemas'
 import {
   fetchMacComputeSettings,
   fetchMacComputeStatus,
@@ -136,6 +159,7 @@ import {
   recordPopiEvaluationInputSchema,
   recordPopiImpactInputSchema,
   retryPopiEvaluationInputSchema,
+  revokePopiReceiptInputSchema,
   setPopiSettingsInputSchema,
   setSn118InfraCostsInputSchema,
   updatePopiReceiptInputSchema,
@@ -1088,6 +1112,16 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   record_popi_impact: 'Add PoPI impact record. Write.',
   mint_popi_receipt: 'Mint PoPI receipt. Write.',
   update_popi_receipt: 'Update PoPI receipt. Write.',
+  revoke_popi_receipt: 'Revoke PoPI receipt. Write.',
+  get_popi_contribution_preview: 'Merged PR preview, not paid.',
+  list_popi_contributions: 'Merged PR contributions.',
+  list_popi_contribution_tasks: 'Contribution tasks.',
+  publish_popi_contribution_task: 'Publish task. Write.',
+  close_popi_contribution_task: 'Close task. Write.',
+  register_popi_contribution: 'Add PR to task. Write.',
+  check_popi_contribution: 'Verify PR on GitHub. Write.',
+  decide_popi_contribution: 'Tier, approve, reject. Write.',
+  mint_popi_contribution: 'Mint PR receipt. Write.',
   get_mac_compute_status: 'Mac Compute Sub-IM mode, Tier 2 nodes, VM slots, shadow weights.',
   get_mac_compute_settings: 'Mac Compute IM v2 settings & audit.',
   list_mac_compute_nodes: 'Attested Mac Compute nodes.',
@@ -4299,7 +4333,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Set PoPI policy settings',
       description:
-        'Mutate SN118 PoPI policy with CAS (expectedVersion from get_popi_status), partial settings patch (mode off|shadow|hybrid|enforce, taper curve/tau/p/half_life, 4-bucket bps summing to 10000, capacity targets, min_burn_bps, Phase-1 cost-cut toggles, council_loop_enabled, agent_stage1_quorum 1..3, security_target_repos, track_instructions, impact_thresholds), reason (>=8 chars), and confirmation "APPLY POPI <MODE>". impact_thresholds (sample size, confidence level, smallest gain, largest drop a neutral result must rule out, blind comparison minimums) count as proposed until owner_confirmed is true; set it only when the subnet owner approved the exact numbers. Any impact_thresholds patch that omits it resets it to false. Requires backroom:write.',
+        'Mutate SN118 PoPI policy with CAS (expectedVersion from get_popi_status), partial settings patch (mode off|shadow|hybrid|enforce, taper curve/tau/p/half_life, bucket bps summing to 10000, capacity targets, min_burn_bps, Phase-1 cost-cut toggles, council_loop_enabled, agent_stage1_quorum 1..3, security_target_repos, track_instructions, impact_thresholds), reason (>=8 chars), and confirmation "APPLY POPI <MODE>". impact_thresholds (sample size, confidence level, smallest gain, largest drop a neutral result must rule out, blind comparison minimums) count as proposed until owner_confirmed is true; set it only when the subnet owner approved the exact numbers. Any impact_thresholds patch that omits it resets it to false. contribution_policy (repositories, hold, per-person cap, preview share, staff and operator GitHub ids) follows the same owner_confirmed rule. contribution_popi_share_bps is the fifth share, 0 by default: raising it PAYS merged contributions, needs owner_confirmed and contributionShareConfirmation "PAY CONTRIBUTION BUCKET <bps>". Requires backroom:write.',
       inputSchema: setPopiSettingsInputSchema,
       annotations: toolAnnotations('write', true),
     },
@@ -4421,6 +4455,126 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     },
     async (input) =>
       result(compacted(await listPopiReceiptAudit(input), { items: { pin: ['id'] } })),
+  )
+
+  registerTool(
+    'revoke_popi_receipt',
+    {
+      title: 'Revoke a PoPI receipt',
+      description:
+        'Revoke one receipt of any track. It stops counting at once and CHANGES PAYOUTS when its bucket has a share. Cannot be undone. The reason is PUBLIC in the receipt log. Requires exact confirmation "REVOKE POPI RECEIPT <receiptId>" and backroom:write.',
+      inputSchema: revokePopiReceiptInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) => write(() => revokePopiReceipt(input, props.session.email)),
+  )
+
+  registerTool(
+    'get_popi_contribution_preview',
+    {
+      title: 'Preview merged-contribution PoPI',
+      description:
+        'What each merged pull request would have received at the pretend preview_share_bps. Preview, not paid: paid_share_bps is the live share and is 0 until the owner funds the bucket. Includes blocked and waiting work with the reason, and whether the paid hotkey is registered on SN118. Leaves out staff and reverted work. Requires backroom:read.',
+      inputSchema: contributionPreviewInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async () => result(await fetchContributionPreview()),
+  )
+
+  registerTool(
+    'list_popi_contributions',
+    {
+      title: 'List merged-contribution pull requests',
+      description:
+        'Registered pull requests, newest first: the task, author, latest check (blockers, flags for a person to look at, GitHub evidence), where the approver rule stands, every decision, and the receipt. receipt_needs_review means a later check found a revert or a staff author; revoke it with revoke_popi_receipt. Requires backroom:read.',
+      inputSchema: listContributionsInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) => result(await listContributions(input)),
+  )
+
+  registerTool(
+    'list_popi_contribution_tasks',
+    {
+      title: 'List contribution tasks',
+      description:
+        'Published contribution tasks, open and closed, with their fixed terms. Requires backroom:read.',
+      inputSchema: listContributionTasksInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) => result(await listContributionTasks(input)),
+  )
+
+  registerTool(
+    'publish_popi_contribution_task',
+    {
+      title: 'Publish a contribution task',
+      description:
+        'Publish a task for an open GitHub issue in an allowlisted repository. PUBLIC, and its terms can never be edited, only closed. Only pull requests opened after this count. maxTier is the highest tier one person can approve. Requires exact confirmation "PUBLISH CONTRIBUTION TASK <slug>" and backroom:write.',
+      inputSchema: publishContributionTaskInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) => write(() => publishContributionTask(input, props.session.email)),
+  )
+
+  registerTool(
+    'close_popi_contribution_task',
+    {
+      title: 'Close a contribution task',
+      description:
+        'Stop a task from accepting later pull requests. Ones opened before the close still count. Cannot be undone. Requires backroom:write.',
+      inputSchema: closeContributionTaskInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) => write(() => closeContributionTask(input, props.session.email)),
+  )
+
+  registerTool(
+    'register_popi_contribution',
+    {
+      title: 'Register a pull request for a task',
+      description:
+        'Name a pull request for a published task. Platform reads its author and dates from GitHub and refuses one opened before the task was published. Pays nothing. Requires backroom:write.',
+      inputSchema: registerContributionInputSchema,
+      annotations: toolAnnotations('write'),
+    },
+    async (input) => write(() => registerContribution(input, props.session.email)),
+  )
+
+  registerTool(
+    'check_popi_contribution',
+    {
+      title: 'Check a contribution on GitHub',
+      description:
+        'Read the merge, author, Ditto review, later history, GitHub link, hotkey owner and contributor agreement again, and append the result. A provider outage records nothing. Run it after the hold ends and before deciding. Requires backroom:write.',
+      inputSchema: checkContributionInputSchema,
+      annotations: toolAnnotations('write'),
+    },
+    async (input) => write(() => checkContribution(input, props.session.email)),
+  )
+
+  registerTool(
+    'decide_popi_contribution',
+    {
+      title: 'Propose, approve or reject a contribution',
+      description:
+        'propose_tier (optionally with councilVotes that resolve to that tier), approve the proposed tier, or reject. checkId must be the latest check. Your login must be tied to a GitHub account in contribution_policy.operators, and you cannot decide on your own or co-written work. One person is enough beside a clean Ditto review of the merged commit; two are needed without it, for any T3, or above the task maximum. A new proposal or a rejection voids earlier approvals. The reason is stored. Requires backroom:write.',
+      inputSchema: decideContributionInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) => write(() => decideContribution(input, props.session.email)),
+  )
+
+  registerTool(
+    'mint_popi_contribution',
+    {
+      title: 'Mint a contribution receipt',
+      description:
+        'Check everything again and mint the approved tier to the hotkey in the author\'s verified GitHub link. Refused until contribution_policy.owner_confirmed is true. PUBLIC. Pays nothing while contribution_popi_share_bps is 0. Requires exact confirmation "MINT CONTRIBUTION RECEIPT <task slug>" and backroom:write.',
+      inputSchema: mintContributionInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) => write(() => mintContribution(input, props.session.email)),
   )
 
   registerTool(

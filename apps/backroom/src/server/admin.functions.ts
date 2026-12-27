@@ -160,6 +160,11 @@ import {
   setSn118InfraCosts as setSn118InfraCostsService,
 } from './popi.service'
 import {
+  fetchContributionPreview,
+  listContributions,
+  listContributionTasks,
+} from './popi-contributions.service'
+import {
   fetchSubmissionFeeBuyback,
   updateSubmissionFeeBuyback as updateSubmissionFeeBuybackService,
 } from './submission-fee-buyback.service'
@@ -949,6 +954,19 @@ export const getPopiEconomics = createServerFn({ method: 'GET' })
     setResponseHeader('Cache-Control', 'no-store')
     setResponseHeader('Vary', 'Cookie, Authorization')
     return fetchPopiEconomics(data)
+  })
+
+export const getPopiContributions = createServerFn({ method: 'GET' })
+  .middleware([authMiddleware])
+  .handler(async () => {
+    setResponseHeader('Cache-Control', 'no-store')
+    setResponseHeader('Vary', 'Cookie, Authorization')
+    const [preview, contributions, tasks] = await Promise.all([
+      fetchContributionPreview(),
+      listContributions({ limit: 200 }),
+      listContributionTasks({ limit: 200 }),
+    ])
+    return { preview, contributions, tasks }
   })
 
 export const getSn118InfraCosts = createServerFn({ method: 'GET' })

@@ -26,6 +26,7 @@ import {
   recordPopiEvaluationInputSchema,
   recordPopiImpactInputSchema,
   retryPopiEvaluationInputSchema,
+  revokePopiReceiptInputSchema,
   setPopiSettingsInputSchema,
   setSn118InfraCostsInputSchema,
   sn118InfraCostScheduleViewSchema,
@@ -101,6 +102,17 @@ export async function listPopiReceipts(rawInput: unknown = {}) {
   if (input.track) params.set('track', input.track)
   if (input.minerColdkey) params.set('miner_coldkey', input.minerColdkey)
   return popiReceiptPageSchema.parse(await platformAdminRequest(`${BASE}/receipts?${params}`))
+}
+
+export async function revokePopiReceipt(rawInput: unknown, actor: string) {
+  const input = revokePopiReceiptInputSchema.parse(rawInput)
+  return popiReceiptRowSchema.parse(
+    await platformAdminRequest(`${BASE}/receipts/${input.receiptId}/revoke`, {
+      method: 'POST',
+      actor,
+      body: { reason: input.reason, actor, confirmation: input.confirmation },
+    }),
+  )
 }
 
 export async function listPopiCapabilities(rawInput: unknown = {}) {
@@ -189,6 +201,16 @@ export async function setPopiSettings(rawInput: unknown, actor: string) {
           },
         }
       : {}),
+    ...(input.settings.contribution_policy
+      ? {
+          contribution_policy: {
+            ...current.settings.contribution_policy,
+            // As above: a changed number needs the owner's approval again.
+            owner_confirmed: false,
+            ...input.settings.contribution_policy,
+          },
+        }
+      : {}),
     ...(mergedTrackInstructions !== undefined
       ? { track_instructions: mergedTrackInstructions }
       : {}),
@@ -202,6 +224,9 @@ export async function setPopiSettings(rawInput: unknown, actor: string) {
       reason: input.reason,
       actor,
       confirmation: input.confirmation,
+      ...(input.contributionShareConfirmation !== undefined
+        ? { contribution_share_confirmation: input.contributionShareConfirmation }
+        : {}),
     },
   })
   return popiSettingsViewSchema.parse(payload)
