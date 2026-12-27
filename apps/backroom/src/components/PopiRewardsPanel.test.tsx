@@ -118,4 +118,21 @@ describe('PopiRewardsPanel', () => {
     finish({ receipt_id: 'rcpt-1' })
     expect(await screen.findByText(/Nothing is ready/)).toBeTruthy()
   })
+
+  it('keeps the refreshed count when the minted item is already gone', async () => {
+    listMock.mockResolvedValue({ ...page, items: [], count: 4 })
+    let finish: (value: { receipt_id: string }) => void = () => undefined
+    mintMock.mockReturnValue(new Promise((resolve) => (finish = resolve)))
+    render(<PopiRewardsPanel initialPage={{ ...page, count: 5 }} readOnly={false} />)
+    fireEvent.change(screen.getByLabelText('Tier'), { target: { value: 'T2' } })
+    fireEvent.change(screen.getByLabelText(/to confirm/), {
+      target: { value: 'MINT POPI RECEIPT feature-one' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Mint receipt' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await screen.findByText(/^4 ready/)).toBeTruthy()
+    finish({ receipt_id: 'rcpt-1' })
+    expect(await screen.findByRole('status')).toBeTruthy()
+    expect(screen.getByText(/^4 ready/)).toBeTruthy()
+  })
 })

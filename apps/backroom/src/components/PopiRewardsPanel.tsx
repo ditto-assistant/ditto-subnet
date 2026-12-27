@@ -39,13 +39,14 @@ export function PopiRewardsPanel({
   }
 
   const minted = (item: PopiReadyToRewardItem, receiptId: string) => {
-    setPage((current) => ({
-      ...current,
-      items: current.items.filter(
+    setPage((current) => {
+      const items = current.items.filter(
         (other) => other.impact.impact_record_id !== item.impact.impact_record_id,
-      ),
-      count: current.count - 1,
-    }))
+      )
+      // A refresh may have dropped it already, with a count that says so.
+      const removed = current.items.length - items.length
+      return { ...current, items, count: current.count - removed }
+    })
     setSuccess(
       `Receipt ${receiptId} minted for ${item.mint_request.feature_slug}. Its payout clock has started.`,
     )
