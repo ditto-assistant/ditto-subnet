@@ -340,6 +340,7 @@ async def adopt_carryover_agent(
     dataset: DatasetPin,
     now: datetime,
     audit_context: dict[str, Any] | None = None,
+    after_activation: bool = False,
 ) -> bool:
     """Adopt one stranded submission into ``rollout``'s benchmark era.
 
@@ -353,8 +354,13 @@ async def adopt_carryover_agent(
     never be able to delay or re-gate one. Returns ``False`` when the agent is
     already adopted, so concurrent convergence passes are idempotent. The caller
     is expected to already hold the rollout row lock.
+
+    ``after_activation`` is for the bench-switch settlement, which runs once the
+    rollout is closed (:mod:`ditto.db.queries.bench_switch`).
     """
-    if rollout.status not in ("collecting", "blocked_ineligible"):
+    if rollout.status not in (
+        ("activated",) if after_activation else ("collecting", "blocked_ineligible")
+    ):
         return False
     existing = await session.get(
         BenchmarkRolloutCarryover, (rollout.rollout_id, candidate.agent_id)

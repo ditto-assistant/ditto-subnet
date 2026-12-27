@@ -44,13 +44,19 @@ export interface ScoringWait {
  * earlier bench version the active one does not admit, so it does not compete
  * there. Derived at read time; it clears when the row is admitted. */
 export interface EraChange {
-  reason: "not_admitted_to_active_bench";
+  reason:
+    | "not_admitted_to_active_bench"
+    | "agent_failure"
+    | "replaced_by_newer_upload"
+    | "carryover_full"
+    | "cannot_run_on_new_bench";
   /** The active bench version the submission does not compete on. */
   bench_version: number;
   /** The earlier version it finalized on; its scores there stay visible.
    * Null for a row that was still waiting for scores. */
   scored_bench_version?: number | null;
-  next_step: "resubmit";
+  /** `wait_for_review`: Ditto reviews it for a free upload credit. */
+  next_step: "resubmit" | "wait_for_review";
 }
 
 export interface ActivityEntry {

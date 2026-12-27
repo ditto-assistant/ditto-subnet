@@ -6005,6 +6005,86 @@ class BenchmarkRolloutCarryover(Base):
     )
 
 
+class BenchSwitchSettlement(Base):
+    """The one pass that settles unfinished uploads after a bench switch.
+
+    Written when a rollout activates, in the same transaction. A rollout without
+    a row (every one activated before this table existed) is never settled.
+    """
+
+    __tablename__ = "bench_switch_settlements"
+
+    rollout_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    claimed_until: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    """Another process is rendering datasets for this settlement until then."""
+    settled_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["rollout_id"],
+            ["benchmark_rollouts.rollout_id"],
+            ondelete="CASCADE",
+            name="bench_switch_settlements_rollout_id_fkey",
+        ),
+    )
+
+
+class BenchSwitchDecision(Base):
+    """What a bench switch did with one upload that was still waiting.
+
+    ``carried``: it moved to the new bench for free. ``closed``: it did not, and
+    ``reason`` is what the miner sees. ``needs_credit``: it had a right to move
+    but could not, so an operator decides about an upload credit.
+    """
+
+    __tablename__ = "bench_switch_decisions"
+
+    rollout_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    agent_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    outcome: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    score_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    """Scores it had on the closed bench. They are kept as they are."""
+    owner_key: Mapped[str] = mapped_column(Text, nullable=False)
+    decided_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["rollout_id"],
+            ["bench_switch_settlements.rollout_id"],
+            ondelete="CASCADE",
+            name="bench_switch_decisions_rollout_id_fkey",
+        ),
+        ForeignKeyConstraint(
+            ["agent_id"],
+            ["agents.agent_id"],
+            ondelete="RESTRICT",
+            name="bench_switch_decisions_agent_id_fkey",
+        ),
+        CheckConstraint(
+            "(outcome = 'carried' AND reason = 'no_fair_try') OR "
+            "(outcome = 'closed' AND reason IN "
+            "('agent_failure', 'replaced_by_newer_upload')) OR "
+            "(outcome = 'needs_credit' AND reason IN "
+            "('carryover_full', 'cannot_run_on_new_bench'))",
+            name="bench_switch_decisions_outcome_check",
+        ),
+        CheckConstraint(
+            "score_count >= 0", name="bench_switch_decisions_score_count_check"
+        ),
+        Index("bench_switch_decisions_agent_id_idx", "agent_id"),
+    )
+
+
 class BenchmarkRolloutAudit(Base):
     """Append-only operator/public-safe history for benchmark transitions."""
 

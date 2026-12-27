@@ -724,6 +724,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/benchmark-rollout/switch-carryover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Bench Switch Carryover
+         * @description Which waiting uploads a bench switch carries, closes or owes a credit.
+         *
+         *     Defaults to the open switch, else the newest activated one. Read-only.
+         *     Registered before ``/{desired_version}`` so the literal path wins.
+         */
+        get: operations["get_bench_switch_carryover_api_v1_admin_benchmark_rollout_switch_carryover_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/benchmark-rollout/{desired_version}": {
         parameters: {
             query?: never;
@@ -23321,6 +23344,66 @@ export interface components {
              * @description Whether the benchmark model's locked reasoning mode is enabled.
              */
             thinking: boolean;
+        };
+        /**
+         * BenchSwitchResponse
+         * @description What a bench switch did, or would do now, with waiting uploads.
+         */
+        BenchSwitchResponse: {
+            /** Activated At */
+            activated_at: string | null;
+            /** Carryover Limit */
+            carryover_limit: number;
+            /** Counts */
+            counts: {
+                [key: string]: number;
+            };
+            /** Desired Version */
+            desired_version: number;
+            /** From Version */
+            from_version: number;
+            /** Settled At */
+            settled_at: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "preview" | "pending" | "settled" | "not_tracked";
+            /** Uploads */
+            uploads: components["schemas"]["BenchSwitchUploadRow"][];
+        };
+        /**
+         * BenchSwitchUploadRow
+         * @description One upload that was still waiting for scores at a bench switch.
+         */
+        BenchSwitchUploadRow: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Agent Name */
+            agent_name: string;
+            /** Credit Granted */
+            credit_granted: boolean;
+            /** Fee Paid Rao */
+            fee_paid_rao: number | null;
+            /** Miner Coldkey */
+            miner_coldkey: string | null;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "carried" | "closed" | "needs_credit";
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "no_fair_try" | "agent_failure" | "replaced_by_newer_upload" | "carryover_full" | "cannot_run_on_new_bench";
+            /** Score Count */
+            score_count: number;
         };
         /** BenchmarkCanaryCancel */
         BenchmarkCanaryCancel: {
@@ -48933,16 +49016,16 @@ export interface components {
             bench_version: number;
             /**
              * Next Step
-             * @description 'resubmit': upload a new version to compete on the active bench version.
-             * @constant
+             * @description 'resubmit': upload a new version to compete on the active bench version. 'wait_for_review': Ditto reviews this submission for a free upload credit, so do not pay again yet.
+             * @enum {string}
              */
-            next_step: "resubmit";
+            next_step: "resubmit" | "wait_for_review";
             /**
              * Reason
-             * @description 'not_admitted_to_active_bench': the submission belongs to an earlier bench version, and nothing admits it to the active one (not the rollout cohort, a previous-generation carryover, an operator admission or an audited contract refresh). Validators score only the active version, so it is not scored or ranked there. This is not a rejection.
-             * @constant
+             * @description 'not_admitted_to_active_bench': the submission belongs to an earlier bench version, and nothing admits it to the active one (not the rollout cohort, a previous-generation carryover, an operator admission or an audited contract refresh). Validators score only the active version, so it is not scored or ranked there. This is not a rejection. The other reasons say more about a submission that was still waiting for scores at the bench switch. 'agent_failure': its own run failed on the earlier bench. 'replaced_by_newer_upload': its owner sent a newer submission. 'carryover_full': it had a right to a free move, but the free places were used. 'cannot_run_on_new_bench': it had a right to a free move, but its image or dataset record does not fit the active bench.
+             * @enum {string}
              */
-            reason: "not_admitted_to_active_bench";
+            reason: "not_admitted_to_active_bench" | "agent_failure" | "replaced_by_newer_upload" | "carryover_full" | "cannot_run_on_new_bench";
             /**
              * Scored Bench Version
              * @description The earlier bench version this submission finalized on, when it was scored there. Its scores and history on that version stay visible. Null for a submission that was still waiting for scores when the era changed.
@@ -65316,6 +65399,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StrandedAdmissionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_bench_switch_carryover_api_v1_admin_benchmark_rollout_switch_carryover_get: {
+        parameters: {
+            query?: {
+                desired_version?: number | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BenchSwitchResponse"];
                 };
             };
             /** @description Validation Error */

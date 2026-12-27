@@ -185,6 +185,7 @@ from ditto.api_models.continual_retest_settings import (
 from ditto.api_models.continual_retest_settings import (
     PROVISIONAL_INCUMBENT_PROTOCOL as _PROVISIONAL_INCUMBENT_PROTOCOL,
 )
+from ditto.api_models.era_change import EraChangeReason
 from ditto.api_models.model_use import ModelUseVerdict
 from ditto.api_models.public import (
     BenchServiceability,
@@ -401,6 +402,7 @@ from ditto.db.queries.ath_review_queue_slo import (
     load_ath_review_queue_slo_snapshot,
 )
 from ditto.db.queries.audit import GENESIS_HASH, list_audit_entries
+from ditto.db.queries.bench_switch import switch_closure_reasons
 from ditto.db.queries.benchmark_admission import (
     admission_rollout_for_active_version,
     agent_is_admitted,
@@ -7501,6 +7503,7 @@ def _public_activity_response(
     scoring_waits: dict[UUID, PublicScoringWait] | None = None,
     queue_withdrawn_agent_ids: set[UUID] | None = None,
     admission_rollout: BenchmarkRollout | None = None,
+    era_switch_reasons: dict[UUID, EraChangeReason] | None = None,
 ) -> PublicActivityResponse:
     """Project activity from the same validated work set used by fleet health.
 
@@ -7510,8 +7513,10 @@ def _public_activity_response(
     it marks ``not_queued`` rows only. ``admission_rollout`` is the rollout
     that bounds the active era (the one the status projection already read);
     with ``active_bench_version`` it names each ``era_changed`` row's reason
-    without another query.
+    without another query. ``era_switch_reasons`` is what the bench switch
+    recorded for those rows.
     """
+    switch_reasons = era_switch_reasons or {}
     waits = scoring_waits or {}
     withdrawn = queue_withdrawn_agent_ids or set()
     claims = handle_claims or {}
@@ -7785,6 +7790,7 @@ def _public_activity_response(
                         # only through the previous-era scored predicate.
                         previous_era_scored=row.agent.status
                         in (AgentStatus.SCORED, AgentStatus.LIVE),
+                        switch_reason=switch_reasons.get(row.agent.agent_id),
                     )
                     if row_status == "era_changed" and active_bench_version is not None
                     else None
@@ -8450,6 +8456,15 @@ async def activity(
             bench_version=active_version,
         ),
         admission_rollout=activity_page.admission_rollout,
+        era_switch_reasons=await switch_closure_reasons(
+            session,
+            agent_ids=[
+                agent_id
+                for agent_id, row_status in statuses.items()
+                if row_status == "era_changed"
+            ],
+            bench_version=active_version,
+        ),
         duplicate_metadata=await _duplicate_submission_metadata(session, rows),
         ath_reviews=ath_reviews,
         ath_review_composite=ath_composite,
@@ -9248,6 +9263,11 @@ async def agent_summary(
                 bench_version=active_version,
                 rollout=summary_rollout,
                 previous_era_scored=summary_previous_era_scored,
+                switch_reason=(
+                    await switch_closure_reasons(
+                        session, agent_ids=[agent_id], bench_version=active_version
+                    )
+                ).get(agent_id),
             )
             if status == "era_changed"
             else None
@@ -9883,6 +9903,11 @@ async def agent_pipeline(
                 bench_version=canonical_version,
                 rollout=pipeline_rollout,
                 previous_era_scored=pipeline_previous_era_scored,
+                switch_reason=(
+                    await switch_closure_reasons(
+                        session, agent_ids=[agent_id], bench_version=canonical_version
+                    )
+                ).get(agent_id),
             )
             if pipeline_status == "era_changed"
             else None

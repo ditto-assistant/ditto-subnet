@@ -39,6 +39,11 @@ describe('era change on operator rows', () => {
     expect(parsed.era_change?.scored_bench_version).toBe(17)
   })
 
+  it('keeps what a bench switch recorded', () => {
+    const full = { ...change, reason: 'carryover_full', next_step: 'wait_for_review' }
+    expect(eraChangeSchema.parse(full)).toEqual(full)
+  })
+
   it('rejects a reason or next step Platform does not publish', () => {
     expect(eraChangeSchema.safeParse({ ...change, next_step: 'free_resubmit' }).success).toBe(
       false,

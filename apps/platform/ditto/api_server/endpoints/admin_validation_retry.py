@@ -115,6 +115,7 @@ from ditto.db.queries.audit import (
     append_audit_entry,
     get_latest_score_retest_event,
 )
+from ditto.db.queries.bench_switch import switch_closure_reasons
 from ditto.db.queries.benchmark_admission import (
     admission_rollout_for_active_version,
     admitted_agent_ids,
@@ -706,6 +707,9 @@ async def list_validation_retries(
     withdrawn_from_active = await removed_agent_ids(
         session, agent_ids=refused_ids, bench_version=active_version
     )
+    switch_reasons = await switch_closure_reasons(
+        session, agent_ids=refused_ids, bench_version=active_version
+    )
 
     submissions: list[AdminStuckSubmission] = []
     counts: dict[RetryState, int] = {}
@@ -751,6 +755,7 @@ async def list_validation_retries(
                 bench_version=active_version,
                 rollout=exclusion_rollout,
                 previous_era_scored=False,
+                switch_reason=switch_reasons.get(agent_id),
             )
             if refused_by_era
             else None

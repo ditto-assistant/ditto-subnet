@@ -658,6 +658,13 @@ async def refresh_rolling_qualification(
     carryover_pending: list[PendingCarryover] = []
     async with session.begin():
         rollout = await open_rollout(session)
+    if rollout is None:
+        from ditto.api_server.bench_switch import settle_bench_switch
+
+        await settle_bench_switch(session, generator=generator, now=now)
+        return 0
+    async with session.begin():
+        rollout = await open_rollout(session)
         if rollout is None:
             return 0
         cohort = await _rollout_rescore_cohort(session, rollout=rollout)

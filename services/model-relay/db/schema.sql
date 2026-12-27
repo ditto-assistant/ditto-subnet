@@ -1876,6 +1876,35 @@ CREATE TABLE public.banned_hotkeys (
 
 
 --
+-- Name: bench_switch_decisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bench_switch_decisions (
+    rollout_id uuid NOT NULL,
+    agent_id uuid NOT NULL,
+    outcome text NOT NULL,
+    reason text NOT NULL,
+    score_count integer NOT NULL,
+    owner_key text NOT NULL,
+    decided_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_bench_switch_decisions_bench_switch_decisions_outcome_check CHECK ((((outcome = 'carried'::text) AND (reason = 'no_fair_try'::text)) OR ((outcome = 'closed'::text) AND (reason = ANY (ARRAY['agent_failure'::text, 'replaced_by_newer_upload'::text]))) OR ((outcome = 'needs_credit'::text) AND (reason = ANY (ARRAY['carryover_full'::text, 'cannot_run_on_new_bench'::text]))))),
+    CONSTRAINT ck_bench_switch_decisions_bench_switch_decisions_score__9a78 CHECK ((score_count >= 0))
+);
+
+
+--
+-- Name: bench_switch_settlements; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bench_switch_settlements (
+    rollout_id uuid NOT NULL,
+    created_at timestamp with time zone NOT NULL,
+    claimed_until timestamp with time zone,
+    settled_at timestamp with time zone
+);
+
+
+--
 -- Name: benchmark_canaries; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -11351,6 +11380,22 @@ ALTER TABLE ONLY public.banned_hotkeys
 
 
 --
+-- Name: bench_switch_decisions bench_switch_decisions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bench_switch_decisions
+    ADD CONSTRAINT bench_switch_decisions_pkey PRIMARY KEY (rollout_id, agent_id);
+
+
+--
+-- Name: bench_switch_settlements bench_switch_settlements_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bench_switch_settlements
+    ADD CONSTRAINT bench_switch_settlements_pkey PRIMARY KEY (rollout_id);
+
+
+--
 -- Name: benchmark_canaries benchmark_canaries_lease_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -15739,6 +15784,13 @@ CREATE INDEX ath_reviews_status_opened_idx ON public.ath_reviews USING btree (st
 
 
 --
+-- Name: bench_switch_decisions_agent_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX bench_switch_decisions_agent_id_idx ON public.bench_switch_decisions USING btree (agent_id);
+
+
+--
 -- Name: benchmark_rollout_audit_history_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -19086,6 +19138,30 @@ ALTER TABLE ONLY public.ath_reviews
 
 ALTER TABLE ONLY public.ath_reviews
     ADD CONSTRAINT ath_reviews_original_duplicate_of_fkey FOREIGN KEY (original_duplicate_of) REFERENCES public.agents(agent_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: bench_switch_decisions bench_switch_decisions_agent_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bench_switch_decisions
+    ADD CONSTRAINT bench_switch_decisions_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES public.agents(agent_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: bench_switch_decisions bench_switch_decisions_rollout_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bench_switch_decisions
+    ADD CONSTRAINT bench_switch_decisions_rollout_id_fkey FOREIGN KEY (rollout_id) REFERENCES public.bench_switch_settlements(rollout_id) ON DELETE CASCADE;
+
+
+--
+-- Name: bench_switch_settlements bench_switch_settlements_rollout_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bench_switch_settlements
+    ADD CONSTRAINT bench_switch_settlements_rollout_id_fkey FOREIGN KEY (rollout_id) REFERENCES public.benchmark_rollouts(rollout_id) ON DELETE CASCADE;
 
 
 --

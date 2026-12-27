@@ -1479,7 +1479,30 @@ keeps one row per owner. The payload also names the admission rollout and
 whether `prev_gen_carryover` is enabled. The tool changes nothing and needs
 `backroom:read`.
 
-Miners see every listed row as public status `era_changed` with
+### Waiting uploads at a bench switch (`get_bench_switch_carryover`)
+
+When a rollout activates, Platform settles every upload that was still waiting
+for scores on the closed bench. It does this once, after the last lease on that
+bench is done, and without an operator action or a setting:
+
+- `carried`: the upload never got a fair try, so it moves to the new bench for
+  free and gets a new quorum of three runs. At most 25 per switch, the most
+  scores first, then the oldest. Fees and existing scores do not change.
+- `closed`: its own run failed (`agent_failure`), or its owner sent a newer
+  upload (`replaced_by_newer_upload`).
+- `needs_credit`: it had a right to move, but all places were used
+  (`carryover_full`) or it cannot run on the new bench
+  (`cannot_run_on_new_bench`). Decide about each one with `get_upload_credits`
+  and `grant_upload_credit`.
+
+A failure closes an upload only when its named cause is the agent's own. Relay
+and provider failures, timeouts and failures without a cause do not. The miner
+sees the reason in `era_change.reason`; a `needs_credit` row has
+`next_step: "wait_for_review"` until the credit is granted. Before activation
+the tool returns a `preview`. Switches that activated before this feature are
+`not_tracked` and never settled.
+
+Miners see every row from `list_stranded_previous_era_submissions` as `era_changed` with
 `era_change.next_step: "resubmit"` and `scored_bench_version` naming the
 previous era, whose scores stay visible (SN-485). The same status covers
 earlier-era work still waiting for scores that the active bench never

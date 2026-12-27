@@ -75,7 +75,11 @@ Add `--json` for the raw snapshot to script against.
     `resubmit`: upload a new version to compete on the active bench. A
     previous-era score stays visible (`era_change.scored_bench_version`
     names that version). This is not a rejection, and it clears by itself if
-    an operator or a rollout admits the agent.
+    an operator or a rollout admits the agent. `era_change.reason` can say
+    more: `agent_failure` and `replaced_by_newer_upload` closed at the bench
+    switch, and `carryover_full` or `cannot_run_on_new_bench` have
+    `next_step: wait_for_review`. Ditto then reviews the agent for a free
+    upload credit, so do not pay again yet.
   - `not_queued` with `queue_withdrawn: true`: an operator withdrew it from
     the active queue.
   - `retired`: an operator closed out an earlier-generation submission.

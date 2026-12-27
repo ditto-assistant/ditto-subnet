@@ -152,6 +152,9 @@ export interface EraChangeFields {
  * blocking reason, so operator and miner see one label. */
 export function eraChangedLabel(entry?: EraChangeFields | null): string {
   const bench = entry?.era_change?.bench_version;
+  if (entry?.era_change?.next_step === "wait_for_review") {
+    return "Era changed · under review for a free upload";
+  }
   return bench != null ? "Era changed · resubmit for v" + bench : "Era changed · resubmit";
 }
 
@@ -185,6 +188,30 @@ export function eraChangedDetail(entry?: EraChangeFields | null): string {
       : "This submission was still waiting for validator scores when the subnet moved to " +
         active +
         ", and it is not admitted to it, so no validator will score it. The submission and its record stay on file.";
+  if (change?.next_step === "wait_for_review") {
+    return (
+      what +
+      (change.reason === "carryover_full"
+        ? " It could have moved for free, but all free places at this switch were used."
+        : " It could have moved for free, but its image does not run on " + active + ".") +
+      " Ditto reviews it for a free upload credit. Do not pay again before that review."
+    );
+  }
+  if (change?.reason === "agent_failure") {
+    return (
+      what +
+      " It did not move for free because its own run failed on the earlier benchmark. Fix the" +
+      " failure, then resubmit to compete on " +
+      active +
+      "."
+    );
+  }
+  if (change?.reason === "replaced_by_newer_upload") {
+    return (
+      what +
+      " It did not move for free because its owner sent a newer submission, which takes its place."
+    );
+  }
   return (
     what +
     " This is not a rejection. Resubmit to compete on " +

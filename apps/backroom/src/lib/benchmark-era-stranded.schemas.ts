@@ -169,3 +169,37 @@ export const admitStrandedSubmissionInputSchema = z
   })
 
 export type StrandedAdmissions = z.infer<typeof strandedAdmissionsSchema>
+
+export const benchSwitchCarryoverInputSchema = z.object({
+  desiredVersion: z.number().int().positive().optional(),
+})
+
+// Uploads that were still waiting for scores at a bench switch.
+export const benchSwitchCarryoverSchema = z.object({
+  state: z.enum(['preview', 'pending', 'settled', 'not_tracked']),
+  from_version: z.number().int(),
+  desired_version: z.number().int(),
+  activated_at: timestamp().nullable(),
+  settled_at: timestamp().nullable(),
+  carryover_limit: z.number().int(),
+  counts: z.record(z.string(), z.number().int()),
+  uploads: z.array(
+    z.object({
+      agent_id: z.string().uuid(),
+      agent_name: z.string(),
+      miner_hotkey: z.string(),
+      miner_coldkey: z.string().nullable(),
+      fee_paid_rao: z.number().int().nullable(),
+      score_count: z.number().int(),
+      outcome: z.enum(['carried', 'closed', 'needs_credit']),
+      reason: z.enum([
+        'no_fair_try',
+        'agent_failure',
+        'replaced_by_newer_upload',
+        'carryover_full',
+        'cannot_run_on_new_bench',
+      ]),
+      credit_granted: z.boolean(),
+    } satisfies PlatformResponseShape<Schemas['BenchSwitchUploadRow']>),
+  ),
+} satisfies PlatformResponseShape<Schemas['BenchSwitchResponse']>)
