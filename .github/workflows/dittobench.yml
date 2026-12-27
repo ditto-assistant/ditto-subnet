@@ -11,6 +11,7 @@ on:
       - docker-compose.yml
       - Dockerfile.sandbox-docker
       - scripts/sandbox-docker-entrypoint.sh
+      - scripts/sandbox-dockerd-wrapper.sh
       - scripts/test-validator-embedding-gateway.sh
       - .github/workflows/dittobench.yml
 

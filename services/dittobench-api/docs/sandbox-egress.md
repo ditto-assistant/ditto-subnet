@@ -29,7 +29,7 @@ two destinations, both owned by the validator stack:
    ticket-scoped `c-<id>.host.docker.internal` capability alias;
 2. **the hardcoded `https://openrouter.ai` shim** — resolved inside the sandbox
    to the same host gateway and NAT-redirected into the same source-bound
-   broker session (`scripts/sandbox-docker-entrypoint.sh`), so a kit that still
+   broker session (`scripts/sandbox-dockerd-wrapper.sh`), so a kit that still
    dials the provider by name lands on the relay, not on the internet.
 
 Everything else — cloud metadata, loopback services on the DinD host
@@ -44,7 +44,7 @@ information out either.
 |---|---|---|
 | Container run args: egress-restricted `--network`, `--cap-drop ALL`, loopback-only publish, exactly two `--add-host` names, `HTTPS_PROXY`/`HTTP_PROXY` forced with a closed `NO_PROXY` | `internal/sandbox/sandbox.go` `runArgsForNetwork` | `TestRunArgs_EgressProofRelayAndBrokerOnly`, `TestRunArgs_BrokerCapabilityHostUsesGatewayAndBypassesProxy`, `TestRunArgs_OpenRouterShimUsesHostGatewayAndPublicCABundle` (`internal/sandbox/sandbox_run_test.go`) |
 | The switch: no `DITTOBENCH_SANDBOX_EGRESS_NETWORK` means the default full-egress bridge | same | `TestRunArgs_NoEgressNetworkIsTheUnrestrictedFallback` |
-| Host firewall (managed compose stack): `DITTO-SANDBOX-EGRESS` on `DOCKER-USER` and `INPUT` for `ditto-sandbox0` and every per-run `dtj+` bridge; only the broker port and the shim port are accepted, everything else `REJECT`s | `scripts/sandbox-docker-entrypoint.sh` `ensure_sandbox_network` | `ditto/tests/test_validator_compose.py`, `ditto/tests/test_compose_stack.py` (stack shape); the entrypoint is idempotent and self-healing on every daemon start |
+| Host firewall (managed compose stack): `DITTO-SANDBOX-EGRESS` on `DOCKER-USER` and `INPUT` for `ditto-sandbox0` and every per-run `dtj+` bridge; only the broker port and the shim port are accepted, everything else `REJECT`s | `scripts/sandbox-dockerd-wrapper.sh` `install_firewall`, installed before `dockerd` listens | `ditto/tests/test_validator_compose.py`, `ditto/tests/test_compose_stack.py` (stack shape); `scripts/test-sandbox-firewall.sh` (manual, real nested daemon on nft and legacy). The healthcheck compares the live rules with the installed policy, and the daemon stops if the policy cannot be installed or its worker exits |
 | Host firewall (bare-metal Ansible role): `DITTO-SANDBOX` chain drops every forward from the sandbox subnet except to the allowlisting proxy; `DITTO-SANDBOX-INPUT` admits only the broker (and optionally embeddings) | `infra/ansible/roles/dittobench/templates/ditto-sandbox-firewall.sh.j2` | operator converge; see *Operator verification* |
 | Allowlisting CONNECT proxy: hostname allowlist at CONNECT time, non-CONNECT refused, IP literals / metadata / lookalike domains refused, **empty allowlist denies everything** | `cmd/egress-proxy/main.go` | `TestHostAllowed`, `TestEmptyAllowlistDeniesAll`, `TestServeHTTP_MetadataLoopbackAndLookalikesDenied`, `TestServeHTTP_EmptyAllowlistDeniesTheRelayUpstreamToo`, `TestTunnel_EndToEnd` |
 | Relay model lock: from bench v7 the served model is the grant's locked model whatever the request names; below v7 only the fixed `DITTO_INFERENCE_ALLOWED_MODELS` set (1–4 entries) is accepted | `services/model-relay/internal/inference/chat.go` `lockedGrantModel` | `TestLockedGrantModelIgnoresTheRequestedModelFromV7`, `TestLegacyGrantModelMustBeOnTheFixedAllowlist` (`model_lock_egress_test.go`) |
