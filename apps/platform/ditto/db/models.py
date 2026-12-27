@@ -19029,6 +19029,7 @@ class PopiReceiptAudit(Base):
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     operator: Mapped[str] = mapped_column(Text, nullable=False)
     operator_role: Mapped[str] = mapped_column(Text, nullable=False)
+    operator_proof: Mapped[str | None] = mapped_column(Text, nullable=True)
     backfilled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
@@ -19045,6 +19046,10 @@ class PopiReceiptAudit(Base):
             "jsonb_typeof(changes) = 'array'", name="popi_receipt_audit_changes_check"
         ),
         CheckConstraint("length(reason) >= 8", name="popi_receipt_audit_reason_check"),
+        CheckConstraint(
+            "operator_proof IN ('verified', 'missing', 'invalid', 'unavailable')",
+            name="popi_receipt_audit_operator_proof_check",
+        ),
         Index("popi_receipt_audit_receipt_idx", "receipt_id", "id"),
     )
 

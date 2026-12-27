@@ -35,12 +35,31 @@ import {
   upsertPopiCapabilityInputSchema,
   type MergeProof,
 } from '../lib/popi.schemas'
-import { platformAdminRequest } from './ditto.server'
+import { operatorProofConfigured, platformAdminRequest } from './ditto.server'
 
 const BASE = '/api/v1/admin/popi'
 
-export async function fetchPopiStatus() {
-  return popiStatusResponseSchema.parse(await platformAdminRequest(`${BASE}/status`))
+/**
+ * Every PoPI write goes through here, whether it came from an MCP tool or a page,
+ * so Platform can record the signed-in operator instead of a name in the body.
+ */
+function write(method: 'POST' | 'PUT', path: string, actor: string, body: object) {
+  return platformAdminRequest(`${BASE}${path}`, {
+    method,
+    actor,
+    operatorProof: operatorProofConfigured(),
+    body: { ...body, actor },
+  })
+}
+
+/** Signed like a write, so `operator_proof` shows whether writes would be verified. */
+export async function fetchPopiStatus(actor: string) {
+  return popiStatusResponseSchema.parse(
+    await platformAdminRequest(`${BASE}/status`, {
+      actor,
+      operatorProof: operatorProofConfigured(),
+    }),
+  )
 }
 
 export async function fetchPopiEconomics(rawInput: unknown = {}) {
@@ -62,17 +81,12 @@ export async function fetchSn118InfraCosts() {
 
 export async function setSn118InfraCosts(rawInput: unknown, actor: string) {
   const input = setSn118InfraCostsInputSchema.parse(rawInput)
-  const payload = await platformAdminRequest(`${BASE}/infra-costs`, {
-    method: 'PUT',
-    actor,
-    body: {
-      expected_revision: input.expectedRevision,
-      items: input.items,
-      configured: input.configured,
-      reason: input.reason,
-      actor,
-      confirmation: input.confirmation,
-    },
+  const payload = await write('PUT', '/infra-costs', actor, {
+    expected_revision: input.expectedRevision,
+    items: input.items,
+    configured: input.configured,
+    reason: input.reason,
+    confirmation: input.confirmation,
   })
   return sn118InfraCostScheduleViewSchema.parse(payload)
 }
@@ -108,10 +122,9 @@ export async function listPopiReceipts(rawInput: unknown = {}) {
 export async function revokePopiReceipt(rawInput: unknown, actor: string) {
   const input = revokePopiReceiptInputSchema.parse(rawInput)
   return popiReceiptRowSchema.parse(
-    await platformAdminRequest(`${BASE}/receipts/${input.receiptId}/revoke`, {
-      method: 'POST',
-      actor,
-      body: { reason: input.reason, actor, confirmation: input.confirmation },
+    await write('POST', `/receipts/${input.receiptId}/revoke`, actor, {
+      reason: input.reason,
+      confirmation: input.confirmation,
     }),
   )
 }
@@ -146,28 +159,16 @@ export async function listPopiEvaluations(rawInput: unknown = {}) {
 
 export async function retryPopiEvaluation(rawInput: unknown, actor: string) {
   const input = retryPopiEvaluationInputSchema.parse(rawInput)
-  const payload = await platformAdminRequest(
-    `${BASE}/evaluations/${encodeURIComponent(input.evaluationId)}/retry`,
-    {
-      method: 'POST',
-      actor,
-      body: {
-        reason: input.reason,
-        actor,
-        confirmation: input.confirmation,
-      },
-    },
-  )
+  const payload = await write('POST', `/evaluations/${input.evaluationId}/retry`, actor, {
+    reason: input.reason,
+    confirmation: input.confirmation,
+  })
   return popiEvaluationRowSchema.parse(payload)
 }
 
 export async function upsertPopiCapability(rawInput: unknown, actor: string) {
   const input = upsertPopiCapabilityInputSchema.parse(rawInput)
-  const payload = await platformAdminRequest(`${BASE}/capabilities`, {
-    method: 'POST',
-    actor,
-    body: { ...input, actor },
-  })
+  const payload = await write('POST', '/capabilities', actor, input)
   return popiCapabilityRowSchema.parse(payload)
 }
 
@@ -216,19 +217,14 @@ export async function setPopiSettings(rawInput: unknown, actor: string) {
       ? { track_instructions: mergedTrackInstructions }
       : {}),
   }
-  const payload = await platformAdminRequest(`${BASE}/settings`, {
-    method: 'PUT',
-    actor,
-    body: {
-      expected_version: input.expectedVersion,
-      settings: nextSettings,
-      reason: input.reason,
-      actor,
-      confirmation: input.confirmation,
-      ...(input.contributionShareConfirmation !== undefined
-        ? { contribution_share_confirmation: input.contributionShareConfirmation }
-        : {}),
-    },
+  const payload = await write('PUT', '/settings', actor, {
+    expected_version: input.expectedVersion,
+    settings: nextSettings,
+    reason: input.reason,
+    confirmation: input.confirmation,
+    ...(input.contributionShareConfirmation !== undefined
+      ? { contribution_share_confirmation: input.contributionShareConfirmation }
+      : {}),
   })
   return popiSettingsViewSchema.parse(payload)
 }
@@ -252,27 +248,18 @@ export async function updatePopiTrackInstructions(rawInput: unknown, actor: stri
       [input.track]: nextTrackInstruction,
     },
   }
-  const payload = await platformAdminRequest(`${BASE}/settings`, {
-    method: 'PUT',
-    actor,
-    body: {
-      expected_version: input.expectedVersion,
-      settings: nextSettings,
-      reason: input.reason,
-      actor,
-      confirmation: input.confirmation,
-    },
+  const payload = await write('PUT', '/settings', actor, {
+    expected_version: input.expectedVersion,
+    settings: nextSettings,
+    reason: input.reason,
+    confirmation: input.confirmation,
   })
   return popiSettingsViewSchema.parse(payload)
 }
 
 export async function recordPopiEvaluation(rawInput: unknown, actor: string) {
   const input = recordPopiEvaluationInputSchema.parse(rawInput)
-  const payload = await platformAdminRequest(`${BASE}/evaluations`, {
-    method: 'POST',
-    actor,
-    body: { ...input, actor },
-  })
+  const payload = await write('POST', '/evaluations', actor, input)
   return popiEvaluationRowSchema.parse(payload)
 }
 
@@ -290,11 +277,7 @@ export async function listPopiImpact(rawInput: unknown = {}) {
 
 export async function recordPopiImpact(rawInput: unknown, actor: string) {
   const input = recordPopiImpactInputSchema.parse(rawInput)
-  const payload = await platformAdminRequest(`${BASE}/impact`, {
-    method: 'POST',
-    actor,
-    body: { ...input, actor },
-  })
+  const payload = await write('POST', '/impact', actor, input)
   return popiImpactRowSchema.parse(payload)
 }
 
@@ -306,14 +289,11 @@ export async function updatePopiReceipt(rawInput: unknown, actor: string) {
     merge === undefined
       ? {}
       : { private_merge_attestation_sha: merge && (await mergeProofDigest(merge)) }
-  const payload = await platformAdminRequest(
-    `${BASE}/receipts/${encodeURIComponent(receiptId)}/update`,
-    {
-      method: 'POST',
-      actor,
-      body: { ...fields, ...proof, expected_version: expectedVersion, actor },
-    },
-  )
+  const payload = await write('POST', `/receipts/${receiptId}/update`, actor, {
+    ...fields,
+    ...proof,
+    expected_version: expectedVersion,
+  })
   return popiReceiptRowSchema.parse(payload)
 }
 
@@ -352,14 +332,9 @@ export async function mergeProofDigest({ repo, commit }: MergeProof) {
 
 export async function mintPopiReceipt(rawInput: unknown, actor: string) {
   const { merge, ...input } = mintPopiReceiptInputSchema.parse(rawInput)
-  const payload = await platformAdminRequest(`${BASE}/receipts`, {
-    method: 'POST',
-    actor,
-    body: {
-      ...input,
-      ...(merge ? { private_merge_attestation_sha: await mergeProofDigest(merge) } : {}),
-      actor,
-    },
+  const payload = await write('POST', '/receipts', actor, {
+    ...input,
+    ...(merge ? { private_merge_attestation_sha: await mergeProofDigest(merge) } : {}),
   })
   return popiReceiptRowSchema.parse(payload)
 }
