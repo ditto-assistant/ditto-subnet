@@ -392,7 +392,7 @@ def test_protocol_v9_requires_stack_health_and_v8_rejects_it() -> None:
         raise AssertionError("v9 without stack health must not sign")
     except ValueError as e:
         assert "stack health" in str(e)
-    downgraded = request | {"protocol_version": 8}
+    downgraded = {**request, "protocol_version": 8}
     try:
         heartbeat_signing_message(
             **downgraded,
@@ -428,7 +428,7 @@ def test_protocol_v10_heartbeat_binds_all_slot_capacity() -> None:
 
     try:
         heartbeat_signing_message(
-            **(request | {"protocol_version": 9}),
+            **{**request, "protocol_version": 9},
             capabilities=capabilities,
             stack=stack,
             stack_health=stack_health,
@@ -505,12 +505,12 @@ def test_protocol_v22_requires_progress_and_v21_rejects_the_extension() -> None:
     }
 
     with pytest.raises(ValueError, match="v22 requires confirmation progress"):
-        heartbeat_signing_message(**(shared | {"protocol_version": 22}))
+        heartbeat_signing_message(**{**shared, "protocol_version": 22})
     with pytest.raises(ValueError, match="requires heartbeat protocol v22"):
         heartbeat_signing_message(
-            **(shared | {"protocol_version": 21}), confirmation_progress=[]
+            **{**shared, "protocol_version": 21}, confirmation_progress=[]
         )
-    assert heartbeat_signing_message(**(shared | {"protocol_version": 21})).startswith(
+    assert heartbeat_signing_message(**{**shared, "protocol_version": 21}).startswith(
         b"ditto-validator-heartbeat:v11:"
     )
 
@@ -528,10 +528,10 @@ def test_protocol_v23_requires_updater_and_v22_rejects_the_extension() -> None:
     }
 
     with pytest.raises(ValueError, match="v23 requires updater status"):
-        heartbeat_signing_message(**(shared | {"protocol_version": 23}))
+        heartbeat_signing_message(**{**shared, "protocol_version": 23})
     with pytest.raises(ValueError, match="requires heartbeat protocol v23"):
         heartbeat_signing_message(
-            **(shared | {"protocol_version": 22}),
+            **{**shared, "protocol_version": 22},
             updater_status=ValidatorUpdaterStatus(
                 enabled=False,
                 channel=None,

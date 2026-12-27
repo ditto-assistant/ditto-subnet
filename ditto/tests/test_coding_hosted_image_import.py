@@ -357,7 +357,15 @@ def test_import_checks_before_load_and_attests_only_after_inspect(
         original = original_stat(fd)
         # Test process need not own a real native-host account.
         return type(
-            "Stat", (), {"st_mode": original.st_mode, "st_uid": 1001, "st_nlink": 1}
+            "Stat",
+            (),
+            {
+                "st_mode": original.st_mode,
+                "st_uid": 1001,
+                "st_nlink": 1,
+                # pytest's capture reads the size of the files it duplicates.
+                "st_size": original.st_size,
+            },
         )()
 
     monkeypatch.setattr(POLICY.os, "fstat", lock_stat)
