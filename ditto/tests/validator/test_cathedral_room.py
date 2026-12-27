@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -462,25 +463,47 @@ def test_main_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
 # --------------------------------------------------------------------------- #
 
 
-def _iptables_rules(text: str) -> list[str]:
-    rules = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line.startswith("iptables ") or " -D " in line:
-            continue
-        line = line.replace('"$openrouter_shim_port"', "11437")
-        line = line.replace(" 2>/dev/null || true", "").rstrip(" \\")
-        rules.append(re.sub(r"\s+", " ", line))
-    return rules
-
-
 def test_room_egress_rules_equal_the_compose_sandbox_rules() -> None:
-    entrypoint = (_REPO / "scripts/sandbox-docker-entrypoint.sh").read_text()
-    # The entrypoint splits two rules over continuation lines; join them.
-    joined = re.sub(r"\\\n\s*", " ", entrypoint)
-    want = [r for r in _iptables_rules(joined) if " -F " not in r]
-    got = _iptables_rules(ROOM_EGRESS_SCRIPT)
-    assert sorted(got) == sorted(want)
+    wrapper = (_REPO / "scripts/sandbox-dockerd-wrapper.sh").read_text()
+    want: list[list[str]] = []
+    for table, rules in re.findall(
+        r"^\*(filter|nat)\n(.*?)^COMMIT$", wrapper, re.M | re.S
+    ):
+        prefix = ["iptables"] + (["-t", "nat"] if table == "nat" else [])
+        want += [
+            prefix + shlex.split(line.replace("$openrouter_shim_port", "11437"))
+            for line in rules.splitlines()
+            if line.startswith("-A ")
+        ]
+    assert len(want) == 7
+
+    room = [
+        shlex.split(line.replace(" 2>/dev/null || true", ""))
+        for line in ROOM_EGRESS_SCRIPT.splitlines()
+        if line.startswith("iptables ") and " -D " not in line
+    ]
+    # Order decides what a chain allows, so compare it too.
+    assert [rule for rule in room if "-A" in rule] == want
+
+    # Both send the same two interface names through the same three hooks.
+    egress, shim = "DITTO-SANDBOX-EGRESS", "DITTO-OPENROUTER-SHIM"
+    assert "for bridge in 'dtj+' ditto-sandbox0; do" in wrapper
+    assert re.findall(r"^  ensure_hooks_first (.*) \|\|", wrapper, re.M) == [
+        f"filter DOCKER-USER {egress}",
+        f"filter INPUT {egress}",
+        f"nat PREROUTING {shim}",
+    ]
+    hooks = [
+        f"iptables {hook} 1 -i {bridge} -j {chain}".split()
+        for bridge in ("ditto-sandbox0", "dtj+")
+        for hook, chain in (
+            ("-I DOCKER-USER", egress),
+            ("-I INPUT", egress),
+            ("-t nat -I PREROUTING", shim),
+        )
+    ]
+    chains = [["iptables", "-N", egress], ["iptables", "-t", "nat", "-N", shim]]
+    assert sorted(r for r in room if "-A" not in r) == sorted(hooks + chains)
 
 
 def test_scorer_environment_matches_compose_for_sandbox_settings() -> None:
