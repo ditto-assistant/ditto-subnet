@@ -48,9 +48,10 @@ enable_generator_scorer = true
 enable_model_context_scorer_secret = false
 # Rehearsal VM is opt-in through the protected workflow and absent otherwise.
 enable_screener_fleet_dev_host = false
-# The bare-metal X.509 identity is live on subnet-screener-1. Preserve its
-# pool, provider, service account, and one-secret grants on routine plans.
-enable_screener_fleet_x509_identity       = true
+# Robot server 3062657 (subnet-screener-1) was cancelled on 2026-11-14. Retire
+# only its X.509 identity; the AWS pool and the shared viewer grant stay.
+# Removing it is an IAM change, so an operator applies it (ci-bootstrap.md).
+enable_screener_fleet_x509_identity       = false
 enable_screener_fleet_x509_node2_identity = false
 # DITTO-2594: the on-demand EC2 screener's WIF pool, review-key grants and
 # registration-grant secret are enabled through the protected apply workflow.
