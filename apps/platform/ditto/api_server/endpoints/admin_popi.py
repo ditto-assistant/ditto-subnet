@@ -65,6 +65,10 @@ from ditto.api_server.popi_council_loop import (
     PendingCandidatesCursorError,
     build_pending_candidates_page,
 )
+from ditto.api_server.popi_operator_proof import (
+    count_recent_alerts,
+    popi_write_operator,
+)
 from ditto.api_server.popi_ready import build_ready_to_reward
 from ditto.api_server.pricing import PriceOracle
 from ditto.db.models import PopiCapability, PopiEvaluation, PopiReceipt
@@ -72,10 +76,10 @@ from ditto.db.models import PopiCapability, PopiEvaluation, PopiReceipt
 router = APIRouter(prefix="/admin/popi", tags=["admin"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 AdminDep = Annotated[None, Depends(require_admin)]
-# Backroom's signed-in operator. Writes report whether the proof was there; they do
-# not refuse without it yet.
 _Write = TypeVar("_Write", bound=BaseModel)
-OperatorDep = Annotated[OperatorIdentity, Depends(observe_operator_proof)]
+# Every write takes this. It alerts on, and may refuse, a write that Backroom's
+# signed-in operator did not sign.
+OperatorDep = Annotated[OperatorIdentity, Depends(popi_write_operator)]
 LimitQuery = Annotated[int, Query(ge=1, le=200)]
 OffsetQuery = Annotated[int, Query(ge=0, le=100_000)]
 
@@ -91,7 +95,7 @@ def _signed(payload: _Write, operator: OperatorIdentity) -> _Write:
 async def get_popi_status(
     request: Request,
     _admin: AdminDep,
-    operator: OperatorDep,
+    operator: Annotated[OperatorIdentity, Depends(observe_operator_proof)],
     session: SessionDep,
 ) -> PopiStatusResponse:
     loop = getattr(request.app.state, "popi_council_loop", None)
@@ -103,7 +107,13 @@ async def get_popi_status(
             council_loop_enabled=values.council_loop_enabled,
         )
     status = await lane.build_status(session, council_loop=council_runtime)
-    return status.model_copy(update={"operator_proof": operator.outcome})
+    return status.model_copy(
+        update={
+            "operator_proof": operator.outcome,
+            "operator_proof_mode": request.app.state.config.popi_operator_proof_mode,
+            "unverified_writes_7d": await count_recent_alerts(session, days=7),
+        }
+    )
 
 
 @router.get("/pending-candidates", response_model=PopiPendingCandidatePage)

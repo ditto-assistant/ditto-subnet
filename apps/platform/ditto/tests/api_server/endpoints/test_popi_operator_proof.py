@@ -11,12 +11,14 @@ from typing import Any
 
 import pytest
 from fastapi import FastAPI
+from fastapi.routing import APIRoute
 from httpx import AsyncClient, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_server.dependencies import get_session
-from ditto.db.models import PopiReceipt, PopiReceiptAudit
+from ditto.api_server.endpoints import admin_popi
+from ditto.db.models import PopiReceipt, PopiReceiptAudit, WatcherEvent
 from ditto.tests.api_server.endpoints.conftest import sign_operator_proof
 
 ADMIN_TOKEN = "test-popi-admin-token-at-least-32-chars"
@@ -190,7 +192,6 @@ async def test_a_bad_proof_never_counts_as_verified(
 ) -> None:
     rid = (await _send(api, f"{ADMIN}/receipts", _mint_body())).json()["receipt_id"]
     headers, outcome = BAD_PROOFS[case]
-    # Not refused yet: this step only records what arrives.
     resp = await _send(
         api, f"{ADMIN}/receipts/{rid}/update", _update_body(rid), headers
     )
@@ -270,3 +271,143 @@ async def test_status_checks_the_proof_without_writing(
     assert (await api.get(path, headers=signed)).json()["operator_proof"] == outcome
     unsigned = await api.get(path, headers=headers)
     assert unsigned.json()["operator_proof"] == "missing"
+
+
+# --- Requiring the proof ----------------------------------------------------
+
+
+def _set_mode(app: FastAPI, mode: str) -> None:
+    app.state.config = replace(app.state.config, popi_operator_proof_mode=mode)
+
+
+async def _alerts(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> list[tuple[str, str, bool]]:
+    async with session_maker() as session:
+        rows = await session.scalars(select(WatcherEvent).order_by(WatcherEvent.seq))
+        return [
+            (r.details["route"], r.details["outcome"], r.details["refused"])
+            for r in rows
+            if r.details is not None
+        ]
+
+
+@pytest.mark.parametrize("case", BAD_PROOFS)
+async def test_require_refuses_every_bad_proof(
+    app: FastAPI,
+    api: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    case: str,
+) -> None:
+    _set_mode(app, "require")
+    rid = (await _send(api, f"{ADMIN}/receipts", _mint_body())).json()["receipt_id"]
+    before = await _log(session_maker)
+    headers, outcome = BAD_PROOFS[case]
+    resp = await _send(
+        api, f"{ADMIN}/receipts/{rid}/update", _update_body(rid), headers
+    )
+    assert resp.status_code == 403, resp.text
+    assert await _log(session_maker) == before
+    [(route, seen, refused)] = await _alerts(session_maker)
+    assert route.endswith("/receipts/{receipt_id}/update")
+    assert (seen, refused) == (outcome, True)
+
+
+WRITES = [
+    ("PUT", "/settings"),
+    ("PUT", "/infra-costs"),
+    ("POST", "/receipts"),
+    ("POST", "/receipts/11111111-2222-4333-8444-555555555555/update"),
+    ("POST", "/receipts/11111111-2222-4333-8444-555555555555/revoke"),
+    ("POST", "/impact"),
+    ("POST", "/capabilities"),
+    ("POST", "/evaluations"),
+    ("POST", "/evaluations/11111111-2222-4333-8444-555555555555/retry"),
+]
+
+
+def test_the_list_above_has_every_popi_write() -> None:
+    routes = {
+        (method, route.path)
+        for route in admin_popi.router.routes
+        if isinstance(route, APIRoute)
+        for method in route.methods
+        if method != "GET"
+    }
+    assert len(routes) == len(WRITES)
+
+
+@pytest.mark.parametrize(("method", "path"), WRITES)
+async def test_require_covers_every_write_including_revoke(
+    app: FastAPI,
+    api: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    method: str,
+    path: str,
+) -> None:
+    _set_mode(app, "require")
+    refused = await api.request(
+        method,
+        ADMIN + path,
+        json={},
+        headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
+    )
+    assert refused.status_code == 403, refused.text
+    assert [a[1:] for a in await _alerts(session_maker)] == [("missing", True)]
+
+
+async def test_a_request_without_the_admin_token_raises_no_alert(
+    api: AsyncClient, session_maker: async_sessionmaker[AsyncSession]
+) -> None:
+    resp = await api.post(f"{ADMIN}/receipts", json=_mint_body())
+    assert resp.status_code == 401
+    assert await _alerts(session_maker) == []
+
+
+async def test_a_lost_secret_refuses_writes_and_shows_in_status(
+    app: FastAPI, api: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_mode(app, "require")
+    monkeypatch.delenv("BACKROOM_PLATFORM_OPERATOR_PROOF_SECRET")
+    assert (await _send(api, f"{ADMIN}/receipts", _mint_body())).status_code == 503
+    # Reads keep working, so an operator can see what is wrong.
+    status = await api.get(
+        f"{ADMIN}/status",
+        headers={"Authorization": f"Bearer {ADMIN_TOKEN}"}
+        | _proof(f"{ADMIN}/status", b"", method="GET"),
+    )
+    assert status.json()["operator_proof"] == "unavailable"
+    assert status.json()["operator_proof_mode"] == "require"
+    assert status.json()["unverified_writes_7d"] == {
+        "missing": 0,
+        "invalid": 0,
+        "unavailable": 1,
+    }
+
+
+async def test_record_mode_accepts_and_alerts_and_verified_writes_do_not(
+    api: AsyncClient, session_maker: async_sessionmaker[AsyncSession]
+) -> None:
+    assert (await _send(api, f"{ADMIN}/receipts", _mint_body())).status_code == 201
+    assert await _alerts(session_maker) == []
+    other = _mint_body("feature-two")
+    assert (await _send(api, f"{ADMIN}/receipts", other, _none)).status_code == 201
+    assert [a[1:] for a in await _alerts(session_maker)] == [("missing", False)]
+    async with session_maker() as session:
+        [event] = await session.scalars(select(WatcherEvent))
+        assert SIGNED_IN not in str(vars(event))
+        assert CLAIMED not in str(vars(event))
+
+
+async def test_alerts_are_capped_but_refusals_are_not(
+    app: FastAPI,
+    api: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("ditto.api_server.popi_operator_proof._MAX_ALERTS_PER_DAY", 2)
+    _set_mode(app, "require")
+    for _ in range(4):
+        resp = await _send(api, f"{ADMIN}/receipts", _mint_body(), _none)
+        assert resp.status_code == 403
+    assert len(await _alerts(session_maker)) == 2

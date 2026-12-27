@@ -1,0 +1,17 @@
+---
+# Sets whether PoPI admin writes need a verified operator proof. Changes only that
+# setting. Restart through the exact revision Platform deployment workflow after a
+# successful run. Steps and rollback: docs/popi-migration.md.
+- ansible.builtin.import_playbook: require-hosts.yml
+  vars:
+    required_group: role_platform_app
+
+- name: Configure the PoPI operator proof requirement
+  hosts: role_platform_app
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Configure only the PoPI operator proof mode
+      ansible.builtin.include_role:
+        name: platform_app
+        tasks_from: popi-operator-proof.yml

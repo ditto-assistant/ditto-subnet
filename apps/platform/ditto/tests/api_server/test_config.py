@@ -710,6 +710,27 @@ def test_admin_auth_env_parsing_and_validation(
     check_config(parse_api_server_config_from_env("c"))
 
 
+def test_popi_operator_proof_mode_defaults_to_record_and_validates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_minimum_env(monkeypatch)
+    name = "DITTO_POPI_OPERATOR_PROOF_MODE"
+    monkeypatch.delenv(name, raising=False)
+    parse = parse_api_server_config_from_env
+    assert parse(commit_hash="test").popi_operator_proof_mode == "record"
+    # A missing secret must not stop the whole API: only PoPI writes need it.
+    monkeypatch.delenv("BACKROOM_PLATFORM_OPERATOR_PROOF_SECRET", raising=False)
+    monkeypatch.setenv(name, " Require ")
+    required = parse(commit_hash="test")
+    check_config(required)
+    assert required.popi_operator_proof_mode == "require"
+    monkeypatch.setenv(name, "off")
+    with pytest.raises(ApiServerConfigError, match=name):
+        parse(commit_hash="test")
+    with pytest.raises(ApiServerConfigError, match=name):
+        check_config(replace(required, popi_operator_proof_mode="off"))  # type: ignore[arg-type]
+
+
 def test_transcript_auth_mode_defaults_to_enforce_and_validates_values(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

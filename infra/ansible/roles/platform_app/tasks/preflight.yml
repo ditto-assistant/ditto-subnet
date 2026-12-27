@@ -43,6 +43,18 @@
   loop_control:
     label: "{{ item.var }} ({{ item.env }})"
 
+- name: Preflight — refuse to require an operator proof that Platform cannot verify
+  ansible.builtin.assert:
+    that:
+      - platform_popi_operator_proof_mode in ['record', 'require']
+      - >-
+        platform_popi_operator_proof_mode == 'record'
+        or secret_backroom_platform_operator_proof | length > 0
+    quiet: true
+    fail_msg: >-
+      platform_popi_operator_proof_mode must be record or require, and require needs
+      secret_backroom_platform_operator_proof. Without it every PoPI write is refused.
+
 - name: Preflight — warn about optional integrations that will render DISABLED
   vars:
     platform_preflight_value: "{{ lookup('vars', item.var, default='') | string }}"

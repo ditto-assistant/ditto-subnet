@@ -1,0 +1,37 @@
+---
+# Changes only this block. Full convergence uses the same fragment, so a later run
+# cannot undo it.
+- name: Validate the PoPI operator proof mode
+  ansible.builtin.assert:
+    that: platform_popi_operator_proof_mode in ['record', 'require']
+    quiet: true
+    fail_msg: platform_popi_operator_proof_mode must be record or require.
+
+- name: Check that the operator proof secret is installed
+  ansible.builtin.command:
+    argv:
+      - grep
+      - -qE
+      - ^BACKROOM_PLATFORM_OPERATOR_PROOF_SECRET=.{32,}$
+      - "{{ platform_root }}/.env"
+  register: platform_popi_operator_proof_secret
+  changed_when: false
+  failed_when: platform_popi_operator_proof_secret.rc > 1
+  check_mode: false
+
+- name: Refuse to require a proof that Platform cannot verify
+  ansible.builtin.assert:
+    that: >-
+      platform_popi_operator_proof_mode == 'record'
+      or platform_popi_operator_proof_secret.rc == 0
+    quiet: true
+    fail_msg: The operator proof secret is missing on this host. Nothing was changed.
+
+- name: Update only the PoPI operator proof mode
+  ansible.builtin.blockinfile:
+    path: "{{ platform_root }}/.env"
+    marker: "# {mark} ANSIBLE MANAGED POPI OPERATOR PROOF"
+    block: "{{ lookup('ansible.builtin.template', 'popi-operator-proof.env.j2') }}"
+    backup: true
+  register: platform_popi_operator_proof_update
+  no_log: true

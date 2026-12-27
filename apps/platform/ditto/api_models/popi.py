@@ -1569,6 +1569,11 @@ class PopiStatusResponse(BaseModel):
     # Result of checking the caller's Backroom operator proof on this read:
     # verified, missing, invalid or unavailable. PoPI writes use the same check.
     operator_proof: str | None = None
+    # record accepts an unverified PoPI write; require refuses it. Host setting.
+    operator_proof_mode: str | None = None
+    # Unverified PoPI writes in the last 7 days, by outcome. Counts stored watcher
+    # events, at most 200 a day.
+    unverified_writes_7d: dict[str, int] | None = None
 
 
 class PopiPublicLeaderboardResponse(BaseModel):
