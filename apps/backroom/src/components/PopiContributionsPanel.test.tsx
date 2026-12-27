@@ -58,4 +58,23 @@ describe('PopiContributionsPanel', () => {
     expect(screen.getByText('3.75% of PoPI')).toBeTruthy()
     expect(container.textContent?.toLowerCase()).not.toContain('earned')
   })
+
+  it('does not pass off an unknown registration as a registered hotkey', () => {
+    const show = (hotkey: string | null, registered: boolean | null) => {
+      cleanup()
+      const entries = [{ ...preview.entries[0], hotkey, hotkey_registered: registered }]
+      render(
+        <PopiContributionsPanel
+          preview={{ ...preview, entries }}
+          contributions={page}
+          tasks={page}
+        />,
+      )
+      return screen.queryByText('Could not check SN118 registration')
+    }
+    expect(show('5F', null)).toBeTruthy()
+    expect(show('5F', true)).toBeNull()
+    // Without a linked hotkey the blocker already says what is missing.
+    expect(show(null, null)).toBeNull()
+  })
 })

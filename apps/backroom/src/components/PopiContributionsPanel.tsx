@@ -91,6 +91,9 @@ export function PopiContributionsPanel({
                       {entry.hotkey_registered === false && (
                         <div className="text-xs">Hotkey not registered on SN118</div>
                       )}
+                      {entry.hotkey && entry.hotkey_registered == null && (
+                        <div className="text-xs">Could not check SN118 registration</div>
+                      )}
                     </td>
                     <td className={cell}>{entry.counted_credit.toFixed(2)}</td>
                     <td className={cell}>{percent(entry.would_have_received_share)} of PoPI</td>

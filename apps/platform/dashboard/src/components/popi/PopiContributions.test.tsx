@@ -74,6 +74,23 @@ describe("PopiContributions", () => {
     expect(container.textContent?.toLowerCase()).not.toMatch(/earned|owed/);
   });
 
+  it("tells a proposal, an approval and a receipt apart", async () => {
+    const entry = PREVIEW.entries[0]!;
+    serve({
+      ...PREVIEW,
+      entries: [
+        { ...entry, tier_basis: "proposed" },
+        { ...entry, tier_basis: "approved", hotkey_registered: null },
+        { ...entry, tier_basis: "receipt", hotkey_registered: true },
+      ],
+    });
+    render(() => <PopiContributions />);
+    expect(await screen.findByText(/Tier proposed, 3/)).toBeVisible();
+    expect(screen.getByText(/Tier approved, 3/)).toBeVisible();
+    expect(screen.getByText(/Receipt minted, 3/)).toBeVisible();
+    expect(screen.getAllByText(/registration of the linked hotkey could not/)).toHaveLength(1);
+  });
+
   it("offers a retry when the preview fails", async () => {
     serve(new Error("offline"));
     render(() => <PopiContributions />);

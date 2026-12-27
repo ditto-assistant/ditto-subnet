@@ -7,6 +7,12 @@ import type { PopiContributionPreview, PopiContributionTaskPage } from "../../ty
 
 const STATUS_TONE = { ready: "status-good", waiting: "status-neutral", blocked: "status-warn" };
 
+const TIER_BASIS = {
+  proposed: "Tier proposed",
+  approved: "Tier approved",
+  receipt: "Receipt minted",
+};
+
 /** Merged pull requests for published tasks, and what each would have received. */
 export function PopiContributions(): JSX.Element {
   const preview = useEndpoint<PopiContributionPreview>("/public/popi/contributions/preview");
@@ -107,14 +113,18 @@ export function PopiContributions(): JSX.Element {
                       </div>
                       <p class="popi-cap-summary">
                         Would have received {pct(entry.would_have_received_share)} of PoPI at the
-                        pretend share. Tier{" "}
-                        {entry.tier_basis === "proposed" ? "proposed" : "approved"},{" "}
-                        {num(entry.counted_credit)} credits counted.
+                        pretend share. {TIER_BASIS[entry.tier_basis]}, {num(entry.counted_credit)}{" "}
+                        credits counted.
                       </p>
                       <Show when={entry.blockers.length > 0}>
                         <ul>
                           <For each={entry.blockers}>{(note) => <li>{note.message}</li>}</For>
                         </ul>
+                      </Show>
+                      <Show when={entry.hotkey && entry.hotkey_registered == null}>
+                        <p class="popi-note">
+                          SN118 registration of the linked hotkey could not be checked.
+                        </p>
                       </Show>
                       <Show when={entry.hotkey_registered === false}>
                         <p class="popi-note">
