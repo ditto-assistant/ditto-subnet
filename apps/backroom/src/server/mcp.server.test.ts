@@ -981,6 +981,7 @@ describe('Backroom MCP tools', () => {
         'update_popi_track_instructions',
         'record_popi_evaluation',
         'retry_popi_evaluation',
+        'decide_popi_reward',
         'list_popi_impact',
         'record_popi_impact',
         'mint_popi_receipt',
@@ -1301,7 +1302,8 @@ describe('Backroom MCP tools', () => {
     // 283,875 bytes; keep ~1 KB headroom.
     // Upload credits (one read, one guarded write) bring it to 285,764 bytes;
     // keep ~1 KB headroom.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(286_800)
+    // Declining a PoPI reward (decide_popi_reward) brings it to 287,114 bytes.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(288_000)
     const retiredTools = [
       'get_l2_report_canary',
       'get_l2_report_canary_preflight',
@@ -1356,8 +1358,8 @@ describe('Backroom MCP tools', () => {
     }
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     expect(descriptions.reduce((total, value) => total + value.length, 0)).toBeLessThanOrEqual(
-      // Ten one-line contribution summaries bring the total to 19,422.
-      19_500,
+      // The PoPI reward decision tool brings the total to 19,520.
+      19_550,
     )
     expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(400)
     const collectParamDescriptions = (node: unknown, out: Array<string>) => {

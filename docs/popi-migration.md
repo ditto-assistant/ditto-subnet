@@ -280,9 +280,28 @@ Agent receipts minted before this rule keep paying and are labelled "Impact not 
 
 Public endpoints, the dashboard and `ditto popi receipts` show the label only. The numbers, metric, sample size, set commitment and date stay in Backroom (`list_popi_impact`).
 
+### Declining a reward
+
+When accepted work will not be rewarded, record that with `decide_popi_reward`. Otherwise it stays in the accepted list and could be minted later by mistake.
+
+```json
+{
+  "evaluationId": "<evaluation_id>",
+  "action": "decline",
+  "publicReason": "<shown to the miner, 8 to 500 characters>",
+  "reason": "<Backroom only>",
+  "confirmation": "DECLINE POPI REWARD <evaluation_id>"
+}
+```
+
+- **Scope.** Without `featureSlug`, the whole submission is declined. With it, only that feature is, and the slug is added at the end of the confirmation. Use the slug on the impact record. A slug without one is accepted only for the rest of a partly paid submission, when no measured feature is still waiting. Once one feature has a receipt, only the others can be declined, one by one.
+- **Effect.** The work leaves **Ready to reward** and `accepted_unminted_count`, and minting it returns 409. `accepted_declined_count` counts submissions declined as a whole. The public evaluation shows "Not rewarded" with the public reason.
+- **What stays the same.** The council's verdict and votes, the score, the gate slice, every receipt and the catalog. A decline belongs to one submission, so a later version starts fresh.
+- **Undo.** Use `"action": "undo"` without `publicReason`, and `UNDO POPI DECLINE <evaluation_id>`. Both steps stay in the append-only log, shown as `reward_decisions` in `list_popi_evaluations`.
+
 ### Verified operators
 
-Backroom signs every PoPI write with the signed-in operator's identity, and Platform checks that proof on all nine write routes, revoke included. The verified person is recorded, never the name in the request.
+Backroom signs every PoPI write with the signed-in operator's identity, and Platform checks that proof on every write route, revoke included. The verified person is recorded, never the name in the request.
 
 The host setting `DITTO_POPI_OPERATOR_PROOF_MODE` decides what happens to a write without a valid proof:
 

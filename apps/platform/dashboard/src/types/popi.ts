@@ -325,6 +325,13 @@ export interface PopiCapabilityPage {
   offset: number;
 }
 
+export interface PopiRewardDecline {
+  label: string;
+  covers: "submission" | "feature";
+  public_reason: string;
+  decided_at: string;
+}
+
 export interface PopiEvaluationRow {
   evaluation_id: string;
   track: PopiTrack;
@@ -353,6 +360,7 @@ export interface PopiEvaluationRow {
   superseded_by?: string | null;
   superseded_reason?: string | null;
   impact?: PopiImpactSummary[];
+  not_rewarded?: PopiRewardDecline[];
 }
 
 export interface PopiEvaluationPage {

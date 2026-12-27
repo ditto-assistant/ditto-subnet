@@ -15,7 +15,7 @@ from ditto.api_models.popi import (
     PopiReadyToRewardItem,
     PopiReadyToRewardPage,
 )
-from ditto.api_server import popi_impact
+from ditto.api_server import popi_declines, popi_impact
 from ditto.api_server.popi import load_settings
 from ditto.db.models import (
     PopiCapability,
@@ -88,14 +88,19 @@ async def build_ready_to_reward(
             )
         ).tuples()
     }
+    decisions = await popi_declines.load(session, submissions)
     ready: list[tuple[PopiEvaluation, PopiImpactRecord]] = []
     listed: set[popi_impact.FeatureKey] = set()
     for evaluation in evaluations:
+        declined = decisions.get(
+            ("agent", evaluation.submission_id), popi_declines.NONE
+        )
         for key, record in records.items():
             if (
                 key[0] == evaluation.submission_id
                 and key not in minted
                 and key not in listed
+                and not declined.blocks(key[1])
                 and record.source_sha256 == evaluation.source_sha256
                 and popi_impact.qualifies(record, values.impact_thresholds)
             ):

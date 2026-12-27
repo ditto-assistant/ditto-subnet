@@ -820,4 +820,38 @@ describe("PopiPage", () => {
     expect(rewarded.queryByText("Episodic Memory Reranker")).not.toBeInTheDocument();
     expect(rewarded.queryByText(/^Shipped/)).not.toBeInTheDocument();
   });
+
+  it("shows that accepted work was not rewarded, and why", async () => {
+    mockStandardEndpoints();
+    const base = vi.mocked(getJSON).getMockImplementation()!;
+    vi.mocked(getJSON).mockImplementation(async (path: string) =>
+      path.startsWith("/public/popi/evaluations/")
+        ? {
+            ...SAMPLE_EVALUATION,
+            items: [
+              {
+                ...SAMPLE_EVALUATION.items[0]!,
+                council_status: "accepted",
+                rejection_code: null,
+                not_rewarded: [
+                  {
+                    label: "Not rewarded",
+                    covers: "submission",
+                    public_reason: "Too little room for a clear gain.",
+                    decided_at: "2026-12-27T16:00:00Z",
+                  },
+                ],
+              },
+            ],
+          }
+        : base(path),
+    );
+    render(() => <PopiPage />);
+    fireEvent.input(screen.getByLabelText("Submission ID"), { target: { value: "sub-one" } });
+    fireEvent.click(screen.getByRole("button", { name: "Look up" }));
+    const note = await screen.findByTestId("popi-not-rewarded");
+    expect(note).toHaveTextContent("Not rewarded");
+    expect(note).toHaveTextContent("Too little room for a clear gain.");
+    expect(screen.getByTestId("popi-eval-card")).toHaveTextContent("Council: accepted");
+  });
 });

@@ -1,4 +1,5 @@
 import {
+  decidePopiRewardInputSchema,
   getPopiEconomicsInputSchema,
   listPopiCapabilitiesInputSchema,
   listPopiEvaluationsInputSchema,
@@ -162,6 +163,18 @@ export async function retryPopiEvaluation(rawInput: unknown, actor: string) {
   const payload = await write('POST', `/evaluations/${input.evaluationId}/retry`, actor, {
     reason: input.reason,
     confirmation: input.confirmation,
+  })
+  return popiEvaluationRowSchema.parse(payload)
+}
+
+/** Decline the reward for accepted work, or undo that. */
+export async function decidePopiReward(rawInput: unknown, actor: string) {
+  const { evaluationId, featureSlug, publicReason, ...input } =
+    decidePopiRewardInputSchema.parse(rawInput)
+  const payload = await write('POST', `/evaluations/${evaluationId}/reward-decision`, actor, {
+    ...input,
+    ...(featureSlug ? { feature_slug: featureSlug } : {}),
+    ...(publicReason ? { public_reason: publicReason } : {}),
   })
   return popiEvaluationRowSchema.parse(payload)
 }

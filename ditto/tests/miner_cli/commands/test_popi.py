@@ -426,3 +426,7 @@ def test_popi_status_shows_impact_for_accepted_agent_work(
     accepted["impact"] = [{"outcome": "gain", "label": "Measured gain"}]
     assert cli_main(["popi", "status", "sub-42"]) == 0
     assert "Impact: Measured gain" in capsys.readouterr().out
+
+    accepted["not_rewarded"] = [{"label": "Not rewarded", "public_reason": "No gain."}]
+    assert cli_main(["popi", "status", "sub-42"]) == 0
+    assert "Not rewarded: No gain." in capsys.readouterr().out

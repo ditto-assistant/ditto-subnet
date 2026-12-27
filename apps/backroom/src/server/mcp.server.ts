@@ -101,6 +101,7 @@ import {
   mintPopiReceipt,
   recordPopiEvaluation,
   recordPopiImpact,
+  decidePopiReward,
   retryPopiEvaluation,
   revokePopiReceipt,
   setPopiSettings,
@@ -160,6 +161,7 @@ import {
   popiTracksInputSchema,
   recordPopiEvaluationInputSchema,
   recordPopiImpactInputSchema,
+  decidePopiRewardInputSchema,
   retryPopiEvaluationInputSchema,
   revokePopiReceiptInputSchema,
   setPopiSettingsInputSchema,
@@ -1114,6 +1116,7 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   update_popi_track_instructions: 'Update track guide. Write.',
   record_popi_evaluation: 'Record PoPI verdict. Write.',
   retry_popi_evaluation: 'Retry PoPI eval. Write.',
+  decide_popi_reward: 'Decline a reward. Write.',
   list_popi_impact: 'PoPI impact records.',
   record_popi_impact: 'Add PoPI impact record. Write.',
   mint_popi_receipt: 'Mint PoPI receipt. Write.',
@@ -4405,6 +4408,18 @@ export function createBackroomMcpServer(props: McpGrantProps) {
       annotations: toolAnnotations('write', true),
     },
     async (input) => write(() => retryPopiEvaluation(input, props.session.email)),
+  )
+
+  registerTool(
+    'decide_popi_reward',
+    {
+      title: 'Decline a PoPI reward, or undo that',
+      description:
+        'Decide not to reward an accepted evaluation (action decline), or undo that (action undo). It leaves the ready-to-reward list and accepted_unminted_count, minting for it returns 409, and the public PoPI page shows "Not rewarded" with publicReason (required to decline, 8 to 500 characters, no private details). reason stays in Backroom. Without featureSlug it covers the whole submission. Give featureSlug, exactly as on the impact record, for one feature; that is required once another feature has a receipt. The council verdict, score, gate slice, receipts and later versions are not affected. Every decision is logged under reward_decisions in list_popi_evaluations. Needs exact confirmation "DECLINE POPI REWARD <evaluationId>" or "UNDO POPI DECLINE <evaluationId>", with " <featureSlug>" added when given, and backroom:write.',
+      inputSchema: decidePopiRewardInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) => write(() => decidePopiReward(input, props.session.email)),
   )
 
   registerTool(
