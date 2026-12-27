@@ -4191,13 +4191,13 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Get PoPI migration status',
       description:
-        'Read SN118 Proof of Product Improvement (PoPI/PoBI) status: migration mode (off|shadow|hybrid|enforce), cost-cut toggles (disable_continual_retests, disable_dueling_seasons, disable_top5_confirmations, single_pass_generator_gate), active receipt counts across agent/generator/mac_runner_security, gate slice submissions, pending tiebreaker/human review queues, effective 4-bucket shares (agent_popi, generator_pobi, security_popi, gate_slice), top miners, council_loop health, and shadow-vs-live weight diff. Requires backroom:read.',
+        'Read SN118 Proof of Product Improvement (PoPI/PoBI) status: migration mode (off|shadow|hybrid|enforce), cost-cut toggles (disable_continual_retests, disable_dueling_seasons, disable_top5_confirmations, single_pass_generator_gate), active receipt counts across agent/generator/mac_runner_security, gate slice submissions, pending tiebreaker/human review queues, effective 4-bucket shares (agent_popi, generator_pobi, security_popi, gate_slice), top miners, council_loop health, shadow-vs-live weight diff, and operator_proof (verified|missing|invalid|unavailable): whether Platform verifies your signed-in identity, as it does on PoPI writes. Requires backroom:read.',
       inputSchema: popiStatusInputSchema,
       annotations: toolAnnotations('read'),
     },
     async () =>
       result(
-        compacted(await fetchPopiStatus(), {
+        compacted(await fetchPopiStatus(props.session.email), {
           top_miners: { pin: ['miner_hotkey'] },
           shadow_vs_live_diff: { pin: ['miner_hotkey'] },
           recent_audit: { pin: ['id'] },
@@ -4449,7 +4449,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'List PoPI receipt log',
       description:
-        'List the append-only receipt log newest first, optionally for one receiptId: each mint, update and revocation with time, changed fields (old and new), reason, role and operator. backfilled marks starting entries built from existing receipts. The public endpoint shows the same log without the operator. Requires backroom:read.',
+        'List the append-only receipt log newest first, optionally for one receiptId: each mint, update and revocation with time, changed fields (old and new), reason, role and operator. operator_proof says whether that identity was verified. backfilled marks starting entries built from existing receipts. The public endpoint shows the same log without the operator. Requires backroom:read.',
       inputSchema: listPopiReceiptAuditInputSchema,
       annotations: toolAnnotations('read'),
     },

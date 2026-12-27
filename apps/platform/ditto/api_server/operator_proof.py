@@ -9,11 +9,18 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import os
 import re
 import time
+from dataclasses import dataclass
+from typing import Literal
 
 from fastapi import HTTPException, Request
+
+logger = logging.getLogger(__name__)
+
+OperatorProofOutcome = Literal["verified", "missing", "invalid", "unavailable"]
 
 
 def operator_proof_configured() -> bool:
@@ -40,3 +47,38 @@ async def require_operator_proof(request: Request) -> str:
     if not hmac.compare_digest(expected, match.group(2)):
         raise HTTPException(403, "invalid fixture operator proof")
     return actor
+
+
+@dataclass(frozen=True)
+class OperatorIdentity:
+    """Who a write came from. ``actor`` is set only when the proof was verified."""
+
+    outcome: OperatorProofOutcome
+    actor: str | None = None
+
+
+async def observe_operator_proof(request: Request) -> OperatorIdentity:
+    """Check the operator proof and report the result without refusing the write.
+
+    For routes that are moving to :func:`require_operator_proof`. A bad proof
+    gives no more authority than a missing one: the caller must not treat a name
+    from the request as verified unless ``outcome`` is ``verified``.
+    """
+    identity = OperatorIdentity("missing")
+    if request.headers.get("X-Backroom-Operator-Proof"):
+        try:
+            identity = OperatorIdentity(
+                "verified", await require_operator_proof(request)
+            )
+        except HTTPException as exc:
+            identity = OperatorIdentity(
+                "unavailable" if exc.status_code == 503 else "invalid"
+            )
+    logger.log(
+        logging.INFO if identity.outcome == "verified" else logging.WARNING,
+        "operator proof %s for %s %s",
+        identity.outcome,
+        request.method,
+        request.scope["route"].path,
+    )
+    return identity

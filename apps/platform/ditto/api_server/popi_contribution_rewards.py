@@ -464,6 +464,7 @@ async def mint_contribution_receipt(
                 reason=f"Merged contribution, tier {body.tier}. {state.rule}",
                 actor=actor,
                 now=now,
+                operator_proof="verified",
             )
             return await view(session, contribution_id)
     except IntegrityError as exc:

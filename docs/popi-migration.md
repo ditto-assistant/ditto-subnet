@@ -110,40 +110,11 @@ Save the initial seed manifest (adjust `blog_post_url` and `shipped_at` to match
 ]
 ```
 
-### 2.2 Apply the Seed via Platform Admin API
+### 2.2 Apply the Seed in Backroom
 
-`POST /api/v1/admin/popi/capabilities` is idempotent on `slug` (upserts in place). Run with the Platform admin bearer token:
+Call `upsert_popi_capability` once per entry. It is idempotent on `slug` and updates an existing entry in place. A new entry needs `shipped_at`.
 
-```bash
-export PLATFORM_BASE_URL="https://dittobench.ai"
-# Export PLATFORM_ADMIN_TOKEN from your operator secret manager (never commit it)
-
-python3 - <<'PY'
-import json, os, urllib.request
-
-base = os.environ["PLATFORM_BASE_URL"].rstrip("/")
-token = os.environ["PLATFORM_ADMIN_TOKEN"]
-actor = os.environ.get("POPI_ACTOR", "operator@heyditto.ai")
-
-with open("popi_initial_capabilities.json", "r", encoding="utf-8") as fh:
-    entries = json.load(fh)
-
-for entry in entries:
-    payload = {**entry, "actor": actor}
-    req = urllib.request.Request(
-        f"{base}/api/v1/admin/popi/capabilities",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        row = json.loads(resp.read().decode("utf-8"))
-        print(f"upserted {row['track']}:{row['slug']} ({resp.status})")
-PY
-```
+Do not call Platform directly with the admin token. PoPI writes belong in Backroom, which signs each one with the signed-in operator's identity. Platform records that identity, and will refuse unsigned PoPI writes in a later release. `get_popi_status` shows in `operator_proof` whether your session is verified.
 
 Verify via Backroom MCP `list_popi_capabilities` (`{}`) that `count` matches the seeded entries.
 

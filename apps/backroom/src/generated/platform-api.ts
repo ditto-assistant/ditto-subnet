@@ -45170,6 +45170,8 @@ export interface components {
             id: number;
             /** Operator */
             operator?: string | null;
+            /** Operator Proof */
+            operator_proof?: string | null;
             /** Operator Role */
             operator_role: string;
             /** Reason */
@@ -45716,6 +45718,8 @@ export interface components {
             effective_burn_bps: number;
             /** Gate Slice Active Submissions */
             gate_slice_active_submissions: number;
+            /** Operator Proof */
+            operator_proof?: string | null;
             /** Pending Human Review Count */
             pending_human_review_count: number;
             /** Pending Tiebreaker Count */

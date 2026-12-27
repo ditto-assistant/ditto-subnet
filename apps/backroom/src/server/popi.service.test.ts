@@ -164,7 +164,7 @@ describe('popi.service', () => {
         new Response(JSON.stringify({ items: [], count: 0, limit: 50, offset: 0 }), { status: 200 }),
       )
 
-    const status = await fetchPopiStatus()
+    const status = await fetchPopiStatus('op@heyditto.ai')
     expect(status.settings_view.settings.mode).toBe('shadow')
     expect(status.active_agent_receipts).toBe(2)
     expect(status.burn_fraction).toBeCloseTo(0.652)

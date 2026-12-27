@@ -1252,6 +1252,9 @@ class PopiReceiptAuditRow(BaseModel):
     operator_role: str
     # Backroom only. Public endpoints show the role.
     operator: str | None = None
+    # Backroom only: whether Platform verified the operator's signed session
+    # (verified, missing, invalid, unavailable). Null when it was not checked.
+    operator_proof: str | None = None
     # Built from the receipt when the log was added, not written at the time.
     backfilled: bool = False
     created_at: datetime
@@ -1563,6 +1566,9 @@ class PopiStatusResponse(BaseModel):
         default_factory=lambda: MAC_RUNNER_SECURITY_TRACK_POLICY
     )
     council_loop: PopiCouncilLoopRuntime | None = None
+    # Result of checking the caller's Backroom operator proof on this read:
+    # verified, missing, invalid or unavailable. PoPI writes use the same check.
+    operator_proof: str | None = None
 
 
 class PopiPublicLeaderboardResponse(BaseModel):

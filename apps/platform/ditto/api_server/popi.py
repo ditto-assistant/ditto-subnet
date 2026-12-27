@@ -85,6 +85,7 @@ from ditto.api_models.popi import (
     popi_settings_confirmation,
 )
 from ditto.api_server import popi_impact
+from ditto.api_server.operator_proof import OperatorProofOutcome
 from ditto.db.models import (
     Agent,
     GeneratorSubmission,
@@ -1056,8 +1057,12 @@ async def append_receipt_audit(
     reason: str,
     actor: str,
     now: datetime,
+    operator_proof: OperatorProofOutcome | None = None,
 ) -> PopiReceiptAudit:
-    """Append one log entry inside the caller's transaction."""
+    """Append one log entry inside the caller's transaction.
+
+    ``operator_proof`` says how sure ``actor`` is; ``None`` when nobody checked.
+    """
     entry = PopiReceiptAudit(
         receipt_id=receipt.receipt_id,
         receipt_version=receipt.version,
@@ -1066,6 +1071,7 @@ async def append_receipt_audit(
         reason=reason,
         operator=actor,
         operator_role=operator_role(actor),
+        operator_proof=operator_proof,
         backfilled=False,
         created_at=now,
     )
@@ -1103,6 +1109,7 @@ def _audit_to_row(
         reason=reason,
         operator_role=entry.operator_role,
         operator=None if public_view else entry.operator,
+        operator_proof=None if public_view else entry.operator_proof,
         backfilled=entry.backfilled,
         created_at=entry.created_at,
     )
@@ -1418,6 +1425,7 @@ async def mint_receipt(
     payload: PopiReceiptMintRequest,
     *,
     now: datetime | None = None,
+    operator_proof: OperatorProofOutcome | None = None,
 ) -> PopiReceiptRow:
     """Mint a PoPI / PoBI receipt, log it, and enter its feature in the catalog.
 
@@ -1509,6 +1517,7 @@ async def mint_receipt(
         reason=payload.reason or basis,
         actor=payload.actor,
         now=ts,
+        operator_proof=operator_proof,
     )
     await sync_receipt_capability(session, receipt, actor=payload.actor, now=ts)
 
@@ -1526,6 +1535,7 @@ async def update_receipt(
     payload: PopiReceiptUpdateRequest,
     *,
     now: datetime | None = None,
+    operator_proof: OperatorProofOutcome | None = None,
 ) -> PopiReceiptRow:
     """Set, correct or clear a receipt's blog post, merge proof or shipped date.
 
@@ -1595,6 +1605,7 @@ async def update_receipt(
         reason=payload.reason,
         actor=payload.actor,
         now=ts,
+        operator_proof=operator_proof,
     )
     await sync_receipt_capability(session, receipt, actor=payload.actor, now=ts)
     return receipt_to_row(
@@ -1611,6 +1622,7 @@ async def revoke_receipt(
     payload: PopiReceiptRevokeRequest,
     *,
     now: datetime | None = None,
+    operator_proof: OperatorProofOutcome | None = None,
 ) -> PopiReceiptRow:
     expected_phrase = f"REVOKE POPI RECEIPT {receipt_id}"
     if payload.confirmation != expected_phrase:
@@ -1635,6 +1647,7 @@ async def revoke_receipt(
         reason=payload.reason,
         actor=payload.actor,
         now=ts,
+        operator_proof=operator_proof,
     )
     await _release_receipt_capability(session, receipt, now=ts)
     values, _ = await load_settings(session)

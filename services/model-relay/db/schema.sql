@@ -7814,8 +7814,10 @@ CREATE TABLE public.popi_receipt_audit (
     operator_role text NOT NULL,
     backfilled boolean DEFAULT false NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    operator_proof text,
     CONSTRAINT ck_popi_receipt_audit_popi_receipt_audit_action_check CHECK ((action = ANY (ARRAY['mint'::text, 'update'::text, 'revoke'::text]))),
     CONSTRAINT ck_popi_receipt_audit_popi_receipt_audit_changes_check CHECK ((jsonb_typeof(changes) = 'array'::text)),
+    CONSTRAINT ck_popi_receipt_audit_popi_receipt_audit_operator_proof_check CHECK ((operator_proof = ANY (ARRAY['verified'::text, 'missing'::text, 'invalid'::text, 'unavailable'::text]))),
     CONSTRAINT ck_popi_receipt_audit_popi_receipt_audit_reason_check CHECK ((length(reason) >= 8))
 );
 

@@ -1,22 +1,25 @@
 """Admin API endpoints for SN118 Proof of Product Improvement (PoPI / PoBI).
 
-All routes require the Platform admin bearer token (called server-side by
-Backroom). Settings updates require optimistic concurrency (``expected_version``),
-an operator ``reason`` (>= 8 chars), ``actor``, and the exact confirmation phrase
-``APPLY POPI <MODE>``. Receipt minting requires ``MINT POPI RECEIPT <slug>``. Agent
-receipts also need a qualifying impact record (``popi_impact``) or a public override.
-The blog post, merge proof and shipped date are optional at mint and are set later
-with ``UPDATE POPI RECEIPT <receipt_id>``. Every receipt change is logged in public.
+All routes require the Platform admin bearer token (called server-side by Backroom).
+Writes also check Backroom's operator proof, and record the signed-in operator instead
+of the name in the request when it is valid. Settings updates require optimistic
+concurrency (``expected_version``), an operator ``reason`` (>= 8 chars), ``actor``, and
+the exact confirmation phrase ``APPLY POPI <MODE>``. Receipt minting requires ``MINT
+POPI RECEIPT <slug>``. Agent receipts also need a qualifying impact record
+(``popi_impact``) or a public override. The blog post, merge proof and shipped date are
+optional at mint and are set later with ``UPDATE POPI RECEIPT <receipt_id>``. Every
+receipt change is logged in public.
 """
 
 from __future__ import annotations
 
 import inspect
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, TypeVar
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -57,6 +60,7 @@ from ditto.api_server import popi_economics as economics
 from ditto.api_server import popi_impact
 from ditto.api_server.dependencies import get_price_oracle, get_session
 from ditto.api_server.endpoints.admin_quarantine import require_admin
+from ditto.api_server.operator_proof import OperatorIdentity, observe_operator_proof
 from ditto.api_server.popi_council_loop import (
     PendingCandidatesCursorError,
     build_pending_candidates_page,
@@ -68,14 +72,26 @@ from ditto.db.models import PopiCapability, PopiEvaluation, PopiReceipt
 router = APIRouter(prefix="/admin/popi", tags=["admin"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 AdminDep = Annotated[None, Depends(require_admin)]
+# Backroom's signed-in operator. Writes report whether the proof was there; they do
+# not refuse without it yet.
+_Write = TypeVar("_Write", bound=BaseModel)
+OperatorDep = Annotated[OperatorIdentity, Depends(observe_operator_proof)]
 LimitQuery = Annotated[int, Query(ge=1, le=200)]
 OffsetQuery = Annotated[int, Query(ge=0, le=100_000)]
+
+
+def _signed(payload: _Write, operator: OperatorIdentity) -> _Write:
+    """Replace the name in the request with the verified operator, if there is one."""
+    if operator.actor is None:
+        return payload
+    return payload.model_copy(update={"actor": operator.actor})
 
 
 @router.get("/status", response_model=PopiStatusResponse)
 async def get_popi_status(
     request: Request,
     _admin: AdminDep,
+    operator: OperatorDep,
     session: SessionDep,
 ) -> PopiStatusResponse:
     loop = getattr(request.app.state, "popi_council_loop", None)
@@ -86,7 +102,8 @@ async def get_popi_status(
             mode=values.mode,
             council_loop_enabled=values.council_loop_enabled,
         )
-    return await lane.build_status(session, council_loop=council_runtime)
+    status = await lane.build_status(session, council_loop=council_runtime)
+    return status.model_copy(update={"operator_proof": operator.outcome})
 
 
 @router.get("/pending-candidates", response_model=PopiPendingCandidatePage)
@@ -153,11 +170,14 @@ async def get_popi_infra_costs(
 async def put_popi_infra_costs(
     payload: Sn118InfraCostUpdateRequest,
     _admin: AdminDep,
+    operator: OperatorDep,
     session: SessionDep,
 ) -> Sn118InfraCostScheduleView:
     """Update the SN118 fixed infrastructure cost schedule (CAS + confirmation)."""
     async with session.begin():
-        return await economics.apply_infra_cost_schedule(session, payload)
+        return await economics.apply_infra_cost_schedule(
+            session, _signed(payload, operator)
+        )
 
 
 @router.get("/tracks", response_model=PopiPublicTracksResponse)
@@ -181,10 +201,11 @@ async def get_popi_settings(
 async def put_popi_settings(
     payload: PopiSettingsUpdate,
     _admin: AdminDep,
+    operator: OperatorDep,
     session: SessionDep,
 ) -> PopiSettingsView:
     async with session.begin():
-        return await lane.apply_settings(session, payload)
+        return await lane.apply_settings(session, _signed(payload, operator))
 
 
 @router.get("/receipts", response_model=PopiReceiptPage)
@@ -237,10 +258,13 @@ async def list_popi_receipts(
 async def mint_popi_receipt(
     payload: PopiReceiptMintRequest,
     _admin: AdminDep,
+    operator: OperatorDep,
     session: SessionDep,
 ) -> PopiReceiptRow:
     async with session.begin():
-        return await lane.mint_receipt(session, payload)
+        return await lane.mint_receipt(
+            session, _signed(payload, operator), operator_proof=operator.outcome
+        )
 
 
 @router.get(
@@ -277,10 +301,16 @@ async def update_popi_receipt(
     receipt_id: UUID,
     payload: PopiReceiptUpdateRequest,
     _admin: AdminDep,
+    operator: OperatorDep,
     session: SessionDep,
 ) -> PopiReceiptRow:
     async with session.begin():
-        return await lane.update_receipt(session, receipt_id, payload)
+        return await lane.update_receipt(
+            session,
+            receipt_id,
+            _signed(payload, operator),
+            operator_proof=operator.outcome,
+        )
 
 
 @router.post("/receipts/{receipt_id}/revoke", response_model=PopiReceiptRow)
@@ -288,10 +318,16 @@ async def revoke_popi_receipt(
     receipt_id: UUID,
     payload: PopiReceiptRevokeRequest,
     _admin: AdminDep,
+    operator: OperatorDep,
     session: SessionDep,
 ) -> PopiReceiptRow:
     async with session.begin():
-        return await lane.revoke_receipt(session, receipt_id, payload)
+        return await lane.revoke_receipt(
+            session,
+            receipt_id,
+            _signed(payload, operator),
+            operator_proof=operator.outcome,
+        )
 
 
 @router.get("/impact", response_model=PopiImpactRecordPage)
@@ -319,10 +355,11 @@ async def list_popi_impact_records(
 async def record_popi_impact(
     payload: PopiImpactRecordRequest,
     _admin: AdminDep,
+    operator: OperatorDep,
     session: SessionDep,
 ) -> PopiImpactRecordRow:
     async with session.begin():
-        return await lane.record_impact(session, payload)
+        return await lane.record_impact(session, _signed(payload, operator))
 
 
 @router.get("/capabilities", response_model=PopiCapabilityPage)
@@ -359,10 +396,11 @@ async def list_popi_capabilities(
 async def upsert_popi_capability(
     payload: PopiCapabilityUpsertRequest,
     _admin: AdminDep,
+    operator: OperatorDep,
     session: SessionDep,
 ) -> PopiCapabilityRow:
     async with session.begin():
-        return await lane.upsert_capability(session, payload)
+        return await lane.upsert_capability(session, _signed(payload, operator))
 
 
 @router.get("/evaluations", response_model=PopiEvaluationPage)
@@ -418,15 +456,16 @@ async def list_popi_evaluations(
 async def record_popi_evaluation(
     payload: PopiEvaluationRecordRequest,
     _admin: AdminDep,
+    operator: OperatorDep,
     session: SessionDep,
 ) -> PopiEvaluationRow:
-    effective_payload = payload
+    effective_payload = _signed(payload, operator)
     if (
         payload.council_votes
         and payload.council_billing_mode is None
         and all(v.billing_mode is None for v in payload.council_votes)
     ):
-        effective_payload = payload.model_copy(
+        effective_payload = effective_payload.model_copy(
             update={"council_billing_mode": "manual_local"}
         )
     async with session.begin():
@@ -439,10 +478,13 @@ async def retry_popi_evaluation(
     payload: PopiEvaluationRetryRequest,
     request: Request,
     _admin: AdminDep,
+    operator: OperatorDep,
     session: SessionDep,
 ) -> PopiEvaluationRow:
     async with session.begin():
-        row = await lane.retry_evaluation(session, evaluation_id, payload)
+        row = await lane.retry_evaluation(
+            session, evaluation_id, _signed(payload, operator)
+        )
     loop = getattr(request.app.state, "popi_council_loop", None)
     if loop is not None:
         loop.clear_backoff(row.track, row.submission_id, row.source_sha256)
