@@ -986,6 +986,37 @@ CREATE FUNCTION public.guard_hosted_grading_insert() RETURNS trigger
 
 
 --
+-- Name: guard_popi_contribution_append_only(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.guard_popi_contribution_append_only() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          RAISE EXCEPTION '% is append-only', TG_TABLE_NAME;
+        END $$;
+
+
+--
+-- Name: guard_popi_contribution_task_terms(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.guard_popi_contribution_task_terms() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          IF OLD.closed_at IS NOT NULL OR NEW.closed_at IS NULL OR
+             (to_jsonb(NEW) - ARRAY['closed_at', 'closed_by', 'close_reason'])
+             IS DISTINCT FROM
+             (to_jsonb(OLD) - ARRAY['closed_at', 'closed_by', 'close_reason'])
+          THEN
+            RAISE EXCEPTION 'a published contribution task can only be closed once';
+          END IF;
+          RETURN NEW;
+        END $$;
+
+
+--
 -- Name: guard_popi_impact_records_append_only(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1017,7 +1048,7 @@ CREATE FUNCTION public.guard_popi_receipt_payout_fields() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
         BEGIN
-          IF NEW.receipt_id IS DISTINCT FROM OLD.receipt_id OR NEW.track IS DISTINCT FROM OLD.track OR NEW.miner_coldkey IS DISTINCT FROM OLD.miner_coldkey OR NEW.miner_hotkey IS DISTINCT FROM OLD.miner_hotkey OR NEW.submission_id IS DISTINCT FROM OLD.submission_id OR NEW.source_sha256 IS DISTINCT FROM OLD.source_sha256 OR NEW.impact_tier IS DISTINCT FROM OLD.impact_tier OR NEW.impact_record_id IS DISTINCT FROM OLD.impact_record_id OR NEW.taper_started_at IS DISTINCT FROM OLD.taper_started_at OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+          IF NEW.receipt_id IS DISTINCT FROM OLD.receipt_id OR NEW.track IS DISTINCT FROM OLD.track OR NEW.miner_coldkey IS DISTINCT FROM OLD.miner_coldkey OR NEW.miner_hotkey IS DISTINCT FROM OLD.miner_hotkey OR NEW.submission_id IS DISTINCT FROM OLD.submission_id OR NEW.source_sha256 IS DISTINCT FROM OLD.source_sha256 OR NEW.impact_tier IS DISTINCT FROM OLD.impact_tier OR NEW.impact_record_id IS DISTINCT FROM OLD.impact_record_id OR NEW.taper_started_at IS DISTINCT FROM OLD.taper_started_at OR NEW.created_at IS DISTINCT FROM OLD.created_at OR NEW.contribution_id IS DISTINCT FROM OLD.contribution_id OR NEW.contribution_task_id IS DISTINCT FROM OLD.contribution_task_id OR NEW.contributor_github_user_id IS DISTINCT FROM OLD.contributor_github_user_id THEN
             RAISE EXCEPTION 'popi_receipts payout fields cannot change';
           END IF;
           RETURN NEW;
@@ -7568,6 +7599,106 @@ CREATE TABLE public.popi_capabilities (
 
 
 --
+-- Name: popi_contribution_checks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.popi_contribution_checks (
+    check_id uuid NOT NULL,
+    contribution_id uuid NOT NULL,
+    checked_at timestamp with time zone NOT NULL,
+    merged_at timestamp with time zone,
+    merge_commit_sha text,
+    merged_head_sha text,
+    ditto_approved boolean NOT NULL,
+    reverted boolean NOT NULL,
+    hotkey text,
+    coldkey text,
+    github_link_id uuid,
+    cla_signature_id uuid,
+    blockers jsonb NOT NULL,
+    flags jsonb NOT NULL,
+    evidence jsonb NOT NULL,
+    evidence_sha256 text NOT NULL,
+    CONSTRAINT ck_popi_contribution_checks_popi_contribution_checks_di_767d CHECK ((evidence_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_popi_contribution_checks_popi_contribution_checks_json_check CHECK (((jsonb_typeof(blockers) = 'array'::text) AND (jsonb_typeof(flags) = 'array'::text) AND (jsonb_typeof(evidence) = 'object'::text))),
+    CONSTRAINT ck_popi_contribution_checks_popi_contribution_checks_me_9e43 CHECK ((num_nonnulls(merged_at, merge_commit_sha, merged_head_sha) = ANY (ARRAY[0, 3]))),
+    CONSTRAINT ck_popi_contribution_checks_popi_contribution_checks_pa_a63b CHECK ((num_nonnulls(hotkey, coldkey, github_link_id) = ANY (ARRAY[0, 3])))
+);
+
+
+--
+-- Name: popi_contribution_decisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.popi_contribution_decisions (
+    decision_id uuid NOT NULL,
+    contribution_id uuid NOT NULL,
+    check_id uuid NOT NULL,
+    kind text NOT NULL,
+    source text NOT NULL,
+    tier text,
+    actor text NOT NULL,
+    actor_github_user_id bigint,
+    reason text NOT NULL,
+    council_votes jsonb,
+    created_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_popi_contribution_decisions_popi_contribution_decisi_0369 CHECK (((kind = ANY (ARRAY['propose_tier'::text, 'approve'::text, 'reject'::text])) AND ((kind = 'reject'::text) = (tier IS NULL)))),
+    CONSTRAINT ck_popi_contribution_decisions_popi_contribution_decisi_2951 CHECK ((length(reason) >= 8)),
+    CONSTRAINT ck_popi_contribution_decisions_popi_contribution_decisi_68dd CHECK ((((source = 'council'::text) = (council_votes IS NOT NULL)) AND ((council_votes IS NULL) OR ((jsonb_typeof(council_votes) = 'array'::text) AND (jsonb_array_length(council_votes) >= 2))))),
+    CONSTRAINT ck_popi_contribution_decisions_popi_contribution_decisi_bd42 CHECK (((source = ANY (ARRAY['operator'::text, 'council'::text])) AND ((kind = 'propose_tier'::text) OR ((source = 'operator'::text) AND (actor_github_user_id IS NOT NULL))))),
+    CONSTRAINT ck_popi_contribution_decisions_popi_contribution_decisi_fd9b CHECK (((tier IS NULL) OR (tier = ANY (ARRAY['T1'::text, 'T2'::text, 'T3'::text]))))
+);
+
+
+--
+-- Name: popi_contribution_tasks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.popi_contribution_tasks (
+    task_id uuid NOT NULL,
+    repo text NOT NULL,
+    issue_number integer NOT NULL,
+    slug text NOT NULL,
+    title text NOT NULL,
+    scope text NOT NULL,
+    acceptance_evidence text NOT NULL,
+    max_tier text NOT NULL,
+    task_digest text NOT NULL,
+    published_by text NOT NULL,
+    publish_reason text NOT NULL,
+    published_at timestamp with time zone NOT NULL,
+    closed_at timestamp with time zone,
+    closed_by text,
+    close_reason text,
+    CONSTRAINT ck_popi_contribution_tasks_popi_contribution_tasks_closed_check CHECK ((num_nonnulls(closed_at, closed_by, close_reason) = ANY (ARRAY[0, 3]))),
+    CONSTRAINT ck_popi_contribution_tasks_popi_contribution_tasks_digest_check CHECK ((task_digest ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_popi_contribution_tasks_popi_contribution_tasks_issue_check CHECK ((issue_number > 0)),
+    CONSTRAINT ck_popi_contribution_tasks_popi_contribution_tasks_repo_check CHECK (((repo = lower(repo)) AND ((length(repo) >= 3) AND (length(repo) <= 200)))),
+    CONSTRAINT ck_popi_contribution_tasks_popi_contribution_tasks_slug_check CHECK ((slug ~ '^[a-z0-9][a-z0-9_-]{1,95}$'::text)),
+    CONSTRAINT ck_popi_contribution_tasks_popi_contribution_tasks_terms_check CHECK ((((length(title) >= 1) AND (length(title) <= 200)) AND ((length(scope) >= 1) AND (length(scope) <= 4000)) AND ((length(acceptance_evidence) >= 1) AND (length(acceptance_evidence) <= 4000)))),
+    CONSTRAINT ck_popi_contribution_tasks_popi_contribution_tasks_tier_check CHECK ((max_tier = ANY (ARRAY['T1'::text, 'T2'::text, 'T3'::text])))
+);
+
+
+--
+-- Name: popi_contributions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.popi_contributions (
+    contribution_id uuid NOT NULL,
+    task_id uuid NOT NULL,
+    repo text NOT NULL,
+    pr_number integer NOT NULL,
+    github_user_id bigint NOT NULL,
+    github_login text NOT NULL,
+    pr_created_at timestamp with time zone NOT NULL,
+    registered_by text NOT NULL,
+    registered_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_popi_contributions_popi_contributions_pr_check CHECK (((repo = lower(repo)) AND (pr_number > 0) AND (github_user_id > 0)))
+);
+
+
+--
 -- Name: popi_evaluations; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -7733,8 +7864,17 @@ CREATE TABLE public.popi_receipts (
     impact_override_reason text,
     taper_started_at timestamp with time zone DEFAULT now() NOT NULL,
     version integer DEFAULT 1 NOT NULL,
+    contribution_id uuid,
+    contribution_task_id uuid,
+    contributor_github_user_id bigint,
     CONSTRAINT ck_popi_receipts_popi_receipts_attestation_sha_check CHECK ((private_merge_attestation_sha ~ '^[0-9a-f]{64}$'::text)),
     CONSTRAINT ck_popi_receipts_popi_receipts_coldkey_check CHECK (((length(miner_coldkey) >= 1) AND (length(miner_coldkey) <= 128))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_contribution_check CHECK ((num_nonnulls(contribution_id, contribution_task_id, contributor_github_user_id) =
+CASE
+    WHEN (track = 'merged_contribution'::text) THEN 3
+    ELSE 0
+END)),
+    CONSTRAINT ck_popi_receipts_popi_receipts_contribution_proof_check CHECK (((track <> 'merged_contribution'::text) OR (private_merge_attestation_sha IS NOT NULL))),
     CONSTRAINT ck_popi_receipts_popi_receipts_disclosure_channel_check CHECK (((disclosure_channel IS NULL) OR (disclosure_channel = ANY (ARRAY['public'::text, 'private_advisory_or_encrypted_submission'::text])))),
     CONSTRAINT ck_popi_receipts_popi_receipts_generator_semver_check CHECK (((generator_semver IS NULL) OR (generator_semver ~ '^[0-9]+\.[0-9]+\.[0-9]+$'::text))),
     CONSTRAINT ck_popi_receipts_popi_receipts_hotkey_check CHECK (((length(miner_hotkey) >= 1) AND (length(miner_hotkey) <= 128))),
@@ -7748,7 +7888,7 @@ CREATE TABLE public.popi_receipts (
     CONSTRAINT ck_popi_receipts_popi_receipts_target_repo_check CHECK (((target_repo IS NULL) OR ((length(target_repo) >= 1) AND (length(target_repo) <= 200)))),
     CONSTRAINT ck_popi_receipts_popi_receipts_tier_check CHECK ((impact_tier = ANY (ARRAY['T1'::text, 'T2'::text, 'T3'::text]))),
     CONSTRAINT ck_popi_receipts_popi_receipts_title_check CHECK (((length(feature_title) >= 1) AND (length(feature_title) <= 200))),
-    CONSTRAINT ck_popi_receipts_popi_receipts_track_check CHECK ((track = ANY (ARRAY['agent'::text, 'generator'::text, 'mac_runner_security'::text]))),
+    CONSTRAINT ck_popi_receipts_popi_receipts_track_check CHECK ((track = ANY (ARRAY['agent'::text, 'generator'::text, 'mac_runner_security'::text, 'merged_contribution'::text]))),
     CONSTRAINT ck_popi_receipts_popi_receipts_url_check CHECK (((length(blog_post_url) >= 1) AND (length(blog_post_url) <= 512))),
     CONSTRAINT ck_popi_receipts_popi_receipts_version_check CHECK ((version >= 1))
 );
@@ -7791,11 +7931,15 @@ CREATE TABLE public.popi_settings (
     track_instructions jsonb,
     council_loop_enabled boolean DEFAULT true NOT NULL,
     impact_thresholds jsonb,
+    contribution_popi_share_bps integer DEFAULT 0 NOT NULL,
+    contribution_policy jsonb,
     CONSTRAINT ck_popi_settings_popi_settings_agent_bps_check CHECK (((agent_popi_share_bps >= 0) AND (agent_popi_share_bps <= 10000))),
     CONSTRAINT ck_popi_settings_popi_settings_agent_floor_check CHECK (((agent_gate_quality_floor >= (0)::double precision) AND (agent_gate_quality_floor <= (1.0)::double precision))),
     CONSTRAINT ck_popi_settings_popi_settings_agent_stage1_quorum_check CHECK (((agent_stage1_quorum >= 1) AND (agent_stage1_quorum <= 3))),
     CONSTRAINT ck_popi_settings_popi_settings_agent_target_check CHECK (((agent_target_active_credits > (0)::double precision) AND (agent_target_active_credits <= (100000)::double precision))),
-    CONSTRAINT ck_popi_settings_popi_settings_bucket_sum_check CHECK (((((agent_popi_share_bps + generator_pobi_share_bps) + security_popi_share_bps) + gate_slice_share_bps) = 10000)),
+    CONSTRAINT ck_popi_settings_popi_settings_bucket_sum_check CHECK ((((((agent_popi_share_bps + generator_pobi_share_bps) + security_popi_share_bps) + gate_slice_share_bps) + contribution_popi_share_bps) = 10000)),
+    CONSTRAINT ck_popi_settings_popi_settings_contribution_bps_check CHECK (((contribution_popi_share_bps >= 0) AND (contribution_popi_share_bps <= 10000))),
+    CONSTRAINT ck_popi_settings_popi_settings_contribution_policy_check CHECK (((contribution_policy IS NULL) OR (jsonb_typeof(contribution_policy) = 'object'::text))),
     CONSTRAINT ck_popi_settings_popi_settings_gate_bps_check CHECK (((gate_slice_share_bps >= 0) AND (gate_slice_share_bps <= 10000))),
     CONSTRAINT ck_popi_settings_popi_settings_gate_target_check CHECK (((gate_target_active_submissions >= 1) AND (gate_target_active_submissions <= 10000))),
     CONSTRAINT ck_popi_settings_popi_settings_gate_window_check CHECK (((gate_window_days >= 1) AND (gate_window_days <= 365))),
@@ -13687,6 +13831,38 @@ ALTER TABLE ONLY public.popi_capabilities
 
 
 --
+-- Name: popi_contribution_checks pk_popi_contribution_checks; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_contribution_checks
+    ADD CONSTRAINT pk_popi_contribution_checks PRIMARY KEY (check_id);
+
+
+--
+-- Name: popi_contribution_decisions pk_popi_contribution_decisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_contribution_decisions
+    ADD CONSTRAINT pk_popi_contribution_decisions PRIMARY KEY (decision_id);
+
+
+--
+-- Name: popi_contribution_tasks pk_popi_contribution_tasks; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_contribution_tasks
+    ADD CONSTRAINT pk_popi_contribution_tasks PRIMARY KEY (task_id);
+
+
+--
+-- Name: popi_contributions pk_popi_contributions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_contributions
+    ADD CONSTRAINT pk_popi_contributions PRIMARY KEY (contribution_id);
+
+
+--
 -- Name: popi_evaluations pk_popi_evaluations; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -14348,6 +14524,38 @@ ALTER TABLE ONLY public.validator_weights_fold_history
 
 ALTER TABLE ONLY public.watcher_events
     ADD CONSTRAINT pk_watcher_events PRIMARY KEY (seq);
+
+
+--
+-- Name: popi_contribution_checks popi_contribution_checks_identity_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_contribution_checks
+    ADD CONSTRAINT popi_contribution_checks_identity_uq UNIQUE (check_id, contribution_id);
+
+
+--
+-- Name: popi_contribution_tasks popi_contribution_tasks_slug_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_contribution_tasks
+    ADD CONSTRAINT popi_contribution_tasks_slug_uq UNIQUE (slug);
+
+
+--
+-- Name: popi_contributions popi_contributions_identity_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_contributions
+    ADD CONSTRAINT popi_contributions_identity_uq UNIQUE (contribution_id, task_id, github_user_id);
+
+
+--
+-- Name: popi_contributions popi_contributions_pr_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_contributions
+    ADD CONSTRAINT popi_contributions_pr_uq UNIQUE (repo, pr_number);
 
 
 --
@@ -16896,6 +17104,34 @@ CREATE INDEX popi_capabilities_track_shipped_idx ON public.popi_capabilities USI
 
 
 --
+-- Name: popi_contribution_checks_latest_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_contribution_checks_latest_idx ON public.popi_contribution_checks USING btree (contribution_id, checked_at);
+
+
+--
+-- Name: popi_contribution_decisions_contribution_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_contribution_decisions_contribution_idx ON public.popi_contribution_decisions USING btree (contribution_id, created_at);
+
+
+--
+-- Name: popi_contribution_tasks_open_issue_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX popi_contribution_tasks_open_issue_uq ON public.popi_contribution_tasks USING btree (repo, issue_number) WHERE (closed_at IS NULL);
+
+
+--
+-- Name: popi_contributions_task_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX popi_contributions_task_idx ON public.popi_contributions USING btree (task_id);
+
+
+--
 -- Name: popi_evaluations_evaluated_at_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -16949,6 +17185,13 @@ CREATE UNIQUE INDEX popi_impact_records_root_uq ON public.popi_impact_records US
 --
 
 CREATE INDEX popi_receipt_audit_receipt_idx ON public.popi_receipt_audit USING btree (receipt_id, id);
+
+
+--
+-- Name: popi_receipts_active_contribution_task_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX popi_receipts_active_contribution_task_uq ON public.popi_receipts USING btree (contribution_task_id) WHERE ((contribution_task_id IS NOT NULL) AND (revoked_at IS NULL));
 
 
 --
@@ -18384,6 +18627,69 @@ CREATE TRIGGER miner_github_operator_revocations_immutable BEFORE DELETE OR UPDA
 --
 
 CREATE TRIGGER miner_github_operator_revocations_no_truncate BEFORE TRUNCATE ON public.miner_github_operator_revocations FOR EACH STATEMENT EXECUTE FUNCTION public.contributor_identity_immutable();
+
+
+--
+-- Name: popi_contribution_checks popi_contribution_checks_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER popi_contribution_checks_immutable BEFORE DELETE OR UPDATE ON public.popi_contribution_checks FOR EACH ROW EXECUTE FUNCTION public.guard_popi_contribution_append_only();
+
+
+--
+-- Name: popi_contribution_checks popi_contribution_checks_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER popi_contribution_checks_no_truncate BEFORE TRUNCATE ON public.popi_contribution_checks FOR EACH STATEMENT EXECUTE FUNCTION public.guard_popi_contribution_append_only();
+
+
+--
+-- Name: popi_contribution_decisions popi_contribution_decisions_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER popi_contribution_decisions_immutable BEFORE DELETE OR UPDATE ON public.popi_contribution_decisions FOR EACH ROW EXECUTE FUNCTION public.guard_popi_contribution_append_only();
+
+
+--
+-- Name: popi_contribution_decisions popi_contribution_decisions_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER popi_contribution_decisions_no_truncate BEFORE TRUNCATE ON public.popi_contribution_decisions FOR EACH STATEMENT EXECUTE FUNCTION public.guard_popi_contribution_append_only();
+
+
+--
+-- Name: popi_contribution_tasks popi_contribution_tasks_no_delete; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER popi_contribution_tasks_no_delete BEFORE DELETE ON public.popi_contribution_tasks FOR EACH ROW EXECUTE FUNCTION public.guard_popi_contribution_append_only();
+
+
+--
+-- Name: popi_contribution_tasks popi_contribution_tasks_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER popi_contribution_tasks_no_truncate BEFORE TRUNCATE ON public.popi_contribution_tasks FOR EACH STATEMENT EXECUTE FUNCTION public.guard_popi_contribution_append_only();
+
+
+--
+-- Name: popi_contribution_tasks popi_contribution_tasks_terms; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER popi_contribution_tasks_terms BEFORE UPDATE ON public.popi_contribution_tasks FOR EACH ROW EXECUTE FUNCTION public.guard_popi_contribution_task_terms();
+
+
+--
+-- Name: popi_contributions popi_contributions_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER popi_contributions_immutable BEFORE DELETE OR UPDATE ON public.popi_contributions FOR EACH ROW EXECUTE FUNCTION public.guard_popi_contribution_append_only();
+
+
+--
+-- Name: popi_contributions popi_contributions_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER popi_contributions_no_truncate BEFORE TRUNCATE ON public.popi_contributions FOR EACH STATEMENT EXECUTE FUNCTION public.guard_popi_contribution_append_only();
 
 
 --
@@ -20593,6 +20899,46 @@ ALTER TABLE ONLY public.popi_capabilities
 
 
 --
+-- Name: popi_contribution_checks popi_contribution_checks_cla_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_contribution_checks
+    ADD CONSTRAINT popi_contribution_checks_cla_fkey FOREIGN KEY (cla_signature_id) REFERENCES public.cla_signatures(signature_id);
+
+
+--
+-- Name: popi_contribution_checks popi_contribution_checks_contribution_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_contribution_checks
+    ADD CONSTRAINT popi_contribution_checks_contribution_fkey FOREIGN KEY (contribution_id) REFERENCES public.popi_contributions(contribution_id);
+
+
+--
+-- Name: popi_contribution_checks popi_contribution_checks_link_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_contribution_checks
+    ADD CONSTRAINT popi_contribution_checks_link_fkey FOREIGN KEY (github_link_id) REFERENCES public.miner_github_links(link_id);
+
+
+--
+-- Name: popi_contribution_decisions popi_contribution_decisions_check_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_contribution_decisions
+    ADD CONSTRAINT popi_contribution_decisions_check_fkey FOREIGN KEY (check_id, contribution_id) REFERENCES public.popi_contribution_checks(check_id, contribution_id);
+
+
+--
+-- Name: popi_contributions popi_contributions_task_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_contributions
+    ADD CONSTRAINT popi_contributions_task_fkey FOREIGN KEY (task_id) REFERENCES public.popi_contribution_tasks(task_id);
+
+
+--
 -- Name: popi_impact_records popi_impact_records_evaluation_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -20622,6 +20968,14 @@ ALTER TABLE ONLY public.popi_impact_records
 
 ALTER TABLE ONLY public.popi_receipt_audit
     ADD CONSTRAINT popi_receipt_audit_receipt_fkey FOREIGN KEY (receipt_id) REFERENCES public.popi_receipts(receipt_id);
+
+
+--
+-- Name: popi_receipts popi_receipts_contribution_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.popi_receipts
+    ADD CONSTRAINT popi_receipts_contribution_fkey FOREIGN KEY (contribution_id, contribution_task_id, contributor_github_user_id) REFERENCES public.popi_contributions(contribution_id, task_id, github_user_id);
 
 
 --

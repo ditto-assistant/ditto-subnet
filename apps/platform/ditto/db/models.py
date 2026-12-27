@@ -18471,6 +18471,9 @@ class PopiSettings(Base):
     gate_slice_share_bps: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1200
     )
+    contribution_popi_share_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
     agent_target_active_credits: Mapped[float] = mapped_column(
         Float, nullable=False, default=10.0
     )
@@ -18523,6 +18526,9 @@ class PopiSettings(Base):
         JSONB, nullable=True, default=None
     )
     impact_thresholds: Mapped[dict | None] = mapped_column(
+        JSONB, nullable=True, default=None
+    )
+    contribution_policy: Mapped[dict | None] = mapped_column(
         JSONB, nullable=True, default=None
     )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -18640,6 +18646,16 @@ class PopiReceipt(Base):
         nullable=True,
     )
     impact_override_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Set together, and only on ``merged_contribution`` receipts.
+    contribution_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True), nullable=True
+    )
+    contribution_task_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True), nullable=True
+    )
+    contributor_github_user_id: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True
+    )
     minted_by: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
@@ -18647,8 +18663,30 @@ class PopiReceipt(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "track IN ('agent', 'generator', 'mac_runner_security')",
+            "track IN ('agent', 'generator', 'mac_runner_security', "
+            "'merged_contribution')",
             name="popi_receipts_track_check",
+        ),
+        ForeignKeyConstraint(
+            ["contribution_id", "contribution_task_id", "contributor_github_user_id"],
+            [
+                "popi_contributions.contribution_id",
+                "popi_contributions.task_id",
+                "popi_contributions.github_user_id",
+            ],
+            name="popi_receipts_contribution_fkey",
+            use_alter=True,
+        ),
+        CheckConstraint(
+            "num_nonnulls(contribution_id, contribution_task_id, "
+            "contributor_github_user_id) = "
+            "CASE WHEN track = 'merged_contribution' THEN 3 ELSE 0 END",
+            name="popi_receipts_contribution_check",
+        ),
+        CheckConstraint(
+            "track <> 'merged_contribution' "
+            "OR private_merge_attestation_sha IS NOT NULL",
+            name="popi_receipts_contribution_proof_check",
         ),
         CheckConstraint(
             "length(miner_coldkey) BETWEEN 1 AND 128",
@@ -18722,6 +18760,255 @@ class PopiReceipt(Base):
         Index("popi_receipts_track_shipped_idx", "track", "shipped_at"),
         Index("popi_receipts_coldkey_shipped_idx", "miner_coldkey", "shipped_at"),
         Index("popi_receipts_hotkey_idx", "miner_hotkey"),
+        Index(
+            "popi_receipts_active_contribution_task_uq",
+            "contribution_task_id",
+            unique=True,
+            postgresql_where=text(
+                "contribution_task_id IS NOT NULL AND revoked_at IS NULL"
+            ),
+        ),
+    )
+
+
+class PopiContributionTask(Base):
+    """One contribution task Ditto published in advance. Closing it is one-way."""
+
+    __tablename__ = "popi_contribution_tasks"
+
+    task_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    repo: Mapped[str] = mapped_column(Text, nullable=False)
+    issue_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    slug: Mapped[str] = mapped_column(Text, nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    scope: Mapped[str] = mapped_column(Text, nullable=False)
+    acceptance_evidence: Mapped[str] = mapped_column(Text, nullable=False)
+    max_tier: Mapped[str] = mapped_column(Text, nullable=False)
+    task_digest: Mapped[str] = mapped_column(Text, nullable=False)
+    published_by: Mapped[str] = mapped_column(Text, nullable=False)
+    publish_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    published_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    closed_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    close_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "repo = lower(repo) AND length(repo) BETWEEN 3 AND 200",
+            name="popi_contribution_tasks_repo_check",
+        ),
+        CheckConstraint("issue_number > 0", name="popi_contribution_tasks_issue_check"),
+        CheckConstraint(
+            "slug ~ '^[a-z0-9][a-z0-9_-]{1,95}$'",
+            name="popi_contribution_tasks_slug_check",
+        ),
+        CheckConstraint(
+            "length(title) BETWEEN 1 AND 200 AND length(scope) BETWEEN 1 AND 4000 "
+            "AND length(acceptance_evidence) BETWEEN 1 AND 4000",
+            name="popi_contribution_tasks_terms_check",
+        ),
+        CheckConstraint(
+            "max_tier IN ('T1', 'T2', 'T3')",
+            name="popi_contribution_tasks_tier_check",
+        ),
+        CheckConstraint(
+            "task_digest ~ '^[0-9a-f]{64}$'",
+            name="popi_contribution_tasks_digest_check",
+        ),
+        CheckConstraint(
+            "num_nonnulls(closed_at, closed_by, close_reason) IN (0, 3)",
+            name="popi_contribution_tasks_closed_check",
+        ),
+        UniqueConstraint("slug", name="popi_contribution_tasks_slug_uq"),
+        Index(
+            "popi_contribution_tasks_open_issue_uq",
+            "repo",
+            "issue_number",
+            unique=True,
+            postgresql_where=text("closed_at IS NULL"),
+        ),
+    )
+
+
+class PopiContribution(Base):
+    """One pull request offered for one published task. Append-only."""
+
+    __tablename__ = "popi_contributions"
+
+    contribution_id: Mapped[UUID] = mapped_column(
+        SaUUID(as_uuid=True), primary_key=True
+    )
+    task_id: Mapped[UUID] = mapped_column(
+        SaUUID(as_uuid=True),
+        ForeignKey(
+            "popi_contribution_tasks.task_id", name="popi_contributions_task_fkey"
+        ),
+        nullable=False,
+    )
+    repo: Mapped[str] = mapped_column(Text, nullable=False)
+    pr_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    github_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    github_login: Mapped[str] = mapped_column(Text, nullable=False)
+    pr_created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    registered_by: Mapped[str] = mapped_column(Text, nullable=False)
+    registered_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "repo = lower(repo) AND pr_number > 0 AND github_user_id > 0",
+            name="popi_contributions_pr_check",
+        ),
+        UniqueConstraint("repo", "pr_number", name="popi_contributions_pr_uq"),
+        UniqueConstraint(
+            "contribution_id",
+            "task_id",
+            "github_user_id",
+            name="popi_contributions_identity_uq",
+        ),
+        Index("popi_contributions_task_idx", "task_id"),
+    )
+
+
+class PopiContributionCheck(Base):
+    """What GitHub, the identity link and the agreement said at one time."""
+
+    __tablename__ = "popi_contribution_checks"
+
+    check_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    contribution_id: Mapped[UUID] = mapped_column(
+        SaUUID(as_uuid=True),
+        ForeignKey(
+            "popi_contributions.contribution_id",
+            name="popi_contribution_checks_contribution_fkey",
+        ),
+        nullable=False,
+    )
+    checked_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    merged_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    merge_commit_sha: Mapped[str | None] = mapped_column(Text, nullable=True)
+    merged_head_sha: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ditto_approved: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    reverted: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    hotkey: Mapped[str | None] = mapped_column(Text, nullable=True)
+    coldkey: Mapped[str | None] = mapped_column(Text, nullable=True)
+    github_link_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True),
+        ForeignKey(
+            "miner_github_links.link_id", name="popi_contribution_checks_link_fkey"
+        ),
+        nullable=True,
+    )
+    cla_signature_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True),
+        ForeignKey(
+            "cla_signatures.signature_id", name="popi_contribution_checks_cla_fkey"
+        ),
+        nullable=True,
+    )
+    blockers: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    flags: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    evidence: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    evidence_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "num_nonnulls(merged_at, merge_commit_sha, merged_head_sha) IN (0, 3)",
+            name="popi_contribution_checks_merge_check",
+        ),
+        CheckConstraint(
+            "num_nonnulls(hotkey, coldkey, github_link_id) IN (0, 3)",
+            name="popi_contribution_checks_payee_check",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(blockers) = 'array' AND jsonb_typeof(flags) = 'array' "
+            "AND jsonb_typeof(evidence) = 'object'",
+            name="popi_contribution_checks_json_check",
+        ),
+        CheckConstraint(
+            "evidence_sha256 ~ '^[0-9a-f]{64}$'",
+            name="popi_contribution_checks_digest_check",
+        ),
+        UniqueConstraint(
+            "check_id",
+            "contribution_id",
+            name="popi_contribution_checks_identity_uq",
+        ),
+        Index("popi_contribution_checks_latest_idx", "contribution_id", "checked_at"),
+    )
+
+
+class PopiContributionDecision(Base):
+    """A tier proposal, approval or rejection bound to one check. Append-only."""
+
+    __tablename__ = "popi_contribution_decisions"
+
+    decision_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    contribution_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    check_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    tier: Mapped[str | None] = mapped_column(Text, nullable=True)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    actor_github_user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    council_votes: Mapped[list | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('propose_tier', 'approve', 'reject') "
+            "AND (kind = 'reject') = (tier IS NULL)",
+            name="popi_contribution_decisions_kind_check",
+        ),
+        CheckConstraint(
+            "tier IS NULL OR tier IN ('T1', 'T2', 'T3')",
+            name="popi_contribution_decisions_tier_check",
+        ),
+        CheckConstraint(
+            "source IN ('operator', 'council') AND (kind = 'propose_tier' "
+            "OR (source = 'operator' AND actor_github_user_id IS NOT NULL))",
+            name="popi_contribution_decisions_source_check",
+        ),
+        # A council proposal carries the votes it came from; nothing else may.
+        CheckConstraint(
+            "(source = 'council') = (council_votes IS NOT NULL) "
+            "AND (council_votes IS NULL OR (jsonb_typeof(council_votes) = 'array' "
+            "AND jsonb_array_length(council_votes) >= 2))",
+            name="popi_contribution_decisions_votes_check",
+        ),
+        CheckConstraint(
+            "length(reason) >= 8",
+            name="popi_contribution_decisions_reason_check",
+        ),
+        ForeignKeyConstraint(
+            ["check_id", "contribution_id"],
+            [
+                "popi_contribution_checks.check_id",
+                "popi_contribution_checks.contribution_id",
+            ],
+            name="popi_contribution_decisions_check_fkey",
+        ),
+        Index(
+            "popi_contribution_decisions_contribution_idx",
+            "contribution_id",
+            "created_at",
+        ),
     )
 
 

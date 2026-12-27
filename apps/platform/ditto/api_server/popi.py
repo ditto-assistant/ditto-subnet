@@ -3,9 +3,10 @@
 Implements:
 1. Sybil-proof time-tapered lifetime weighting (Power-Law Royalty & Exponential
    Half-Life) summed linearly per miner hotkey across non-revoked receipts.
-2. Four-bucket emission allocation (Agent PoPI, Generator PoBI, Mac Runner
-   Security PoPI, and Researchability Gate Engagement Slice) with dynamic
-   innovation-scaled utilization and burn.
+2. Emission allocation across the Agent PoPI, Generator PoBI, Mac Runner
+   Security PoPI and Researchability Gate buckets, plus a merged-contribution
+   bucket that is absent while its share is 0, with dynamic innovation-scaled
+   utilization and burn.
 3. Multi-Model Council consensus resolution (unanimous accept/reject, split-vote
    tiebreaker escalation, conservative/median tier selection).
 4. CAS-guarded settings updates, receipt mint, update and revocation (each logged
@@ -36,6 +37,7 @@ from ditto.api_models.popi import (
     DEFAULT_SECURITY_TARGET_REPOS,
     DEFAULT_TIER_CREDITS,
     MAC_RUNNER_SECURITY_TARGET_REPO,
+    MERGED_CONTRIBUTION_TRACK,
     POPI_TRACKS,
     PRIVATE_DISCLOSURE_CHANNEL,
     RECEIPT_STATE_LABELS,
@@ -43,6 +45,7 @@ from ditto.api_models.popi import (
     PopiBucketUtilization,
     PopiCapabilityRow,
     PopiCapabilityUpsertRequest,
+    PopiContributionPolicy,
     PopiCouncilBillingMode,
     PopiCouncilEvalBillingMode,
     PopiCouncilLoopRuntime,
@@ -77,6 +80,7 @@ from ditto.api_models.popi import (
     PopiWeightDiffEntry,
     PopiWeightEnvelope,
     build_security_track_policy,
+    contribution_share_confirmation,
     default_track_instructions,
     popi_settings_confirmation,
 )
@@ -228,6 +232,59 @@ def _bucket_utilization(
     )
 
 
+def contribution_active_credits(
+    receipts: Sequence[PopiReceipt],
+    *,
+    settings: PopiSettingsValues,
+    as_of: datetime,
+) -> dict[str, float]:
+    """Tapered merged-contribution credits per hotkey, capped per person.
+
+    GitHub accounts and coldkeys that share a receipt are one person, however
+    many receipts connect them, so splitting work across keys does not raise the
+    cap. Credits over the cap are left out until older ones taper.
+    """
+    now_utc = as_of.astimezone(UTC) if as_of.tzinfo else as_of.replace(tzinfo=UTC)
+    parent: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def find(node: tuple[str, str]) -> tuple[str, str]:
+        parent.setdefault(node, node)
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    held: list[tuple[tuple[str, str], str, float]] = []
+    # Revoked receipts earn nothing but still show which keys are one person.
+    # The order is fixed so every reader sums the same floats alike.
+    for receipt in sorted(
+        (r for r in receipts if r.track == MERGED_CONTRIBUTION_TRACK),
+        key=lambda r: (receipt_clock_start(r), str(r.receipt_id)),
+    ):
+        coldkey = ("coldkey", receipt.miner_coldkey)
+        account = ("github", str(receipt.contributor_github_user_id))
+        parent[find(account)] = find(coldkey)
+        if receipt.revoked_at is not None:
+            continue
+        started = receipt_clock_start(receipt)
+        age_days = max(0.0, (now_utc - started).total_seconds() / 86400.0)
+        tier: PopiImpactTier = receipt.impact_tier  # type: ignore[assignment]
+        credit = float(settings.tier_credits[tier]) * compute_taper(age_days, settings)
+        if credit > 0.0:
+            held.append((coldkey, receipt.miner_hotkey, credit))
+
+    totals: dict[tuple[str, str], float] = {}
+    for coldkey, _, credit in held:
+        person = find(coldkey)
+        totals[person] = totals.get(person, 0.0) + credit
+    cap = settings.contribution_policy.max_active_credits_per_person
+    credits: dict[str, float] = {}
+    for coldkey, hotkey, credit in held:
+        scale = min(1.0, cap / totals[find(coldkey)])
+        credits[hotkey] = credits.get(hotkey, 0.0) + credit * scale
+    return credits
+
+
 def compute_popi_weights(
     *,
     receipts: Sequence[PopiReceipt],
@@ -252,6 +309,10 @@ def compute_popi_weights(
     bps share (further scaled by ``(10000 - min_burn_bps) / 10000``). Any
     unutilized capacity accrues to ``burn_fraction`` (routed to the burn UID)
     instead of overpaying capital.
+
+    The merged-contribution bucket takes part only while it has a share. At zero
+    it is absent from every output, so the served envelope is byte for byte what
+    it was before the bucket existed, whatever receipts are stored.
     """
     now_utc = as_of.astimezone(UTC) if as_of.tzinfo else as_of.replace(tzinfo=UTC)
     window_start = now_utc - timedelta(days=settings.gate_window_days)
@@ -320,6 +381,23 @@ def compute_popi_weights(
     gen_total = sum(gen_raw.values())
     security_total = sum(security_raw.values())
     gate_total = sum(gate_raw.values())
+    pays_contributions = settings.contribution_popi_share_bps > 0
+    contribution_raw = (
+        contribution_active_credits(receipts, settings=settings, as_of=now_utc)
+        if pays_contributions
+        else {}
+    )
+    contribution_total = sum(contribution_raw.values())
+    contribution_counts: dict[str, int] = {}
+    if pays_contributions:
+        for receipt in receipts:
+            if (
+                receipt.track == MERGED_CONTRIBUTION_TRACK
+                and receipt.revoked_at is None
+            ):
+                hk = receipt.miner_hotkey
+                coldkey_by_hotkey.setdefault(hk, receipt.miner_coldkey)
+                contribution_counts[hk] = contribution_counts.get(hk, 0) + 1
 
     min_burn_scale = (BASIS_POINT_SCALE - settings.min_burn_bps) / BASIS_POINT_SCALE
     agent_share, agent_util = _bucket_utilization(
@@ -348,6 +426,15 @@ def compute_popi_weights(
     )
 
     total_paid_share = agent_share + gen_share + security_share + gate_share
+    contribution_share = 0.0
+    if pays_contributions:
+        contribution_share, contribution_util = _bucket_utilization(
+            bucket_bps=settings.contribution_popi_share_bps,
+            active_load=contribution_total,
+            target=float(settings.contribution_policy.target_active_credits),
+            min_burn_scale=min_burn_scale,
+        )
+        total_paid_share += contribution_share
     burn_fraction = min(1.0, max(0.0, 1.0 - total_paid_share))
     effective_burn_bps = min(
         BASIS_POINT_SCALE, max(0, round(burn_fraction * BASIS_POINT_SCALE))
@@ -358,6 +445,8 @@ def compute_popi_weights(
         "security_popi": security_util,
         "gate_slice": gate_util,
     }
+    if pays_contributions:
+        bucket_utilization["contribution_popi"] = contribution_util
 
     if total_paid_share <= 0.0:
         return PopiWeightComputation(
@@ -368,6 +457,7 @@ def compute_popi_weights(
                 "generator_pobi": 0.0,
                 "security_popi": 0.0,
                 "gate_slice": 0.0,
+                **({"contribution_popi": 0.0} if pays_contributions else {}),
             },
             burn_fraction=1.0,
             effective_burn_bps=BASIS_POINT_SCALE,
@@ -375,7 +465,11 @@ def compute_popi_weights(
         )
 
     all_hotkeys = sorted(
-        set(agent_raw) | set(gen_raw) | set(security_raw) | set(gate_raw)
+        set(agent_raw)
+        | set(gen_raw)
+        | set(security_raw)
+        | set(gate_raw)
+        | set(contribution_raw)
     )
     weights: dict[str, float] = {}
     rows: list[PopiMinerWeightRow] = []
@@ -397,7 +491,12 @@ def compute_popi_weights(
             if gate_total > 0.0
             else 0.0
         )
-        total_w = a_w + g_w + sec_w + gate_w
+        contribution_w = (
+            (contribution_raw.get(hk, 0.0) / contribution_total) * contribution_share
+            if contribution_total > 0.0
+            else 0.0
+        )
+        total_w = a_w + g_w + sec_w + gate_w + contribution_w
         if total_w <= 0.0:
             continue
         weights[hk] = total_w
@@ -408,11 +507,13 @@ def compute_popi_weights(
                 agent_popi_weight=a_w,
                 generator_pobi_weight=g_w,
                 security_popi_weight=sec_w,
+                contribution_popi_weight=contribution_w,
                 gate_slice_weight=gate_w,
                 total_weight=total_w,
                 active_agent_receipts=agent_counts.get(hk, 0),
                 active_generator_receipts=gen_counts.get(hk, 0),
                 active_security_receipts=security_counts.get(hk, 0),
+                active_contribution_receipts=contribution_counts.get(hk, 0),
                 gate_slice_submissions=gate_counts.get(hk, 0),
             )
         )
@@ -426,6 +527,7 @@ def compute_popi_weights(
             "generator_pobi": gen_share,
             "security_popi": security_share,
             "gate_slice": gate_share,
+            **({"contribution_popi": contribution_share} if pays_contributions else {}),
         },
         burn_fraction=burn_fraction,
         effective_burn_bps=effective_burn_bps,
@@ -489,6 +591,7 @@ def _row_to_settings_values(row: PopiSettings | None) -> PopiSettingsValues:
         generator_pobi_share_bps=row.generator_pobi_share_bps,
         security_popi_share_bps=row.security_popi_share_bps,
         gate_slice_share_bps=row.gate_slice_share_bps,
+        contribution_popi_share_bps=row.contribution_popi_share_bps,
         agent_target_active_credits=row.agent_target_active_credits,
         generator_target_active_credits=row.generator_target_active_credits,
         security_target_active_credits=row.security_target_active_credits,
@@ -512,6 +615,9 @@ def _row_to_settings_values(row: PopiSettings | None) -> PopiSettingsValues:
         track_instructions=_parse_track_instructions_json(row.track_instructions),
         impact_thresholds=PopiImpactThresholds.model_validate(
             row.impact_thresholds or {}
+        ),
+        contribution_policy=PopiContributionPolicy.model_validate(
+            row.contribution_policy or {}
         ),
     )
 
@@ -551,6 +657,66 @@ async def load_settings(
     return _row_to_settings_values(row), row
 
 
+def _merge_contribution_settings(
+    settings: PopiSettingsValues,
+    before: PopiSettingsValues,
+    payload: PopiSettingsUpdate,
+) -> PopiSettingsValues:
+    """Keep contribution fields a client left out, and guard giving it a share.
+
+    A client that predates the track must not reset its policy or its share.
+    """
+    sent = settings.model_fields_set
+    share = (
+        settings.contribution_popi_share_bps
+        if "contribution_popi_share_bps" in sent
+        else before.contribution_popi_share_bps
+    )
+    policy = before.contribution_policy
+    if "contribution_policy" in sent:
+        changes = settings.contribution_policy.model_dump(exclude_unset=True)
+        policy = PopiContributionPolicy.model_validate(
+            {**policy.model_dump(), **changes}
+        )
+    merged = settings.model_copy(
+        update={"contribution_popi_share_bps": share, "contribution_policy": policy}
+    )
+    total = (
+        merged.agent_popi_share_bps
+        + merged.generator_pobi_share_bps
+        + merged.security_popi_share_bps
+        + merged.gate_slice_share_bps
+        + share
+    )
+    if total != BASIS_POINT_SCALE:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"the five bucket shares must sum to {BASIS_POINT_SCALE}, got "
+                f"{total}; contribution_popi_share_bps is {share}"
+            ),
+        )
+    if share > 0 and not policy.owner_confirmed:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "the contribution bucket cannot have a share until "
+                "contribution_policy.owner_confirmed is true"
+            ),
+        )
+    if share > before.contribution_popi_share_bps:
+        expected = contribution_share_confirmation(share)
+        if payload.contribution_share_confirmation != expected:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "contribution_share_confirmation must match exact phrase: "
+                    f"{expected!r}"
+                ),
+            )
+    return merged
+
+
 async def apply_settings(
     session: AsyncSession,
     payload: PopiSettingsUpdate,
@@ -587,6 +753,7 @@ async def apply_settings(
     if "impact_thresholds" not in s.model_fields_set:
         # A client that predates the impact rule must not reset its thresholds.
         s = s.model_copy(update={"impact_thresholds": before_values.impact_thresholds})
+    s = _merge_contribution_settings(s, before_values, payload)
     if (
         s.mode != "enforce"
         and s.agent_stage1_quorum < 3
@@ -605,6 +772,7 @@ async def apply_settings(
     row.generator_pobi_share_bps = s.generator_pobi_share_bps
     row.security_popi_share_bps = s.security_popi_share_bps
     row.gate_slice_share_bps = s.gate_slice_share_bps
+    row.contribution_popi_share_bps = s.contribution_popi_share_bps
     row.agent_target_active_credits = s.agent_target_active_credits
     row.generator_target_active_credits = s.generator_target_active_credits
     row.security_target_active_credits = s.security_target_active_credits
@@ -630,6 +798,7 @@ async def apply_settings(
         for track, instruction in s.track_instructions.items()
     }
     row.impact_thresholds = s.impact_thresholds.model_dump(mode="json")
+    row.contribution_policy = s.contribution_policy.model_dump(mode="json")
     row.version = row.version + 1
     row.updated_by = payload.actor
     row.updated_at = ts
@@ -1099,8 +1268,11 @@ async def sync_receipt_capability(
     """Make the catalog entry for a receipt's feature follow the receipt.
 
     The entry exists from mint so the council can reject copies. A receipt never
-    takes over an entry that is further along for another reason.
+    takes over an entry that is further along for another reason. A merged
+    contribution has no entry: a fix is not a product capability.
     """
+    if receipt.track == MERGED_CONTRIBUTION_TRACK:
+        return
     state = receipt_state(receipt.shipped_at, receipt.private_merge_attestation_sha)
     cap = await session.get(PopiCapability, receipt.feature_slug, with_for_update=True)
     if cap is None:
@@ -1300,6 +1472,17 @@ async def update_receipt(
         raise HTTPException(status_code=404, detail="PoPI receipt not found")
     if receipt.revoked_at is not None:
         raise HTTPException(status_code=409, detail="PoPI receipt is revoked")
+    if (
+        receipt.track == MERGED_CONTRIBUTION_TRACK
+        and "private_merge_attestation_sha" in payload.model_fields_set
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "a merged contribution's merge proof is the digest of its GitHub "
+                "evidence and cannot be changed"
+            ),
+        )
     if receipt.version != payload.expected_version:
         raise HTTPException(
             status_code=409,

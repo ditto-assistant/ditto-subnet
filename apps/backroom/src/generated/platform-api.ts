@@ -43175,6 +43175,59 @@ export interface components {
             unmetered_bundles_count: number;
         };
         /**
+         * PopiContributionOperator
+         * @description The GitHub account behind one Backroom login, for conflict checks.
+         */
+        PopiContributionOperator: {
+            /** Actor */
+            actor: string;
+            /** Github User Id */
+            github_user_id: number;
+        };
+        /**
+         * PopiContributionPolicy
+         * @description Operator policy for merged contributions.
+         *
+         *     ``owner_confirmed`` stays ``False`` until the subnet owner approves these
+         *     numbers. The bucket cannot be given a share before then.
+         */
+        PopiContributionPolicy: {
+            /**
+             * Hold Days
+             * @description Days a merge must stand unreverted.
+             * @default 7
+             */
+            hold_days: number;
+            /**
+             * Max Active Credits Per Person
+             * @description Active credits one person can hold at a time. GitHub accounts and coldkeys that share a receipt count as one person.
+             * @default 12
+             */
+            max_active_credits_per_person: number;
+            /** Operators */
+            operators?: components["schemas"]["PopiContributionOperator"][];
+            /**
+             * Owner Confirmed
+             * @default false
+             */
+            owner_confirmed: boolean;
+            /**
+             * Preview Share Bps
+             * @description Pretend share for the preview. It never affects payouts.
+             * @default 500
+             */
+            preview_share_bps: number;
+            /** Staff Github User Ids */
+            staff_github_user_ids?: number[];
+            /**
+             * Target Active Credits
+             * @default 4
+             */
+            target_active_credits: number;
+            /** Target Repos */
+            target_repos?: string[];
+        };
+        /**
          * PopiCouncilBillingModeCost
          * @description Council LLM usage and cost grouped by billing mode.
          */
@@ -43987,11 +44040,16 @@ export interface components {
         };
         /**
          * PopiMinerWeightRow
-         * @description Per-miner weight breakdown across the 4 PoPI emission buckets.
+         * @description Per-miner weight breakdown across the PoPI emission buckets.
          */
         PopiMinerWeightRow: {
             /** Active Agent Receipts */
             active_agent_receipts: number;
+            /**
+             * Active Contribution Receipts
+             * @default 0
+             */
+            active_contribution_receipts: number;
             /** Active Generator Receipts */
             active_generator_receipts: number;
             /**
@@ -44001,6 +44059,11 @@ export interface components {
             active_security_receipts: number;
             /** Agent Popi Weight */
             agent_popi_weight: number;
+            /**
+             * Contribution Popi Weight
+             * @default 0
+             */
+            contribution_popi_weight: number;
             /** Gate Slice Submissions */
             gate_slice_submissions: number;
             /** Gate Slice Weight */
@@ -44614,7 +44677,7 @@ export interface components {
              * Track
              * @enum {string}
              */
-            track: "agent" | "generator" | "mac_runner_security";
+            track: "agent" | "generator" | "mac_runner_security" | "merged_contribution";
             /** Version */
             version: number;
         };
@@ -44739,6 +44802,8 @@ export interface components {
             actor: string;
             /** Confirmation */
             confirmation: string;
+            /** Contribution Share Confirmation */
+            contribution_share_confirmation?: string | null;
             /** Expected Version */
             expected_version: number;
             /** Reason */
@@ -44770,6 +44835,12 @@ export interface components {
              * @default 10
              */
             agent_target_active_credits: number;
+            contribution_policy?: components["schemas"]["PopiContributionPolicy"];
+            /**
+             * Contribution Popi Share Bps
+             * @default 0
+             */
+            contribution_popi_share_bps: number;
             /**
              * Council Loop Enabled
              * @default true
