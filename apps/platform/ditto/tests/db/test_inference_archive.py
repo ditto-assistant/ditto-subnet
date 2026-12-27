@@ -16,6 +16,7 @@ from ditto.api_models.ticket_status import TicketStatus
 from ditto.db.inference_archive import (
     ARCHIVE_COLUMNS,
     ArchiveCursor,
+    ArchivedBatch,
     ArchiveError,
     ArchivePolicy,
     ArchiveState,
@@ -119,6 +120,20 @@ def test_cursor_round_trip(tmp_path: Path) -> None:
     cursor.save(path)
     loaded = ArchiveCursor.load(path)
     assert loaded == cursor
+
+
+def test_a_torn_log_line_costs_only_itself(tmp_path: Path) -> None:
+    state = ArchiveState(tmp_path)
+    now = datetime(2026, 12, 26, tzinfo=UTC)
+    first, second = (ArchivedBatch(key, now, 19) for key in ("a", "b"))
+    state.record_archived(first)
+    with state.log_path.open("a") as log:
+        log.write('{"event": "archived", "manif')
+    assert state.pending() == [first]
+    state.record_archived(second)
+    assert state.pending() == [first, second]
+    state.record_pruned("a", rows=1)
+    assert state.pending() == [second]
 
 
 _NOW = datetime(2026, 12, 26, tzinfo=UTC)

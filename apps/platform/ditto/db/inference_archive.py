@@ -252,8 +252,15 @@ class ArchiveState:
 
     def _append(self, entry: dict[str, Any]) -> None:
         self._directory.mkdir(parents=True, exist_ok=True)
+        # A crash can leave the last line cut short. End it here, so it does not
+        # swallow the entry that follows.
+        torn = False
+        if self.log_path.exists() and self.log_path.stat().st_size:
+            with self.log_path.open("rb") as existing:
+                existing.seek(-1, os.SEEK_END)
+                torn = existing.read(1) != b"\n"
         with self.log_path.open("a") as log:
-            log.write(json.dumps(entry, sort_keys=True) + "\n")
+            log.write(("\n" if torn else "") + json.dumps(entry, sort_keys=True) + "\n")
             log.flush()
             os.fsync(log.fileno())
 
@@ -275,7 +282,13 @@ class ArchiveState:
             return []
         batches: dict[str, ArchivedBatch] = {}
         for line in self.log_path.read_text().splitlines():
-            entry = json.loads(line)
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                # Cut short by a crash. A lost ``archived`` line is written
+                # again, because the cursor had not moved past its batch; a lost
+                # ``pruned`` line only repeats a delete that finds no rows.
+                continue
             key = str(entry["manifest_key"])
             if entry["event"] == "pruned":
                 batches.pop(key, None)
