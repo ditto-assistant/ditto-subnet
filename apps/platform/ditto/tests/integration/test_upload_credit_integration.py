@@ -358,7 +358,8 @@ async def test_the_lookup_finds_the_owners_credit_and_the_upload_uses_it():
     async with _running_app(block_hash=_new_block_hash(81)) as app:
         app.state.config = replace(app.state.config, admin_api_token=_TOKEN)
         chain = await app.dependency_overrides[get_chain_client]()
-        owners = {new.ss58_address: _COLDKEY, stranger.ss58_address: "5SomeoneElse"}
+        other_coldkey = bittensor.Keypair.create_from_uri("//Dave").ss58_address
+        owners = {new.ss58_address: _COLDKEY, stranger.ss58_address: other_coldkey}
         _set_owners(chain, owners)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
