@@ -16,26 +16,23 @@ from __future__ import annotations
 
 from starlette.datastructures import Headers
 from starlette.middleware.gzip import GZipMiddleware, GZipResponder
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 
 
 class _SizedGZipResponder(GZipResponder):
     """``GZipResponder`` that honors ``minimum_size`` via ``Content-Length``."""
 
-    def __init__(self, app: ASGIApp, minimum_size: int, compresslevel: int) -> None:
-        super().__init__(app, minimum_size, compresslevel=compresslevel)
-        self._below_floor = False
+    _below_floor = False
 
     async def send_with_compression(self, message: Message) -> None:
         if message["type"] == "http.response.start":
             length = Headers(raw=message["headers"]).get("content-length", "")
             self._below_floor = length.isdigit() and int(length) < self.minimum_size
-        elif self._below_floor and message["type"] == "http.response.body":
+        if self._below_floor:
             # Forward the small response untouched (headers included): no
-            # compression, no Content-Length rewrite, no Vary append.
-            if not self.started:
-                self.started = True
-                await self.send(self.initial_message)
+            # compression, no Content-Length rewrite, no Vary append. The parent
+            # must not see any of it: for content it will not compress, it sends
+            # the start message itself.
             await self.send(message)
             return
         await super().send_with_compression(message)
@@ -49,7 +46,11 @@ class SizedGZipMiddleware(GZipMiddleware):
             "Accept-Encoding", ""
         ):
             responder = _SizedGZipResponder(
-                self.app, self.minimum_size, compresslevel=self.compresslevel
+                self.app,
+                self.minimum_size,
+                compresslevel=self.compresslevel,
+                thread_minimum_size=self.thread_minimum_size,
+                exclude_content_types=self.exclude_content_types,
             )
             await responder(scope, receive, send)
             return

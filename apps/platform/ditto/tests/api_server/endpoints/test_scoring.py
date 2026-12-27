@@ -478,9 +478,12 @@ class TestScoringLedger:
             def now(cls, _tz: object = None) -> _Clock:
                 return cls.fromtimestamp(clock["now"].timestamp(), UTC)
 
-        monkeypatch.setattr(scoring_mod, "datetime", _Clock)
         _install_db(app, session_maker)
         _install_chain(app)
+        # FastAPI resolves a route's annotations on its first request, and must
+        # find the real ``datetime`` there rather than the clock below.
+        assert (await client.get("/api/v1/scoring/scores")).status_code >= 400
+        monkeypatch.setattr(scoring_mod, "datetime", _Clock)
         requested_at = receipt + scoring_mod._LEDGER_REQUEST_MAX_AGE
         headers = _ledger_headers(requested_at=requested_at)
 

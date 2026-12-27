@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 import pytest
-from fastapi.routing import APIRoute
+from fastapi.routing import iter_route_contexts
 from sqlalchemy import func, select
 
 from ditto.api_server import create_api_server
@@ -169,13 +169,14 @@ _PATH_ID = "00000000-0000-4000-8000-000000000000"
 
 def _admin_writes() -> list[tuple[str, str]]:
     """Every write route under the bounty admin prefix, read from the app."""
+    app = create_api_server(make_api_server_config())
     return sorted(
         (method, route.path)
-        for route in create_api_server(make_api_server_config()).routes
-        if isinstance(route, APIRoute)
+        for route in iter_route_contexts(app.routes)
+        if route.path is not None
         and route.path.startswith(_ADMIN_PREFIX)
         and route.path not in _ADMIN_READS
-        for method in route.methods - {"GET", "HEAD", "OPTIONS"}
+        for method in (route.methods or set()) - {"GET", "HEAD", "OPTIONS"}
     )
 
 

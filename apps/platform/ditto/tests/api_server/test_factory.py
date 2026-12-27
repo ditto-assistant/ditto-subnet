@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from fastapi import FastAPI
+from fastapi.routing import iter_route_contexts
 
 from ditto.api_server import create_api_server
 from ditto.api_server.errors import ApiServerConfigError, ApiServerLifespanError
@@ -165,7 +166,7 @@ class TestCreateApiServer:
 
     def test_health_and_metrics_routes_registered(self):
         app = create_api_server(make_api_server_config())
-        paths = {route.path for route in app.routes if hasattr(route, "path")}
+        paths = {route.path for route in iter_route_contexts(app.routes)}
         assert "/health" in paths
         assert "/metrics" in paths
 
@@ -506,8 +507,8 @@ class TestRouteDiscoveryIsSingleton:
         # The standby is an identical HTTP server, including admin routes.
         app = create_api_server(make_api_server_config())
         assert any(
-            getattr(route, "path", None) == "/api/v1/upload/agent"
-            for route in app.routes
+            route.path == "/api/v1/upload/agent"
+            for route in iter_route_contexts(app.routes)
         )
 
     @pytest.mark.parametrize("role", [None, "platform"])
@@ -530,7 +531,7 @@ class TestProcessRole:
 
     @staticmethod
     def _paths(app: FastAPI) -> set[str]:
-        return {getattr(route, "path", "") for route in app.routes}
+        return {route.path or "" for route in iter_route_contexts(app.routes)}
 
     def test_relay_serves_inference_health_and_metrics_only(self, monkeypatch):
         monkeypatch.setenv("DITTO_ROLE", "relay")
