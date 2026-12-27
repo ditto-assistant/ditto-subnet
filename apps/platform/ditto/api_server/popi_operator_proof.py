@@ -1,8 +1,9 @@
 """Operator proof policy for PoPI admin writes: check, alert, and maybe refuse.
 
 ``DITTO_POPI_OPERATOR_PROOF_MODE`` decides whether an unverified write is refused.
-Either way it leaves a watcher event, so a forged request and a broken or rotated
-secret are both noticed.
+Either way it tries to leave a watcher event, so a forged request and a broken or
+rotated secret are both noticed. The server log records every one, also when the event
+cannot be stored or the daily cap is reached.
 """
 
 from __future__ import annotations
