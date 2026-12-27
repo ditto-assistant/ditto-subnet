@@ -252,6 +252,10 @@ updates:
         update-types:
           - minor
           - patch
+    ignore:
+      # Needs source changes and ONNX Runtime 1.28, which shifts reranker scores.
+      - dependency-name: ort
+        versions: [">=2.0.0-rc.13"]
 
   - package-ecosystem: cargo
     directory: /miners/dittobench-router-starter-kit
