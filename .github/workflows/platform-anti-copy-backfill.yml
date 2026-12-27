@@ -14,6 +14,11 @@ name: Backfill Platform anti-copy fingerprints
 # last step stops the process on the host, and the next run resumes. Only
 # fingerprint metadata changes; status, scores, attribution and artifacts are
 # never touched.
+#
+# `partial-replay` saves nothing and uses read-only database sessions. It counts
+# how many past agents the copy gate would hold if it also compared partial
+# fingerprints. This log is public, so it holds counts only: the agent list is
+# encrypted to `report_key`.
 
 on:
   workflow_dispatch:
@@ -21,8 +26,12 @@ on:
       mode:
         description: dry-run reports stale counts; apply persists recomputed fingerprints
         type: choice
-        options: [dry-run, apply]
+        options: [dry-run, apply, partial-replay]
         default: dry-run
+      report_key:
+        description: partial-replay only. Base64 DER RSA public key the agent list is encrypted to
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -40,6 +49,7 @@ jobs:
     timeout-minutes: 300
     environment: prod
     permissions:
+      actions: read
       contents: read
       id-token: write
     env:
@@ -65,14 +75,35 @@ jobs:
           gcloud compute os-login ssh-keys add \
             --key-file ~/.ssh/google_compute_engine.pub --ttl 330m >/dev/null
 
+      - name: Refuse to replay during a release
+        if: inputs.mode == 'partial-replay'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          active="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --branch main --limit 5 \
+            --json status --jq '[.[] | select(.status != "completed")] | length')"
+          if [ "$active" != 0 ]; then
+            echo "::error::a release is running; try again when it has finished"
+            exit 1
+          fi
+
       - name: Run the backfill on the deployed checkout
         env:
           MODE: ${{ inputs.mode }}
+          REPORT_KEY: ${{ inputs.report_key }}
         run: |
           set -euo pipefail
           case "$MODE" in
-            dry-run) flag="" ;;
-            apply) flag="--apply" ;;
+            dry-run) script="backfill_reference_fingerprints.py" ;;
+            apply) script="backfill_reference_fingerprints.py --apply" ;;
+            partial-replay)
+              # The key goes into a remote command line: base64 only.
+              if ! [[ "$REPORT_KEY" =~ ^[A-Za-z0-9+/]{400,1000}={0,2}$ ]]; then
+                echo "partial-replay needs a base64 RSA public key" >&2
+                exit 2
+              fi
+              script="replay_partial_fingerprints.py --report-key $REPORT_KEY"
+              ;;
             *) echo "unknown mode: $MODE" >&2; exit 2 ;;
           esac
           for attempt in 1 2 3; do
@@ -82,7 +113,7 @@ jobs:
               --tunnel-through-iap \
               --quiet \
               --ssh-flag="-T" \
-              --command "sudo -iu deploy bash -lc 'set -euo pipefail; cd /opt/ditto-subnet/apps/platform; echo \"deployed revision: \$(git rev-parse HEAD)\"; set -a; . ./.env; if [ -f .env.deploy ]; then . ./.env.deploy; fi; set +a; uv run --no-sync python scripts/backfill_reference_fingerprints.py $flag'" \
+              --command "sudo -iu deploy bash -lc 'set -euo pipefail; cd /opt/ditto-subnet/apps/platform; echo \"deployed revision: \$(git rev-parse HEAD)\"; set -a; . ./.env; if [ -f .env.deploy ]; then . ./.env.deploy; fi; set +a; uv run --no-sync python scripts/$script'" \
               2>&1 | tee /tmp/backfill.log || rc=$?
             if [ "$rc" -eq 0 ]; then
               break
@@ -94,7 +125,7 @@ jobs:
             fi
             sleep 20
           done
-          grep -E 'fingerprint backfill (counts|complete)' /tmp/backfill.log >> "$GITHUB_STEP_SUMMARY" || true
+          grep -E '(fingerprint backfill (counts|complete)|partial replay complete)' /tmp/backfill.log >> "$GITHUB_STEP_SUMMARY" || true
 
       - name: Stop the backfill on the host
         # Cancelling a run only drops its SSH session. The process on the host
@@ -107,7 +138,7 @@ jobs:
             --tunnel-through-iap \
             --quiet \
             --ssh-flag="-T" \
-            --command "sudo -iu deploy bash -lc 'pkill -TERM -f \"[b]ackfill_reference_fingerprints.py\"; for i in \$(seq 60); do pgrep -f \"[b]ackfill_reference_fingerprints.py\" >/dev/null || { echo \"backfill stopped\"; exit 0; }; sleep 1; done; echo \"backfill still running\" >&2; exit 1'"
+            --command "sudo -iu deploy bash -lc 'pkill -TERM -f \"[/](backfill_reference|replay_partial)_fingerprints.py\"; for i in \$(seq 60); do pgrep -f \"[/](backfill_reference|replay_partial)_fingerprints.py\" >/dev/null || { echo \"backfill stopped\"; exit 0; }; sleep 1; done; echo \"backfill still running\" >&2; exit 1'"
 
       - name: Remove this run's OS Login key
         if: always()

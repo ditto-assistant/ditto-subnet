@@ -228,6 +228,39 @@ async def test_dry_run_counts_then_apply_updates_only_fingerprints(
 
 
 @pytest.mark.usefixtures("object_storage")
+async def test_partial_fingerprints_are_saved_only_on_request(
+    session: AsyncSession,
+) -> None:
+    agent_id = await _seed(session, stored=None)
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz") as tar:
+        for name, data in {
+            "a.rs": b"\n".join(
+                b"fn value_%d() -> usize { 12345678 }" % i for i in range(40)
+            ),
+            "big.bin": b"\0" * (fingerprint._MAX_FILE_BYTES + 1),
+        }.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    await _put(agent_id, out.getvalue())
+
+    async def stored() -> dict | None:
+        value = await session.scalar(
+            select(Agent.content_fingerprint).where(Agent.agent_id == agent_id)
+        )
+        await session.rollback()
+        return value
+
+    assert "updated=0 unfingerprintable=1" in _run("--apply").stdout
+    assert await stored() is None
+    assert "updated=1 unfingerprintable=0" in _run("--apply", "--partial").stdout
+    assert fingerprint.partial_sketch(await stored()) is not None
+    # It is current now, so the next pass leaves it alone.
+    assert "current=1 stale=0" in _run("--apply").stdout
+
+
+@pytest.mark.usefixtures("object_storage")
 @pytest.mark.parametrize(("missing", "code"), [(1, 0), (6, 1)])
 async def test_failed_downloads_are_reported_and_many_fail_the_run(
     session: AsyncSession, missing: int, code: int

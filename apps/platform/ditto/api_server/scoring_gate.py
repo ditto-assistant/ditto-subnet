@@ -47,12 +47,14 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from math import ceil
 from typing import TYPE_CHECKING, TypeVar
 
 from ditto.api_server.fingerprint import (
     content_similarity,
     line_similarity,
+    partial_sketch,
     to_current_corpus,
 )
 
@@ -304,9 +306,71 @@ def _rows_on_current_corpus(rows: Sequence[_Row]) -> list[_Row]:
     return [
         row
         if (fp := to_current_corpus(row.content_fingerprint)) is row.content_fingerprint
-        else replace(row, content_fingerprint=fp)
+        and partial_sketch(fp) is None
+        else replace(
+            row, content_fingerprint=None if partial_sketch(fp) is not None else fp
+        )
         for row in rows
     ]
+
+
+PARTIAL_HOLDS_ENABLED = False
+"""Whether a match on a partial fingerprint may open a review.
+
+Off until a replay over past agents has shown how many wrong holds it causes.
+"""
+
+
+def _partial_hold(
+    evaluate: Callable[..., ReviewDecision],
+    *,
+    content_fingerprint: dict | None,
+    eligible: Sequence[LedgerRow],
+    eligible_history: Sequence[LedgerRow],
+    owner_history: Sequence[LedgerRow | OwnerHistoryRow],
+    public_source_releases: Sequence[PublicSourceRelease],
+    public_release_candidates: Sequence[LedgerRow],
+) -> ReviewDecision | None:
+    """Rule 2 over pairs where at least one side has only a partial sketch.
+
+    A partial row can only be a suspect here. It is removed from every list that
+    can excuse a match (history, own lineage, released source), and a pair that
+    does not match says nothing: the caller keeps its own decision.
+    """
+
+    def is_partial(row: LedgerRow | OwnerHistoryRow) -> bool:
+        return partial_sketch(row.content_fingerprint) is not None
+
+    candidate = partial_sketch(content_fingerprint)
+    suspects = [
+        replace(e, content_fingerprint=partial_sketch(e.content_fingerprint))
+        if is_partial(e)
+        else e
+        for e in eligible
+        if candidate is not None or is_partial(e)
+    ]
+    if not suspects:
+        return None
+    partial_ids = {e.agent_id for e in eligible if is_partial(e)}
+    decision = evaluate(
+        content_fingerprint=candidate or content_fingerprint,
+        eligible=suspects,
+        eligible_history=[
+            row for row in (*eligible, *eligible_history) if not is_partial(row)
+        ],
+        owner_history=[row for row in owner_history if not is_partial(row)],
+        public_source_releases=[
+            release
+            for release in public_source_releases
+            if release.agent_id not in partial_ids
+        ],
+        public_release_candidates=[
+            row for row in public_release_candidates if not is_partial(row)
+        ],
+    )
+    if not decision.held:
+        return None
+    return replace(decision, reason=f"{decision.reason}; partial fingerprint")
 
 
 def _same_source_across_corpora(
@@ -755,6 +819,7 @@ def evaluate_duplicate_signals(
     containment_tol: float = _DEFAULT_CONTAINMENT_TOL,
     structural_jaccard_tol: float = _DEFAULT_STRUCTURAL_JACCARD_TOL,
     structural_containment_tol: float = _DEFAULT_STRUCTURAL_CONTAINMENT_TOL,
+    partial_holds: bool = PARTIAL_HOLDS_ENABLED,
 ) -> ReviewDecision:
     """Decide whether a just-scored agent should be held for copy review.
 
@@ -899,6 +964,9 @@ def evaluate_duplicate_signals(
     count only when ``public_source_releases`` dates them at or before this
     upload.
 
+    ``partial_holds`` adds a last pass over pairs with a partial fingerprint. It
+    can turn a not-held decision into a hold and does nothing else.
+
     Callers that pass only ``eligible`` get exactly the pre-existing behaviour:
     the cluster is then the representative rows alone, whose earliest member is
     the row the rule already selected.
@@ -911,7 +979,53 @@ def evaluate_duplicate_signals(
     *inconclusive* branch is deliberately untouched: it fires on the absence of a
     comparison, so there is no match for a published artifact to account for.
     """
+    if partial_holds:
+        without_partial = partial(
+            evaluate_duplicate_signals,
+            agent_id=agent_id,
+            miner_hotkey=miner_hotkey,
+            submitted_at=submitted_at,
+            sha256=sha256,
+            composite=composite,
+            size_bytes=size_bytes,
+            structural_fingerprint=structural_fingerprint,
+            miner_coldkey=miner_coldkey,
+            linked_owner_hotkeys=linked_owner_hotkeys,
+            score_tol=score_tol,
+            size_tol=size_tol,
+            jaccard_tol=jaccard_tol,
+            containment_tol=containment_tol,
+            structural_jaccard_tol=structural_jaccard_tol,
+            structural_containment_tol=structural_containment_tol,
+            partial_holds=False,
+        )
+        decision = without_partial(
+            content_fingerprint=content_fingerprint,
+            normalized_source_hash=normalized_source_hash,
+            prompt_fingerprint=prompt_fingerprint,
+            eligible=eligible,
+            eligible_history=eligible_history,
+            owner_history=owner_history,
+            public_source_releases=public_source_releases,
+            public_release_candidates=public_release_candidates,
+        )
+        if decision.held:
+            return decision
+        return (
+            _partial_hold(
+                without_partial,
+                content_fingerprint=content_fingerprint,
+                eligible=eligible,
+                eligible_history=eligible_history,
+                owner_history=owner_history,
+                public_source_releases=public_source_releases,
+                public_release_candidates=public_release_candidates,
+            )
+            or decision
+        )
     content_fingerprint = to_current_corpus(content_fingerprint)
+    if partial_sketch(content_fingerprint) is not None:
+        content_fingerprint = None  # the size fallback reads "no sketch" as None
     eligible = _rows_on_current_corpus(eligible)
     eligible_history = _rows_on_current_corpus(eligible_history)
     owner_history = _rows_on_current_corpus(owner_history)

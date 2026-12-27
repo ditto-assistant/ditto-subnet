@@ -267,6 +267,8 @@ def _reference_corpus_id() -> str:
 # size signals still apply).
 _MAX_TOTAL_BYTES = 64 * 1024 * 1024  # matches the dittobench sandbox extract cap
 _MAX_FILE_BYTES = 8 * 1024 * 1024
+# How far into a decompressed archive a partial fingerprint looks for files.
+_MAX_SCAN_BYTES = 4 * _MAX_TOTAL_BYTES
 # Bound on *every* iterated tar member, not just regular files: a tar of hundreds
 # of thousands of directory/symlink headers is a cheap CPU-DoS otherwise (the
 # member walk is O(headers) regardless of file content).
@@ -412,8 +414,12 @@ def compute_content_fingerprint(tar_gz_bytes: bytes) -> dict | None:
     (:func:`_excluded_from_fingerprints`), so an unmodified fork of the kit
     sketches empty however much bulk text it ships.
 
+    An archive that exceeds a work guard gets a *partial* result instead: see
+    :func:`_partial_content_fingerprint`. It has no top-level ``v`` or ``m``, so
+    every reader that does not ask for it treats the row as having no sketch.
+
     Returns ``None`` when the bytes are not a readable tar.gz, contain no source
-    lines, or trip the bomb/work guards. A valid artifact with too little
+    lines, or have too many members. A valid artifact with too little
     post-reference content returns a versioned empty sketch, which is deliberately
     incomparable but lets the backfill distinguish processed rows. Fingerprinting
     is a best-effort moderation signal layered on an already-verified upload, so it
@@ -447,13 +453,10 @@ def compute_content_fingerprint(tar_gz_bytes: bytes) -> dict | None:
                 # Bounded read: +1 so an over-cap file is detected rather than
                 # silently truncated into a hash a smaller honest file could hit.
                 raw = extracted.read(_MAX_FILE_BYTES + 1)
-                if len(raw) > _MAX_FILE_BYTES:
-                    logger.warning("fingerprint: file exceeds per-file cap")
-                    return None
                 total += len(raw)
-                if total > _MAX_TOTAL_BYTES:
-                    logger.warning("fingerprint: >%d bytes, skipping", _MAX_TOTAL_BYTES)
-                    return None
+                if len(raw) > _MAX_FILE_BYTES or total > _MAX_TOTAL_BYTES:
+                    logger.warning("fingerprint: over a size guard, partial result")
+                    return _partial_content_fingerprint(tar_gz_bytes)
                 if _excluded_from_fingerprints(member.name, raw):
                     excluded_any = True
                     languages.exclude(raw)
@@ -463,7 +466,7 @@ def compute_content_fingerprint(tar_gz_bytes: bytes) -> dict | None:
                     shingles.add(shingle)
                     if len(shingles) > _MAX_SHINGLES:
                         logger.warning("fingerprint: >%d shingles", _MAX_SHINGLES)
-                        return None
+                        return _partial_content_fingerprint(tar_gz_bytes)
                 if not lines_overflowed:
                     lines.update(_line_shingles(raw))
                     if len(lines) > _MAX_SHINGLES:
@@ -492,6 +495,100 @@ def compute_content_fingerprint(tar_gz_bytes: bytes) -> dict | None:
         ),
         "languages": languages.to_json(),
     }
+
+
+def _partial_content_fingerprint(tar_gz_bytes: bytes) -> dict | None:
+    """Sketch the part of an oversized archive that fits the work guards.
+
+    Returns ``{"partial": <content sketch>, "languages": ...}``, or ``None`` when
+    nothing readable fits. Files are taken smallest first, so the choice does not
+    depend on their order in the archive.
+
+    A partial sketch says what the archive contains, never what it lacks. It may
+    therefore raise a suspicion (``partial_holds`` in
+    :func:`ditto.api_server.scoring_gate.evaluate_duplicate_signals`) but must
+    never excuse a match or clear an agent. Nesting it is what enforces that:
+    the comparisons read top-level fields only.
+    """
+    from ditto.api_server.source_languages import LanguageInventory
+
+    try:
+        files = _files_within_guards(tar_gz_bytes)
+    except (tarfile.TarError, gzip.BadGzipFile, EOFError, OSError) as e:
+        logger.info("fingerprint: unreadable tarball (%s)", type(e).__name__)
+        return None
+    if not files:
+        return None
+    shingles: set[str] = set()
+    lines: set[str] = set()
+    languages = LanguageInventory()
+    for name, raw in files:
+        if _excluded_from_fingerprints(name, raw):
+            languages.exclude(raw)
+            continue
+        file_shingles = shingles.union(_file_shingles(raw))
+        file_lines = lines.union(_line_shingles(raw))
+        if max(len(file_shingles), len(file_lines)) > _MAX_SHINGLES:
+            continue
+        shingles, lines = file_shingles, file_lines
+        languages.add(name, raw)
+    return {
+        "partial": {
+            **_sketch(
+                _FP_VERSION,
+                _without_reference(shingles, "lexical"),
+                floor=_MIN_CONTENT_SHINGLES,
+            ),
+            "lines": _sketch(
+                _LINE_VERSION,
+                _without_reference(lines, "line"),
+                floor=_MIN_LINE_SHINGLES,
+            ),
+        },
+        "languages": languages.to_json(),
+    }
+
+
+def _files_within_guards(tar_gz_bytes: bytes) -> list[tuple[str, bytes]]:
+    """The regular files that fit the per-file and total guards, smallest first."""
+    sizes: list[tuple[int, int]] = []
+    with tarfile.open(fileobj=io.BytesIO(tar_gz_bytes), mode="r:gz") as tar:
+        for index, member in enumerate(tar):
+            if index >= _MAX_MEMBERS:
+                return []
+            if member.isreg() and member.size <= _MAX_FILE_BYTES:
+                sizes.append((member.size, index))
+            # Moving past a member decompresses it: stop before a bomb does.
+            if member.offset_data + member.size > _MAX_SCAN_BYTES:
+                break
+    chosen: set[int] = set()
+    total = 0
+    for size, index in sorted(sizes):
+        total += size
+        if total > _MAX_TOTAL_BYTES:
+            break
+        chosen.add(index)
+    if not chosen:
+        return []
+    files: list[tuple[str, bytes]] = []
+    last = max(chosen)
+    with tarfile.open(fileobj=io.BytesIO(tar_gz_bytes), mode="r:gz") as tar:
+        for index, member in enumerate(tar):
+            if index in chosen:
+                extracted = tar.extractfile(member)
+                if extracted is not None:
+                    files.append((member.name, extracted.read(_MAX_FILE_BYTES)))
+            if index == last:
+                break
+    return sorted(files, key=lambda item: (len(item[1]), item[0]))
+
+
+def partial_sketch(content_fingerprint: dict | None) -> dict | None:
+    """The nested partial sketch of a stored fingerprint, if that is all it has."""
+    if not isinstance(content_fingerprint, dict):
+        return None
+    partial = content_fingerprint.get("partial")
+    return partial if isinstance(partial, dict) else None
 
 
 def _sketch(version: int | str, residual: set[str], *, floor: int) -> dict:
