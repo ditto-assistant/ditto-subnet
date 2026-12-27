@@ -2,6 +2,35 @@
 
 <!-- version list -->
 
+## v0.581.0 (2026-12-27)
+
+### Chores
+
+- **tests**: Add a manual sandbox firewall suite
+  ([#3435](https://github.com/ditto-assistant/ditto-subnet/pull/3435),
+  [`075417e`](https://github.com/ditto-assistant/ditto-subnet/commit/075417ea4e746dfb9de3f38f58880ac50bbb727c))
+
+### Documentation
+
+- **rewards**: Explain service allocation and PoPI hybrid payouts
+  ([#2847](https://github.com/ditto-assistant/ditto-subnet/pull/2847),
+  [`85670b4`](https://github.com/ditto-assistant/ditto-subnet/commit/85670b46b0c98405d900dd8e1edcf98b7b86c7fc))
+
+### Features
+
+- **backroom**: Add miner fee address history and CSV export
+  ([#1815](https://github.com/ditto-assistant/ditto-subnet/pull/1815),
+  [`90fa107`](https://github.com/ditto-assistant/ditto-subnet/commit/90fa10794b74d86c7038caaccef9919596ee8b9f))
+
+- **platform**: Add resumable S3 archival and bounded pruning for inference_requests
+  ([#3713](https://github.com/ditto-assistant/ditto-subnet/pull/3713),
+  [`4c79e16`](https://github.com/ditto-assistant/ditto-subnet/commit/4c79e160870c2fbbbbb2545f3f58f77b0a820b6c))
+
+- **screener**: Gzip screened image archives
+  ([#1013](https://github.com/ditto-assistant/ditto-subnet/pull/1013),
+  [`e99a3d9`](https://github.com/ditto-assistant/ditto-subnet/commit/e99a3d9027ca0138633f93019ae05fd02a2d4cbd))
+
+
 ## v0.580.0 (2026-12-27)
 
 ### Bug Fixes
