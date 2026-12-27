@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bytes"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
-const testControlToken = "test-control-token-not-the-compose-default"
+const (
+	testControlToken         = "test-control-token-not-the-compose-default"
+	testPreviousControlToken = "previous-control-token-for-zero-downtime-rotation"
+)
 
 func testControlAuth(mode controlAuthMode, token string) *controlAuth {
 	return &controlAuth{mode: mode, token: token}
@@ -114,10 +119,223 @@ func TestInsecureDefaultTokenIsTreatedAsUnconfigured(t *testing.T) {
 }
 
 func TestControlTokenPrefersDedicatedEnvVar(t *testing.T) {
-	t.Setenv("DITTOBENCH_CONTROL_TOKEN", "dedicated")
-	t.Setenv("DITTOBENCH_BROKER_CONTROL_TOKEN", "broker")
-	if token := controlTokenFromEnv(); token != "dedicated" {
+	dedicated := "dedicated-control-token-at-least-32-bytes"
+	broker := "broker-control-token-at-least-32-bytes-long"
+	t.Setenv("DITTOBENCH_CONTROL_TOKEN", dedicated)
+	t.Setenv("DITTOBENCH_BROKER_CONTROL_TOKEN", broker)
+	if token := controlTokenFromEnv(); token != dedicated {
 		t.Fatalf("got %q, want the dedicated control token", token)
+	}
+}
+
+func TestWeakOrMalformedControlTokenRejectedInEnforceAndLoggedInShadow(t *testing.T) {
+	cases := []struct {
+		name  string
+		token string
+	}{
+		{"single char", "x"},
+		{"31 bytes", strings.Repeat("a", minControlTokenLen-1)},
+		{"contains space", strings.Repeat("a", 16) + " " + strings.Repeat("b", 16)},
+		{"contains newline", strings.Repeat("a", 32) + "\n"},
+		{"contains tab", "\t" + strings.Repeat("a", 32)},
+		{"contains control byte", strings.Repeat("a", 16) + "\x1b" + strings.Repeat("b", 16)},
+		{"insecure compose default", insecureDefaultControlToken},
+	}
+
+	if got, reason := validateControlToken(strings.Repeat("a", 16) + "\x00" + strings.Repeat("b", 16)); got != "" || reason == "" {
+		t.Fatalf("validateControlToken accepted NUL byte: got=%q reason=%q", got, reason)
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DITTOBENCH_CONTROL_TOKEN", "")
+			t.Setenv("DITTOBENCH_BROKER_CONTROL_TOKEN", tc.token)
+			t.Setenv("DITTOBENCH_CONTROL_AUTH_MODE", "enforce")
+
+			if got := controlTokenFromEnv(); got != "" {
+				t.Fatalf("controlTokenFromEnv accepted invalid token %q", got)
+			}
+
+			auth := newControlAuth()
+			if err := auth.validateStartup(); err == nil {
+				t.Fatal("enforce validateStartup succeeded for weak/invalid token")
+			}
+			rec, reached := doRequest(t, auth, http.MethodGet, "/v1/dataset", "Bearer "+tc.token)
+			if rec.Code != http.StatusUnauthorized || reached {
+				t.Fatalf("enforce with env weak token: status=%d reached=%v", rec.Code, reached)
+			}
+
+			// Direct struct construction must also fail closed under enforce.
+			direct := testControlAuth(controlAuthEnforce, tc.token)
+			if err := direct.validateStartup(); err == nil {
+				t.Fatal("enforce direct validateStartup succeeded for weak/invalid token")
+			}
+			rec, reached = doRequest(t, direct, http.MethodGet, "/v1/dataset", "Bearer "+tc.token)
+			if rec.Code != http.StatusUnauthorized || reached {
+				t.Fatalf("enforce direct weak token: status=%d reached=%v", rec.Code, reached)
+			}
+
+			// Shadow mode warns and serves for rolling compatibility.
+			t.Setenv("DITTOBENCH_CONTROL_AUTH_MODE", "shadow")
+			shadowAuth := newControlAuth()
+			if err := shadowAuth.validateStartup(); err != nil {
+				t.Fatalf("shadow validateStartup failed: %v", err)
+			}
+			var buf bytes.Buffer
+			origOut := log.Writer()
+			log.SetOutput(&buf)
+			t.Cleanup(func() { log.SetOutput(origOut) })
+
+			rec, reached = doRequest(t, shadowAuth, http.MethodGet, "/v1/dataset", "Bearer "+tc.token)
+			if rec.Code != http.StatusOK || !reached {
+				t.Fatalf("shadow with weak token: status=%d reached=%v", rec.Code, reached)
+			}
+			if !strings.Contains(buf.String(), "control-plane auth (shadow, would reject)") {
+				t.Fatalf("shadow weak token did not log would-reject warning: %q", buf.String())
+			}
+		})
+	}
+
+	// Exact 32-byte boundary is accepted.
+	boundary := strings.Repeat("k", minControlTokenLen)
+	t.Setenv("DITTOBENCH_CONTROL_TOKEN", boundary)
+	t.Setenv("DITTOBENCH_CONTROL_AUTH_MODE", "enforce")
+	auth := newControlAuth()
+	if err := auth.validateStartup(); err != nil {
+		t.Fatalf("32-byte token failed validateStartup: %v", err)
+	}
+	rec, reached := doRequest(t, auth, http.MethodGet, "/v1/dataset", "Bearer "+boundary)
+	if rec.Code != http.StatusOK || !reached {
+		t.Fatalf("32-byte token rejected: status=%d reached=%v", rec.Code, reached)
+	}
+}
+
+func TestControlAuthPreviousTokenRotation(t *testing.T) {
+	t.Run("dedicated previous env var accepted during rotation", func(t *testing.T) {
+		t.Setenv("DITTOBENCH_CONTROL_TOKEN", testControlToken)
+		t.Setenv("DITTOBENCH_CONTROL_TOKEN_PREVIOUS", testPreviousControlToken)
+		t.Setenv("DITTOBENCH_BROKER_CONTROL_TOKEN_PREVIOUS", "")
+		t.Setenv("DITTOBENCH_CONTROL_AUTH_MODE", "enforce")
+
+		auth := newControlAuth()
+		if err := auth.validateStartup(); err != nil {
+			t.Fatalf("validateStartup failed: %v", err)
+		}
+
+		for _, token := range []string{testControlToken, testPreviousControlToken} {
+			rec, reached := doRequest(t, auth, http.MethodGet, "/v1/dataset", "Bearer "+token)
+			if rec.Code != http.StatusOK || !reached {
+				t.Fatalf("rotation token rejected: status=%d reached=%v", rec.Code, reached)
+			}
+		}
+
+		rec, reached := doRequest(t, auth, http.MethodGet, "/v1/dataset", "Bearer "+strings.Repeat("z", 40))
+		if rec.Code != http.StatusUnauthorized || reached {
+			t.Fatalf("unrecognized token admitted during rotation: status=%d reached=%v", rec.Code, reached)
+		}
+	})
+
+	t.Run("broker previous fallback env var accepted", func(t *testing.T) {
+		t.Setenv("DITTOBENCH_CONTROL_TOKEN", "")
+		t.Setenv("DITTOBENCH_BROKER_CONTROL_TOKEN", testControlToken)
+		t.Setenv("DITTOBENCH_CONTROL_TOKEN_PREVIOUS", "")
+		t.Setenv("DITTOBENCH_BROKER_CONTROL_TOKEN_PREVIOUS", testPreviousControlToken)
+		t.Setenv("DITTOBENCH_CONTROL_AUTH_MODE", "enforce")
+
+		auth := newControlAuth()
+		rec, reached := doRequest(t, auth, http.MethodGet, "/v1/dataset", "Bearer "+testPreviousControlToken)
+		if rec.Code != http.StatusOK || !reached {
+			t.Fatalf("broker previous fallback rejected: status=%d reached=%v", rec.Code, reached)
+		}
+	})
+
+	t.Run("weak or default previous token is ignored", func(t *testing.T) {
+		for _, badPrev := range []string{"short-prev", insecureDefaultControlToken, strings.Repeat("p", 32) + " "} {
+			t.Setenv("DITTOBENCH_CONTROL_TOKEN", testControlToken)
+			t.Setenv("DITTOBENCH_CONTROL_TOKEN_PREVIOUS", badPrev)
+			t.Setenv("DITTOBENCH_CONTROL_AUTH_MODE", "enforce")
+
+			auth := newControlAuth()
+			if err := auth.validateStartup(); err != nil {
+				t.Fatalf("valid primary with ignored weak previous failed startup: %v", err)
+			}
+			// Primary still works.
+			rec, reached := doRequest(t, auth, http.MethodGet, "/v1/dataset", "Bearer "+testControlToken)
+			if rec.Code != http.StatusOK || !reached {
+				t.Fatalf("primary rejected when previous was weak: status=%d reached=%v", rec.Code, reached)
+			}
+			// Weak previous is ignored and rejected.
+			rec, reached = doRequest(t, auth, http.MethodGet, "/v1/dataset", "Bearer "+badPrev)
+			if rec.Code != http.StatusUnauthorized || reached {
+				t.Fatalf("weak previous token %q was admitted: status=%d reached=%v", badPrev, rec.Code, reached)
+			}
+		}
+	})
+
+	t.Run("previous token alone without valid primary still fails closed", func(t *testing.T) {
+		t.Setenv("DITTOBENCH_CONTROL_TOKEN", "")
+		t.Setenv("DITTOBENCH_BROKER_CONTROL_TOKEN", "")
+		t.Setenv("DITTOBENCH_CONTROL_TOKEN_PREVIOUS", testPreviousControlToken)
+		t.Setenv("DITTOBENCH_CONTROL_AUTH_MODE", "enforce")
+
+		auth := newControlAuth()
+		if err := auth.validateStartup(); err == nil {
+			t.Fatal("validateStartup succeeded with no primary token")
+		}
+		rec, reached := doRequest(t, auth, http.MethodGet, "/v1/dataset", "Bearer "+testPreviousControlToken)
+		if rec.Code != http.StatusUnauthorized || reached {
+			t.Fatalf("previous token admitted without primary: status=%d reached=%v", rec.Code, reached)
+		}
+	})
+}
+
+func TestListenAddressAndResolveBindAddr(t *testing.T) {
+	validCases := []struct {
+		bindAddr string
+		port     int
+		want     string
+	}{
+		{"", 8000, ":8000"},
+		{"127.0.0.1", 8000, "127.0.0.1:8000"},
+		{"::1", 8080, "[::1]:8080"},
+		{"10.0.0.5", 8000, "10.0.0.5:8000"},
+	}
+	for _, tc := range validCases {
+		got, err := listenAddress(tc.bindAddr, tc.port)
+		if err != nil {
+			t.Fatalf("listenAddress(%q, %d) unexpected error: %v", tc.bindAddr, tc.port, err)
+		}
+		if got != tc.want {
+			t.Errorf("listenAddress(%q, %d) = %q, want %q", tc.bindAddr, tc.port, got, tc.want)
+		}
+	}
+
+	invalidCases := []struct {
+		name     string
+		bindAddr string
+		port     int
+	}{
+		{"hostname", "localhost", 8000},
+		{"host with port", "127.0.0.1:8000", 8000},
+		{"bracketed ipv6", "[::1]", 8000},
+		{"cidr", "10.0.0.0/8", 8000},
+		{"port zero", "127.0.0.1", 0},
+		{"port too high", "127.0.0.1", 65536},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := listenAddress(tc.bindAddr, tc.port); err == nil {
+				t.Fatalf("listenAddress(%q, %d) = %q, want error", tc.bindAddr, tc.port, got)
+			}
+		})
+	}
+
+	t.Setenv("DITTOBENCH_BIND_ADDR", "127.0.0.1")
+	if got := resolveBindAddr(""); got != "127.0.0.1" {
+		t.Errorf("resolveBindAddr(\"\") = %q, want 127.0.0.1 from env", got)
+	}
+	if got := resolveBindAddr("::1"); got != "::1" {
+		t.Errorf("resolveBindAddr(\"::1\") = %q, want ::1 flag override", got)
 	}
 }
 

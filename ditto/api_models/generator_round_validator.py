@@ -32,15 +32,31 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ditto.api_models.inference import InferenceGrantOffer
 
 GENERATOR_ROUND_DATASET_MODE: Literal["generator-round-v1"] = "generator-round-v1"
-# The frontier oracle job: a subnet-run reference harness answers a scored
-# round's unsolved cases (``oracle_case_ids``), each from only its bounded
-# ``challenge.OracleContext``. dittobench-api advertises the mode under the
-# same name; the validator forwards it as ``generator_frontier_oracle``, and
-# Platform leases an oracle job only to a validator that does.
+# The frontier oracle job: the oracle answers a scored round's unsolved cases
+# (``oracle_case_ids``). dittobench-api advertises the mode under the same name;
+# the validator forwards it as ``generator_frontier_oracle``.
 GENERATOR_FRONTIER_ORACLE_DATASET_MODE: Literal["generator-frontier-oracle-v1"] = (
     "generator-frontier-oracle-v1"
 )
 GENERATOR_FRONTIER_ORACLE_FEATURE = GENERATOR_FRONTIER_ORACLE_DATASET_MODE
+# Oracle contract v2 (``challenge.OracleContractV2``): the oracle seeds the
+# round column's whole memory, exactly what the panel saw, not the retired v1
+# per-case window a generator could reimplement and steer (round 26244). The
+# validator forwards it as ``generator_frontier_oracle_full_memory``; Platform
+# leases an oracle job only to a validator that forwards both.
+GENERATOR_FRONTIER_ORACLE_FULL_MEMORY_FEATURE = (
+    "generator-frontier-oracle-full-memory-v1"
+)
+# The oracle is built into the scorer (dittobench-api
+# ``internal/frontieroracle``): no uploaded agent, image or hotkey. Its version
+# names its prompts, chunking and model. The scorer advertises
+# ``generator-frontier-oracle-builtin-<n>``, the validator forwards the number
+# as ``generator_frontier_oracle_builtin``, and Platform leases the oracle only
+# to a validator that forwards this one, so every answer it counts comes from
+# this version. Must equal ``frontieroracle.Version``
+# (``ditto/tests/test_bench_version_pins.py``).
+BUILTIN_ORACLE_VERSION = 1
+BUILTIN_ORACLE_FEATURE_PREFIX = "generator-frontier-oracle-builtin-"
 GeneratorRoundDatasetMode = Literal[
     "generator-round-v1", "generator-frontier-oracle-v1"
 ]
@@ -78,7 +94,7 @@ GENERATOR_ROUND_MAX_CASES_FEATURE_PREFIX = "generator-round-max-cases-"
 # listed version and advertises each as ``generator-round-bench-<n>``.
 # ``ditto/tests/test_bench_version_pins.py`` diffs this tuple against the Go
 # pack contract.
-GENERATOR_ROUND_BENCH_VERSIONS: tuple[int, ...] = (13, 14, 15, 16, 17, 18)
+GENERATOR_ROUND_BENCH_VERSIONS: tuple[int, ...] = (13, 14, 15, 16, 17, 18, 19, 20)
 # The scorer feature naming one round bench version, and the versions a scorer
 # that advertises none runs (the original v13-only round mode).
 GENERATOR_ROUND_BENCH_FEATURE_PREFIX = "generator-round-bench-"
@@ -179,12 +195,20 @@ class GeneratorRoundJobResponse(_Model):
     ) = None
     """Round case ids (``column/case``) an oracle run answers; required for
     the oracle mode and refused for a panel run."""
+    builtin_oracle_version: Annotated[int, Field(ge=1)] | None = None
+    """The built-in oracle version an oracle run must answer with; required for
+    the oracle mode and refused for a panel run. ``agent_id`` is then the
+    oracle's reserved identity: it names the lease and has no artifact."""
 
     @model_validator(mode="after")
     def _oracle_cases(self) -> GeneratorRoundJobResponse:
         oracle = self.dataset_mode == GENERATOR_FRONTIER_ORACLE_DATASET_MODE
         if oracle != (self.oracle_case_ids is not None):
             raise ValueError("oracle_case_ids are required exactly for an oracle run")
+        if oracle != (self.builtin_oracle_version is not None):
+            raise ValueError(
+                "builtin_oracle_version is required exactly for an oracle run"
+            )
         if self.oracle_case_ids is not None and (
             len(set(self.oracle_case_ids)) != len(self.oracle_case_ids)
             or self.case_count != len(self.oracle_case_ids)

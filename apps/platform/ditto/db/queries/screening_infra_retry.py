@@ -7,9 +7,11 @@ at claim), ``worker-claim-not-started`` (the worker settled a durable claim
 before fetching the artifact), ``source-review-adjudicator-key-unavailable``
 (the node's source-review court key was unusable),
 ``image-upload-platform-unavailable`` (Platform or object storage was down for
-a screened-image upload step), or ``l2-late-result`` (the deep review ran past
-its stage budget or lease; retried once only) parks the agent as
-``screening_failed``. Unlike the provider codes in
+a screened-image upload step), ``l2-late-result`` (the deep review ran past
+its stage budget or lease; retried once only), or
+``executor-isolation-unavailable`` (the worker's required rootless Docker
+executor was unavailable before any build or container started) parks the agent
+as ``screening_failed``. Unlike the provider codes in
 ``PROVIDER_BACKOFF_REASON_CODES`` it is retried without an operator, so this
 module owns three things and nothing else:
 
@@ -135,6 +137,14 @@ if TYPE_CHECKING:
 # A large or adversarial archive can also make review slow, so it is retried at
 # most ``INFRA_AUTO_RETRY_MAX_RETRIES_BY_CODE`` times: a second consecutive late
 # result is ``capped`` and waits for an operator, and the loop is bounded.
+# ``executor-isolation-unavailable`` qualifies because the worker emits it only
+# from ``BuildGate._verify_executor`` (``docker info --format
+# {{json .SecurityOptions}}``) before any submission build, container, or
+# pre-execution source review starts. A cold-woken screener node whose rootless
+# daemon is still initializing or restarting can hit it transiently; the
+# submission has no influence over it. Capped at three automatic retries via
+# ``INFRA_AUTO_RETRY_MAX_RETRIES_BY_CODE`` so a persistently broken node parks
+# promptly for an operator.
 INFRA_AUTO_RETRY_REASON_CODES: tuple[str, ...] = (
     reason_codes.INFRA_AUTO_RETRY_REASON_CODES
 )
@@ -153,13 +163,17 @@ INFRA_RETRY_JITTER_FRACTION = 0.2
 #   seven hours of retries at the 60 minute cap).
 INFRA_AUTO_RETRY_MAX_AGE = timedelta(hours=24)
 INFRA_AUTO_RETRY_MAX_STREAK = 8
-# Per-code bound on automatic retries, tighter than MAX_STREAK, for a code an
-# artifact can provoke. Counts that code's failures in the current run of
-# consecutive infrastructure failures (since the latest operator clear or
-# retry); more than ``N`` of them decides the agent ``capped``. ``1`` means one
-# automatic retry: the first late result retries, the second parks.
+# Per-code bound on automatic retries, tighter than MAX_STREAK, for codes that
+# should hand off to an operator sooner (an artifact-slowable timeout like
+# ``l2-late-result``, or a persistently misconfigured node hitting
+# ``executor-isolation-unavailable``). Counts that code's failures in the
+# current run of consecutive infrastructure failures (since the latest operator
+# clear or retry); more than ``N`` of them decides the agent ``capped``.
 INFRA_AUTO_RETRY_MAX_RETRIES_BY_CODE: Mapping[str, int] = MappingProxyType(
-    {reason_codes.L2_LATE_RESULT: 1}
+    {
+        reason_codes.L2_LATE_RESULT: 1,
+        reason_codes.EXECUTOR_ISOLATION_UNAVAILABLE: 3,
+    }
 )
 # Safety bound on the SQL id list a claim receives. It is deliberately unrelated
 # to the claim limit: it is applied before the claim's own admission, duplicate
@@ -201,6 +215,14 @@ _IMAGE_UPLOAD_RECOVERY_CODES = frozenset(
 # build or review starts.
 _REVIEW_RECOVERY_CODES = frozenset({reason_codes.L2_LATE_RESULT})
 _REVIEW_RECOVERY_REJECT_REASON = reason_codes.SOURCE_REVIEW_CONFIRMED_VIOLATION
+# Signatures whose fault was the local rootless Docker executor check before
+# build. New failures stamp ``failure_lane='buildkit'``, while historical rows
+# predating this classification carry ``failure_lane='screening'``; either way,
+# any later local build proof on the same provider (no remote image build)
+# proves the rootless daemon passed ``_verify_executor`` and closes the breaker.
+_EXECUTOR_ISOLATION_RECOVERY_CODES = frozenset(
+    {reason_codes.EXECUTOR_ISOLATION_UNAVAILABLE}
+)
 
 # Beyond this the doubling is already clamped; it only keeps the shift small.
 _MAX_DOUBLINGS = 16
@@ -412,6 +434,14 @@ class _Row:
             return (
                 self.finished_at is not None
                 and completed_review
+                and (signature.provider is None or provider == signature.provider)
+            )
+        if signature.reason_code in _EXECUTOR_ISOLATION_RECOVERY_CODES:
+            provider = self.provider or self.placement_provider
+            return (
+                self.finished_at is not None
+                and self.is_recovery
+                and not self.has_image_build
                 and (signature.provider is None or provider == signature.provider)
             )
         return self.is_recovery and self.exercises(signature)

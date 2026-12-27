@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 import signal
@@ -18,7 +19,7 @@ import httpx
 from ditto_screener.config import parse_screener_config_from_env
 from ditto_screener.enrollment import ensure_node_credentials_from_env
 from ditto_screener.gate import BuildGate
-from ditto_screener.heartbeat import SystemMetricsCollector
+from ditto_screener.heartbeat import SystemMetricsCollector, probe_docker_health
 from ditto_screener.l2_review import L2_HARNESS_REVISION, l2_prompt_revision
 from ditto_screener.platform import PlatformClient
 from ditto_screener.policy import ReviewJournal, load_policy_engine
@@ -115,7 +116,14 @@ async def _amain() -> int:
             platform=platform,
             gate=gate,
             keypair=keypair,
-            system_metrics=SystemMetricsCollector(),
+            system_metrics=SystemMetricsCollector(
+                docker_probe=functools.partial(
+                    probe_docker_health,
+                    docker_host=config.docker_host,
+                    require_rootless=config.require_rootless_docker,
+                    docker_bin=config.docker_bin,
+                )
+            ),
             readiness=readiness,
         )
         _apply_ditto_logging()  # re-assert after bittensor init (see validator)

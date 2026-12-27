@@ -275,8 +275,8 @@ func Catalog() []protocol.ToolDefinition {
 // this seed-free form is the v13 PRODUCTION surface — set_main_model retired,
 // closed enums on set_theme/set_reasoning_effort, runtime-described option
 // lists on the discovery-grounded setters, canonical descriptions — with no
-// coined decoys. It is what the catalog mirrors (starter kit, screener oracle,
-// OpenClaw plugin) are regenerated from.
+// coined decoys. It is what the catalog mirrors (starter kit and
+// screener oracle) are regenerated from.
 func CatalogForVersion(benchVersion int) []protocol.ToolDefinition {
 	if benchVersion >= protocol.BenchVersionV13 {
 		return v13ProductionCatalog()

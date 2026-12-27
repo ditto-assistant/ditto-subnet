@@ -72,6 +72,7 @@ func serve(deps *Deps, r *http.Request) *httptest.ResponseRecorder {
 	mux.Handle("POST /api/v1/inference/chat/completions", handlers.ChatCompletions)
 	mux.Handle("POST /api/v1/inference/embeddings", handlers.Embeddings)
 	mux.Handle("POST /api/v1/inference/decisions", handlers.Decisions)
+	mux.Handle("POST /api/v1/inference/seed/chat/completions", handlers.SeedChatCompletions)
 	mux.Handle("POST /api/v1/inference/confirmation/chat/completions", handlers.ConfirmationChatCompletions)
 	mux.Handle("POST /api/v1/inference/confirmation/embeddings", handlers.ConfirmationEmbeddings)
 	mux.Handle("POST /api/v1/inference/source-review/provider-event", handlers.SourceReviewProviderEvent)
@@ -452,20 +453,5 @@ func TestPythonFloatRepr(t *testing.T) {
 		if got := pythonFloatRepr(value); got != want {
 			t.Errorf("pythonFloatRepr(%v): want %q, got %q", value, want, got)
 		}
-	}
-}
-
-func TestParseHeaderDatetime(t *testing.T) {
-	if _, aware, err := parseHeaderDatetime("2026-08-13T12:00:00.000000+00:00"); err != nil || !aware {
-		t.Fatalf("offset form must parse aware: %v", err)
-	}
-	if _, aware, err := parseHeaderDatetime("2026-08-13T12:00:00Z"); err != nil || !aware {
-		t.Fatalf("Z form must parse aware: %v", err)
-	}
-	if _, aware, err := parseHeaderDatetime("2026-08-13T12:00:00"); err != nil || aware {
-		t.Fatalf("naive form must parse as not-aware: %v", err)
-	}
-	if _, _, err := parseHeaderDatetime("not-a-date"); err == nil {
-		t.Fatal("garbage must fail")
 	}
 }

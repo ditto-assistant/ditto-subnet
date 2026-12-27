@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -24,6 +25,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
+from uuid import uuid4
 
 from pydantic import ValidationError
 
@@ -91,6 +93,7 @@ from ditto_screening_protocol.private_failure import (
     private_failure_text,
 )
 from ditto_screening_protocol.reason_codes import (
+    EXECUTOR_ISOLATION_UNAVAILABLE,
     SOURCE_REVIEW_PROVIDER_CREDITS_EXHAUSTED,
     WORKER_CLAIM_NOT_STARTED,
 )
@@ -117,6 +120,12 @@ CLAIM_NOT_STARTED_REASON_CODE = WORKER_CLAIM_NOT_STARTED
 # headroom and never changes the typed outcome, so it must not become the
 # public reason or a private-failure cause.
 _SEED_ENVELOPE_OBSERVATION = "seed-envelope-usage"
+# Likewise the tool-catalog probe's request-size record on every probed screen.
+_PROBE_OBSERVATIONS = frozenset(
+    {_SEED_ENVELOPE_OBSERVATION, "tool-catalog-request-size"}
+)
+# Shadow probe failures sit beside an outcome they did not decide.
+_SHADOW_PROBE_PREFIXES = ("seed-", "tool-catalog-")
 _PRIVATE_BUILD_FAILURE_CODES = frozenset(
     {"docker-build", "docker-build-infrastructure", "docker-build-timeout"}
 )
@@ -135,9 +144,9 @@ def _verdict_reason_code(
 ) -> str | None:
     """Infer a reason for legacy decisions without an explicit deciding code.
 
-    Seed observations are appended last so they survive the evidence cap.
-    Treating that tail as the reason relabels a quarantine or pass as a seed
-    failure. Seed probes decide only deterministic rejections; successful
+    Seed and tool-catalog observations are appended last so they survive the
+    evidence cap. Treating that tail as the reason relabels a quarantine or
+    pass as a probe failure. The probes decide only deterministic rejections; successful
     oracle observations cannot explain a quarantine or inconclusive outcome.
     """
     if outcome == ScreenResultOutcome.PASS_INCONCLUSIVE:
@@ -146,9 +155,9 @@ def _verdict_reason_code(
         return None
     shadow_seed = outcome != ScreenResultOutcome.DETERMINISTIC_REJECT
     for item in reversed(evidence):
-        if item.code == _SEED_ENVELOPE_OBSERVATION:
+        if item.code in _PROBE_OBSERVATIONS:
             continue
-        if shadow_seed and item.code.startswith("seed-"):
+        if shadow_seed and item.code.startswith(_SHADOW_PROBE_PREFIXES):
             continue
         if outcome in {
             ScreenResultOutcome.QUARANTINE,
@@ -179,7 +188,7 @@ def _attach_private_failure_feedback(
         return False
     return reason_code in _PRIVATE_BUILD_FAILURE_CODES or (
         reason_code or ""
-    ).startswith("seed-")
+    ).startswith(_SHADOW_PROBE_PREFIXES)
 
 
 def _private_failure_feedback(detail: str, reason_code: str | None) -> str:
@@ -283,7 +292,7 @@ class ScreenerWorker:
         keypair: Any,
         system_metrics: SystemMetricsCollector | None = None,
         readiness: ReadinessServer | None = None,
-        executor_health_probe: Callable[[], DockerHealth] = probe_docker_health,
+        executor_health_probe: Callable[[], DockerHealth] | None = None,
         host_specs_probe: Callable[[], HostSpecs | None] = collect_host_specs,
         fleet_release_probe: Callable[[], FleetRelease] | None = None,
     ) -> None:
@@ -293,7 +302,16 @@ class ScreenerWorker:
         self._keypair = keypair
         self._system_metrics = system_metrics
         self._readiness = readiness
-        self._executor_health_probe = executor_health_probe
+        self._executor_health_probe = (
+            executor_health_probe
+            if executor_health_probe is not None
+            else functools.partial(
+                probe_docker_health,
+                docker_host=config.docker_host,
+                require_rootless=config.require_rootless_docker,
+                docker_bin=config.docker_bin,
+            )
+        )
         # Hardware is fixed for this boot: sample it once here rather than on
         # every heartbeat, so the announced shape can never disagree with
         # itself between two reports from the same process.
@@ -488,7 +506,7 @@ class ScreenerWorker:
             # remain strictly ordered even if they arrive out of order.
             self._last_heartbeat_timestamp = timestamp
             metrics = (
-                self._system_metrics.collect()
+                await asyncio.to_thread(self._system_metrics.collect)
                 if self._system_metrics is not None
                 else None
             )
@@ -520,6 +538,7 @@ class ScreenerWorker:
                 else None
             )
             policy_version = self._heartbeat_policy_version
+            nonce = uuid4()
             signature = sign_heartbeat(
                 self._keypair,
                 screener_hotkey=self._config.screener_hotkey,
@@ -535,6 +554,7 @@ class ScreenerWorker:
                 host_specs=host_specs,
                 release=release,
                 timestamp=timestamp,
+                nonce=nonce,
             )
             request = ScreenerHeartbeatRequest(
                 screener_hotkey=self._config.screener_hotkey,
@@ -549,6 +569,7 @@ class ScreenerWorker:
                 review_settings=self._review_settings_status,
                 host_specs=host_specs,
                 release=release,
+                nonce=nonce,
                 timestamp=timestamp,
                 signature=signature,
             )
@@ -1368,6 +1389,11 @@ class ScreenerWorker:
                 policy_only=item.policy_only,
             )
             result_applied = True
+            if (
+                reason_code == EXECUTOR_ISOLATION_UNAVAILABLE
+                and self._readiness is not None
+            ):
+                self._readiness.set_unready()
             self._observe_credits(reason_code)
             logger.info(
                 "screened agent_id=%s miner=%s outcome=%s passed=%s "

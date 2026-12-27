@@ -63,19 +63,35 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, and_, case, func, literal, or_, select, true
+from sqlalchemy import (
+    ColumnElement,
+    Select,
+    and_,
+    case,
+    func,
+    literal,
+    or_,
+    select,
+    true,
+)
 from sqlalchemy.orm import aliased
 
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.benchmark_contract import benchmark_contract
-from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_models.ticket_status import (
+    DIAGNOSTIC_LEASE_PURPOSES,
+    TicketPurpose,
+    TicketStatus,
+)
 from ditto.db.models import (
     Agent,
+    AthReview,
     BenchmarkDataset,
     BenchmarkRollout,
     EvaluationPayment,
     OwnerAttestation,
     Score,
+    ScreeningQuarantine,
     ValidatorHeartbeat,
     ValidatorTicket,
 )
@@ -337,7 +353,7 @@ def _top_provisional_contenders(
         select(func.count())
         .where(
             ValidatorTicket.agent_id == contender.agent_id,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             ValidatorTicket.bench_version == bench_version,
             ValidatorTicket.status == TicketStatus.SCORED,
         )
@@ -405,10 +421,15 @@ def _top_provisional_contenders(
             >= benchmark_contract(bench_version).minimum_screening_policy_version,
             contender_accepted_score_count.between(1, SCORING_QUORUM - 1),
             contender_recorded_score_count >= contender_accepted_score_count,
+            # Keep expired-season rows out of the contender lane even when
+            # ``provisional_contender_floor`` is ``None`` (< 10 finalized
+            # owners): otherwise ``contender_provisional_composite`` is NULL
+            # and PostgreSQL's ``DESC`` (NULLS FIRST) ranks expired rows ahead
+            # of active-window contenders.
             (
                 contender_first_score >= provisional_contender_floor
                 if provisional_contender_floor is not None
-                else literal(True)
+                else contender_first_score.is_not(None)
             ),
         )
         .subquery()
@@ -445,7 +466,7 @@ def _live_assignment_count(
         select(func.count())
         .where(
             ValidatorTicket.agent_id == agent.agent_id,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             ValidatorTicket.bench_version == bench_version,
             ValidatorTicket.status == TicketStatus.ISSUED,
             ValidatorTicket.deadline > now,
@@ -463,7 +484,7 @@ def _occupied_quorum_slots(
         select(func.count())
         .where(
             ValidatorTicket.agent_id == agent.agent_id,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             ValidatorTicket.bench_version == bench_version,
             or_(
                 ValidatorTicket.status == TicketStatus.SCORED,
@@ -475,6 +496,80 @@ def _occupied_quorum_slots(
         )
         .correlate(agent)
         .scalar_subquery()
+    )
+
+
+def _recorded_score_count(
+    *,
+    bench_version: int,
+    agent: AgentEntity = Agent,
+) -> ColumnElement[int]:
+    """Recorded scores for ``agent`` at ``bench_version`` (unscoped by season).
+
+    Validator quorum (:data:`SCORING_QUORUM`) and the public
+    ``below_score_floor`` classification (:mod:`ditto.db.queries.agents`,
+    :mod:`ditto.api_server.endpoints.public`) both count all ``Score`` rows at
+    ``bench_version``. Filtering by dueling season here would drop a 2-of-3
+    submission's count from 2 to 0 once its scores age out of the 2-season
+    window, letting demoted ``below_score_floor`` rows escape
+    ``below_floor_lane`` and ``overflow_two_score_lane`` and stay pinned in
+    :func:`selected_owner_agent_id`.
+    """
+    return (
+        select(func.count(Score.validator_hotkey))
+        .where(
+            Score.agent_id == agent.agent_id,
+            Score.bench_version == bench_version,
+        )
+        .correlate(agent)
+        .scalar_subquery()
+    )
+
+
+def _highest_recorded_score(
+    *,
+    bench_version: int,
+    agent: AgentEntity = Agent,
+) -> ColumnElement[Any]:
+    """Maximum recorded score for ``agent`` at ``bench_version``, or ``0.0``.
+
+    Unscoped by dueling season to match :func:`_recorded_score_count` and the
+    public ``below_score_floor`` classification.
+    """
+    return func.coalesce(
+        (
+            select(func.max(Score.composite))
+            .where(
+                Score.agent_id == agent.agent_id,
+                Score.bench_version == bench_version,
+            )
+            .correlate(agent)
+            .scalar_subquery()
+        ),
+        0.0,
+    )
+
+
+def _below_score_floor_predicate(
+    *,
+    recorded_score_count: ColumnElement[Any],
+    highest_recorded_score: ColumnElement[Any],
+    score_continuation_floor: float,
+) -> ColumnElement[bool]:
+    """Whether a submission's upper-bound median already sits below the floor.
+
+    A median-of-three cannot be bounded safely after one score. Once at least
+    ``SCORING_QUORUM - 1`` scores exist at ``bench_version`` (unscoped by
+    dueling season, matching ``ValidatorTicket`` quorum and the public
+    ``below_score_floor`` status), their maximum is the best final median the
+    remaining score can produce. Shared by :func:`queue_order_terms`
+    (``below_floor_lane``) and :func:`selected_owner_agent_id` (unpinning
+    demoted rows) so the two cannot drift.
+    """
+    from ditto.db.queries.scores import SCORING_QUORUM
+
+    return (recorded_score_count >= SCORING_QUORUM - 1) & (
+        highest_recorded_score < score_continuation_floor
     )
 
 
@@ -519,8 +614,12 @@ def queue_order_terms(
     answer to it exists. Every other term is fleet-wide by construction.
 
     ``score_season_scope`` (:func:`queue_score_season_scope`) keeps, at bench
-    v16+, every recorded-score term inside the version's dueling season
-    window, so a partial quorum compares only against same-window scores.
+    v16+, contender-lane admission and ``provisional_composite`` ranking inside
+    the version's dueling season window, so expired-season scores never inflate
+    current-season contender ranking. Quorum-progress demotions
+    (``below_floor_lane`` and ``overflow_two_score_lane``) count all
+    ``bench_version`` scores so expired 2-of-3 rows cannot jump back to the
+    front of the queue.
     """
     from ditto.db.queries.scores import SCORING_QUORUM
 
@@ -533,28 +632,13 @@ def queue_order_terms(
         # is the contract; UUID is only a stable tie.
         return (fifo_age.asc(), agent.agent_id.asc())
 
-    recorded_score_count = (
-        select(func.count(Score.validator_hotkey))
-        .where(
-            Score.agent_id == agent.agent_id,
-            Score.bench_version == bench_version,
-            season_scope,
-        )
-        .correlate(agent)
-        .scalar_subquery()
+    recorded_score_count = _recorded_score_count(
+        bench_version=bench_version,
+        agent=agent,
     )
-    highest_recorded_score = func.coalesce(
-        (
-            select(func.max(Score.composite))
-            .where(
-                Score.agent_id == agent.agent_id,
-                Score.bench_version == bench_version,
-                season_scope,
-            )
-            .correlate(agent)
-            .scalar_subquery()
-        ),
-        0.0,
+    highest_recorded_score = _highest_recorded_score(
+        bench_version=bench_version,
+        agent=agent,
     )
     provisional_composite = func.coalesce(
         (
@@ -584,8 +668,11 @@ def queue_order_terms(
     below_floor_lane = (
         case(
             (
-                (recorded_score_count == SCORING_QUORUM - 1)
-                & (highest_recorded_score < score_continuation_floor),
+                _below_score_floor_predicate(
+                    recorded_score_count=recorded_score_count,
+                    highest_recorded_score=highest_recorded_score,
+                    score_continuation_floor=score_continuation_floor,
+                ),
                 1,
             ),
             else_=0,
@@ -630,7 +717,7 @@ def queue_order_terms(
             select(ValidatorTicket.agent_id)
             .where(
                 ValidatorTicket.agent_id == agent.agent_id,
-                ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+                ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
                 ValidatorTicket.validator_hotkey == validator_hotkey,
             )
             .correlate(agent)
@@ -687,6 +774,16 @@ class OwnerLinkage:
             payment.miner_coldkey.is_(None),
             agent.miner_hotkey == self.hotkey,
         )
+
+    def owns(self, *, hotkey: str, coldkey: str | None) -> bool:
+        """:meth:`same_owner_predicate`, for a row already read into memory."""
+        if self.coldkeys:
+            return (
+                coldkey in self.coldkeys
+                if coldkey is not None
+                else hotkey in self.hotkeys
+            )
+        return coldkey is None and hotkey == self.hotkey
 
 
 async def resolve_owner_linkage(
@@ -863,6 +960,30 @@ async def resolve_owner_linkage_batch(
     return linkage
 
 
+def _live_lease_owners() -> Select[Any]:
+    """Every submission holding capacity, with the keys that identify its owner."""
+    return (
+        select(
+            _OWNER_LIVE_AGENT.agent_id,
+            _OWNER_LIVE_AGENT.miner_hotkey,
+            _OWNER_LIVE_PAYMENT.miner_coldkey,
+        )
+        .select_from(ValidatorTicket)
+        .join(_OWNER_LIVE_AGENT, _OWNER_LIVE_AGENT.agent_id == ValidatorTicket.agent_id)
+        .outerjoin(
+            _OWNER_LIVE_PAYMENT,
+            _OWNER_LIVE_PAYMENT.agent_id == _OWNER_LIVE_AGENT.agent_id,
+        )
+        .where(
+            ValidatorTicket.status == TicketStatus.ISSUED,
+            ValidatorTicket.purpose != TicketPurpose.CONTINUAL_RETEST,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
+            ValidatorTicket.purpose != TicketPurpose.GENERATOR_ROUND,
+        )
+        .distinct()
+    )
+
+
 async def owner_live_lease_agent_ids(
     session: AsyncSession,
     *,
@@ -878,28 +999,14 @@ async def owner_live_lease_agent_ids(
     rather than a count lets the preview answer the question once per owner
     instead of once per row, from the same statement the allocator uses.
     """
-    sibling_agent = _OWNER_LIVE_AGENT
-    sibling_payment = _OWNER_LIVE_PAYMENT
     return set(
         await session.scalars(
-            select(sibling_agent.agent_id)
-            .select_from(ValidatorTicket)
-            .join(sibling_agent, sibling_agent.agent_id == ValidatorTicket.agent_id)
-            .outerjoin(
-                sibling_payment,
-                sibling_payment.agent_id == sibling_agent.agent_id,
-            )
-            .where(
-                ValidatorTicket.status == TicketStatus.ISSUED,
+            _live_lease_owners().where(
                 ValidatorTicket.deadline > now,
-                ValidatorTicket.purpose != TicketPurpose.CONTINUAL_RETEST,
-                ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
-                ValidatorTicket.purpose != TicketPurpose.GENERATOR_ROUND,
                 linkage.same_owner_predicate(
-                    agent=sibling_agent, payment=sibling_payment
+                    agent=_OWNER_LIVE_AGENT, payment=_OWNER_LIVE_PAYMENT
                 ),
             )
-            .distinct()
         )
     )
 
@@ -924,7 +1031,7 @@ async def miner_has_newer_canonical_work(
         select(func.count())
         .where(
             ValidatorTicket.agent_id == Agent.agent_id,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             ValidatorTicket.bench_version == bench_version,
             ValidatorTicket.status == TicketStatus.SCORED,
         )
@@ -1018,37 +1125,43 @@ async def quorum_capable_validator_hotkeys(
     return capable
 
 
-async def selected_owner_agent_id(
-    session: AsyncSession,
+def _selected_generations(
     *,
-    linkage: OwnerLinkage,
     bench_version: int,
     now: datetime,
     provisional_contender_floor: float | None,
     rollout: BenchmarkRollout | None,
     capable_validator_hotkeys: Collection[str],
-) -> UUID | None:
-    """This owner's pinned generation, or ``None`` when none has started.
+    score_continuation_floor: float | None = None,
+    score_season_scope: ColumnElement[bool] | None = None,
+) -> Select[Any]:
+    """Generations able to pin their owner, first claim first, with owner keys.
 
-    Keeps one current-era generation selected across the gaps between its
-    leases. Otherwise a validator that already scored the selected row can open
+    An owner's pin is the first of these rows that belongs to it.
+
+    Pinning keeps one current-era generation selected across the gaps between
+    its leases. Otherwise a validator that already scored the selected row can open
     a sibling after the last lease becomes SCORED, and that new lease diverts
     every eligible validator away from finishing the first generation.
     Historical overlaps converge deterministically on the generation whose
     accepted/live progress began first. Expired-only attempts do not pin an
     owner, so failed work can still drain -- and neither does a generation that
-    can no longer reach quorum, see ``owner_quorum_reachable`` below.
+    can no longer reach quorum (see ``owner_quorum_reachable`` below) or one
+    already demoted to ``below_score_floor`` (see ``owner_not_below_floor``
+    below), so a dead or back-of-queue row cannot trap healthy siblings behind
+    ``owner_serialized``.
     """
     from ditto.db.queries.retirement import retirement_admission_predicate
     from ditto.db.queries.scores import SCORING_QUORUM
 
     sibling_agent = _OWNER_SELECTED_AGENT
     sibling_payment = _OWNER_SELECTED_PAYMENT
+    season_scope = true() if score_season_scope is None else score_season_scope
     owner_progress_started_at = (
         select(func.min(ValidatorTicket.issued_at))
         .where(
             ValidatorTicket.agent_id == sibling_agent.agent_id,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             ValidatorTicket.bench_version == bench_version,
             (
                 (ValidatorTicket.status == TicketStatus.SCORED)
@@ -1066,11 +1179,40 @@ async def selected_owner_agent_id(
         .where(
             Score.agent_id == sibling_agent.agent_id,
             Score.bench_version == bench_version,
+            season_scope,
         )
         .order_by(Score.created_at.asc(), Score.validator_hotkey.asc())
         .limit(1)
         .correlate(sibling_agent)
         .scalar_subquery()
+    )
+    owner_recorded_score_count = _recorded_score_count(
+        bench_version=bench_version,
+        agent=sibling_agent,
+    )
+    owner_highest_recorded_score = _highest_recorded_score(
+        bench_version=bench_version,
+        agent=sibling_agent,
+    )
+    # A 2-of-3 submission whose strict upper-bound median already sits below
+    # ``score_continuation_floor`` is demoted to ``below_floor_lane = 1`` at
+    # the back of the queue. Keeping it pinned here would trap the owner's
+    # healthy/contender siblings behind ``owner_serialized`` while this row
+    # waits for the rest of the queue to drain. Unpinning leaves the row
+    # leasable once the queue drains; it only releases the owner's slot. Uses
+    # the same ``bench_version``-wide score definition as ``below_floor_lane``
+    # in :func:`queue_order_terms` (matching ``owner_progress_started_at`` and
+    # the public ``below_score_floor`` status), so an expired-season 2-of-3
+    # below-floor row stays unpinned after its scores age past the 2-season
+    # dueling window.
+    owner_not_below_floor = (
+        ~_below_score_floor_predicate(
+            recorded_score_count=owner_recorded_score_count,
+            highest_recorded_score=owner_highest_recorded_score,
+            score_continuation_floor=score_continuation_floor,
+        )
+        if score_continuation_floor is not None
+        else literal(True)
     )
     # Pinning asks "did this generation start progress?" -- but the slot it
     # holds is only worth holding if the generation can still *finish*. A
@@ -1098,7 +1240,7 @@ async def selected_owner_agent_id(
         select(func.count(func.distinct(ValidatorTicket.validator_hotkey)))
         .where(
             ValidatorTicket.agent_id == sibling_agent.agent_id,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             ValidatorTicket.bench_version == bench_version,
             ValidatorTicket.status == TicketStatus.SCORED,
         )
@@ -1113,7 +1255,7 @@ async def selected_owner_agent_id(
         select(func.count(func.distinct(ValidatorTicket.validator_hotkey)))
         .where(
             ValidatorTicket.agent_id == sibling_agent.agent_id,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             ValidatorTicket.bench_version == bench_version,
             ValidatorTicket.validator_hotkey.in_(set(capable_validator_hotkeys)),
             or_(
@@ -1137,17 +1279,21 @@ async def selected_owner_agent_id(
         if capable_count >= SCORING_QUORUM
         else literal(True)
     )
-    return await session.scalar(
-        select(sibling_agent.agent_id)
+    return (
+        select(
+            sibling_agent.agent_id,
+            sibling_agent.miner_hotkey,
+            sibling_payment.miner_coldkey,
+        )
         .outerjoin(
             sibling_payment,
             sibling_payment.agent_id == sibling_agent.agent_id,
         )
         .where(
             sibling_agent.status == AgentStatus.EVALUATING,
-            linkage.same_owner_predicate(agent=sibling_agent, payment=sibling_payment),
             owner_progress_started_at.is_not(None),
             owner_quorum_reachable,
+            owner_not_below_floor,
             (
                 owner_first_score >= provisional_contender_floor
                 if provisional_contender_floor is not None
@@ -1179,6 +1325,37 @@ async def selected_owner_agent_id(
             owner_progress_started_at.asc(),
             sibling_agent.created_at.asc(),
             sibling_agent.agent_id.asc(),
+        )
+    )
+
+
+async def selected_owner_agent_id(
+    session: AsyncSession,
+    *,
+    linkage: OwnerLinkage,
+    bench_version: int,
+    now: datetime,
+    provisional_contender_floor: float | None,
+    rollout: BenchmarkRollout | None,
+    capable_validator_hotkeys: Collection[str],
+    score_continuation_floor: float | None = None,
+    score_season_scope: ColumnElement[bool] | None = None,
+) -> UUID | None:
+    """This owner's pinned generation, or ``None`` when none has started."""
+    return await session.scalar(
+        _selected_generations(
+            bench_version=bench_version,
+            now=now,
+            provisional_contender_floor=provisional_contender_floor,
+            rollout=rollout,
+            capable_validator_hotkeys=capable_validator_hotkeys,
+            score_continuation_floor=score_continuation_floor,
+            score_season_scope=score_season_scope,
+        )
+        .where(
+            linkage.same_owner_predicate(
+                agent=_OWNER_SELECTED_AGENT, payment=_OWNER_SELECTED_PAYMENT
+            )
         )
         .limit(1)
     )
@@ -1409,6 +1586,9 @@ async def preview_queue_order(
     if not requested:
         return {}
     artifact_mode = preview_artifact_mode(bench_version)
+    score_season_scope = await queue_score_season_scope(
+        session, bench_version=bench_version
+    )
     ordered = list(
         await session.scalars(
             select(Agent.agent_id)
@@ -1424,9 +1604,7 @@ async def preview_queue_order(
                     score_continuation_floor=score_continuation_floor,
                     provisional_contender_floor=provisional_contender_floor,
                     validator_hotkey=None,
-                    score_season_scope=await queue_score_season_scope(
-                        session, bench_version=bench_version
-                    ),
+                    score_season_scope=score_season_scope,
                 )
             )
         )
@@ -1464,15 +1642,35 @@ async def preview_queue_order(
     )
     previous_generation = set(previous_generation_agent_ids)
     linkage = await resolve_owner_linkage_batch(session, agent_ids=requested)
-    # Owner serialization is a property of the owner, not of the row, so both
-    # questions are asked once per distinct owner rather than once per rank.
-    selected_by_owner: dict[tuple[str, ...], UUID | None] = {}
-    leased_by_owner: dict[tuple[str, ...], set[UUID]] = {}
     # Read once for the whole preview: the pin's reachability term needs the
     # capable fleet, and it is the same fleet for every owner in this pass.
     capable_hotkeys = await quorum_capable_validator_hotkeys(
         session, bench_version=bench_version, now=now
     )
+    # Owner serialization is a property of the owner, not of the row. Both
+    # questions use the allocator's own statements, read once for the fleet and
+    # split by owner here: asking them per owner cost two round trips for every
+    # miner in the queue.
+    selected_generations = (
+        await session.execute(
+            _selected_generations(
+                bench_version=bench_version,
+                now=now,
+                provisional_contender_floor=provisional_contender_floor,
+                rollout=rollout,
+                capable_validator_hotkeys=capable_hotkeys,
+                score_continuation_floor=score_continuation_floor,
+                score_season_scope=score_season_scope,
+            )
+        )
+    ).all()
+    live_leases = (
+        await session.execute(
+            _live_lease_owners().where(ValidatorTicket.deadline > now)
+        )
+    ).all()
+    selected_by_owner: dict[tuple[str, ...], UUID | None] = {}
+    leased_by_owner: dict[tuple[str, ...], set[UUID]] = {}
     # Both similarity inputs are read once for the whole preview: the fleet's
     # live leases are the same set for every row, and the candidates' own
     # sketches come back in one projection rather than one query per rank.
@@ -1517,18 +1715,19 @@ async def preview_queue_order(
             continue
         owner_key = owner.advisory_lock_keys
         if owner_key not in selected_by_owner:
-            selected_by_owner[owner_key] = await selected_owner_agent_id(
-                session,
-                linkage=owner,
-                bench_version=bench_version,
-                now=now,
-                provisional_contender_floor=provisional_contender_floor,
-                rollout=rollout,
-                capable_validator_hotkeys=capable_hotkeys,
+            selected_by_owner[owner_key] = next(
+                (
+                    row.agent_id
+                    for row in selected_generations
+                    if owner.owns(hotkey=row.miner_hotkey, coldkey=row.miner_coldkey)
+                ),
+                None,
             )
-            leased_by_owner[owner_key] = await owner_live_lease_agent_ids(
-                session, linkage=owner, now=now
-            )
+            leased_by_owner[owner_key] = {
+                row.agent_id
+                for row in live_leases
+                if owner.owns(hotkey=row.miner_hotkey, coldkey=row.miner_coldkey)
+            }
         # The allocator's own predicate, asked for the ordinary pass. A global
         # preview cannot honestly answer the last-resort one: whether some
         # validator finds nothing else eligible depends on that validator's
@@ -1596,6 +1795,72 @@ async def unleased_queue_backlog(
         )
     ).one()
     return int(count), earliest
+
+
+def awaiting_scoring_predicates(
+    *,
+    bench_version: int,
+    now: datetime,
+    rollout: BenchmarkRollout | None,
+) -> list[ColumnElement[bool]]:
+    """In-flight agents this bench still owes scoring work.
+
+    The caller restricts ``Agent.status`` to the in-flight statuses. Every row
+    must be admitted to the active era, not withdrawn or retired from its
+    queue, and carry no open quarantine or copy review. An ``evaluating`` row
+    must also pass the allocator's own :func:`queue_candidate_predicate` and
+    have quorum work left: an open slot, or a live lease still running. So its
+    unleased ``evaluating`` rows are always a subset of
+    :func:`unleased_queue_backlog`; rows still in screening are additional,
+    because they are not in the queue yet.
+
+    A submission uploaded before the rollout and still in screening counts only
+    once it passes, which is when the era admits it.
+    """
+    from ditto.db.queries.retirement import retirement_admission_predicate
+    from ditto.db.queries.scores import SCORING_QUORUM
+
+    open_quarantine = (
+        select(ScreeningQuarantine.quarantine_id)
+        .where(
+            ScreeningQuarantine.agent_id == Agent.agent_id,
+            ScreeningQuarantine.status == "active",
+        )
+        .correlate(Agent)
+        .exists()
+    )
+    open_copy_review = (
+        select(AthReview.review_id)
+        .where(AthReview.agent_id == Agent.agent_id, AthReview.status == "pending")
+        .correlate(Agent)
+        .exists()
+    )
+    predicates: list[ColumnElement[bool]] = [
+        validator_queue_admission_predicate(bench_version=bench_version),
+        retirement_admission_predicate(bench_version=bench_version),
+        ~open_quarantine,
+        ~open_copy_review,
+        or_(
+            Agent.status != AgentStatus.EVALUATING,
+            and_(
+                *queue_candidate_predicate(
+                    bench_version=bench_version,
+                    artifact_mode=preview_artifact_mode(bench_version),
+                    rollout=rollout,
+                ),
+                or_(
+                    _occupied_quorum_slots(bench_version=bench_version, now=now)
+                    < SCORING_QUORUM,
+                    _live_assignment_count(bench_version=bench_version, now=now) > 0,
+                ),
+            ),
+        ),
+    ]
+    if rollout is not None:
+        predicates.append(
+            benchmark_admission_predicate(rollout=rollout, bench_version=bench_version)
+        )
+    return predicates
 
 
 def _similarity_detail(

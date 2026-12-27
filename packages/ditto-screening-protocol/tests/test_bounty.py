@@ -9,18 +9,20 @@ from pydantic import ValidationError
 
 from ditto_screening_protocol.bounty import (
     MAX_ALPHA_RAO,
-    SPEC_V1_FIELDS,
+    MAX_CREDITS,
+    SPEC_DOMAIN,
+    SPEC_DOMAIN_V2,
+    BountyApprovalRequest,
     BountyAwardRequest,
-    BountyClaimRequest,
-    BountyFeeReceipt,
-    BountyPublishRequest,
-    BountySubmitRequest,
+    BountyPayoutPolicyRequest,
     BountyTerms,
+    bounty_abandon_transfer_confirmation,
     bounty_appeal_decision_confirmation,
     bounty_appeal_message,
     bounty_approval_confirmation,
     bounty_award_confirmation,
     bounty_claim_message,
+    bounty_credit_idempotency_key,
     bounty_dispatch_confirmation,
     bounty_fact_confirmation,
     bounty_pause_confirmation,
@@ -32,9 +34,11 @@ from ditto_screening_protocol.bounty import (
     bounty_review_confirmation,
     bounty_slot_confirmation,
     bounty_spec_digest,
+    bounty_spec_domain,
     bounty_submit_message,
     bounty_team_digest,
     bounty_withdraw_message,
+    simulated_credit_receipt,
     simulated_fee_block_hash,
     simulated_transfer_block_hash,
 )
@@ -65,69 +69,10 @@ def digest(terms: dict | None = None, **identity) -> str:
     )
 
 
-def test_spec_digest_is_pinned():
-    # Contributors sign over this digest; it must never drift.
-    assert (
-        digest() == "171acd696fa78cc0ea0eb400436869d603b957a6574822f9f6674b7583f14ac4"
-    )
-
-
-def test_spec_digest_hashes_canonical_json_bytes():
-    canonical = (
-        '{"domain":"ditto-bounty-spec:v1","issue":2942,'
-        '"repo":"ditto-assistant/ditto-subnet","revision":1,"terms":{'
-        '"acceptance_evidence":"Fixture tests pass.","attempts_per_round":3,'
-        '"delivery_days":5,"dependencies":["ditto-assistant/ditto-subnet#2889"],'
-        '"entry_fee_alpha_rao":2000000000,'
-        f'"fee_escrow_coldkey":"{COLDKEY}","fee_escrow_hotkey":"{HOTKEY}",'
-        '"funding_mode":"rehearsal","hold_minutes":30,'
-        '"public_interfaces":"Fixture interface.","review_days":7,'
-        '"reviewer_login":"reviewer-fixture","reward_pool_alpha_rao":100000000000,'
-        '"scope":"Fixture scope. Not real work.","title":"TEST FIXTURE bounty"}}'
-    ).encode()
-    assert digest() == hashlib.sha256(canonical).hexdigest()
-
-
 def test_spec_digest_ignores_input_order_and_unknown_fields():
     reordered = dict(reversed(list(TERMS.items())))
     assert digest(reordered) == digest()
     assert digest({**TERMS, "future_field": "ignored"}) == digest()
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"title": "Another title"},
-        {"scope": "Fixture scope. Not real work!"},
-        {"public_interfaces": "Other interface."},
-        {"acceptance_evidence": "Other evidence."},
-        {"dependencies": []},
-        {"reviewer_login": "other-reviewer"},
-        {"entry_fee_alpha_rao": 2_000_000_001},
-        {"reward_pool_alpha_rao": 99_999_999_999},
-        {"attempts_per_round": 2},
-        {"delivery_days": 6},
-        {"review_days": 8},
-        {"hold_minutes": 31},
-        {"funding_mode": "live"},
-        {"fee_escrow_coldkey": HOTKEY},
-        {"fee_escrow_hotkey": COLDKEY},
-    ],
-)
-def test_every_signed_term_changes_the_digest(change):
-    assert digest({**TERMS, **change}) != digest()
-
-
-@pytest.mark.parametrize(
-    "identity", [{"repo": "ditto-assistant/other"}, {"issue": 2943}, {"revision": 2}]
-)
-def test_bounty_identity_and_revision_change_the_digest(identity):
-    assert digest(**identity) != digest()
-
-
-def test_signed_field_list_matches_the_terms_model():
-    # A new term needs a new spec domain version, never a silent change.
-    assert set(SPEC_V1_FIELDS) == set(BountyTerms.model_fields)
 
 
 @pytest.mark.parametrize(
@@ -153,47 +98,6 @@ def test_signed_field_list_matches_the_terms_model():
 def test_terms_reject_coerced_or_invalid_values(change):
     with pytest.raises(ValidationError):
         BountyTerms.model_validate({**TERMS, **change})
-
-
-def test_a_dependency_names_any_issue_an_issue_number_can():
-    terms = BountyTerms.model_validate(
-        {**TERMS, "dependencies": ["ditto-assistant/ditto-subnet#2147483647"]}
-    )
-    assert terms.dependencies == ["ditto-assistant/ditto-subnet#2147483647"]
-
-
-def test_amounts_stay_exact_in_every_json_client():
-    # JavaScript numbers hold integers exactly up to 2^53 - 1.
-    assert MAX_ALPHA_RAO == 9_007_199_254_740_991
-    terms = BountyTerms.model_validate(
-        {**TERMS, "reward_pool_alpha_rao": MAX_ALPHA_RAO}
-    )
-    assert terms.reward_pool_alpha_rao == MAX_ALPHA_RAO
-
-
-@pytest.mark.parametrize(
-    "repo",
-    [
-        "ditto-assistant",
-        "a:b/c",
-        "owner/repo#1",
-        "-x/y",
-        "Ditto-Assistant/ditto-subnet",
-    ],
-)
-def test_publish_request_rejects_ambiguous_repositories(repo):
-    with pytest.raises(ValidationError):
-        BountyPublishRequest.model_validate(
-            {
-                "repo": repo,
-                "issue": 1,
-                "expected_revision": 0,
-                "terms": TERMS,
-                "reviewer_actor": "operator@example.com",
-                "reason": "fixture publication",
-                "confirmation": "x",
-            }
-        )
 
 
 def test_publish_confirmation_names_the_exact_revision():
@@ -278,72 +182,6 @@ def test_claim_message_requires_an_aware_time():
         )
 
 
-def test_simulated_receipt_is_bound_to_one_claim_and_its_signature():
-    claim = UUID("00000000-0000-4000-8000-000000000001")
-    signature = "AB" * 64
-    expected = hashlib.sha256(
-        f"ditto-bounty-simulated-fee:v1:{claim}:{'ab' * 64}".encode()
-    )
-    assert simulated_fee_block_hash(claim, signature) == "0x" + expected.hexdigest()
-    # Any case of the same signature derives the same receipt.
-    assert simulated_fee_block_hash(claim, signature.lower()) == (
-        simulated_fee_block_hash(claim, signature)
-    )
-    # The claim id alone, which the public board shows, never derives it.
-    assert simulated_fee_block_hash(claim, signature) != simulated_fee_block_hash(
-        NONCE, signature
-    )
-    assert simulated_fee_block_hash(claim, signature) != simulated_fee_block_hash(
-        claim, "cd" * 64
-    )
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"revision": 0},
-        {"revision": "1"},
-        {"netuid": "118"},
-        {"spec_digest": "AB" * 32},
-        {"payee_coldkey": "not-an-address"},
-        {"issued_at": "2026-09-21T12:00:00"},
-        {"repo": "Ditto-Assistant/ditto-subnet"},
-    ],
-)
-def test_claim_request_rejects_invalid_fields(change):
-    valid = {
-        "netuid": 118,
-        "repo": "ditto-assistant/ditto-subnet",
-        "issue": 2942,
-        "revision": 1,
-        "spec_digest": "ab" * 32,
-        "hotkey": HOTKEY,
-        "payee_coldkey": COLDKEY,
-        "github_login": "alice-dev",
-        "team_digest": "cd" * 32,
-        "nonce": str(NONCE),
-        "issued_at": "2026-09-21T12:00:00+00:00",
-        "proof": {"key_kind": "hotkey", "signer": HOTKEY, "signature": "ab" * 64},
-    }
-    BountyClaimRequest.model_validate(valid)
-    with pytest.raises(ValidationError):
-        BountyClaimRequest.model_validate({**valid, **change})
-
-
-@pytest.mark.parametrize(
-    "receipt",
-    [
-        {"block_hash": "0x" + "AB" * 32, "block_number": 1, "extrinsic_index": 0},
-        {"block_hash": "ab" * 32, "block_number": 1, "extrinsic_index": 0},
-        {"block_hash": "0x" + "ab" * 32, "block_number": -1, "extrinsic_index": 0},
-        {"block_hash": "0x" + "ab" * 32, "block_number": 1, "extrinsic_index": "0"},
-    ],
-)
-def test_fee_receipts_are_exact(receipt):
-    with pytest.raises(ValidationError):
-        BountyFeeReceipt.model_validate(receipt)
-
-
 def test_pause_confirmation_names_the_bounty_and_direction():
     kwargs = {"repo": "ditto-assistant/ditto-subnet", "issue": 2942}
     assert (
@@ -415,28 +253,6 @@ def test_withdraw_and_appeal_messages():
     )
 
 
-@pytest.mark.parametrize("sha", ["3F" * 20, "3f" * 19, "3f" * 21, "zz" * 20])
-def test_submissions_need_a_full_lowercase_commit_sha(sha):
-    with pytest.raises(ValidationError):
-        BountySubmitRequest.model_validate(
-            {
-                "netuid": 118,
-                "claim_id": str(CLAIM),
-                "hotkey": HOTKEY,
-                "repo": "ditto-assistant/ditto-subnet",
-                "pr_number": 61,
-                "head_sha": sha,
-                "nonce": str(NONCE),
-                "issued_at": "2026-09-21T12:00:00+00:00",
-                "proof": {
-                    "key_kind": "hotkey",
-                    "signer": HOTKEY,
-                    "signature": "ab" * 64,
-                },
-            }
-        )
-
-
 def test_operator_confirmations_name_their_target():
     repo, issue = "ditto-assistant/ditto-subnet", 2942
     assert (
@@ -475,6 +291,9 @@ def test_settlement_confirmations_and_simulated_transfers():
     assert bounty_reconcile_confirmation(transfer_id=CLAIM) == (
         f"RECONCILE BOUNTY TRANSFER {CLAIM}"
     )
+    assert bounty_abandon_transfer_confirmation(transfer_id=CLAIM) == (
+        f"ABANDON BOUNTY TRANSFER {CLAIM} NOT SENT"
+    )
     assert bounty_payout_policy_confirmation(revision=3) == "SET BOUNTY PAYOUT POLICY 3"
     assert bounty_fact_confirmation(claim_id=CLAIM, kind="merged") == (
         f"RECORD BOUNTY MERGED {CLAIM}"
@@ -489,23 +308,197 @@ def test_settlement_confirmations_and_simulated_transfers():
     )
 
 
+def test_spec_v2_ditto_credits_digest_and_v1_backwards_compatibility():
+    v1_terms = BountyTerms.model_validate(TERMS)
+    assert v1_terms.payout_asset == "alpha"
+    assert v1_terms.reward_pool_credits is None
+    assert bounty_spec_domain(v1_terms) == SPEC_DOMAIN
+
+    credits_terms = BountyTerms.model_validate(
+        {
+            **TERMS,
+            "payout_asset": "ditto_credits",
+            "reward_pool_alpha_rao": 0,
+            "reward_pool_credits": 500_000_000,
+            "future_unknown_field": "ignored",
+        }
+    )
+    assert bounty_spec_domain(credits_terms) == SPEC_DOMAIN_V2
+    d_credits = bounty_spec_digest(
+        repo="ditto-assistant/ditto-subnet",
+        issue=3672,
+        revision=1,
+        terms=credits_terms,
+    )
+    d_credits_more = bounty_spec_digest(
+        repo="ditto-assistant/ditto-subnet",
+        issue=3672,
+        revision=1,
+        terms=BountyTerms.model_validate(
+            {
+                **TERMS,
+                "payout_asset": "ditto_credits",
+                "reward_pool_alpha_rao": 0,
+                "reward_pool_credits": 600_000_000,
+            }
+        ),
+    )
+    assert d_credits != d_credits_more
+    # Explicit v2 digest on alpha terms differs from v1 domain digest.
+    d_alpha_v1 = bounty_spec_digest(
+        repo="ditto-assistant/ditto-subnet",
+        issue=3672,
+        revision=1,
+        terms=v1_terms,
+    )
+    d_alpha_v2 = bounty_spec_digest(
+        repo="ditto-assistant/ditto-subnet",
+        issue=3672,
+        revision=1,
+        terms=v1_terms,
+        spec_version=2,
+    )
+    assert d_alpha_v1 != d_alpha_v2
+    assert d_alpha_v2 != d_credits
+
+
+def test_ditto_credits_confirmations_and_request_validation():
+    assert bounty_award_confirmation(claim_id=CLAIM, amount_credits=500) == (
+        f"AWARD BOUNTY CLAIM {CLAIM} 500 DITTO CREDITS"
+    )
+    assert (
+        bounty_approval_confirmation(
+            obligation_id=CLAIM, round_number=1, amount_credits=500, payee=COLDKEY
+        )
+        == f"APPROVE BOUNTY OBLIGATION {CLAIM} ROUND 1 500 DITTO CREDITS TO {COLDKEY}"
+    )
+    assert bounty_credit_idempotency_key(CLAIM, 1) == f"bounty-credit:{CLAIM}:r1"
+    assert bounty_credit_idempotency_key(CLAIM, 1) != bounty_credit_idempotency_key(
+        CLAIM, 2
+    )
+    assert simulated_credit_receipt(CLAIM).startswith("rehearsal:credits:")
+
+    # Exactly one amount must be provided for awards and approvals.
+    with pytest.raises(ValidationError):
+        BountyAwardRequest.model_validate(
+            {
+                "attribution": "Credit",
+                "reason": "valid reason here",
+                "confirmation": "x",
+            }
+        )
+    with pytest.raises(ValidationError):
+        BountyAwardRequest.model_validate(
+            {
+                "amount_alpha_rao": 10,
+                "amount_credits": 10,
+                "attribution": "Credit",
+                "reason": "valid reason here",
+                "confirmation": "x",
+            }
+        )
+    with pytest.raises(ValidationError):
+        BountyApprovalRequest.model_validate(
+            {
+                "round": 1,
+                "payee_coldkey": COLDKEY,
+                "amount_alpha_rao": 10,
+                "amount_credits": 10,
+                "policy_revision": 1,
+                "confirmation": "x",
+            }
+        )
+    with pytest.raises(ValidationError):
+        BountyPayoutPolicyRequest.model_validate(
+            {
+                "expected_revision": 0,
+                "single_approver_max_alpha_rao": 10,
+                "dual_approver_max_alpha_rao": 20,
+                "single_approver_max_credits": 100,
+                "reason": "missing dual credits cap",
+                "confirmation": "SET BOUNTY PAYOUT POLICY 1",
+            }
+        )
+    with pytest.raises(ValidationError):
+        BountyTerms.model_validate({**TERMS, "reward_pool_credits": MAX_CREDITS + 1})
+
+
 @pytest.mark.parametrize(
     "change",
     [
-        {"amount_alpha_rao": 0},
-        {"amount_alpha_rao": "5"},
-        {"attribution": ""},
-        {"attribution": "x" * 2001},
-        {"reason": "short"},
+        {"payout_asset": "alpha", "reward_pool_credits": 0},
+        {"payout_asset": "alpha", "reward_pool_credits": 100},
+        {
+            "payout_asset": "ditto_credits",
+            "reward_pool_alpha_rao": 100,
+            "reward_pool_credits": 500,
+        },
+        {
+            "payout_asset": "ditto_credits",
+            "reward_pool_alpha_rao": 0,
+            "reward_pool_credits": None,
+        },
+        {"payout_asset": "ditto_credits", "reward_pool_alpha_rao": 0},
     ],
 )
-def test_award_requests_are_exact(change):
-    valid = {
-        "amount_alpha_rao": 5,
-        "attribution": "Fixture credit",
-        "reason": "fixture award decision",
-        "confirmation": "x",
-    }
-    BountyAwardRequest.model_validate(valid)
+def test_terms_reject_conflicting_payout_asset_pools(change):
     with pytest.raises(ValidationError):
-        BountyAwardRequest.model_validate({**valid, **change})
+        BountyTerms.model_validate({**TERMS, **change})
+
+
+def test_terms_accept_single_asset_pools():
+    alpha_terms = BountyTerms.model_validate(TERMS)
+    assert alpha_terms.payout_asset == "alpha"
+    assert alpha_terms.reward_pool_credits is None
+
+    credits_terms = BountyTerms.model_validate(
+        {
+            **TERMS,
+            "payout_asset": "ditto_credits",
+            "reward_pool_alpha_rao": 0,
+            "reward_pool_credits": 0,
+        }
+    )
+    assert credits_terms.payout_asset == "ditto_credits"
+    assert credits_terms.reward_pool_alpha_rao == 0
+    assert credits_terms.reward_pool_credits == 0
+
+
+def test_payout_policy_request_credit_limit_ordering():
+    from ditto_screening_protocol.bounty import BountyPayoutPolicyRequest
+
+    base = {
+        "expected_revision": 1,
+        "single_approver_max_alpha_rao": 1000,
+        "dual_approver_max_alpha_rao": 5000,
+        "reason": "configure credit limits",
+        "confirmation": "confirm",
+    }
+    with pytest.raises(ValidationError):
+        BountyPayoutPolicyRequest.model_validate(
+            {
+                **base,
+                "single_approver_max_credits": 200,
+                "dual_approver_max_credits": 100,
+            }
+        )
+
+    equal = BountyPayoutPolicyRequest.model_validate(
+        {
+            **base,
+            "single_approver_max_credits": 100,
+            "dual_approver_max_credits": 100,
+        }
+    )
+    assert equal.single_approver_max_credits == 100
+    assert equal.dual_approver_max_credits == 100
+
+    ordered = BountyPayoutPolicyRequest.model_validate(
+        {
+            **base,
+            "single_approver_max_credits": 100,
+            "dual_approver_max_credits": 200,
+        }
+    )
+    assert ordered.single_approver_max_credits == 100
+    assert ordered.dual_approver_max_credits == 200

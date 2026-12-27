@@ -7,7 +7,10 @@ ignored_paths = [
   "preview/**",
   "research/screener-controls/**", # Operator-owned calibration artifacts; no deployed component
   "scripts/preview",
+  "miners/dittobench-frontier-oracle/**", # Removed in #3966; the oracle now ships in dittobench-api
   "scripts/hippius-probe/**", # Operator-only probe dependencies; no service release
+  "scripts/cathedral-egress-probe.py", # Operator-only Gate 0->1 Cathedral egress probe; no service release
+  "scripts/harness_memory_factor_backtest.py", # Operator backtest of the SN-500 memory factor; reads an export, ships in no service
   "ditto/treasury/**", # Manual operator package includes signer; not imported by service runtime
   "scripts/treasury_*.py", # Manual treasury CLIs, including signing; separately deployed/reviewed
   "scripts/collector_delegate_key.py", # Manual custody ceremony; exact reviewed main pin via protected infra, not a service image
@@ -37,6 +40,8 @@ ignored_paths = [
   "LICENSE*",
   "README*",
   "CHANGELOG.md",
+  "CATHEDRAL.md", # Docs for the opt-in Cathedral screener build backend; no runtime component
+  "PROOF.md", # Live proof write-up for that backend; receipts live under docs/
   "Makefile",
   "apps/platform/.agents/**",
   "docs/**",
@@ -78,6 +83,7 @@ paths = [
   "ditto/api_models/miner_avatar.py",
   "ditto/api_models/miner_ditto_link.py",
   "ditto/api_models/miner_logs.py",
+  "ditto/api_models/miner_seed_billing.py",
   "ditto/api_models/miner_session.py",
   "ditto/api_models/name_claim.py",
   "ditto/api_models/retrieval.py",
@@ -94,7 +100,7 @@ paths = [
 
 [components.validator]
 description = "Validator worker image"
-depends_on = ["screening_protocol"]
+depends_on = ["screening_protocol", "cathedral_attestation"]
 paths = [
   "Dockerfile",
   "ditto/__init__.py",
@@ -105,6 +111,7 @@ paths = [
   "ditto/api_models/agent_status.py",
   "ditto/api_models/benchmark_capacity.py",
   "ditto/api_models/benchmark_progress.py",
+  "ditto/api_models/cathedral_eval.py",
   "ditto/api_models/coding.py",
   "ditto/api_models/coding_executor_control.py",
   "ditto/api_models/coding_hosted.py",
@@ -118,6 +125,8 @@ paths = [
   "ditto/api_models/private_dataset.py",
   "ditto/api_models/generator_ledger.py",
   "ditto/api_models/generator_round_validator.py",
+  "ditto/api_models/model_context_ledger.py",
+  "ditto/api_models/model_training_ledger.py",
   "ditto/api_models/router_ledger.py",
   "ditto/api_models/router_harness.py",
   "ditto/api_models/stack_health.py",
@@ -219,9 +228,54 @@ paths = [
   "miners/dittobench-router-starter-kit/**",
 ]
 
+[components.cpm_scorer]
+description = "Shadow-only model_context (CPM) scorer, screening helpers and practice path"
+# The scorer runs cmd/generate from datagen for its cases, so a generator
+# change must re-verify the scorer. No validator or Platform image imports it.
+depends_on = ["dittobench_datagen"]
+paths = [
+  "services/cpm-scorer/**",
+  ".github/workflows/cpm-scorer-ci.yml",
+  # The signed GPU image (publish-cpm-scorer), its pull updater and the host
+  # role that runs both, like the generator scorer's under dittobench_api.
+  "Dockerfile.cpm-scorer-release",
+  "scripts/cpm-scorer-auto-update.sh",
+  "infra/ansible/roles/cpm_scorer/**",
+]
+
+[components.cpm_starter_kit]
+description = "Shadow-only model_context reference LoRA trainer and practice loop"
+# The kit trains and practises through the scorer package.
+depends_on = ["cpm_scorer"]
+paths = [
+  "miners/cpm-starter-kit/**",
+]
+
+[components.edge_protocol]
+description = "Shadow-only Ditto Edge (edge/v1) contract, conformance vectors and ledger rules"
+paths = [
+  "packages/ditto-edge-protocol/**",
+  ".github/workflows/edge-protocol-ci.yml",
+]
+
+[components.cathedral_attestation]
+description = "Cathedral eval statements, canonical room command and offline SEV-SNP + guest-receipt verifier"
+paths = [
+  "packages/ditto-cathedral-attestation/**",
+  ".github/workflows/cathedral-attestation-ci.yml",
+]
+
+[components.cathedral_eval]
+description = "Cathedral eval worker: runs scored evals in Cathedral SEV-SNP rooms (Platform app VM, default off)"
+depends_on = ["cathedral_attestation"]
+paths = [
+  "workers/cathedral-eval/**",
+  ".github/workflows/cathedral-eval-ci.yml",
+]
+
 [components.platform_api]
 description = "Subnet API, database migrations, relays, and control plane"
-depends_on = ["screening_protocol"]
+depends_on = ["screening_protocol", "edge_protocol", "cathedral_attestation"]
 paths = [
   "apps/platform/alembic/**",
   "apps/platform/ditto/**",
@@ -327,9 +381,13 @@ paths = [
   ".github/workflows/pylon-epoch-schedule.yml",
   "Dockerfile.stack-release",
   "docker-compose.yml",
+  "docker-compose.rootless-host.yml",
   "pyproject.toml",
   "release/components.toml",
   "scripts/build-stack-release.py",
+  "scripts/install-validator-rootless-docker.sh",
+  "scripts/preflight-validator-rootless-host.sh",
+  "scripts/validator-rootless-egress-guard.sh",
   "scripts/render-coding-executor-scorer-manifest.py",
   "scripts/export-coding-executor-scorer-bundle.sh",
   "scripts/render-coding-executor-scorer-bundle.py",

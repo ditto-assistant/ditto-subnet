@@ -23,7 +23,11 @@ from ditto.api_models.retry_state import (
     RetryDisposition,
     RetryState,
 )
-from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_models.ticket_status import (
+    DIAGNOSTIC_LEASE_PURPOSES,
+    TicketPurpose,
+    TicketStatus,
+)
 from ditto.db.models import (
     Agent,
     BenchmarkRollout,
@@ -36,6 +40,7 @@ from ditto.db.models import (
     ValidatorTicket,
 )
 from ditto.db.queries.benchmark_rollout import active_bench_version, open_rollout
+from ditto.db.queries.dueling_season_window import dueling_season_window
 from ditto.db.queries.provider_outages import provider_outage_active
 from ditto.db.queries.queue_removal import is_in_force, removal_in_force
 from ditto.db.queries.scores import SCORING_QUORUM
@@ -57,7 +62,7 @@ AGENT_ATTRIBUTABLE_FAILURE_DETAILS = frozenset(
         "inference_allowance_exhausted",
         "inference_request_rejected",
         "model_inference_required",
-        # OOM kill at the harness's own published cap on a host with headroom.
+        # OOM kill at the harness's own memory cap (docs/RUNTIME-ENVELOPE.md).
         "harness_oom",
     }
 )
@@ -65,7 +70,7 @@ AGENT_ATTRIBUTABLE_FAILURE_DETAILS = frozenset(
 # The same kill on a second validator is the harness's own crash.
 HARNESS_KILLED_137_DETAIL = "harness_killed_137"
 HARNESS_KILLED_137_AGENT_REPEATS = 2
-_ADMISSION_DETAIL_PREFIX = "inference_request_rejected:"
+ADMISSION_DETAIL_PREFIX = "inference_request_rejected:"
 _AGENT_ADMISSION_DETAIL_CODES = frozenset(
     {
         "request_too_large",
@@ -80,7 +85,7 @@ _AGENT_ADMISSION_DETAIL_CODES = frozenset(
 # accepts, for SQL filters that cannot call it.
 AGENT_ATTRIBUTABLE_FAILURE_DETAIL_VALUES = frozenset(
     AGENT_ATTRIBUTABLE_FAILURE_DETAILS
-    | {_ADMISSION_DETAIL_PREFIX + code for code in _AGENT_ADMISSION_DETAIL_CODES}
+    | {ADMISSION_DETAIL_PREFIX + code for code in _AGENT_ADMISSION_DETAIL_CODES}
 )
 
 
@@ -88,11 +93,9 @@ def is_agent_attributable_failure_detail(detail: str | None) -> bool:
     """True for a spent allowance or a classified pre-reservation refusal."""
     if detail in AGENT_ATTRIBUTABLE_FAILURE_DETAILS:
         return True
-    if not isinstance(detail, str) or not detail.startswith(_ADMISSION_DETAIL_PREFIX):
+    if not isinstance(detail, str) or not detail.startswith(ADMISSION_DETAIL_PREFIX):
         return False
-    return (
-        detail.removeprefix(_ADMISSION_DETAIL_PREFIX) in _AGENT_ADMISSION_DETAIL_CODES
-    )
+    return detail.removeprefix(ADMISSION_DETAIL_PREFIX) in _AGENT_ADMISSION_DETAIL_CODES
 
 
 AGENT_ATTRIBUTABLE_WITHDRAW_REASON = (
@@ -164,7 +167,7 @@ def resolve_bench_version(
         # Neither a canary nor a generator-round lease is scoring work, so
         # neither may pull the agent's retry era toward its version.
         and ticket.purpose
-        not in (TicketPurpose.BENCHMARK_CANARY, TicketPurpose.GENERATOR_ROUND)
+        not in (*DIAGNOSTIC_LEASE_PURPOSES, TicketPurpose.GENERATOR_ROUND)
     ]
     if work_tickets:
         return max(
@@ -369,6 +372,23 @@ def retry_disposition(
     if dominant_agent_failure_detail(scores=scores, tickets=tickets) is None:
         return "operator_hold"
     return "terminal_artifact_failure"
+
+
+def rollout_quorum_scores(
+    scores: list[Score], *, comparable: frozenset[UUID] | None
+) -> list[Score]:
+    """A rollout member's desired-version scores that still count as quorum.
+
+    At bench v16+ the rollout barrier (``rollout_cohort_score_complete``)
+    counts only the dueling window's seasons: an expired season's score is
+    audit history, not quorum. Counting it here too made a member whose
+    season-boundary re-test failed on infrastructure unrecoverable -- the
+    gate saw a full quorum the barrier did not. ``None`` (below the dueling
+    floor) keeps every score.
+    """
+    if comparable is None:
+        return scores
+    return [score for score in scores if score.dueling_season_id in comparable]
 
 
 def recovery_gate(
@@ -748,6 +768,10 @@ async def classify_agent_retry_states(
                 )
             )
         )
+    rollout_comparable: frozenset[UUID] | None = None
+    if rollout is not None and rollout_member_ids:
+        window = await dueling_season_window(session, rollout.desired_version)
+        rollout_comparable = window.comparable if window is not None else None
     agent_by_id = {
         agent.agent_id: agent
         for agent in agents
@@ -837,17 +861,20 @@ async def classify_agent_retry_states(
             continue
         v_scores = [s for s in all_scores if s.bench_version == bench_version]
         v_tickets = [t for t in all_tickets if t.bench_version == bench_version]
+        rollout_qualification = (
+            rollout is not None
+            and bench_version == rollout.desired_version
+            and agent_id in rollout_member_ids
+        )
+        if rollout_qualification:
+            v_scores = rollout_quorum_scores(v_scores, comparable=rollout_comparable)
         automatic, allowed, reason, _ = recovery_gate(
             agent=agent,
             scores=v_scores,
             tickets=v_tickets,
             now=now,
             bench_version=bench_version,
-            rollout_qualification=(
-                rollout is not None
-                and bench_version == rollout.desired_version
-                and agent_id in rollout_member_ids
-            ),
+            rollout_qualification=rollout_qualification,
             work_available_hotkeys=available_hotkeys,
         )
         state = classify_retry_state(

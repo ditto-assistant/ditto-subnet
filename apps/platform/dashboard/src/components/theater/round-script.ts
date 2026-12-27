@@ -1,7 +1,7 @@
 // Generator round → arena script.
 //
 // The arena replays the newest scored generator round as a short loop:
-// Paper people (the round's counted generators) throw cases at Paper Dittos
+// Paper people (the round's counted generators) throw cases at Ditto Pixels
 // (the round's panel agents). Every number comes from the public round
 // detail (`/generator/rounds/{n}`): each generator's case outcome counts and
 // each agent's pairwise standing. The public payload does not say which

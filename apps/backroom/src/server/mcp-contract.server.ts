@@ -67,13 +67,26 @@ export const WRITE_TOOL_NAMES = new Set([
   'rotate_dueling_season',
   'republish_dueling_season_commitment',
   'retry_dueling_slice_preparation',
+  'set_dueling_slice_archive',
+  'restore_dueling_slice',
   'close_generator_round',
   'republish_generator_round_commitment',
   'release_generator_round_lease',
   'rule_generator_frontier_audit',
+  'rule_generator_oracle',
   'settle_generator_round_frontier',
+  'rerun_generator_round_frontier',
+  'reselect_generator_frontier_affected_datasets',
   'register_default_generator',
   'create_default_generator_upload',
+  'set_model_context_settings',
+  'rescore_model_context_submission',
+  'reject_model_context_submission',
+  'rotate_model_context_season',
+  'set_model_training_settings',
+  'rescore_model_training_submission',
+  'reject_model_training_submission',
+  'rotate_model_training_season',
   'record_treasury_settings',
   'record_treasury_runtime',
   'record_treasury_receipt',
@@ -81,20 +94,16 @@ export const WRITE_TOOL_NAMES = new Set([
   // functions already require a write-level session.
   'preview_treasury_manual_transfer',
   'queue_treasury_manual_transfer',
+  // Airdrop preview resolves recipients and execute records and settles a
+  // run (rehearsal-only today, SN-490); both act for a write-level operator.
+  'preview_airdrop',
+  'execute_airdrop',
   'preview_treasury_funding_reconciliation',
   'record_treasury_funding_reconciliation',
-  'schedule_l2_report_canary',
-  'register_canonical_starter_fixture',
-  'review_canonical_starter_fixture',
-  'schedule_canonical_starter_fixture',
   'create_screener_bootstrap_grant',
   'set_screener_provider_settings',
   'set_screener_node_channel_settings',
-  'set_screener_node_replay_capacity',
-  'register_screener_replay_process_key',
-  'revoke_screener_replay_process_key',
   'resolve_screening_quarantine',
-  'release_verified_v13_court_clear',
   'resolve_screening_dispute',
   'rescreen_rejected_submission',
   'retry_failed_screening_now',
@@ -114,10 +123,8 @@ export const WRITE_TOOL_NAMES = new Set([
   'batch_retry_validator_evaluation',
   'replace_validator_score',
   'void_infra_scores',
-  'queue_validator_score_retests',
   'refresh_benchmark_contract',
   'rebuild_screened_image',
-  'migrate_zero_score_benchmark_contract',
   'qualify_scored_benchmark_rollout',
   'expand_benchmark_rollout_cohort',
   'admit_stranded_submission',
@@ -128,14 +135,9 @@ export const WRITE_TOOL_NAMES = new Set([
   'set_efficiency_bonus_settings',
   'set_continual_retest_settings',
   'set_queue_policy_settings',
-  'apply_screener_review_settings',
-  'rotate_screener_policy_manifest',
-  'restore_scored_screening_snapshot',
   'set_validator_slot_settings',
   'set_validator_issuance_pause',
   'set_scoring_lease_settings',
-  'activate_v13_scorer_cohort',
-  'rotate_v13_scorer_cohort',
   'apply_copy_court_settings',
   'apply_unreleased_copy_settings',
   'set_inference_concurrency_settings',
@@ -165,15 +167,43 @@ export const WRITE_TOOL_NAMES = new Set([
   'record_bounty_evaluation',
   'decide_bounty_evaluation',
   'set_burn_settings',
-  'set_track_share_settings',
+  'set_submission_fee_buyback',
+  'record_submission_fee_buyback_receipt',
+  'set_gamma_route_settings',
+  'set_clean_board_policy',
   'set_emission_allocation',
   'set_confirmation_bundle_settings',
+  'set_cathedral_eval_settings',
+  'set_popi_settings',
+  'set_sn118_infra_costs',
+  'update_popi_track_instructions',
+  'upsert_popi_capability',
+  'record_popi_evaluation',
+  'retry_popi_evaluation',
+  'record_popi_impact',
+  'mint_popi_receipt',
+  'set_mac_compute_settings',
   'authorize_confirmation_bundle_retest',
 ])
+
+/**
+ * Append-only telemetry a least-privilege client may write with only
+ * backroom:read. record_watcher_event adds one self-reported row to Platform's
+ * watcher log: it changes no subnet state, cannot edit or delete a row, and
+ * still records the signed-in operator as actor. Requiring backroom:write
+ * would force an automated watcher to hold a grant that can move TAO just to
+ * keep its audit trail. Nothing else belongs here; a tool that changes
+ * production state goes in WRITE_TOOL_NAMES.
+ */
+export const TELEMETRY_APPEND_TOOL_NAMES = new Set(['record_watcher_event'])
 
 export const TOOL_SCOPE_REQUIREMENTS = new Map<string, string>([
   ['get_agent_source_release_evidence', BACKROOM_READ_SCOPE],
   ['get_artifact_fetch_audit', BACKROOM_READ_SCOPE],
+  ['get_validator_artifact_fetch_summary', BACKROOM_READ_SCOPE],
+  ['get_first_seen_proof', BACKROOM_READ_SCOPE],
+  ['get_ditto_account_links', BACKROOM_READ_SCOPE],
+  ...[...TELEMETRY_APPEND_TOOL_NAMES].map((name) => [name, BACKROOM_READ_SCOPE] as const),
   ...[...WRITE_TOOL_NAMES].map((name) => [name, BACKROOM_WRITE_SCOPE] as const),
   ['get_screening_artifact', BACKROOM_ARTIFACT_SCOPE],
   // A closed round's dataset is every column's generated cases: private
@@ -182,9 +212,7 @@ export const TOOL_SCOPE_REQUIREMENTS = new Map<string, string>([
   // A frontier audit serves sampled cases, gold answers and the user's
   // visible memory from a scored round's private dataset.
   ['get_generator_frontier_audit', BACKROOM_ARTIFACT_SCOPE],
-  ['get_v13_official_control_artifact', BACKROOM_ARTIFACT_SCOPE],
   ['get_screening_failure_diagnostic', BACKROOM_ARTIFACT_SCOPE],
-  ['get_screening_verification_readiness', BACKROOM_ARTIFACT_SCOPE],
   ['download_runtime_profile', BACKROOM_ARTIFACT_SCOPE],
   // Trace records carry miner prompts and full model responses, so anything
   // that discloses record CONTENT gates on the artifact scope. Listing object
@@ -198,6 +226,15 @@ export const TOOL_SCOPE_REQUIREMENTS = new Map<string, string>([
   // A search returns the matching source lines themselves, so it discloses
   // exactly what an excerpt read does and gates identically.
   ['search_screening_source', BACKROOM_ARTIFACT_SCOPE],
+  // Generator source is miner-submitted code too, read through the same
+  // bounded inspector, so its manifest, excerpts and search gate the same.
+  ['list_generator_source_files', BACKROOM_ARTIFACT_SCOPE],
+  // Whole-archive downloads return the exact stored bytes of either kind of
+  // submission, so they gate on the same dedicated artifact scope.
+  ['download_generator_source_archive', BACKROOM_ARTIFACT_SCOPE],
+  ['download_screening_artifact', BACKROOM_ARTIFACT_SCOPE],
+  ['read_generator_source_file', BACKROOM_ARTIFACT_SCOPE],
+  ['search_generator_source', BACKROOM_ARTIFACT_SCOPE],
   // Copy-review diffs render miner source from two submissions side by side,
   // so they gate on the same dedicated artifact scope.
   ['get_copy_review_source_diff', BACKROOM_ARTIFACT_SCOPE],
@@ -211,7 +248,7 @@ export const TOOL_SCOPE_REQUIREMENTS = new Map<string, string>([
   // The unreleased-copy evidence quotes normalized source text and path:line
   // locations from two submissions, so it gates the same.
   ['get_unreleased_copy_signal', BACKROOM_ARTIFACT_SCOPE],
-  ['get_screening_review_lineage', BACKROOM_ARTIFACT_SCOPE],
+  ['get_generator_unreleased_copy_signal', BACKROOM_ARTIFACT_SCOPE],
   // Baseline diffs render miner source against the starter kit, so they gate on
   // the same dedicated artifact scope.
   ['get_screening_baseline_diff', BACKROOM_ARTIFACT_SCOPE],

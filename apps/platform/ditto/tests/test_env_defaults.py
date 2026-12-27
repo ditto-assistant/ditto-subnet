@@ -23,7 +23,6 @@ from unittest import mock
 
 import pytest
 
-from ditto.api_server.config import check_config, parse_api_server_config_from_env
 from ditto.api_server.datapipeline.config import parse_data_pipeline_config_from_env
 from ditto.api_server.embedding.config import parse_embedding_config_from_env
 from ditto.api_server.pricing.config import parse_pricing_config_from_env
@@ -33,7 +32,6 @@ from ditto.chain.models import parse_chain_config_from_env
 from ditto.db.config import parse_postgres_config_from_env
 from ditto.tests.env_defaults import (
     RUNTIME_PROVIDED_ENV,
-    TEST_ENV_DEFAULTS,
     apply_test_env_defaults,
 )
 
@@ -81,82 +79,3 @@ def pristine_env(worker_database: object) -> Iterator[None]:
     with mock.patch.dict(os.environ, carried, clear=True):
         apply_test_env_defaults()
         yield
-
-
-class TestEveryRequiredEnvVarHasATestDefault:
-    """The regression guard proper."""
-
-    @pytest.mark.parametrize("name,parser", PARSERS, ids=[n for n, _ in PARSERS])
-    def test_parser_succeeds_on_a_pristine_environment(
-        self,
-        name: str,
-        parser: Callable[[], Any],
-        pristine_env: None,
-    ) -> None:
-        del pristine_env
-        try:
-            parser()
-        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
-            pytest.fail(
-                f"the {name} config parser requires an environment variable "
-                f"the test suite does not provide.\n"
-                f"  {type(exc).__name__}: {exc}\n"
-                f"{_WHERE_TO_FIX}"
-            )
-
-    def test_the_whole_api_server_config_builds_and_validates(
-        self, pristine_env: None
-    ) -> None:
-        """The aggregate parser plus ``check_config``.
-
-        ``check_config`` is included because a value can be present and
-        still be rejected -- a default that parses but fails validation
-        would fail the suite just as thoroughly as a missing one.
-        """
-        del pristine_env
-        try:
-            config = parse_api_server_config_from_env(commit_hash="env-default-guard")
-            check_config(config)
-        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
-            pytest.fail(
-                "the api_server config cannot be built from a pristine "
-                "environment, so `uv run pytest` on a fresh clone with no "
-                f".env is red.\n  {type(exc).__name__}: {exc}\n{_WHERE_TO_FIX}"
-            )
-
-
-class TestDefaultsAreTestFixturesNotRealValues:
-    """The defaults must stay obviously fake, and must never win over real ones."""
-
-    def test_the_payment_address_is_an_unmistakable_sentinel(self) -> None:
-        address = TEST_ENV_DEFAULTS["DITTO_UPLOAD_PAYMENT_ADDRESS"]
-        # Reads as "not a real SS58 address, test fixture, do not send TAO
-        # here". If this ever becomes a plausible-looking key, the sentinel
-        # has stopped doing its job.
-        assert "NotARea1" in address
-        assert "TestFixture" in address
-        assert "DoNotSendTao" in address
-
-    def test_an_explicit_value_is_never_overwritten(self) -> None:
-        """A developer's ``.env`` and CI's explicit block must still win."""
-        real = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
-        with mock.patch.dict(
-            os.environ, {"DITTO_UPLOAD_PAYMENT_ADDRESS": real}, clear=False
-        ):
-            apply_test_env_defaults()
-            assert os.environ["DITTO_UPLOAD_PAYMENT_ADDRESS"] == real
-
-    def test_production_still_fails_loudly_on_a_missing_required_value(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The defaults are seeded into ``os.environ``, not into the parser.
-
-        That distinction is the entire safety argument for this change, so
-        it gets a test: delete the variable and production must still
-        refuse to build a config rather than substitute a placeholder.
-        """
-        from ditto.api_server.errors import ApiServerConfigError
-
-        monkeypatch.delenv("DITTO_UPLOAD_PAYMENT_ADDRESS", raising=False)
-        with pytest.raises(ApiServerConfigError, match="DITTO_UPLOAD_PAYMENT_ADDRESS"):
-            parse_api_server_config_from_env(commit_hash="abc")

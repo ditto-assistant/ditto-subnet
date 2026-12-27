@@ -151,6 +151,10 @@ type brokerSession struct {
 	provider                 string
 	model                    string
 	requestModel             string
+	// frontierOracleRun is set by claimRunForMode when an oracle-mode run binds
+	// a session on the pinned llm.FrontierOracleModel route. Relay preflight
+	// accepts that route only on such a session (requireTokenAccounting).
+	frontierOracleRun bool
 	// Budget evidence is copied from the authenticated Platform exchange. It is
 	// optional during a rolling upgrade; when present it lets this independent
 	// broker reject an impossible 4102/4104/4109 attribution instead of trusting
@@ -164,17 +168,24 @@ type brokerSession struct {
 	chatChargeUpperBound      uint64
 	embeddingDispatches       uint64
 	embeddingChargeUpperBound uint64
-	profileRevision           string
-	preparedAt                time.Time
-	ticketAgentID             string
-	ticketSlotID              string
-	ticketDeadline            time.Time
-	boundRunID                string
-	benchVersion              int
-	confirmationSession       bool
-	confirmationGrants        map[string]brokerConfirmationGrant
-	embeddingGrant            brokerConfirmationGrant
-	inFlight                  int
+	// Cost-ceiling evidence (ditto-subnet#3271): the grant-stamped ceiling and
+	// mode from the authenticated activation, and the highest settled ledger
+	// total the Platform reported. Absent on an older Platform, which leaves
+	// every 4110 unconfirmed.
+	costCeilingMicrousd uint64
+	costCeilingMode     string
+	ledgerCostMicrousd  uint64
+	profileRevision     string
+	preparedAt          time.Time
+	ticketAgentID       string
+	ticketSlotID        string
+	ticketDeadline      time.Time
+	boundRunID          string
+	benchVersion        int
+	confirmationSession bool
+	confirmationGrants  map[string]brokerConfirmationGrant
+	embeddingGrant      brokerConfirmationGrant
+	inFlight            int
 	// decisionInFlight and decisionDispatches count the v15 decision lane
 	// (decision_lane.go): calls in flight and signed dispatches this run.
 	decisionInFlight   int
@@ -189,6 +200,17 @@ type brokerSession struct {
 	decisionPendingBytes uint64
 	decisionInputTokens  uint64
 	decisionOutputTokens uint64
+	// Dedicated POST /seed inference lane (SN-508, seed_lane.go): wave-scoped
+	// capability minted only during active /seed calls, strictly isolated from
+	// QA token/cost accounting and QA grant-denial attribution.
+	seedModel               string
+	seedCostCeilingMicrousd uint64
+	seedRequestBudget       uint64
+	seedTokenBudget         uint64
+	seedInFlight            int
+	seedDispatches          uint64
+	seedWaveContexts        map[string]context.Context
+	seedWaveCancels         map[string]context.CancelFunc
 	// chatConcurrency is the per-source in-flight chat admission for this
 	// session. Zero means brokerPerSourceConcurrency; the scorer raises it to
 	// the run's effective case concurrency so overlapping /run calls are not
@@ -315,6 +337,24 @@ type brokerSession struct {
 	// run still fails closed, but it is validator infrastructure and keeps the
 	// miner's attempt.
 	declineEvidenceMismatches uint64
+	// costCeilingAgentDeclines is the subset of grantAgentDeclines confirmed
+	// as the cost ceiling (4110), so finalize can name the wall it spent.
+	costCeilingAgentDeclines uint64
+	// costCeilingAbsences counts 4110s received while this session had no
+	// authenticated enforcing ceiling. Kept apart from budgetEvidenceAbsences
+	// so a cost-ceiling rollout gap is not reported as missing request/token
+	// budgets.
+	costCeilingAbsences uint64
+	// ledgerDispatchesInFlight counts signed Platform calls on any lane whose
+	// response, and so whose ledger header, has not been read yet. A 4110 that
+	// arrives ahead of that evidence waits in costCeilingPendingDeclines rather
+	// than being judged on a stale total (reconcileCostCeilingDeclinesLocked).
+	ledgerDispatchesInFlight uint64
+	// costCeilingPendingDeclines are 4110s counted in grantDenials but not yet
+	// attributed either way.
+	costCeilingPendingDeclines uint64
+	// agentDeclineWall is the wall of the first confirmed agent decline.
+	agentDeclineWall allowanceWall
 	// budgetEvidenceAbsences counts terminal allowance codes received while
 	// this session had no authenticated request/token budgets. Missing evidence
 	// is not proof the harness spent the grant: it is a transport or mixed-
@@ -628,6 +668,7 @@ type inferenceBroker struct {
 	client                *http.Client
 	maxSessions           int
 	controlToken          string
+	previousControlToken  string
 	platformProxyURL      string
 	platformTransportURL  string
 	embeddingURL          string
@@ -637,13 +678,16 @@ type inferenceBroker struct {
 	delayFP               delayFingerprintConfig
 	sleep                 func(context.Context, time.Duration) error
 	relayWait             func(string, bool)
-	terminalAgentFailure  func(string)
+	// terminalAgentFailure ends a run after its first confirmed agent
+	// decline; the second argument names the allowance wall it spent.
+	terminalAgentFailure func(string, allowanceWall)
 
 	// controlAuthMode mirrors the control plane's DITTOBENCH_CONTROL_AUTH_MODE
-	// so the broker's own check and controlAuth.wrap agree on whether the
-	// published Compose default token still counts as a credential.
+	// so the broker's own check and controlAuth.wrap agree on credential
+	// strength, rotation, and loopback rejection under enforce.
 	controlAuthMode       controlAuthMode
 	publicDefaultTokenLog sync.Once
+	weakTokenLog          sync.Once
 }
 
 // embeddingBackpressureGate is a validator-wide circuit breaker for the
@@ -782,10 +826,10 @@ func (b *inferenceBroker) notifyTerminalAgentFailure(session *brokerSession) {
 		return
 	}
 	session.terminalAgentFailureNotified = true
-	runID := session.boundRunID
+	runID, wall := session.boundRunID, session.agentDeclineWall
 	session.mu.Unlock()
 	if runID != "" {
-		b.terminalAgentFailure(runID)
+		b.terminalAgentFailure(runID, wall)
 	}
 }
 
@@ -1014,6 +1058,7 @@ const (
 	platformDeclineModelNotPermitted    = 4107
 	platformDeclineGrantNotExchanged    = 4108
 	platformDeclineReservationTooLarge  = 4109
+	platformDeclineCostCeilingExhausted = 4110
 )
 
 // declineFault says who a decline is attributable to. It is the whole point of
@@ -1078,6 +1123,10 @@ var declineFaultFor = map[int]declineFault{
 	// Admission no longer emits 4109; leftover codes cannot be confirmed
 	// from a byte ceiling and stay platform-fault via the evidence guard.
 	platformDeclineReservationTooLarge: declineFaultAgent,
+	// The run's dollar cost ceiling, spent by the harness's own settled
+	// inference across every lane (ditto-subnet#3271). Confirmed only against
+	// the ledger total the Platform reported on an earlier settlement.
+	platformDeclineCostCeilingExhausted: declineFaultAgent,
 }
 
 // declineIsAgentFault reports whether a platform decline code is attributable
@@ -1108,16 +1157,36 @@ func attributePlatformDeclineLocked(session *brokerSession, code int, embedding 
 	if !declineIsAgentFault(code) {
 		return false, attribution
 	}
+	if code == platformDeclineCostCeilingExhausted {
+		return attributeCostCeilingDeclineLocked(session)
+	}
 	if !sessionHasBudgetEvidenceLocked(session, embedding) {
 		session.budgetEvidenceAbsences++
 		return false, "platform fault: no authenticated budget evidence; will not charge the miner"
 	}
 	if declineMatchesBudgetEvidenceLocked(session, code, embedding, currentUpperBound) {
 		session.grantAgentDeclines++
+		if embedding && !embeddingWallSpentLocked(session, code) && !chatWallSpentLocked(session) {
+			// Only the spent cost ceiling confirms this shared-grant refusal,
+			// so it is that wall, named and counted the same way on every
+			// path that reports the run (#3271).
+			session.costCeilingAgentDeclines++
+			noteAgentDeclineWallLocked(session, platformDeclineCostCeilingExhausted)
+			return true, "AGENT fault: the harness spent its own cost ceiling"
+		}
+		noteAgentDeclineWallLocked(session, code)
 		return true, "AGENT fault: the harness spent its own allowance"
 	}
 	session.declineEvidenceMismatches++
 	return false, "platform fault: terminal allowance code contradicted the broker's budget evidence"
+}
+
+// noteAgentDeclineWallLocked records the wall of the run's first confirmed
+// agent decline, the one that ends it.
+func noteAgentDeclineWallLocked(session *brokerSession, code int) {
+	if session.agentDeclineWall == "" {
+		session.agentDeclineWall = allowanceWallFor(code)
+	}
 }
 
 // declineMatchesBudgetEvidenceLocked independently checks whether the typed
@@ -1143,18 +1212,8 @@ func declineMatchesBudgetEvidenceLocked(session *brokerSession, code int, embedd
 		// confirms the decline; without it a chat-heavy harness whose later
 		// calls are embeddings was booked as relay infrastructure and re-leased.
 		switch code {
-		case platformDeclineBudgetExhausted:
-			// embeddingRequests increments once per handle, including this call,
-			// before the platform is contacted. It is the reservation lower
-			// bound we have: the 1B-token / 100k-request embedding grant is
-			// not crossed by a body-byte sum the way chat is.
-			return session.embeddingRequests >= session.embeddingRequestBudget ||
-				chatAllowanceSpentLocked(session)
-		case platformDeclineTokenBudgetExhausted:
-			return session.embeddingTokens >= session.embeddingTokenBudget ||
-				chatAllowanceSpentLocked(session)
-		case platformDeclineReservationTooLarge:
-			return false
+		case platformDeclineBudgetExhausted, platformDeclineTokenBudgetExhausted:
+			return embeddingWallSpentLocked(session, code) || chatAllowanceSpentLocked(session)
 		default:
 			return false
 		}
@@ -1183,11 +1242,35 @@ func declineMatchesBudgetEvidenceLocked(session *brokerSession, code int, embedd
 // It uses the same settled-only bounds as the chat branch above, never a
 // body-byte ceiling, and requires authenticated chat budgets.
 func chatAllowanceSpentLocked(session *brokerSession) bool {
+	// A spent cost ceiling exhausts the shared grant the same way, on
+	// whichever lane spent it.
+	return costCeilingSpentLocked(session) || chatWallSpentLocked(session)
+}
+
+// chatWallSpentLocked is chatAllowanceSpentLocked without the cost ceiling:
+// the chat token or request wall alone.
+func chatWallSpentLocked(session *brokerSession) bool {
 	if !sessionHasBudgetEvidenceLocked(session, false) {
 		return false
 	}
 	return session.promptTokens+session.completionTokens >= session.tokenBudget ||
 		session.successes >= session.requestBudget
+}
+
+// embeddingWallSpentLocked reports whether the embedding lane's own wall for
+// this code is spent. embeddingRequests increments once per handle, including
+// this call, before the platform is contacted: it is the reservation lower
+// bound we have, since the 1B-token / 100k-request embedding grant is not
+// crossed by a body-byte sum the way chat is.
+func embeddingWallSpentLocked(session *brokerSession, code int) bool {
+	switch code {
+	case platformDeclineBudgetExhausted:
+		return session.embeddingRequests >= session.embeddingRequestBudget
+	case platformDeclineTokenBudgetExhausted:
+		return session.embeddingTokens >= session.embeddingTokenBudget
+	default:
+		return false
+	}
 }
 
 // platformChatChargeUpperBound mirrors the Platform's tokenizer-independent
@@ -1337,6 +1420,7 @@ var platformDeclineReasons = map[int]string{
 	platformDeclineModelNotPermitted:    "the grant does not pin this model",
 	platformDeclineGrantNotExchanged:    "the grant was never exchanged for a bearer",
 	platformDeclineReservationTooLarge:  "one request exceeded the whole token allowance",
+	platformDeclineCostCeilingExhausted: "the lease spent its cost ceiling",
 }
 
 // platformDeclineReason renders a decline code for an operator reading logs.
@@ -1395,11 +1479,12 @@ func newInferenceBroker(maxSessions int, embeddingCapacity ...int) *inferenceBro
 				return http.ErrUseLastResponse
 			},
 		},
-		maxSessions:      maxSessions * 2,
-		embeddingSlots:   make(chan struct{}, capacity),
-		controlToken:     strings.TrimSpace(os.Getenv("DITTOBENCH_BROKER_CONTROL_TOKEN")),
-		controlAuthMode:  controlAuthModeFromEnv(os.Getenv("DITTOBENCH_CONTROL_AUTH_MODE")),
-		platformProxyURL: platformProxyURL,
+		maxSessions:          maxSessions * 2,
+		embeddingSlots:       make(chan struct{}, capacity),
+		controlToken:         rawEnvToken("DITTOBENCH_CONTROL_TOKEN", "DITTOBENCH_BROKER_CONTROL_TOKEN"),
+		previousControlToken: rawEnvToken("DITTOBENCH_CONTROL_TOKEN_PREVIOUS", "DITTOBENCH_BROKER_CONTROL_TOKEN_PREVIOUS"),
+		controlAuthMode:      controlAuthModeFromEnv(os.Getenv("DITTOBENCH_CONTROL_AUTH_MODE")),
+		platformProxyURL:     platformProxyURL,
 		platformTransportURL: configuredPlatformTransportURL(
 			os.Getenv("DITTOBENCH_PLATFORM_INFERENCE_TRANSPORT_URL"), platformProxyURL,
 		),
@@ -1502,54 +1587,90 @@ func configuredPlatformTransportURL(raw, canonical string) string {
 // controlAuthorized admits a caller of the inference-session control routes
 // (prepare, activate, activate-confirmation, cancel).
 //
-// Loopback admission is unchanged here: those peers share the scorer's own
-// network namespace, while the validator always arrives from the Compose
-// bridge and must present the bearer. Retiring source-IP trust is a separate
-// rollout decision (see verifyControlCredential in control_auth.go).
+// Bearer credentials are always evaluated first against controlToken and
+// optional previousControlToken (for zero-downtime rotation), requiring at
+// least minControlTokenLen bytes with no whitespace or control characters and
+// never accepting insecureDefaultControlToken under enforce.
 //
-// The published Compose default (insecureDefaultControlToken) is a literal in
-// a public repository, so it is not a secret. It follows the same staged
-// rollout as the control plane: under shadow it is still accepted, because
-// every validator that never set DITTOBENCH_BROKER_CONTROL_TOKEN depends on it,
-// and the first acceptance is logged as a would-reject; under enforce it is
-// treated as "no token configured" and every non-loopback call is refused.
+// Under enforce there is NO loopback or source-IP bypass: every caller,
+// including 127.0.0.1 / ::1, must present a valid high-entropy Bearer token.
+// Under shadow (rolling compatibility), unauthenticated loopback calls and
+// matching default/weak tokens are logged as would-reject and still admitted
+// so operators can observe and migrate before flipping to enforce.
 func (b *inferenceBroker) controlAuthorized(r *http.Request) bool {
+	provided, hasBearer := parseBearerToken(r)
+	primary, primaryReason := validateControlToken(b.controlToken)
+	previous, _ := validateControlToken(b.previousControlToken)
+
+	if primary != "" && hasBearer && constantTimeTokenMatch(provided, primary, previous) {
+		return true
+	}
+
 	ip := net.ParseIP(sourceIP(r.RemoteAddr))
-	if ip != nil && ip.IsLoopback() {
-		return true
-	}
-	if b.controlToken == "" {
-		return false
-	}
-	provided, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || subtle.ConstantTimeCompare([]byte(provided), []byte(b.controlToken)) != 1 {
-		return false
-	}
-	if b.controlToken != insecureDefaultControlToken {
-		return true
-	}
+	isLoopback := ip != nil && ip.IsLoopback()
+
 	if b.controlAuthMode == controlAuthEnforce {
-		log.Printf(
-			"inference control auth rejected: %s %s from %s: the published Compose "+
-				"default token is not a credential; set DITTOBENCH_BROKER_CONTROL_TOKEN "+
-				"to a per-host secret",
-			r.Method, r.URL.Path, clientIP(r),
-		)
+		if isLoopback {
+			if primary == "" {
+				log.Printf(
+					"inference control auth rejected: %s %s from %s: %s (loopback bypass disabled under enforce); "+
+						"set DITTOBENCH_BROKER_CONTROL_TOKEN to a per-host secret of at least %d bytes",
+					r.Method, r.URL.Path, clientIP(r), primaryReason, minControlTokenLen,
+				)
+			} else {
+				log.Printf(
+					"inference control auth rejected: %s %s from %s: loopback without valid bearer credential",
+					r.Method, r.URL.Path, clientIP(r),
+				)
+			}
+			return false
+		}
+		if primary == "" {
+			log.Printf(
+				"inference control auth rejected: %s %s from %s: %s; "+
+					"set DITTOBENCH_BROKER_CONTROL_TOKEN to a per-host secret of at least %d bytes",
+				r.Method, r.URL.Path, clientIP(r), primaryReason, minControlTokenLen,
+			)
+		}
 		return false
 	}
-	// Once per process: in shadow, controlAuth.wrap already logs every
-	// would-reject verdict for these routes (it treats this same literal as no
-	// credential), so repeating it per request here would only double the noise.
-	b.publicDefaultTokenLog.Do(func() {
+
+	// Shadow mode: preserve rolling compatibility for existing deployments while
+	// warning on default/weak tokens and unauthenticated loopback callers.
+	if b.controlToken != "" && primary == "" && hasBearer &&
+		subtle.ConstantTimeCompare([]byte(provided), []byte(b.controlToken)) == 1 {
+		if b.controlToken == insecureDefaultControlToken {
+			b.publicDefaultTokenLog.Do(func() {
+				log.Printf(
+					"inference control auth (shadow, would reject): %s %s from %s: the "+
+						"published Compose default token is not a credential; set "+
+						"DITTOBENCH_BROKER_CONTROL_TOKEN to a per-host secret of at least %d bytes "+
+						"before DITTOBENCH_CONTROL_AUTH_MODE=enforce",
+					r.Method, r.URL.Path, clientIP(r), minControlTokenLen,
+				)
+			})
+		} else {
+			b.weakTokenLog.Do(func() {
+				log.Printf(
+					"inference control auth (shadow, would reject): %s %s from %s: %s; "+
+						"replace DITTOBENCH_BROKER_CONTROL_TOKEN with a per-host secret of at least %d bytes "+
+						"before DITTOBENCH_CONTROL_AUTH_MODE=enforce",
+					r.Method, r.URL.Path, clientIP(r), primaryReason, minControlTokenLen,
+				)
+			})
+		}
+		return true
+	}
+
+	if isLoopback {
 		log.Printf(
-			"inference control auth (shadow, would reject): %s %s from %s: the "+
-				"published Compose default token is not a credential; set "+
-				"DITTOBENCH_BROKER_CONTROL_TOKEN to a per-host secret before "+
-				"DITTOBENCH_CONTROL_AUTH_MODE=enforce",
+			"inference control auth (shadow, would reject): %s %s from %s: loopback without valid bearer",
 			r.Method, r.URL.Path, clientIP(r),
 		)
-	})
-	return true
+		return true
+	}
+
+	return false
 }
 
 func (b *inferenceBroker) requireControl(w http.ResponseWriter, r *http.Request) bool {
@@ -2394,23 +2515,29 @@ func (b *inferenceBroker) prepare(w http.ResponseWriter, r *http.Request) {
 }
 
 type brokerActivation struct {
-	ActivationSecret       string    `json:"activation_secret"`
-	GrantID                string    `json:"grant_id"`
-	AgentID                string    `json:"agent_id,omitempty"`
-	SlotID                 string    `json:"slot_id,omitempty"`
-	TicketDeadline         time.Time `json:"ticket_deadline,omitempty"`
-	Bearer                 string    `json:"bearer"`
-	ProxyURL               string    `json:"proxy_url"`
-	Generation             int       `json:"generation"`
-	ExpiresAt              time.Time `json:"expires_at"`
-	Provider               string    `json:"provider"`
-	ProfileRevision        string    `json:"profile_revision"`
-	Model                  string    `json:"model"`
-	RequestBudget          uint64    `json:"request_budget,omitempty"`
-	TokenBudget            uint64    `json:"token_budget,omitempty"`
-	EmbeddingRequestBudget uint64    `json:"embedding_request_budget,omitempty"`
-	EmbeddingTokenBudget   uint64    `json:"embedding_token_budget,omitempty"`
-	MaxOutputTokens        uint64    `json:"max_output_tokens,omitempty"`
+	ActivationSecret        string    `json:"activation_secret"`
+	GrantID                 string    `json:"grant_id"`
+	AgentID                 string    `json:"agent_id,omitempty"`
+	SlotID                  string    `json:"slot_id,omitempty"`
+	TicketDeadline          time.Time `json:"ticket_deadline,omitempty"`
+	Bearer                  string    `json:"bearer"`
+	ProxyURL                string    `json:"proxy_url"`
+	Generation              int       `json:"generation"`
+	ExpiresAt               time.Time `json:"expires_at"`
+	Provider                string    `json:"provider"`
+	ProfileRevision         string    `json:"profile_revision"`
+	Model                   string    `json:"model"`
+	RequestBudget           uint64    `json:"request_budget,omitempty"`
+	TokenBudget             uint64    `json:"token_budget,omitempty"`
+	EmbeddingRequestBudget  uint64    `json:"embedding_request_budget,omitempty"`
+	EmbeddingTokenBudget    uint64    `json:"embedding_token_budget,omitempty"`
+	MaxOutputTokens         uint64    `json:"max_output_tokens,omitempty"`
+	CostCeilingMicrousd     uint64    `json:"cost_ceiling_microusd,omitempty"`
+	CostCeilingMode         string    `json:"cost_ceiling_mode,omitempty"`
+	SeedModel               string    `json:"seed_model,omitempty"`
+	SeedCostCeilingMicrousd uint64    `json:"seed_cost_ceiling_microusd,omitempty"`
+	SeedRequestBudget       uint64    `json:"seed_request_budget,omitempty"`
+	SeedTokenBudget         uint64    `json:"seed_token_budget,omitempty"`
 }
 
 type brokerConfirmationGrantWire struct {
@@ -2656,7 +2783,7 @@ func (b *inferenceBroker) activate(w http.ResponseWriter, r *http.Request) {
 		len(activation.Bearer) > 4096 || grantErr != nil || activation.Generation < 1 ||
 		!activation.ExpiresAt.After(now) || activation.ExpiresAt.After(now.Add(brokerMaximumSessionTTL)) ||
 		b.platformProxyURL == "" || transportURL == "" || activation.ProxyURL != b.platformProxyURL ||
-		!validBudgetEvidence ||
+		!validBudgetEvidence || !validCostCeilingActivation(activation.CostCeilingMicrousd, activation.CostCeilingMode) ||
 		(hasRouteIdentity && (!validBrokerTicketIdentity(ticketIdentity, now) ||
 			activation.ExpiresAt.After(activation.TicketDeadline) || activation.Provider == "" ||
 			activation.ProfileRevision == "" || activation.Model == "")) {
@@ -2681,6 +2808,12 @@ func (b *inferenceBroker) activate(w http.ResponseWriter, r *http.Request) {
 	session.embeddingRequestBudget = activation.EmbeddingRequestBudget
 	session.embeddingTokenBudget = activation.EmbeddingTokenBudget
 	session.maxOutputTokens = activation.MaxOutputTokens
+	session.costCeilingMicrousd = activation.CostCeilingMicrousd
+	session.costCeilingMode = activation.CostCeilingMode
+	session.seedModel = strings.TrimSpace(activation.SeedModel)
+	session.seedCostCeilingMicrousd = activation.SeedCostCeilingMicrousd
+	session.seedRequestBudget = activation.SeedRequestBudget
+	session.seedTokenBudget = activation.SeedTokenBudget
 	session.ticketAgentID = activation.AgentID
 	session.ticketSlotID = activation.SlotID
 	session.ticketDeadline = activation.TicketDeadline
@@ -2693,6 +2826,9 @@ func (b *inferenceBroker) activate(w http.ResponseWriter, r *http.Request) {
 	} else {
 		log.Printf("inference session %s: budget evidence absent; will not attribute 4102/4104/4109 to the agent", id)
 	}
+	if costCeilingArmedLocked(session) {
+		log.Printf("inference session %s: cost ceiling %s at %d microusd", id, session.costCeilingMode, session.costCeilingMicrousd)
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]bool{"active": true})
 }
@@ -2704,6 +2840,14 @@ func validBrokerTicketIdentity(identity brokerTicketIdentity, now time.Time) boo
 }
 
 func (b *inferenceBroker) claimRun(id, runID string, identity brokerTicketIdentity, benchVersion int) bool {
+	return b.claimRunForMode(id, runID, identity, benchVersion, false)
+}
+
+// claimRunForMode is claimRun for a run whose dataset mode is known. Only a
+// generator frontier oracle run (oracle) may bind a session whose Platform
+// grant pins llm.FrontierOracleModel on its aggregate route; every other run
+// must be on the bench contract's harness model and route, as before.
+func (b *inferenceBroker) claimRunForMode(id, runID string, identity brokerTicketIdentity, benchVersion int, oracle bool) bool {
 	b.mu.RLock()
 	session := b.sessions[id]
 	b.mu.RUnlock()
@@ -2733,15 +2877,19 @@ func (b *inferenceBroker) claimRun(id, runID string, identity brokerTicketIdenti
 			GrantID: session.grantID, AgentID: session.ticketAgentID,
 			SlotID: session.ticketSlotID, TicketDeadline: session.ticketDeadline,
 		}
-		if !validBenchmarkRouteProfile(benchVersion, session.profileRevision) || !validBrokerTicketIdentity(identity, now) ||
+		if !sessionRouteAllowed(benchVersion, session.model, session.profileRevision, oracle) || !validBrokerTicketIdentity(identity, now) ||
 			identity.GrantID != expected.GrantID || identity.AgentID != expected.AgentID ||
 			identity.SlotID != expected.SlotID || !identity.TicketDeadline.Equal(expected.TicketDeadline) {
 			return false
 		}
 	}
-	if session.model != llm.HarnessModelForVersion(benchVersion) || session.provider == "" || session.profileRevision == "" {
+	oracleRoute := oracle && benchVersion >= protocol.BenchVersionV9 &&
+		llm.FrontierOracleRoute(session.model, session.profileRevision)
+	if (session.model != llm.HarnessModelForVersion(benchVersion) && !oracleRoute) ||
+		session.provider == "" || session.profileRevision == "" {
 		return false
 	}
+	session.frontierOracleRun = oracleRoute
 	session.requestModel = session.model
 	session.boundRunID = runID
 	session.benchVersion = benchVersion
@@ -3106,6 +3254,11 @@ func destroyBrokerSession(session *brokerSession) {
 		cancel()
 	}
 	clear(session.cancels)
+	for _, cancel := range session.seedWaveCancels {
+		cancel()
+	}
+	clear(session.seedWaveCancels)
+	clear(session.seedWaveContexts)
 	clear(session.sourceActiveHandlers)
 	for i := range session.privateKey {
 		session.privateKey[i] = 0
@@ -3226,6 +3379,10 @@ func (b *inferenceBroker) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if rest == "/decisions" && r.Method == http.MethodPost {
 		b.handleDecision(w, r, lease)
+		return
+	}
+	if strings.HasPrefix(rest, "/seed/") {
+		b.handleSeedRoute(w, r, lease, strings.TrimPrefix(rest, "/seed/"))
 		return
 	}
 	// The frozen starter-kit Chutes adapter appends /chat/completions to its
@@ -3687,6 +3844,8 @@ func (b *inferenceBroker) handleEmbeddingWithLease(w http.ResponseWriter, r *htt
 	}
 
 	var decoded embeddingResponse
+	platformEmbedding := (ablationScope != nil && ablationScope.lane == ablation.LaneOrdinary) ||
+		usesPlatformEmbedding(benchVersion)
 	if ablationScope != nil && ablationScope.lane == ablation.LaneOrdinary {
 		// The ordinary confirmation trace is still provider-backed.  Its
 		// response is then replayed by the paid-free intervention round; only
@@ -3725,7 +3884,7 @@ func (b *inferenceBroker) handleEmbeddingWithLease(w http.ResponseWriter, r *htt
 				var attribution string
 				agentDecline, attribution = attributePlatformDeclineLocked(session, denied.code, true, denied.reservationUpperBound)
 				log.Printf(
-					"run %s: platform declined the embedding grant (429: %s -- %s); ticket deadline held locally is %s (in %s) -- this is a lease denial, not a provider fault (denial #%d, agent-attributable #%d, evidence-mismatch #%d, evidence-absent #%d, signed dispatches=%d/%d, dispatched charge upper bound=%d/%d)",
+					"run %s: platform declined the embedding grant (429: %s -- %s); ticket deadline held locally is %s (in %s) -- this is a lease denial, not a provider fault (denial #%d, agent-attributable #%d, evidence-mismatch #%d, evidence-absent #%d, signed dispatches=%d/%d, dispatched charge upper bound=%d/%d, cost-ceiling agent #%d pending #%d evidence-absent #%d, settled ledger=%d/%d microusd)",
 					session.boundRunID, platformDeclineReason(denied.code), attribution,
 					session.ticketDeadline.UTC().Format(time.RFC3339),
 					time.Until(session.ticketDeadline).Truncate(time.Second),
@@ -3733,6 +3892,8 @@ func (b *inferenceBroker) handleEmbeddingWithLease(w http.ResponseWriter, r *htt
 					session.budgetEvidenceAbsences,
 					session.embeddingDispatches, session.embeddingRequestBudget,
 					session.embeddingChargeUpperBound, session.embeddingTokenBudget,
+					session.costCeilingAgentDeclines, session.costCeilingPendingDeclines, session.costCeilingAbsences,
+					session.ledgerCostMicrousd, session.costCeilingMicrousd,
 				)
 			} else if errors.As(err, &saturated) {
 				// The whole bounded wait budget went by and the lane was still
@@ -3782,6 +3943,10 @@ func (b *inferenceBroker) handleEmbeddingWithLease(w http.ResponseWriter, r *htt
 		snapshot := session.caseSnapshots[caseGeneration]
 		snapshot.EmbeddingDelivered++
 		session.caseSnapshots[caseGeneration] = snapshot
+	}
+	if platformEmbedding {
+		// A local embedding never reads the ledger, so it advertises nothing.
+		setHarnessCostHeadersLocked(session, w.Header())
 	}
 	session.mu.Unlock()
 	writeJSON(w, http.StatusOK, decoded)
@@ -3937,8 +4102,19 @@ func (b *inferenceBroker) forwardPlatformEmbedding(
 		session.caseSnapshots[caseGeneration] = snapshot
 	}
 	session.embeddingChargeUpperBound += uint64(len(body))
+	beginLedgerDispatchLocked(session)
 	session.mu.Unlock()
 	response, err := b.client.Do(upstream)
+	var ledgerHeader http.Header
+	if err == nil {
+		ledgerHeader = response.Header
+	}
+	session.mu.Lock()
+	confirmed := endLedgerDispatchLocked(session, ledgerHeader)
+	session.mu.Unlock()
+	if confirmed {
+		b.notifyTerminalAgentFailure(session)
+	}
 	if err != nil {
 		// No response at all: transport/connection fault, the transient class.
 		return embeddingResponse{}, platformEmbeddingTransient{err: err}
@@ -4142,6 +4318,8 @@ func (b *inferenceBroker) health(w http.ResponseWriter, session *brokerSession) 
 		GrantAgentDeclines:        session.grantAgentDeclines,
 		DeclineEvidenceMismatches: session.declineEvidenceMismatches,
 		BudgetEvidenceAbsences:    session.budgetEvidenceAbsences,
+		CostCeilingAgentDeclines:  session.costCeilingAgentDeclines,
+		CostCeilingAbsences:       session.costCeilingAbsences,
 		AgentRequestRejections:    session.agentRequestRejections,
 		Admission:                 cloneAdmission(session.admission),
 		CapacityExhaustions:       session.capacityExhaustions,
@@ -4379,6 +4557,7 @@ func (b *inferenceBroker) proxy(
 			session.mu.Lock()
 			session.chatDispatches++
 			session.chatChargeUpperBound += currentChargeUpperBound
+			beginLedgerDispatchLocked(session)
 			session.mu.Unlock()
 		}
 		session.mu.Lock()
@@ -4394,6 +4573,20 @@ func (b *inferenceBroker) proxy(
 			resp, requestErr = b.client.Do(req)
 		}
 		totalLatency += uint64(time.Since(started).Milliseconds())
+		if legacyGateway == "" && trustedChatHandler == nil {
+			// Book the settled ledger total the Platform reported, including on
+			// a decline, before anything else reads it (#3271).
+			var ledgerHeader http.Header
+			if requestErr == nil {
+				ledgerHeader = resp.Header
+			}
+			session.mu.Lock()
+			confirmed := endLedgerDispatchLocked(session, ledgerHeader)
+			session.mu.Unlock()
+			if confirmed {
+				b.notifyTerminalAgentFailure(session)
+			}
+		}
 		if requestErr != nil {
 			if requestCtx.Err() != nil {
 				return
@@ -4534,6 +4727,9 @@ func (b *inferenceBroker) proxy(
 		settledTokens := session.promptTokens + session.completionTokens
 		successes, inFlight := session.successes, session.inFlight
 		runID, deadline := session.boundRunID, session.ticketDeadline
+		costAgent, costPending := session.costCeilingAgentDeclines, session.costCeilingPendingDeclines
+		costAbsences := session.costCeilingAbsences
+		ledger, ceiling := session.ledgerCostMicrousd, session.costCeilingMicrousd
 		session.mu.Unlock()
 		if agentDecline {
 			b.notifyTerminalAgentFailure(session)
@@ -4544,11 +4740,12 @@ func (b *inferenceBroker) proxy(
 		// not merely the same log line but the same CLASSIFICATION. Older
 		// platforms send no code, get the old wording, and stay no-fault.
 		log.Printf(
-			"run %s: platform declined the inference grant (429: %s -- %s); ticket deadline held locally is %s (in %s) -- this is a lease denial, not a provider fault (denial #%d, agent-attributable #%d, evidence-mismatch #%d, evidence-absent #%d, signed dispatches=%d/%d, successes=%d in_flight=%d, settled_tokens=%d, this_request_upper_bound=%d, dispatched charge upper bound=%d/%d)",
+			"run %s: platform declined the inference grant (429: %s -- %s); ticket deadline held locally is %s (in %s) -- this is a lease denial, not a provider fault (denial #%d, agent-attributable #%d, evidence-mismatch #%d, evidence-absent #%d, signed dispatches=%d/%d, successes=%d in_flight=%d, settled_tokens=%d, this_request_upper_bound=%d, dispatched charge upper bound=%d/%d, cost-ceiling agent #%d pending #%d evidence-absent #%d, settled ledger=%d/%d microusd)",
 			runID, platformDeclineReason(declineCode), attribution,
 			deadline.UTC().Format(time.RFC3339), time.Until(deadline).Truncate(time.Second),
 			denials, agentDenials, mismatches, absences, dispatches, requestBudget, successes, inFlight,
 			settledTokens, currentChargeUpperBound, chargeUpperBound, tokenBudget,
+			costAgent, costPending, costAbsences, ledger, ceiling,
 		)
 		writeError(w, http.StatusBadGateway, "inference provider unavailable")
 		return
@@ -4635,6 +4832,13 @@ func (b *inferenceBroker) proxy(
 			return
 		}
 	}
+	if legacyGateway == "" && trustedChatHandler == nil {
+		// Only the Platform path observes the ledger; a trusted reader or a
+		// legacy gateway would advertise a stale spend.
+		session.mu.Lock()
+		setHarnessCostHeadersLocked(session, w.Header())
+		session.mu.Unlock()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -4701,6 +4905,8 @@ func (b *inferenceBroker) snapshot(id string) (relayHealthSnapshot, error) {
 		GrantAgentDeclines:        session.grantAgentDeclines,
 		DeclineEvidenceMismatches: session.declineEvidenceMismatches,
 		BudgetEvidenceAbsences:    session.budgetEvidenceAbsences,
+		CostCeilingAgentDeclines:  session.costCeilingAgentDeclines,
+		CostCeilingAbsences:       session.costCeilingAbsences,
 		AgentRequestRejections:    session.agentRequestRejections,
 		Admission:                 cloneAdmission(session.admission),
 		CapacityExhaustions:       session.capacityExhaustions,
@@ -4708,7 +4914,8 @@ func (b *inferenceBroker) snapshot(id string) (relayHealthSnapshot, error) {
 		RecoveryExhaustions:       session.recoveryExhaustions,
 		CallerCancellations:       session.callerCancels, UpstreamAttempts: session.upstreamAttempts,
 		Provider: session.provider, ProfileRevision: session.profileRevision,
-		Model: session.model, UsageAvailable: session.usageAvailable,
+		Model: session.model, FrontierOracleRun: session.frontierOracleRun,
+		UsageAvailable:   session.usageAvailable,
 		UsageUnavailable: session.usageUnavailable, PromptTokens: session.promptTokens,
 		PromptBytes: session.promptBytes, CompletionTokens: session.completionTokens,
 		ProviderLatencyMs: session.providerLatency, TTFTStatus: "not_streamed",

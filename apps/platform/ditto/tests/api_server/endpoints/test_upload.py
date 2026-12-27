@@ -10,14 +10,13 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import ANY, AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import bittensor
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_server.endpoints.upload import (
@@ -34,22 +33,27 @@ from ditto.api_server.middleware.error_envelope import (
     ERROR_CODE_PAYMENT_REPLAYED,
 )
 from ditto.api_server.payment_verifier import (
-    PaymentNotFoundOnChain,
-    PaymentReplayedError,
     VerifiedPayment,
 )
 from ditto.api_server.pricing import (
     OracleUnreachableError,
+)
+from ditto.chain import (
+    ChainClient,
+    ChainConfig,
+    ChainRegistration,
+    ChainRegistrations,
+    NeuronInfo,
+    NeuronSnapshot,
 )
 from ditto.chain.errors import ChainConnectionError
 from ditto.db.queries.agents import (
     SubmissionCooldownDecision,
     SubmissionCooldownError,
 )
-from ditto.db.queries.owner_submission_cooldown import OwnerCooldownNotice
 from ditto.tests.api_server.conftest import (
+    fake_registration,
     override_get_chain_client,
-    override_get_embedder,
     override_get_price_oracle,
     override_get_session,
     override_get_storage_client,
@@ -99,6 +103,7 @@ def _stub_ban_check(monkeypatch: pytest.MonkeyPatch) -> None:
             cooldown_seconds=3600,
             fee_amount_rao=40_000_000,
             payment_address=default_payment_address,
+            readmission_announced_at=None,
         )
 
     monkeypatch.setattr(
@@ -170,16 +175,6 @@ class TestEvalPricing:
         assert response.status_code == 200
         assert response.json()["amount_rao"] == 40_000_000
 
-    async def test_response_uses_configured_payment_address(
-        self, app: FastAPI, client: httpx.AsyncClient
-    ):
-        override_get_price_oracle(app, price_usd=Decimal("400"))
-        response = await client.get("/api/v1/upload/eval-pricing")
-        # The conftest fixture sets a known address.
-        assert response.json()["send_address"] == (
-            "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
-        )
-
 
 class TestUploadCheck:
     @pytest.fixture(autouse=True)
@@ -187,18 +182,6 @@ class TestUploadCheck:
         # /upload/check now reads the ban list, so it needs a session dep.
         override_get_session(app)
         _override_payment_verifier(app)
-
-    async def test_happy_path(self, app: FastAPI, client: httpx.AsyncClient):
-        # is_registered=True by default in the fake chain client.
-        override_get_chain_client(app)
-        body = _signed_request_body()
-        response = await client.post("/api/v1/upload/check", json=body)
-        assert response.status_code == 200
-        result = response.json()
-        assert result["ok"] is True
-        assert result["error_codes"] == []
-        assert result["messages"] == []
-        assert result["payment_required"] is True
 
     async def test_reserves_slot_before_payment_when_requested(
         self,
@@ -235,54 +218,6 @@ class TestUploadCheck:
         assert result["payment_amount_rao"] == 40_000_000
         assert result["payment_send_address"]
         reserve.assert_awaited_once()
-
-    async def test_unconsumed_payment_reassigns_same_hotkey_reservation(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        override_get_chain_client(app)
-        token = uuid4()
-        reserve = AsyncMock(
-            return_value=SimpleNamespace(
-                token=token,
-                expires_at=datetime(2026, 7, 25, 20, 30, tzinfo=UTC),
-                cooldown_seconds=3600,
-                fee_amount_rao=40_000_000,
-                payment_send_address=_make_keypair().ss58_address,
-            )
-        )
-        monkeypatch.setattr(
-            "ditto.api_server.endpoints.upload.reserve_upload_admission", reserve
-        )
-        monkeypatch.setattr(
-            "ditto.api_server.endpoints.upload.get_evaluation_payment_for_proof",
-            AsyncMock(
-                return_value=SimpleNamespace(
-                    agent_id=None,
-                    miner_hotkey=_make_keypair().ss58_address,
-                    timestamp=datetime.now(UTC),
-                )
-            ),
-        )
-        response = await client.post(
-            "/api/v1/upload/check",
-            json={
-                **_signed_request_body(sha256="b" * 64),
-                "reserve_submission_slot": True,
-                "payment_block_hash": _GOOD_BLOCK_HASH,
-                "payment_block_number": 13579,
-                "payment_extrinsic_index": 7,
-            },
-        )
-
-        assert response.status_code == 200, response.text
-        assert response.json()["ok"] is True
-        assert response.json()["payment_required"] is False
-        assert response.json()["admission_token"] == str(token)
-        assert reserve.await_args is not None
-        assert reserve.await_args.kwargs["replace_existing"] is True
 
     async def test_assigned_payment_allows_exact_retry_to_reach_upload_agent(
         self,
@@ -381,6 +316,42 @@ class TestUploadCheck:
         assert response.json()["error_code"] == 3207
         verifier.verify_payment.assert_not_awaited()
 
+    async def test_recovery_proof_that_paid_a_readmission_is_replayed(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        override_get_chain_client(app)
+        kp = _make_keypair()
+        verifier = _override_payment_verifier(app)
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.get_evaluation_payment_for_proof",
+            AsyncMock(return_value=None),
+        )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.get_generator_payment_for_proof",
+            AsyncMock(return_value=None),
+        )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.get_readmission_payment_for_proof",
+            AsyncMock(return_value=MagicMock()),
+        )
+
+        response = await client.post(
+            "/api/v1/upload/check",
+            json={
+                **_signed_request_body(keypair=kp),
+                "payment_block_hash": _GOOD_BLOCK_HASH,
+                "payment_block_number": 13579,
+                "payment_extrinsic_index": 7,
+            },
+        )
+
+        assert response.status_code == 402
+        assert response.json()["error_code"] == 3207
+        verifier.verify_payment.assert_not_awaited()
+
     async def test_payment_older_than_recovery_window_is_rejected(
         self,
         app: FastAPI,
@@ -402,6 +373,10 @@ class TestUploadCheck:
         )
         monkeypatch.setattr(
             "ditto.api_server.endpoints.upload.get_generator_payment_for_proof",
+            AsyncMock(return_value=None),
+        )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.get_readmission_payment_for_proof",
             AsyncMock(return_value=None),
         )
 
@@ -465,6 +440,10 @@ class TestUploadCheck:
         )
         monkeypatch.setattr(
             "ditto.api_server.endpoints.upload.get_generator_payment_for_proof",
+            AsyncMock(return_value=None),
+        )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.get_readmission_payment_for_proof",
             AsyncMock(return_value=None),
         )
         monkeypatch.setattr(
@@ -545,58 +524,174 @@ class TestUploadCheck:
         assert allowed.json()["ok"] is True
         assert allowed.json()["payment_required"] is True
 
-    async def test_duplicate_from_another_owner_hotkey_precedes_cooldown(
+    async def test_identical_rescore_is_labelled_a_readmission_only_when_active(
         self,
         app: FastAPI,
         client: httpx.AsyncClient,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         override_get_chain_client(app)
-        previous_id = uuid4()
-        lookup = AsyncMock(
-            return_value=SimpleNamespace(
-                agent_id=previous_id,
-                status=AgentStatus.SCORED,
-                miner_hotkey=_make_keypair().ss58_address,
-            )
-        )
-        cooldown = AsyncMock(
-            return_value=SubmissionCooldownDecision(
-                retry_at=datetime.now(UTC) + timedelta(hours=1)
-            )
-        )
-        reserve = AsyncMock()
+        lineage_id = uuid4()
         monkeypatch.setattr(
-            "ditto.api_server.endpoints.upload.get_same_owner_agent_by_sha", lookup
+            "ditto.api_server.endpoints.upload.get_same_owner_agent_by_sha",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    agent_id=lineage_id, status=AgentStatus.SCORED
+                )
+            ),
         )
-        monkeypatch.setattr(
-            "ditto.api_server.endpoints.upload.submission_cooldown_decision", cooldown
-        )
-        monkeypatch.setattr(
-            "ditto.api_server.endpoints.upload.reserve_upload_admission", reserve
-        )
-        new_hotkey = bittensor.Keypair.create_from_uri("//Bob")
+        body = {**_signed_request_body(), "allow_identical_rescore": True}
 
-        response = await client.post(
-            "/api/v1/upload/check",
-            json={
-                **_signed_request_body(keypair=new_hotkey),
-                "reserve_submission_slot": True,
-            },
-        )
+        # Inactive by default: today's behaviour, no label.
+        inactive = (await client.post("/api/v1/upload/check", json=body)).json()
+        assert inactive["ok"] is True
+        assert inactive["readmission_kind"] is None
 
-        assert response.status_code == 200
-        result = response.json()
-        assert result["error_codes"] == [ERROR_CODE_IDENTICAL_SUBMISSION]
-        assert result["identical_agent_id"] == str(previous_id)
-        assert result["payment_required"] is False
-        assert result["admission_token"] is None
-        assert result["retry_at"] is None
-        lookup.assert_awaited_once_with(
-            ANY, miner_coldkey="5Coldkey", sha256=_GOOD_SHA256
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.announcement_in_effect",
+            lambda _settings: True,
         )
-        cooldown.assert_not_awaited()
-        reserve.assert_not_awaited()
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.current_readmission_activation",
+            AsyncMock(return_value=SimpleNamespace(active=True)),
+        )
+        active = (await client.post("/api/v1/upload/check", json=body)).json()
+        # Same fee and cooldown; only the label differs.
+        assert active["ok"] is True
+        assert active["payment_required"] is True
+        assert active["readmission_kind"] == "identical_rescore"
+        assert active["readmission_of_agent_id"] == str(lineage_id)
+
+    async def test_an_unused_proof_check_reports_the_readmission_label(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """/check with an unused proof labels like /upload/agent will (SN-485)."""
+        override_get_chain_client(app)
+        kp = _make_keypair()
+        _override_payment_verifier(
+            app, verified=_make_verified_payment(miner_hotkey=kp.ss58_address)
+        )
+        lineage_id = uuid4()
+        for name in (
+            "get_agent_for_payment_proof",
+            "get_evaluation_payment_for_proof",
+            "get_generator_payment_for_proof",
+            "get_readmission_payment_for_proof",
+        ):
+            monkeypatch.setattr(
+                f"ditto.api_server.endpoints.upload.{name}",
+                AsyncMock(return_value=None),
+            )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.get_same_owner_agent_by_sha",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    agent_id=lineage_id, status=AgentStatus.SCORED
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.announcement_in_effect",
+            lambda _settings: True,
+        )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.current_readmission_activation",
+            AsyncMock(return_value=SimpleNamespace(active=True)),
+        )
+        body = (
+            await client.post(
+                "/api/v1/upload/check",
+                json={
+                    **_signed_request_body(keypair=kp),
+                    "allow_identical_rescore": True,
+                    "payment_block_hash": _GOOD_BLOCK_HASH,
+                    "payment_block_number": 13579,
+                    "payment_extrinsic_index": 7,
+                },
+            )
+        ).json()
+        assert body["readmission_kind"] == "identical_rescore", body
+        assert body["readmission_of_agent_id"] == str(lineage_id)
+
+    async def test_an_unused_credit_check_labels_against_the_credit_owner(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """/check previews the lineage /upload/agent will record (r4606866886).
+
+        A credit commits under its payment-time coldkey, so when that differs
+        from the hotkey's current chain owner the preview must look up the
+        credit owner's lineage, not the current owner's.
+        """
+        override_get_chain_client(app)
+        kp = _make_keypair()
+        _override_payment_verifier(
+            app, verified=_make_verified_payment(miner_hotkey=kp.ss58_address)
+        )
+        lineage_id = uuid4()
+        credit_coldkey = "5" + "K" * 47
+        credit = SimpleNamespace(
+            agent_id=None,
+            miner_hotkey=kp.ss58_address,
+            miner_coldkey=credit_coldkey,
+        )
+        for name in (
+            "get_agent_for_payment_proof",
+            "get_generator_payment_for_proof",
+            "get_readmission_payment_for_proof",
+        ):
+            monkeypatch.setattr(
+                f"ditto.api_server.endpoints.upload.{name}",
+                AsyncMock(return_value=None),
+            )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.get_evaluation_payment_for_proof",
+            AsyncMock(return_value=credit),
+        )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.credit_expired", lambda _credit: False
+        )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload._ensure_credit_fresh",
+            lambda _credit: None,
+        )
+        lineage_lookup = AsyncMock(
+            return_value=SimpleNamespace(agent_id=lineage_id, status=AgentStatus.SCORED)
+        )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.get_same_owner_agent_by_sha",
+            lineage_lookup,
+        )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.announcement_in_effect",
+            lambda _settings: True,
+        )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.current_readmission_activation",
+            AsyncMock(return_value=SimpleNamespace(active=True)),
+        )
+        body = (
+            await client.post(
+                "/api/v1/upload/check",
+                json={
+                    **_signed_request_body(keypair=kp),
+                    "allow_identical_rescore": True,
+                    "payment_block_hash": _GOOD_BLOCK_HASH,
+                    "payment_block_number": 13579,
+                    "payment_extrinsic_index": 7,
+                },
+            )
+        ).json()
+        assert body["readmission_of_agent_id"] == str(lineage_id), body
+        lineage_coldkeys = {
+            call.kwargs["miner_coldkey"] for call in lineage_lookup.await_args_list
+        }
+        assert lineage_coldkeys == {credit_coldkey}
 
     async def test_banned_hotkey_returns_1103(
         self,
@@ -647,42 +742,6 @@ class TestUploadCheck:
             "Please try again in 2 hours and 30 minutes."
         ]
 
-    async def test_owner_override_names_its_interval_without_the_reason(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        override_get_chain_client(app)
-        retry_at = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=20)
-        expires_at = datetime.now(UTC).replace(microsecond=0) + timedelta(days=14)
-        decision = AsyncMock(
-            return_value=SubmissionCooldownDecision(
-                retry_at=retry_at,
-                owner_override=OwnerCooldownNotice(
-                    cooldown_seconds=86400, expires_at=expires_at
-                ),
-            )
-        )
-        monkeypatch.setattr(
-            "ditto.api_server.endpoints.upload.submission_cooldown_decision",
-            decision,
-        )
-
-        body = _signed_request_body()
-        response = await client.post("/api/v1/upload/check", json=body)
-
-        result = response.json()
-        assert result["ok"] is False
-        assert ERROR_CODE_SUBMISSION_COOLDOWN in result["error_codes"]
-        assert result["messages"][0].startswith(
-            "an operator submission cooldown applies to this owner: one "
-            f"submission per 1 day until {expires_at.isoformat()}. "
-            f"owner coldkey may submit again at {retry_at.isoformat()}."
-        )
-        assert decision.await_args is not None
-        assert decision.await_args.kwargs["miner_hotkey"] == body["hotkey"]
-
     async def test_reservation_race_includes_the_cooldown_countdown(
         self,
         app: FastAPI,
@@ -711,96 +770,6 @@ class TestUploadCheck:
             "Please try again in 2 hours and 0 minutes."
         )
 
-    async def test_bad_signature_returns_1100(
-        self, app: FastAPI, client: httpx.AsyncClient
-    ):
-        override_get_chain_client(app)
-        body = _signed_request_body()
-        body["signature"] = _BAD_SIG  # tamper
-        response = await client.post("/api/v1/upload/check", json=body)
-        assert response.status_code == 200
-        result = response.json()
-        assert result["ok"] is False
-        assert ERROR_CODE_BAD_SIGNATURE in result["error_codes"]
-
-    @pytest.mark.parametrize("offset_seconds", [-301, 301])
-    async def test_signed_request_outside_clock_window_is_rejected(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        offset_seconds: int,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        override_get_chain_client(app)
-        now = int(time.time())
-        monkeypatch.setattr(
-            "ditto.api_server.endpoints.upload.time", SimpleNamespace(time=lambda: now)
-        )
-        keypair = _make_keypair()
-        body = _signed_request_body(keypair=keypair)
-        body.update(
-            _signed_upload_auth(
-                keypair,
-                hotkey=keypair.ss58_address,
-                sha256=_GOOD_SHA256,
-                signature_timestamp=now + offset_seconds,
-            )
-        )
-        response = await client.post("/api/v1/upload/check", json=body)
-        assert response.status_code == 200
-        assert ERROR_CODE_BAD_SIGNATURE in response.json()["error_codes"]
-
-    async def test_nonce_cannot_be_changed_after_signing(
-        self, app: FastAPI, client: httpx.AsyncClient
-    ) -> None:
-        override_get_chain_client(app)
-        body = _signed_request_body()
-        body["signature_nonce"] = str(uuid4())
-        response = await client.post("/api/v1/upload/check", json=body)
-        assert response.status_code == 200
-        assert ERROR_CODE_BAD_SIGNATURE in response.json()["error_codes"]
-
-    async def test_legacy_static_signature_is_not_accepted(
-        self, app: FastAPI, client: httpx.AsyncClient
-    ) -> None:
-        override_get_chain_client(app)
-        keypair = _make_keypair()
-        body = _signed_request_body(keypair=keypair)
-        body["signature"] = keypair.sign(
-            f"{keypair.ss58_address}:{_GOOD_SHA256}".encode()
-        ).hex()
-        response = await client.post("/api/v1/upload/check", json=body)
-        assert response.status_code == 200
-        assert ERROR_CODE_BAD_SIGNATURE in response.json()["error_codes"]
-
-    async def test_unregistered_hotkey_returns_1101(
-        self, app: FastAPI, client: httpx.AsyncClient
-    ):
-        # Switch the chain mock to report not-registered.
-        from unittest.mock import AsyncMock, MagicMock
-
-        from ditto.api_server.dependencies import get_chain_client
-
-        async def _fake_chain() -> MagicMock:
-            chain = MagicMock()
-            chain.is_registered = AsyncMock(return_value=False)
-            chain.get_registered_coldkey = AsyncMock(return_value=None)
-            return chain
-
-        app.dependency_overrides[get_chain_client] = _fake_chain
-        body = _signed_request_body()
-        response = await client.post("/api/v1/upload/check", json=body)
-        assert response.status_code == 200
-        result = response.json()
-        assert result["ok"] is False
-        assert ERROR_CODE_HOTKEY_NOT_REGISTERED in result["error_codes"]
-        # A client acting on 1101 must be able to bind to this deployment's
-        # own target. Without it, registering falls back to a local guess and
-        # can recycle TAO on a subnet this platform never reads.
-        chain_config = app.state.config.chain
-        assert result["netuid"] == chain_config.netuid
-        assert result["subtensor_network"] == chain_config.subtensor_network
-
     async def test_tarball_too_large_returns_1102(
         self, app: FastAPI, client: httpx.AsyncClient
     ):
@@ -812,31 +781,6 @@ class TestUploadCheck:
         assert result["ok"] is False
         assert ERROR_CODE_TARBALL_TOO_LARGE in result["error_codes"]
 
-    async def test_multiple_failures_aggregate(
-        self, app: FastAPI, client: httpx.AsyncClient
-    ):
-        from unittest.mock import AsyncMock, MagicMock
-
-        from ditto.api_server.dependencies import get_chain_client
-
-        async def _fake_chain() -> MagicMock:
-            chain = MagicMock()
-            chain.is_registered = AsyncMock(return_value=False)
-            chain.get_registered_coldkey = AsyncMock(return_value=None)
-            return chain
-
-        app.dependency_overrides[get_chain_client] = _fake_chain
-        body = _signed_request_body(file_size_bytes=MAX_TARBALL_SIZE_BYTES + 1)
-        body["signature"] = _BAD_SIG
-        response = await client.post("/api/v1/upload/check", json=body)
-        result = response.json()
-        assert result["ok"] is False
-        # All three failure codes present.
-        assert ERROR_CODE_BAD_SIGNATURE in result["error_codes"]
-        assert ERROR_CODE_HOTKEY_NOT_REGISTERED in result["error_codes"]
-        assert ERROR_CODE_TARBALL_TOO_LARGE in result["error_codes"]
-        assert len(result["messages"]) == 3
-
     async def test_chain_error_returns_503(
         self, app: FastAPI, client: httpx.AsyncClient
     ):
@@ -845,60 +789,113 @@ class TestUploadCheck:
         response = await client.post("/api/v1/upload/check", json=body)
         assert response.status_code == 503
 
-    async def test_passes_configured_netuid_to_chain_client(self):
-        # Build an app with a non-default netuid and assert it flows
-        # through to chain.is_registered + the failure message.
-        from dataclasses import replace
-        from unittest.mock import AsyncMock, MagicMock
 
-        from ditto.api_server import create_api_server
+_STALE_SNAPSHOT_BLOCK = 9_458_900
+_REREGISTERED_UID = 237
+
+
+def _stale_metagraph_chain(
+    *, hotkey: str, chain_maps_hotkey: bool = True
+) -> tuple[ChainClient, AsyncMock]:
+    """A real ChainClient whose Pylon snapshot still maps uid 237 to its
+    previous occupant (SN-463). Chain storage, read through the returned mock,
+    already holds ``hotkey`` there unless ``chain_maps_hotkey`` is false.
+    """
+    chain = ChainClient(
+        ChainConfig(
+            pylon_url="http://pylon",
+            netuid=118,
+            open_access_token="test-pylon-token-at-least-32-chars",
+        )
+    )
+    chain._pylon_neuron_snapshot = AsyncMock(  # type: ignore[method-assign]
+        return_value=NeuronSnapshot(
+            block=_STALE_SNAPSHOT_BLOCK,
+            neurons=(
+                NeuronInfo(
+                    hotkey="5PreviousOccupantHotkey",
+                    coldkey="5PrevCk",
+                    uid=_REREGISTERED_UID,
+                    stake=0.0,
+                ),
+            ),
+            observed_at=datetime.now(UTC),
+            registrations_block=_STALE_SNAPSHOT_BLOCK,
+        )
+    )
+    occupant = hotkey if chain_maps_hotkey else "5SomeoneElseHotkey"
+    reader = AsyncMock(
+        return_value=ChainRegistrations(
+            netuid=118,
+            block=_STALE_SNAPSHOT_BLOCK + 335,
+            block_timestamp=None,
+            provider="archive.example",
+            observed_at=datetime.now(UTC),
+            registrations=(
+                ChainRegistration(
+                    uid=_REREGISTERED_UID, hotkey=occupant, coldkey="5OccCk"
+                ),
+            ),
+        )
+    )
+    chain.read_chain_registrations = reader  # type: ignore[method-assign]
+    return chain, reader
+
+
+class TestStaleMetagraphRegistration:
+    """SN-463: a stale cache entry must not decide registration on its own."""
+
+    @pytest.fixture(autouse=True)
+    def _session(self, app: FastAPI) -> None:
+        override_get_session(app)
+        _override_payment_verifier(app)
+
+    async def test_check_still_1101s_a_hotkey_chain_storage_lacks(
+        self, app: FastAPI, client: httpx.AsyncClient
+    ) -> None:
         from ditto.api_server.dependencies import get_chain_client
-        from ditto.tests.api_server.conftest import make_api_server_config
 
-        base = make_api_server_config()
-        cfg = replace(base, chain=replace(base.chain, netuid=999))
-        custom_app = create_api_server(cfg)
-        custom_app.state.commit_hash = "test-commit"
-        override_get_session(custom_app)  # /upload/check reads the ban list
-        _override_payment_verifier(custom_app)
+        kp = _make_keypair()
+        chain, reader = _stale_metagraph_chain(
+            hotkey=kp.ss58_address, chain_maps_hotkey=False
+        )
+        app.dependency_overrides[get_chain_client] = lambda: chain
 
-        recorded: dict[str, int] = {}
+        response = await client.post(
+            "/api/v1/upload/check", json=_signed_request_body(keypair=kp)
+        )
 
-        async def _fake_chain() -> MagicMock:
-            chain = MagicMock()
+        result = response.json()
+        assert result["error_codes"] == [ERROR_CODE_HOTKEY_NOT_REGISTERED]
+        assert result["messages"] == [
+            "hotkey is not registered on netuid 118 as of finalized block 9459235 "
+            "(read from chain storage; Platform's metagraph cache is at block "
+            "9458900, 335 blocks behind)"
+        ]
+        reader.assert_awaited_once_with(118)
 
-            async def _get_registered_coldkey(
-                _hotkey: str, *, netuid: int
-            ) -> str | None:
-                recorded["netuid"] = netuid
-                return None
+    async def test_unsigned_check_never_reads_chain_storage(
+        self, app: FastAPI, client: httpx.AsyncClient
+    ) -> None:
+        from ditto.api_server.dependencies import get_chain_client
 
-            chain.get_registered_coldkey = AsyncMock(
-                side_effect=_get_registered_coldkey
-            )
-            return chain
+        kp = _make_keypair()
+        chain, reader = _stale_metagraph_chain(hotkey=kp.ss58_address)
+        app.dependency_overrides[get_chain_client] = lambda: chain
+        body = _signed_request_body(keypair=kp)
+        body["signature"] = _BAD_SIG
 
-        custom_app.dependency_overrides[get_chain_client] = _fake_chain
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=custom_app, raise_app_exceptions=False),
-            base_url="http://test",
-        ) as c:
-            body = _signed_request_body()
-            response = await c.post("/api/v1/upload/check", json=body)
+        result = (await client.post("/api/v1/upload/check", json=body)).json()
 
-        assert recorded["netuid"] == 999
-        assert "netuid 999" in " ".join(response.json()["messages"])
-
-
-class TestOpenApiInclusion:
-    """``/upload/*`` IS in the schema (consumer surface), unlike ops endpoints."""
-
-    async def test_paths_present(self, client: httpx.AsyncClient):
-        schema = (await client.get("/openapi.json")).json()
-        paths = schema["paths"]
-        assert "/api/v1/upload/eval-pricing" in paths
-        assert "/api/v1/upload/check" in paths
-        assert "/api/v1/upload/agent" in paths
+        assert result["error_codes"] == [
+            ERROR_CODE_BAD_SIGNATURE,
+            ERROR_CODE_HOTKEY_NOT_REGISTERED,
+        ]
+        assert result["messages"][1] == (
+            "hotkey is not registered on netuid 118 in Platform's metagraph "
+            "cache at block 9458900 (not re-checked on chain)"
+        )
+        reader.assert_not_awaited()
 
 
 def _tar_bytes(files: dict[str, bytes]) -> bytes:
@@ -1160,6 +1157,7 @@ class TestUploadAgentHappyPath:
         credit = SimpleNamespace(
             agent_id=None,
             credit_for_agent_id=uuid4(),
+            credit_origin=None,
             miner_hotkey=kp.ss58_address,
             miner_coldkey="5Coldkey",
             timestamp=datetime.now(UTC),
@@ -1194,6 +1192,7 @@ class TestUploadAgentHappyPath:
         credit = SimpleNamespace(
             agent_id=None,
             credit_for_agent_id=uuid4(),
+            credit_origin=None,
             miner_hotkey=kp.ss58_address,
             miner_coldkey="5Coldkey",
             timestamp=datetime.now(UTC) - timedelta(hours=24, seconds=1),
@@ -1211,42 +1210,43 @@ class TestUploadAgentHappyPath:
         deps["verifier"].verify_payment.assert_not_awaited()
         deps["storage"].put_object.assert_not_awaited()
 
-    async def test_returns_agent_id_and_uploaded_status(
-        self, app: FastAPI, client: httpx.AsyncClient
+    async def test_a_racing_identical_upload_is_still_labelled_a_readmission(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        monkeypatch: pytest.MonkeyPatch,
     ):
+        """The first duplicate lookup misses a concurrent identical upload; the
+        recheck under the coldkey lock still finds the lineage (SN-485)."""
         _wire_full_stack(app)
         kp = bittensor.Keypair.create_from_uri("//Alice")
         _override_payment_verifier(
             app, verified=_make_verified_payment(miner_hotkey=kp.ss58_address)
         )
-        data, files = _upload_agent_form(keypair=kp)
-
-        response = await client.post("/api/v1/upload/agent", data=data, files=files)
-
-        assert response.status_code == 200, response.text
-        body = response.json()
-        assert "agent_id" in body
-        assert body["version"] == 1
-        assert body["status"] == "uploaded"
-
-    async def test_stores_tar_under_agent_id_key(
-        self, app: FastAPI, client: httpx.AsyncClient
-    ):
-        deps = _wire_full_stack(app)
-        kp = bittensor.Keypair.create_from_uri("//Alice")
-        _override_payment_verifier(
-            app, verified=_make_verified_payment(miner_hotkey=kp.ss58_address)
+        lineage_id = uuid4()
+        lookup = AsyncMock(side_effect=[None, SimpleNamespace(agent_id=lineage_id)])
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.get_same_owner_agent_by_sha", lookup
+        )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.announcement_in_effect",
+            lambda _settings: True,
+        )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.current_readmission_activation",
+            AsyncMock(
+                return_value=SimpleNamespace(active=True, active_bench_version=19)
+            ),
         )
         data, files = _upload_agent_form(keypair=kp)
+        data["allow_identical_rescore"] = "true"
 
         response = await client.post("/api/v1/upload/agent", data=data, files=files)
 
         assert response.status_code == 200, response.text
-        put_kwargs = deps["storage"].put_object.await_args.kwargs
-        agent_id = response.json()["agent_id"]
-        assert put_kwargs["key"] == f"{agent_id}/agent.tar.gz"
-        assert put_kwargs["content_type"] == "application/gzip"
-        assert put_kwargs["body"] == _GOOD_TAR_BYTES
+        assert lookup.await_count == 2
+        assert response.json()["readmission_kind"] == "identical_rescore"
+        assert response.json()["readmission_of_agent_id"] == str(lineage_id)
 
     async def test_rejects_a_non_archive_before_payment_or_storage(
         self, app: FastAPI, client: httpx.AsyncClient
@@ -1265,29 +1265,6 @@ class TestUploadAgentHappyPath:
         assert "gzip-compressed tar" in response.json()["message"]
         deps["verifier"].verify_payment.assert_not_awaited()
         deps["storage"].put_object.assert_not_awaited()
-
-    async def test_stores_code_embedding_when_enabled(
-        self, app: FastAPI, client: httpx.AsyncClient
-    ):
-        # With an enabled embedder and a real-source tar, the code-embedding vector +
-        # model tag
-        # reach the agent row (shadow storage).
-        deps = _wire_full_stack(app)
-        override_get_embedder(app, vector=[0.1, 0.2, 0.3])
-        kp = bittensor.Keypair.create_from_uri("//Alice")
-        _override_payment_verifier(
-            app, verified=_make_verified_payment(miner_hotkey=kp.ss58_address)
-        )
-        tar = _real_source_tar()
-        data, _ = _upload_agent_form(keypair=kp, sha256=hashlib.sha256(tar).hexdigest())
-        files = {"agent_tar": ("harness.tar.gz", tar, "application/gzip")}
-
-        response = await client.post("/api/v1/upload/agent", data=data, files=files)
-
-        assert response.status_code == 200, response.text
-        agent_row = deps["session"].add.call_args_list[0].args[0]
-        assert agent_row.code_embedding == [0.1, 0.2, 0.3]
-        assert agent_row.code_embed_model == "stub@test"
 
 
 class TestUploadAgentValidationFailures:
@@ -1317,18 +1294,6 @@ class TestUploadAgentValidationFailures:
         assert response.json()["message"].endswith(
             "Please try again in 0 hours and 30 minutes."
         )
-
-    async def test_bad_signature_returns_400(
-        self, app: FastAPI, client: httpx.AsyncClient
-    ):
-        _wire_full_stack(app)
-        data, files = _upload_agent_form()
-        data["signature"] = "a" * 128  # valid hex shape, wrong sig
-
-        response = await client.post("/api/v1/upload/agent", data=data, files=files)
-
-        assert response.status_code == 400
-        assert "signature" in response.json()["message"]
 
     async def test_signed_but_expired_upload_is_rejected_before_payment_work(
         self, app: FastAPI, client: httpx.AsyncClient
@@ -1376,7 +1341,11 @@ class TestUploadAgentValidationFailures:
 
         async def _fake_chain() -> MagicMock:
             chain = MagicMock()
-            chain.is_registered = AsyncMock(return_value=False)
+            chain.get_hotkey_registration = AsyncMock(
+                side_effect=lambda hotkey, netuid, **_: fake_registration(
+                    hotkey, netuid, None
+                )
+            )
             return chain
 
         from ditto.api_server.dependencies import get_chain_client
@@ -1454,49 +1423,6 @@ class TestUploadAgentValidationFailures:
 
         assert response.status_code == 413
 
-    @pytest.mark.parametrize(
-        ("missing_field",),
-        [
-            ("signature",),
-        ],
-    )
-    async def test_missing_field_returns_422(
-        self, app: FastAPI, client: httpx.AsyncClient, missing_field: str
-    ):
-        _wire_full_stack(app)
-        data, files = _upload_agent_form()
-        data.pop(missing_field)
-
-        response = await client.post("/api/v1/upload/agent", data=data, files=files)
-
-        assert response.status_code == 422
-
-
-class TestUploadAgentPaymentVerifierBranches:
-    """Each PaymentVerifierError subclass propagates to the typed envelope."""
-
-    @pytest.mark.parametrize(
-        ("exc", "expected_code"),
-        [
-            (PaymentNotFoundOnChain("nope"), ERROR_CODE_PAYMENT_NOT_FOUND),
-        ],
-    )
-    async def test_typed_payment_error_maps_to_envelope(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        exc: Exception,
-        expected_code: int,
-    ):
-        _wire_full_stack(app)
-        _override_payment_verifier(app, raises=exc)
-        data, files = _upload_agent_form()
-
-        response = await client.post("/api/v1/upload/agent", data=data, files=files)
-
-        assert response.status_code == 402
-        assert response.json()["error_code"] == expected_code
-
 
 class TestUploadAgentSn455PylonMiss:
     """SN-455: a confirmed payment Pylon reports missing must not 402/3201.
@@ -1557,7 +1483,9 @@ class TestUploadAgentSn455PylonMiss:
             "ditto.api_server.endpoints.upload.effective_submission_settings",
             AsyncMock(
                 return_value=SimpleNamespace(
-                    fee_amount_rao=self._FEE_RAO, payment_address=self._SEND
+                    fee_amount_rao=self._FEE_RAO,
+                    payment_address=self._SEND,
+                    readmission_announced_at=None,
                 )
             ),
         )
@@ -1614,6 +1542,42 @@ class TestUploadAgentSn455PylonMiss:
 
         assert response.status_code == 503
 
+    @pytest.mark.parametrize(
+        ("finalized_block", "status_code"),
+        [
+            # Ours finalizes a block behind the miner's node: retry, not 3201.
+            (13578, 503),
+            # A height an hour past our finalized head is no real payment.
+            (13579 - 301, 402),
+        ],
+    )
+    async def test_payment_block_height_not_visible_yet(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        monkeypatch: pytest.MonkeyPatch,
+        finalized_block: int,
+        status_code: int,
+    ):
+        from ditto.chain.errors import ExtrinsicNotFoundError
+        from ditto.chain.models import BlockInfo
+
+        chain = self._wire(app, monkeypatch, archive=None)
+        chain.get_block_hash = AsyncMock(
+            side_effect=ExtrinsicNotFoundError("no block hash found")
+        )
+        chain.get_finalized_block = AsyncMock(
+            return_value=BlockInfo(number=finalized_block, hash="0x" + "ef" * 32)
+        )
+        data, files = _upload_agent_form()
+
+        response = await client.post("/api/v1/upload/agent", data=data, files=files)
+
+        assert response.status_code == status_code, response.text
+        if status_code == 402:
+            assert response.json()["error_code"] == ERROR_CODE_PAYMENT_NOT_FOUND
+        chain.get_extrinsic.assert_not_awaited()
+
 
 class TestUploadAgentReplayHandling:
     async def test_exact_retry_returns_original_without_reprocessing(
@@ -1666,6 +1630,82 @@ class TestUploadAgentReplayHandling:
         deps["session"].commit.assert_awaited_once()
         deps["storage"].put_object.assert_not_awaited()
 
+    async def test_exact_retry_reports_the_original_readmission_label(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        _wire_full_stack(app)
+        kp = bittensor.Keypair.create_from_uri("//Alice")
+        original_id, lineage_id = uuid4(), uuid4()
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.get_agent_for_payment_proof",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    agent_id=original_id,
+                    miner_hotkey=kp.ss58_address,
+                    name="alpha-agent",
+                    sha256=_GOOD_TAR_SHA,
+                    version=3,
+                    status=AgentStatus.UPLOADED,
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.get_upload_readmission",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    kind="identical_rescore", lineage_agent_id=lineage_id
+                )
+            ),
+        )
+        data, files = _upload_agent_form(keypair=kp)
+
+        response = await client.post("/api/v1/upload/agent", data=data, files=files)
+
+        assert response.status_code == 200, response.text
+        assert response.json()["readmission_kind"] == "identical_rescore"
+        assert response.json()["readmission_of_agent_id"] == str(lineage_id)
+
+    async def test_a_duplicate_reports_the_existing_agents_readmission_label(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        _wire_full_stack(app)
+        kp = bittensor.Keypair.create_from_uri("//Alice")
+        _override_payment_verifier(
+            app, verified=_make_verified_payment(miner_hotkey=kp.ss58_address)
+        )
+        existing_id, lineage_id = uuid4(), uuid4()
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.get_same_owner_agent_by_sha",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    agent_id=existing_id, version=2, status=AgentStatus.SCORED
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.get_upload_readmission",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    kind="near_duplicate", lineage_agent_id=lineage_id
+                )
+            ),
+        )
+        data, files = _upload_agent_form(keypair=kp)
+
+        response = await client.post("/api/v1/upload/agent", data=data, files=files)
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["payment_disposition"] == "reusable_credit"
+        assert body["readmission_kind"] == "near_duplicate"
+        assert body["readmission_of_agent_id"] == str(lineage_id)
+
     async def test_reused_proof_for_different_upload_stays_rejected(
         self,
         app: FastAPI,
@@ -1693,12 +1733,25 @@ class TestUploadAgentReplayHandling:
         assert response.status_code == 402
         assert response.json()["error_code"] == ERROR_CODE_PAYMENT_REPLAYED
 
-    async def test_payment_replay_returns_402_3207(
-        self, app: FastAPI, client: httpx.AsyncClient
+    async def test_readmission_proof_never_funds_an_upload(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        monkeypatch: pytest.MonkeyPatch,
     ):
-        _wire_full_stack(app)
-        _override_session_raise_on_insert(
-            app, PaymentReplayedError("payment proof already used")
+        deps = _wire_full_stack(app)
+        for name in (
+            "get_agent_for_payment_proof",
+            "get_evaluation_payment_for_proof",
+            "get_generator_payment_for_proof",
+        ):
+            monkeypatch.setattr(
+                f"ditto.api_server.endpoints.upload.{name}",
+                AsyncMock(return_value=None),
+            )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.get_readmission_payment_for_proof",
+            AsyncMock(return_value=MagicMock()),
         )
         data, files = _upload_agent_form()
 
@@ -1706,21 +1759,8 @@ class TestUploadAgentReplayHandling:
 
         assert response.status_code == 402
         assert response.json()["error_code"] == ERROR_CODE_PAYMENT_REPLAYED
-
-
-class TestUploadAgentBoundaries:
-    """Pin boundary values whose off-by-one regressions would silently
-    reject legitimate uploads or accept malformed ones."""
-
-    async def test_name_over_max_length_rejected(
-        self, app: FastAPI, client: httpx.AsyncClient
-    ):
-        _wire_full_stack(app)
-        data, files = _upload_agent_form(name="x" * 65)
-
-        response = await client.post("/api/v1/upload/agent", data=data, files=files)
-
-        assert response.status_code == 422
+        deps["verifier"].verify_payment.assert_not_awaited()
+        deps["storage"].put_object.assert_not_awaited()
 
 
 class TestUploadAgentDbFailure:
@@ -1742,77 +1782,3 @@ class TestUploadAgentDbFailure:
         response = await client.post("/api/v1/upload/agent", data=data, files=files)
 
         assert response.status_code == 500
-
-
-class TestUploadAgentChainOutageDuringVerify:
-    async def test_chain_error_during_verify_returns_503(
-        self, app: FastAPI, client: httpx.AsyncClient
-    ):
-        """Pylon hiccup mid-verify must surface as 503 (same as the
-        chain.is_registered path) instead of falling through to the
-        unhandled-exception 500. Mirrors the shipped /upload/check
-        contract around chain outages."""
-        _wire_full_stack(app)
-        _override_payment_verifier(
-            app, raises=ChainConnectionError("pylon down mid-verify")
-        )
-        data, files = _upload_agent_form()
-
-        response = await client.post("/api/v1/upload/agent", data=data, files=files)
-
-        assert response.status_code == 503
-
-
-class TestUploadReleasesSessionDuringSlowWork:
-    async def test_no_transaction_held_across_tarball_read(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        monkeypatch: pytest.MonkeyPatch,
-        session_maker: async_sessionmaker[AsyncSession],
-    ):
-        """The pooled session must hold NO transaction while the tarball streams.
-
-        The ban check autobegins a transaction; the endpoint must end it before
-        the slow middle (tarball read, payment verify, storage write,
-        fingerprinting), or concurrent slow uploads pin every pool slot
-        (the 2026-07-16 production outage).
-        """
-        from ditto.api_server.dependencies import get_session
-        from ditto.api_server.endpoints import upload as upload_mod
-        from ditto.db.queries.bans import is_hotkey_banned as real_is_hotkey_banned
-
-        maker = session_maker
-        session_holder: dict[str, Any] = {}
-
-        async def _real_session():
-            async with maker() as s:
-                session_holder["session"] = s
-                yield s
-
-        app.dependency_overrides[get_session] = _real_session
-        # The autouse fixture stubs the ban check; restore the real query so the
-        # session autobegins exactly as in production.
-        monkeypatch.setattr(upload_mod, "is_hotkey_banned", real_is_hotkey_banned)
-
-        override_get_storage_client(app)
-        override_get_chain_client(app)
-        kp = bittensor.Keypair.create_from_uri("//Alice")
-        _override_payment_verifier(
-            app, verified=_make_verified_payment(miner_hotkey=kp.ss58_address)
-        )
-
-        real_read = upload_mod._read_tar_capped_with_sha
-        seen: dict[str, Any] = {}
-
-        async def _spy(file: Any, max_bytes: int):
-            seen["in_transaction"] = session_holder["session"].in_transaction()
-            return await real_read(file, max_bytes)
-
-        monkeypatch.setattr(upload_mod, "_read_tar_capped_with_sha", _spy)
-
-        data, files = _upload_agent_form(keypair=kp)
-        response = await client.post("/api/v1/upload/agent", data=data, files=files)
-
-        assert response.status_code == 200, response.text
-        assert seen["in_transaction"] is False

@@ -17,10 +17,12 @@ from __future__ import annotations
 import logging
 import os
 import re
+import stat
 import time
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from ditto.api_models.validator_weights_fold import WeightsFold
@@ -31,6 +33,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _VALID_MODES = {"online", "offline", "disabled"}
+_MAX_API_KEY_FILE_BYTES = 4096
 
 
 @dataclass(frozen=True)
@@ -41,6 +44,7 @@ class TelemetryConfig:
     project: str
     entity: str | None
     run_name: str | None
+    api_key_file: str | None = None
 
     @property
     def enabled(self) -> bool:
@@ -52,12 +56,119 @@ def parse_telemetry_config_from_env() -> TelemetryConfig:
     mode = os.environ.get("WANDB_MODE", "disabled").strip().lower()
     if mode not in _VALID_MODES:
         mode = "disabled"
+    api_key_file = os.environ.get("WANDB_API_KEY_FILE", "").strip() or None
     return TelemetryConfig(
         mode=mode,
         project=os.environ.get("WANDB_PROJECT", "ditto-sn118"),
         entity=os.environ.get("WANDB_ENTITY") or None,
         run_name=os.environ.get("WANDB_RUN_NAME") or None,
+        api_key_file=api_key_file,
     )
+
+
+def _read_api_key_file(path_str: str) -> str | None:
+    """Read a trimmed single-line W&B API key from a restricted file.
+
+    Opens the path once, validates metadata via ``os.fstat`` on the opened file
+    descriptor, and performs a bounded read from that same descriptor so a
+    concurrent path swap (e.g., to a device file) cannot bypass validation or
+    exhaust memory.
+
+    Returns ``None`` on any missing, unreadable, overly permissive, empty, or
+    multiline file, logging only safe metadata (never the file contents).
+    """
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path_str, open_flags)
+    except OSError as e:
+        logger.warning(
+            "WANDB_API_KEY_FILE=%s could not be read (%s); falling back",
+            path_str,
+            type(e).__name__,
+        )
+        return None
+
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                logger.warning(
+                    "WANDB_API_KEY_FILE=%s is not a regular file; falling back",
+                    path_str,
+                )
+                return None
+
+            if os.name == "posix" and (st.st_mode & (stat.S_IRWXG | stat.S_IRWXO)):
+                logger.warning(
+                    "WANDB_API_KEY_FILE=%s has overly permissive mode %04o "
+                    "(group/other permissions must be 0); falling back",
+                    path_str,
+                    stat.S_IMODE(st.st_mode),
+                )
+                return None
+
+            if st.st_size > _MAX_API_KEY_FILE_BYTES:
+                logger.warning(
+                    "WANDB_API_KEY_FILE=%s exceeds maximum key file size; falling back",
+                    path_str,
+                )
+                return None
+
+            raw_bytes = fh.read(_MAX_API_KEY_FILE_BYTES + 1)
+            if len(raw_bytes) > _MAX_API_KEY_FILE_BYTES:
+                logger.warning(
+                    "WANDB_API_KEY_FILE=%s exceeds maximum key file size; falling back",
+                    path_str,
+                )
+                return None
+
+            raw = raw_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        logger.warning(
+            "WANDB_API_KEY_FILE=%s could not be read (%s); falling back",
+            path_str,
+            type(e).__name__,
+        )
+        return None
+
+    single_line = raw.removesuffix("\n")
+    if "\r" in single_line or "\n" in single_line:
+        logger.warning(
+            "WANDB_API_KEY_FILE=%s must contain a single-line key; falling back",
+            path_str,
+        )
+        return None
+
+    key = single_line.strip()
+    if not key:
+        logger.warning(
+            "WANDB_API_KEY_FILE=%s is empty; falling back",
+            path_str,
+        )
+        return None
+    return key
+
+
+def _resolve_online_api_key(config: TelemetryConfig) -> str | None:
+    """Resolve the W&B API key for ``online`` mode.
+
+    Prefers ``WANDB_API_KEY_FILE`` when configured and valid, falling back to
+    ``WANDB_API_KEY`` in the environment for rolling coexistence. Never logs
+    key material.
+    """
+    if config.api_key_file:
+        file_key = _read_api_key_file(config.api_key_file)
+        if file_key is not None:
+            return file_key
+
+    raw_env_key = os.environ.get("WANDB_API_KEY", "")
+    if "\r" in raw_env_key or "\n" in raw_env_key:
+        logger.warning("WANDB_API_KEY must be a single-line key; ignoring env value")
+        return None
+    env_key = raw_env_key.strip()
+    if env_key:
+        return env_key
+    return None
 
 
 @dataclass(frozen=True)
@@ -94,7 +205,7 @@ _CONFIRMATION_DIAGNOSTIC_KIND = re.compile(r"[a-z0-9_]{1,40}")
 
 @dataclass(frozen=True)
 class ConfirmationLongMemDiagnosticsStat:
-    """One completed LongMem bundle's received-failure histogram.
+    """One completed LongMem bundle's allowlisted non-evidence diagnostics.
 
     Mirrors the scorer's allowlisted ``longmem_diagnostics``: counts only, no
     bodies, identities, or exception text. Purely observational.
@@ -107,6 +218,8 @@ class ConfirmationLongMemDiagnosticsStat:
     received_failure_reader_attempts: int
     received_failure_reader_agent_rejections: int
     received_failure_embedding_dispatches: int
+    judge_injection_flagged_cases: int = 0
+    judge_injection_signals: Mapping[str, int] = MappingProxyType({})
 
 
 @dataclass(frozen=True)
@@ -229,6 +342,16 @@ class ValidatorTelemetry:
             self._init_run()
 
     def _init_run(self) -> None:
+        api_key: str | None = None
+        if self._config.mode == "online":
+            api_key = _resolve_online_api_key(self._config)
+            if api_key is None:
+                logger.warning(
+                    "WANDB_MODE=online but no valid W&B API key was configured via "
+                    "WANDB_API_KEY_FILE or WANDB_API_KEY; telemetry disabled"
+                )
+                return
+
         try:
             import wandb  # lazy: only needed when enabled
         except ImportError:
@@ -238,6 +361,22 @@ class ValidatorTelemetry:
                 self._config.mode,
             )
             return
+
+        if self._config.mode == "online" and api_key is not None:
+            try:
+                logged_in = wandb.login(key=api_key, relogin=True)
+            except Exception as e:  # noqa: BLE001 - never let telemetry kill the loop
+                logger.warning(
+                    "wandb login failed (%s); telemetry disabled",
+                    type(e).__name__,
+                )
+                self._run = None
+                return
+            if logged_in is False:
+                logger.warning("wandb login returned False; telemetry disabled")
+                self._run = None
+                return
+
         try:
             self._run = wandb.init(
                 project=self._config.project,
@@ -257,7 +396,9 @@ class ValidatorTelemetry:
                 self._config.mode,
             )
         except Exception as e:  # noqa: BLE001 - never let telemetry kill the loop
-            logger.warning("wandb init failed; telemetry disabled: %s", e)
+            logger.warning(
+                "wandb init failed (%s); telemetry disabled", type(e).__name__
+            )
             self._run = None
 
     @property
@@ -345,6 +486,9 @@ class ValidatorTelemetry:
             "confirmation/longmem_received_failure_embedding_dispatches": (
                 stat.received_failure_embedding_dispatches
             ),
+            "confirmation/longmem_judge_injection_flagged_cases": (
+                stat.judge_injection_flagged_cases
+            ),
         }
         for kind, count in sorted(stat.received_failure_kinds.items()):
             if _CONFIRMATION_DIAGNOSTIC_KIND.fullmatch(kind) is None:
@@ -352,6 +496,10 @@ class ValidatorTelemetry:
                 # anything that does not look like one.
                 continue
             payload[f"confirmation/longmem_received_failure_kinds/{kind}"] = count
+        for signal, count in sorted(stat.judge_injection_signals.items()):
+            if _CONFIRMATION_DIAGNOSTIC_KIND.fullmatch(signal) is None:
+                continue
+            payload[f"confirmation/longmem_judge_injection_signals/{signal}"] = count
         wandb.log(payload, step=self._step)
         self._step += 1
 

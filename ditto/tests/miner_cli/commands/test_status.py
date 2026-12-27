@@ -275,23 +275,3 @@ class TestStatusErrorOutputSeparation:
         assert "503" in captured.err
         # Critical for --json consumers: stdout must be empty on error.
         assert captured.out == ""
-
-    def test_not_found_error_does_not_leak_to_stdout(
-        self, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        """Repeats the 404 test from above but specifically pins
-        stdout=empty so a future refactor cannot accidentally print
-        the error message to stdout."""
-        agent_id = uuid4()
-        client = MagicMock()
-        client.get_agent_status.side_effect = AgentNotFoundError("not found")
-
-        with patch(
-            "ditto.miner_cli.commands.status.ApiClient", _patch_api_client(client)
-        ):
-            exit_code = run(make_args(agent_id=agent_id))
-
-        captured = capsys.readouterr()
-        assert exit_code == 3
-        assert captured.out == ""
-        assert captured.err

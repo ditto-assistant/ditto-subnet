@@ -13,9 +13,12 @@
     "google_service_account_iam_member.controller_wif": "3282705a78ed32ef55ccf934dcababb0e716854e5d5c869c34820d4f360d4032",
     "google_service_account_iam_member.controller_signs_urls": "f4f94bad7239fc0a10b810b454e04053421989a971bca989696a5f88f4f027b1",
     "google_compute_network.preview": "24704dcc65e5ae555bb1d6d716a3d767c399be8653e0e5f90d3c117d6ee96a50",
-    "google_compute_subnetwork.preview": "aa1ddae480007bb75e2379183d95b61dc92809b4cba4fe7484bf19f09672d6ab",
+    "google_compute_subnetwork.preview": "fd7bf052f118ddcceaf69f006183ff7de54ff834421d4d030b640a472bdfc76a",
     "google_compute_firewall.web": "caa009a4458822e56762cdb459b3c9e7ebc2c7bd912ad01a0fef2c10ba9d65e4",
     "google_compute_firewall.deny_internal": "f507e5ed0da33e80c7ee96e236911cde90f940c777cfe15679d22b432e4097e2",
     "google_compute_firewall.allow_internet": "737659a324a6afb0ff8240cdee0cc16735ffa22536988e56cdfcbe297d6c0c14"
+  },
+  "definition_overrides": {
+    "google_compute_subnetwork.preview": "Reviewed subnet flow logging in ditto-subnet PR #3644."
   }
 }

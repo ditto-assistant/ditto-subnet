@@ -24,9 +24,9 @@ What no longer runs:
   challenges and lineage-scoped review. Every claim is an ordinary build-only
   attempt (no `deferred-mechanical-admission` marker, since nothing is
   deferred), which the protocol already forbids from quarantining; a pass
-  goes straight to `evaluating`. The queue-policy field
-  `deferred_source_review` is no longer read by the claim or by score
-  finalization.
+  goes straight to `evaluating`. The queue-policy block
+  `deferred_source_review` is removed (#3438): stored revisions still carry
+  it, and reads and writes ignore it.
 - Screening quarantines and inconclusive holds from a review, and policy
   rejects. The repeated-expiry park now moves the agent to `screening_failed`
   for an exact operator retry instead of opening a quarantine.
@@ -94,7 +94,7 @@ scores and findings are historical evidence, not silently migrated verdicts;
 only new or explicitly rescreened attempts attest policy 10. A policy bump
 re-queues only submissions admitted to the active benchmark era; a historical
 submission the validator allocator no longer leases is never rescreened for a
-bump alone and projects as `not_queued`, keeping the `waiting_screening`
+bump alone and projects as `era_changed`, keeping the `waiting_screening`
 backlog the capacity controller scales on honest.
 
 Policy 13 preserves the historical seven-invariant payload as nested assessment

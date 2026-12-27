@@ -31,6 +31,8 @@ from pydantic import (
     Field,
     SerializerFunctionWrapHandler,
     StringConstraints,
+    TypeAdapter,
+    ValidationError,
     field_validator,
     model_serializer,
     model_validator,
@@ -54,6 +56,7 @@ from ditto.api_models.confirmation_progress import (
 )
 from ditto.api_models.inference import InferenceGrantOffer
 from ditto.api_models.inference_concurrency_settings import BenchmarkRuntimeSettings
+from ditto.api_models.popi import PopiWeightEnvelope
 from ditto.api_models.private_dataset import (
     PrivateDatasetRequest as PrivateDatasetRequest,
 )
@@ -610,9 +613,11 @@ escalating cooldown, so a validator-side outage neither spends the agent's
 genuine attempt budget nor hammers the failing provider; ``scoring_error`` is
 the agent's own failure and consumes an attempt with an immediate reissue.
 ``sandbox_oom`` with ``failure_detail`` ``harness_oom`` is the harness reaching
-its own published memory cap on a host with headroom (docs/RUNTIME-ENVELOPE.md):
-it consumes the failed attempt, records a public-safe telemetry signal, and
-applies the normal agent-failure cooldown so another eligible harness runs next.
+its own memory cap, proven or inferred under docs/RUNTIME-ENVELOPE.md.
+On a lease issued from 2026-11-25 12:00 America/Toronto it consumes the failed
+attempt, records a public-safe telemetry signal, and applies the normal
+agent-failure cooldown so another eligible harness runs next; on an earlier
+lease it is parked as no-fault ``infrastructure`` / ``harness_oom_grace``.
 Any other ``sandbox_oom`` (a validator predating the deterministic rule) is
 parked as ``infrastructure``. ``infrastructure``
 maps to the validator's ``ValidatorInfrastructureError`` sweep-ending branch;
@@ -698,6 +703,26 @@ bound.
 """
 
 
+class HarnessMemoryTelemetry(BaseModel):
+    """One scored or failed run's sandboxed-harness memory (SN-500).
+
+    Measured by the scorer from the harness cgroup: ``peak_bytes`` is the
+    kernel's ``memory.peak`` high-water mark; ``p50_bytes`` and ``p95_bytes``
+    are time-weighted percentiles of ``memory.current`` at 1 MiB resolution.
+    Unsigned telemetry: it drives no policy. Each agent's own measured runs
+    are published on its public pipeline (``harness_memory``).
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    peak_bytes: Annotated[int, Field(ge=0, le=1 << 40)]
+    p50_bytes: Annotated[int, Field(ge=0, le=1 << 40)]
+    p95_bytes: Annotated[int, Field(ge=0, le=1 << 40)]
+    samples: Annotated[int, Field(ge=0, le=10_000_000)]
+    sampled_seconds: Annotated[float, Field(ge=0, le=604_800)]
+    limit_bytes: Annotated[int | None, Field(ge=0, le=1 << 40)] = None
+
+
 class FailJobRequest(BaseModel):
     """Signed request to hand a still-leased ticket back after a failed attempt.
 
@@ -750,6 +775,17 @@ class FailJobRequest(BaseModel):
             ),
         ),
     ] = None
+    harness_memory: Annotated[
+        HarnessMemoryTelemetry | None,
+        Field(
+            default=None,
+            description=(
+                "The run's harness memory (peak, time-weighted P50/P95). "
+                "Unsigned operator telemetry; drives no policy and is never "
+                "published (SN-500)."
+            ),
+        ),
+    ] = None
     nonce: Annotated[UUID, Field(description="One-time claim nonce.")]
     requested_at: Annotated[
         datetime, Field(description="UTC time at which the request was signed.")
@@ -783,6 +819,36 @@ class FailJobResponse(BaseModel):
     reopened: Annotated[
         bool, Field(description="``True`` when a live ticket was closed for reissue.")
     ]
+
+
+CathedralVerifyMode = Literal["off", "shadow", "enforce"]
+
+
+class CathedralVerifierStatus(BaseModel):
+    """A protocol-38 validator's local Cathedral bundle verifier.
+
+    ``verified`` and ``rejected_by_code`` count distinct bundles verified since
+    the process started (the validator is stateless, so a restart re-verifies
+    from the start of the feed). ``warned_by_code`` counts shadow-only
+    acceptances that enforce would reject (an image outside the local
+    allowlist).
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    mode: CathedralVerifyMode
+    verified: Annotated[int, Field(ge=0)] = 0
+    rejected_by_code: dict[
+        Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")],
+        Annotated[int, Field(ge=0)],
+    ] = Field(default_factory=dict, max_length=64)
+    warned_by_code: dict[
+        Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")],
+        Annotated[int, Field(ge=0)],
+    ] = Field(default_factory=dict, max_length=64)
+    last_bundle_sha256: Annotated[
+        str | None, Field(default=None, pattern=_SHA256_PATTERN)
+    ] = None
 
 
 class ValidatorHeartbeatRequest(BaseModel):
@@ -910,6 +976,24 @@ class ValidatorHeartbeatRequest(BaseModel):
             ),
         ),
     ] = None
+    cathedral_verifier: Annotated[
+        CathedralVerifierStatus | None,
+        Field(
+            default=None,
+            description=(
+                "Local Cathedral attestation verifier state under heartbeat "
+                "protocol v38. Not part of the signed heartbeat bytes. Null on "
+                "older validators."
+            ),
+        ),
+    ] = None
+    nonce: Annotated[
+        UUID | None,
+        Field(
+            default=None,
+            description="Optional one-time replay protection nonce.",
+        ),
+    ] = None
     timestamp: Annotated[
         int, Field(ge=0, description="Validator-reported Unix timestamp (UTC).")
     ]
@@ -933,6 +1017,8 @@ class ValidatorHeartbeatRequest(BaseModel):
             raise ValueError("weights fold requires heartbeat protocol v27")
         if self.host_specs is not None and self.protocol_version < 32:
             raise ValueError("host specs require heartbeat protocol v32")
+        if self.cathedral_verifier is not None and self.protocol_version < 38:
+            raise ValueError("cathedral verifier requires heartbeat protocol v38")
         return self
 
     @model_validator(mode="after")
@@ -1113,6 +1199,21 @@ class ValidatorHeartbeatResponse(BaseModel):
                 "Protocol v17 authoritative lease roster. ``null`` means "
                 "'not answered' and is never grounds to cancel work; an empty "
                 "list means 'you hold no lease'."
+            ),
+        ),
+    ] = None
+    sandbox_memory_limit_mib: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=512,
+            le=32_768,
+            description=(
+                "The live per-harness memory cap, so a validator sizes host "
+                "memory admission to it before its first lease. A host that "
+                "admits no slot gets no lease, and without this would never "
+                "learn of a cap change. ``null`` means not answered: keep the "
+                "cap last seen."
             ),
         ),
     ] = None
@@ -1724,6 +1825,11 @@ class SubmitScoreRequest(BaseModel):
     ``f"{composite!r}:{seed}"`` — with the validator's hotkey keypair. The
     platform reconstructs and verifies the same bytes, so a captured signature
     cannot be replayed against a different agent or a reissued ticket.
+
+    From heartbeat protocol 37 the validator adds ``payout_signature``, a
+    separate receipt over ``ditto-score-payout:v1:{netuid}:{validator_hotkey}:``
+    ``{agent_id}:{ticket_deadline}:{run_id}:{miner_hotkey}:{n}`` (#2661). The
+    score signature's bytes are unchanged by it.
     """
 
     validator_hotkey: Annotated[
@@ -1749,6 +1855,34 @@ class SubmitScoreRequest(BaseModel):
         ),
     ]
     report: Annotated[ScoreReport, Field(description="The DittoBench score report.")]
+    payout_signature: Annotated[
+        str | None,
+        Field(
+            default=None,
+            pattern=_SIGNATURE_HEX_PATTERN,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Optional payout receipt (#2661): hex sr25519 signature over "
+                "``ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:"
+                "{ticket_deadline}:{run_id}:{miner_hotkey}:{n}``, binding the "
+                "hotkey the score pays and the case count scored. Platform "
+                "verifies it against the agent's miner hotkey, the report's n and "
+                "its configured netuid, refuses a mismatch, and serves it on the "
+                "ledger proof. Omitted by validators before heartbeat protocol 37."
+            ),
+        ),
+    ] = None
+    harness_memory: Annotated[
+        HarnessMemoryTelemetry | None,
+        Field(
+            default=None,
+            description=(
+                "The run's harness memory (peak, time-weighted P50/P95). "
+                "Unsigned operator telemetry; drives no policy and is never "
+                "published (SN-500)."
+            ),
+        ),
+    ] = None
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -1856,6 +1990,33 @@ class LedgerScoreProof(BaseModel):
     signature: Annotated[
         str | None,
         Field(default=None, description="Hex sr25519 signature for this receipt."),
+    ] = None
+    n: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=0,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Cases this validator's run scored. Served only together with "
+                "payout_signature, which binds it; the score signature does not."
+            ),
+        ),
+    ] = None
+    payout_signature: Annotated[
+        str | None,
+        Field(
+            default=None,
+            pattern=_SIGNATURE_HEX_PATTERN,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Payout receipt (#2661) over ``ditto-score-payout:v1:{netuid}:"
+                "{validator_hotkey}:{agent_id}:{ticket_deadline}:{run_id}:"
+                "{miner_hotkey}:{n}``, binding the entry's miner_hotkey and this "
+                "proof's n. Absent for scores submitted before heartbeat "
+                "protocol 37."
+            ),
+        ),
     ] = None
 
     @model_validator(mode="after")
@@ -2082,6 +2243,22 @@ class LedgerEntry(BaseModel):
             ),
         ),
     ] = None
+    cathedral_bundle_sha256s: Annotated[
+        list[Annotated[str, Field(pattern=_SHA256_PATTERN)]] | None,
+        Field(
+            default=None,
+            max_length=64,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Cathedral eval offload (docs/design/cathedral-eval-offload.md): "
+                "the SHA-256 of every attestation bundle this entry's score was "
+                "computed from. Present only in canary/cutover for entries "
+                "scored in Cathedral. A protocol-38 validator in enforce folds "
+                "the entry only if it verified every listed bundle itself; "
+                "absent means the entry folds as before."
+            ),
+        ),
+    ] = None
     continual_aggregate_method: Literal["mean_after_quorum"] | None = Field(
         default=None,
         description=(
@@ -2237,6 +2414,10 @@ class CrownGateMarker(BaseModel):
             ),
         ),
     ] = None
+
+
+# The parser ``LedgerResponse.unpaid_fractions`` applies to its keys.
+_UUID_KEY: TypeAdapter[UUID] = TypeAdapter(UUID)
 
 
 class LedgerResponse(BaseModel):
@@ -2483,6 +2664,19 @@ class LedgerResponse(BaseModel):
         default=None,
         description="Immutable ledger snapshot identity for commit provenance.",
     )
+    popi_weight_envelope: Annotated[
+        PopiWeightEnvelope | None,
+        Field(
+            default=None,
+            exclude_if=lambda value: value is None,
+            description=(
+                "SN118 Proof of Product Improvement (PoPI / PoBI) weight "
+                "envelope and Phase-1 cost-cut toggles. Omitted while mode is "
+                "off and no cost-cut toggle is active so the legacy ledger "
+                "wire stays byte-identical on deploy."
+            ),
+        ),
+    ] = None
     epoch_index: Annotated[
         int | None,
         Field(
@@ -2579,6 +2773,50 @@ class LedgerResponse(BaseModel):
             ),
         ),
     ] = None
+    unpaid_fractions: dict[UUID, float] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description=(
+            "Protocol 36 (#2911). The unpaid fraction of each named entry's "
+            "paid slot: ``agent_id -> f`` with ``0 < f <= 1``, every key one of "
+            "entries. A recipient pays ``share * (1 - f)`` to its hotkey and "
+            "burns ``share * f``; crown, rank, tie pooling and the score-ceiling "
+            "cohort are unchanged. Served only once every recently-live weight "
+            "setter reports v36. Absent or empty folds exactly as protocol 35; "
+            "a map the fold cannot use is ignored whole."
+        ),
+    )
+
+    @field_validator("unpaid_fractions", mode="before")
+    @classmethod
+    def _an_unusable_map_is_empty(cls, value: Any) -> Any:
+        """Drop the whole map before lax coercion can rewrite a malformed one.
+
+        Lax parsing would read ``true`` as ``1.0`` (a whole slot burned) and
+        ``"0.5"`` as ``0.5``, and an unparseable key would fail the entire
+        ledger. Any of those makes the map unusable as a whole, which folds
+        every slot paid in full, as protocol 35 does: the same all-or-nothing
+        rule the fold applies to keys and ranges.
+        """
+        if value is None or not isinstance(value, dict):
+            return {}
+        for key, fraction in value.items():
+            if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
+                return {}
+            # The contract is 0 < f <= 1. Checking the raw number also keeps an
+            # integer too large for a float from failing the ledger, and a NaN
+            # fails the comparison, so it is dropped too.
+            if not 0 < fraction <= 1:
+                return {}
+            # The key is checked with the parser the field itself uses: the
+            # stdlib ``UUID(str(key))`` also accepts forms pydantic refuses
+            # (misplaced hyphens, a ``uuid:`` prefix), which would pass here and
+            # then fail the whole ledger.
+            try:
+                _UUID_KEY.validate_python(key)
+            except ValidationError:
+                return {}
+        return value
 
     model_config = ConfigDict(
         json_schema_extra={

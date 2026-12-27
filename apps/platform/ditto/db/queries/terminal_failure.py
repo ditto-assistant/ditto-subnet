@@ -33,7 +33,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 from ditto.api_models.agent_status import AgentStatus
-from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_models.ticket_status import (
+    DIAGNOSTIC_LEASE_PURPOSES,
+    TicketPurpose,
+    TicketStatus,
+)
 from ditto.db.models import (
     Agent,
     Score,
@@ -250,7 +254,7 @@ def _resolved_scoring_bench_version(canonical_version: int) -> ColumnElement[int
             work.agent_id == Agent.agent_id,
             work.status.in_((TicketStatus.ISSUED, TicketStatus.EXPIRED)),
             work.purpose.not_in(
-                (TicketPurpose.BENCHMARK_CANARY, TicketPurpose.GENERATOR_ROUND)
+                (*DIAGNOSTIC_LEASE_PURPOSES, TicketPurpose.GENERATOR_ROUND)
             ),
         )
         .order_by(work.issued_at.desc(), work.bench_version.desc())

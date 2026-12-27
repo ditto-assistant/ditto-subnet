@@ -2,7 +2,7 @@
   "schema": "ditto.sn118.runtime_envelope.v1",
   "doc": "docs/RUNTIME-ENVELOPE.md",
   "harness": {
-    "memory_limit_mib": 8192,
+    "memory_limit_mib": 2048,
     "memory_limit_live_setting": "inference_concurrency_settings.benchmark_runtime.sandbox_memory_limit_mib",
     "swap_mib": 0,
     "cpus": 2,
@@ -15,7 +15,9 @@
   "timing": {
     "container_start_seconds": 120,
     "healthy_within_seconds": 180,
-    "seed_call_seconds": 900,
+    "seed_call_seconds": 1800,
+    "seed_cumulative_seconds": 2700,
+    "generator_round_seed_cumulative_seconds": 1800,
     "case_call_seconds": 300,
     "run_wall_seconds": 9900,
     "lease_ttl_minutes": 180
@@ -35,7 +37,13 @@
     "chat_per_ticket_requests_per_minute": 1920,
     "max_tokens_per_request": 32768,
     "request_body_bytes": 4194304,
-    "upstream_call_seconds": 90
+    "upstream_call_seconds": 90,
+    "seed_model": "z-ai/glm-5.3-flash",
+    "seed_cost_ceiling_microusd": 500000,
+    "seed_request_budget": 4096,
+    "seed_token_budget": 20000000,
+    "seed_per_ticket_concurrency": 16,
+    "seed_per_ticket_requests_per_minute": 960
   },
   "oom": {
     "peak_tolerance_mib": 64,

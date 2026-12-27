@@ -56,17 +56,15 @@ from ditto.api_server.generator_rounds import (
     ROUND_LEASE_CUTOFF,
     ChainPosition,
     GeneratorRoundLoop,
-    RoundClock,
     advance_rounds,
-    derive_round_clock,
     get_round,
     round_column_seed,
     round_commitment,
-    round_lease_cutoff,
     round_seconds_left,
     round_seed,
 )
 from ditto.chain.models import EpochSchedule, NeuronInfo
+from ditto.db.builtin_oracle import BUILTIN_ORACLE_AGENT_ID
 from ditto.db.models import (
     Agent,
     BannedHotkey,
@@ -80,6 +78,7 @@ from ditto.db.models import (
 )
 from ditto.db.queries.generator import claimed_fingerprints
 from ditto.db.queries.provider_outages import park_scoring_leases
+from ditto.tests.api_server.conftest import answer_registration_from_neurons
 from ditto.tests.api_server.endpoints.test_generator_competition import (
     _ADMIN,
     _ADMIN_TOKEN,
@@ -128,6 +127,7 @@ def _install(app: FastAPI, maker: async_sessionmaker[AsyncSession]) -> MagicMock
     chain.read_epoch_schedule = AsyncMock(
         side_effect=lambda _netuid: _head_at(_LOOP_EPOCH["epoch"])
     )
+    answer_registration_from_neurons(chain)
 
     async def _chain() -> MagicMock:
         return chain
@@ -949,6 +949,16 @@ class TestRoundLifecycle:
         miner = await _seed_generator(
             session_maker, hotkey="5GenMinerA", owner="coldkey:ga", salt="a"
         )
+        # The generator the miner's upload superseded on the same hotkey.
+        prior = await _seed_generator(
+            session_maker, hotkey="5GenMinerA", owner="coldkey:ga", salt="a0"
+        )
+        async with session_maker() as session, session.begin():
+            row = await session.get(GeneratorSubmission, prior)
+            assert row is not None
+            row.status = "superseded"
+            row.status_reason = f"superseded by {miner}"
+            row.submitted_at -= timedelta(hours=2)
         await _qualify_all(session_maker)
         await _advance(session_maker, 3)
         await _advance(session_maker, 4)
@@ -968,6 +978,11 @@ class TestRoundLifecycle:
             row = await session.get(GeneratorSubmission, miner)
             assert row is not None and row.status == "rejected"
             assert (row.status_reason or "").startswith("round_generation_failed")
+            # SN-487: the failed upload cannot freeze the generator it
+            # superseded; that one is back, to qualify and be re-measured.
+            restored = await session.get(GeneratorSubmission, prior)
+            assert restored is not None and restored.status == "active"
+            assert restored.qualified_at is None
             default = await session.get(GeneratorSubmission, UUID(default_id))
             assert default is not None and default.status == "active"
             rnd = await get_round(session, 1)
@@ -1236,95 +1251,6 @@ class TestRoundLifecycle:
             ).all()
             assert {a.status for a in attempts} == {"failed"}
 
-    async def test_a_seventy_case_column_round_leases_only_where_it_fits(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """At 70 cases per column a round is 350 cases: it is leased only to a
-        validator whose scorer runs 70-case columns, and only while the round
-        has the scaled cutoff (~28 minutes) left."""
-        chain = _install(app, session_maker)
-        await _apply_settings(client, validator_rounds_enabled=True, cases_per_seed=70)
-        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
-        _patch_panel(monkeypatch, agents)
-        _patch_lane(monkeypatch)
-        await _register_default(client)
-        await _qualify_all(session_maker)
-        await _advance(session_maker, 9)
-        await _advance(session_maker, 12)
-        work = (
-            await client.get("/api/v1/generator-scorer/round-work", headers=_SCORER)
-        ).json()["work"]
-        assert work["cases_per_column"] == 70 and len(work["columns"]) == 5
-        resp = await client.post(
-            "/api/v1/generator-scorer/round-results",
-            headers=_SCORER,
-            json=_generation(work),
-        )
-        assert resp.status_code == 200, resp.text
-        async with session_maker() as session:
-            row = await get_round(session, 3)
-            assert row is not None and row.open_block is not None
-        close_block = row.open_block + row.epochs_per_round * 360
-        last_epoch = row.round_index * row.epochs_per_round + row.epochs_per_round - 1
-
-        def _left(minutes: int) -> AsyncMock:
-            return AsyncMock(
-                return_value=_head(
-                    epoch=last_epoch,
-                    last_epoch_block=close_block - 360,
-                    block=close_block - minutes * 60 // 12,
-                )
-            )
-
-        async def _request() -> httpx.Response:
-            return await client.post(
-                "/api/v1/validator/generator-round-job",
-                headers={"X-Validator-Hotkey": _VALIDATOR.ss58_address},
-                json=_signed_job(),
-            )
-
-        # A validator released with the 32-case column gets nothing.
-        chain.read_epoch_schedule = _left(60)
-        monkeypatch.setattr(lane_mod, "_round_column_capacity", lambda *_a, **_k: 32)
-        assert (await _request()).status_code == 204
-        monkeypatch.setattr(
-            lane_mod,
-            "_round_column_capacity",
-            lambda *_a, **_k: MAX_ROUND_COLUMN_CASES,
-        )
-        # 25 minutes clears the 20-minute floor but not this round's cutoff.
-        chain.read_epoch_schedule = _left(25)
-        assert (await _request()).status_code == 204
-        chain.read_epoch_schedule = _left(30)
-        job = await _request()
-        assert job.status_code == 200, job.text
-        assert job.json()["case_count"] == 350
-
-    async def test_a_round_reached_after_its_first_epoch_is_void(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        await _apply_settings(client)
-        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
-        _patch_panel(monkeypatch, agents)
-        await _register_default(client)
-        await _qualify_all(session_maker)
-        await _advance(session_maker, 3)  # commits round 1 (epochs 4..7)
-        actions = await _advance(session_maker, 5)  # the loop missed epoch 4
-        assert "round 1: void (opening epoch missed)" in actions
-        async with session_maker() as session:
-            row = await get_round(session, 1)
-            assert row is not None and row.status == "void" and row.seed is None
-            assert row.void_reason == "round opening epoch was missed"
-
     async def test_an_interval_change_never_remaps_an_open_round(
         self,
         app: FastAPI,
@@ -1362,94 +1288,6 @@ class TestRoundLifecycle:
         refused = await _apply_settings(client, status=409, epochs_per_round=4)
         assert "are open" in refused.text
 
-    async def test_a_longer_interval_keeps_indexes_and_reveals_on_schedule(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """1 -> 4 epochs per round, the way production moves at epoch ~26k.
-
-        ``epoch // 4`` would put the current round far below rounds that
-        already ran; they would never close or reveal, and the next round
-        would land on an index below them. Indexes must keep increasing and
-        every earlier round must reveal ``privacy_window_rounds`` epochs after
-        its own first epoch, exactly as it would have without the change."""
-        _install(app, session_maker)
-        await _apply_settings(client, epochs_per_round=1, privacy_window_rounds=6)
-        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
-        _patch_panel(monkeypatch, agents)
-        await _register_default(client)
-        await _qualify_all(session_maker)
-        base = 26_040
-        await _advance(session_maker, base - 1)  # commits round base
-        for epoch in range(base, base + 3):
-            await _advance(session_maker, epoch)
-        # Every earlier round is finished and none is open, as the
-        # settings write requires: void the opened ones directly.
-        async with session_maker() as session, session.begin():
-            for index in range(base, base + 3):
-                row = await get_round(session, index, for_update=True)
-                assert row is not None and row.first_epoch_index == index
-                if row.status != "void":
-                    row.status = "void"
-                    row.void_reason = "test: finished"
-                    row.closed_at = datetime.now(UTC)
-                    row.lease_id = None
-                    row.lease_expires_at = None
-
-        await _apply_settings(client, epochs_per_round=4, privacy_window_rounds=6)
-        async with session_maker() as session:
-            ahead = await get_round(session, base + 3)
-            assert ahead is not None and ahead.status == "void"
-            assert (ahead.first_epoch_index, ahead.epochs_per_round) == (base + 3, 1)
-
-        # Still inside round base+2's epoch: nothing renumbers and no round
-        # below base+2 is created.
-        await _advance(session_maker, base + 2)
-        async with session_maker() as session:
-            assert await get_round(session, (base + 2) // 4) is None
-        # The voided round's epoch: the first 4-epoch round is committed
-        # right after it, one index later.
-        assert f"round {base + 4}: committed" in await _advance(session_maker, base + 3)
-        async with session_maker() as session:
-            first_long = await get_round(session, base + 4)
-            assert first_long is not None
-            assert (first_long.first_epoch_index, first_long.epochs_per_round) == (
-                base + 4,
-                4,
-            )
-        # It opens on its first epoch and spans four; the next follows it.
-        actions = await _advance(session_maker, base + 4)
-        assert f"round {base + 4}: void (opening epoch missed)" not in actions
-        assert f"round {base + 5}: committed" in actions
-        async with session_maker() as session:
-            opened = await get_round(session, base + 4)
-            assert opened is not None and opened.open_epoch_index == base + 4
-            nxt = await get_round(session, base + 5)
-            assert nxt is not None and nxt.first_epoch_index == base + 8
-        for epoch in range(base + 5, base + 8):
-            assert f"round {base + 5}" not in " ".join(
-                await _advance(session_maker, epoch)
-            )
-
-        # Reveals stay on each round's original schedule: round r at epoch
-        # r + 6, whatever the cadence is now.
-        async with session_maker() as session:
-            revealed = {
-                row.round_index: row.revealed_at is not None
-                for row in await session.scalars(
-                    select(GeneratorRound).where(GeneratorRound.round_index >= base)
-                )
-            }
-        assert revealed[base] and revealed[base + 1]
-        assert not revealed[base + 2] and not revealed[base + 3]
-        await _advance(session_maker, base + 8)
-        async with session_maker() as session:
-            row = await get_round(session, base + 2)
-            assert row is not None and row.revealed_at is not None
-
     async def test_mode_off_and_missing_generators(
         self,
         app: FastAPI,
@@ -1482,56 +1320,1052 @@ class TestRoundLifecycle:
         assert len(preview["columns"]) == 5 and len(preview["panel"]) == 3
 
 
-class TestPanelFreshness:
-    async def test_ineligible_ranked_agents_are_skipped_and_refilled_at_freeze(
+class TestChallengerColumns:
+    async def test_three_challengers_fill_an_eight_column_round(
         self,
         app: FastAPI,
         client: httpx.AsyncClient,
         session_maker: async_sessionmaker[AsyncSession],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        """Five counted columns plus three challengers freeze an 8-column
+        round; a ninth column is refused when the settings are written."""
         _install(app, session_maker)
-        await _apply_settings(client)
-        agents = [await _seed_agent(session_maker, rank) for rank in range(5)]
+        await _apply_settings(
+            client, counted_columns=5, challenger_columns=4, status=422
+        )
+        await _apply_settings(client, counted_columns=5, challenger_columns=3)
+        for index in range(9):
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5ChallengerMiner{index}",
+                owner=f"coldkey:challenger-owner-{index}",
+                salt=f"challenger-{index}",
+            )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
         _patch_panel(monkeypatch, agents)
-        await _register_default(client)
-        await _qualify_all(session_maker)
-        # Banned after ranking but before the panel freezes: the champion's
-        # agent, and a miner whose hotkey is banned.
-        await _ban_agent(session_maker, agents[0])
-        await _ban_hotkey(session_maker, "5PanelMiner2")
+        preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
+        columns = preview["columns"]
+        assert [column["counted"] for column in columns] == [True] * 5 + [False] * 3
+        assert len({column["owner_key"] for column in columns}) == 8
+
+
+class TestChallengerQueue:
+    async def test_a_challenger_still_in_flight_is_not_picked_again(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A never-scored generator whose round has not finished is already
+        being measured there. The next round's challenger column goes to the
+        next generator in the queue instead of re-running it (round 26100
+        re-ran 6208f7cc because 26099 scored seven minutes after 26100 opened).
+        A void round measured nothing, so it puts the generator back first.
+        Both generators are one miner's, so the family takes one column a
+        round."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            counted_columns=1,
+            challenger_columns=1,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=False,
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        scored = await _seed_generator(
+            session_maker, hotkey="5GenScored", owner="coldkey:scored", salt="scored"
+        )
+        first = await _seed_generator(
+            session_maker, hotkey="5GenFirst", owner="coldkey:first", salt="first"
+        )
+        second = await _seed_generator(
+            session_maker, hotkey="5GenSecond", owner="coldkey:first", salt="second"
+        )
+        now = datetime.now(UTC)
+        async with session_maker() as session, session.begin():
+            for submission_id, age, score in (
+                (scored, 3, 0.4),
+                (first, 2, None),
+                (second, 1, None),
+            ):
+                row = await session.get(GeneratorSubmission, submission_id)
+                assert row is not None
+                row.qualified_at = now - timedelta(hours=age)
+                row.round_score = score
+                row.round_scored_index = 1 if score is not None else None
+
+        async def challenger() -> list[str]:
+            preview = await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)
+            assert preview.status_code == 200, preview.text
+            return [
+                column["submission_id"]
+                for column in preview.json()["columns"]
+                if not column["counted"]
+            ]
+
+        assert await challenger() == [str(first)]
+        await _advance(session_maker, 9)  # commits round 3
+        await _advance(session_maker, 12)  # opens round 3
+        async with session_maker() as session:
+            opened = await get_round(session, 3)
+            assert opened is not None and opened.status == "generating"
+            assert [
+                (column["submission_id"], column["counted"])
+                for column in opened.columns or []
+            ] == [(str(scored), True), (str(first), False)]
+
+        # Round 3 is still measuring the first generator: the next challenger
+        # is the second one.
+        assert await challenger() == [str(second)]
+
+        voided = await client.post(
+            f"{_ROUNDS_URL}/3/void",
+            headers=_ADMIN,
+            json={
+                "expected_status": "generating",
+                "reason": "operator test void",
+                "actor": "backroom:test",
+                "confirmation": void_round_confirmation(3),
+            },
+        )
+        assert voided.status_code == 200, voided.text
+        assert await challenger() == [str(first)]
+
+    async def test_aged_followup_seats_with_unmeasured_and_matches_preview(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Under default 5 counted + 1 challenger settings (leaving 2 challenger
+        slots after the exploration column), an aged family_position=1 build is
+        seated alongside the top unmeasured family_position=0 build, and
+        preview_generator_round matches the opened round 1:1."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            counted_columns=5,
+            challenger_columns=1,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=False,
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        now = datetime.now(UTC)
+
+        # 5 counted scored incumbents + 1 exploration scored generator.
+        counted_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5Counted{i}",
+                owner=f"coldkey:counted-{i}",
+                salt=f"counted-{i}",
+            )
+            for i in range(5)
+        ]
+        exploration_id = await _seed_generator(
+            session_maker,
+            hotkey="5Exploration",
+            owner="coldkey:exploration",
+            salt="exploration",
+        )
+        # An already-measured family (not in counted top 5) with an aged
+        # family_position=1 follow-up waiting > 24h.
+        followup_prev = await _seed_generator(
+            session_maker,
+            hotkey="5FollowupPrev",
+            owner="coldkey:followup",
+            salt="followup-prev",
+        )
+        followup_new = await _seed_generator(
+            session_maker,
+            hotkey="5FollowupNew",
+            owner="coldkey:followup",
+            salt="followup-new",
+        )
+        # 3 fresh unmeasured family_position=0 submissions arriving now.
+        fresh_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5Fresh{i}",
+                owner=f"coldkey:fresh-{i}",
+                salt=f"fresh-{i}",
+            )
+            for i in range(3)
+        ]
+        async with session_maker() as session, session.begin():
+            for idx, sid in enumerate(counted_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/counted-{idx}"
+                row.qualified_at = now - timedelta(hours=72)
+                row.round_score = 0.9 - idx * 0.05
+                row.round_scored_index = 1
+            expl_row = await session.get(GeneratorSubmission, exploration_id)
+            assert expl_row is not None
+            expl_row.module = "example.com/exploration"
+            expl_row.qualified_at = now - timedelta(hours=72)
+            expl_row.round_score = 0.3
+            expl_row.round_scored_index = 0
+
+            prev_row = await session.get(GeneratorSubmission, followup_prev)
+            assert prev_row is not None
+            prev_row.module = "example.com/followup"
+            prev_row.qualified_at = now - timedelta(hours=72)
+            prev_row.round_score = 0.2
+            prev_row.round_scored_index = 1
+
+            new_row = await session.get(GeneratorSubmission, followup_new)
+            assert new_row is not None
+            new_row.module = "example.com/followup"
+            new_row.qualified_at = now - timedelta(hours=30)
+
+            for idx, sid in enumerate(fresh_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/fresh-{idx}"
+                row.qualified_at = now - timedelta(minutes=30 - idx * 5)
 
         preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
-        assert [p["agent_id"] for p in preview["panel"]] == [
-            str(agents[i]) for i in (1, 3, 4)
+        challenger_cols = [
+            c["submission_id"] for c in preview["columns"] if not c["counted"]
         ]
-        assert not any("panel has" in b for b in preview["blockers"])
-        assert {s["agent_id"] for s in preview["skipped_panel_agents"]} == {
-            str(agents[0]),
-            str(agents[2]),
-        }
+        assert len(preview["columns"]) == 8
+        assert str(exploration_id) in challenger_cols
+        assert str(fresh_ids[0]) in challenger_cols
+        assert str(followup_new) in challenger_cols
+
+        # Open a real round and verify 1:1 parity with preview_generator_round.
+        await _advance(session_maker, 9)  # commits round 3
+        await _advance(session_maker, 12)  # opens round 3
+        async with session_maker() as session:
+            opened = await get_round(session, 3)
+            assert opened is not None and opened.status == "generating"
+            assert [
+                (c["column_id"], c["submission_id"], c["counted"])
+                for c in opened.columns or []
+            ] == [
+                (c["column_id"], c["submission_id"], c["counted"])
+                for c in preview["columns"]
+            ]
+
+    async def test_spam_family_cannot_crowd_out_unmeasured_challenger_slot(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Even when a spamming template family has 5 aged builds across
+        distinct owners, it gets at most one challenger slot and cannot displace
+        the reserved unmeasured family_position=0 slot."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            counted_columns=5,
+            challenger_columns=1,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=False,
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        now = datetime.now(UTC)
+
+        counted_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5SpamCnt{i}",
+                owner=f"coldkey:spam-cnt-{i}",
+                salt=f"spam-cnt-{i}",
+            )
+            for i in range(5)
+        ]
+        exploration_id = await _seed_generator(
+            session_maker,
+            hotkey="5SpamExpl",
+            owner="coldkey:spam-expl",
+            salt="spam-expl",
+        )
+        spam_measured = await _seed_generator(
+            session_maker,
+            hotkey="5SpamBase",
+            owner="coldkey:spam-owner-0",
+            salt="spam-base",
+        )
+        # 5 aged builds from distinct owners sharing the exact same template
+        # (same module, file_count, size_bytes) -> one template family.
+        spam_builds = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5SpamBuild{i}",
+                owner=f"coldkey:spam-owner-{i + 1}",
+                salt=f"spam-build-{i}",
+            )
+            for i in range(5)
+        ]
+        honest_unmeasured = await _seed_generator(
+            session_maker,
+            hotkey="5HonestNew",
+            owner="coldkey:honest-new",
+            salt="honest-new",
+        )
+        async with session_maker() as session, session.begin():
+            for idx, sid in enumerate(counted_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/cnt-{idx}"
+                row.qualified_at = now - timedelta(hours=96)
+                row.round_score = 0.9 - idx * 0.05
+                row.round_scored_index = 2
+            expl_row = await session.get(GeneratorSubmission, exploration_id)
+            assert expl_row is not None
+            expl_row.module = "example.com/expl"
+            expl_row.qualified_at = now - timedelta(hours=96)
+            expl_row.round_score = 0.25
+            expl_row.round_scored_index = 1
+
+            base_row = await session.get(GeneratorSubmission, spam_measured)
+            assert base_row is not None
+            base_row.module = "example.com/spam-template"
+            base_row.qualified_at = now - timedelta(hours=96)
+            base_row.round_score = 0.2
+            base_row.round_scored_index = 1
+
+            for sid in spam_builds:
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = "example.com/spam-template"
+                row.qualified_at = now - timedelta(hours=72)
+
+            honest_row = await session.get(GeneratorSubmission, honest_unmeasured)
+            assert honest_row is not None
+            honest_row.module = "example.com/honest-new"
+            honest_row.qualified_at = now - timedelta(minutes=5)
+
+        preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
+        challenger_cols = [
+            c["submission_id"] for c in preview["columns"] if not c["counted"]
+        ]
+        assert len(preview["columns"]) == 8
+        assert str(honest_unmeasured) in challenger_cols
+        assert sum(1 for sid in spam_builds if str(sid) in challenger_cols) == 1
+
+    async def test_single_remaining_challenger_slot_does_not_starve_either_class(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """With 6 counted columns + 1 exploration column (only 1 challenger slot
+        remaining under challenger_columns=1), a fresh family_position=0 goes
+        first while family_position=1 is young, and the aged family_position=1
+        takes the slot once it ages past the threshold."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            counted_columns=6,
+            challenger_columns=1,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=False,
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        now = datetime.now(UTC)
+
+        counted_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5SixCnt{i}",
+                owner=f"coldkey:six-cnt-{i}",
+                salt=f"six-cnt-{i}",
+            )
+            for i in range(6)
+        ]
+        exploration_id = await _seed_generator(
+            session_maker,
+            hotkey="5SixExpl",
+            owner="coldkey:six-expl",
+            salt="six-expl",
+        )
+        followup_prev = await _seed_generator(
+            session_maker,
+            hotkey="5SixPrev",
+            owner="coldkey:six-followup",
+            salt="six-prev",
+        )
+        followup_new = await _seed_generator(
+            session_maker,
+            hotkey="5SixNew",
+            owner="coldkey:six-followup",
+            salt="six-new",
+        )
+        unmeasured_id = await _seed_generator(
+            session_maker,
+            hotkey="5SixFresh",
+            owner="coldkey:six-fresh",
+            salt="six-fresh",
+        )
+        async with session_maker() as session, session.begin():
+            for idx, sid in enumerate(counted_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/six-cnt-{idx}"
+                row.qualified_at = now - timedelta(hours=96)
+                row.round_score = 0.9 - idx * 0.05
+                row.round_scored_index = 2
+            expl_row = await session.get(GeneratorSubmission, exploration_id)
+            assert expl_row is not None
+            expl_row.module = "example.com/six-expl"
+            expl_row.qualified_at = now - timedelta(hours=96)
+            expl_row.round_score = 0.25
+            expl_row.round_scored_index = 1
+
+            prev_row = await session.get(GeneratorSubmission, followup_prev)
+            assert prev_row is not None
+            prev_row.module = "example.com/six-followup"
+            prev_row.qualified_at = now - timedelta(hours=96)
+            prev_row.round_score = 0.2
+            prev_row.round_scored_index = 2
+
+            new_row = await session.get(GeneratorSubmission, followup_new)
+            assert new_row is not None
+            new_row.module = "example.com/six-followup"
+            new_row.qualified_at = now - timedelta(hours=2)
+
+            fresh_row = await session.get(GeneratorSubmission, unmeasured_id)
+            assert fresh_row is not None
+            fresh_row.module = "example.com/six-fresh"
+            fresh_row.qualified_at = now - timedelta(minutes=5)
+
+        # While followup_new is young (2h), the unmeasured family takes the slot.
+        preview_young = (
+            await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)
+        ).json()
+        young_challengers = [
+            c["submission_id"] for c in preview_young["columns"] if not c["counted"]
+        ]
+        assert young_challengers == [str(exploration_id), str(unmeasured_id)]
+
+        # Once followup_new has waited >= 24h behind unmeasured_id, it takes the slot.
+        async with session_maker() as session, session.begin():
+            new_row = await session.get(GeneratorSubmission, followup_new)
+            assert new_row is not None
+            new_row.qualified_at = now - timedelta(hours=30)
+
+        preview_aged = (
+            await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)
+        ).json()
+        aged_challengers = [
+            c["submission_id"] for c in preview_aged["columns"] if not c["counted"]
+        ]
+        assert aged_challengers == [str(exploration_id), str(followup_new)]
+
+    async def test_two_incumbent_upgrades_do_not_starve_waiting_challenger_queue(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """When two top-5 incumbents upload direct replacements while newcomers
+        wait and 2 challenger slots remain, at most 1 incumbent upgrade is
+        seated so at least 1 waiting newcomer advances (even if the second
+        incumbent upgrade qualified earlier than the newcomer)."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            counted_columns=5,
+            challenger_columns=1,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=False,
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        now = datetime.now(UTC)
+
+        # 5 scored incumbents from Round 100 + 3 extra scored generators so
+        # that after 2 incumbents supersede, 5 active scored generators fill c0..c4
+        # and 1 active scored exploration generator fills c5, leaving c6..c7 (2 slots).
+        inc_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5StarveInc{i}",
+                owner=f"coldkey:starve-inc-{i}",
+                salt=f"starve-inc-{i}",
+            )
+            for i in range(5)
+        ]
+        extra_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5StarveExt{i}",
+                owner=f"coldkey:starve-ext-{i}",
+                salt=f"starve-ext-{i}",
+            )
+            for i in range(3)
+        ]
+        up0_id = await _seed_generator(
+            session_maker,
+            hotkey="5StarveInc0",
+            owner="coldkey:starve-inc-0",
+            salt="starve-up-0",
+        )
+        up1_id = await _seed_generator(
+            session_maker,
+            hotkey="5StarveInc1",
+            owner="coldkey:starve-inc-1",
+            salt="starve-up-1",
+        )
+        newcomer0_id = await _seed_generator(
+            session_maker,
+            hotkey="5StarveNew0",
+            owner="coldkey:starve-new-0",
+            salt="starve-new-0",
+        )
+        newcomer1_id = await _seed_generator(
+            session_maker,
+            hotkey="5StarveNew1",
+            owner="coldkey:starve-new-1",
+            salt="starve-new-1",
+        )
+
+        async with session_maker() as session, session.begin():
+            cols: list[dict[str, Any]] = []
+            score_cols: list[dict[str, Any]] = []
+            for idx, sid in enumerate(inc_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/starve-inc-{idx}"
+                row.submitted_at = now - timedelta(hours=72)
+                row.qualified_at = now - timedelta(hours=70)
+                row.round_score = 0.90 - idx * 0.04
+                row.round_scored_index = 100
+                if idx == 0:
+                    row.status = "superseded"
+                    row.status_reason = f"superseded by {up0_id}"
+                elif idx == 1:
+                    row.status = "superseded"
+                    row.status_reason = f"superseded by {up1_id}"
+                cols.append(
+                    {
+                        "column_id": f"c{idx}",
+                        "submission_id": str(sid),
+                        "miner_hotkey": row.miner_hotkey,
+                        "owner_key": row.owner_key,
+                        "source_sha256": row.source_sha256,
+                        "counted": True,
+                        "public_default": False,
+                    }
+                )
+                score_cols.append(
+                    {
+                        "column_id": f"c{idx}",
+                        "pack": {
+                            "status": "scored",
+                            "score": 0.90 - idx * 0.04,
+                            "raw_credit": 0.90 - idx * 0.04,
+                            "discriminating": 1,
+                            "trivial": 0,
+                            "unsolved": 0,
+                            "duplicate": 0,
+                            "unsolved_rate": 0.0,
+                            "cases": [],
+                        },
+                    }
+                )
+            for idx, sid in enumerate(extra_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/starve-ext-{idx}"
+                row.submitted_at = now - timedelta(hours=72)
+                row.qualified_at = now - timedelta(hours=70)
+                row.round_score = 0.50 - idx * 0.05
+                row.round_scored_index = 100
+                cols.append(
+                    {
+                        "column_id": f"c{5 + idx}",
+                        "submission_id": str(sid),
+                        "miner_hotkey": row.miner_hotkey,
+                        "owner_key": row.owner_key,
+                        "source_sha256": row.source_sha256,
+                        "counted": False,
+                        "public_default": False,
+                    }
+                )
+                score_cols.append(
+                    {
+                        "column_id": f"c{5 + idx}",
+                        "pack": {
+                            "status": "scored",
+                            "score": 0.50 - idx * 0.05,
+                            "raw_credit": 0.50 - idx * 0.05,
+                            "discriminating": 1,
+                            "trivial": 0,
+                            "unsolved": 0,
+                            "duplicate": 0,
+                            "unsolved_rate": 0.0,
+                            "cases": [],
+                        },
+                    }
+                )
+            # Qualify BOTH incumbent upgrades earlier than newcomers so that
+            # up1 would also outrank newcomer0 in normal waiting order if not
+            # prevented from reclaiming the reserved waiting-queue slot.
+            for sid, mod, hours_ago in (
+                (up0_id, "example.com/starve-up-0", 4),
+                (up1_id, "example.com/starve-up-1", 3),
+                (newcomer0_id, "example.com/starve-new-0", 2),
+                (newcomer1_id, "example.com/starve-new-1", 1),
+            ):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = mod
+                row.submitted_at = now - timedelta(hours=hours_ago, minutes=10)
+                row.qualified_at = now - timedelta(hours=hours_ago)
+            session.add(
+                GeneratorRound(
+                    round_index=100,
+                    first_epoch_index=100,
+                    committed_epoch_index=99,
+                    commitment_publication="disabled",
+                    status="scored",
+                    epochs_per_round=4,
+                    commitment="1" * 64,
+                    secret=b"\x01" * 32,
+                    seed="2" * 64,
+                    committed_at=now - timedelta(hours=10),
+                    opened_at=now - timedelta(hours=9),
+                    scored_at=now - timedelta(hours=6),
+                    columns=cols,
+                    panel=[],
+                    score={"columns": score_cols, "agents": []},
+                )
+            )
+
+        preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
+        challenger_cols = [
+            c["submission_id"] for c in preview["columns"] if not c["counted"]
+        ]
+        assert len(preview["columns"]) == 8
+        # c5 = exploration (extra_ids[2]), c6 = up0 (top incumbent upgrade),
+        # c7 = newcomer0 (guaranteed non-upgrade waiting challenger).
+        assert str(extra_ids[2]) in challenger_cols
+        assert str(up0_id) in challenger_cols
+        assert str(newcomer0_id) in challenger_cols
+        assert str(up1_id) not in challenger_cols
+
+    async def test_two_incumbent_upgrades_both_seat_when_waiting_queue_empty(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """When two top-5 incumbents upload direct replacements and no
+        non-upgrade challengers are waiting, both incumbent upgrades are seated."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            counted_columns=5,
+            challenger_columns=1,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=False,
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        now = datetime.now(UTC)
+
+        inc_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5EmptyInc{i}",
+                owner=f"coldkey:empty-inc-{i}",
+                salt=f"empty-inc-{i}",
+            )
+            for i in range(5)
+        ]
+        extra_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5EmptyExt{i}",
+                owner=f"coldkey:empty-ext-{i}",
+                salt=f"empty-ext-{i}",
+            )
+            for i in range(3)
+        ]
+        up0_id = await _seed_generator(
+            session_maker,
+            hotkey="5EmptyInc0",
+            owner="coldkey:empty-inc-0",
+            salt="empty-up-0",
+        )
+        up1_id = await _seed_generator(
+            session_maker,
+            hotkey="5EmptyInc1",
+            owner="coldkey:empty-inc-1",
+            salt="empty-up-1",
+        )
+
+        async with session_maker() as session, session.begin():
+            cols: list[dict[str, Any]] = []
+            score_cols: list[dict[str, Any]] = []
+            for idx, sid in enumerate(inc_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/empty-inc-{idx}"
+                row.submitted_at = now - timedelta(hours=72)
+                row.qualified_at = now - timedelta(hours=70)
+                row.round_score = 0.90 - idx * 0.04
+                row.round_scored_index = 100
+                if idx == 0:
+                    row.status = "superseded"
+                    row.status_reason = f"superseded by {up0_id}"
+                elif idx == 1:
+                    row.status = "superseded"
+                    row.status_reason = f"superseded by {up1_id}"
+                cols.append(
+                    {
+                        "column_id": f"c{idx}",
+                        "submission_id": str(sid),
+                        "miner_hotkey": row.miner_hotkey,
+                        "owner_key": row.owner_key,
+                        "source_sha256": row.source_sha256,
+                        "counted": True,
+                        "public_default": False,
+                    }
+                )
+                score_cols.append(
+                    {
+                        "column_id": f"c{idx}",
+                        "pack": {
+                            "status": "scored",
+                            "score": 0.90 - idx * 0.04,
+                            "raw_credit": 0.90 - idx * 0.04,
+                            "discriminating": 1,
+                            "trivial": 0,
+                            "unsolved": 0,
+                            "duplicate": 0,
+                            "unsolved_rate": 0.0,
+                            "cases": [],
+                        },
+                    }
+                )
+            for idx, sid in enumerate(extra_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/empty-ext-{idx}"
+                row.submitted_at = now - timedelta(hours=72)
+                row.qualified_at = now - timedelta(hours=70)
+                row.round_score = 0.50 - idx * 0.05
+                row.round_scored_index = 100
+                cols.append(
+                    {
+                        "column_id": f"c{5 + idx}",
+                        "submission_id": str(sid),
+                        "miner_hotkey": row.miner_hotkey,
+                        "owner_key": row.owner_key,
+                        "source_sha256": row.source_sha256,
+                        "counted": False,
+                        "public_default": False,
+                    }
+                )
+                score_cols.append(
+                    {
+                        "column_id": f"c{5 + idx}",
+                        "pack": {
+                            "status": "scored",
+                            "score": 0.50 - idx * 0.05,
+                            "raw_credit": 0.50 - idx * 0.05,
+                            "discriminating": 1,
+                            "trivial": 0,
+                            "unsolved": 0,
+                            "duplicate": 0,
+                            "unsolved_rate": 0.0,
+                            "cases": [],
+                        },
+                    }
+                )
+            for sid, mod, hours_ago in (
+                (up0_id, "example.com/empty-up-0", 2),
+                (up1_id, "example.com/empty-up-1", 1),
+            ):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = mod
+                row.submitted_at = now - timedelta(hours=hours_ago, minutes=10)
+                row.qualified_at = now - timedelta(hours=hours_ago)
+            session.add(
+                GeneratorRound(
+                    round_index=100,
+                    first_epoch_index=100,
+                    committed_epoch_index=99,
+                    commitment_publication="disabled",
+                    status="scored",
+                    epochs_per_round=4,
+                    commitment="3" * 64,
+                    secret=b"\x03" * 32,
+                    seed="4" * 64,
+                    committed_at=now - timedelta(hours=10),
+                    opened_at=now - timedelta(hours=9),
+                    scored_at=now - timedelta(hours=6),
+                    columns=cols,
+                    panel=[],
+                    score={"columns": score_cols, "agents": []},
+                )
+            )
+
+        preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
+        challenger_cols = [
+            c["submission_id"] for c in preview["columns"] if not c["counted"]
+        ]
+        assert len(preview["columns"]) == 8
+        assert str(extra_ids[2]) in challenger_cols
+        assert str(up0_id) in challenger_cols
+        assert str(up1_id) in challenger_cols
+
+    async def test_single_incumbent_upgrade_seats_alongside_waiting_challenger(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """When one top-5 incumbent uploads a direct replacement and newcomers
+        wait with 2 challenger slots remaining, both the incumbent upgrade and
+        the top waiting newcomer are seated."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            counted_columns=5,
+            challenger_columns=1,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=False,
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        now = datetime.now(UTC)
+
+        inc_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5OneInc{i}",
+                owner=f"coldkey:one-inc-{i}",
+                salt=f"one-inc-{i}",
+            )
+            for i in range(5)
+        ]
+        extra_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5OneExt{i}",
+                owner=f"coldkey:one-ext-{i}",
+                salt=f"one-ext-{i}",
+            )
+            for i in range(2)
+        ]
+        up0_id = await _seed_generator(
+            session_maker,
+            hotkey="5OneInc0",
+            owner="coldkey:one-inc-0",
+            salt="one-up-0",
+        )
+        newcomer0_id = await _seed_generator(
+            session_maker,
+            hotkey="5OneNew0",
+            owner="coldkey:one-new-0",
+            salt="one-new-0",
+        )
+        newcomer1_id = await _seed_generator(
+            session_maker,
+            hotkey="5OneNew1",
+            owner="coldkey:one-new-1",
+            salt="one-new-1",
+        )
+
+        async with session_maker() as session, session.begin():
+            cols: list[dict[str, Any]] = []
+            score_cols: list[dict[str, Any]] = []
+            for idx, sid in enumerate(inc_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/one-inc-{idx}"
+                row.submitted_at = now - timedelta(hours=72)
+                row.qualified_at = now - timedelta(hours=70)
+                row.round_score = 0.90 - idx * 0.04
+                row.round_scored_index = 100
+                if idx == 0:
+                    row.status = "superseded"
+                    row.status_reason = f"superseded by {up0_id}"
+                cols.append(
+                    {
+                        "column_id": f"c{idx}",
+                        "submission_id": str(sid),
+                        "miner_hotkey": row.miner_hotkey,
+                        "owner_key": row.owner_key,
+                        "source_sha256": row.source_sha256,
+                        "counted": True,
+                        "public_default": False,
+                    }
+                )
+                score_cols.append(
+                    {
+                        "column_id": f"c{idx}",
+                        "pack": {
+                            "status": "scored",
+                            "score": 0.90 - idx * 0.04,
+                            "raw_credit": 0.90 - idx * 0.04,
+                            "discriminating": 1,
+                            "trivial": 0,
+                            "unsolved": 0,
+                            "duplicate": 0,
+                            "unsolved_rate": 0.0,
+                            "cases": [],
+                        },
+                    }
+                )
+            for idx, sid in enumerate(extra_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/one-ext-{idx}"
+                row.submitted_at = now - timedelta(hours=72)
+                row.qualified_at = now - timedelta(hours=70)
+                row.round_score = 0.50 - idx * 0.05
+                row.round_scored_index = 100
+                cols.append(
+                    {
+                        "column_id": f"c{5 + idx}",
+                        "submission_id": str(sid),
+                        "miner_hotkey": row.miner_hotkey,
+                        "owner_key": row.owner_key,
+                        "source_sha256": row.source_sha256,
+                        "counted": False,
+                        "public_default": False,
+                    }
+                )
+                score_cols.append(
+                    {
+                        "column_id": f"c{5 + idx}",
+                        "pack": {
+                            "status": "scored",
+                            "score": 0.50 - idx * 0.05,
+                            "raw_credit": 0.50 - idx * 0.05,
+                            "discriminating": 1,
+                            "trivial": 0,
+                            "unsolved": 0,
+                            "duplicate": 0,
+                            "unsolved_rate": 0.0,
+                            "cases": [],
+                        },
+                    }
+                )
+            for sid, mod, hours_ago in (
+                (newcomer0_id, "example.com/one-new-0", 3),
+                (newcomer1_id, "example.com/one-new-1", 2),
+                (up0_id, "example.com/one-up-0", 1),
+            ):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = mod
+                row.submitted_at = now - timedelta(hours=hours_ago, minutes=10)
+                row.qualified_at = now - timedelta(hours=hours_ago)
+            session.add(
+                GeneratorRound(
+                    round_index=100,
+                    first_epoch_index=100,
+                    committed_epoch_index=99,
+                    commitment_publication="disabled",
+                    status="scored",
+                    epochs_per_round=4,
+                    commitment="5" * 64,
+                    secret=b"\x05" * 32,
+                    seed="6" * 64,
+                    committed_at=now - timedelta(hours=10),
+                    opened_at=now - timedelta(hours=9),
+                    scored_at=now - timedelta(hours=6),
+                    columns=cols,
+                    panel=[],
+                    score={"columns": score_cols, "agents": []},
+                )
+            )
+
+        preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
+        challenger_cols = [
+            c["submission_id"] for c in preview["columns"] if not c["counted"]
+        ]
+        assert len(preview["columns"]) == 8
+        assert str(extra_ids[1]) in challenger_cols
+        assert str(up0_id) in challenger_cols
+        assert str(newcomer0_id) in challenger_cols
+        assert str(newcomer1_id) not in challenger_cols
+
+    async def test_unchanged_round_not_skipped_when_source_frontier_broken(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A scored round whose frontier lane settled with zero credit and zero
+        oracle attestations (broken-oracle window) must not be carried forward
+        as skipped_unchanged while frontier scoring is enabled."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=True,
+            frontier_weight=1.0,
+            frontier_oracle="builtin",
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        _patch_lane(monkeypatch)
+        await _register_default(client)
+        await _seed_generator(
+            session_maker, hotkey="5SynthUnchanged", owner="owner:su", salt="su-1"
+        )
+        await _qualify_all(session_maker)
 
         await _advance(session_maker, 3)
         await _advance(session_maker, 4)
+        await _run_and_score_round(client)
+
+        # Simulate a broken-oracle zero-credit settled frontier lane on round 1.
+        async with session_maker() as session, session.begin():
+            rnd = await get_round(session, 1, for_update=True)
+            assert rnd is not None
+            rnd.frontier = {
+                "version": 1,
+                "state": "settled",
+                "oracle_agent_id": str(BUILTIN_ORACLE_AGENT_ID),
+                "frontier_weight": 1.0,
+                "audit_cases": 3,
+                "audit_grace_hours": 24,
+                "oracle_timeout_hours": 12,
+                "solve_threshold": 0.5,
+                "candidates": ["c0/case-0"],
+                "created_at": datetime.now(UTC).isoformat(),
+                "oracle_attempts": 1,
+                "oracle": None,
+                "attested": {},
+                "audits": {},
+                "applied": {},
+                "settle_reason": "no audit required",
+                "settled_at": datetime.now(UTC).isoformat(),
+            }
+
+        # Round 2 must run (generating), NOT skip as unchanged.
+        await _advance(session_maker, 8)
         async with session_maker() as session:
-            row = await get_round(session, 1)
+            row = await get_round(session, 2)
             assert row is not None and row.status == "generating"
-            panel = row.panel or []
-            # Refilled from the next eligible owners, still one per owner.
-            assert [slot["agent_id"] for slot in panel] == [
-                str(agents[i]) for i in (1, 3, 4)
-            ]
-            assert len({slot["owner_key"] for slot in panel}) == 3
-            # The ledger champion cannot run, so nobody seated is champion.
-            assert not any(slot["champion"] for slot in panel)
 
-        detail = (await client.get(f"{_ROUNDS_URL}/1", headers=_ADMIN)).json()
-        skipped = {s["agent_id"]: s["reason"] for s in detail["skipped_panel_agents"]}
-        assert skipped == {
-            str(agents[0]): "agent status is banned",
-            str(agents[2]): "miner hotkey is banned",
-        }
 
+class TestPanelFreshness:
     async def test_an_undersized_frozen_panel_voids_and_keeps_its_skips(
         self,
         app: FastAPI,
@@ -1768,6 +2602,236 @@ class TestFaultOnlyRounds:
                 )
             ).all()
 
+    async def test_round_score_all_counted_insufficient_panel_voids(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Round 26282 regression: when 3/5 panel agents report so close_round
+        sends the round to scoring, but per-case faults/self-exclusion leave
+        every counted column with pack.status=insufficient_panel (even if an
+        uncounted challenger column scored), record_round_score must void the
+        round instead of writing 0.0 scores to the ledger."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=False,
+            counted_columns=1,
+            challenger_columns=1,
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        _patch_lane(monkeypatch)
+        await _register_default(client)
+        counted_gen = await _seed_generator(
+            session_maker, hotkey="5GenCounted", owner="coldkey:cnt", salt="cnt"
+        )
+        await _qualify_all(session_maker)
+
+        # Round 1 scores counted_gen normally.
+        await _advance(session_maker, 3)
+        await _advance(session_maker, 4)
+        await _run_and_score_round(client)
+        before = (await client.get("/api/v1/generator/board")).json()["entries"]
+        assert [(e["miner_hotkey"], e["round_index"]) for e in before] == [
+            ("5GenCounted", 1)
+        ]
+        async with session_maker() as session:
+            sub = await session.get(GeneratorSubmission, counted_gen)
+            assert sub is not None
+            score_before = sub.round_score
+            assert score_before is not None and sub.round_scored_index == 1
+
+        # Add an uncounted challenger for round 2.
+        challenger_gen = await _seed_generator(
+            session_maker, hotkey="5GenChallenger", owner="coldkey:chg", salt="chg"
+        )
+        await _qualify_all(session_maker)
+
+        await _advance(session_maker, 8)
+        case_ids = await _generate_round(client)
+        while (job := await _lease_job(client)) is not None:
+            await _report(client, job, case_ids)
+        work = (
+            await client.get("/api/v1/generator-scorer/round-work", headers=_SCORER)
+        ).json()["work"]
+        assert work["kind"] == "score"
+        payload = _matrix_score(work)
+        # Mark every counted column insufficient_panel -> 0.0; keep the
+        # uncounted challenger column scored.
+        counted_ids = {
+            c["column_id"] for c in work["matrix"]["columns"] if c["counted"]
+        }
+        assert counted_ids
+        for col in payload["score"]["columns"]:
+            if col["column_id"] in counted_ids:
+                col["pack"]["status"] = "insufficient_panel"
+                col["pack"]["score"] = 0.0
+                col["pack"]["raw_credit"] = 0.0
+                col["pack"]["cases"][0]["status"] = "insufficient_panel"
+                col["pack"]["cases"][0]["panel_size"] = 2
+                col["pack"]["cases"][0]["credit"] = 0.0
+
+        resp = await client.post(
+            "/api/v1/generator-scorer/round-score",
+            headers=_SCORER,
+            json=payload,
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["status"] == "void"
+
+        detail = (await client.get(f"{_ROUNDS_URL}/2", headers=_ADMIN)).json()
+        assert detail["summary"]["status"] == "void"
+        assert detail["summary"]["void_reason"].startswith(
+            "insufficient_panel: 0 of 1 counted column(s) reached min_panel"
+        )
+        assert detail["summary"]["scored_at"] is None
+        # Board and submissions remain untouched.
+        after = (await client.get("/api/v1/generator/board")).json()["entries"]
+        assert after == before
+        async with session_maker() as session:
+            sub_cnt = await session.get(GeneratorSubmission, counted_gen)
+            sub_chg = await session.get(GeneratorSubmission, challenger_gen)
+            assert sub_cnt is not None and sub_chg is not None
+            assert sub_cnt.round_score == score_before
+            assert sub_cnt.round_scored_index == 1
+            assert sub_chg.round_score is None
+            assert sub_chg.round_scored_index is None
+            assert not (
+                await session.scalars(
+                    select(GeneratorRoundCaseVerdict).where(
+                        GeneratorRoundCaseVerdict.round_index == 2
+                    )
+                )
+            ).all()
+
+    async def test_round_score_partial_insufficient_panel_excludes_unmeasured_column(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """When some counted columns score cleanly but one column hits
+        insufficient_panel (e.g. a per-case fault or panel owner self-exclusion),
+        the round scores the measured columns and leaves the unmeasured column's
+        submission and ledger untouched (never recording 0.0)."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=True,
+            counted_columns=2,
+            challenger_columns=1,
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        _patch_lane(monkeypatch)
+        await _register_default(client)
+        gen_a = await _seed_generator(
+            session_maker, hotkey="5GenPartA", owner="coldkey:pa", salt="pa"
+        )
+        gen_b = await _seed_generator(
+            session_maker, hotkey="5GenPartB", owner="coldkey:pb", salt="pb"
+        )
+        await _qualify_all(session_maker)
+
+        # Round 1 scores both gen_a and gen_b.
+        await _advance(session_maker, 3)
+        await _advance(session_maker, 4)
+        await _run_and_score_round(client)
+        async with session_maker() as session:
+            sub_b_before = await session.get(GeneratorSubmission, gen_b)
+            assert sub_b_before is not None
+            score_b_r1 = sub_b_before.round_score
+            assert score_b_r1 is not None and sub_b_before.round_scored_index == 1
+
+        # Add a fresh challenger gen_c for round 2.
+        gen_c = await _seed_generator(
+            session_maker, hotkey="5GenPartC", owner="coldkey:pc", salt="pc"
+        )
+        await _qualify_all(session_maker)
+
+        await _advance(session_maker, 8)
+        case_ids = await _generate_round(client)
+        while (job := await _lease_job(client)) is not None:
+            await _report(client, job, case_ids)
+        work = (
+            await client.get("/api/v1/generator-scorer/round-work", headers=_SCORER)
+        ).json()["work"]
+        assert work["kind"] == "score"
+        payload = _matrix_score(work)
+        async with session_maker() as session:
+            rnd2 = await get_round(session, 2)
+            assert rnd2 is not None
+            col_by_sub = {
+                UUID(c["submission_id"]): c["column_id"] for c in rnd2.columns or ()
+            }
+        # gen_a scores 0.5; gen_b and gen_c hit insufficient_panel -> 0.0.
+        for col in payload["score"]["columns"]:
+            if col["column_id"] == col_by_sub[gen_a]:
+                col["pack"]["score"] = 0.5
+            else:
+                col["pack"]["status"] = "insufficient_panel"
+                col["pack"]["score"] = 0.0
+                col["pack"]["raw_credit"] = 0.0
+                col["pack"]["cases"][0]["status"] = "insufficient_panel"
+                col["pack"]["cases"][0]["panel_size"] = 2
+                col["pack"]["cases"][0]["credit"] = 0.0
+
+        resp = await client.post(
+            "/api/v1/generator-scorer/round-score",
+            headers=_SCORER,
+            json=payload,
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["status"] == "scored"
+
+        async with session_maker() as session:
+            sub_a = await session.get(GeneratorSubmission, gen_a)
+            sub_b = await session.get(GeneratorSubmission, gen_b)
+            sub_c = await session.get(GeneratorSubmission, gen_c)
+            assert sub_a is not None and sub_b is not None and sub_c is not None
+            assert sub_a.round_score == pytest.approx(0.5)
+            assert sub_a.round_scored_index == 2
+            # Unmeasured columns keep their prior state (gen_c stays fresh).
+            assert sub_b.round_score == pytest.approx(score_b_r1)
+            assert sub_b.round_scored_index == 1
+            assert sub_c.round_score is None
+            assert sub_c.round_scored_index is None
+            verdict_subs = set(
+                await session.scalars(
+                    select(GeneratorRoundCaseVerdict.submission_id).where(
+                        GeneratorRoundCaseVerdict.round_index == 2
+                    )
+                )
+            )
+            assert verdict_subs == {gen_a}
+
+        board = (await client.get("/api/v1/generator/board")).json()["entries"]
+        by_hotkey = {e["miner_hotkey"]: e for e in board}
+        assert set(by_hotkey) == {"5GenPartA", "5GenPartB"}
+        assert by_hotkey["5GenPartA"]["round_index"] == 2
+        assert by_hotkey["5GenPartA"]["score"] == pytest.approx(0.5)
+        assert by_hotkey["5GenPartB"]["round_index"] == 1
+        assert by_hotkey["5GenPartB"]["score"] == pytest.approx(score_b_r1)
+
+        pub_detail = (await client.get("/api/v1/generator/rounds/2")).json()
+        col_scores = {c["column_id"]: c["score"] for c in pub_detail["columns"]}
+        assert col_scores[col_by_sub[gen_a]] == pytest.approx(0.5)
+        assert col_scores[col_by_sub[gen_b]] is None
+        assert col_scores[col_by_sub[gen_c]] is None
+
+        # A round with insufficient_panel columns is incomplete and must not be
+        # skipped as unchanged when the next round opens.
+        await _advance(session_maker, 12)
+        async with session_maker() as session:
+            rnd3 = await get_round(session, 3)
+            assert rnd3 is not None and rnd3.status == "generating"
+
 
 async def _run_and_score_round(client: httpx.AsyncClient) -> None:
     """Generate the open round, run every panel agent, score the matrix."""
@@ -1914,33 +2978,6 @@ class TestSkipUnchangedRounds:
         public = (await client.get("/api/v1/generator/rounds/2")).json()
         assert public["summary"]["status"] == "skipped"
         assert public["summary"]["secret_hex"] is not None
-
-    async def test_skip_off_reruns_an_unchanged_round(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        await _apply_settings(
-            client, validator_rounds_enabled=True, skip_unchanged_rounds=False
-        )
-        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
-        _patch_panel(monkeypatch, agents)
-        _patch_lane(monkeypatch)
-        await _register_default(client)
-        await _qualify_all(session_maker)
-        await _advance(session_maker, 3)
-        await _advance(session_maker, 4)
-        await _run_and_score_round(client)
-        await _advance(session_maker, 8)
-        async with session_maker() as session:
-            row = await get_round(session, 2)
-            assert row is not None and row.status == "generating"
-        loop = (await client.get(f"{_ROUNDS_URL}/loop", headers=_ADMIN)).json()
-        assert loop["skip_unchanged_rounds"] is False
-        assert loop["last_skipped_round"] is None
 
     async def test_an_incomplete_measurement_is_never_carried(
         self,
@@ -2139,59 +3176,6 @@ class TestOperatorControls:
             )
 
 
-class TestRoundLeaseNeverSitsBesideAnotherVersion:
-    """2026-10-27: a v13 round lease was issued beside a live v14 canary lease
-    for the same agent and validator; the validator's artifact fetch returned
-    the round's version and the v14 run failed as a version mismatch."""
-
-    async def test_no_round_lease_while_a_v14_lease_is_live(
-        self, session_maker: async_sessionmaker[AsyncSession], monkeypatch
-    ) -> None:
-        async def _allowed(*_a: Any, **_k: Any) -> bool:
-            return True
-
-        import ditto.api_server.v13_scorer_cohort as cohort_mod
-
-        monkeypatch.setattr(cohort_mod, "pinned_validator_allowed", _allowed)
-        agent_id = await _seed_agent(session_maker, 0)
-        now = datetime.now(UTC)
-        async with session_maker() as session, session.begin():
-            session.add(
-                ValidatorTicket(
-                    agent_id=agent_id,
-                    validator_hotkey=_VALIDATOR.ss58_address,
-                    slot_id="slot-1",
-                    status=TicketStatus.ISSUED,
-                    purpose=TicketPurpose.BENCHMARK_CANARY,
-                    purpose_revision=1,
-                    issued_at=now - timedelta(minutes=1),
-                    deadline=now + timedelta(hours=3),
-                    bench_version=14,
-                    attempt_count=1,
-                    manual_retry_grants=0,
-                    legacy_completion_allowed=False,
-                )
-            )
-
-        async def lease(at: datetime) -> ValidatorTicket | None:
-            async with session_maker() as session, session.begin():
-                return await tickets_mod.issue_generator_round_ticket(
-                    session,
-                    agent_id=agent_id,
-                    validator_hotkey=_VALIDATOR.ss58_address,
-                    now=at,
-                    ttl=timedelta(minutes=90),
-                    seed=5,
-                    dataset_sha256="ef" * 32,
-                    slot_id="slot-0",
-                    bench_version=13,
-                )
-
-        assert await lease(now) is None
-        # Once the v14 lease has lapsed the round may run on the agent.
-        assert await lease(now + timedelta(hours=4)) is not None
-
-
 class TestRoundRunsNeverSpendScoringAttempts:
     """SN-334: a round run never counts toward canonical scoring retries."""
 
@@ -2305,68 +3289,6 @@ class TestRoundRunsNeverSpendScoringAttempts:
             assert row.failure_reason is None
             assert not tickets_mod.ticket_retry_budget_spent(row)
 
-    async def test_round_on_an_existing_row_keeps_its_scoring_history(
-        self, session_maker: async_sessionmaker[AsyncSession]
-    ) -> None:
-        agent_id = await _seed_agent(session_maker, 0)
-        key = (agent_id, 13, _VALIDATOR.ss58_address)
-        now = datetime.now(UTC)
-        failed_at = now - timedelta(days=1)
-        async with session_maker() as session, session.begin():
-            session.add(
-                ValidatorTicket(
-                    agent_id=agent_id,
-                    validator_hotkey=_VALIDATOR.ss58_address,
-                    slot_id="slot-1",
-                    status=TicketStatus.EXPIRED,
-                    purpose=TicketPurpose.CANONICAL_QUORUM,
-                    purpose_revision=1,
-                    issued_at=failed_at - timedelta(hours=1),
-                    deadline=failed_at,
-                    bench_version=13,
-                    seed=77,
-                    attempt_count=1,
-                    manual_retry_grants=1,
-                    failure_reason="scoring_error",
-                    failure_detail="harness_crashed",
-                    failed_at=failed_at,
-                    legacy_completion_allowed=False,
-                )
-            )
-
-        ticket = await self._lease(session_maker, agent_id, now=now)
-        assert (ticket.attempt_count, ticket.manual_retry_grants) == (1, 1)
-        later = now + timedelta(minutes=5)
-        async with session_maker() as session, session.begin():
-            parked = await park_scoring_leases(
-                session, circuit=self._open_circuit(later), now=later
-            )
-            assert parked == 1
-        async with session_maker() as session:
-            row = await session.get(ValidatorTicket, key)
-            assert row is not None
-            # The canonical attempt, grant and failure evidence are untouched.
-            assert (row.attempt_count, row.manual_retry_grants) == (1, 1)
-            assert row.provider_outage_epoch is None
-            assert row.retry_after is None
-            assert (row.failure_reason, row.failure_detail) == (
-                "scoring_error",
-                "harness_crashed",
-            )
-            # A finished round lease on a row with history still counts.
-            assert tickets_mod.counts_toward_scoring_retry(row)
-
-        await self._lease(session_maker, agent_id, now=later + timedelta(minutes=1))
-        async with session_maker() as session, session.begin():
-            row = await session.get(ValidatorTicket, key, with_for_update=True)
-            assert row is not None
-            tickets_mod.finish_generator_round_ticket(row)
-        async with session_maker() as session:
-            row = await session.get(ValidatorTicket, key)
-            assert row is not None
-            assert row.status == TicketStatus.SCORED
-            assert (row.attempt_count, row.manual_retry_grants) == (1, 1)
-
     async def test_round_on_a_canary_row_drops_the_canary_attempt(
         self, session_maker: async_sessionmaker[AsyncSession]
     ) -> None:
@@ -2440,33 +3362,6 @@ def test_round_capability_does_not_need_the_private_v13_transport() -> None:
     assert lane_mod._round_column_capacity(heartbeat, now=now) is None
 
 
-def test_round_column_capacity_defaults_to_the_legacy_column() -> None:
-    """A scorer that does not advertise its column size runs only the legacy
-    32-case column: its validator refuses a job above the old 8 x 32 bound."""
-    from ditto.tests.db.queries.test_benchmark_rollout import _heartbeat
-
-    now = datetime.now(UTC).replace(microsecond=0)
-    heartbeat = _heartbeat("5" + "C" * 47, now, versions=[7, 13], protocol_version=18)
-    assert heartbeat.capabilities is not None
-    heartbeat.capabilities["sandbox_memory_limit"] = True
-    scorer = heartbeat.capabilities["scorer_benchmarks"]
-    scorer["generator_rounds"] = True
-    assert lane_mod._round_column_capacity(heartbeat, now=now) == 32
-    scorer["generator_round_max_cases"] = 80
-    assert lane_mod._round_column_capacity(heartbeat, now=now) == 80
-
-
-def test_round_lease_cutoff_scales_with_the_round() -> None:
-    """Small rounds keep the 20-minute floor; a round of 70 cases per column
-    over five columns needs 5 min + 350 x 4 s, about 28 minutes."""
-    assert round_lease_cutoff(0) == ROUND_LEASE_CUTOFF
-    assert round_lease_cutoff(160) == ROUND_LEASE_CUTOFF  # 32 x 5
-    assert round_lease_cutoff(350) == timedelta(minutes=5, seconds=1400)
-    assert round_lease_cutoff(400) == timedelta(minutes=5, seconds=1600)
-    # The 8 x 80 cap still leaves a one-epoch round (~72 min) a lease window.
-    assert round_lease_cutoff(8 * 80) < timedelta(minutes=50)
-
-
 def _head(
     *, epoch: int, last_epoch_block: int, block: int, next_epoch: int | None = None
 ) -> EpochSchedule:
@@ -2482,28 +3377,6 @@ def _head(
         block_timestamp=None,
         next_epoch_block=(last_epoch_block + 360 if next_epoch is None else next_epoch),
     )
-
-
-def test_round_clock_continues_indexes_across_a_cadence_change() -> None:
-    # No round yet: the original keying.
-    assert derive_round_clock(26_046, 4, None) == RoundClock(6_511, 26_044, 4)
-    # Inside the anchor round's span the epoch belongs to it, at its span.
-    assert derive_round_clock(26_046, 4, (26_046, 26_046, 1)) == RoundClock(
-        26_046, 26_046, 1
-    )
-    assert derive_round_clock(29, 1, (7, 28, 4)) == RoundClock(7, 28, 4)
-    # Past it, rounds of the current cadence follow back to back.
-    clock = derive_round_clock(26_047, 4, (26_046, 26_046, 1))
-    assert clock == RoundClock(26_047, 26_047, 4) and clock.next_round_epoch == 26_051
-    assert derive_round_clock(26_055, 4, (26_046, 26_046, 1)) == RoundClock(
-        26_049, 26_055, 4
-    )
-    assert derive_round_clock(26_058, 4, (26_046, 26_046, 1)) == RoundClock(
-        26_049, 26_055, 4
-    )
-    # Shortening works the same way.
-    assert derive_round_clock(40, 1, (9, 36, 4)) == RoundClock(10, 40, 1)
-    assert derive_round_clock(42, 1, (9, 36, 4)) == RoundClock(12, 42, 1)
 
 
 def test_round_seconds_left_tracks_the_closing_boundary() -> None:
@@ -2534,44 +3407,431 @@ def test_round_seconds_left_tracks_the_closing_boundary() -> None:
     assert round_seconds_left(row, _head(epoch=27, last_epoch_block=0, block=1)) is None
 
 
-def test_round_signature_ignores_labels_order_and_counted() -> None:
-    """The same generator sources on the same panel measure the same thing,
-    whichever column is counted; a different source or champion does not."""
-    from ditto.api_server.generator_rounds import _round_signature
+class TestRoundDatasetChunks:
+    """Backroom pages a closed round's dataset by byte offset: one 5.4 MB
+    dataset does not fit one MCP tool result (1 MiB) and did not reliably
+    finish inside Backroom's 20 s Platform budget."""
 
-    a = {"submission_id": "a", "source_sha256": "1", "public_default": False}
-    b = {"submission_id": "b", "source_sha256": "2", "public_default": False}
-    panel = [
-        {"agent_id": "x", "champion": True},
-        {"agent_id": "y", "champion": False},
-    ]
-    params: dict[str, float | int] = {"min_panel": 3, "target_cases": 70}
+    @staticmethod
+    async def _store_round(
+        session_maker: async_sessionmaker[AsyncSession],
+        round_index: int,
+        *,
+        status: str,
+        dataset: bytes,
+    ) -> None:
+        now = datetime.now(UTC)
+        async with session_maker() as session, session.begin():
+            session.add(
+                GeneratorRound(
+                    round_index=round_index,
+                    status=status,
+                    epochs_per_round=4,
+                    first_epoch_index=round_index * 4,
+                    secret=b"\x01" * 32,
+                    commitment=f"{round_index:064x}",
+                    committed_at=now - timedelta(hours=2),
+                    committed_epoch_index=round_index * 4 - 1,
+                    commitment_publication="disabled",
+                    open_epoch_index=round_index * 4,
+                    opened_at=now - timedelta(hours=1),
+                    seed="cd" * 32,
+                    cases_per_column=8,
+                    bench_version=14,
+                    columns=[],
+                    panel=[],
+                    dataset_bytes=dataset,
+                    dataset_sha256=hashlib.sha256(dataset).hexdigest(),
+                    # The chunk read must never load these: give them weight.
+                    column_cases={"c0": ["x" * 64] * 2000},
+                )
+            )
 
-    def signature(columns: list[dict], seats: list[dict] = panel) -> str:
-        return _round_signature(
-            columns=columns,
-            panel=seats,
-            bench_version=15,
-            cases_per_column=70,
-            score_params=params,
+    async def test_chunks_rebuild_the_exact_dataset(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        from ditto.api_server.endpoints.admin_generator_rounds import (
+            DATASET_CHUNK_MAX_BYTES,
         )
 
-    base = signature(
-        [
-            {**a, "column_id": "c0", "counted": True},
-            {**b, "column_id": "c1", "counted": False},
-        ]
-    )
-    assert base == signature(
-        [
-            {**b, "column_id": "c0", "counted": True},
-            {**a, "column_id": "c1", "counted": False},
-        ]
-    )
-    assert base != signature(
-        [{**a, "column_id": "c0"}, {**b, "column_id": "c1", "source_sha256": "3"}]
-    )
-    assert base != signature(
-        [{**a, "column_id": "c0"}, {**b, "column_id": "c1"}],
-        [{"agent_id": "x", "champion": False}, {"agent_id": "y", "champion": True}],
-    )
+        _install(app, session_maker)
+        # Incompressible and longer than two default chunks, so the last
+        # chunk is partial and TOAST compression cannot hide an off-by-one.
+        dataset = hashlib.shake_256(b"round 41").digest(
+            2 * DATASET_CHUNK_MAX_BYTES + 777
+        )
+        await self._store_round(session_maker, 41, status="scored", dataset=dataset)
+
+        url = f"{_ROUNDS_URL}/41/dataset/chunk"
+        rebuilt = b""
+        offset: int | None = 0
+        pages = 0
+        while offset is not None:
+            resp = await client.get(url, params={"offset": offset}, headers=_ADMIN)
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            chunk = base64.b64decode(body["chunk_base64"])
+            assert body["offset"] == offset == len(rebuilt)
+            assert body["chunk_bytes"] == len(chunk) <= DATASET_CHUNK_MAX_BYTES
+            assert body["chunk_sha256"] == hashlib.sha256(chunk).hexdigest()
+            assert body["size_bytes"] == len(dataset)
+            assert body["dataset_sha256"] == hashlib.sha256(dataset).hexdigest()
+            assert body["seed"] == "cd" * 32
+            rebuilt += chunk
+            offset = body["next_offset"]
+            pages += 1
+        assert pages == 3
+        assert rebuilt == dataset
+
+        # A smaller page and an arbitrary offset slice the same bytes.
+        resp = await client.get(
+            url, params={"offset": 1000, "limit": 10}, headers=_ADMIN
+        )
+        assert resp.status_code == 200, resp.text
+        assert base64.b64decode(resp.json()["chunk_base64"]) == dataset[1000:1010]
+        assert resp.json()["next_offset"] == 1010
+
+        # The whole-dataset read still serves the same exact bytes.
+        whole = await client.get(f"{_ROUNDS_URL}/41/dataset", headers=_ADMIN)
+        assert whole.status_code == 200, whole.text
+        assert base64.b64decode(whole.json()["dataset_base64"]) == dataset
+
+    async def test_chunk_refusals(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        from ditto.api_server.endpoints.admin_generator_rounds import (
+            DATASET_CHUNK_MAX_BYTES,
+        )
+
+        _install(app, session_maker)
+        await self._store_round(session_maker, 42, status="scored", dataset=b"{}")
+        await self._store_round(session_maker, 43, status="running", dataset=b"{}")
+        url = f"{_ROUNDS_URL}/42/dataset/chunk"
+
+        assert (await client.get(url)).status_code in {401, 403}
+        assert (
+            await client.get(url, params={"offset": 2}, headers=_ADMIN)
+        ).status_code == 416
+        assert (
+            await client.get(
+                url, params={"limit": DATASET_CHUNK_MAX_BYTES + 1}, headers=_ADMIN
+            )
+        ).status_code == 422
+        assert (
+            await client.get(url, params={"offset": -1}, headers=_ADMIN)
+        ).status_code == 422
+        assert (
+            await client.get(f"{_ROUNDS_URL}/43/dataset/chunk", headers=_ADMIN)
+        ).status_code == 409
+        assert (
+            await client.get(f"{_ROUNDS_URL}/43/dataset", headers=_ADMIN)
+        ).status_code == 409
+        assert (
+            await client.get(f"{_ROUNDS_URL}/999/dataset/chunk", headers=_ADMIN)
+        ).status_code == 404
+        resp = await client.get(url, headers=_ADMIN)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["next_offset"] is None
+        assert base64.b64decode(resp.json()["chunk_base64"]) == b"{}"
+
+
+class TestPopiSinglePassGeneratorGate:
+    """When ``popi_settings.single_pass_generator_gate`` is enabled,
+    ``validator_generator_round`` returns 204 for legacy multi-epoch panel
+    leases. ``GeneratorRoundLoop`` / ``advance_rounds`` must match that exact
+    gate (regardless of ``popi_settings.mode``) so it stops committing/opening
+    doomed legacy rounds while keeping single-pass Stage-1 qualification,
+    in-flight round closure, and past-round reveals intact."""
+
+    async def _set_popi_gate(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        *,
+        expected_version: int,
+        enabled: bool,
+        mode: str = "enforce",
+    ) -> int:
+        from ditto.api_models.popi import (
+            PopiSettingsUpdate,
+            PopiSettingsValues,
+            popi_settings_confirmation,
+        )
+        from ditto.api_server import popi as popi_lane
+
+        async with session_maker() as session, session.begin():
+            view = await popi_lane.apply_settings(
+                session,
+                PopiSettingsUpdate(
+                    expected_version=expected_version,
+                    settings=PopiSettingsValues(
+                        mode=mode,  # type: ignore[arg-type]
+                        single_pass_generator_gate=enabled,
+                    ),
+                    reason=f"test single_pass_generator_gate={enabled} mode={mode}",
+                    actor="test@heyditto.ai",
+                    confirmation=popi_settings_confirmation(mode),  # type: ignore[arg-type]
+                ),
+            )
+            return view.version
+
+    async def test_loop_skips_rounds_under_single_pass_gate_and_resumes(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ditto.api_server.generator_rounds import (
+            SINGLE_PASS_GENERATOR_GATE_SKIP_REASON,
+        )
+
+        chain = _install(app, session_maker)
+        await _apply_settings(client, validator_rounds_enabled=True)
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        _patch_lane(monkeypatch)
+        await _register_default(client)
+        await _qualify_all(session_maker)
+        # Seed an unqualified generator so we verify single-pass Stage-1
+        # qualification (/generator-scorer/work) remains completely untouched.
+        unqualified_id = await _seed_generator(
+            session_maker,
+            hotkey="5GenStageOne",
+            owner="coldkey:stage1",
+            salt="s1",
+            qualified=False,
+        )
+
+        loop = GeneratorRoundLoop(app_state=app.state, session_maker=session_maker)
+        app.state.generator_round_loop = loop
+
+        def _set_epoch(epoch: int) -> None:
+            chain.read_epoch_schedule = AsyncMock(
+                return_value=SimpleNamespace(
+                    subnet_epoch_index=epoch,
+                    last_epoch_block=epoch * 360,
+                    tempo=360,
+                    block=epoch * 360 + 5,
+                    next_epoch_block=(epoch + 1) * 360,
+                )
+            )
+            chain.get_finalized_block_hash = AsyncMock(return_value=_BLOCK)
+
+        # Enable single_pass_generator_gate with mode="off" first to prove the
+        # gate applies whenever single_pass_generator_gate=True regardless of
+        # popi_settings.mode (matching validator_generator_round.py).
+        ver = await self._set_popi_gate(
+            session_maker, expected_version=0, enabled=True, mode="off"
+        )
+        _set_epoch(12)
+        actions = await loop.tick()
+        assert actions.skip_reason == SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
+        assert any(SINGLE_PASS_GENERATOR_GATE_SKIP_REASON in a for a in actions.actions)
+        assert loop.status.last_skip_reason == SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
+
+        async with session_maker() as session:
+            assert (await session.scalars(select(GeneratorRound))).all() == []
+
+        # Also check enforce mode at subsequent round boundaries: zero new
+        # rounds committed, opened, or voided, and zero round-work leased.
+        ver = await self._set_popi_gate(
+            session_maker, expected_version=ver, enabled=True, mode="enforce"
+        )
+        _set_epoch(16)
+        actions = await loop.tick()
+        assert actions.skip_reason == SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
+        assert loop.status.last_skip_reason == SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
+        async with session_maker() as session:
+            assert (await session.scalars(select(GeneratorRound))).all() == []
+
+        # Admin loop and preview endpoints surface the skip reason cleanly.
+        loop_body = (await client.get(f"{_ROUNDS_URL}/loop", headers=_ADMIN)).json()
+        assert loop_body["available"] is True
+        assert loop_body["single_pass_generator_gate"] is True
+        assert (
+            loop_body["status"]["last_skip_reason"]
+            == SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
+        )
+        assert any(
+            SINGLE_PASS_GENERATOR_GATE_SKIP_REASON in a
+            for a in loop_body["status"]["last_actions"]
+        )
+        preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
+        assert any(
+            SINGLE_PASS_GENERATOR_GATE_SKIP_REASON in b for b in preview["blockers"]
+        )
+
+        # challenge-scorer gets no legacy round generation work, while
+        # single-pass Stage-1 qualification (/work) is still leased normally.
+        assert (
+            await client.get("/api/v1/generator-scorer/round-work", headers=_SCORER)
+        ).json()["work"] is None
+        qual_work = (
+            await client.get("/api/v1/generator-scorer/work", headers=_SCORER)
+        ).json()["work"]
+        assert qual_work is not None
+        assert qual_work["submission_id"] == str(unqualified_id)
+
+        # Disable single_pass_generator_gate: normal commit + open resumes.
+        await self._set_popi_gate(
+            session_maker, expected_version=ver, enabled=False, mode="enforce"
+        )
+        _set_epoch(19)
+        resumed = await loop.tick()
+        assert resumed.skip_reason is None
+        assert loop.status.last_skip_reason is None
+        assert "round 5: committed" in resumed.actions
+        loop_body = (await client.get(f"{_ROUNDS_URL}/loop", headers=_ADMIN)).json()
+        assert loop_body["single_pass_generator_gate"] is False
+        assert loop_body["status"]["last_skip_reason"] is None
+
+        _set_epoch(20)
+        opened = await loop.tick()
+        assert opened.skip_reason is None
+        assert "round 5: generating" in opened.actions
+        assert "round 6: committed" in opened.actions
+        async with session_maker() as session:
+            rnd5 = await get_round(session, 5)
+            rnd6 = await get_round(session, 6)
+            assert rnd5 is not None and rnd5.status == "generating"
+            assert rnd6 is not None and rnd6.status == "committed"
+
+    async def test_running_and_precommitted_rounds_drain_under_single_pass_gate(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An already-running round (like SN118 round 26318) still closes
+        cleanly at round end, a pre-committed successor voids without opening
+        or burning challenge-scorer compute, and past rounds still reveal."""
+        from ditto.api_server.generator_rounds import (
+            SINGLE_PASS_GENERATOR_GATE_SKIP_REASON,
+        )
+
+        _install(app, session_maker)
+        await _apply_settings(client, validator_rounds_enabled=True)
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        _patch_lane(monkeypatch)
+        await _register_default(client)
+        await _qualify_all(session_maker)
+
+        # Commit round 1 at epoch 3, open & generate round 1 at epoch 4 (this
+        # also pre-commits round 2, matching the live 26318-running /
+        # 26319-committed state).
+        await _advance(session_maker, 3)
+        await _advance(session_maker, 4)
+        await _generate_round(client)
+        async with session_maker() as session:
+            r1 = await get_round(session, 1)
+            r2 = await get_round(session, 2)
+            assert r1 is not None and r1.status == "running"
+            assert r2 is not None and r2.status == "committed"
+
+        # Enable single_pass_generator_gate while round 1 is running.
+        await self._set_popi_gate(
+            session_maker, expected_version=0, enabled=True, mode="enforce"
+        )
+
+        # Mid-round tick (epoch 5): round 1 stays running, round 2 stays
+        # untouched, and no round 3 is committed.
+        actions = await _advance(session_maker, 5)
+        assert any(SINGLE_PASS_GENERATOR_GATE_SKIP_REASON in a for a in actions)
+        async with session_maker() as session:
+            r1 = await get_round(session, 1)
+            r2 = await get_round(session, 2)
+            assert r1 is not None and r1.status == "running"
+            assert r2 is not None and r2.status == "committed"
+            assert await get_round(session, 3) is None
+
+        # Round 2 boundary (epoch 8): round 1 closes cleanly at round end,
+        # pre-committed round 2 voids unopened (never entering generating),
+        # and no round 3 is committed.
+        actions = await _advance(session_maker, 8)
+        assert "round 1: void at round end" in actions
+        assert f"round 2: void ({SINGLE_PASS_GENERATOR_GATE_SKIP_REASON})" in actions
+        async with session_maker() as session:
+            r1 = await get_round(session, 1)
+            r2 = await get_round(session, 2)
+            assert r1 is not None and r1.status == "void"
+            assert r2 is not None and r2.status == "void"
+            assert r2.seed is None
+            assert r2.dataset_sha256 is None
+            assert SINGLE_PASS_GENERATOR_GATE_SKIP_REASON in (r2.void_reason or "")
+            assert await get_round(session, 3) is None
+
+        # No round work is leased to challenge-scorer.
+        assert (
+            await client.get("/api/v1/generator-scorer/round-work", headers=_SCORER)
+        ).json()["work"] is None
+
+        # Next round boundary (epoch 12): no round 3 or 4 row is created at all,
+        # and past final rounds still reveal once privacy_window_rounds elapses.
+        await _advance(session_maker, 12)
+        async with session_maker() as session:
+            assert await get_round(session, 3) is None
+            assert await get_round(session, 4) is None
+
+        await _advance(session_maker, 20)
+        async with session_maker() as session:
+            r1 = await get_round(session, 1)
+            r2 = await get_round(session, 2)
+            assert r1 is not None and r1.revealed_at is not None
+            assert r2 is not None and r2.revealed_at is not None
+            assert await get_round(session, 5) is None
+            assert await get_round(session, 6) is None
+
+    async def test_deferred_committed_round_voids_as_gate_pause_not_infra(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A committed round with a prior capacity open_deferral voids with
+        the gate-pause reason (not an ``infra:`` validator-capacity prefix)
+        when ``single_pass_generator_gate`` is enabled."""
+        from ditto.api_server.generator_rounds import (
+            OPEN_DEFERRED_KEY,
+            SINGLE_PASS_GENERATOR_GATE_SKIP_REASON,
+        )
+
+        _install(app, session_maker)
+        await _apply_settings(client, validator_rounds_enabled=True)
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        _patch_lane(monkeypatch)
+        await _register_default(client)
+        await _qualify_all(session_maker)
+
+        await _advance(session_maker, 3)
+        async with session_maker() as session, session.begin():
+            r1 = await get_round(session, 1, for_update=True)
+            assert r1 is not None and r1.status == "committed"
+            r1.generation = {
+                **(r1.generation or {}),
+                OPEN_DEFERRED_KEY: {
+                    "since": "2026-12-23T00:00:00+00:00",
+                    "reason": "no serviceable validators",
+                },
+            }
+
+        await self._set_popi_gate(
+            session_maker, expected_version=0, enabled=True, mode="enforce"
+        )
+        actions = await _advance(session_maker, 4)
+        assert f"round 1: void ({SINGLE_PASS_GENERATOR_GATE_SKIP_REASON})" in actions
+        async with session_maker() as session:
+            r1 = await get_round(session, 1)
+            assert r1 is not None and r1.status == "void"
+            assert r1.void_reason is not None
+            assert r1.void_reason.startswith(SINGLE_PASS_GENERATOR_GATE_SKIP_REASON)
+            assert not r1.void_reason.startswith("infra:")

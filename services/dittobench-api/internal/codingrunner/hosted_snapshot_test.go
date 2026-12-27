@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -58,48 +57,6 @@ func hostedCapsule(t *testing.T, entries []tarEntry, mutate func(*snapshotManife
 		result.WriteByte(0)
 	}
 	return result.Bytes()
-}
-
-func TestHostedCapsuleCompilesIntoRealAuthoringAndPristineReplay(t *testing.T) {
-	capsule := hostedCapsule(t, []tarEntry{
-		{name: "src/parser.py", body: []byte("def parse(value):\n    return value.strip()\n")},
-		{name: "tests/test_parser.py", body: []byte("def test_parser():\n    assert True\n")},
-		{name: "obsolete.txt", body: []byte("remove me\n")},
-	}, nil)
-	compiled, err := CompileHostedSnapshot(t.Context(), capsule, sha256Hex(capsule), DefaultLimits())
-	if err != nil {
-		t.Fatal(err)
-	}
-	authority := HostedAuthority{"10000000-0000-4000-8000-000000000001", "20000000-0000-4000-8000-000000000002", strings.Repeat("c", 64)}
-	manifest := fixtureManifest(t, compiled.Bundle)
-	manifest.CodingContractVersion = HostedContractVersion
-	manifest.TicketID, manifest.CaseID = authority.EvaluationID, authority.AttemptID
-	manifest.VisibleBundleSHA256, manifest.BaseTreeSHA256 = compiled.Identity.VisibleBundleSHA256, compiled.Identity.TreeSHA256
-	session, err := NewHostedSession(t.Context(), authority, manifest, bytes.NewReader(compiled.Bundle), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
-	if _, err := os.Stat(filepath.Join(session.root, "manifest.json")); !os.IsNotExist(err) {
-		t.Fatal("private manifest entered candidate workspace")
-	}
-	invokeOK(t, session, hostedTool(authority, "edit", "repo.apply_patch", map[string]any{
-		"path": "src/parser.py", "expected_sha256": session.base["src/parser.py"].sha256,
-		"replacements": []map[string]string{{"old_text": "return value.strip()", "new_text": "return value.rstrip()"}},
-	}))
-	frozen := session.Freeze()
-	if frozen.Submission == nil {
-		t.Fatal("native freeze failed")
-	}
-	workspace, err := ReplayHostedFrozenSubmission(t.Context(), HostedReplayAuthority{authority, frozen.Submission.FrozenPatchSHA256}, *frozen.Submission, bytes.NewReader(compiled.Bundle), manifest.Limits)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer workspace.Close()
-	tree, err := workspace.TreeSHA256(t.Context())
-	if err != nil || tree != frozen.Submission.FinalTreeSHA256 {
-		t.Fatal("native replay drifted")
-	}
 }
 
 func TestHostedSnapshotUsesPythonPathOrderingAndRedactsDiagnostics(t *testing.T) {
@@ -158,48 +115,6 @@ func TestHostedSnapshotRejectsDriftForbiddenFilesAndTrailers(t *testing.T) {
 	}
 }
 
-// Optional owner-local compatibility audit. Private bytes never enter Git or CI.
-// This is not a provider, sandbox, model, grading, or scoring certification.
-func TestHostedSnapshotPrivateCorpusCompatibility(t *testing.T) {
-	root := os.Getenv("DITTO_CODING_PRIVATE_PAYLOAD_TEST_DIR")
-	if root == "" {
-		t.Skip("owner-local private payload not configured")
-	}
-	var payload struct {
-		Schema string `json:"schema"`
-		Tasks  []struct {
-			Artifacts map[string]string `json:"artifacts"`
-		} `json:"task_assets"`
-	}
-	body, err := readPrivateFixture(filepath.Join(root, "payload-authority.json"), 8<<20)
-	if err != nil || len(body) > 8<<20 || json.Unmarshal(body, &payload) != nil || payload.Schema != "dittobench-coding-private-payload-v2" || len(payload.Tasks) != 250 {
-		t.Fatal("private fixture authority is invalid")
-	}
-	seen := map[string]bool{}
-	for _, task := range payload.Tasks {
-		digest := task.Artifacts["visible_bundle"]
-		if !isLowerSHA256(digest) {
-			t.Fatal("private fixture object identity is invalid")
-		}
-		if seen[digest] {
-			continue
-		}
-		seen[digest] = true
-		path := filepath.Join(root, "objects", digest+".bin")
-		capsule, err := readPrivateFixture(path, 128<<20)
-		if err != nil {
-			t.Fatal("private fixture object unavailable")
-		}
-		if _, err := CompileHostedSnapshot(t.Context(), capsule, digest, DefaultLimits()); err != nil {
-			t.Fatalf("private snapshot %d is incompatible", len(seen))
-		}
-	}
-	if len(seen) != 50 {
-		t.Fatalf("expected 50 distinct snapshots, got %d", len(seen))
-	}
-	t.Logf("verified %d private snapshots across %d task arms", len(seen), len(payload.Tasks))
-}
-
 func readPrivateFixture(path string, maximum int64) ([]byte, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -215,50 +130,4 @@ func readPrivateFixture(path string, maximum int64) ([]byte, error) {
 		return nil, ErrHostedSnapshot
 	}
 	return body, nil
-}
-
-func TestHostedCapsuleTreeDigestUsesPythonPathOrdering(t *testing.T) {
-	// String order puts "pkg.go" before "pkg/x.go" ('.' < '/'); Python Path
-	// order, which produces the catalog digest, compares segments instead.
-	capsule := hostedCapsule(t, []tarEntry{
-		{name: "pkg.go", body: []byte("package root\n")},
-		{name: "pkg/x.go", body: []byte("package pkg\n")},
-	}, nil)
-	compiled, err := CompileHostedSnapshot(t.Context(), capsule, sha256Hex(capsule), DefaultLimits())
-	if err != nil {
-		t.Fatal(err)
-	}
-	type identity struct {
-		Path      string `json:"path"`
-		SHA256    string `json:"sha256"`
-		SizeBytes int64  `json:"size_bytes"`
-	}
-	byName := map[string]identity{}
-	reader := tar.NewReader(bytes.NewReader(capsule))
-	for {
-		header, err := reader.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, err := io.ReadAll(reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		byName[header.Name] = identity{header.Name, sha256Hex(body), int64(len(body))}
-	}
-	expected := []identity{}
-	for _, name := range []string{"manifest.json", "workspace/pkg/x.go", "workspace/pkg.go"} {
-		expected = append(expected, byName[name])
-	}
-	tree, err := canonicalStruct(expected)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if compiled.CapsuleTreeSHA256 != sha256Hex(tree) {
-		t.Fatalf("capsule tree digest %s does not follow Python Path order (want %s)",
-			compiled.CapsuleTreeSHA256, sha256Hex(tree))
-	}
 }

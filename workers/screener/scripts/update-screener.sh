@@ -54,10 +54,10 @@ fi
 
 ensure_state_dir() {
   # The updater runs as root, but the worker atomically writes its settings
-  # cache and L2 audit data here. Repair ownership on every deploy, including
-  # the no-op fast path, so a legacy root-created directory cannot pin the
-  # worker to bootstrap settings.
-  install -d -o "$SCREENER_USER" -g "$SCREENER_GROUP" -m 0750 "$gc_state_dir"
+  # cache, BuildKit config, and L2 audit data here. Repair ownership on every
+  # deploy, including the no-op fast path, so a legacy root-created directory
+  # cannot pin the worker to bootstrap settings.
+  install -d -o "$SCREENER_USER" -g "$SCREENER_GROUP" -m 0750 "$gc_state_dir" "$gc_state_dir/docker"
 }
 
 ensure_enabled() {
@@ -87,88 +87,42 @@ record_l2_mode() {
   printf '%s\n' "$1" >"$l2_mode_marker"
 }
 
-ensure_imds_guard() {
-  # Block the GCE metadata server (169.254.169.254) from Docker container/build
-  # networks. A submission-controlled Dockerfile builds and runs with network
-  # access; left open, a hostile RUN step mints the VM's attached-SA token (the
-  # shared platform runtime SA) and reads platform/validator secrets. Container
-  # and build traffic to metadata traverses the FORWARD path (DOCKER-USER chain);
-  # the host's own gcloud uses OUTPUT and is unaffected. GCE also uses the same
-  # IP as the VM's DNS resolver, so TCP/UDP 53 must remain reachable from Docker.
-  #
-  # bootstrap-screener.sh installs the same guard at fleet first boot; running it
-  # here too means every deploy re-ensures it on the pet VM (hand-provisioned,
-  # never ran bootstrap) and self-heals any instance where it drifted. Idempotent
-  # and file-diff gated so a no-op deploy neither reloads systemd nor restarts the
-  # worker — no downtime. Docker requires iptables, so it is always present here.
-  local guard_bin=/usr/local/sbin/ditto-imds-guard
-  local guard_unit=/etc/systemd/system/ditto-imds-guard.service
-  local tmp changed=0
-  tmp="$(mktemp)"
-  cat >"$tmp" <<'GUARD'
-#!/usr/bin/env bash
-set -euo pipefail
-# DOCKER-USER is created by dockerd; ensure it exists before inserting.
-iptables -N DOCKER-USER 2>/dev/null || true
-# Keep the policy in a dedicated chain so DNS exceptions precede the metadata
-# drop unambiguously. Build a unique replacement first so the active policy is
-# never flushed in place and metadata stays protected throughout the swap.
-guard_tmp="DITTO-IMDS-GUARD-$$"
-iptables -N "$guard_tmp"
-iptables -A "$guard_tmp" -p udp -d 169.254.169.254/32 --dport 53 -j ACCEPT
-iptables -A "$guard_tmp" -p tcp -d 169.254.169.254/32 --dport 53 -j ACCEPT
-iptables -A "$guard_tmp" -d 169.254.169.254/32 -j DROP
-iptables -I DOCKER-USER 1 -j "$guard_tmp"
-# RootlessKit/slirp traffic originates from an unprivileged host process and
-# traverses OUTPUT, not DOCKER-USER. Preserve metadata DNS, but deny every
-# non-root host process the metadata API and attached service-account token.
-iptables -I OUTPUT 1 -m owner ! --uid-owner 0 -d 169.254.169.254/32 -j "$guard_tmp"
-# The replacement now protects metadata. Remove the DNS-breaking legacy rule
-# and old jump before renaming the referenced replacement to the stable name.
-while iptables -D DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null; do :; done
-while iptables -D DOCKER-USER -j DITTO-IMDS-GUARD 2>/dev/null; do :; done
-while iptables -D OUTPUT -m owner ! --uid-owner 0 -d 169.254.169.254/32 -j DITTO-IMDS-GUARD 2>/dev/null; do :; done
-iptables -F DITTO-IMDS-GUARD 2>/dev/null || true
-iptables -X DITTO-IMDS-GUARD 2>/dev/null || true
-iptables -E "$guard_tmp" DITTO-IMDS-GUARD
-
-GUARD
-  if ! cmp -s "$tmp" "$guard_bin"; then
-    install -m 0755 "$tmp" "$guard_bin"
+ensure_egress_guard() {
+  # Reconcile the dedicated executor egress guard (blocking loopback, IMDS
+  # except DNS 53, RFC1918, and CGNAT for the unprivileged ditto-builder UID)
+  # and ensure the legacy rootful-Docker daemon and its docker.service-bound
+  # IMDS unit remain disabled.
+  local guard_src="$source_dir/deploy/executor-egress-guard.sh"
+  local unit_src="$source_dir/deploy/ditto-screener-egress-guard.service"
+  local guard_bin=/usr/local/sbin/ditto-screener-egress-guard
+  local guard_unit=/etc/systemd/system/ditto-screener-egress-guard.service
+  local changed=0
+  if [[ ! -f "$guard_src" || ! -f "$unit_src" ]]; then
+    echo "required egress guard artifacts are missing under $source_dir/deploy" >&2
+    return 1
+  fi
+  if ! cmp -s "$guard_src" "$guard_bin" 2>/dev/null; then
+    install -o root -g root -m 0755 "$guard_src" "$guard_bin"
     changed=1
   fi
-  rm -f "$tmp"
-  tmp="$(mktemp)"
-  cat >"$tmp" <<'UNIT'
-[Unit]
-Description=Block cloud metadata (IMDS) from Docker container/build networks
-After=docker.service
-Wants=docker.service
-PartOf=docker.service
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/local/sbin/ditto-imds-guard
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-  if ! cmp -s "$tmp" "$guard_unit"; then
-    install -m 0644 "$tmp" "$guard_unit"
+  if ! cmp -s "$unit_src" "$guard_unit" 2>/dev/null; then
+    install -o root -g root -m 0644 "$unit_src" "$guard_unit"
     changed=1
   fi
-  rm -f "$tmp"
-  # Applying the rule is the security control: fail the deploy if it cannot be
-  # installed rather than run a worker exposed to metadata exfil.
   if [[ "$changed" -eq 1 ]]; then
     systemctl daemon-reload
-    systemctl restart ditto-imds-guard.service
+    systemctl restart ditto-screener-egress-guard.service
   else
-    systemctl start ditto-imds-guard.service
+    systemctl start ditto-screener-egress-guard.service
   fi
-  systemctl is-enabled --quiet ditto-imds-guard.service 2>/dev/null \
-    || systemctl enable ditto-imds-guard.service >/dev/null
+  systemctl is-enabled --quiet ditto-screener-egress-guard.service 2>/dev/null \
+    || systemctl enable ditto-screener-egress-guard.service >/dev/null
+  # Disable legacy rootful Docker and its IMDS guard when rootless is enforced.
+  if require_rootless_docker_enabled; then
+    systemctl disable --now docker.service docker.socket >/dev/null 2>&1 || true
+    systemctl disable --now ditto-imds-guard.service >/dev/null 2>&1 || true
+    gpasswd -d "$SCREENER_USER" docker >/dev/null 2>&1 || true
+  fi
 }
 
 probe_docker_dns() {
@@ -191,14 +145,29 @@ env_value() {
   sed -n "s/^${key}=//p" "$env_file" | tail -n 1
 }
 
+require_rootless_docker_enabled() {
+  local raw lowered
+  raw="$(env_value SCREENER_REQUIRE_ROOTLESS_DOCKER)"
+  lowered="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+  # Match ditto_screener.config.ScreenerConfig.require_rootless_docker default
+  # (True): unset fails closed and requires a rootless Docker endpoint.
+  case "$lowered" in
+    0|false|no|off) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 configure_docker_endpoint() {
-  local docker_host require_rootless security_options
+  local docker_host security_options
   docker_host="$(env_value SCREENER_DOCKER_HOST)"
-  require_rootless="$(env_value SCREENER_REQUIRE_ROOTLESS_DOCKER)"
   if [[ -n "$docker_host" ]]; then
     export DOCKER_HOST="$docker_host"
   fi
-  if [[ "$require_rootless" == "1" || "$require_rootless" == "true" ]]; then
+  if require_rootless_docker_enabled; then
+    if [[ -z "${DOCKER_HOST:-}" || "${DOCKER_HOST}" == "unix:///var/run/docker.sock" || "${DOCKER_HOST}" == "unix:///run/docker.sock" ]]; then
+      echo "refusing rootful or unset DOCKER_HOST (${DOCKER_HOST:-<unset>}) while rootless Docker is required" >&2
+      return 1
+    fi
     security_options="$(docker info --format '{{json .SecurityOptions}}')"
     if [[ "$security_options" != *rootless* ]]; then
       echo "configured Docker endpoint is not rootless" >&2
@@ -347,8 +316,8 @@ maintain_daemon_config() {
   # between updater passes. Docker is only restarted when the config actually
   # changes; a killed in-flight build reports retryable-infra and the lease
   # requeues the submission.
-  local source target daemon_unit owner group executor_home
-  if [[ -n "${DOCKER_HOST:-}" ]]; then
+  local source target daemon_unit owner group executor_home owner_uid user_runtime_dir
+  if [[ -n "${DOCKER_HOST:-}" ]] || require_rootless_docker_enabled; then
     source="$source_dir/deploy/rootless-daemon.json"
     # Must match install-rootless-docker.sh's daemon_root exactly. Maintaining
     # a lookalike file under the worker checkout would restart the daemon while
@@ -367,13 +336,70 @@ maintain_daemon_config() {
       echo "invalid rootless executor daemon identity" >&2
       return 1
     fi
-  else
-    source="$source_dir/deploy/daemon.json"
-    target="/etc/docker/daemon.json"
-    daemon_unit="docker"
-    owner="root"
-    group="root"
+    [[ -f "$source" ]] || return 0
+    if cmp -s "$source" "$target" 2>/dev/null; then
+      return 0
+    fi
+    if ! dockerd --validate --config-file "$source"; then
+      echo "deploy/rootless-daemon.json failed dockerd validation; keeping current config" >&2
+      return 1
+    fi
+    if build_in_flight; then
+      echo "deferring rootless-daemon.json apply: a screening build is in flight" >&2
+      return 0
+    fi
+    owner_uid="$(id -u "$owner")"
+    user_runtime_dir="/run/user/$owner_uid"
+    local previous_config staged_config had_previous=false
+    previous_config="$(mktemp)"
+    if [[ -e "$target" ]]; then
+      cp -p "$target" "$previous_config"
+      had_previous=true
+    fi
+    if ! staged_config="$(mktemp "${target}.XXXXXX")"; then
+      rm -f "$previous_config"
+      return 1
+    fi
+    if ! install -o "$owner" -g "$group" -m 0640 "$source" "$staged_config" \
+      || ! mv -f -- "$staged_config" "$target"; then
+      rm -f "$staged_config" "$previous_config"
+      return 1
+    fi
+    # ditto-screener-docker is a user systemd unit owned by $owner (see
+    # install-rootless-docker.sh); restart it through that user manager.
+    if ! runuser -u "$owner" -- env \
+      "HOME=$executor_home" \
+      "XDG_RUNTIME_DIR=$user_runtime_dir" \
+      "DBUS_SESSION_BUS_ADDRESS=unix:path=$user_runtime_dir/bus" \
+      systemctl --user restart "$daemon_unit"; then
+      if [[ "$had_previous" == true ]]; then
+        if staged_config="$(mktemp "${target}.XXXXXX")" \
+          && install -o "$owner" -g "$group" -m 0640 "$previous_config" "$staged_config" \
+          && mv -f -- "$staged_config" "$target"; then
+          :
+        else
+          rm -f "${staged_config:-}"
+        fi
+      else
+        rm -f "$target"
+      fi
+      rm -f "$previous_config"
+      runuser -u "$owner" -- env \
+        "HOME=$executor_home" \
+        "XDG_RUNTIME_DIR=$user_runtime_dir" \
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=$user_runtime_dir/bus" \
+        systemctl --user start "$daemon_unit" >/dev/null 2>&1 || true
+      return 1
+    fi
+    rm -f "$previous_config"
+    return 0
   fi
+
+  source="$source_dir/deploy/daemon.json"
+  target="/etc/docker/daemon.json"
+  daemon_unit="docker"
+  owner="root"
+  group="root"
   [[ -f "$source" ]] || return 0
   if cmp -s "$source" "$target" 2>/dev/null; then
     return 0
@@ -388,8 +414,6 @@ maintain_daemon_config() {
   fi
   install -o "$owner" -g "$group" -m 0640 "$source" "$target"
   systemctl restart "$daemon_unit"
-  # Requires=docker.service can propagate the stop to the worker; make sure
-  # it is running again (no-op when the restart left it untouched).
   systemctl start "$SCREENER_UNIT"
 }
 
@@ -436,10 +460,10 @@ if [[ "$(env_value SCREENER_REMOTE_BUILD_MODE)" != "off" ]]; then
   remote_build_mode_changed=true
 fi
 
-# Ensure the metadata guard before any path that could (re)start the worker or
-# leave it running — runs on both the fast path and a full deploy so a pet VM
-# that never had it, or an instance where it drifted, is protected every deploy.
-ensure_imds_guard
+# Ensure the egress guard before any path that could (re)start the worker or
+# leave it running — runs on both the fast path and a full deploy so any
+# instance where it drifted stays protected and rootful docker.service stays off.
+ensure_egress_guard
 probe_docker_dns
 
 deployed_sha=""

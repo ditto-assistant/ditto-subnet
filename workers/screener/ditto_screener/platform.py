@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from ditto_screener.enrollment import (
     NodeCredential,
     load_node_credential,
+    parse_capability_tokens,
     refresh_signing_message,
     store_node_credential,
 )
@@ -200,10 +201,19 @@ class PlatformClient:
         self._config = config
         self._client = client
         self._base = config.platform_api_url.rstrip("/")
+        self._api_token = config.api_token
+        self._capability_tokens: dict[str, str] = {}
         self._headers = {
-            "Authorization": f"Bearer {config.api_token}",
+            "Authorization": f"Bearer {self._api_token}",
             "X-Screener-Hotkey": config.screener_hotkey,
         }
+        if config.node_credential_file:
+            try:
+                credential = load_node_credential(config.node_credential_file)
+            except Exception:  # noqa: BLE001 - validated on first auth call
+                pass
+            else:
+                self._apply_loaded_credential(credential)
         self._keypair = keypair
         self._credential_lock = asyncio.Lock()
         self._review_settings_cache = ReviewSettingsCache(
@@ -215,22 +225,45 @@ class PlatformClient:
             "bootstrap"
         )
 
-    async def _auth_headers(self) -> dict[str, str]:
+    def _apply_loaded_credential(self, credential: NodeCredential) -> None:
+        self._api_token = credential.api_token
+        self._capability_tokens = dict(credential.capability_tokens)
+        self._headers["Authorization"] = f"Bearer {self._api_token}"
+
+    def _headers_for(self, capability: str | None = None) -> dict[str, str]:
+        """Build auth headers using the capability-scoped token when present."""
+        token = (
+            self._capability_tokens.get(capability) if capability is not None else None
+        )
+        if capability is not None and self._capability_tokens and token is None:
+            raise PlatformAuthUnavailable(
+                f"no capability token issued for '{capability}'"
+            )
+        if token is None:
+            token = self._api_token
+        return {
+            "Authorization": f"Bearer {token}",
+            "X-Screener-Hotkey": self._config.screener_hotkey,
+        }
+
+    async def _auth_headers(self, capability: str | None = None) -> dict[str, str]:
         """Return current auth, rotating enrolled-node authority before expiry."""
         path = self._config.node_credential_file
         if path is None:
-            return dict(self._headers)
+            return self._headers_for(capability)
         async with self._credential_lock:
-            return await self._refresh_auth_headers(Path(path))
+            await self._refresh_auth_headers(Path(path))
+            return self._headers_for(capability)
 
     async def conversation_request(
         self, path: str, payload: dict[str, Any] | None = None
     ) -> Any:
         """One dispatch only; an uncertain claim or result is never replayed."""
+        capability = "verdict" if path.endswith("/result") else "queue"
         response = await self._client.post(
             self._base + _PREFIX + "/conversation-assessments" + path,
             json=payload,
-            headers=await self._auth_headers(),
+            headers=await self._auth_headers(capability),
             timeout=30,
         )
         if response.status_code != 200:
@@ -245,7 +278,7 @@ class PlatformClient:
         # competing for the node-wide rotation lock.
         credential = load_node_credential(path)
         if not _credential_needs_rotation(credential):
-            self._headers["Authorization"] = f"Bearer {credential.api_token}"
+            self._apply_loaded_credential(credential)
             return dict(self._headers)
         lock_path = path.with_name(f".{path.name}.refresh.lock")
         async with _node_credential_flock(
@@ -255,7 +288,7 @@ class PlatformClient:
             # A peer may have completed the rotation while this worker waited.
             credential = load_node_credential(path)
             if not _credential_needs_rotation(credential):
-                self._headers["Authorization"] = f"Bearer {credential.api_token}"
+                self._apply_loaded_credential(credential)
                 return dict(self._headers)
             if self._keypair is None:
                 raise PlatformAuthUnavailable(
@@ -296,6 +329,11 @@ class PlatformClient:
                 raise PlatformError(
                     "screener node credential refresh failed"
                 ) from error
+            if response.status_code in {401, 403}:
+                raise PlatformAuthUnavailable(
+                    "screener node credential refresh rejected "
+                    f"({response.status_code}); credential revoked or unauthorized"
+                )
             if response.status_code != 200:
                 raise PlatformError(
                     "screener node credential refresh rejected "
@@ -303,10 +341,14 @@ class PlatformClient:
                 )
             try:
                 body = response.json()
+                capability_tokens = parse_capability_tokens(
+                    body.get("capability_tokens")
+                )
                 rotated = NodeCredential.model_validate(
                     {
                         **credential.model_dump(mode="python"),
                         "api_token": body["api_token"],
+                        "capability_tokens": capability_tokens,
                         "expires_at": body["expires_at"],
                         "pending_refresh_id": None,
                     }
@@ -316,7 +358,7 @@ class PlatformClient:
                     "screener node credential refresh response is invalid"
                 ) from error
             store_node_credential(path, rotated)
-            self._headers["Authorization"] = f"Bearer {rotated.api_token}"
+            self._apply_loaded_credential(rotated)
             return dict(self._headers)
 
     @property
@@ -337,7 +379,7 @@ class PlatformClient:
             response = await self._client.get(
                 url,
                 params={"instance_id": instance_id},
-                headers=await self._auth_headers(),
+                headers=await self._auth_headers("queue"),
             )
             if response.status_code != 200:
                 raise PlatformError(
@@ -380,6 +422,77 @@ class PlatformClient:
             self._review_settings_fetched_at = now
             return bootstrap
 
+    async def _request_with_transient_retries(
+        self,
+        method: str,
+        url: str,
+        *,
+        operation: str,
+        capability: str | None = None,
+        accepted_status: int = 200,
+        transport_verb: str = "fetch",
+        include_error_body: bool = True,
+        include_transport_detail: bool = True,
+        retry_delays: tuple[float, ...] | None = None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        """Retry an idempotent post-claim Platform request across transient faults.
+
+        Production 2026-12-05: a Platform deploy reloaded the single ditto-api
+        process 111ms before an in-flight ``POST /claim`` returned 200. The
+        worker's immediate ``GET /agent/{id}/artifact`` hit nginx 502 with zero
+        retries and parked the submission as ``worker-platform-request-failed``,
+        while ``submit_result`` waited out the exact same 29s restart to deliver
+        that failure.
+        """
+        delays = (
+            _TRANSIENT_PLATFORM_RETRY_DELAYS if retry_delays is None else retry_delays
+        )
+        last_error = f"{operation} did not run"
+        last_cause: BaseException | None = None
+        for retry_index in range(len(delays) + 1):
+            try:
+                headers = await self._auth_headers(capability)
+            except PlatformAuthUnavailable:
+                raise
+            except PlatformError as error:
+                last_error = f"{operation} auth refresh failed: {error}"
+                last_cause = error
+                transient = True
+            else:
+                try:
+                    resp = await self._client.request(
+                        method,
+                        url,
+                        headers=headers,
+                        **kwargs,
+                    )
+                except httpx.HTTPError as error:
+                    last_error = (
+                        f"{operation} {transport_verb} failed: {error}"
+                        if include_transport_detail
+                        else f"{operation} {transport_verb} failed"
+                    )
+                    last_cause = error
+                    transient = True
+                else:
+                    if resp.status_code == accepted_status:
+                        return resp
+                    body_suffix = f": {resp.text[:200]}" if include_error_body else ""
+                    last_error = (
+                        f"{operation} rejected ({resp.status_code}){body_suffix}"
+                    )
+                    last_cause = None
+                    transient = _is_transient_platform_status(resp.status_code)
+            if not transient or retry_index >= len(delays):
+                if last_cause is not None:
+                    raise PlatformError(last_error) from last_cause
+                raise PlatformError(last_error)
+            delay = delays[retry_index]
+            logger.warning("%s; retrying in %.0fs", last_error, delay)
+            await asyncio.sleep(delay)
+        raise PlatformError(last_error)  # pragma: no cover
+
     async def get_review_settings_revision(
         self, revision: int
     ) -> EffectiveReviewSettings:
@@ -390,17 +503,12 @@ class PlatformClient:
         bound into its lease or it fails closed.
         """
         url = f"{self._base}{_PREFIX}/review-settings/revisions/{revision}"
-        try:
-            response = await self._client.get(url, headers=await self._auth_headers())
-        except httpx.HTTPError as error:
-            raise PlatformError(
-                f"review settings revision fetch failed: {error}"
-            ) from error
-        if response.status_code != 200:
-            raise PlatformError(
-                "review settings revision rejected "
-                f"({response.status_code}): {response.text[:200]}"
-            )
+        response = await self._request_with_transient_retries(
+            "GET",
+            url,
+            operation="review settings revision",
+            capability="queue",
+        )
         try:
             return EffectiveReviewSettings.model_validate_json(response.text)
         except ValueError as error:
@@ -417,7 +525,7 @@ class PlatformClient:
             resp = await self._client.post(
                 url,
                 json=request.model_dump(mode="json"),
-                headers=await self._auth_headers(),
+                headers=await self._auth_headers("heartbeat"),
             )
         except httpx.HTTPError as error:
             raise PlatformError(f"screener heartbeat failed: {error}") from error
@@ -436,7 +544,7 @@ class PlatformClient:
             resp = await self._client.post(
                 url,
                 json=request.model_dump(mode="json"),
-                headers=await self._auth_headers(),
+                headers=await self._auth_headers("verdict"),
             )
         except httpx.HTTPError as error:
             raise PlatformError(f"shadow review submission failed: {error}") from error
@@ -455,7 +563,7 @@ class PlatformClient:
             resp = await self._client.post(
                 url,
                 json=request.model_dump(mode="json"),
-                headers=await self._auth_headers(),
+                headers=await self._auth_headers("verdict"),
             )
         except httpx.HTTPError as error:
             raise PlatformError(f"review usage submission failed: {error}") from error
@@ -474,7 +582,7 @@ class PlatformClient:
             resp = await self._client.post(
                 url,
                 json=request.model_dump(mode="json"),
-                headers=await self._auth_headers(),
+                headers=await self._auth_headers("verdict"),
             )
         except httpx.HTTPError as error:
             raise PlatformError(f"probe battery submission failed: {error}") from error
@@ -493,7 +601,7 @@ class PlatformClient:
             resp = await self._client.get(
                 url,
                 params={"limit": 1, "policy_only": "true"},
-                headers=await self._auth_headers(),
+                headers=await self._auth_headers("queue"),
             )
         except httpx.HTTPError as e:
             raise PlatformError(f"screening policy check failed: {e}") from e
@@ -529,7 +637,7 @@ class PlatformClient:
         }
         try:
             resp = await self._client.post(
-                url, params=params, headers=await self._auth_headers()
+                url, params=params, headers=await self._auth_headers("queue")
             )
         except httpx.HTTPError as e:
             raise PlatformError(f"screening claim failed: {e}") from e
@@ -574,18 +682,13 @@ class PlatformClient:
         else is refused so a stale or crossed packet can never scope a review.
         """
         url = f"{self._base}{_PREFIX}/agent/{agent_id}/review-lineage"
-        try:
-            resp = await self._client.post(
-                url,
-                headers=await self._auth_headers(),
-                params={"attempt_id": str(attempt_id)},
-            )
-        except httpx.HTTPError as e:
-            raise PlatformError(f"lineage packet fetch failed: {e}") from e
-        if resp.status_code != 200:
-            raise PlatformError(
-                f"lineage packet rejected ({resp.status_code}): {resp.text[:200]}"
-            )
+        resp = await self._request_with_transient_retries(
+            "POST",
+            url,
+            operation="lineage packet",
+            capability="download",
+            params={"attempt_id": str(attempt_id)},
+        )
         try:
             packet = ReviewLineagePacket.model_validate(resp.json())
         except (ValueError, ValidationError) as error:
@@ -610,16 +713,13 @@ class PlatformClient:
         """
         url = f"{self._base}{_PREFIX}/agent/{agent_id}/artifact"
         params = {"attempt_id": str(attempt_id)} if attempt_id is not None else None
-        try:
-            resp = await self._client.get(
-                url, headers=await self._auth_headers(), params=params
-            )
-        except httpx.HTTPError as e:
-            raise PlatformError(f"artifact fetch failed: {e}") from e
-        if resp.status_code != 200:
-            raise PlatformError(
-                f"artifact rejected ({resp.status_code}): {resp.text[:200]}"
-            )
+        resp = await self._request_with_transient_retries(
+            "GET",
+            url,
+            operation="artifact",
+            capability="download",
+            params=params,
+        )
         return ArtifactResponse.model_validate(resp.json())
 
     async def claim_l2_report_canary(
@@ -645,7 +745,7 @@ class PlatformClient:
                     "settings_checksum": settings_checksum,
                     "accepts_review_settings_override": True,
                 },
-                headers=await self._auth_headers(),
+                headers=await self._auth_headers("queue"),
             )
         except httpx.HTTPError as error:
             raise PlatformError(f"L2 canary claim failed: {error}") from error
@@ -679,20 +779,26 @@ class PlatformClient:
         last_error = "L2 canary completion did not run"
         for retry_index in range(len(_TRANSIENT_PLATFORM_RETRY_DELAYS) + 1):
             try:
-                resp = await self._client.post(
-                    url, json=body, headers=await self._auth_headers()
-                )
-            except httpx.HTTPError as error:
-                last_error = f"L2 canary completion failed: {error}"
+                headers = await self._auth_headers("verdict")
+            except PlatformAuthUnavailable:
+                raise
+            except PlatformError as error:
+                last_error = f"L2 canary completion auth refresh failed: {error}"
                 transient = True
             else:
-                if resp.status_code == 200:
-                    return
-                last_error = (
-                    f"L2 canary completion rejected ({resp.status_code}): "
-                    f"{resp.text[:200]}"
-                )
-                transient = _is_transient_platform_status(resp.status_code)
+                try:
+                    resp = await self._client.post(url, json=body, headers=headers)
+                except httpx.HTTPError as error:
+                    last_error = f"L2 canary completion failed: {error}"
+                    transient = True
+                else:
+                    if resp.status_code == 200:
+                        return
+                    last_error = (
+                        f"L2 canary completion rejected ({resp.status_code}): "
+                        f"{resp.text[:200]}"
+                    )
+                    transient = _is_transient_platform_status(resp.status_code)
             if not transient or retry_index >= len(_TRANSIENT_PLATFORM_RETRY_DELAYS):
                 raise PlatformError(last_error)
             delay = _TRANSIENT_PLATFORM_RETRY_DELAYS[retry_index]
@@ -720,26 +826,25 @@ class PlatformClient:
         A rejected or lost write leaves the Platform readiness view as
         `not_recorded`; it never creates a synthetic pass.
         """
-        try:
-            response = await self._client.post(
-                f"{self._base}{_PREFIX}/agent/{agent_id}/verification-receipts",
-                json={
-                    "attempt_id": str(attempt_id),
-                    "artifact_sha256": artifact_sha256,
-                    "policy_version": policy_version,
-                    "check_code": check_code,
-                    "evidence_sha256": evidence_sha256,
-                    "image_sha256": image_sha256,
-                },
-                headers=await self._auth_headers(),
-                timeout=30,
-            )
-        except httpx.HTTPError as error:
-            raise PlatformError("verification receipt transport failed") from error
-        if response.status_code != 204:
-            raise PlatformError(
-                f"verification receipt rejected ({response.status_code})"
-            )
+        await self._request_with_transient_retries(
+            "POST",
+            f"{self._base}{_PREFIX}/agent/{agent_id}/verification-receipts",
+            operation="verification receipt",
+            capability="verdict",
+            accepted_status=204,
+            transport_verb="transport",
+            include_error_body=False,
+            include_transport_detail=False,
+            json={
+                "attempt_id": str(attempt_id),
+                "artifact_sha256": artifact_sha256,
+                "policy_version": policy_version,
+                "check_code": check_code,
+                "evidence_sha256": evidence_sha256,
+                "image_sha256": image_sha256,
+            },
+            timeout=30,
+        )
 
     async def submit_result(
         self,
@@ -821,7 +926,7 @@ class PlatformClient:
         response_lost = False
         for retry_index in range(len(_TRANSIENT_PLATFORM_RETRY_DELAYS) + 1):
             try:
-                headers = await self._auth_headers()
+                headers = await self._auth_headers("verdict")
             except PlatformAuthUnavailable as error:
                 last_error = f"verdict auth refresh failed: {error}"
                 if not request_sent:
@@ -893,13 +998,14 @@ class PlatformClient:
         )
         base_url = f"{self._base}{_PREFIX}/agent/{agent_id}/screened-image-upload"
         upload: ScreenedImageUploadResponse | None = None
+        # --- Screener worker upload path uses capability="image_upload" ---
         try:
             response = await self._image_request(
                 "POST",
                 base_url,
                 operation="image upload initiate",
                 json=request.model_dump(mode="json"),
-                headers=await self._auth_headers(),
+                auth_capability="image_upload",
                 transient_retry_delays=_IMAGE_INIT_RETRY_DELAYS,
                 fleet_owned=True,
             )
@@ -930,7 +1036,7 @@ class PlatformClient:
                         f"{base_url}/{upload.image_upload_id}/part",
                         operation=f"image part {part_number} mint",
                         json=part_request.model_dump(mode="json"),
-                        headers=await self._auth_headers(),
+                        auth_capability="image_upload",
                         transient_retry_delays=_TRANSIENT_PLATFORM_RETRY_DELAYS,
                         fleet_owned=True,
                     )
@@ -977,7 +1083,7 @@ class PlatformClient:
                 f"{base_url}/{upload.image_upload_id}/complete",
                 operation="image upload complete",
                 json=complete.model_dump(mode="json"),
-                headers=await self._auth_headers(),
+                auth_capability="image_upload",
                 transient_retry_delays=_IMAGE_COMPLETE_RETRY_DELAYS,
             )
             ScreenedImageUploadCompleteResponse.model_validate(
@@ -1002,6 +1108,7 @@ class PlatformClient:
         url: str,
         *,
         operation: str,
+        auth_capability: str | None = None,
         accepted: frozenset[int] = frozenset({200}),
         transient_retry_delays: tuple[float, ...] = (),
         fleet_owned: bool = False,
@@ -1015,12 +1122,15 @@ class PlatformClient:
         automatically. Every other failure is a plain :class:`PlatformError`.
         """
         for attempt in range(len(transient_retry_delays) + 1):
+            request_kwargs = dict(kwargs)
+            if auth_capability is not None:
+                request_kwargs["headers"] = await self._auth_headers(auth_capability)
             try:
                 response = await self._client.request(
                     method,
                     url,
                     timeout=_IMAGE_REQUEST_TIMEOUT,
-                    **kwargs,
+                    **request_kwargs,
                 )
             except httpx.TransportError as error:
                 if attempt < len(transient_retry_delays):
@@ -1063,7 +1173,7 @@ class PlatformClient:
                 f"{base_url}/{upload.image_upload_id}/abort",
                 operation="image upload abort",
                 json=request.model_dump(mode="json"),
-                headers=await self._auth_headers(),
+                auth_capability="image_upload",
             )
             ScreenedImageUploadAbortResponse.model_validate(response.json())
         except PlatformError as error:

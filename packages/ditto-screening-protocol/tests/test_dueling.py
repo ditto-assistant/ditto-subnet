@@ -17,18 +17,19 @@ import pytest
 from pydantic import ValidationError
 
 from ditto_screening_protocol.dueling import (
-    DUELING_COLUMN_WEIGHT,
+    DUELING_HELD_OUT_MIN_BENCH_VERSION,
     DUELING_MIN_BENCH_VERSION,
-    DUELING_SLICE_CASES_PER_COLUMN,
-    DUELING_SLICE_COLUMNS,
-    DUELING_SLICE_CONTRACT,
-    DUELING_SLICE_MODE,
+    DUELING_REALIZED_MIN_BENCH_VERSION,
     DuelingColumnAggregate,
     DuelingColumnPin,
+    DuelingRealizationDetails,
     DuelingReport,
+    DuelingWeighting,
     dueling_composite,
     dueling_composite_stderr,
+    dueling_datagen_qualifier,
     is_dueling_bench_version,
+    is_realized_bench_version,
     season_commitment,
     season_seed,
     slice_seed,
@@ -45,15 +46,6 @@ def _load(name: str) -> dict[str, Any]:
 
 def _bits(x: float) -> bytes:
     return struct.pack(">d", x)
-
-
-def test_contract_constants() -> None:
-    assert DUELING_MIN_BENCH_VERSION == 16
-    assert DUELING_SLICE_COLUMNS == 5
-    assert DUELING_SLICE_CASES_PER_COLUMN == 35
-    assert DUELING_COLUMN_WEIGHT * DUELING_SLICE_COLUMNS == 0.5
-    assert DUELING_SLICE_CONTRACT == "dittobench-dueling-slice/v1"
-    assert DUELING_SLICE_MODE == "dueling-slice-v1"
 
 
 def test_dueling_bench_version_is_a_floor() -> None:
@@ -110,13 +102,6 @@ def test_column_with_no_cases_has_zero_sums() -> None:
     assert empty.mean() == 0
 
 
-def test_season_index_must_be_u64() -> None:
-    with pytest.raises(ValueError):
-        season_commitment(-1, b"\x01" * 32)
-    with pytest.raises(ValueError):
-        season_commitment(1 << 64, b"\x01" * 32)
-
-
 def test_slice_seed_refuses_bad_inputs() -> None:
     seed = season_seed(1, b"\x01" * 32, "0x" + "ab" * 32)
     for bad_seed in ["", seed.upper(), seed[:63], "0x" + seed[2:]]:
@@ -127,20 +112,6 @@ def test_slice_seed_refuses_bad_inputs() -> None:
             slice_seed(seed, bad_run, "c0")
     with pytest.raises(ValueError):
         slice_seed(seed, 1, "")
-
-
-def test_composite_vectors_bit_for_bit() -> None:
-    vectors = _load("dueling_composite_vectors.json")["composites"]
-    assert len(vectors) >= 10
-    for v in vectors:
-        columns = [DuelingColumnAggregate.model_validate(c) for c in v["columns"] or []]
-        mask = frozenset(v["mask"] or [])
-        got = dueling_composite(v["datagen_raw"], v["datagen_gate"], columns, mask)
-        assert _bits(got) == _bits(v["composite"]), v["name"]
-        se = dueling_composite_stderr(
-            v["datagen_stderr"], v["datagen_gate"], columns, mask
-        )
-        assert _bits(se) == _bits(v["composite_stderr"]), v["name"]
 
 
 def _report(**overrides: Any) -> dict[str, Any]:
@@ -192,16 +163,43 @@ def _report(**overrides: Any) -> dict[str, Any]:
     return report
 
 
-def test_report_self_and_pair_masks() -> None:
-    report = DuelingReport.model_validate(_report())
-    # Self-mask drops c0: 0.6 x 0.8 + 0.1 x (0.25 + 1 + 0.5 + 0).
-    assert report.self_composite() == pytest.approx(0.6 * 0.8 + 0.1 * 1.75)
-    # Pair-mask with o3 also drops c2; its weight returns to the datagen half.
-    assert report.composite(frozenset({"coldkey:o1", "coldkey:o3"})) == pytest.approx(
-        0.7 * 0.8 + 0.1 * 0.75
-    )
-    # The empty owner key is never masked.
-    assert report.composite(frozenset({""})) == report.composite(frozenset())
+def _v19_report(**overrides: Any) -> dict[str, Any]:
+    raw = overrides.pop("datagen_raw", 0.6)
+    fields: dict[str, Any] = {
+        "column_weight": 0.15,
+        "datagen_raw": raw,
+        "datagen_qualifier": dueling_datagen_qualifier(19, raw),
+    }
+    fields.update(overrides)
+    return _report(**fields)
+
+
+def test_v19_report_masks_and_qualifier() -> None:
+    report = DuelingReport.model_validate(_v19_report())
+    assert report.datagen_qualifier == pytest.approx(0.75)
+    report.check_bench_version(19)
+    with pytest.raises(ValueError):
+        report.check_bench_version(18)
+    # Self-mask drops c0: 0.75 x (0.4 x 0.6 + 0.15 x (0.25 + 1 + 0.5 + 0)).
+    assert report.self_composite() == pytest.approx(0.75 * (0.4 * 0.6 + 0.15 * 1.75))
+    # The paired dethrone mask returns c2's 0.15 to the datagen half too, and
+    # the qualifier still scales the whole composite.
+    paired = report.composite(frozenset({"coldkey:o1", "coldkey:o3"}))
+    assert paired == pytest.approx(0.75 * (0.55 * 0.6 + 0.15 * 0.75))
+    # Above the floor the qualifier is 1 and is still on the wire.
+    high = DuelingReport.model_validate(_v19_report(datagen_raw=0.9))
+    assert high.datagen_qualifier == 1.0
+    assert high.self_composite() == pytest.approx(0.4 * 0.9 + 0.15 * 1.75)
+    assert high.model_dump(mode="json")["datagen_qualifier"] == 1.0
+
+
+def test_v19_report_qualifier_must_match_its_datagen_half() -> None:
+    with pytest.raises(ValidationError):
+        DuelingReport.model_validate(_v19_report(datagen_qualifier=None))
+    with pytest.raises(ValidationError):
+        DuelingReport.model_validate(_v19_report(datagen_qualifier=1.0))
+    with pytest.raises(ValidationError):
+        DuelingReport.model_validate(_report(datagen_qualifier=1.0))
 
 
 def test_report_is_strict() -> None:
@@ -260,35 +258,102 @@ def test_column_pin_ownership() -> None:
     assert pin.source_sha256 == "ef" * 32
 
 
-_SCORER_REPORT_GOLDEN = (
-    _MONOREPO_ROOT
-    / "services/dittobench-api/cmd/dittobench-api/testdata/dueling_report_golden.json"
+_SCORER_TESTDATA = (
+    _MONOREPO_ROOT / "services/dittobench-api/cmd/dittobench-api/testdata"
 )
 
 
-def test_scorer_report_golden_round_trips() -> None:
+def test_dueling_composite_vectors() -> None:
+    vectors = _load("dueling_composite_vectors.json")["composites"]
+    assert vectors
+    assert any(v.get("bench_version") == 20 for v in vectors)
+    for v in vectors:
+        bench_version = v.get("bench_version") or DUELING_MIN_BENCH_VERSION
+        weighting = DuelingWeighting.for_version(bench_version, v["datagen_raw"])
+        cols = [DuelingColumnAggregate.model_validate(c) for c in (v["columns"] or ())]
+        mask = frozenset(v.get("mask") or ())
+        got_comp = dueling_composite(
+            weighting, v["datagen_raw"], v["datagen_gate"], cols, mask
+        )
+        got_se = dueling_composite_stderr(
+            weighting, v["datagen_stderr"], v["datagen_gate"], cols, mask
+        )
+        assert _bits(got_comp) == _bits(v["composite"]), v["name"]
+        assert _bits(got_se) == _bits(v["composite_stderr"]), v["name"]
+
+
+def test_v20_realized_report_and_rx_bounds() -> None:
+    assert not is_realized_bench_version(DUELING_REALIZED_MIN_BENCH_VERSION - 1)
+    assert is_realized_bench_version(DUELING_REALIZED_MIN_BENCH_VERSION)
+    with pytest.raises(ValidationError):
+        DuelingColumnAggregate(
+            column_id="c0", owner_key="", n=2, sum=1.0, sum_sq=1.0, rx_weight_sum=2.5
+        )
+    with pytest.raises(ValidationError):
+        DuelingColumnAggregate(
+            column_id="c0", owner_key="", n=0, sum=0.0, sum_sq=0.0, rx_weight_sum=0.25
+        )
+    v20 = _v19_report(
+        realization={
+            "posture": "enforce",
+            "model": "claude-haiku-4-5",
+            "realized_columns": 5,
+            "fallback_records": 3,
+            "decoy_records": 10,
+            "dropped_cases": 0,
+            "rx_discounted": 1,
+        }
+    )
+    v20["columns"][1] = {
+        **v20["columns"][1],
+        "rx_weight_sum": 1.25,
+        "rx_discounted": 1,
+    }
+    report = DuelingReport.model_validate(v20)
+    report.check_bench_version(20)
+    assert isinstance(report.realization, DuelingRealizationDetails)
+    assert report.realization.posture == "enforce"
+    assert report.realization.model == "claude-haiku-4-5"
+    dumped = report.model_dump(mode="json")
+    assert dumped["realization"] == v20["realization"]
+    assert dumped["columns"][1]["rx_weight_sum"] == 1.25
+    assert "rx_weight_sum" not in dumped["columns"][0]
+
+
+@pytest.mark.parametrize(
+    ("golden_name", "bench_version"),
+    [("dueling_report_golden.json", 16), ("dueling_report_golden_v19.json", 19)],
+)
+def test_scorer_report_golden_round_trips(golden_name: str, bench_version: int) -> None:
     """The ``details.dueling`` block dittobench-api emits parses as a
     :class:`DuelingReport` with exactly its fields, and refolds bit for bit.
 
-    The golden is written by ``go test ./cmd/dittobench-api -run
-    TestDuelingReportGolden -update-dueling-golden``.
+    The goldens are written by ``go test ./cmd/dittobench-api -run
+    TestDuelingReportGolden -update-dueling-golden``. The bench 16 golden
+    carries no ``datagen_qualifier``; the bench 19 golden does.
     """
-    golden = json.loads(_SCORER_REPORT_GOLDEN.read_text())
+    golden = json.loads((_SCORER_TESTDATA / golden_name).read_text())
     details = golden["details"]
-    assert set(details) == set(DuelingReport.model_fields)
+    fields = set(DuelingReport.model_fields)
+    fields.discard("realization")
+    if bench_version < DUELING_HELD_OUT_MIN_BENCH_VERSION:
+        fields.discard("datagen_qualifier")
+    assert set(details) == fields
+    col_fields = set(DuelingColumnAggregate.model_fields) - {
+        "rx_weight_sum",
+        "rx_discounted",
+    }
     for column in details["columns"]:
-        assert set(column) == set(DuelingColumnAggregate.model_fields)
+        assert set(column) == col_fields
     report = DuelingReport.model_validate(details)
+    report.check_bench_version(bench_version)
     assert report.model_dump(mode="json") == details
     assert _bits(report.self_composite()) == _bits(golden["self_composite"])
     assert _bits(report.composite(frozenset(golden["pair_mask"]))) == _bits(
         golden["pair_composite"]
     )
-    stderr = dueling_composite_stderr(
-        golden["datagen_stderr"],
-        report.datagen_gate,
-        report.columns,
-        frozenset({report.owner_key}),
+    stderr = report.composite_stderr_for(
+        golden["datagen_stderr"], frozenset({report.owner_key})
     )
     assert _bits(stderr) == _bits(report.composite_stderr)
     assert _bits(stderr) == _bits(golden["composite_stderr"])

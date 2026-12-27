@@ -65,7 +65,7 @@ import type {
   StackIdentity,
 } from "../types/fleet";
 import type { LeaderboardEntry } from "../types/leaderboard";
-import type { AgentSummaryPayload, BenchmarkProgress } from "../types/pipeline";
+import type { AgentSummaryPayload, BenchmarkProgress, EraChange } from "../types/pipeline";
 import { activityStage } from "./pipeline/status";
 import { AgentEvidence } from "./evidence/AgentEvidence";
 import type { AgentEvidenceEntry, PipelineDetailPayload } from "./evidence/AgentEvidence";
@@ -77,10 +77,12 @@ import {
   STACK_COMPONENT_LABELS,
   STACK_COMPONENT_ORDER,
   componentHealthChip,
+  formatRunSeconds,
   hasIdentityRows,
   identityComparisonNote,
   orphanedSlotView,
   orphanedSlotsInOrder,
+  runHealthReasonLabel,
   scorerProbeChip,
   scorerProbeDetail,
   scorerStatusChip,
@@ -742,7 +744,15 @@ export function EntityPanel(props: EntityPanelProps): JSX.Element {
               )}
             </Match>
             <Match when={validatorView()}>
-              {(v) => <ValidatorSummary entry={v().entry} activeBench={props.currentBench()} />}
+              {(v) => (
+                <ValidatorSummary
+                  entry={v().entry}
+                  activeBench={props.currentBench()}
+                  runHealthWindowHours={
+                    props.operations()?.validators?.run_health_window_hours ?? 48
+                  }
+                />
+              )}
             </Match>
             <Match when={agentView()}>
               {(v) => (
@@ -905,6 +915,9 @@ interface PublicMinerSubmission {
   agent_id: string;
   name: string;
   status: string;
+  /** Set only on an `era_changed` row: it does not compete on the active
+   * bench version (SN-485). */
+  era_change?: EraChange | null;
   created_at: string;
 }
 
@@ -941,7 +954,11 @@ const PROFILE_BANDS: ReadonlyArray<{ key: string; label: string; statuses: reado
   },
   { key: "under_review", label: "Under review", statuses: ["under_review"] },
   { key: "rejected", label: "Rejected", statuses: ["rejected"] },
-  { key: "closed", label: "Closed", statuses: ["not_queued", "retired", "scoring_failed"] },
+  {
+    key: "closed",
+    label: "Closed",
+    statuses: ["not_queued", "era_changed", "retired", "scoring_failed"],
+  },
   { key: "other", label: "Other", statuses: [] },
 ];
 
@@ -1484,9 +1501,13 @@ function EvictedLease(props: { orphan: OrphanedSlot }): JSX.Element {
 function ValidatorSummary(props: {
   entry: ValidatorEntry;
   activeBench: number | null;
+  runHealthWindowHours: number;
 }): JSX.Element {
   const e = () => props.entry;
   const status = () => offlineAwareFleetStatus(e());
+  const windowHours = () => props.runHealthWindowHours || 48;
+  const runHealth = () => e().run_health ?? null;
+  const healthReasons = () => e().health_reasons ?? [];
   const scoredLabel = () =>
     props.activeBench ? "bench v" + props.activeBench : "the scored benchmark";
   const slotSummary = () => {
@@ -1578,6 +1599,104 @@ function ValidatorSummary(props: {
           </Show>
         </>
       </Section>
+      <div class="stat-group validator-run-health-group">
+        <div class="stat-head">{"Run health (" + String(windowHours()) + "h)"}</div>
+        <Show
+          when={runHealth()}
+          fallback={
+            <Stat
+              k="Lease telemetry"
+              v={
+                <span class="muted">
+                  {"No counted leases in the last " + String(windowHours()) + "h"}
+                </span>
+              }
+            />
+          }
+        >
+          {(rh) => {
+            const attempts = () => rh().scored_runs + rh().dropped_leases;
+            const dropFlagged = () => rh().reasons.includes("peer_scored_expiries");
+            const slowFlagged = () => rh().reasons.includes("slow_runs");
+            const seedFlagged = () => rh().reasons.includes("seed_deadline_expiries");
+            const dropRateText = () =>
+              rh().drop_rate != null && attempts() > 0
+                ? pct(rh().drop_rate as number) +
+                  " (" +
+                  String(rh().dropped_leases) +
+                  "/" +
+                  String(attempts()) +
+                  " leases)"
+                : "–";
+            const medianText = () => {
+              const duration = formatRunSeconds(rh().median_run_seconds);
+              if (rh().median_peer_run_ratio != null) {
+                return (
+                  duration +
+                  " · " +
+                  (rh().median_peer_run_ratio as number).toFixed(2) +
+                  "x peer median"
+                );
+              }
+              return duration;
+            };
+            return (
+              <>
+                <Stat
+                  k="Drop rate"
+                  v={
+                    dropFlagged() ? (
+                      <StatusChip label={dropRateText()} tone="warn" />
+                    ) : (
+                      dropRateText()
+                    )
+                  }
+                />
+                <Stat
+                  k="Scored runs"
+                  v={
+                    String(rh().scored_runs) +
+                    (rh().shared_agent_runs > 0
+                      ? " (" + String(rh().shared_agent_runs) + " shared with peers)"
+                      : "")
+                  }
+                />
+                <Stat
+                  k="Median run time"
+                  v={slowFlagged() ? <StatusChip label={medianText()} tone="warn" /> : medianText()}
+                />
+                <Stat
+                  k="/seed deadline expiries"
+                  v={
+                    seedFlagged() ? (
+                      <StatusChip label={String(rh().seed_deadline_expiries)} tone="warn" />
+                    ) : (
+                      String(rh().seed_deadline_expiries)
+                    )
+                  }
+                />
+                <Show when={rh().reasons.length > 0}>
+                  <Stat
+                    k="Run health flags"
+                    v={
+                      <span class="validator-run-health-flags">
+                        <For each={rh().reasons}>
+                          {(reason) => (
+                            <StatusChip label={runHealthReasonLabel(reason)} tone="warn" />
+                          )}
+                        </For>
+                      </span>
+                    }
+                  />
+                </Show>
+              </>
+            );
+          }}
+        </Show>
+        <Show when={healthReasons().length > 0}>
+          <Stat k="Active health reasons" v={healthReasons().join(" · ")} />
+        </Show>
+      </div>
       <Section title="Capabilities">
         <Show
           when={e().capabilities}

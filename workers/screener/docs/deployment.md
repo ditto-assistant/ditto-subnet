@@ -26,19 +26,50 @@ and executes `scripts/bootstrap-screener.sh`, which:
 1. installs Docker, uv, and the `deploy` service user, mirroring the pet VM's
    layout exactly (`/opt/ditto/screener`, `deploy:ditto`, protected
    `screener.env`);
-2. materializes the worker secrets from Secret Manager — the shared screener
-   hotkey mnemonic and platform bearer token (values never appear in logs or
-   instance metadata);
+2. materializes the worker secrets from Secret Manager — writing the signing
+   mnemonic to a mode-0600 file referenced by `SCREENER_MNEMONIC_FILE`
+   (`/opt/ditto/secrets/screener.mnemonic`) rather than exporting
+   `SCREENER_MNEMONIC` into the process environment, plus the platform bearer
+   token (values never appear in logs or instance metadata);
 3. hands off to `scripts/update-screener.sh` pinned to the checkout's HEAD, so
    first boot passes the same health verification as every subsequent deploy.
 
-Every fleet instance shares the single allowlisted screener identity (hotkey,
-sr25519 signing key, bearer token). The platform's lease claims are safe under
-concurrency (`SKIP LOCKED` row claims, one running attempt per submission,
-45-minute lease expiry), so a fleet drains the queue without coordination. The
-known limitation is the fleet heartbeat: the platform keys heartbeats by
-hotkey, so N workers collapse into one `/screeners` row until the platform
-grows a per-worker identity dimension.
+## Per-node enrollment and capability-scoped tokens
+
+Federated screener nodes enroll once with a one-time bootstrap token via
+`SCREENER_NODE_CREDENTIAL_FILE` (for example `/opt/ditto/screener/state/node.json`,
+persisted atomically with mode `0600`). During enrollment
+(`POST /api/v1/screener/nodes/register`) and rotation
+(`POST /api/v1/screener/nodes/refresh`), Platform issues:
+
+- a per-node master `api_token` (used to authenticate `/nodes/refresh` and as a
+  rolling-upgrade fallback when a capability token is absent), and
+- capability-scoped bearer tokens (`capability_tokens`) split across `queue`,
+  `download`, `verdict`, `image_upload`, and `heartbeat`.
+
+`PlatformClient` sends the exact capability token for each Platform route
+(`queue` for polling/claims/review settings, `download` for artifacts and
+lineage packets, `verdict` for signed verdicts/receipts/telemetry/canary
+completions, `image_upload` for multipart screened-image uploads, and
+`heartbeat` for fleet heartbeats), while continuing to authenticate
+`/nodes/refresh` with the per-node master `api_token`. When Platform omits or
+returns an empty `capability_tokens` map during a rolling rollout, the worker
+falls back cleanly to `api_token`.
+
+On `401` or `403` from `/nodes/refresh` (revoked or unauthorized node), the
+worker raises `PlatformAuthUnavailable` immediately instead of retrying in a
+loop.
+
+Enrolled nodes keep their sr25519 signing mnemonic inside the mode-0600
+`SCREENER_NODE_CREDENTIAL_FILE` and load it directly into memory in
+`load_screener_keypair`; `apply_node_credential` never copies the mnemonic into
+`os.environ` (and strips any inherited `SCREENER_MNEMONIC` variable).
+
+Legacy GCE fleet instances that have not yet migrated to per-node enrollment
+still share a single allowlisted screener identity. The platform's lease claims
+are safe under concurrency (`SKIP LOCKED` row claims, one running attempt per
+submission, 45-minute lease expiry), so a fleet drains the queue without
+coordination.
 
 Scale-in note: instance deletion grants only ~90 seconds of shutdown, so an
 in-flight build on a scaled-in instance is killed rather than drained
@@ -67,9 +98,20 @@ read-only `DITTO_SCREENER_REPO_DEPLOY_KEY` deploy key on this repository.
 Runtime secrets stay in `/opt/ditto/screener/screener.env` or protected files on
 the VM:
 
-- `SCREENER_API_TOKEN`: bearer token shared with the platform API.
-- `SCREENER_MNEMONIC`, or protected wallet files selected by
-  `SCREENER_WALLET_NAME` and `SCREENER_WALLET_HOTKEY`.
+- `SCREENER_NODE_CREDENTIAL_FILE`: preferred mode-0600 rotating credential store
+  for enrolled nodes (holds the per-node `api_token`, `capability_tokens`, and
+  signing `mnemonic` on disk without exporting the mnemonic into `os.environ`).
+- `SCREENER_MNEMONIC_FILE`: preferred mode-0600 (or stricter, no group/other
+  permissions) signing mnemonic file for non-enrolled/manual nodes (for example
+  `/opt/ditto/secrets/screener.mnemonic`). The worker refuses files readable by
+  group or others on POSIX.
+- `SCREENER_API_TOKEN`: bearer token shared with the platform API (for
+  non-enrolled nodes; enrolled nodes populate it from `node.json`).
+- `SCREENER_WALLET_NAME` and `SCREENER_WALLET_HOTKEY`: optional host bittensor
+  wallet signing source.
+- `SCREENER_MNEMONIC`: deprecated legacy env-var fallback (logs a deprecation
+  warning at startup; avoid in production so child processes cannot inherit the
+  signing key).
 - The file referenced by `SCREENER_GH_TOKEN_FILE`, when needed. Its token gets
   read-only contents access to only the private dependency repository.
 - `SCREENER_AUDIT_SEED`, when the private random-control module is enabled.
@@ -84,7 +126,7 @@ the VM:
   for L2 and L3. `ditto` is Ditto Inference
   (https://developer.heyditto.ai/endpoints): create one endpoint, add model
   routes for `openai/gpt-6-luna`, `openai/gpt-6-sol`, `openai/gpt-6.1-terra`,
-  `z-ai/glm-5.2`, and `z-ai/glm-5.3-flash` (requested ids stay as the signed
+  `openai/gpt-6.1-sol`, `z-ai/glm-5.2`, and `z-ai/glm-5.3-flash` (requested ids stay as the signed
   review evidence records them), and store its `ditto_inf_` key in the key
   file below. `SCREENER_SOURCE_REVIEW_BASE_URL` overrides the provider default
   (`https://inference.heyditto.ai/v1` for `ditto`, `https://openrouter.ai/api/v1` for
@@ -103,8 +145,11 @@ the VM:
   `openai/gpt-6-luna`; every request enforces ZDR and denies data collection.
   Optional escalation uses `openai/gpt-6-sol` for L2 and the independent L3
   clearance critic; Platform review-settings revisions may select
-  `openai/gpt-6.1-terra` for either layer (supports tools and reasoning on
-  OpenRouter, $1/$5 per million tokens as of 2026-11-03). The L2/L3
+  `openai/gpt-6.1-terra` ($1/$5 per million tokens) or `openai/gpt-6.1-sol`
+  ($2/$10, $4/$15 once one request reaches 272k prompt tokens) for either
+  layer. Both support tools, `tool_choice`, reasoning effort and a 128k
+  completion cap on OpenRouter (catalog as of 2026-11-03). There is no
+  `openai/gpt-6.1-luna`; L1 stays on `openai/gpt-6-luna`. The L2/L3
   `timeout_seconds` stage budget accepts up to 3600 s; the attempt's hard
   lease lifetime grows with it (L1 + L2/L3 [+ court] budgets + 45 min). L2 retains a GLM model fallback for upstream routing failures and all
   layers allow OpenRouter provider failover, sorted for throughput. They reuse

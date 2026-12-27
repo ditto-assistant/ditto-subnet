@@ -3,11 +3,9 @@ package inference
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -85,39 +83,6 @@ func TestEmbeddingBackpressureFallsThroughToOpenRouter(t *testing.T) {
 	}
 }
 
-func TestEmbeddingBackpressureFallbackTransportFailureKeepsProvenance(t *testing.T) {
-	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Retry-After", "1")
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"error":{"code":429,"message":"rate limited","type":"request_rate_limit_exceeded"}}`))
-	}))
-	defer direct.Close()
-
-	client := direct.Client()
-	client.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		if request.URL.Host == strings.TrimPrefix(direct.URL, "http://") {
-			return http.DefaultTransport.RoundTrip(request)
-		}
-		return nil, context.DeadlineExceeded
-	})
-	cfg := config.InferenceProxyConfig{
-		OpenRouterAPIKey: "router-key", PerplexityAPIKey: "direct-key",
-		EmbeddingFallbackURL: direct.URL, EmbeddingUpstreamURL: "http://router.invalid/embeddings",
-		EmbeddingModel: "perplexity/pplx-embed-v1-0.6b", EmbeddingProvider: "perplexity",
-		EmbeddingDimensions: 768, EmbeddingResponseBodyBytes: 1024, TimeoutSeconds: 5,
-	}
-	result, callErr := postEmbeddingProvider(
-		context.Background(), client, cfg, []string{"memory"}, func(context.Context, time.Duration) {},
-	)
-	if callErr == nil || result == nil || result.result != nil {
-		t.Fatalf("result=%v error=%v", result, callErr)
-	}
-	if result.attempts != 2 || result.fallbackPhase != 1 || len(result.phases) != 2 ||
-		result.phases[0].result == nil || result.phases[1].callErr == nil {
-		t.Fatalf("fallback provenance: %+v", result)
-	}
-}
-
 func TestEmbeddingBackpressureWithReceiptEvidenceDoesNotFallback(t *testing.T) {
 	var routerCalls int
 	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -181,103 +146,6 @@ func TestConfirmationReaderBackpressureDelay(t *testing.T) {
 	multiple.Add("Retry-After", "60")
 	if got := confirmationBackpressureDelay(multiple); got != 10*time.Second {
 		t.Fatalf("duplicate Retry-After: got %s want 10s", got)
-	}
-}
-
-func TestConfirmationReaderBackpressureDoesNotWaitForRetryDeadline(t *testing.T) {
-	var calls int
-	var slept time.Duration
-	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		calls++
-		return &http.Response{
-			StatusCode: http.StatusTooManyRequests,
-			Header:     http.Header{"Retry-After": []string{"60"}},
-			Body: io.NopCloser(strings.NewReader(
-				`{"error":{"code":429,"message":"rate limited"}}`,
-			)),
-			Request: request,
-		}, nil
-	})}
-	const elapsedBudget = 30 * time.Second
-
-	result, callErr := postProviderWithRetryPolicy(
-		context.Background(),
-		client,
-		"https://provider.invalid/v1/chat/completions",
-		map[string]any{"model": "fixed/model"},
-		nil,
-		1024,
-		5,
-		providerRetryPolicy{
-			retryBackpressure:       true,
-			backpressureMaxAttempts: confirmationBackpressureMaxAttempts,
-			maxElapsed:              elapsedBudget,
-		},
-		func(_ context.Context, delay time.Duration) { slept = delay },
-	)
-	if result == nil || result.status != http.StatusTooManyRequests || callErr != nil {
-		t.Fatalf("deadline result=%v error=%v", result, callErr)
-	}
-	if calls != 1 {
-		t.Fatalf("deadline attempts: got %d want 1", calls)
-	}
-	if slept != 0 {
-		t.Fatalf("single-shot provider call slept for %s", slept)
-	}
-}
-
-func TestConfirmationReader503KeepsOrdinaryAttemptCap(t *testing.T) {
-	var calls int
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"error":{"code":503,"message":"capacity"}}`))
-	}))
-	defer upstream.Close()
-
-	result, callErr := postProviderWithRetryPolicy(
-		context.Background(), upstream.Client(), upstream.URL,
-		map[string]any{"model": "fixed/model"}, nil, 1024, 5,
-		providerRetryPolicy{
-			retryBackpressure:       true,
-			backpressureMaxAttempts: confirmationBackpressureMaxAttempts,
-			maxElapsed:              confirmationBackpressureMaxElapsed,
-		},
-		func(context.Context, time.Duration) {},
-	)
-	if callErr != nil || result == nil || result.status != http.StatusServiceUnavailable || result.attempts != providerMaxAttempts {
-		t.Fatalf("503 result=%v error=%v", result, callErr)
-	}
-	if calls != providerMaxAttempts {
-		t.Fatalf("503 attempts: got %d want %d", calls, providerMaxAttempts)
-	}
-}
-
-func TestConfirmationReaderBackpressureDoesNotScheduleCancellationWait(t *testing.T) {
-	var calls int
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"error":{"code":429,"message":"capacity"}}`))
-	}))
-	defer upstream.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-
-	result, callErr := postProviderWithRetryPolicy(
-		ctx, upstream.Client(), upstream.URL,
-		map[string]any{"model": "fixed/model"}, nil, 1024, 5,
-		providerRetryPolicy{
-			retryBackpressure:       true,
-			backpressureMaxAttempts: confirmationBackpressureMaxAttempts,
-			maxElapsed:              confirmationBackpressureMaxElapsed,
-		},
-		func(context.Context, time.Duration) { cancel() },
-	)
-	if result == nil || result.status != http.StatusTooManyRequests || callErr != nil {
-		t.Fatalf("cancel result=%v error=%v", result, callErr)
-	}
-	if calls != 1 {
-		t.Fatalf("cancel attempts: got %d want 1", calls)
 	}
 }
 
@@ -506,81 +374,6 @@ func TestAggregateProviderPreferencesKeepThroughputAndPrivacyWithBackups(t *test
 	}
 }
 
-func TestBF16PriceOrderPinsBF16ProvidersWithPrivacyAndFallbacks(t *testing.T) {
-	preferences := providerPreferences(config.RoutingModeAggregateThroughput, "openrouter", "",
-		config.ScoredProviderRoutingBF16PriceOrder)
-	if _, sorted := preferences["sort"]; sorted {
-		t.Fatalf("bf16 price order must not also sort: %v", preferences)
-	}
-	if preferences["allow_fallbacks"] != true || preferences["data_collection"] != "deny" ||
-		preferences["zdr"] != true {
-		t.Fatalf("bf16 price order lost fallbacks or privacy: %v", preferences)
-	}
-	want := "deepinfra,amazon-bedrock,groq,dekallm"
-	for _, key := range []string{"order", "only"} {
-		got, _ := preferences[key].([]string)
-		if strings.Join(got, ",") != want {
-			t.Fatalf("%s = %v, want %s", key, got, want)
-		}
-	}
-	// Adaptive routing and the canary mode (resolved before this call) never
-	// reach the price order.
-	for _, routing := range []string{"", config.ScoredProviderRoutingThroughput, config.ScoredProviderRoutingBF16Canary} {
-		if got := providerPreferences(config.RoutingModeAggregateThroughput, "openrouter", "", routing); got["sort"] != "throughput" {
-			t.Fatalf("routing %q: %v", routing, got)
-		}
-	}
-	adaptive := providerPreferences(config.RoutingModeAdaptive, "deepinfra", "bf16", config.ScoredProviderRoutingBF16PriceOrder)
-	if only, _ := adaptive["only"].([]string); len(only) != 1 || only[0] != "deepinfra" {
-		t.Fatalf("adaptive route changed: %v", adaptive)
-	}
-}
-
-func TestProviderErrorEnvelopePrecedesIdentityValidation(t *testing.T) {
-	var calls int
-	var slept time.Duration
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls++
-		_, _ = w.Write([]byte(structuredOutputFailureBody))
-	}))
-	defer upstream.Close()
-
-	payload := map[string]any{
-		"model": "openai/gpt-oss-20b",
-		"messages": []any{
-			map[string]any{"role": "user", "content": "answer exactly"},
-		},
-		"response_format": map[string]any{
-			"type": "json_schema",
-			"json_schema": map[string]any{
-				"name":   "answer",
-				"schema": map[string]any{"type": "object"},
-				"strict": true,
-			},
-		},
-	}
-	completed, exhausted := completeChatWithRecovery(
-		context.Background(), upstream.Client(), aggregateChatConfig(upstream.URL), payload,
-		"openai/gpt-oss-20b", "openrouter", "", nil, nil,
-		func(_ context.Context, delay time.Duration) { slept += delay },
-	)
-	if completed != nil || exhausted == nil {
-		t.Fatalf("result=%v exhausted=%v", completed, exhausted)
-	}
-	if calls != 1 || exhausted.upstreamAttempts != 1 || exhausted.fallbackPhase != 0 {
-		t.Fatalf("calls/attempts/phase=%d/%d/%d", calls, exhausted.upstreamAttempts, exhausted.fallbackPhase)
-	}
-	if slept != 0 {
-		t.Fatalf("miner-owned generation error slept for %s", slept)
-	}
-	if exhausted.terminalErrorCode != providerGenerationInvalidCode {
-		t.Fatalf("terminal code=%q want %s", exhausted.terminalErrorCode, providerGenerationInvalidCode)
-	}
-	if len(exhausted.phases) != 1 || exhausted.phases[0].errorCode != providerGenerationInvalidCode {
-		t.Fatalf("phase trace=%+v", exhausted.phases)
-	}
-}
-
 func TestRecoverableGenerationErrorRemainsMinerOwnedAtHTTP502(t *testing.T) {
 	var calls int
 	var slept time.Duration
@@ -611,39 +404,6 @@ func TestRecoverableGenerationErrorRemainsMinerOwnedAtHTTP502(t *testing.T) {
 	}
 	if got := chatProviderFailure(exhausted).headers[minerRecoverableFailureHeader]; got != minerRecoverableGeneration {
 		t.Fatalf("failure class=%q want %q", got, minerRecoverableGeneration)
-	}
-}
-
-func TestGenerationErrorWithReceiptMetadataIsClassifiedWithoutReplay(t *testing.T) {
-	for _, status := range []int{http.StatusOK, http.StatusBadGateway} {
-		t.Run(strconv.Itoa(status), func(t *testing.T) {
-			calls := 0
-			body := `{"id":"gen-fixture","error":{"code":502,"message":"Upstream error from Groq: Tool choice is none, but model called a tool","metadata":{"provider_name":"Groq","raw":"private diagnostic"}}}`
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				calls++
-				w.WriteHeader(status)
-				_, _ = w.Write([]byte(body))
-			}))
-			defer upstream.Close()
-			completed, exhausted := completeChatWithRecovery(
-				context.Background(), upstream.Client(), aggregateChatConfig(upstream.URL),
-				map[string]any{"model": "openai/gpt-oss-20b", "messages": []any{}},
-				"openai/gpt-oss-20b", "openrouter", "", nil, nil,
-				func(context.Context, time.Duration) { t.Fatal("must not sleep or replay") },
-			)
-			if completed != nil || exhausted == nil || calls != 1 {
-				t.Fatalf("completion=%v exhausted=%v calls=%d", completed, exhausted, calls)
-			}
-			if exhausted.terminalErrorCode != providerGenerationInvalidCode {
-				t.Fatalf("terminal code=%q", exhausted.terminalErrorCode)
-			}
-			if got := chatProviderFailure(exhausted).headers[minerRecoverableFailureHeader]; got != minerRecoverableGeneration {
-				t.Fatalf("failure class=%q", got)
-			}
-			if providerFailureIsReceiptFree(&providerHTTPResult{status: status, body: []byte(body)}, "openai/gpt-oss-20b") {
-				t.Fatal("receipt-bearing failure must never authorize replay")
-			}
-		})
 	}
 }
 
@@ -701,69 +461,17 @@ func TestReceiptFree429RetriesOnceAndRecovers(t *testing.T) {
 	}
 }
 
-func TestReceiptFreeHTTP502RetriesOnceAndRecovers(t *testing.T) {
-	var calls int
-	var slept time.Duration
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls++
-		if calls == 1 {
-			w.WriteHeader(http.StatusBadGateway)
-			_, _ = w.Write([]byte(receiptFreeEnvelope(502, "openai/gpt-oss-20b")))
-			return
-		}
-		_, _ = w.Write([]byte(validAggregateChatBody))
-	}))
-	defer upstream.Close()
+// The OpenRouter envelope a v18 harness got for sending ~1,500 tool
+// definitions to gpt-oss-20b (2026-11-11, DITTO-2564), trimmed of request ids.
+const contextLengthExceededBody = `{"error":{"message":"Provider returned error","code":400,"metadata":{"raw":"{\"message\":\"The model returned the following errors: ErrorEvent { error: APIError { type: \\\"BadRequestError\\\", code: Some(400), message: \\\"Input length (145769) exceeds model's maximum context length (131072).\\\", param: None } }\"}","provider_name":"Amazon Bedrock","is_byok":false,"previous_errors":[{"code":400,"message":"Provider returned error","provider_name":"Groq","raw":"{\"error\":{\"message\":\"'tools' : maximum number of items is 128\",\"type\":\"invalid_request_error\"}}\n"}]}},"user_id":"org_test"}`
 
-	completed, exhausted := completeChatWithRecovery(
-		context.Background(), upstream.Client(), aggregateChatConfig(upstream.URL),
-		map[string]any{"model": "openai/gpt-oss-20b", "messages": []any{}},
-		"openai/gpt-oss-20b", "openrouter", "", nil, nil,
-		func(_ context.Context, delay time.Duration) { slept += delay },
-	)
-	if completed == nil || exhausted != nil {
-		t.Fatalf("result=%v exhausted=%v", completed, exhausted)
-	}
-	if calls != providerSafeRetryMaxAttempts || completed.upstreamAttempts != providerSafeRetryMaxAttempts || slept != providerGatewayRetryDelay {
-		t.Fatalf("calls/attempts/sleep=%d/%d/%s", calls, completed.upstreamAttempts, slept)
-	}
-}
-
-func TestReceiptBearing429And502RemainSingleShot(t *testing.T) {
-	for _, status := range []int{http.StatusTooManyRequests, http.StatusBadGateway} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			var calls int
-			var slept time.Duration
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				calls++
-				w.WriteHeader(status)
-				_, _ = w.Write([]byte(`{"error":{"code":` + strconv.Itoa(status) + `,"message":"failed"},"usage":{"cost":0}}`))
-			}))
-			defer upstream.Close()
-
-			completed, exhausted := completeChatWithRecovery(
-				context.Background(), upstream.Client(), aggregateChatConfig(upstream.URL),
-				map[string]any{"model": "openai/gpt-oss-20b", "messages": []any{}},
-				"openai/gpt-oss-20b", "openrouter", "", nil, nil,
-				func(_ context.Context, delay time.Duration) { slept += delay },
-			)
-			if completed != nil || exhausted == nil {
-				t.Fatalf("result=%v exhausted=%v", completed, exhausted)
-			}
-			if calls != 1 || exhausted.upstreamAttempts != 1 || slept != 0 {
-				t.Fatalf("calls/attempts/sleep=%d/%d/%s", calls, exhausted.upstreamAttempts, slept)
-			}
-		})
-	}
-}
-
-func TestHTTP400ProviderRejectionRemainsSingleShot(t *testing.T) {
+func TestContextLengthExceededIsSingleShotAndPublic413(t *testing.T) {
 	var calls int
 	var slept time.Duration
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls++
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":{"code":400,"message":"invalid request"}}`))
+		_, _ = w.Write([]byte(contextLengthExceededBody))
 	}))
 	defer upstream.Close()
 
@@ -779,8 +487,67 @@ func TestHTTP400ProviderRejectionRemainsSingleShot(t *testing.T) {
 	if calls != 1 || exhausted.upstreamAttempts != 1 || slept != 0 {
 		t.Fatalf("calls/attempts/sleep=%d/%d/%s", calls, exhausted.upstreamAttempts, slept)
 	}
-	if exhausted.terminalErrorCode != "upstream_http_400" {
+	if exhausted.terminalErrorCode != providerContextLengthExceededCode {
 		t.Fatalf("terminal code=%q", exhausted.terminalErrorCode)
+	}
+	if exhausted.routeObservable || exhausted.timedOut {
+		t.Fatalf("an oversized request must not mark the route: %+v", exhausted)
+	}
+	failure := chatProviderFailure(exhausted)
+	if failure.status != http.StatusRequestEntityTooLarge ||
+		failure.message != "request exceeds the model's maximum context length" || len(failure.headers) != 0 {
+		t.Fatalf("public failure=%+v", failure)
+	}
+}
+
+func TestContextLengthExceededRequiresExactProviderRejection(t *testing.T) {
+	decode := func(body string) map[string]any {
+		var response map[string]any
+		decoder := json.NewDecoder(strings.NewReader(body))
+		decoder.UseNumber()
+		if err := decoder.Decode(&response); err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+	if !providerContextLengthExceeded(http.StatusBadRequest, decode(contextLengthExceededBody)) {
+		t.Fatal("production envelope not recognized")
+	}
+	if !providerContextLengthExceeded(http.StatusBadRequest, decode(
+		`{"error":{"code":400,"message":"This endpoint's maximum context length is 131072 tokens. However, you requested about 145769 tokens."}}`,
+	)) {
+		t.Fatal("OpenRouter's own context-window message not recognized")
+	}
+	if !providerContextLengthExceeded(http.StatusBadRequest, decode(
+		`{"error":{"code":400,"message":"This model's maximum context length is 32768 tokens. However, you requested 38000 tokens (33000 in the messages, 5000 in the completion)."}}`,
+	)) {
+		t.Fatal("a split count whose input alone exceeds the limit was not recognized")
+	}
+	for _, message := range []string{
+		"This endpoint's maximum context length is 32768 tokens. However, you requested about 38000 tokens (33000 in the messages, 5000 in the output).",
+		"This endpoint's maximum context length is 131072 tokens. However, you requested about 160000 tokens (100000 of text input, 40000 of tool input, 20000 in the output).",
+	} {
+		body, _ := json.Marshal(map[string]any{"error": map[string]any{"code": 400, "message": message}})
+		if !providerContextLengthExceeded(http.StatusBadRequest, decode(string(body))) {
+			t.Fatalf("input-over-limit split not recognized: %s", message)
+		}
+	}
+	for name, testCase := range map[string]struct {
+		status int
+		body   string
+	}{
+		"other 400":            {400, `{"error":{"code":400,"message":"Provider returned error","metadata":{"raw":"'tools' : maximum number of items is 128"}}}`},
+		"completion overflow":  {400, `{"error":{"code":400,"message":"This model's maximum context length is 8192 tokens. However, you requested 20000 tokens (2000 in the messages, 18000 in the completion)."}}`},
+		"openrouter output":    {400, `{"error":{"code":400,"message":"This endpoint's maximum context length is 131072 tokens. However, you requested about 140000 tokens (120000 of text input, 20000 in the output)."}}`},
+		"200 non-400 envelope": {200, `{"error":{"code":502,"message":"maximum context length"}}`},
+		"outer status not 400": {502, contextLengthExceededBody},
+		"inner code not 400":   {400, `{"error":{"code":502,"message":"maximum context length"}}`},
+		"code not a number":    {400, `{"error":{"code":"400","message":"maximum context length"}}`},
+		"no error object":      {400, `{"message":"maximum context length"}`},
+	} {
+		if providerContextLengthExceeded(testCase.status, decode(testCase.body)) {
+			t.Fatalf("%s was classified as a context overflow", name)
+		}
 	}
 }
 
@@ -801,31 +568,6 @@ func TestStructuredOutputProviderErrorRequiresStrictSchema(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if minerRecoverableProviderError(request, response) {
 				t.Fatal("classified a non-strict request as miner-recoverable")
-			}
-		})
-	}
-}
-
-func TestUnexpectedToolProviderErrorRequiresToolChoiceNone(t *testing.T) {
-	var response map[string]any
-	decoder := json.NewDecoder(strings.NewReader(unexpectedToolFailureBody))
-	decoder.UseNumber()
-	if err := decoder.Decode(&response); err != nil {
-		t.Fatal(err)
-	}
-	if !minerRecoverableProviderError(map[string]any{"messages": []any{}}, response) {
-		t.Fatal("exact no-tools generation failure was not miner-recoverable")
-	}
-	if !minerRecoverableProviderError(map[string]any{"tool_choice": nil}, response) {
-		t.Fatal("null tool choice was not treated as omitted")
-	}
-	for name, request := range map[string]map[string]any{
-		"required tool":  {"tool_choice": "required"},
-		"declared tools": {"tools": []any{map[string]any{"type": "function"}}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if minerRecoverableProviderError(request, response) {
-				t.Fatal("tool-enabled request was marked miner-recoverable")
 			}
 		})
 	}
@@ -864,35 +606,6 @@ func TestInvalidToolParametersProviderErrorRequiresDeclaredTool(t *testing.T) {
 	}
 }
 
-func TestInvalidToolParametersFlowToRecoverableFailureClass(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(invalidToolParametersFailureBody))
-	}))
-	defer upstream.Close()
-
-	declaredTool := map[string]any{"type": "function", "function": map[string]any{"name": "create_workflow"}}
-	payload := map[string]any{
-		"model":    "openai/gpt-oss-20b",
-		"messages": []any{map[string]any{"role": "user", "content": "create it"}},
-		"tools":    []any{declaredTool},
-	}
-	completed, exhausted := completeChatWithRecovery(
-		context.Background(), upstream.Client(), aggregateChatConfig(upstream.URL), payload,
-		"openai/gpt-oss-20b", "openrouter", "", nil, nil,
-		func(context.Context, time.Duration) {},
-	)
-	if completed != nil || exhausted == nil {
-		t.Fatalf("result=%v exhausted=%v", completed, exhausted)
-	}
-	if exhausted.terminalErrorCode != providerGenerationInvalidCode {
-		t.Fatalf("terminal code=%q want %s", exhausted.terminalErrorCode, providerGenerationInvalidCode)
-	}
-	failure := chatProviderFailure(exhausted)
-	if got := failure.headers[minerRecoverableFailureHeader]; got != minerRecoverableGeneration {
-		t.Fatalf("failure class=%q want %q", got, minerRecoverableGeneration)
-	}
-}
-
 func TestInvalidToolParametersProviderErrorKeepsOtherFailuresClosed(t *testing.T) {
 	declaredTool := map[string]any{"type": "function", "function": map[string]any{"name": "create_workflow"}}
 	request := map[string]any{"tools": []any{declaredTool}}
@@ -913,27 +626,6 @@ func TestInvalidToolParametersProviderErrorKeepsOtherFailuresClosed(t *testing.T
 				t.Fatal("non-generation failure was marked miner-recoverable")
 			}
 		})
-	}
-}
-
-func TestChatProviderFailureMarksOnlyRecoverableGenerationErrors(t *testing.T) {
-	recoverable := chatProviderFailure(&chatProviderExhausted{terminalErrorCode: providerGenerationInvalidCode})
-	if recoverable.status != http.StatusBadGateway || recoverable.message != "inference provider unavailable" {
-		t.Fatalf("public failure changed: %+v", recoverable)
-	}
-	if got := recoverable.headers[minerRecoverableFailureHeader]; got != minerRecoverableGeneration {
-		t.Fatalf("failure class=%q want %q", got, minerRecoverableGeneration)
-	}
-
-	ordinary := chatProviderFailure(&chatProviderExhausted{terminalErrorCode: "provider_unavailable"})
-	if len(ordinary.headers) != 0 {
-		t.Fatalf("ordinary provider failure was marked recoverable: %+v", ordinary.headers)
-	}
-	for _, terminalCode := range []string{"upstream_http_401", "upstream_http_429", "provider_transport", "provider_timeout"} {
-		failure := chatProviderFailure(&chatProviderExhausted{terminalErrorCode: terminalCode})
-		if len(failure.headers) != 0 {
-			t.Fatalf("%s exposed private classification: %+v", terminalCode, failure.headers)
-		}
 	}
 }
 

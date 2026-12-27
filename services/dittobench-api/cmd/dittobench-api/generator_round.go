@@ -2,13 +2,18 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ditto-assistant/dittobench-api/internal/challengerun"
+	"github.com/ditto-assistant/dittobench-api/internal/frontieroracle"
+	"github.com/ditto-assistant/dittobench-api/internal/llm"
 	"github.com/ditto-assistant/dittobench-api/internal/runner"
 	"github.com/ditto-assistant/dittobench-api/internal/sandbox"
 	"github.com/ditto-assistant/dittobench-api/internal/store"
@@ -24,12 +29,13 @@ import (
 // endpoint; the report never enters the agent score ledger.
 const generatorRoundMode = "generator-round-v1"
 
-// generatorFrontierOracleMode runs the frontier oracle (a subnet-run
-// reference harness) on a round dataset's frontier candidates: the cases the
-// panel left unsolved, named by OracleCaseIDs. Each case is answered from
-// only its challenge.OracleContext (challengerun.ExecuteOracle) and graded
-// like a panel case. It is advertised under its own name, so Platform leases
-// an oracle job only to a validator whose scorer runs it.
+// generatorFrontierOracleMode runs the frontier oracle on a round dataset's
+// frontier candidates: the cases the panel left unsolved, named by
+// OracleCaseIDs. The oracle is built into this scorer
+// (internal/frontieroracle, builtin_oracle.go) and runs in this process; no
+// uploaded agent can be the oracle. It is seeded with the column's whole
+// memory, exactly as a panel run is (challengerun.ExecuteOracle,
+// challenge.OracleContractV2), and each case is graded like a panel case.
 const generatorFrontierOracleMode = "generator-frontier-oracle-v1"
 
 // isGeneratorRoundMode reports whether a private dataset mode carries a round
@@ -45,6 +51,25 @@ func isGeneratorRoundMode(mode string) bool {
 // scorer without the feature is assumed to run the legacy 32-case column.
 func generatorRoundMaxCasesFeature() string {
 	return fmt.Sprintf("generator-round-max-cases-%d", challenge.MaxCases)
+}
+
+// generatorFrontierOracleFullMemoryFeature says this scorer runs oracle
+// contract v2 (challenge.OracleContractV2): a frontier oracle run seeds the
+// source pack's whole memory, exactly what the panel saw, instead of the
+// retired v1 per-case window a generator could predict and steer. The
+// validator forwards it as generator_frontier_oracle_full_memory, and Platform
+// leases oracle jobs only to validators that do, so an older scorer never
+// answers on the steerable window.
+const generatorFrontierOracleFullMemoryFeature = "generator-frontier-oracle-full-memory-v1"
+
+// generatorFrontierOracleModelFeaturePrefix names the model this scorer lets
+// a frontier oracle run answer on (llm.FrontierOracleModel). The validator
+// forwards it as generator_frontier_oracle_models; Platform mints an oracle
+// grant on a non-contract model only for a validator that advertises it.
+const generatorFrontierOracleModelFeaturePrefix = "generator-frontier-oracle-model:"
+
+func generatorFrontierOracleModelFeature() string {
+	return generatorFrontierOracleModelFeaturePrefix + llm.FrontierOracleModel
 }
 
 // generatorRoundBenchFeaturePrefix names one bench version this scorer runs a
@@ -93,7 +118,25 @@ func validateGeneratorRoundRequest(req submitRequest, enabled bool) error {
 		if len(req.OracleCaseIDs) != 0 {
 			return errors.New("oracle_case_ids are only valid in " + generatorFrontierOracleMode)
 		}
+		if req.BuiltinOracleVersion != 0 {
+			return errors.New("builtin_oracle_version is only valid in " + generatorFrontierOracleMode)
+		}
 		return nil
+	}
+	if req.BuiltinOracleVersion != frontieroracle.Version {
+		// The caller records the version it asked for with the answers, so
+		// another version must never answer under that name.
+		return fmt.Errorf("this scorer runs built-in frontier oracle version %d, not %d", frontieroracle.Version, req.BuiltinOracleVersion)
+	}
+	if req.hasHarnessSource() {
+		return errors.New("a frontier oracle run takes no harness: the oracle is built into the scorer")
+	}
+	if req.InferenceSessionID == "" {
+		// The oracle answers only on its Platform grant's pinned model and
+		// route (claimRunForMode). A sessionless run would answer through the
+		// legacy gateway on the contract model instead, and Platform would
+		// record that as the oracle's evidence (SN-496).
+		return errors.New("a frontier oracle run requires a ticket inference session")
 	}
 	if len(req.OracleCaseIDs) == 0 || len(req.OracleCaseIDs) > challenge.MaxRoundColumns*challenge.MaxCases {
 		return fmt.Errorf("a frontier oracle run needs 1..%d oracle_case_ids", challenge.MaxRoundColumns*challenge.MaxCases)
@@ -129,7 +172,8 @@ func oracleCasesByColumn(columns []challenge.RoundColumnPack, ids []string) (map
 }
 
 // runGeneratorRoundJob executes every column of a round dataset against one
-// sandboxed screened image and finishes the run with per-case memory scores.
+// sandboxed screened image and finishes the run with per-case memory scores. A
+// frontier oracle run answers in this process instead (runBuiltinOracle).
 //
 // It reuses the scored path's primitives end to end: the same screened-image
 // build and sandbox, the same ticket inference capability and embedding phase,
@@ -154,6 +198,7 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 
 	_, columns, err := challenge.DecodeRoundDataset(req.PrivateDatasetBytes, req.ExpectedDatasetSHA256)
 	if err != nil {
+		log.Printf("generator round %s dataset decode failed: %v", runID, err)
 		s.store.Fail(runID, "generator round dataset integrity verification failed")
 		return
 	}
@@ -163,19 +208,13 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 		s.store.Fail(runID, err.Error())
 		return
 	}
-	oracle := req.PrivateDatasetMode == generatorFrontierOracleMode
-	var oracleCases map[string][]string
+	if req.PrivateDatasetMode == generatorFrontierOracleMode {
+		s.runBuiltinOracle(ctx, runID, req, seed, columns)
+		return
+	}
 	total := 0
-	if oracle {
-		if oracleCases, err = oracleCasesByColumn(columns, req.OracleCaseIDs); err != nil {
-			s.store.Fail(runID, err.Error())
-			return
-		}
-		total = len(req.OracleCaseIDs)
-	} else {
-		for _, col := range columns {
-			total += len(col.Pack.Cases)
-		}
+	for _, col := range columns {
+		total += len(col.Pack.Cases)
 	}
 	s.store.Update(runID, func(j *store.Job) { j.N = total })
 
@@ -220,6 +259,12 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 		}
 		s.broker.setHarnessBase(sessionID, env["DITTOBENCH_INFERENCE_BASE_URL"])
 	}
+	harnessAuthToken, tokErr := mintHarnessAuthToken()
+	if tokErr != nil {
+		s.store.Fail(runID, "harness auth token generation failed")
+		return
+	}
+	env["DITTOBENCH_ORACLE_AUTH_TOKEN"] = harnessAuthToken
 	gateway := env["DITTOBENCH_INFERENCE_BASE_URL"]
 	handle, err = s.sandbox.Run(req.BenchmarkRuntime.sandboxContext(ctx), image, env)
 	if err != nil {
@@ -242,12 +287,11 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 		s.store.Fail(runID, "inference session is unavailable")
 		return
 	}
-	ctx = runner.TrustSandbox(ctx)
+	ctx = runner.WithAuthToken(runner.TrustSandbox(ctx), harnessAuthToken)
 	if err := s.waitSandboxHealthy(ctx, handle, sandboxHealthTimeout); err != nil {
 		s.store.Fail(runID, "harness never became healthy: "+err.Error())
 		return
 	}
-
 	endMemoryPhase, admitted := s.beginMemoryPhase(ctx, sessionID, runID, false)
 	if !admitted {
 		if ctx.Err() == nil {
@@ -266,24 +310,24 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 		return
 	}
 
-	// A pack case is a memory question, but it reaches the harness exactly as
-	// a scored memory case does: with the run's seeded tool catalog and an
-	// observed tool_endpoint. A harness built for the scored path rejects a
-	// /run without them. Each case's fixture is registered just before its
-	// /run, under the opaque ID the harness sees.
-	tools, err := catalog.CatalogForSeedChecked(req.BenchVersion, seed)
-	if err != nil {
+	// A pack case is a memory question, but it reaches the harness exactly as a
+	// scored memory case does: with the run's seeded tool catalog and an
+	// observed tool_endpoint. A harness built for the scored path rejects a /run
+	// without them. Each case's fixture is registered just before its /run,
+	// under the opaque ID the harness sees.
+	tools, catalogErr := catalog.CatalogForSeedChecked(req.BenchVersion, seed)
+	if catalogErr != nil {
 		// The catalog is scorer-owned: a retryable infrastructure failure,
 		// never the miner's.
-		s.store.FailWith(runID, "tool catalog unavailable: "+err.Error(), toolEndpointInfrastructureFailure())
+		s.store.FailWith(runID, "tool catalog unavailable: "+catalogErr.Error(), toolEndpointInfrastructureFailure())
 		return
 	}
 	toolSrv := toolexec.NewServer()
-	toolEndpoint, stopToolSrv, err := s.startToolServerForSession(
+	toolEndpoint, stopToolSrv, toolErr := s.startToolServerForSession(
 		toolSrv, handle.SourceIP, req.BenchVersion, sessionID, concurrency,
 	)
-	if err != nil {
-		s.store.FailWith(runID, "tool endpoint start failed: "+err.Error(), toolEndpointInfrastructureFailure())
+	if toolErr != nil {
+		s.store.FailWith(runID, "tool endpoint start failed: "+toolErr.Error(), toolEndpointInfrastructureFailure())
 		return
 	}
 	defer stopToolSrv()
@@ -299,6 +343,13 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 	s.store.SetStage(runID, store.StatusRunning, 0, total)
 	started := time.Now()
 	perCase := make([]protocol.CaseScore, 0, total)
+	reportCaseDone := s.caseProgress(runID, total)
+	// SN-508: panel runs on bench_version >= 18 get a 30m cumulative seeding
+	// cap across columns and wave-scoped seed inference.
+	var roundSeedBudget *runner.SeedBudget
+	if req.BenchVersion >= protocol.BenchVersionV18 {
+		roundSeedBudget = runner.NewSeedBudget(time.Duration(sandbox.PublishedEnvelope.Timing.GeneratorRoundSeedCumulativeSeconds) * time.Second)
+	}
 	for _, col := range columns {
 		opts := challengerun.Options{
 			Concurrency: concurrency,
@@ -311,18 +362,13 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 			Tools:         tools,
 			ToolEndpoint:  prepareCase,
 			ObservedCalls: toolSrv.Observed,
+			OnCaseDone:    reportCaseDone,
+			SeedBudget:    roundSeedBudget,
+			BeginSeedWave: func() (string, func()) {
+				return s.broker.beginSeedWave(sessionID)
+			},
 		}
-		var outcomes []challengerun.CaseOutcome
-		var execErr error
-		if oracle {
-			ids := oracleCases[col.ColumnID]
-			if len(ids) == 0 {
-				continue
-			}
-			outcomes, execErr = challengerun.ExecuteOracle(ctx, handle.BaseURL, col.Pack, ids, opts)
-		} else {
-			outcomes, execErr = challengerun.Execute(ctx, handle.BaseURL, col.Pack, opts)
-		}
+		outcomes, execErr := challengerun.Execute(ctx, handle.BaseURL, col.Pack, opts)
 		if execErr != nil {
 			if errors.Is(execErr, challengerun.ErrHarnessUnavailable) {
 				s.store.FailWith(runID, fmt.Sprintf("column %s: %v", col.ColumnID, execErr), toolEndpointInfrastructureFailure())
@@ -331,18 +377,7 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 			}
 			return
 		}
-		for _, o := range outcomes {
-			category := challenge.RoundCaseCategory
-			if o.Fault {
-				category = challenge.RoundFaultCategory
-			}
-			perCase = append(perCase, protocol.CaseScore{
-				CaseID:   challenge.RoundCaseID(col.ColumnID, o.CaseID),
-				Category: category,
-				Kind:     "memory",
-				Score:    o.Score,
-			})
-		}
+		perCase = append(perCase, roundCaseScores(col.ColumnID, outcomes)...)
 		s.store.SetStage(runID, store.StatusRunning, len(perCase), total)
 	}
 	endMemoryPhase()
@@ -354,7 +389,50 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 	s.store.SetStage(runID, store.StatusScoring, len(perCase), total)
 	report := generatorRoundReport(runID, seed, req, perCase, tokenUsage)
 	s.store.Finish(runID, report)
-	log.Printf("generator round %s done: oracle=%t columns=%d cases=%d memory_mean=%.3f elapsed=%s", runID, oracle, len(columns), len(perCase), report.MemoryMean, time.Since(started).Round(time.Second))
+	log.Printf("generator round %s done: columns=%d cases=%d memory_mean=%.3f elapsed=%s", runID, len(columns), len(perCase), report.MemoryMean, time.Since(started).Round(time.Second))
+}
+
+// mintHarnessAuthToken generates a random per-run bearer token injected into
+// sandboxed harness containers as DITTOBENCH_ORACLE_AUTH_TOKEN and sent by
+// runner on /seed and /run. Harnesses that do not require caller auth ignore
+// both the environment variable and Authorization header.
+func mintHarnessAuthToken() (string, error) {
+	var tokBytes [32]byte
+	if _, err := rand.Read(tokBytes[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(tokBytes[:]), nil
+}
+
+// caseProgress returns a callback that advances the run's stored progress by
+// one finished case, so a long column does not read as a stalled run.
+func (s *server) caseProgress(runID string, total int) func() {
+	var mu sync.Mutex
+	done := 0
+	return func() {
+		mu.Lock()
+		defer mu.Unlock()
+		done++
+		s.store.SetStage(runID, store.StatusRunning, done, total)
+	}
+}
+
+// roundCaseScores names one column's outcomes by round case id.
+func roundCaseScores(columnID string, outcomes []challengerun.CaseOutcome) []protocol.CaseScore {
+	out := make([]protocol.CaseScore, len(outcomes))
+	for i, o := range outcomes {
+		category := challenge.RoundCaseCategory
+		if o.Fault {
+			category = challenge.RoundFaultCategory
+		}
+		out[i] = protocol.CaseScore{
+			CaseID:   challenge.RoundCaseID(columnID, o.CaseID),
+			Category: category,
+			Kind:     "memory",
+			Score:    o.Score,
+		}
+	}
+	return out
 }
 
 // generatorRoundReport shapes round results as a score report. Composite is

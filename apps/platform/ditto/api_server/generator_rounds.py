@@ -115,10 +115,15 @@ from ditto.api_models.generator_rounds import (
 )
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
 from ditto.api_models.validator_capabilities import ValidatorCapabilities
+from ditto.api_server import popi as popi_lane
+from ditto.api_server.generator_challenger_queue import QueueEntry, challenger_queue
 from ditto.api_server.generator_competition import scorer_request_error
 from ditto.api_server.generator_frontier import (
     advance_frontier_rounds,
     begin_frontier,
+    live_oracle_lease,
+    pending_broken_oracle_reselections,
+    round_frontier_broken_reason,
 )
 from ditto.api_server.generator_scorer_capability import (
     ScorerCapability,
@@ -132,6 +137,7 @@ from ditto.api_server.generator_scorer_capability import (
 from ditto.db.models import (
     Agent,
     BannedHotkey,
+    GeneratorProbeResult,
     GeneratorRound,
     GeneratorRoundAttempt,
     GeneratorRoundCaseVerdict,
@@ -145,7 +151,11 @@ from ditto.db.queries.benchmark_rollout import (
     active_bench_version,
     heartbeat_supports_version,
 )
-from ditto.db.queries.generator import claimed_fingerprints
+from ditto.db.queries.generator import (
+    claimed_fingerprints,
+    current_probe_epoch,
+    restore_superseded,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -161,6 +171,14 @@ ROUND_SEED_DOMAIN = b"dittobench-generator-round-seed/v1"
 COLUMN_SEED_DOMAIN = b"dittobench-generator-round-column-seed/v1"
 PUBLIC_DEFAULT_OWNER = "public-default"
 MAX_COLUMNS = 8
+# Maximum completed (scored or skipped) rounds a superseded generator may keep
+# its last round score on the ledger while its hotkey's direct active
+# replacement awaits measurement.
+SUPERSEDED_GRACE_MAX_ROUNDS = 1
+# Bounded lookback (in recent scored/skipped/void rounds) when recovering
+# incumbent-upgrade seating priority for a direct replacement whose seated
+# round was voided or hit ``insufficient_panel``.
+FAILED_SEAT_LOOKBACK_ROUNDS = 32
 # A generation or scoring lease the scorer never answers is re-leased after
 # this long; a round whose generation keeps failing is voided.
 ROUND_LEASE_TTL = timedelta(minutes=30)
@@ -186,6 +204,7 @@ PUBLISHER_ORDER_DOMAIN = b"dittobench-generator-round-publisher/v1"
 # exactly the seed its commitment promised.
 ROUND_OPEN_CAPACITY_GRACE = timedelta(minutes=10)
 OPEN_DEFERRED_KEY = "open_deferred"
+SINGLE_PASS_GENERATOR_GATE_SKIP_REASON = "single_pass_generator_gate_active"
 
 
 # --- derivations ------------------------------------------------------------
@@ -302,6 +321,7 @@ class ChainPosition:
 @dataclass
 class RoundActions:
     actions: list[str] = field(default_factory=list)
+    skip_reason: str | None = None
 
     def note(self, message: str) -> None:
         logger.info("generator rounds: %s", message)
@@ -312,12 +332,16 @@ class RoundActions:
 
 
 async def _qualified_generators(session: AsyncSession) -> list[GeneratorSubmission]:
+    # Column selection reads identity and scores only, never the archive bytes
+    # (up to 4 MiB each), so they stay unloaded.
     return list(
         await session.scalars(
             select(GeneratorSubmission)
+            .options(defer(GeneratorSubmission.source_bytes, raiseload=True))
             .where(
                 GeneratorSubmission.status == "active",
                 GeneratorSubmission.qualified_at.is_not(None),
+                GeneratorSubmission.copy_held_at.is_(None),
                 GeneratorSubmission.public_default.is_(False),
             )
             .order_by(
@@ -325,6 +349,48 @@ async def _qualified_generators(session: AsyncSession) -> list[GeneratorSubmissi
             )
         )
     )
+
+
+# A round whose columns are frozen but that has not finished: a never-scored
+# generator in one of its columns has no round score yet.
+IN_FLIGHT_ROUND_STATUSES = ("generating", "running", "scoring")
+
+
+async def _in_flight_submissions(session: AsyncSession) -> dict[UUID, int]:
+    """Miner generators holding a column in a round that has not finished,
+    each with the earliest such round."""
+    held: dict[UUID, int] = {}
+    for round_index, columns in await session.execute(
+        select(GeneratorRound.round_index, GeneratorRound.columns)
+        .where(GeneratorRound.status.in_(IN_FLIGHT_ROUND_STATUSES))
+        .order_by(GeneratorRound.round_index)
+    ):
+        for column in columns or ():
+            if not column.get("public_default"):
+                held.setdefault(UUID(column["submission_id"]), int(round_index))
+    return held
+
+
+async def _probe_fingerprints(
+    session: AsyncSession, rows: Sequence[GeneratorSubmission]
+) -> dict[UUID, list[str]]:
+    """Each generator's case fingerprints on the current probe seed."""
+    epoch = await current_probe_epoch(session, create=False)
+    if epoch is None or not rows:
+        return {}
+    return {
+        submission_id: list(fingerprints)
+        for submission_id, fingerprints in await session.execute(
+            select(
+                GeneratorProbeResult.submission_id, GeneratorProbeResult.fingerprints
+            ).where(
+                GeneratorProbeResult.epoch == epoch.epoch,
+                GeneratorProbeResult.submission_id.in_(
+                    [row.submission_id for row in rows]
+                ),
+            )
+        )
+    }
 
 
 async def public_default_generator(
@@ -350,30 +416,105 @@ def _column(index: int, row: GeneratorSubmission, *, counted: bool) -> dict[str,
     }
 
 
+@dataclass(frozen=True)
+class ColumnSelection:
+    """A round's frozen columns and the challenger queue they were drawn from."""
+
+    columns: list[dict[str, Any]]
+    queue: list[QueueEntry]
+    incumbent_upgrade_ids: frozenset[UUID] = frozenset()
+
+
 async def select_columns(
     session: AsyncSession, settings: GeneratorCompetitionSettings
 ) -> list[dict[str, Any]]:
+    """Freeze a round's generator columns (:func:`select_round_columns`)."""
+    return (await select_round_columns(session, settings)).columns
+
+
+async def select_round_columns(
+    session: AsyncSession, settings: GeneratorCompetitionSettings
+) -> ColumnSelection:
     """Freeze a round's generator columns, counted first.
 
     Counted columns go to the best qualified generators by latest round
     score, then to qualified generators that have never held a column, then
     to the public default generator (each default column runs on its own
     column seed, so the default can fill several without repeating cases).
-    Challenger columns go to qualified generators that have never held a
-    column, oldest qualification first, then to the next-best scored ones.
+    Challenger columns give non-counted scored generators a path back in and
+    measure qualified generators that have never been scored:
+
+    * When ``challenger_columns >= 2`` (or ``challenger_columns >= 1`` while at
+      least two column slots remain below :data:`MAX_COLUMNS`), one exploration
+      column is reserved for an active scored owner outside the counted columns
+      (not currently in flight and without a newer unmeasured build waiting):
+      submissions with a pending ``broken_oracle_reselect`` request go first
+      (FIFO by request time), followed by the least-recently-scored owners
+      ordered by each owner's latest ``round_scored_index`` ascending so
+      non-top-N generators rotate back in instead of starving behind new
+      uploads or higher-ranked non-counted peers — even under the default
+      ``counted_columns=5, challenger_columns=1`` policy. Because this slot
+      sits inside :data:`MAX_COLUMNS`, the remaining slots go to waiting
+      never-scored template families (at least two under the default 5+1
+      policy).
+    * When ``challenger_columns > 0``, direct single-hop active qualified
+      replacements of recently scored top-``counted_columns`` incumbents whose
+      superseded submission still holds ledger grace are seated ahead of other
+      waiting challengers (ordered by the incumbent's score descending, still
+      one column per owner) so a legitimate upgrade is measured before its
+      bounded grace expires. When at least two challenger slots remain below
+      :data:`MAX_COLUMNS` and non-upgrade waiting challengers exist, incumbent
+      upgrades are capped at ``remaining_challenger_slots - 1`` so at least one
+      challenger slot per round is guaranteed for the waiting challenger queue
+      and incumbent upgrades cannot starve newcomers; when no non-upgrade
+      waiting challengers exist (or only one slot remains), incumbent upgrades
+      may claim up to all remaining slots.
+    * Remaining challenger columns go to qualified generators that have never
+      been scored, in challenger queue order (:mod:`generator_challenger_queue`:
+      template families interleaved with deterministic wait-time aging so
+      ``family_position >= 1`` builds cannot starve behind a continuous stream
+      of unmeasured families, the most novel probe cases first within an
+      effective position, then the oldest qualification). While
+      ``challenger_columns`` is above zero, every template family with a
+      generator waiting gets one challenger column (its first in queue order),
+      past ``challenger_columns`` up to :data:`MAX_COLUMNS`, so a generator
+      qualified before a round opens is measured in that round unless the
+      round's remaining slots are full. When at least two challenger slots
+      remain, one slot is reserved for the top unmeasured
+      (``family_position == 0``) family so aged follow-up builds cannot crowd
+      out first-time families; when only one slot remains, the aged queue order
+      decides so neither class can starve.
+    * Any spare challenger columns after waiting never-scored generators go to
+      the remaining exploration pool (pending broken-oracle re-selections
+      first, then stalest-owner-first order).
+    A generator whose column in an earlier round is still in flight is skipped
+    as a challenger: that round is already measuring it, and a void round
+    returns a never-scored one to its place in the queue.
     One column per owner, so a miner with several hotkeys holds one column.
     """
     qualified = await _qualified_generators(session)
+    effective_scores = await _effective_submission_scores(session, qualified)
+    in_flight = await _in_flight_submissions(session)
+    queue = challenger_queue(
+        qualified,
+        in_flight,
+        await _probe_fingerprints(session, qualified),
+        score_overrides={sid: score for sid, (score, _) in effective_scores.items()},
+    )
     scored = sorted(
-        (row for row in qualified if row.round_score is not None),
+        (
+            row
+            for row in qualified
+            if effective_scores[row.submission_id][0] is not None
+        ),
         key=lambda row: (
-            -(row.round_score or 0.0),
-            -(row.round_scored_index or 0),
+            -(effective_scores[row.submission_id][0] or 0.0),
+            -(effective_scores[row.submission_id][1] or 0),
             row.qualified_at or row.submitted_at,
             str(row.submission_id),
         ),
     )
-    fresh = [row for row in qualified if row.round_score is None]
+    fresh = [row for row in qualified if effective_scores[row.submission_id][0] is None]
     used_owners: set[str] = set()
     used_ids: set[UUID] = set()
     columns: list[dict[str, Any]] = []
@@ -397,9 +538,120 @@ async def select_columns(
             columns.append(_column(len(columns), default, counted=True))
     challengers = settings.challenger_columns
     before = len(columns)
-    take(fresh, challengers, counted=False)
-    take(scored, challengers - (len(columns) - before), counted=False)
-    return columns
+    waiting = [entry for entry in queue if entry.in_flight_round is None]
+    in_flight_owners = {
+        row.owner_key for row in qualified if row.submission_id in in_flight
+    }
+    waiting_owners = {entry.row.owner_key for entry in waiting}
+    pending_reselect = await pending_broken_oracle_reselections(session, scored)
+    # Measure staleness per owner by their latest scored round so an owner with
+    # multiple hotkeys cannot jump the queue using an older hotkey.
+    owner_last_round: dict[str, int] = {}
+    for row in scored:
+        last = effective_scores[row.submission_id][1] or 0
+        prior = owner_last_round.get(row.owner_key)
+        if prior is None or last > prior:
+            owner_last_round[row.owner_key] = last
+    sentinel_time = datetime.max.replace(tzinfo=UTC)
+    exploration_pool = sorted(
+        (
+            row
+            for row in scored
+            if row.submission_id not in in_flight
+            and row.owner_key not in in_flight_owners
+            and row.owner_key not in waiting_owners
+        ),
+        key=lambda row: (
+            0 if row.submission_id in pending_reselect else 1,
+            pending_reselect.get(row.submission_id, sentinel_time),
+            owner_last_round[row.owner_key],
+            -(effective_scores[row.submission_id][0] or 0.0),
+            row.qualified_at or row.submitted_at,
+            str(row.submission_id),
+        ),
+    )
+    if challengers >= 2 or (challengers >= 1 and MAX_COLUMNS - before >= 2):
+        take(exploration_pool, 1, counted=False)
+    incumbent_upgrade_ids: frozenset[UUID] = frozenset()
+    if challengers:
+        incumbent_upgrades = await _incumbent_upgrade_challengers(
+            session,
+            waiting=waiting,
+            used_owners=used_owners,
+            in_flight_owners=in_flight_owners,
+            counted_columns=settings.counted_columns,
+        )
+        incumbent_upgrade_ids = frozenset(
+            sub.submission_id for sub in incumbent_upgrades
+        )
+        incumbent_upgrade_owners = {sub.owner_key for sub in incumbent_upgrades}
+        remaining_challenger_slots = MAX_COLUMNS - len(columns)
+        non_upgrade_waiting = [
+            entry
+            for entry in waiting
+            if entry.row.owner_key not in used_owners
+            and entry.row.owner_key not in incumbent_upgrade_owners
+        ]
+        reserve_non_upgrade_slot = remaining_challenger_slots >= 2 and bool(
+            non_upgrade_waiting
+        )
+        incumbent_limit = (
+            remaining_challenger_slots - 1 if reserve_non_upgrade_slot else MAX_COLUMNS
+        )
+        take(incumbent_upgrades, incumbent_limit, counted=False)
+        # When incumbent upgrades hit their per-round cap while non-upgrade
+        # challengers wait, seat one non-upgrade waiting challenger immediately
+        # so an unseated incumbent upgrade (which also appears in ``waiting``)
+        # cannot claim the reserved slot via ``ordered_heads`` below.
+        if reserve_non_upgrade_slot and any(
+            sub.owner_key not in used_owners for sub in incumbent_upgrades
+        ):
+            non_upgrade_heads: dict[str, QueueEntry] = {}
+            for entry in non_upgrade_waiting:
+                if entry.row.owner_key not in used_owners:
+                    non_upgrade_heads.setdefault(entry.family, entry)
+            take(
+                [entry.row for entry in non_upgrade_heads.values()],
+                1,
+                counted=False,
+            )
+        # The next-round guarantee: every template family with a generator
+        # waiting for its first measurement gets one challenger column, past
+        # challenger_columns if need be, up to MAX_COLUMNS. When at least two
+        # challenger slots remain, reserve one for the top unmeasured
+        # (family_position == 0) family so aged follow-up builds cannot crowd
+        # out first-time families; when only one slot remains, the aged queue
+        # order decides so neither class can starve. Spare challenger columns
+        # then go on down the queue (an owner still holds one column), so a
+        # family's second build is seated only when no family waits.
+        head_entries: dict[str, QueueEntry] = {}
+        for entry in waiting:
+            if entry.row.owner_key not in used_owners:
+                head_entries.setdefault(entry.family, entry)
+        ordered_heads = list(head_entries.values())
+        if MAX_COLUMNS - len(columns) >= 2:
+            unmeasured_head = next(
+                (entry.row for entry in ordered_heads if entry.family_position == 0),
+                None,
+            )
+            if unmeasured_head is not None:
+                take([unmeasured_head], 1, counted=False)
+        take([entry.row for entry in ordered_heads], MAX_COLUMNS, counted=False)
+    take(
+        [entry.row for entry in waiting],
+        challengers - (len(columns) - before),
+        counted=False,
+    )
+    take(
+        exploration_pool,
+        challengers - (len(columns) - before),
+        counted=False,
+    )
+    return ColumnSelection(
+        columns=columns,
+        queue=queue,
+        incumbent_upgrade_ids=incumbent_upgrade_ids,
+    )
 
 
 # A panel agent the round lane can lease: a finalized agent with a screened
@@ -576,6 +828,179 @@ def _commit_row(
     )
 
 
+def _pack_scored(pack: Mapping[str, Any] | None) -> bool:
+    """Whether a column's ``PackScore`` reached ``min_panel`` on every case.
+
+    A column whose status is ``insufficient_panel`` (a panel/infra shortfall,
+    not a zero-credit pack) is unmeasured and must never be credited as a
+    ``0.0`` round or ledger score.
+    """
+    return isinstance(pack, Mapping) and pack.get("status", "scored") == "scored"
+
+
+def _measured_column_scores(
+    columns: Sequence[Mapping[str, Any]] | None,
+    score: Mapping[str, Any] | None,
+) -> dict[UUID, float]:
+    """Each non-default submission's measured pack score in one round."""
+    packs = {
+        c["column_id"]: c["pack"]
+        for c in (score or {}).get("columns", ())
+        if _pack_scored(c.get("pack"))
+    }
+    out: dict[UUID, float] = {}
+    for col in columns or ():
+        if col.get("public_default"):
+            continue
+        pack = packs.get(col["column_id"])
+        if pack is None:
+            continue
+        out[UUID(col["submission_id"])] = float(pack["score"])
+    return out
+
+
+async def _latest_measured_scores(
+    session: AsyncSession,
+    submission_ids: set[UUID],
+    *,
+    exclude_round_index: int | None = None,
+) -> dict[UUID, tuple[float, int]]:
+    """Latest genuinely measured ``(score, round_index)`` per submission.
+
+    Uses the ``(submission_id, round_index)`` index on
+    :class:`GeneratorRoundCaseVerdict` to narrow candidate rounds before
+    reading ``columns`` / ``score`` JSON so never-measured submissions never
+    scan round history.
+    """
+    if not submission_ids:
+        return {}
+    verdict_stmt = (
+        select(GeneratorRoundCaseVerdict.round_index)
+        .where(
+            GeneratorRoundCaseVerdict.submission_id.in_(submission_ids),
+            GeneratorRoundCaseVerdict.status != "insufficient_panel",
+        )
+        .distinct()
+    )
+    if exclude_round_index is not None:
+        verdict_stmt = verdict_stmt.where(
+            GeneratorRoundCaseVerdict.round_index != exclude_round_index
+        )
+    candidate_rounds = [int(r) for r in await session.scalars(verdict_stmt)]
+    if not candidate_rounds:
+        return {}
+    stmt = (
+        select(
+            GeneratorRound.round_index,
+            GeneratorRound.columns,
+            GeneratorRound.score,
+        )
+        .where(
+            GeneratorRound.status == "scored",
+            GeneratorRound.round_index.in_(candidate_rounds),
+        )
+        .order_by(GeneratorRound.round_index.desc())
+    )
+    remaining = set(submission_ids)
+    resolved: dict[UUID, tuple[float, int]] = {}
+    for round_index, columns, score in await session.execute(stmt):
+        measured = _measured_column_scores(columns, score)
+        for sid in list(remaining):
+            if sid in measured:
+                resolved[sid] = (measured[sid], int(round_index))
+                remaining.remove(sid)
+        if not remaining:
+            break
+    return resolved
+
+
+async def _effective_submission_scores(
+    session: AsyncSession,
+    qualified: Sequence[GeneratorSubmission],
+) -> dict[UUID, tuple[float | None, int | None]]:
+    """Each submission's verified ``(round_score, round_scored_index)``.
+
+    Normally returns the cached columns on ``GeneratorSubmission``. When a
+    submission's ``round_scored_index`` points to a stored round that is no
+    longer ``scored`` (e.g. voided) or whose column pack did not reach
+    ``min_panel`` (``insufficient_panel``), falls back to the submission's
+    latest genuinely measured ``scored`` round — or ``(None, None)`` when it
+    has never been validly measured — so it is never stranded at a stale
+    ``0.0`` score.
+    """
+    effective: dict[UUID, tuple[float | None, int | None]] = {
+        row.submission_id: (row.round_score, row.round_scored_index)
+        for row in qualified
+    }
+    referenced_rounds = {
+        int(row.round_scored_index)
+        for row in qualified
+        if row.round_score is not None and row.round_scored_index is not None
+    }
+    if not referenced_rounds:
+        return effective
+    stored_rounds = {
+        int(rnd.round_index): rnd
+        for rnd in await session.execute(
+            select(
+                GeneratorRound.round_index,
+                GeneratorRound.status,
+                GeneratorRound.columns,
+                GeneratorRound.score,
+            ).where(GeneratorRound.round_index.in_(referenced_rounds))
+        )
+    }
+    stale_ids: set[UUID] = set()
+    for row in qualified:
+        if row.round_score is None or row.round_scored_index is None:
+            continue
+        rnd = stored_rounds.get(int(row.round_scored_index))
+        if rnd is None:
+            continue
+        if rnd.status != "scored" or row.submission_id not in _measured_column_scores(
+            rnd.columns, rnd.score
+        ):
+            stale_ids.add(row.submission_id)
+    if not stale_ids:
+        return effective
+    prior = await _latest_measured_scores(session, stale_ids)
+    for sid in stale_ids:
+        effective[sid] = prior.get(sid, (None, None))
+    return effective
+
+
+async def reconcile_voided_round_scores(
+    session: AsyncSession, round_index: int, *, now: datetime
+) -> int:
+    """Recalculate or clear ``round_score`` / ``round_scored_index`` on
+    submissions whose cached score came from a voided round."""
+    affected = list(
+        await session.scalars(
+            select(GeneratorSubmission)
+            .options(defer(GeneratorSubmission.source_bytes, raiseload=True))
+            .where(GeneratorSubmission.round_scored_index == round_index)
+            .with_for_update()
+        )
+    )
+    if not affected:
+        return 0
+    prior = await _latest_measured_scores(
+        session,
+        {sub.submission_id for sub in affected},
+        exclude_round_index=round_index,
+    )
+    for sub in affected:
+        fallback = prior.get(sub.submission_id)
+        if fallback is None:
+            sub.round_score = None
+            sub.round_scored_index = None
+        else:
+            sub.round_score, sub.round_scored_index = fallback
+        sub.updated_at = now
+    await session.flush()
+    return len(affected)
+
+
 def void_round(row: GeneratorRound, reason: str, *, now: datetime) -> None:
     row.status = "void"
     row.void_reason = reason[:1000]
@@ -749,23 +1174,56 @@ async def unchanged_round_source(
         return None
     if set(source.column_cases or {}) != {c["column_id"] for c in source.columns or ()}:
         return None
+    score_columns = (source.score or {}).get("columns", ())
+    if not score_columns or not all(_pack_scored(c.get("pack")) for c in score_columns):
+        return None
     tally = await panel_tally(session, source)
     if tally.reported < tally.seated:
         return None
+    if settings.frontier_enabled:
+        oracle_running = (source.frontier or {}).get(
+            "state"
+        ) == "oracle_pending" and await live_oracle_lease(
+            session, source, now=now
+        ) is not None
+        if (
+            round_frontier_broken_reason(source, now=now, oracle_running=oracle_running)
+            is not None
+        ):
+            return None
+    column_ids = [
+        UUID(c["submission_id"])
+        for c in row.columns or ()
+        if not c.get("public_default")
+    ]
+    if column_ids:
+        col_rows = list(
+            await session.scalars(
+                select(GeneratorSubmission)
+                .options(defer(GeneratorSubmission.source_bytes, raiseload=True))
+                .where(GeneratorSubmission.submission_id.in_(column_ids))
+            )
+        )
+        if await pending_broken_oracle_reselections(session, col_rows):
+            return None
     source_settings = await settings_at(session, source.settings_revision)
     before = _round_signature(
         columns=source.columns or (),
         panel=seated,
         bench_version=source.bench_version,
         cases_per_column=source.cases_per_column,
-        score_params=source_settings.measurement_params(),
+        score_params=source_settings.measurement_params(
+            bench_version=round_bench_version(source)
+        ),
     )
     after = _round_signature(
         columns=row.columns or (),
         panel=row.panel or (),
         bench_version=row.bench_version,
         cases_per_column=row.cases_per_column,
-        score_params=settings.measurement_params(),
+        score_params=settings.measurement_params(
+            bench_version=round_bench_version(row)
+        ),
     )
     if before != after:
         return None
@@ -1100,65 +1558,95 @@ async def advance_rounds(
         for note in await drop_ineligible_panel_agents(session, row, now=now):
             out.note(note)
 
-    # 2. Commit the next round ahead of time. It opens where the current
-    # round ends and spans the current setting's epochs.
-    if await get_round(session, current + 1) is None:
-        session.add(
-            _commit_row(
-                current + 1,
+    # Match validator_generator_round.request_generator_round_job: when PoPI's
+    # single-pass generator gate is active (regardless of popi_settings.mode),
+    # validators receive 204 for legacy multi-epoch panel leases. Keep closing
+    # in-flight rounds, dropping ineligible panel agents, settling commitment
+    # publications, revealing past rounds, and advancing dueling seasons, but
+    # skip committing or opening new doomed legacy rounds.
+    popi_settings, _ = await popi_lane.load_settings(session)
+    if popi_settings.single_pass_generator_gate:
+        out.skip_reason = SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
+        opening = await get_round(session, current, for_update=True)
+        if opening is not None and opening.status == "committed":
+            void_round(
+                opening,
+                f"{SINGLE_PASS_GENERATOR_GATE_SKIP_REASON}: legacy multi-epoch "
+                "generator rounds paused while single_pass_generator_gate is enabled",
+                now=now,
+            )
+            out.note(
+                f"round {current}: void ({SINGLE_PASS_GENERATOR_GATE_SKIP_REASON})"
+            )
+        else:
+            out.note(
+                f"round {current}: skipped commit/open "
+                f"({SINGLE_PASS_GENERATOR_GATE_SKIP_REASON}: legacy multi-epoch "
+                "rounds paused while single_pass_generator_gate is enabled)"
+            )
+    else:
+        # 2. Commit the next round ahead of time. It opens where the current
+        # round ends and spans the current setting's epochs.
+        if await get_round(session, current + 1) is None:
+            session.add(
+                _commit_row(
+                    current + 1,
+                    settings=settings,
+                    first_epoch=clock.next_round_epoch,
+                    epochs_per_round=per,
+                    epoch_index=position.subnet_epoch_index,
+                    now=now,
+                )
+            )
+            out.note(f"round {current + 1}: committed")
+
+        # 3. Open the current round.
+        opening = await get_round(session, current, for_update=True)
+        first_epoch = (
+            clock.first_epoch if opening is None else opening.first_epoch_index
+        )
+        if opening is None:
+            late = _commit_row(
+                current,
                 settings=settings,
-                first_epoch=clock.next_round_epoch,
-                epochs_per_round=per,
+                first_epoch=clock.first_epoch,
+                epochs_per_round=clock.epochs_per_round,
                 epoch_index=position.subnet_epoch_index,
                 now=now,
             )
-        )
-        out.note(f"round {current + 1}: committed")
-
-    # 3. Open the current round.
-    opening = await get_round(session, current, for_update=True)
-    first_epoch = clock.first_epoch if opening is None else opening.first_epoch_index
-    if opening is None:
-        late = _commit_row(
-            current,
-            settings=settings,
-            first_epoch=clock.first_epoch,
-            epochs_per_round=clock.epochs_per_round,
-            epoch_index=position.subnet_epoch_index,
-            now=now,
-        )
-        late.commitment_publication = "disabled"
-        void_round(late, "not committed before the round opened", now=now)
-        session.add(late)
-        out.note(f"round {current}: void (not committed in time)")
-    elif opening.status == "committed":
-        if position.subnet_epoch_index != first_epoch:
-            # The seed binds the boundary block of the round's first epoch, and
-            # only the latest boundary is observable: a round the loop reaches
-            # late cannot be opened on the block its commitment promised.
-            _void_unopened(opening, "round opening epoch was missed", now=now)
-            out.note(f"round {current}: void (opening epoch missed)")
-        elif opening.committed_epoch_index >= first_epoch:
-            void_round(opening, "not committed before the round opened", now=now)
-            out.note(f"round {current}: void (committed too late)")
-        else:
-            await open_round(
-                session, opening, resolved=resolved, position=position, now=now
-            )
-            deferral = open_deferral(opening)
-            if opening.status == "committed" and deferral is not None:
-                out.note(
-                    f"round {current}: opening deferred (attempt "
-                    f"{deferral.get('attempts')}, until {deferral.get('until')}): "
-                    f"{deferral.get('reason')}"
-                )
-            elif opening.status == "skipped":
-                out.note(
-                    f"round {current}: skipped ({SKIPPED_UNCHANGED}: same columns "
-                    f"and panel as round {skipped_round_source(opening.generation)})"
-                )
+            late.commitment_publication = "disabled"
+            void_round(late, "not committed before the round opened", now=now)
+            session.add(late)
+            out.note(f"round {current}: void (not committed in time)")
+        elif opening.status == "committed":
+            if position.subnet_epoch_index != first_epoch:
+                # The seed binds the boundary block of the round's first epoch, and
+                # only the latest boundary is observable: a round the loop reaches
+                # late cannot be opened on the block its commitment promised.
+                _void_unopened(opening, "round opening epoch was missed", now=now)
+                out.note(f"round {current}: void (opening epoch missed)")
+            elif opening.committed_epoch_index >= first_epoch:
+                void_round(opening, "not committed before the round opened", now=now)
+                out.note(f"round {current}: void (committed too late)")
             else:
-                out.note(f"round {current}: {opening.status}")
+                await open_round(
+                    session, opening, resolved=resolved, position=position, now=now
+                )
+                deferral = open_deferral(opening)
+                if opening.status == "committed" and deferral is not None:
+                    out.note(
+                        f"round {current}: opening deferred (attempt "
+                        f"{deferral.get('attempts')}, until {deferral.get('until')}): "
+                        f"{deferral.get('reason')}"
+                    )
+                elif opening.status == "skipped":
+                    source_round = skipped_round_source(opening.generation)
+                    out.note(
+                        f"round {current}: skipped ({SKIPPED_UNCHANGED}: same columns "
+                        f"and panel as round {source_round})"
+                    )
+                else:
+                    out.note(f"round {current}: {opening.status}")
 
     # 4. Settle the publication of every round that left ``committed``: no
     # validator is asked to publish a commitment once its round opened.
@@ -1842,6 +2330,9 @@ async def record_generation(
                     f"{result.column_id}: {result.error or 'invalid pack'}"
                 )[:1000]
                 sub.updated_at = now
+                # A replacement made to fail must not freeze the generator it
+                # superseded (SN-487).
+                await restore_superseded(session, sub, now=now)
     generation = dict(row.generation or {})
     generation.update(
         {
@@ -1951,7 +2442,15 @@ async def record_round_fault(
 async def record_round_score(
     session: AsyncSession, payload: GeneratorRoundScoreResult, *, now: datetime
 ) -> GeneratorRound:
-    """Persist a scored matrix: verdicts, column scores, standings (caller commits)."""
+    """Persist a scored matrix: verdicts, column scores, standings (caller commits).
+
+    A column whose ``pack.status != "scored"`` (``insufficient_panel``) was not
+    measured against ``min_panel`` clean panel results: it is never persisted
+    as a ``0.0`` column score or verdict, and never updates
+    ``GeneratorSubmission.round_score`` / ``round_scored_index``. If no counted
+    column reached ``min_panel`` (a panel/fleet-level shortfall), the entire
+    round is voided instead of finalizing with fake ``0.0`` scores.
+    """
     row = _check_lease(
         await get_round(session, payload.round_index, for_update=True),
         payload.lease_id,
@@ -1961,7 +2460,27 @@ async def record_round_score(
     expected = set(row.column_cases or {})
     if {c.column_id for c in payload.score.columns} != expected:
         raise RoundResultRejected("score columns do not match the generated columns")
-    for column_score in payload.score.columns:
+    scored_columns = [c for c in payload.score.columns if c.pack.status == "scored"]
+    insufficient_columns = [
+        c for c in payload.score.columns if c.pack.status != "scored"
+    ]
+    counted_columns = [
+        c for c in payload.score.columns if frozen[c.column_id]["counted"]
+    ]
+    scored_counted = [c for c in scored_columns if frozen[c.column_id]["counted"]]
+    if not scored_counted:
+        row.scorer_version = payload.scorer_version
+        void_round(
+            row,
+            f"insufficient_panel: 0 of {len(counted_columns)} counted column(s) "
+            f"reached min_panel ({len(insufficient_columns)} of "
+            f"{len(payload.score.columns)} column(s) insufficient_panel)",
+            now=now,
+        )
+        await reconcile_voided_round_scores(session, row.round_index, now=now)
+        await session.flush()
+        return row
+    for column_score in scored_columns:
         column = frozen[column_score.column_id]
         for position, verdict in enumerate(column_score.pack.cases):
             session.add(
@@ -2035,6 +2554,7 @@ ROUND_LEASE_CUTOFF = timedelta(minutes=20)
 ROUND_LEASE_OVERHEAD = timedelta(minutes=5)
 ROUND_LEASE_SECONDS_PER_CASE = 4.0
 CHAIN_BLOCK_SECONDS = 12
+DEFAULT_SUBNET_TEMPO = 360
 
 
 def round_lease_cutoff(case_count: int) -> timedelta:
@@ -2346,7 +2866,9 @@ def column_views(row: GeneratorRound) -> list[GeneratorRoundColumnView]:
                 counted=bool(column["counted"]),
                 public_default=bool(column["public_default"]),
                 generated=generated.get(column["column_id"]),
-                score=pack["score"] if pack else None,
+                score=pack["score"]
+                if pack is not None and _pack_scored(pack)
+                else None,
                 discriminating=pack["discriminating"] if pack else None,
                 trivial=pack["trivial"] if pack else None,
                 unsolved=pack["unsolved"] if pack else None,
@@ -2462,10 +2984,11 @@ async def list_rounds(
 
 
 def _column_ranks(row: Any) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
-    """A scored round's column packs by id and each column's rank (1 = best)."""
+    """Measured column packs of a scored round by id and each rank (1 = best)."""
     packs = {
         column["column_id"]: column["pack"]
         for column in (row.score or {}).get("columns", ())
+        if _pack_scored(column.get("pack"))
     }
     scores = [float(pack["score"]) for pack in packs.values()]
     ranks = {
@@ -2597,16 +3120,44 @@ async def round_counts_by_status(session: AsyncSession) -> dict[str, int]:
 async def build_round_ledger(
     session: AsyncSession, *, resolved: ResolvedSettings, now: datetime
 ) -> GeneratorLedgerResponse:
-    """Each hotkey's latest round column score within the freshness window.
+    """Each owner's latest round column score within the freshness window.
+
+    One entry per owner, keyed exactly as :func:`select_round_columns` seats
+    them (``owner_key``), so a miner with several hotkeys is paid once, for
+    the column it last held: the generator a round most recently measured
+    (SN-487). Round selection seats an owner's best active generator first,
+    so that is normally its best one.
+
+    A superseded generator's last round score counts only during a bounded
+    single-hop upgrade grace while its hotkey's direct active replacement
+    awaits measurement:
+
+    * the hotkey's newest non-default submission ``A`` is ``active`` and not
+      copy-held, ``S`` is its immediate predecessor in upload order with
+      ``A.submitted_at > S.submitted_at`` (no intermediate upload of any
+      status between ``S`` and ``A`` and no trailing upload after ``A``), and
+      ``S.status_reason`` (when set) names ``A``;
+    * the owner has not already been scored in a later round; and
+    * at most :data:`SUPERSEDED_GRACE_MAX_ROUNDS` completed (``scored`` or
+      ``skipped``) round has finished after ``S``'s effective scored round
+      (counting skips that carried it) and after ``A`` was uploaded.
+
+    Each owner's latest scored submission is selected before superseded grace
+    is checked, so losing grace on the latest column never rolls an owner back
+    to an older hotkey's score. Once the newer upload is rejected (or chained
+    past a single hop, or unmeasured past the 1-round grace), the superseded
+    score is not paid: it could never be re-scored. A rejection on the
+    upload's own evaluation restores the superseded generator instead
+    (:func:`~ditto.db.queries.generator.restore_superseded`), which then
+    qualifies and is re-measured like any active generator.
 
     ``shadow`` marks every entry ``weight_eligible=False``. ``enforce`` marks an
     entry eligible when its generator qualified (a scored round column implies
     it did, but the check is explicit so an unqualified row can never be paid).
-    A superseded generator stays eligible: its last round score keeps counting
-    until the hotkey's new generator is scored. The public default generator
-    and rejected generators never appear; ``mode=off`` serves an empty ledger,
-    which folds to zero generator emission. Eligibility alone pays nothing:
-    validators pay the generator track only from a governed share.
+    The public default generator and rejected generators never appear;
+    ``mode=off`` serves an empty ledger, which folds to zero generator
+    emission. Eligibility alone pays nothing: validators pay the generator
+    track only from a governed share.
     """
     settings = resolved.settings
     if settings.mode == "off":
@@ -2647,19 +3198,23 @@ async def build_round_ledger(
             )
         )
     }
-    # The latest *scored* round per generator: a void round never credits or
+    # The latest *scored* round per generator whose column actually reached
+    # min_panel: a void round or an insufficient_panel column never credits or
     # replaces a generator's column score, even if it holds verdicts.
-    latest = {
-        submission_id: int(round_index)
-        for submission_id, round_index in await session.execute(
-            select(
-                GeneratorRoundCaseVerdict.submission_id,
-                func.max(GeneratorRoundCaseVerdict.round_index),
-            )
-            .where(GeneratorRoundCaseVerdict.round_index.in_(list(rounds)))
-            .group_by(GeneratorRoundCaseVerdict.submission_id)
-        )
-    }
+    latest: dict[UUID, int] = {}
+    for r_idx, rnd in rounds.items():
+        scored_col_ids = {
+            c["column_id"]
+            for c in (rnd.score or {}).get("columns", ())
+            if _pack_scored(c.get("pack"))
+        }
+        for col in rnd.columns or ():
+            if col["column_id"] not in scored_col_ids:
+                continue
+            sid = UUID(col["submission_id"])
+            prior_idx = latest.get(sid)
+            if prior_idx is None or r_idx > prior_idx:
+                latest[sid] = r_idx
 
     def fresh_at(index: int) -> datetime | None:
         scored_at = rounds[index].scored_at
@@ -2679,8 +3234,11 @@ async def build_round_ledger(
                 select(
                     GeneratorSubmission.submission_id,
                     GeneratorSubmission.miner_hotkey,
+                    GeneratorSubmission.owner_key,
+                    GeneratorSubmission.status,
                     GeneratorSubmission.submitted_at,
                     GeneratorSubmission.qualified_at,
+                    GeneratorSubmission.copy_held_at,
                 ).where(
                     GeneratorSubmission.submission_id.in_(list(latest)),
                     GeneratorSubmission.public_default.is_(False),
@@ -2691,12 +3249,67 @@ async def build_round_ledger(
         if latest
         else []
     )
+    # One entry per owner: the column round selection last seated it in. A
+    # round seats an owner once, so the latest round index is unambiguous;
+    # the rest of the key only makes the choice total. Select the owner's
+    # latest scored submission before checking superseded grace so losing
+    # grace on a newer column never rolls an owner back to an older hotkey's
+    # score.
     best: dict[str, tuple[Any, Any]] = {}
     for sub in subs:
         rnd = rounds[latest[sub.submission_id]]
-        prior = best.get(sub.miner_hotkey)
-        if prior is None or rnd.round_index > prior[1].round_index:
-            best[sub.miner_hotkey] = (sub, rnd)
+        prior = best.get(sub.owner_key)
+        if prior is None or (rnd.round_index, str(sub.submission_id)) > (
+            prior[1].round_index,
+            str(prior[0].submission_id),
+        ):
+            best[sub.owner_key] = (sub, rnd)
+    superseded_hotkeys = {
+        sub.miner_hotkey for sub, _rnd in best.values() if sub.status == "superseded"
+    }
+    if superseded_hotkeys:
+        direct = await _direct_superseded_replacements(session, superseded_hotkeys)
+        skipped_rows = (
+            await session.execute(
+                select(
+                    GeneratorRound.round_index,
+                    GeneratorRound.generation,
+                    GeneratorRound.closed_at,
+                ).where(
+                    GeneratorRound.status == "skipped",
+                    GeneratorRound.round_index >= first,
+                )
+            )
+        ).all()
+        carried_round_index: dict[int, int] = {}
+        completed_rounds: list[tuple[int, datetime | None]] = [
+            (r_idx, r.scored_at) for r_idx, r in rounds.items()
+        ]
+        for s_row in skipped_rows:
+            s_idx = int(s_row.round_index)
+            completed_rounds.append((s_idx, s_row.closed_at))
+            src = skipped_round_source(s_row.generation)
+            if src is not None:
+                prior_carry = carried_round_index.get(src)
+                carried_round_index[src] = (
+                    s_idx if prior_carry is None else max(prior_carry, s_idx)
+                )
+        owner_latest_scored_round = _owner_latest_scored_rounds(rounds.values())
+        best = {
+            owner_key: (sub, rnd)
+            for owner_key, (sub, rnd) in best.items()
+            if sub.status != "superseded"
+            or _has_superseded_grace(
+                submission_id=sub.submission_id,
+                miner_hotkey=sub.miner_hotkey,
+                owner_key=sub.owner_key,
+                scored_round_index=int(rnd.round_index),
+                direct=direct,
+                completed_rounds=completed_rounds,
+                carried_round_index=carried_round_index,
+                owner_latest_scored_round=owner_latest_scored_round,
+            )
+        }
     entries: list[GeneratorLedgerEntry] = []
     for sub, rnd in best.values():
         column = next(
@@ -2719,7 +3332,9 @@ async def build_round_ledger(
                 submission_id=sub.submission_id,
                 round_index=rnd.round_index,
                 weight_eligible=(
-                    settings.mode == "enforce" and sub.qualified_at is not None
+                    settings.mode == "enforce"
+                    and sub.qualified_at is not None
+                    and sub.copy_held_at is None
                 ),
                 score=float(column["pack"]["score"]),
                 discriminating_cases=int(column["pack"]["discriminating"]),
@@ -2728,6 +3343,353 @@ async def build_round_ledger(
             )
         )
     return _ledger_response(entries, settings=settings, now=now)
+
+
+@dataclass(frozen=True)
+class _DirectReplacement:
+    """One hotkey's direct single-hop ``superseded -> active`` upload pair."""
+
+    superseded_id: UUID
+    replacement_id: UUID
+    replacement_submitted_at: datetime
+
+
+async def _direct_superseded_replacements(
+    session: AsyncSession, hotkeys: set[str]
+) -> dict[str, _DirectReplacement]:
+    """Each hotkey's direct single-hop ``superseded -> active`` pair, if any.
+
+    A superseded submission ``S`` qualifies only when the hotkey's newest
+    non-default submission ``A`` is ``active`` and not copy-held, ``S`` is its
+    immediately preceding non-default submission in ``(submitted_at DESC,
+    submission_id DESC)`` order with ``A.submitted_at > S.submitted_at``, and
+    ``S.status_reason`` (when set) names ``A``. Any intermediate upload
+    ``S -> M -> A`` (regardless of ``M``'s status) or trailing upload
+    ``S -> A -> N`` breaks the pair immediately.
+    """
+    if not hotkeys:
+        return {}
+    ranked = (
+        select(
+            GeneratorSubmission.miner_hotkey,
+            GeneratorSubmission.submission_id,
+            GeneratorSubmission.status,
+            GeneratorSubmission.status_reason,
+            GeneratorSubmission.submitted_at,
+            GeneratorSubmission.copy_held_at,
+            func.row_number()
+            .over(
+                partition_by=GeneratorSubmission.miner_hotkey,
+                order_by=(
+                    GeneratorSubmission.submitted_at.desc(),
+                    GeneratorSubmission.submission_id.desc(),
+                ),
+            )
+            .label("rn"),
+        )
+        .where(
+            GeneratorSubmission.miner_hotkey.in_(hotkeys),
+            GeneratorSubmission.public_default.is_(False),
+        )
+        .subquery()
+    )
+    rows = (
+        await session.execute(
+            select(
+                ranked.c.miner_hotkey,
+                ranked.c.submission_id,
+                ranked.c.status,
+                ranked.c.status_reason,
+                ranked.c.submitted_at,
+                ranked.c.copy_held_at,
+                ranked.c.rn,
+            )
+            .where(ranked.c.rn <= 2)
+            .order_by(ranked.c.miner_hotkey, ranked.c.rn)
+        )
+    ).all()
+    by_hotkey: dict[str, list[Any]] = {}
+    for row in rows:
+        by_hotkey.setdefault(row.miner_hotkey, []).append(row)
+    out: dict[str, _DirectReplacement] = {}
+    for hotkey, pair in by_hotkey.items():
+        if len(pair) < 2:
+            continue
+        newest, prior = pair[0], pair[1]
+        if (
+            newest.status != "active"
+            or newest.copy_held_at is not None
+            or prior.status != "superseded"
+        ):
+            continue
+        if _aware(newest.submitted_at) <= _aware(prior.submitted_at):
+            continue
+        if (
+            prior.status_reason is not None
+            and prior.status_reason != f"superseded by {newest.submission_id}"
+        ):
+            continue
+        out[hotkey] = _DirectReplacement(
+            superseded_id=prior.submission_id,
+            replacement_id=newest.submission_id,
+            replacement_submitted_at=newest.submitted_at,
+        )
+    return out
+
+
+def _owner_latest_scored_rounds(scored_rounds: Iterable[Any]) -> dict[str, int]:
+    """Per owner, the highest scored round index with a measured miner column."""
+    latest_by_owner: dict[str, int] = {}
+    for rnd in scored_rounds:
+        r_idx = int(rnd.round_index)
+        scored_col_ids = {
+            c["column_id"]
+            for c in (rnd.score or {}).get("columns", ())
+            if _pack_scored(c.get("pack"))
+        }
+        for col in rnd.columns or ():
+            if col.get("public_default") or col["column_id"] not in scored_col_ids:
+                continue
+            owner_key = col.get("owner_key")
+            if not owner_key:
+                continue
+            prior = latest_by_owner.get(owner_key)
+            if prior is None or r_idx > prior:
+                latest_by_owner[owner_key] = r_idx
+    return latest_by_owner
+
+
+def _has_superseded_grace(
+    *,
+    submission_id: UUID,
+    miner_hotkey: str,
+    owner_key: str,
+    scored_round_index: int,
+    direct: Mapping[str, _DirectReplacement],
+    completed_rounds: Sequence[tuple[int, datetime | None]],
+    carried_round_index: Mapping[int, int],
+    owner_latest_scored_round: Mapping[str, int],
+) -> bool:
+    """Whether a superseded submission retains bounded single-hop grace."""
+    pair = direct.get(miner_hotkey)
+    if pair is None or pair.superseded_id != submission_id:
+        return False
+    if (
+        owner_latest_scored_round.get(owner_key, scored_round_index)
+        > scored_round_index
+    ):
+        return False
+    effective_round = max(
+        scored_round_index,
+        carried_round_index.get(scored_round_index, scored_round_index),
+    )
+    rounds_after_scored = sum(
+        1 for round_index, _ in completed_rounds if round_index > effective_round
+    )
+    if rounds_after_scored > SUPERSEDED_GRACE_MAX_ROUNDS:
+        return False
+    uploaded_at = _aware(pair.replacement_submitted_at)
+    rounds_after_upload = sum(
+        1
+        for _, completed_at in completed_rounds
+        if completed_at is not None and _aware(completed_at) > uploaded_at
+    )
+    return rounds_after_upload <= SUPERSEDED_GRACE_MAX_ROUNDS
+
+
+async def _incumbent_upgrade_challengers(
+    session: AsyncSession,
+    *,
+    waiting: Sequence[QueueEntry],
+    used_owners: set[str],
+    in_flight_owners: set[str],
+    counted_columns: int,
+) -> list[GeneratorSubmission]:
+    """Direct single-hop active replacements of recently scored top-N incumbents."""
+    candidates = [
+        entry.row
+        for entry in waiting
+        if entry.row.owner_key not in used_owners
+        and entry.row.owner_key not in in_flight_owners
+    ]
+    if not candidates or counted_columns <= 0:
+        return []
+    direct = await _direct_superseded_replacements(
+        session, {row.miner_hotkey for row in candidates}
+    )
+    matching = [
+        (row, pair)
+        for row in candidates
+        if (pair := direct.get(row.miner_hotkey)) is not None
+        and pair.replacement_id == row.submission_id
+    ]
+    if not matching:
+        return []
+    matching_ids = {row.submission_id for row, _ in matching}
+    recent_rounds = (
+        await session.execute(
+            select(
+                GeneratorRound.round_index,
+                GeneratorRound.status,
+                GeneratorRound.columns,
+                GeneratorRound.score,
+                GeneratorRound.scored_at,
+                GeneratorRound.generation,
+                GeneratorRound.closed_at,
+            )
+            .where(GeneratorRound.status.in_(("scored", "skipped", "void")))
+            .order_by(GeneratorRound.round_index.desc())
+            .limit(max(SUPERSEDED_GRACE_MAX_ROUNDS + 2, FAILED_SEAT_LOOKBACK_ROUNDS))
+        )
+    ).all()
+    if not recent_rounds:
+        return []
+    completed_rounds: list[tuple[int, datetime | None]] = []
+    skipped_carries: list[tuple[int, int]] = []
+    carried_round_index: dict[int, int] = {}
+    scored_rows: dict[int, Any] = {}
+    carry_sources: set[int] = set()
+    failed_seated_rounds: dict[UUID, list[int]] = {}
+    for round_row in recent_rounds:
+        r_idx = int(round_row.round_index)
+        if round_row.status == "scored":
+            scored_rows[r_idx] = round_row
+            completed_rounds.append((r_idx, round_row.scored_at))
+            measured = _measured_column_scores(round_row.columns, round_row.score)
+            for col in round_row.columns or ():
+                if col.get("public_default"):
+                    continue
+                sid = UUID(col["submission_id"])
+                if sid in matching_ids and sid not in measured:
+                    failed_seated_rounds.setdefault(sid, []).append(r_idx)
+        elif round_row.status == "skipped":
+            completed_rounds.append((r_idx, round_row.closed_at))
+            src = skipped_round_source(round_row.generation)
+            if src is not None:
+                skipped_carries.append((r_idx, src))
+                prior_carry = carried_round_index.get(src)
+                carried_round_index[src] = (
+                    r_idx if prior_carry is None else max(prior_carry, r_idx)
+                )
+                carry_sources.add(src)
+        else:
+            for col in round_row.columns or ():
+                if col.get("public_default"):
+                    continue
+                sid = UUID(col["submission_id"])
+                if sid in matching_ids:
+                    failed_seated_rounds.setdefault(sid, []).append(r_idx)
+    missing_sources = carry_sources - set(scored_rows)
+    if missing_sources:
+        for round_row in (
+            await session.execute(
+                select(
+                    GeneratorRound.round_index,
+                    GeneratorRound.status,
+                    GeneratorRound.columns,
+                    GeneratorRound.score,
+                    GeneratorRound.scored_at,
+                    GeneratorRound.generation,
+                    GeneratorRound.closed_at,
+                ).where(
+                    GeneratorRound.status == "scored",
+                    GeneratorRound.round_index.in_(missing_sources),
+                )
+            )
+        ).all():
+            r_idx = int(round_row.round_index)
+            scored_rows[r_idx] = round_row
+            completed_rounds.append((r_idx, round_row.scored_at))
+    owner_latest_scored_round = _owner_latest_scored_rounds(scored_rows.values())
+    incumbent_best: dict[UUID, tuple[int, float]] = {}
+    for r_idx, rnd in scored_rows.items():
+        packs = {
+            c["column_id"]: c["pack"]
+            for c in (rnd.score or {}).get("columns", ())
+            if _pack_scored(c.get("pack"))
+        }
+        ranked_cols: list[tuple[float, bool, str, UUID]] = []
+        for col in rnd.columns or ():
+            if col.get("public_default"):
+                continue
+            pack = packs.get(col["column_id"])
+            if pack is None:
+                continue
+            ranked_cols.append(
+                (
+                    float(pack["score"]),
+                    bool(col.get("counted")),
+                    str(col["column_id"]),
+                    UUID(col["submission_id"]),
+                )
+            )
+        ranked_cols.sort(key=lambda item: (not item[1], -item[0], item[2]))
+        for score, _counted, _cid, sid in ranked_cols[:counted_columns]:
+            prior = incumbent_best.get(sid)
+            if prior is None or r_idx > prior[0]:
+                incumbent_best[sid] = (r_idx, score)
+    upgraded: list[tuple[float, int, GeneratorSubmission]] = []
+    for sub, pair in matching:
+        hit = incumbent_best.get(pair.superseded_id)
+        if hit is None:
+            continue
+        r_idx, score = hit
+        has_grace = _has_superseded_grace(
+            submission_id=pair.superseded_id,
+            miner_hotkey=sub.miner_hotkey,
+            owner_key=sub.owner_key,
+            scored_round_index=r_idx,
+            direct=direct,
+            completed_rounds=completed_rounds,
+            carried_round_index=carried_round_index,
+            owner_latest_scored_round=owner_latest_scored_round,
+        )
+        if not has_grace:
+            # Recovery path: if this direct replacement's first seated round
+            # after S was voided or hit insufficient_panel while S still held
+            # grace, keep incumbent-upgrade seating priority so it is re-seated
+            # and measured instead of starving behind the queue. Ledger grace
+            # itself remains strictly bounded by SUPERSEDED_GRACE_MAX_ROUNDS.
+            first_failed = min(
+                (
+                    f_idx
+                    for f_idx in failed_seated_rounds.get(sub.submission_id, ())
+                    if f_idx > r_idx
+                ),
+                default=None,
+            )
+            if first_failed is None:
+                continue
+            prior_completed = [
+                item for item in completed_rounds if item[0] < first_failed
+            ]
+            prior_carried: dict[int, int] = {}
+            for s_idx, src in skipped_carries:
+                if s_idx < first_failed:
+                    prev = prior_carried.get(src)
+                    prior_carried[src] = s_idx if prev is None else max(prev, s_idx)
+            if not _has_superseded_grace(
+                submission_id=pair.superseded_id,
+                miner_hotkey=sub.miner_hotkey,
+                owner_key=sub.owner_key,
+                scored_round_index=r_idx,
+                direct=direct,
+                completed_rounds=prior_completed,
+                carried_round_index=prior_carried,
+                owner_latest_scored_round=owner_latest_scored_round,
+            ):
+                continue
+        upgraded.append((score, r_idx, sub))
+    upgraded.sort(
+        key=lambda item: (
+            -item[0],
+            -item[1],
+            item[2].qualified_at or item[2].submitted_at,
+            item[2].submitted_at,
+            str(item[2].submission_id),
+        )
+    )
+    return [sub for _, _, sub in upgraded]
 
 
 def _ledger_response(
@@ -2778,6 +3740,7 @@ class GeneratorRoundLoop:
             last_error=None,
             last_actions=[],
             ticks=0,
+            last_skip_reason=None,
         )
 
     async def start(self) -> None:
@@ -2830,12 +3793,43 @@ class GeneratorRoundLoop:
             logger.exception("generator frontier settlement failed")
             return [f"frontier settlement failed: {type(exc).__name__}: {exc}"[:300]]
 
+    async def _advance_prescreens(
+        self, now: datetime, next_round_in: float | None
+    ) -> list[str]:
+        """Void expired pre-screens, and open one when idle and the next round
+        is far enough away (``next_round_in`` seconds); never raises."""
+        from ditto.api_server.generator_prescreens import advance_prescreens
+
+        try:
+            async with self._session_maker() as session, session.begin():
+                return await advance_prescreens(
+                    session, now=now, next_round_in=next_round_in
+                )
+        except Exception as exc:  # noqa: BLE001 - never block round progress
+            logger.exception("generator pre-screen tick failed")
+            return [f"prescreen tick failed: {type(exc).__name__}: {exc}"[:300]]
+
+    async def _prewarm_dueling_slices(self, now: datetime) -> list[str]:
+        """Pre-warm pending dueling slices for open seasons; never raises."""
+        from ditto.api_server.dueling_seasons import prewarm_dueling_slices
+
+        try:
+            async with self._session_maker() as session, session.begin():
+                queued = await prewarm_dueling_slices(session, now=now)
+            if queued:
+                return [f"dueling slices: pre-warmed {queued} pending slice(s)"]
+            return []
+        except Exception as exc:  # noqa: BLE001 - never block round progress
+            logger.exception("dueling slice pre-warm tick failed")
+            return [f"dueling slice prewarm failed: {type(exc).__name__}: {exc}"[:300]]
+
     async def tick(self, *, now: datetime | None = None) -> RoundActions:
         from ditto.api_server.generator_competition import load_settings
 
         now = now or datetime.now(UTC)
         actions = RoundActions()
         error: str | None = None
+        skip_reason: str | None = None
         try:
             async with self._session_maker() as session:
                 resolved = await load_settings(session)
@@ -2846,7 +3840,13 @@ class GeneratorRoundLoop:
             # the competition off never strands an audit past its grace.
             for note in await self._settle_frontier(now):
                 actions.note(note)
+            # Expired pre-screens are voided first, whatever the mode and
+            # before any chain read, so a chain outage never strands a batch.
+            for note in await self._advance_prescreens(now, None):
+                actions.note(note)
             if resolved.settings.mode == "off":
+                skip_reason = "mode_off"
+                actions.skip_reason = skip_reason
                 self.schedule = GeneratorRoundSchedule(
                     mode="off", epochs_per_round=per, observed_at=now
                 )
@@ -2871,6 +3871,22 @@ class GeneratorRoundLoop:
                 )
             # advance_rounds already logged its own actions.
             actions.actions.extend(advanced.actions)
+            skip_reason = advanced.skip_reason
+            actions.skip_reason = skip_reason
+            # Pre-warm dueling slices for open seasons in an independent
+            # transaction so validators do not stall on 503s after a season
+            # opens or newly screened agents enter EVALUATING.
+            for note in await self._prewarm_dueling_slices(now):
+                actions.note(note)
+            # Pre-screens run after the rounds, in their own transaction, so a
+            # round opened this tick blocks a batch and a pre-screen failure
+            # never rolls back round progress.
+            from ditto.api_server.generator_prescreens import seconds_until_epoch
+
+            for note in await self._advance_prescreens(
+                now, seconds_until_epoch(position, clock.next_round_epoch)
+            ):
+                actions.note(note)
             return actions
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"[:500]
@@ -2884,6 +3900,9 @@ class GeneratorRoundLoop:
                 last_error=error,
                 last_actions=actions.actions[-20:],
                 ticks=self.status.ticks + 1,
+                last_skip_reason=(
+                    skip_reason if error is None else self.status.last_skip_reason
+                ),
             )
 
 

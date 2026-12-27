@@ -26,7 +26,12 @@ from sqlalchemy import and_, func, or_, select, text, tuple_
 
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.benchmark_contract import benchmark_contract
-from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_models.ticket_status import (
+    DIAGNOSTIC_LEASE_PURPOSES,
+    TicketPurpose,
+    TicketStatus,
+)
+from ditto.db.builtin_oracle import BUILTIN_ORACLE_AGENT_ID
 from ditto.db.models import (
     Agent,
     InferenceGrant,
@@ -41,6 +46,11 @@ from ditto.db.queries.benchmark_admission import (
     benchmark_admission_predicate,
 )
 from ditto.db.queries.benchmark_rollout import MIN_SCOREABLE_BENCH_VERSION
+from ditto.db.queries.dueling_season_window import (
+    DeferredDuelingSlice,
+    dueling_head_slice_status,
+    dueling_slice_states_for_agents,
+)
 from ditto.db.queries.lease_liveness import maybe_force_expire_lease
 from ditto.db.queries.queue_order import (
     EMISSION_CONTENDER_COUNT,
@@ -82,6 +92,7 @@ from ditto.db.queries.validator_slot_occupancy import (
     live_v9_confirmation_slot_ticket,
     lock_validator_slot,
 )
+from ditto_screening_protocol.dueling import is_dueling_bench_version
 
 if TYPE_CHECKING:
     from sqlalchemy import ColumnElement, Select
@@ -124,7 +135,7 @@ def ticket_attempt_cap(ticket: ValidatorTicket) -> int:
 def ticket_retry_budget_spent(ticket: ValidatorTicket) -> bool:
     """Whether an expired lease has no ordinary or parked reissue left."""
     return (
-        ticket.purpose != TicketPurpose.BENCHMARK_CANARY
+        ticket.purpose not in DIAGNOSTIC_LEASE_PURPOSES
         and ticket.provider_outage_epoch is None
         and ticket.attempt_count >= ticket_attempt_cap(ticket)
     )
@@ -140,7 +151,7 @@ def retry_budget_spent() -> ColumnElement[bool]:
     backlog gate, owner reachability -- spells the sum exactly once.
     """
     return and_(
-        ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+        ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
         ValidatorTicket.provider_outage_epoch.is_(None),
         ValidatorTicket.attempt_count
         >= (MAX_ATTEMPTS_PER_VERSION + ValidatorTicket.manual_retry_grants),
@@ -172,7 +183,7 @@ def counts_toward_scoring_retry(ticket: ValidatorTicket) -> bool:
     finished round lease on a row with prior scoring history still counts,
     because that history is the canonical one.
     """
-    if ticket.purpose == TicketPurpose.BENCHMARK_CANARY:
+    if ticket.purpose in DIAGNOSTIC_LEASE_PURPOSES:
         return False
     if ticket.purpose == TicketPurpose.GENERATOR_ROUND:
         return ticket.status != TicketStatus.ISSUED and ticket.attempt_count > 0
@@ -198,7 +209,7 @@ def generator_round_free_ticket() -> ColumnElement[bool]:
 def scoring_retry_ticket() -> ColumnElement[bool]:
     """SQL twin of :func:`counts_toward_scoring_retry`."""
     return and_(
-        ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+        ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
         generator_round_free_ticket(),
     )
 
@@ -504,7 +515,7 @@ async def expire_overdue_tickets(session: AsyncSession, *, now: datetime) -> int
         # happens to notice it.
         ticket.retry_after = (
             None
-            if ticket.purpose == TicketPurpose.BENCHMARK_CANARY
+            if ticket.purpose in DIAGNOSTIC_LEASE_PURPOSES
             else _as_utc(ticket.deadline) + RETRY_COOLDOWN
         )
     return len(overdue)
@@ -561,6 +572,9 @@ async def issue_ticket(
     similarity_concurrent_submission_limit: int = (
         SIMILARITY_CONCURRENT_SUBMISSION_LIMIT_DEFAULT
     ),
+    only_ready_dueling_slices: bool = False,
+    deferred_dueling_slices: list[DeferredDuelingSlice] | None = None,
+    score_quorum: int | None = None,
 ) -> ValidatorTicket | None:
     """Issue a ticket to ``validator_hotkey`` for the next eligible agent.
 
@@ -643,10 +657,6 @@ async def issue_ticket(
     activated_rollout = await activated_rollout_for_version(
         session, bench_version=bench_version
     )
-    if fifo_start_at is None:
-        fifo_start_at = await resolve_fifo_start_at(
-            session, bench_version=bench_version, rollout=activated_rollout
-        )
     contract = benchmark_contract(bench_version)
     requires_screened = (
         contract.requires_screened_image or artifact_mode == "screened_only"
@@ -727,19 +737,6 @@ async def issue_ticket(
         ):
             return None
 
-    # Scoped to the era this ticket is for: a v2 fifth place says nothing about
-    # whether a v4 two-score maximum is still in contention.
-    score_continuation_floor, provisional_contender_floor = (
-        (None, None)
-        if completion_first
-        else await get_score_priority_floors(
-            session,
-            bench_version=bench_version,
-            efficiency_config=efficiency_config,
-            now=now,
-        )
-    )
-
     # Agents this validator must not receive right now: live/scored tickets,
     # same-version tickets cooling down after expiry, and same-version tickets
     # that already consumed the single-attempt base budget. A benchmark-version
@@ -755,52 +752,7 @@ async def issue_ticket(
             )
         ),
     )
-    # Every lane, tiebreak, and floor comparison below is built by
-    # :func:`ditto.db.queries.queue_order.queue_order_terms`, which the public
-    # queue preview composes from the same call. Restating the order here is
-    # what produced three miner-visible divergences in one evening.
-    queue_order = queue_order_terms(
-        bench_version=bench_version,
-        now=now,
-        artifact_mode=artifact_mode,
-        fifo_start_at=fifo_start_at,
-        score_continuation_floor=score_continuation_floor,
-        provisional_contender_floor=provisional_contender_floor,
-        completion_first=completion_first,
-        validator_hotkey=validator_hotkey,
-        score_season_scope=await queue_score_season_scope(
-            session, bench_version=bench_version
-        ),
-    )
-    # Lock one candidate Agent row before counting its tickets. The recount is a
-    # separate statement after the lock is acquired, so under Postgres READ
-    # COMMITTED it sees any ticket committed by the previous lock holder.
-    # SKIP LOCKED lets unrelated agents continue allocating concurrently.
-
-    # The fleet that could still score this version, read once per issuance.
-    # Only used to decide whether a *pinned* owner generation is provably
-    # finished; the preview reads the same fleet for the same predicate.
-    capable_hotkeys = await quorum_capable_validator_hotkeys(
-        session, bench_version=bench_version, now=now
-    )
-    # Both owner reads are properties of the owner, not of the row, and nothing
-    # below writes until a winner is chosen, so they are stable for the whole
-    # selection and are answered once per distinct owner rather than once per
-    # candidate. That also makes the second pass free.
-    owner_facts: dict[tuple[str, ...], tuple[UUID | None, set[UUID]]] = {}
-    # The fleet's live-lease sketches, for the same reason and with the same
-    # lifetime: a property of the fleet rather than of the row, read at most
-    # once per issuance and only when the similarity rail is enabled at all.
-    twin_sketches: tuple[SubmissionSketch, ...] | None = None
     skipped: list[UUID] = []
-    # Rows this validator was refused purely by the owner ceiling, in the queue
-    # order they were refused in. These -- and only these -- are what the
-    # last-resort pass reconsiders; a row skipped because the submission is
-    # already at quorum, or because this validator cannot contribute to it, is
-    # not leasable at any ceiling and must never reappear here.
-    owner_capacity_skips: list[UUID] = []
-    last_resort = False
-    reconsidered: set[UUID] | None = None
 
     def eligible_candidates() -> Select[tuple[UUID]]:
         """This validator's remaining candidate set, unordered and unlocked.
@@ -828,10 +780,125 @@ async def issue_ticket(
             statement = statement.where(Agent.agent_id.not_in(skipped))
         return statement
 
+    # Cheap existence probe before the full-ledger priority-floor fold,
+    # season-scope lookup, fleet capability scan, and dueling-slice probe.
+    if score_quorum is None:
+        from ditto.api_server import popi as popi_lane
+
+        popi_settings, _ = await popi_lane.load_settings(session)
+        effective_quorum = popi_lane.effective_agent_stage1_quorum(popi_settings)
+    else:
+        effective_quorum = max(1, min(SCORING_QUORUM, score_quorum))
+
+    # Empty-queue polls execute inside the global rollout-dispatch lock, so
+    # computing ranking floors only to find zero matching candidates stalls the
+    # entire allocator.
+    if await session.scalar(eligible_candidates().limit(1)) is None:
+        return None
+
+    if fifo_start_at is None:
+        fifo_start_at = await resolve_fifo_start_at(
+            session, bench_version=bench_version, rollout=activated_rollout
+        )
+    # Scoped to the era this ticket is for: a v2 fifth place says nothing about
+    # whether a v4 two-score maximum is still in contention.
+    score_continuation_floor, provisional_contender_floor = (
+        (None, None)
+        if completion_first
+        else await get_score_priority_floors(
+            session,
+            bench_version=bench_version,
+            efficiency_config=efficiency_config,
+            now=now,
+        )
+    )
+    score_season_scope = await queue_score_season_scope(
+        session, bench_version=bench_version
+    )
+    # Every lane, tiebreak, and floor comparison below is built by
+    # :func:`ditto.db.queries.queue_order.queue_order_terms`, which the public
+    # queue preview composes from the same call. Restating the order here is
+    # what produced three miner-visible divergences in one evening.
+    queue_order = queue_order_terms(
+        bench_version=bench_version,
+        now=now,
+        artifact_mode=artifact_mode,
+        fifo_start_at=fifo_start_at,
+        score_continuation_floor=score_continuation_floor,
+        provisional_contender_floor=provisional_contender_floor,
+        completion_first=completion_first,
+        validator_hotkey=validator_hotkey,
+        score_season_scope=score_season_scope,
+    )
+    # Lock one candidate Agent row before counting its tickets. The recount is a
+    # separate statement after the lock is acquired, so under Postgres READ
+    # COMMITTED it sees any ticket committed by the previous lock holder.
+    # SKIP LOCKED lets unrelated agents continue allocating concurrently.
+
+    # The fleet that could still score this version, read once per issuance.
+    # Only used to decide whether a *pinned* owner generation is provably
+    # finished; the preview reads the same fleet for the same predicate.
+    capable_hotkeys = await quorum_capable_validator_hotkeys(
+        session, bench_version=bench_version, now=now
+    )
+    # Both owner reads are properties of the owner, not of the row, and nothing
+    # below writes until a winner is chosen, so they are stable for the whole
+    # selection and are answered once per distinct owner rather than once per
+    # candidate. That also makes the second pass free.
+    owner_facts: dict[tuple[str, ...], tuple[UUID | None, set[UUID]]] = {}
+    # The fleet's live-lease sketches, for the same reason and with the same
+    # lifetime: a property of the fleet rather than of the row, read at most
+    # once per issuance and only when the similarity rail is enabled at all.
+    twin_sketches: tuple[SubmissionSketch, ...] | None = None
+    # Rows this validator was refused purely by the owner ceiling, in the queue
+    # order they were refused in. These -- and only these -- are what the
+    # last-resort pass reconsiders; a row skipped because the submission is
+    # already at quorum, or because this validator cannot contribute to it, is
+    # not leasable at any ceiling and must never reappear here.
+    owner_capacity_skips: list[UUID] = []
+    last_resort = False
+    reconsidered: set[UUID] | None = None
+
+    # At dueling bench versions (v16+), probe the top of this validator's
+    # eligible queue for already-prepared slices so a validator whose canonical
+    # head is unreserved or pending/prewarm does not spin on 503 while another
+    # eligible submission's slice is ready to score now. Any skipped head is
+    # returned via ``deferred_dueling_slices`` so the caller enqueues/promotes
+    # it to ``requested_by="lease"`` after committing the ready lease.
+    ready_slice_agent_ids: set[UUID] = set()
+    if is_dueling_bench_version(bench_version):
+        probe_ids = list(
+            await session.scalars(
+                eligible_candidates()
+                .where(Agent.agent_id.not_in(already_mine))
+                .order_by(*queue_order)
+                .limit(200)
+            )
+        )
+        if probe_ids:
+            (
+                ready_slice_agent_ids,
+                _pending_slice_agent_ids,
+            ) = await dueling_slice_states_for_agents(
+                session,
+                bench_version=bench_version,
+                validator_hotkey=validator_hotkey,
+                agent_ids=probe_ids,
+            )
+    deferred_pending_agent_id: UUID | None = None
+    deferred_pending_slice: DeferredDuelingSlice | None = None
+    ready_only_pass = False
+    if only_ready_dueling_slices and is_dueling_bench_version(bench_version):
+        if not ready_slice_agent_ids:
+            return None
+        ready_only_pass = True
+
     while True:
         candidate = eligible_candidates()
         if reconsidered is not None:
             candidate = candidate.where(Agent.agent_id.in_(reconsidered))
+        if ready_only_pass:
+            candidate = candidate.where(Agent.agent_id.in_(ready_slice_agent_ids))
         candidate = (
             # The ordinary queue first advances the bounded set of strongest
             # scored provisional contenders, one best submission per miner. A
@@ -846,6 +913,12 @@ async def issue_ticket(
         )
         agent_id = (await session.execute(candidate)).scalar_one_or_none()
         if agent_id is None:
+            if ready_only_pass and deferred_pending_agent_id is not None:
+                # No ready-slice candidate cleared the owner/similarity/quorum
+                # rails; fall back to the canonical pending head so the lease
+                # answers 503 (slice pending) instead of a misleading 204.
+                agent_id = deferred_pending_agent_id
+                break
             if (
                 last_resort
                 or not owner_capacity_skips
@@ -938,6 +1011,8 @@ async def issue_ticket(
                     provisional_contender_floor=provisional_contender_floor,
                     rollout=activated_rollout,
                     capable_validator_hotkeys=capable_hotkeys,
+                    score_continuation_floor=score_continuation_floor,
+                    score_season_scope=score_season_scope,
                 ),
                 await owner_live_lease_agent_ids(session, linkage=linkage, now=now),
             )
@@ -997,7 +1072,7 @@ async def issue_ticket(
                 scoring_retry_ticket(),
             )
         )
-        if (occupied or 0) >= SCORING_QUORUM:
+        if (occupied or 0) >= effective_quorum:
             skipped.append(agent_id)
             continue
         if completion_first:
@@ -1065,7 +1140,47 @@ async def issue_ticket(
         ):
             skipped.append(agent_id)
             continue
+        if (
+            not ready_only_pass
+            and ready_slice_agent_ids
+            and agent_id not in ready_slice_agent_ids
+        ):
+            assert bench_version is not None
+            head_status = await dueling_head_slice_status(
+                session,
+                bench_version=bench_version,
+                validator_hotkey=validator_hotkey,
+                agent_id=agent_id,
+            )
+            if head_status.state in ("pending", "unreserved"):
+                # Canonical head's dueling slice is not ready yet (unreserved
+                # or pending/leased, including ``prewarm``). Record it for
+                # post-commit ``requested_by="lease"`` enqueue/promotion and
+                # dispatch an eligible ready-slice candidate in canonical queue
+                # order instead of returning 503 head-of-line; fall back here
+                # if no ready candidate qualifies. Failed/pruned slices are
+                # NOT skipped so they still fail fast with Retry-After: 300.
+                deferred_pending_agent_id = agent_id
+                if (
+                    head_status.needs_lease_promotion
+                    and head_status.run_seed is not None
+                ):
+                    deferred_pending_slice = DeferredDuelingSlice(
+                        bench_version=bench_version,
+                        run_seed=head_status.run_seed,
+                        priority=False,
+                    )
+                ready_only_pass = True
+                skipped.append(agent_id)
+                continue
         break
+
+    if (
+        deferred_dueling_slices is not None
+        and deferred_pending_slice is not None
+        and agent_id != deferred_pending_agent_id
+    ):
+        deferred_dueling_slices.append(deferred_pending_slice)
 
     ticket = await session.get(
         ValidatorTicket, (agent_id, bench_version, validator_hotkey)
@@ -1139,6 +1254,7 @@ async def issue_ticket(
                 grant.active_requests = 0
                 grant.embedding_active_requests = 0
                 grant.decision_active_requests = 0
+                grant.seed_active_requests = 0
                 grant.updated_at = now
             ticket.provider_outage_attempted_epoch = parked_epoch
         ticket.provider_outage_epoch = None
@@ -1365,7 +1481,8 @@ async def issue_generator_round_ticket(
     slot_id: str,
     bench_version: int,
 ) -> ValidatorTicket | None:
-    """Lease a generator-round panel run on the agent's existing ticket row.
+    """Lease a generator-round panel run, or a run of the built-in frontier
+    oracle, on the agent's own ticket row.
 
     ``bench_version`` is the round's frozen contract; the lease uses the
     agent's ``(agent, bench_version, validator)`` row. Same rails as
@@ -1373,7 +1490,8 @@ async def issue_generator_round_ticket(
     slot)``, the immutable V13 scorer pin for a v13 round (as every other v13
     lane applies it), never repurposing an operator-authorized replacement,
     and only finalized (scored or live) agents, whose canonical quorum is
-    already complete. The purpose is
+    already complete, or the built-in oracle's reserved row
+    (:mod:`ditto.db.builtin_oracle`), which no other lane leases. The purpose is
     ``generator_round``, so no agent-score endpoint will accept the lease.
     ``attempt_count`` and the retry grants are left untouched: a round run is
     not a scoring attempt and must never consume the agent's retry budget. A
@@ -1402,7 +1520,10 @@ async def issue_generator_round_ticket(
     agent = await session.scalar(
         select(Agent).where(Agent.agent_id == agent_id).with_for_update()
     )
-    if agent is None or agent.status not in {AgentStatus.SCORED, AgentStatus.LIVE}:
+    if agent is None or (
+        agent.status not in {AgentStatus.SCORED, AgentStatus.LIVE}
+        and agent.agent_id != BUILTIN_ORACLE_AGENT_ID
+    ):
         return None
     # Checked under the agent lock: two requests for this agent on different
     # slots both pass an earlier check, and the second would then overwrite
@@ -1506,15 +1627,24 @@ async def get_open_ticket(
 ) -> ValidatorTicket | None:
     """Return the validator's live ticket matching the signed lease.
 
-    ``bench_version=None`` is reserved for signed heartbeat progress, where the
-    exact lease deadline identifies work across benchmark versions. The
-    one-issued-ticket-per-validator index keeps that cross-version lookup
-    unambiguous.
+    ``bench_version=None`` is the cross-version lookup used by signed heartbeat
+    progress and ``fail_job``, which name a lease only by agent and deadline.
+    Nothing in the schema makes that unique: ``(agent, bench_version,
+    validator)`` is the primary key and
+    ``validator_tickets_one_issued_per_validator_slot_idx`` is unique on
+    ``(validator_hotkey, slot_id)``, so one validator can hold issued rows at
+    two versions on two slots (an unswept overdue lease beside a fresh one, or
+    any pair that predates the issuer-side refusal). The signed deadline is
+    therefore part of the SQL predicate, not a check on whichever row the
+    database happened to return first, and a lookup that still matches more
+    than one row resolves to nothing rather than to an arbitrary lease.
     """
     statement = select(ValidatorTicket).where(
         ValidatorTicket.agent_id == agent_id,
         ValidatorTicket.validator_hotkey == validator_hotkey,
         ValidatorTicket.status == TicketStatus.ISSUED,
+        ValidatorTicket.deadline == _as_utc(deadline).astimezone(UTC),
+        ValidatorTicket.deadline > _as_utc(now).astimezone(UTC),
     )
     if bench_version is not None:
         statement = statement.where(ValidatorTicket.bench_version == bench_version)
@@ -1522,14 +1652,10 @@ async def get_open_ticket(
         statement = statement.where(ValidatorTicket.slot_id == slot_id)
     if for_update:
         statement = statement.with_for_update()
-    ticket = await session.scalar(statement)
-    if (
-        ticket is None
-        or _as_utc(ticket.deadline) <= now
-        or _as_utc(ticket.deadline) != _as_utc(deadline)
-    ):
+    matches = (await session.scalars(statement.limit(2))).all()
+    if len(matches) != 1:
         return None
-    return ticket
+    return matches[0]
 
 
 async def get_live_slot_ticket(

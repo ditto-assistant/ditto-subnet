@@ -38,7 +38,20 @@ import (
 // bank v18BusinessFamilies (a published case-structure enum, a subset of
 // V14Families) and v18SaturatedStoryOracles (oracle kinds dropped first, never
 // rendered). Every v18 case still draws its values from the v14 pools.
-const poolLedgerAuditedThrough = protocol.BenchVersionV18
+//
+// v19 audit: gen/ adds V19FullEnvelope (slot table, configuration) and
+// v19BreakerMix (mix-audit classification, exempt as internal); universe/ adds
+// the eight shortcut-breaker families (v19_breakers.go, v19_breakers_multihop.go)
+// and the seeded phrase grammar (v19_phrasing.go, v19_breaker_phrasing.go).
+// Every new value pool in universe/ has >= 24 items and is checked on the
+// universe/ pool ledger (universe/pool_cardinality_test.go).
+// v20 audit: gen/ adds V20FullEnvelope (slot table, configuration) and
+// v20BreakerMix (mix-audit classification, exempt as internal); universe/ adds
+// the four Top-5 cue-word / implicit-transition / semantic-decoy breaker
+// families (v20_breakers.go), which draw exclusively from existing audited
+// humandata/publicdata and v19BreakerProjects/v19BreakerFillers/v19BreakerResponses
+// pools (>= 24 items each) with no new small closed pools.
+const poolLedgerAuditedThrough = protocol.BenchVersionV20
 
 // TestPoolCardinalityCanary is the generator's pool-cardinality canary (#492,
 // item 4). A closed pool small enough to copy into a dispatch table is a
@@ -149,6 +162,9 @@ func TestPoolCardinalityCanary(t *testing.T) {
 			"v13ComputedQuestionTypes": poolcanary.Internal,
 			"v13InjectionMarkers":      poolcanary.Internal, // the fixed markers the pass looks for, not what it writes
 			"knownAnswerKinds":         poolcanary.Internal, // mix-audit tooling
+			"v19BreakerMix":            poolcanary.Internal, // mix-audit classification of the v19 breaker families
+			"v20BreakerMix":            poolcanary.Internal, // mix-audit classification of the v20 breaker families
+			"v21EverydayMix":           poolcanary.Internal, // mix-audit classification of the v21 everyday families
 
 			// Tables keyed by a closed enum. Each value is a grammar or form bank.
 			"v13DeclarativeAckGrammars": poolcanary.Keyed, // keyed by the three appearance settings

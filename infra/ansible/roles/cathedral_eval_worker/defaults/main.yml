@@ -1,0 +1,32 @@
+---
+# Cathedral eval worker (workers/cathedral-eval) on the Platform app VM.
+# DISABLED by default. Enabling it only starts the worker: Platform still
+# issues no Cathedral lease until cathedral_eval_settings.mode leaves `off`.
+cathedral_eval_enabled: false
+
+cathedral_eval_owner: "{{ deploy_user | default('deploy') }}"
+cathedral_eval_group: "{{ deploy_group | default('ditto') }}"
+# The worker runs from the Platform checkout's exact revision, installed
+# non-editable into its own environment, so a later Platform deploy moving the
+# checkout never changes the running worker. Re-run the playbook to update it.
+cathedral_eval_checkout: /opt/ditto-subnet
+cathedral_eval_service_dir: "{{ cathedral_eval_checkout }}/workers/cathedral-eval"
+cathedral_eval_home: /opt/ditto-cathedral-eval
+cathedral_eval_venv: "{{ cathedral_eval_home }}/venv"
+cathedral_eval_config_dir: /etc/ditto-cathedral-eval
+cathedral_eval_unit: ditto-cathedral-eval
+
+cathedral_eval_platform_url: https://platform-api.heyditto.ai
+cathedral_eval_api_url: https://api.polaris.computer
+# Dedicated SEV-SNP hotel id. Empty = shared tenancy, never weight-eligible.
+cathedral_eval_hotel_id: ""
+cathedral_eval_max_rooms: 1
+cathedral_eval_max_spend_usd: 10
+cathedral_eval_max_exec_seconds: 14400
+cathedral_eval_worker_id: "{{ inventory_hostname }}"
+
+# Secret Manager ids, read through the VM's attached identity. Values are
+# written only to mode-0600 files and never logged.
+cathedral_eval_secret_project: "{{ gcp_project }}"
+cathedral_eval_api_key_secret: CATHEDRAL_API_KEY
+cathedral_eval_platform_token_secret: cathedral-eval-worker-token-prod

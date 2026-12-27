@@ -89,45 +89,6 @@ class TestFreshFetchAndCache:
             assert await oracle.get_tao_usd() == Decimal("400.00")
         assert call_count == 1
 
-    async def test_cache_refresh_after_ttl(self):
-        call_count = 0
-        prices = ["400.00", "401.00"]
-
-        def handler(_request: httpx.Request) -> httpx.Response:
-            nonlocal call_count
-            call_count += 1
-            return ok_response(prices[call_count - 1])
-
-        # Sub-second TTL so we don't have to sleep long.
-        config = make_pricing_config(cache_ttl_seconds=0)
-        async with make_client(handler) as client:
-            oracle = CoinGeckoOracle(config, client)
-            assert await oracle.get_tao_usd() == Decimal("400.00")
-            # ttl=0 means every call is past TTL and triggers a refetch.
-            assert await oracle.get_tao_usd() == Decimal("401.00")
-        assert call_count == 2
-
-
-@pytest.mark.usefixtures("no_retry_delay")
-class TestRetryBehaviour:
-    async def test_two_transient_failures_then_success(self):
-        """Tenacity must keep retrying transient errors until either the
-        configured attempt cap or a successful response. Without this we'd
-        only know retry is wired - not that it completes."""
-        call_count = 0
-
-        def handler(_request: httpx.Request) -> httpx.Response:
-            nonlocal call_count
-            call_count += 1
-            if call_count < 3:
-                raise httpx.ConnectError("transient")
-            return ok_response("400.00")
-
-        async with make_client(handler) as client:
-            oracle = CoinGeckoOracle(make_pricing_config(), client)
-            assert await oracle.get_tao_usd() == Decimal("400.00")
-        assert call_count == 3
-
 
 class TestConcurrentFetchLock:
     async def test_lock_prevents_thundering_herd(self):

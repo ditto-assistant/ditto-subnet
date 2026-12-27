@@ -37,6 +37,7 @@ from ditto.api_models.validator_confirmation import (
     V9ConfirmationSubmitRequest,
     V9ConfirmationSubmitResponse,
 )
+from ditto.api_server import popi as popi_lane
 from ditto.api_server.artifact_audit import client_ip, request_detail
 from ditto.api_server.attestation import verify_signature
 from ditto.api_server.confirmation_candidate_reconciliation import (
@@ -66,6 +67,7 @@ from ditto.api_server.endpoints.validator import (
     ValidatorAuthError,
     _artifact_key,
     _assert_validator_permitted,
+    _assert_validator_source_free,
     _screened_image_key,
     _validator_scores_source_free,
 )
@@ -82,6 +84,7 @@ from ditto.db.models import (
     ConfirmationBundleSettingsRevision,
     ConfirmationBundleSubject,
     ConfirmationBundleTicket,
+    ValidatorHeartbeat,
 )
 from ditto.db.queries.artifact_fetch_audit import (
     ENDPOINT_VALIDATOR_CONFIRMATION_ARTIFACT,
@@ -564,6 +567,25 @@ async def request_v9_confirmation_job(
                 response.status_code = 204
                 return response
 
+            # PoPI Phase-1 cost-cut toggle: halt fresh top-5 confirmation bundle
+            # issuance while leaving already-issued live tickets above resumable
+            # and reportable so in-flight spend drains cleanly.
+            popi_settings, _ = await popi_lane.load_settings(session)
+            if popi_settings.disable_top5_confirmations:
+                response.status_code = 204
+                return response
+
+            compatibility = request.app.state.config.validator_compatibility
+            if compatibility.require_source_free_screened_images:
+                heartbeat = await session.get(
+                    ValidatorHeartbeat, payload.validator_hotkey
+                )
+                _assert_validator_source_free(
+                    heartbeat,
+                    now=now,
+                    heartbeat_max_age_seconds=compatibility.heartbeat_max_age_seconds,
+                )
+
             # New spend is governed by the latest effective global policy, not
             # merely the frozen policy attached to an older pending bundle.
             # The shared transaction lock gives an OFF update and this claim a
@@ -844,11 +866,19 @@ async def get_v9_confirmation_artifact(
             key=_screened_image_key(agent.agent_id, agent.screened_image_upload_id),
             expires_in=int(_ARTIFACT_URL_TTL.total_seconds()),
         )
+    compatibility = request.app.state.config.validator_compatibility
+    require_source_free = compatibility.require_source_free_screened_images
+    if require_source_free and image_url is None:
+        raise HTTPException(
+            status_code=409,
+            detail="screened image required; validator source tarballs are disabled",
+        )
     # Confirmation runs only the screened image; the source URL is provenance
-    # that source-free scorers no longer need.
+    # that source-free scorers no longer need. When ``require_source_free`` is
+    # on, source URLs are never returned to validators regardless of capability.
     url = (
         None
-        if source_free and image_url is not None
+        if require_source_free or (source_free and image_url is not None)
         else await storage.presigned_get_url(
             key=_artifact_key(agent.agent_id),
             expires_in=int(_ARTIFACT_URL_TTL.total_seconds()),

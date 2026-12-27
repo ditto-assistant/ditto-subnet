@@ -21,7 +21,8 @@ func (s *server) datasetFeatures() []string {
 		features = append(features, privateDatasetMode)
 	}
 	if s.allowGeneratorRounds {
-		features = append(features, generatorRoundMode, generatorFrontierOracleMode, generatorRoundMaxCasesFeature())
+		features = append(features, generatorRoundMode, generatorFrontierOracleMode, generatorRoundMaxCasesFeature(),
+			generatorFrontierOracleModelFeature(), generatorFrontierOracleFullMemoryFeature, builtinOracleFeature())
 		features = append(features, generatorRoundBenchFeatures()...)
 	}
 	if s.allowDuelingSlices {
@@ -50,6 +51,9 @@ func validatePrivateDatasetRequest(req submitRequest, enabled, roundsEnabled boo
 	}
 	if len(req.OracleCaseIDs) != 0 {
 		return errors.New("oracle_case_ids are only valid in " + generatorFrontierOracleMode)
+	}
+	if req.BuiltinOracleVersion != 0 {
+		return errors.New("builtin_oracle_version is only valid in " + generatorFrontierOracleMode)
 	}
 	if req.PrivateDatasetMode == "" && len(req.PrivateDatasetBytes) == 0 {
 		return nil // Existing public contracts are unchanged.

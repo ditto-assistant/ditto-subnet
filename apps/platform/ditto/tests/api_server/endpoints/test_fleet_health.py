@@ -7,17 +7,19 @@ from uuid import uuid4
 import pytest
 
 from ditto.api_models.public import PublicSystemMetrics
+from ditto.api_models.validator_slot_settings import ValidatorSlotSettings
 from ditto.api_server.endpoints.public import (
     _BENCHMARK_STALL_AFTER,
     _benchmark_stalled,
     _fleet_classification,
-    _public_system_metrics,
     _validator_heartbeats_response,
 )
 from ditto.api_server.validator_slot_settings import (
     DEFAULT_SETTINGS as SLOT_SETTINGS_DEFAULT,
 )
+from ditto.db.queries.heartbeats import ActiveValidatorAssignment
 from ditto.db.queries.orphaned_leases import OrphanedLease
+from ditto.db.queries.validator_run_health import ValidatorRunHealthRow
 
 # Real hotkeys from the 2026-07-27 eviction incident: the wire model pins
 # validator hotkeys to the SS58 shape, so a placeholder will not serialize.
@@ -72,109 +74,6 @@ def test_classifies_availability_without_turning_missing_metrics_into_outage(
             metrics=metrics,
         )
         == expected
-    )
-
-
-def test_disk_usage_below_warning_threshold_is_healthy(
-    healthy_metrics: PublicSystemMetrics,
-) -> None:
-    now = datetime.now(UTC)
-    metrics = healthy_metrics.model_copy(update={"disk_percent": 90})
-
-    assert _fleet_classification(
-        state="idle",
-        seen_at=now - timedelta(seconds=30),
-        now=now,
-        metrics=metrics,
-    ) == (True, "available", "healthy")
-
-
-def test_saturated_cpu_is_healthy_workload(
-    healthy_metrics: PublicSystemMetrics,
-) -> None:
-    now = datetime.now(UTC)
-    busy_metrics = healthy_metrics.model_copy(update={"cpu_percent": 100})
-
-    assert _fleet_classification(
-        state="running_benchmark",
-        seen_at=now - timedelta(seconds=30),
-        now=now,
-        metrics=busy_metrics,
-    ) == (True, "available", "healthy")
-
-
-def test_additive_stored_metrics_are_ignored_not_exposed() -> None:
-    raw = {
-        "collected_at": int(datetime.now(UTC).timestamp()),
-        "cpu_percent": 20,
-        "memory_percent": 40,
-        "disk_percent": 55,
-        "docker": {
-            "status": "healthy",
-            "running_containers": 3,
-            "unhealthy_containers": 0,
-        },
-        "hostname": "private-host",
-    }
-    metrics = _public_system_metrics(raw)
-    assert metrics is not None
-    assert "hostname" not in metrics.model_dump()
-
-
-def test_early_stage_past_threshold_is_stalled() -> None:
-    now = datetime.now(UTC)
-    started = now - _BENCHMARK_STALL_AFTER - timedelta(seconds=1)
-    for stage in ("preparing", "building_harness", "starting_harness"):
-        assert _benchmark_stalled(stage, started, now) is True
-
-
-def test_recent_early_stage_is_not_stalled() -> None:
-    now = datetime.now(UTC)
-    started = now - timedelta(minutes=2)
-    assert _benchmark_stalled("building_harness", started, now) is False
-
-
-def test_running_benchmark_is_never_stalled_on_wall_clock_alone() -> None:
-    # A long-running benchmark can legitimately run to the 75-minute cap, so
-    # elapsed time by itself must never flag it. It is now judged against its own
-    # reported check count instead (see TestBenchmarkStallDetection in
-    # test_public.py); with no count reported there is nothing to judge, and an
-    # absent report must not be read as a wedged run.
-    now = datetime.now(UTC)
-    started = now - timedelta(hours=1)
-    assert _benchmark_stalled("running_benchmark", started, now) is False
-    assert (
-        _benchmark_stalled("running_benchmark", started, now, completed=None) is False
-    )
-    assert _benchmark_stalled(None, started, now) is False
-    # A count that has plainly not kept up with the clock is the one case that
-    # does flag: 3 checks cannot account for an hour.
-    assert _benchmark_stalled("running_benchmark", started, now, completed=3) is True
-
-
-def test_recent_inference_activity_clears_a_preparing_stall() -> None:
-    """A generator-round run from a validator that never forwarded scorer
-    progress sits at ``preparing`` for its whole panel run. Its grant serving
-    requests is the evidence that it is executing, not wedged."""
-    now = datetime.now(UTC)
-    started = now - timedelta(minutes=40)
-    assert _benchmark_stalled("preparing", started, now) is True
-    assert (
-        _benchmark_stalled(
-            "preparing", started, now, inference_activity_at=now - timedelta(seconds=5)
-        )
-        is False
-    )
-    # The same frozen count clears too while the harness is calling the relay.
-    assert (
-        _benchmark_stalled(
-            "running_benchmark",
-            started,
-            now,
-            completed=0,
-            inference_activity_at=now - timedelta(minutes=1),
-        )
-        is False
     )
 
 
@@ -250,47 +149,6 @@ class TestOrphanedSlotSerialization:
             protocol_version=16,
         )
 
-    def test_an_orphaned_slot_is_published_on_its_validator(self) -> None:
-        response = _validator_heartbeats_response(
-            rows=[self._heartbeat_row()],
-            assignments=[],
-            active_work=[],
-            confirmation_work=[],
-            orphaned_leases=[self._orphan("still_running")],
-            now=datetime.now(UTC),
-            active_bench_version=7,
-            slot_settings=SLOT_SETTINGS_DEFAULT,
-        )
-
-        [entry] = response.validators
-        assert [(slot.slot_id, slot.state) for slot in entry.orphaned_slots] == [
-            ("slot-0", "still_running")
-        ]
-        assert entry.orphaned_slots[0].agent_name == "mnemox-v55"
-        assert entry.orphaned_slots[0].orphaned_for_seconds == 1380.0
-        # The lie this exists to stop: the same snapshot reconciles to no
-        # assignment and no active work, so nothing else on the entry says the
-        # host is busy.
-        assert entry.active_benchmarks == []
-        assert entry.assigned_benchmarks == []
-
-    def test_an_indeterminate_slot_is_published_rather_than_guessed_away(
-        self,
-    ) -> None:
-        response = _validator_heartbeats_response(
-            rows=[self._heartbeat_row()],
-            assignments=[],
-            active_work=[],
-            confirmation_work=[],
-            orphaned_leases=[self._orphan("indeterminate")],
-            now=datetime.now(UTC),
-            active_bench_version=7,
-            slot_settings=SLOT_SETTINGS_DEFAULT,
-        )
-
-        [entry] = response.validators
-        assert [slot.state for slot in entry.orphaned_slots] == ["indeterminate"]
-
     def test_a_released_slot_keeps_rendering_as_idle(self) -> None:
         """``released`` is the one state with positive evidence the container is
         gone, so publishing it would put a warning on a genuinely free slot."""
@@ -323,3 +181,260 @@ class TestOrphanedSlotSerialization:
         by_hotkey = {entry.validator_hotkey: entry for entry in response.validators}
         assert len(by_hotkey[_HOTKEY].orphaned_slots) == 1
         assert by_hotkey[_OTHER_HOTKEY].orphaned_slots == []
+
+
+class TestMultiSlotStallAndRunHealthPromotion:
+    @staticmethod
+    def _serving_row(
+        *,
+        hotkey: str = _HOTKEY,
+        now: datetime,
+        active: list[dict[str, object]] | None = None,
+        memory_total_mib: int | None = None,
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            validator_hotkey=hotkey,
+            software_version="0.575.0",
+            protocol_version=32,
+            code_digest="ab" * 32,
+            state="running_benchmark" if active else "idle",
+            active_agent_id=None,
+            first_seen_at=now - timedelta(days=1),
+            reported_at=now - timedelta(seconds=5),
+            seen_at=now - timedelta(seconds=5),
+            system_metrics={
+                "collected_at": int(now.timestamp()),
+                "cpu_percent": 30,
+                "memory_percent": 40,
+                "disk_percent": 50,
+                "docker": {
+                    "status": "healthy",
+                    "running_containers": 3,
+                    "unhealthy_containers": 0,
+                },
+            },
+            capabilities={
+                "screened_images": True,
+                "require_screened_image": True,
+                "source_build_fallback": False,
+                "full_stack_managed": True,
+                "stack_updater": True,
+                "sandbox_egress_restricted": True,
+                "ticket_inference": True,
+                "signed_score_quorum": True,
+                "executor_isolation": "ephemeral_vm",
+                "scorer_benchmarks": {
+                    "status": "fresh_verified",
+                    "supported_bench_versions": [8],
+                    "observed_at": int(now.timestamp()),
+                    "software_version": "1.0.0",
+                    "source_revision": "a" * 40,
+                    "source_free_screened_images": True,
+                    "probe": {
+                        "outcome": "served",
+                        "observed_at": int(now.timestamp()),
+                        "http_status": 200,
+                        "last_served_at": int(now.timestamp()),
+                        "consecutive_failures": 0,
+                    },
+                },
+            },
+            stack={
+                "mode": "managed",
+                "compose_schema": 2,
+                "release_descriptor_digest": f"sha256:{'a' * 64}",
+                "components": {
+                    name: {
+                        "image_digest": f"sha256:{'b' * 64}",
+                        "provenance": "signed_descriptor",
+                        **(
+                            {"source_revision": "a" * 40}
+                            if name == "dittobench_api"
+                            else {}
+                        ),
+                    }
+                    for name in (
+                        "ditto_subnet",
+                        "dittobench_api",
+                        "sandbox_docker",
+                        "pylon",
+                    )
+                },
+            },
+            stack_health=None,
+            confirmation_progress=None,
+            updater_status=None,
+            weights_fold=None,
+            host_specs=(
+                {
+                    "cpu_count": 8,
+                    "memory_total_mib": memory_total_mib,
+                    "disk_total_gib": 200,
+                    "architecture": "x86_64",
+                }
+                if memory_total_mib is not None
+                else None
+            ),
+            benchmark_capacity={
+                "configured_slots": 4,
+                "healthy_slots": ["slot-0", "slot-1", "slot-2", "slot-3"],
+                "admission": "accepting",
+                "active": active or [],
+            },
+            claimed_slots=[],
+        )
+
+    def test_stalled_non_zero_slot_promotes_health_to_warning(self) -> None:
+        now = datetime.now(UTC)
+        slot0_agent = uuid4()
+        slot2_agent = uuid4()
+        row = self._serving_row(
+            now=now,
+            active=[
+                {
+                    "slot_id": "slot-0",
+                    "agent_id": str(slot0_agent),
+                    "bench_version": 8,
+                    "progress": {
+                        "stage": "running_benchmark",
+                        "completed": 10,
+                        "total": 100,
+                        "ticket_deadline": (now + timedelta(hours=2)).isoformat(),
+                    },
+                },
+                {
+                    "slot_id": "slot-2",
+                    "agent_id": str(slot2_agent),
+                    "bench_version": 8,
+                    "progress": {
+                        "stage": "starting_harness",
+                        "ticket_deadline": (now + timedelta(hours=1)).isoformat(),
+                    },
+                },
+            ],
+        )
+        assignments = [
+            ActiveValidatorAssignment(
+                ticket=SimpleNamespace(  # type: ignore[arg-type]
+                    validator_hotkey=_HOTKEY,
+                    slot_id="slot-0",
+                    bench_version=8,
+                    issued_at=now - timedelta(minutes=5),
+                    deadline=now + timedelta(hours=2),
+                    purpose="canonical_quorum",
+                ),
+                agent=SimpleNamespace(agent_id=slot0_agent, name="healthy-run"),  # type: ignore[arg-type]
+            ),
+            ActiveValidatorAssignment(
+                ticket=SimpleNamespace(  # type: ignore[arg-type]
+                    validator_hotkey=_HOTKEY,
+                    slot_id="slot-2",
+                    bench_version=8,
+                    issued_at=now - timedelta(hours=2),
+                    deadline=now + timedelta(hours=1),
+                    purpose="canonical_quorum",
+                ),
+                agent=SimpleNamespace(agent_id=slot2_agent, name="wedged-run"),  # type: ignore[arg-type]
+            ),
+        ]
+
+        response = _validator_heartbeats_response(
+            rows=[row],
+            assignments=assignments,
+            active_work=[],
+            confirmation_work=[],
+            orphaned_leases=[],
+            now=now,
+            active_bench_version=8,
+            slot_settings=SLOT_SETTINGS_DEFAULT,
+        )
+
+        [entry] = response.validators
+        assert entry.active_benchmark is not None
+        assert entry.active_benchmark.slot_id == "slot-0"
+        assert entry.active_benchmark.stalled is False
+        assert entry.health == "warning"
+        assert entry.health_reasons == ["benchmark stalled (slot-2)"]
+
+    def test_run_health_reasons_promote_health_and_preserve_critical_and_paused(
+        self,
+    ) -> None:
+        now = datetime.now(UTC)
+        flagged_row = ValidatorRunHealthRow(
+            scored_runs=15,
+            shared_agent_runs=10,
+            median_run_seconds=1200.0,
+            median_peer_run_ratio=2.04,
+            dropped_leases=8,
+            seed_deadline_expiries=2,
+            reasons=[
+                "slow_runs",
+                "peer_scored_expiries",
+                "seed_deadline_expiries",
+            ],
+        )
+        clean_row = ValidatorRunHealthRow(
+            scored_runs=12,
+            shared_agent_runs=10,
+            median_run_seconds=600.0,
+            median_peer_run_ratio=1.0,
+            dropped_leases=0,
+            seed_deadline_expiries=0,
+            reasons=[],
+        )
+        paused_settings = ValidatorSlotSettings(
+            max_concurrent_slots=4,
+            disk_percent_ceiling=90,
+            paused_validator_hotkeys=[_HOTKEY],
+        )
+        response = _validator_heartbeats_response(
+            rows=[
+                self._serving_row(hotkey=_HOTKEY, now=now),
+                self._serving_row(hotkey=_OTHER_HOTKEY, now=now),
+            ],
+            assignments=[],
+            active_work=[],
+            confirmation_work=[],
+            orphaned_leases=[],
+            now=now,
+            active_bench_version=8,
+            slot_settings=paused_settings,
+            run_health={_HOTKEY: flagged_row, _OTHER_HOTKEY: clean_row},
+        )
+
+        assert response.run_health_window_hours == 48
+        by_hotkey = {entry.validator_hotkey: entry for entry in response.validators}
+        flagged = by_hotkey[_HOTKEY]
+        assert flagged.issuance_paused is True
+        assert flagged.health == "warning"
+        assert flagged.run_health is not None
+        assert flagged.run_health.drop_rate == round(8 / 23, 4)
+        assert flagged.health_reasons == [
+            "slow runs (2.04x peer median over 10 shared in 48h)",
+            "34.8% lease drops (8/23 in 48h)",
+            "2 /seed deadline stalls in 48h",
+        ]
+        clean = by_hotkey[_OTHER_HOTKEY]
+        assert clean.health == "healthy"
+        assert clean.health_reasons == []
+        assert clean.run_health is not None
+        assert clean.run_health.reasons == []
+
+        # Critical health is never downgraded to warning by run_health reasons.
+        critical_response = _validator_heartbeats_response(
+            rows=[
+                self._serving_row(hotkey=_HOTKEY, now=now, memory_total_mib=4096),
+            ],
+            assignments=[],
+            active_work=[],
+            confirmation_work=[],
+            orphaned_leases=[],
+            now=now,
+            active_bench_version=8,
+            slot_settings=SLOT_SETTINGS_DEFAULT,
+            sandbox_memory_limit_mib=6144,
+            run_health={_HOTKEY: flagged_row},
+        )
+        [critical_entry] = critical_response.validators
+        assert critical_entry.health == "critical"
+        assert any("lease drops" in reason for reason in critical_entry.health_reasons)

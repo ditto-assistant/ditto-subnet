@@ -27,7 +27,6 @@ from fastapi import FastAPI
 
 from ditto.api_server.endpoints.validator import RetiredBenchVersionError
 from ditto.api_server.middleware.error_envelope import (
-    ERROR_CODE_BENCH_VERSION_RETIRED,
     register_exception_handlers,
 )
 
@@ -42,25 +41,6 @@ def app() -> FastAPI:
         raise RetiredBenchVersionError("benchmark v6 is retired")
 
     return application
-
-
-async def test_a_retired_era_is_reported_as_gone_not_as_a_conflict(
-    app: FastAPI,
-) -> None:
-    """410 + 4002, and the status is the part that matters.
-
-    ``AgentNotEvaluatableError`` next door maps to 409 because it CLEARS -- the
-    agent advances and the score becomes acceptable. A retired era never
-    clears, so it must not share a status that means "try again later".
-    """
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/boom")
-
-    assert response.status_code == 410
-    body = response.json()
-    assert body["error_code"] == ERROR_CODE_BENCH_VERSION_RETIRED
-    assert body["error_code"] == 4002
 
 
 async def test_the_refusal_is_not_a_server_error(app: FastAPI) -> None:

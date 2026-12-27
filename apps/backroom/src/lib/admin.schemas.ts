@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import type { components as PlatformComponents } from '../generated/platform-api'
 import { duelingColumnAggregateSchema } from './benchmark-canary.schemas'
+import { readmissionActivationSchema } from './readmission.schemas'
 
 // Every Platform response field must have an explicit Backroom validator. Making
 // optional OpenAPI properties required in this mapped shape is deliberate: it
@@ -32,6 +33,10 @@ type GeneratedSourceReviewNote = PlatformComponents['schemas']['SourceReviewNote
 type GeneratedValidatorUpdaterStatus = PlatformComponents['schemas']['ValidatorUpdaterStatus']
 type GeneratedAdminActiveHotkeyBan = PlatformComponents['schemas']['AdminActiveHotkeyBan']
 type GeneratedEffectiveCompetitionFee = PlatformComponents['schemas']['EffectiveCompetitionFee']
+type GeneratedInferenceAllowanceWallWindow =
+  PlatformComponents['schemas']['InferenceAllowanceWallWindow']
+type GeneratedInferenceLedgerCostBench =
+  PlatformComponents['schemas']['InferenceLedgerCostBench']
 type GeneratedAdminHotkeyBanAuditEntry =
   PlatformComponents['schemas']['AdminHotkeyBanAuditEntry']
 type GeneratedAdminHotkeyBanControl = PlatformComponents['schemas']['AdminHotkeyBanControl']
@@ -68,6 +73,8 @@ export const confirmationBenchVersionSchema = z.union([
   z.literal(16),
   z.literal(17),
   z.literal(18),
+  z.literal(19),
+  z.literal(20),
 ])
 
 // Exact set equality against the contract, checked in BOTH directions. A plain
@@ -281,6 +288,7 @@ export const screenerReviewModelSchema = z.enum([
   'openai/gpt-5.6-terra',
   'openai/gpt-6-sol',
   'openai/gpt-6.1-terra',
+  'openai/gpt-6.1-sol',
   'moonshotai/kimi-k3',
   'z-ai/glm-5.2',
   'openai/gpt-5.6-sol',
@@ -303,13 +311,41 @@ export const fanoutShadowOutcomeSchema = z.enum([
   'skipped',
 ])
 export const policyManifestProfileSchema = z.enum(['core', 'l1', 'l1_l2'])
-export const screenerReviewSettingsSchema = z
-  .object({
+
+type WithoutDefaults<T extends z.ZodRawShape> = {
+  [K in keyof T]: T[K] extends z.ZodDefault<infer Inner> ? Inner : T[K]
+}
+
+/**
+ * A whole-policy write shape: every field of a read shape, its read default
+ * removed.
+ *
+ * A settings revision stores the whole policy and Platform appends it
+ * verbatim, so an omitted field is not "leave it alone": it is a write of the
+ * read default. Read defaults exist so an older Platform or revision still
+ * parses; on a write they would let an MCP caller that changes one knob
+ * silently reset every other one it left out (#2979).
+ */
+export function requireEveryField<T extends z.ZodRawShape>(shape: T): WithoutDefaults<T> {
+  return Object.fromEntries(
+    Object.entries(shape).map(([key, field]) => [
+      key,
+      field instanceof z.ZodDefault ? field.unwrap() : field,
+    ]),
+  ) as WithoutDefaults<T>
+}
+
+const screenerReviewSettingsBaseSchema = z.object({
     mode: screenerReviewModeSchema,
     l2_model: screenerReviewModelSchema,
     l2_fallback_models: z.array(screenerReviewModelSchema).max(2),
     l3_enabled: z.boolean().default(true),
-    l3_model: z.enum(['openai/gpt-5.6-sol', 'openai/gpt-6-sol', 'openai/gpt-6.1-terra']),
+    l3_model: z.enum([
+      'openai/gpt-5.6-sol',
+      'openai/gpt-6-sol',
+      'openai/gpt-6.1-terra',
+      'openai/gpt-6.1-sol',
+    ]),
     timeout_seconds: z.number().int().min(30).max(3_600),
     max_steps: z.number().int().min(1).max(256),
     source_review_max_steps: z.number().int().min(1).max(240).default(200),
@@ -353,8 +389,12 @@ export const screenerReviewSettingsSchema = z
     audit_retention_days: z.number().int().min(1).max(365),
     policy_manifest_profile: policyManifestProfileSchema.default('l1'),
     policy_manifest_rotation_id: z.string().regex(/^[a-zA-Z0-9._-]{1,80}$/).default('v8-luna-source-review-behavioral-oracle'),
-  })
-  .superRefine((value, context) => {
+})
+
+function checkScreenerReviewSettings(
+  value: z.infer<typeof screenerReviewSettingsBaseSchema>,
+  context: z.RefinementCtx,
+) {
     const chain = [value.l2_model, ...value.l2_fallback_models]
     if (new Set(chain).size !== chain.length) {
       context.addIssue({ code: 'custom', message: 'Model chain cannot contain duplicates' })
@@ -390,7 +430,14 @@ export const screenerReviewSettingsSchema = z
         path: ['fanout_shadow_image_source_sha'],
       })
     }
-  })
+}
+
+export const screenerReviewSettingsSchema =
+  screenerReviewSettingsBaseSchema.superRefine(checkScreenerReviewSettings)
+
+export const screenerReviewSettingsWriteSchema = z
+  .object(requireEveryField(screenerReviewSettingsBaseSchema.shape))
+  .superRefine(checkScreenerReviewSettings)
 
 export const screenerReviewRevisionSchema = z.object({
   revision: z.number().int().nonnegative(),
@@ -506,7 +553,7 @@ export const screenerReviewControlSchema = z.object({
 export const applyScreenerReviewSettingsInputSchema = z.object({
   scope: z.string().regex(/^(?:\*|[a-zA-Z0-9._-]{1,63})$/),
   expectedRevision: z.number().int().nonnegative(),
-  settings: screenerReviewSettingsSchema,
+  settings: screenerReviewSettingsWriteSchema,
   reason: auditReasonSchema(8),
   confirmation: z.string(),
 })
@@ -770,6 +817,10 @@ export const screenerProviderSettingsSchema = z.object({
   gce_overflow_max_instances: z.number().int().min(0).max(32).default(6),
 })
 
+export const screenerProviderSettingsWriteSchema = z.object(
+  requireEveryField(screenerProviderSettingsSchema.shape),
+)
+
 export const screenerProviderSettingsRevisionSchema = z.object({
   environment: z.string().min(1),
   revision: z.number().int().nonnegative(),
@@ -787,7 +838,7 @@ export const screenerProviderSettingsControlSchema = z.object({
 
 export const setScreenerProviderSettingsInputSchema = z.object({
   expectedRevision: z.number().int().nonnegative(),
-  settings: screenerProviderSettingsSchema,
+  settings: screenerProviderSettingsWriteSchema,
   reason: auditReasonSchema(8),
   confirmation: z.string(),
 })
@@ -1311,6 +1362,9 @@ export const sourceReleaseGateSchema = z.object({
   collector_cursor_hash: z.string().nullable().optional(),
   collector_runtime_code_hash: z.string().nullable().optional(),
   collector_blocked_reason: z.string().nullable().optional(),
+  collector_cursor_advanced_at: z.string().nullish(),
+  collector_stalled: z.boolean().nullish(),
+  collector_stall_after_seconds: z.number().int().positive().nullish(),
   reveal_plan_shadow: revealPlanShadowSchema.nullish(),
   catch_up: catchUpSchema.nullish(),
   last_payout_block: z.number().nullable().optional(),
@@ -1439,8 +1493,13 @@ export const RAO_PER_TAO = 1_000_000_000
 
 // Competitions that may carry a fee override. memory (agent uploads) is
 // priced by fee_amount_rao itself, the default every other competition
-// inherits; only generator has an upload lane today.
-export const OVERRIDABLE_FEE_COMPETITIONS = ['generator', 'coding', 'router'] as const
+// inherits; generator and model_context have upload lanes.
+export const OVERRIDABLE_FEE_COMPETITIONS = [
+  'generator',
+  'coding',
+  'router',
+  'model_context',
+] as const
 export type OverridableFeeCompetition = (typeof OVERRIDABLE_FEE_COMPETITIONS)[number]
 
 export const competitionFeePolicySchema = z
@@ -1481,6 +1540,9 @@ export const submissionSettingsRevisionSchema = z.object({
   // Per-competition overrides as written. A Platform that predates
   // per-competition fees omits the map; every competition then inherits.
   competition_fees: z.record(z.string(), competitionFeePolicySchema).default({}),
+  // SN-485: null (and a Platform that predates it) keeps readmission
+  // inactive. Read-only here; only the Platform admin API writes it.
+  readmission_announced_at: z.string().nullable().default(null),
   reason: z.string(),
   actor: z.string(),
   created_at: z.string().nullable(),
@@ -1504,6 +1566,8 @@ export const submissionSettingsControlSchema = z.object({
     .max(16)
     .nullable()
     .default(null),
+  // null: Platform predates SN-485 readmission (nothing is charged as one).
+  readmission: readmissionActivationSchema.nullable().default(null),
 })
 
 export const updateSubmissionSettingsInputSchema = z.object({
@@ -1887,6 +1951,152 @@ export const setBurnSettingsInputSchema = z.object({
   confirmation: z.literal(BURN_CONFIRMATION),
 })
 
+// Clean-board partial burn (ditto-subnet #2911). A paid slot whose agent has
+// not passed operator board review is paid 1 - unattested_slot_burn_share of
+// its share once its grace window has run out; the rest burns. Ranking is
+// untouched. Ships disabled: shadow fractions are still computed and shown on
+// the public board, but the ledger serves nothing until enabled AND every
+// recently-live weight setter reports protocol 36.
+export const CLEAN_BOARD_SCOPE = '*'
+export const CLEAN_BOARD_CONFIRMATION = 'APPLY CLEAN BOARD POLICY'
+export const MAX_ATTESTATION_GRACE_SECONDS = 604_800
+
+export const cleanBoardSettingsSchema = z.object({
+  enabled: z.boolean(),
+  unattested_slot_burn_share: z.number().min(0).max(1),
+  attestation_grace_seconds: z.number().int().min(0).max(MAX_ATTESTATION_GRACE_SECONDS),
+})
+
+export const cleanBoardSettingsRevisionSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  parent_revision: z.number().int().nonnegative(),
+  scope: z.string(),
+  settings: cleanBoardSettingsSchema,
+  reason: z.string(),
+  actor: z.string(),
+  created_at: z.string(),
+  checksum: z.string().regex(/^[0-9a-f]{64}$/),
+})
+
+export const effectiveCleanBoardSettingsSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  scope: z.string(),
+  settings: cleanBoardSettingsSchema,
+  checksum: z.string().regex(/^(?:[0-9a-f]{64})?$/),
+  source: z.enum(['revision', 'default']),
+  max_age_seconds: z.number().nonnegative(),
+  required_protocol: z.number().int().positive(),
+  // True only when enabled and the weight-setting fleet folds protocol 36;
+  // null when fleet readiness could not be read.
+  served: z.boolean().nullable().default(null),
+})
+
+export const cleanBoardSettingsControlSchema = z.object({
+  current: z.array(cleanBoardSettingsRevisionSchema),
+  history: z.array(cleanBoardSettingsRevisionSchema),
+  default: cleanBoardSettingsSchema,
+  effective: effectiveCleanBoardSettingsSchema,
+})
+
+export const setCleanBoardSettingsInputSchema = z.object({
+  scope: z.literal(CLEAN_BOARD_SCOPE).default(CLEAN_BOARD_SCOPE),
+  expectedRevision: z.number().int().nonnegative(),
+  settings: cleanBoardSettingsSchema,
+  reason: auditReasonSchema(8),
+  confirmation: z.literal(CLEAN_BOARD_CONFIRMATION),
+})
+
+export type CleanBoardSettingsControl = z.infer<typeof cleanBoardSettingsControlSchema>
+
+// ─── SN118 -> SN117 gamma route (EveryFrame video reserve) ──────────────────
+// Platform observes and records only: mode is off or dry_run, and a would_set
+// decision carries an unsigned signing request that a human signs offline.
+
+export const GAMMA_ROUTE_CONFIRMATION = 'APPLY GAMMA ROUTE SETTINGS'
+
+const gammaRouteSettingsBaseSchema = z.object({
+  mode: z.enum(['off', 'dry_run']),
+  target_netuid: z.number().int().min(1).max(65535),
+  service_hotkey: z.string().min(47).max(48),
+  balance_url: z.string().regex(/^https:\/\//),
+  reserve_hotkeys: z.array(z.string().min(47).max(48)).max(8),
+  low_watermark_usd: z.number().min(0).max(1_000_000),
+  high_watermark_usd: z.number().positive().max(1_000_000),
+  horizon_hours: z.number().positive().max(1440),
+  cap_bps: z.number().int().min(0).max(1000),
+  step_bps: z.number().int().min(1).max(1000),
+  min_change_blocks: z.number().int().min(360).max(216_000),
+  conversion_efficiency: z.number().positive().max(1),
+  interval_seconds: z.number().int().min(60).max(86_400),
+  emergency_stop: z.boolean(),
+})
+
+export const gammaRouteSettingsSchema = gammaRouteSettingsBaseSchema
+export const gammaRouteSettingsWriteSchema = gammaRouteSettingsBaseSchema
+  .partial()
+  .extend({ mode: z.enum(['off', 'dry_run']) })
+
+export const gammaRouteSettingsRevisionSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  parent_revision: z.number().int().nonnegative(),
+  settings: gammaRouteSettingsSchema,
+  reason: z.string(),
+  actor: z.string(),
+  created_at: z.string(),
+  checksum: z.string().regex(/^[0-9a-f]{64}$/),
+})
+
+export const gammaRouteDecisionSchema = z.object({
+  id: z.number().int().positive(),
+  created_at: z.string(),
+  settings_revision: z.number().int().nonnegative(),
+  mode: z.enum(['off', 'dry_run']),
+  action: z.enum(['hold', 'would_set', 'error']),
+  block_number: z.number().int().nullable(),
+  block_hash: z.string().nullable(),
+  spec_version: z.number().int().nullable(),
+  current_bps: z.number().int().nullable(),
+  target_bps: z.number().int().nullable(),
+  desired_bps: z.number().int().nullable(),
+  reasons: z.array(z.string()),
+  reserve_usd: z.number().nullable(),
+  chain_reserve_usd: z.number().nullable(),
+  everyframe_remaining_usd: z.number().nullable(),
+  everyframe_used_usd: z.number().nullable(),
+  spend_usd_per_hour: z.number().nullable(),
+  accrual_usd_per_hour_per_bps: z.number().nullable(),
+  forecast_usd: z.number().nullable(),
+  earliest_change_block: z.number().int().nullable(),
+  signing_request: z.record(z.string(), z.unknown()).nullable(),
+  evidence: z.record(z.string(), z.unknown()),
+  error: z.string().nullable(),
+})
+
+export const gammaRouteControlSchema = z.object({
+  current: z.array(gammaRouteSettingsRevisionSchema),
+  history: z.array(gammaRouteSettingsRevisionSchema),
+  default: gammaRouteSettingsSchema,
+  effective: gammaRouteSettingsSchema,
+  source: z.enum(['revision', 'default']),
+  apply_path: z.literal('none'),
+  loop: z.object({
+    running: z.boolean(),
+    state: z.string(),
+    last_run_at: z.string().nullable(),
+    last_error: z.string().nullable(),
+  }),
+  decisions: z.array(gammaRouteDecisionSchema),
+})
+
+export const setGammaRouteSettingsInputSchema = z.object({
+  expectedRevision: z.number().int().nonnegative(),
+  settings: gammaRouteSettingsWriteSchema,
+  reason: auditReasonSchema(8),
+  confirmation: z.literal(GAMMA_ROUTE_CONFIRMATION),
+})
+
+export type GammaRouteControl = z.infer<typeof gammaRouteControlSchema>
+
 export type BurnSettings = z.infer<typeof burnSettingsSchema>
 export type BurnSettingsWrite = z.infer<typeof burnSettingsWriteSchema>
 export type BurnSettingsControl = z.infer<typeof burnSettingsControlSchema>
@@ -1897,7 +2107,13 @@ export type BurnSettingsControl = z.infer<typeof burnSettingsControlSchema>
 // its compiled memory-only split. Mirrors
 // apps/platform/ditto/api_models/track_share_settings.py; Platform stays the
 // authority on every refusal.
-export const TRACK_SHARE_TRACKS = ['memory', 'coding', 'router', 'generator'] as const
+export const TRACK_SHARE_TRACKS = [
+  'memory',
+  'coding',
+  'router',
+  'generator',
+  'model_context',
+] as const
 export const TRACK_SHARE_PAYABLE = new Set<string>(['memory', 'generator'])
 export const TRACK_SHARE_BASIS_POINTS = 10_000
 export const TRACK_SHARES_CLEAR_CONFIRMATION = 'CLEAR TRACK SHARES'
@@ -2522,30 +2738,11 @@ export const continualRetestSettingsSchema =
 //
 // Refinement is applied after the extend rather than inherited: zod refuses to
 // overwrite keys on a schema that already carries refinements.
-export const continualRetestSettingsWriteSchema = continualRetestSettingsBaseSchema
+export const continualRetestSettingsWriteSchema = z
+  .object(requireEveryField(continualRetestSettingsBaseSchema.shape))
   .extend({
-    tie_weighting_mode: z.enum(['disabled', 'fleet_ready']),
-    statistical_band_mode: z.enum(['disabled', 'fleet_ready']),
-    ledger_pin_mode: z.enum(['live', 'epoch']),
-    crown_incumbent_mode: z.enum(['disabled', 'fleet_ready']),
-    crown_gate_mode: z.enum(['disabled', 'fleet_ready']),
-    crown_duel_mode: z.enum(['disabled', 'fleet_ready']),
+    // Reads stay lenient up to the served ceiling; writes keep the lane's cap.
     min_dethrone_confirmations: z.number().int().min(2).max(MAX_MIN_DETHRONE_CONFIRMATIONS),
-    champion_standing_rank: z.number().int().min(1).max(EMISSION_SET_SIZE),
-    wave_membership: z.enum(['strict', 'participants', 'per_agent']),
-    wave_cadence_tempos: z.number().int().min(0).max(MAX_WAVE_CADENCE_TEMPOS),
-    wave_seeds_per_window: z.number().int().min(1).max(MAX_WAVE_SEEDS_PER_WINDOW),
-    retest_mode: z.enum(['continual', 'season_duel']),
-    season_duel_seeds: z.number().int().min(MIN_SEASON_DUEL_SEEDS).max(MAX_SEASON_DUEL_SEEDS),
-    season_duel_rotation_seeds: z.boolean(),
-    retest_cohort_size: z.number().int().min(EMISSION_SET_SIZE).max(MAX_RETEST_COHORT_SIZE),
-    retest_eligibility_mode: z.enum(['fixed', 'statistical']),
-    retest_eligibility_z: z.number().min(0).max(MAX_RETEST_ELIGIBILITY_Z),
-    retest_cohort_max_size: z
-      .number()
-      .int()
-      .min(EMISSION_SET_SIZE)
-      .max(MAX_RETEST_COHORT_SIZE),
   })
   .superRefine(checkCohortCeiling)
   .superRefine(checkSeasonDuelSeeds)
@@ -3013,70 +3210,10 @@ export const SIMILARITY_BUDGET_DEFAULT = {
   containment_threshold: 0.95,
 } as const
 
-// Post-score source review is intentionally part of queue policy, not the
-// screener worker's L2/L3 settings. The queue decides when a successfully built
-// submission has enough score evidence to justify the expensive review. Older
-// screeners extra-forbid unknown reviewer settings, while queue-policy reads
-// already have an additive client-first default path.
-export const DEFERRED_SOURCE_REVIEW_DEFAULT = {
-  mode: 'off',
-  integrity_double_check_mode: 'off',
-  min_cohort_size: 8,
-  composite_mad_multiplier: 6,
-  axis_mad_multiplier: 6,
-  min_composite_delta: 0.1,
-  min_axis_delta: 0.15,
-} as const
-
-// `bypass` is the no-source-review mode: build-only admission and no post-score
-// qualification, so an admitted submission goes straight to validator scoring.
-// It is the source-integrity branch only -- copy/plagiarism holds are opened by
-// a separate path that never reads this policy. Note `off` is the HEAVIEST mode
-// (full deep screen on every submission), not the off switch its name suggests.
-export const deferredSourceReviewModeSchema = z.enum([
-  'off',
-  'observe',
-  'enforce',
-  'bypass',
-])
-
-// Second, stronger deep review for every top-five entrant, including rows that
-// already passed the full pre-score screen. Enforce is refused by Platform until
-// screener review scope `integrity-double-check` holds a usable posture.
-export const integrityDoubleCheckModeSchema = z.enum(['off', 'observe', 'enforce'])
+// Screener review scope that held the top-five integrity double-check posture.
+// The queue-policy switch that used it was retired with source review
+// (2026-11-07); revisions already stored in this scope stay readable.
 export const INTEGRITY_DOUBLE_CHECK_SCOPE = 'integrity-double-check'
-
-const deferredSourceReviewSchema = z.object({
-  mode: deferredSourceReviewModeSchema.default(DEFERRED_SOURCE_REVIEW_DEFAULT.mode),
-  integrity_double_check_mode: integrityDoubleCheckModeSchema.default(
-    DEFERRED_SOURCE_REVIEW_DEFAULT.integrity_double_check_mode,
-  ),
-  min_cohort_size: z.number().int().min(5).max(100).default(
-    DEFERRED_SOURCE_REVIEW_DEFAULT.min_cohort_size,
-  ),
-  composite_mad_multiplier: z.number().min(1).max(20).default(
-    DEFERRED_SOURCE_REVIEW_DEFAULT.composite_mad_multiplier,
-  ),
-  axis_mad_multiplier: z.number().min(1).max(20).default(
-    DEFERRED_SOURCE_REVIEW_DEFAULT.axis_mad_multiplier,
-  ),
-  min_composite_delta: z.number().min(0).max(1).default(
-    DEFERRED_SOURCE_REVIEW_DEFAULT.min_composite_delta,
-  ),
-  min_axis_delta: z.number().min(0).max(1).default(
-    DEFERRED_SOURCE_REVIEW_DEFAULT.min_axis_delta,
-  ),
-})
-
-const deferredSourceReviewWriteSchema = deferredSourceReviewSchema.extend({
-  mode: deferredSourceReviewModeSchema,
-  integrity_double_check_mode: integrityDoubleCheckModeSchema,
-  min_cohort_size: z.number().int().min(5).max(100),
-  composite_mad_multiplier: z.number().min(1).max(20),
-  axis_mad_multiplier: z.number().min(1).max(20),
-  min_composite_delta: z.number().min(0).max(1),
-  min_axis_delta: z.number().min(0).max(1),
-})
 
 const similarityBudgetSchema = z.object({
   enabled: z.boolean().default(true),
@@ -3144,12 +3281,9 @@ const queuePolicySettingsBaseSchema = z.object({
   // client-first deployment, but require every nested field on writes so an
   // older Backroom cannot silently reset a live threshold.
   similarity_budget: similarityBudgetSchema.default(SIMILARITY_BUDGET_DEFAULT),
-  // Platform-owned post-score source-review policy. It is stored whole with
-  // the rest of queue policy; read defaults preserve client-first deployment,
-  // while the write schema below requires the complete nested block.
-  deferred_source_review: deferredSourceReviewSchema.default(
-    DEFERRED_SOURCE_REVIEW_DEFAULT,
-  ),
+  // No `deferred_source_review`: it gated only source review, which is
+  // retired. Revisions stored before 2026-11-07 still carry the block, and
+  // `z.object` strips it on read; the platform ignores it on write.
   // `provisional_contender_lane_size` deliberately absent: the platform's
   // policy model does not have that field and forbids extras, so declaring it
   // here (with a default, no less) put a value in every body we sent that the
@@ -3235,7 +3369,6 @@ export const queuePolicySettingsWriteSchema = queuePolicySettingsBaseSchema
       .min(OWNER_CONCURRENT_SUBMISSION_MIN)
       .max(OWNER_CONCURRENT_SUBMISSION_MAX),
     similarity_budget: similarityBudgetWriteSchema,
-    deferred_source_review: deferredSourceReviewWriteSchema,
     prev_gen_carryover: prevGenCarryoverWriteSchema,
     lineage_reference_mode: lineageReferenceModeSchema,
   })
@@ -3323,7 +3456,7 @@ export const INFERENCE_CONCURRENCY_SCOPE = '*'
 export const INFERENCE_CONCURRENCY_CONFIRMATION = 'APPLY INFERENCE CONCURRENCY SETTINGS'
 export const RUNTIME_PROFILE_CONFIRMATION = 'CAPTURE RUNTIME PROFILE'
 
-const inferenceRequestKindSchema = z.enum(['chat', 'embedding', 'decision'])
+const inferenceRequestKindSchema = z.enum(['chat', 'embedding', 'decision', 'seed_chat'])
 const runtimeProfileTargetSchema = z.enum(['platform-relay-1', 'platform-relay-2'])
 const runtimeProfileTypeSchema = z.enum(['cpu', 'heap', 'allocs', 'goroutine'])
 
@@ -3335,6 +3468,9 @@ export const inferenceGrantCostsSchema = z.object({
   aggregation_basis: z.literal('grant_created_at_full_lifetime'),
   provider_bill_reconciled: z.literal(false),
   total_cost_microusd: z.number().int().nonnegative(),
+  platform_actual_cost_microusd: z.number().int().nonnegative().default(0),
+  miner_billed_seed_cost_microusd: z.number().int().nonnegative().default(0),
+  ledger_cost_microusd: z.number().int().nonnegative().default(0),
   unclassified_cost_microusd: z.number().int().nonnegative(),
   grants: z.number().int().nonnegative(),
   unclassified_grants: z.number().int().nonnegative(),
@@ -3344,7 +3480,47 @@ export const inferenceGrantCostsSchema = z.object({
     prompt_tokens: z.number().int().nonnegative(), completion_tokens: z.number().int().nonnegative(),
     chat_cost_microusd: z.number().int().nonnegative(), embedding_calls: z.number().int().nonnegative(),
     embedding_tokens: z.number().int().nonnegative(), embedding_cost_microusd: z.number().int().nonnegative(),
+    decision_calls: z.number().int().nonnegative().default(0),
+    decision_tokens: z.number().int().nonnegative().default(0),
+    decision_cost_microusd: z.number().int().nonnegative().default(0),
+    seed_calls: z.number().int().nonnegative().default(0),
+    seed_prompt_tokens: z.number().int().nonnegative().default(0),
+    seed_completion_tokens: z.number().int().nonnegative().default(0),
+    seed_cost_microusd: z.number().int().nonnegative().default(0),
+    platform_seed_cost_microusd: z.number().int().nonnegative().default(0),
+    miner_seed_cost_microusd: z.number().int().nonnegative().default(0),
+    platform_actual_cost_microusd: z.number().int().nonnegative().default(0),
+    ledger_cost_microusd: z.number().int().nonnegative().default(0),
   })),
+})
+
+// Per-run ledger cost for sizing the cost ceiling (#3271): leases that ended in
+// the window, per bench version. Ledger cost is list price, never the bill.
+const microusdOrNullSchema = z.number().int().nonnegative().nullable()
+
+export const inferenceLedgerCostDistributionSchema = z.object({
+  observed_at: z.string(),
+  window_start: z.string(),
+  window_end: z.string(),
+  aggregation_basis: z.literal('grant_expires_at_ended_leases'),
+  run_cost_ceiling_microusd: microusdOrNullSchema,
+  cost_ceiling_mode: z.enum(['off', 'shadow', 'enforce']),
+  case_cost_report_microusd: microusdOrNullSchema,
+  benches: z.array(z.object({
+    bench_version: z.number().int(),
+    grants: z.number().int().nonnegative(),
+    unbooked_grants: z.number().int().nonnegative(),
+    p50_microusd: microusdOrNullSchema,
+    p95_microusd: microusdOrNullSchema,
+    p99_microusd: microusdOrNullSchema,
+    max_microusd: microusdOrNullSchema,
+    total_microusd: z.number().int().nonnegative(),
+    shadow_grants: z.number().int().nonnegative(),
+    enforce_grants: z.number().int().nonnegative(),
+    would_decline: z.number().int().nonnegative(),
+    grants_with_would_decline: z.number().int().nonnegative(),
+    cost_wall_grants: z.number().int().nonnegative(),
+  } satisfies PlatformResponseShape<GeneratedInferenceLedgerCostBench>)),
 })
 
 export const inferenceRuntimeMetricsSchema = z.object({
@@ -3395,6 +3571,12 @@ export const inferenceRuntimeMetricsSchema = z.object({
       revision_drift: z.boolean().nullable().optional(),
       process_started_at: z.string().nullable().optional(),
       capacity_declines: z.record(z.string(), z.number().int().nonnegative()).default({}),
+      danilabs_binding: z.object({
+        key_present: z.boolean(),
+        router_competition: z.boolean(),
+        scope: z.enum(['unset_or_invalid', 'canary', 'fleet']),
+        deadline: z.string().nullable().optional(),
+      }).nullable().optional(),
       error: z.string().nullable().optional(),
     }),
   ),
@@ -3549,6 +3731,20 @@ export const inferenceFailureTaxonomySchema = z.object({
       }),
     )
     .default([]),
+  // Scoring grants at a run wall per hour/day/week window (#3271): the
+  // Platform-side record behind inference_allowance_exhausted. Defaults keep
+  // a Platform predating the split readable.
+  allowance_window_seconds: z.array(z.number().int().positive()).default([]),
+  allowance_walls: z
+    .array(z.object({
+      window_seconds: z.number().int().positive(),
+      grants_at_wall: z.number().int().nonnegative(),
+      request: z.number().int().nonnegative(),
+      token: z.number().int().nonnegative(),
+      cost: z.number().int().nonnegative(),
+      unknown: z.number().int().nonnegative(),
+    } satisfies PlatformResponseShape<GeneratedInferenceAllowanceWallWindow>))
+    .default([]),
 })
 
 export const runtimeProfileCaptureInputSchema = z
@@ -3610,14 +3806,20 @@ export const MAX_CHAT_TOKEN_BUDGET = 200_000_000
 export const MAX_CHAT_CONCURRENCY = 512
 export const MAX_EMBEDDING_CONCURRENCY = 512
 export const MAX_REQUESTS_PER_MINUTE = 100_000
+// Per-run ledger cost ceiling bound (#3271), micro-USD: $1,000 per run, the
+// Platform's MAX_RUN_COST_CEILING_MICROUSD.
+export const MAX_RUN_COST_CEILING_MICROUSD = 1_000_000_000
 export const MAX_BENCHMARK_CASE_CONCURRENCY = 64
 export const MAX_RELAY_DELAY_FINGERPRINT_MS = 5_000
 export const MIN_SANDBOX_MEMORY_LIMIT_MIB = 512
 export const MAX_SANDBOX_MEMORY_LIMIT_MIB = 32_768
 export const DEFAULT_SANDBOX_MEMORY_LIMIT_MIB = 6_144
+// SN-500 step 2: the P95 harness-memory factor policy stamped on each lease.
+export const DEFAULT_MEMORY_FACTOR_FREE_MIB = 512
+export const DEFAULT_MEMORY_FACTOR_FLOOR_BPS = 9_000
+export const MIN_MEMORY_FACTOR_FLOOR_BPS = 5_000
 
-export const benchmarkRuntimeSettingsSchema = z
-  .object({
+const benchmarkRuntimeSettingsBaseSchema = z.object({
     case_concurrency: z.number().int().min(1).max(MAX_BENCHMARK_CASE_CONCURRENCY),
     relay_delay_fingerprint_mode: z.enum(['off', 'shadow']),
     relay_delay_fingerprint_min_ms: z.number().int().min(0).max(MAX_RELAY_DELAY_FINGERPRINT_MS),
@@ -3630,14 +3832,44 @@ export const benchmarkRuntimeSettingsSchema = z
       .min(MIN_SANDBOX_MEMORY_LIMIT_MIB)
       .max(MAX_SANDBOX_MEMORY_LIMIT_MIB)
       .default(DEFAULT_SANDBOX_MEMORY_LIMIT_MIB),
-  })
-  .refine(
-    (value) => value.relay_delay_fingerprint_min_ms <= value.relay_delay_fingerprint_max_ms,
-    {
-      message: 'Relay delay minimum may not exceed the maximum',
-      path: ['relay_delay_fingerprint_min_ms'],
-    },
-  )
+    // SN-500 step 2. Shadow records the factor without changing scores;
+    // enforce applies it. Defaults so a Platform that predates the fields
+    // still parses.
+    memory_factor_posture: z.enum(['off', 'shadow', 'enforce']).default('shadow'),
+    memory_factor_free_mib: z
+      .number()
+      .int()
+      .min(0)
+      .max(MAX_SANDBOX_MEMORY_LIMIT_MIB)
+      .default(DEFAULT_MEMORY_FACTOR_FREE_MIB),
+    memory_factor_floor_bps: z
+      .number()
+      .int()
+      .min(MIN_MEMORY_FACTOR_FLOOR_BPS)
+      .max(10_000)
+      .default(DEFAULT_MEMORY_FACTOR_FLOOR_BPS),
+})
+
+const relayDelayBoundsAreOrdered = (value: {
+  relay_delay_fingerprint_min_ms: number
+  relay_delay_fingerprint_max_ms: number
+}) => value.relay_delay_fingerprint_min_ms <= value.relay_delay_fingerprint_max_ms
+const relayDelayBoundsIssue = {
+  message: 'Relay delay minimum may not exceed the maximum',
+  path: ['relay_delay_fingerprint_min_ms'],
+}
+
+export const benchmarkRuntimeSettingsSchema = benchmarkRuntimeSettingsBaseSchema.refine(
+  relayDelayBoundsAreOrdered,
+  relayDelayBoundsIssue,
+)
+
+// The read defaults above keep a Platform that predates a field parsing; a
+// write that omitted one would reset it (an `enforce` memory factor back to
+// `shadow`), so every field is required here (#2979).
+const benchmarkRuntimeSettingsWriteSchema = z
+  .object(requireEveryField(benchmarkRuntimeSettingsBaseSchema.shape))
+  .refine(relayDelayBoundsAreOrdered, relayDelayBoundsIssue)
 
 export const DEFAULT_BENCHMARK_RUNTIME_SETTINGS = {
   case_concurrency: 4,
@@ -3645,6 +3877,9 @@ export const DEFAULT_BENCHMARK_RUNTIME_SETTINGS = {
   relay_delay_fingerprint_min_ms: 25,
   relay_delay_fingerprint_max_ms: 250,
   sandbox_memory_limit_mib: DEFAULT_SANDBOX_MEMORY_LIMIT_MIB,
+  memory_factor_posture: 'shadow' as const,
+  memory_factor_free_mib: DEFAULT_MEMORY_FACTOR_FREE_MIB,
+  memory_factor_floor_bps: DEFAULT_MEMORY_FACTOR_FLOOR_BPS,
 }
 
 // The dark decision-model lane (TypeSafe Jev via OpenRouter System One). Off by
@@ -3688,6 +3923,94 @@ export const DEFAULT_DECISION_LANE_SETTINGS = {
   global_requests_per_minute: 6_000,
 }
 
+// Dedicated POST /seed inference lane (SN-508): wave-scoped capability backed
+// by z-ai/glm-5.3-flash with an isolated $0.50/run hard cap, exempt from live
+// QA priced-cost-v2 and run-budget-v1.
+export const seedLaneSettingsSchema = z
+  .object({
+    enabled: z.boolean(),
+    billing_mode: z.enum(['platform', 'miner_ditto_balance']).optional(),
+    model: z
+      .string()
+      .regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/)
+      .refine((value) => !value.endsWith('latest'), 'Pin an exact model version, not -latest')
+      .nullable(),
+    prompt_microusd_per_mtok: z.number().int().min(0).max(100_000_000),
+    completion_microusd_per_mtok: z.number().int().min(0).max(100_000_000),
+    cost_ceiling_microusd: z.number().int().min(1).max(10_000_000),
+    request_budget: z.number().int().min(1).max(32_768),
+    token_budget: z.number().int().min(1).max(200_000_000),
+    per_ticket_concurrency: z.number().int().min(1).max(512),
+    per_validator_concurrency: z.number().int().min(1).max(512),
+    global_concurrency: z.number().int().min(1).max(512),
+    per_ticket_requests_per_minute: z.number().int().min(1).max(MAX_REQUESTS_PER_MINUTE),
+    per_validator_requests_per_minute: z.number().int().min(1).max(MAX_REQUESTS_PER_MINUTE),
+    global_requests_per_minute: z.number().int().min(1).max(MAX_REQUESTS_PER_MINUTE),
+  })
+  .refine((value) => !value.enabled || value.model !== null, {
+    message: 'An enabled seed lane must pin a model',
+    path: ['model'],
+  })
+  .refine(
+    (value) =>
+      !value.enabled ||
+      value.prompt_microusd_per_mtok > 0 ||
+      value.completion_microusd_per_mtok > 0,
+    {
+      message: 'An enabled seed lane must stamp a positive prompt or completion price',
+      path: ['prompt_microusd_per_mtok'],
+    },
+  )
+  .superRefine((value, context) => {
+    if (value.per_ticket_concurrency > value.per_validator_concurrency) {
+      context.addIssue({
+        code: 'custom',
+        message: 'seed_lane.per_ticket_concurrency may not exceed per_validator_concurrency',
+        path: ['per_ticket_concurrency'],
+      })
+    }
+    if (value.per_validator_concurrency > value.global_concurrency) {
+      context.addIssue({
+        code: 'custom',
+        message: 'seed_lane.per_validator_concurrency may not exceed global_concurrency',
+        path: ['per_validator_concurrency'],
+      })
+    }
+    if (value.per_ticket_requests_per_minute > value.per_validator_requests_per_minute) {
+      context.addIssue({
+        code: 'custom',
+        message:
+          'seed_lane.per_ticket_requests_per_minute may not exceed per_validator_requests_per_minute',
+        path: ['per_ticket_requests_per_minute'],
+      })
+    }
+    if (value.per_validator_requests_per_minute > value.global_requests_per_minute) {
+      context.addIssue({
+        code: 'custom',
+        message:
+          'seed_lane.per_validator_requests_per_minute may not exceed global_requests_per_minute',
+        path: ['per_validator_requests_per_minute'],
+      })
+    }
+  })
+
+export const DEFAULT_SEED_LANE_SETTINGS = {
+  enabled: true,
+  billing_mode: 'platform' as const,
+  model: 'z-ai/glm-5.3-flash',
+  prompt_microusd_per_mtok: 52_500,
+  completion_microusd_per_mtok: 81_500,
+  cost_ceiling_microusd: 500_000,
+  request_budget: 4_096,
+  token_budget: 20_000_000,
+  per_ticket_concurrency: 16,
+  per_validator_concurrency: 64,
+  global_concurrency: 256,
+  per_ticket_requests_per_minute: 960,
+  per_validator_requests_per_minute: 3_840,
+  global_requests_per_minute: 15_360,
+}
+
 // OpenRouter provider preference for the aggregate scored chat route.
 // throughput: OpenRouter sorts eligible ZDR providers by throughput (mostly
 // Bedrock). bf16_price_order: DeepInfra bf16 first, then Bedrock, Groq and
@@ -3698,6 +4021,13 @@ export const scoredProviderRoutingSchema = z.enum([
   'bf16_price_order_canary',
   'bf16_price_order',
 ])
+
+// off: no admission effect. shadow: admit, count what enforce would decline.
+// enforce: the first admission after settled ledger cost reaches the ceiling
+// is declined with 4110 and the grant is exhausted on every lane.
+export const costCeilingModeSchema = z.enum(['off', 'shadow', 'enforce'])
+
+const runCostMicrousdSchema = z.number().int().min(1).max(MAX_RUN_COST_CEILING_MICROUSD)
 
 const inferenceConcurrencySettingsBaseSchema = z.object({
   // Chat completions one scoring ticket's grant may spend in total. Ships at
@@ -3736,6 +4066,11 @@ const inferenceConcurrencySettingsBaseSchema = z.object({
   decision_lane: decisionLaneSettingsSchema
     .nullish()
     .transform((value) => value ?? DEFAULT_DECISION_LANE_SETTINGS),
+  // Additive rolling-upgrade field: a Platform predating the seed lane
+  // omits it, which reads as the shipped SN-508 seed lane default.
+  seed_lane: seedLaneSettingsSchema
+    .nullish()
+    .transform((value) => value ?? DEFAULT_SEED_LANE_SETTINGS),
   // Additive rolling-upgrade field: a Platform predating it omits it, which
   // reads as the historical throughput route.
   scored_provider_routing: scoredProviderRoutingSchema
@@ -3743,7 +4078,56 @@ const inferenceConcurrencySettingsBaseSchema = z.object({
     .transform((value) => value ?? 'throughput'),
   danilabs_percent: z.number().int().min(0).max(100)
     .nullish().transform((value) => value ?? 0),
+  // Additive rolling-upgrade fields (#3271): a Platform predating the per-run
+  // cost ceiling omits them, which reads as no ceiling, mode off.
+  // Ledger micro-USD one run's grant may settle: receipted units x the list
+  // prices stamped at mint, over every lane, never the provider bill. Null
+  // means no ceiling. Stamped on the grant at mint, so a revision governs the
+  // next lease only.
+  run_cost_ceiling_microusd: runCostMicrousdSchema
+    .nullish()
+    .transform((value) => value ?? null),
+  cost_ceiling_mode: costCeilingModeSchema
+    .nullish()
+    .transform((value) => value ?? 'off'),
+  // Report-only per-case threshold; never an admission input.
+  case_cost_report_microusd: runCostMicrousdSchema
+    .nullish()
+    .transform((value) => value ?? null),
 })
+
+type CostCeilingFields = {
+  run_cost_ceiling_microusd?: number | null
+  cost_ceiling_mode?: z.infer<typeof costCeilingModeSchema>
+  case_cost_report_microusd?: number | null
+}
+
+// Mirrors the Platform model validator. A key a write omits keeps its
+// effective value on Platform, so a rule is checked here only when every key
+// it reads is present; Platform re-validates the merged policy either way.
+const refineCostCeiling = (value: CostCeilingFields, context: z.RefinementCtx) => {
+  const mode = value.cost_ceiling_mode
+  const ceiling = value.run_cost_ceiling_microusd
+  if (mode !== undefined && mode !== 'off' && ceiling === null) {
+    context.addIssue({
+      code: 'custom',
+      message: `cost_ceiling_mode ${mode} needs run_cost_ceiling_microusd: a mode with no ceiling would read as protected while bounding nothing`,
+      path: ['cost_ceiling_mode'],
+    })
+  }
+  const caseReport = value.case_cost_report_microusd
+  if (
+    typeof caseReport === 'number' &&
+    typeof ceiling === 'number' &&
+    caseReport > ceiling
+  ) {
+    context.addIssue({
+      code: 'custom',
+      message: 'case_cost_report_microusd may not exceed run_cost_ceiling_microusd',
+      path: ['case_cost_report_microusd'],
+    })
+  }
+}
 
 // The platform enforces this hierarchy with its own model validator and 422s a
 // violation. Mirrored here so the operator sees which field is wrong before a
@@ -3751,7 +4135,13 @@ const inferenceConcurrencySettingsBaseSchema = z.object({
 const refineInferenceConcurrencyHierarchy = (
   value: Omit<
     z.infer<typeof inferenceConcurrencySettingsBaseSchema>,
-    'decision_lane' | 'scored_provider_routing' | 'danilabs_percent'
+    | 'decision_lane'
+    | 'seed_lane'
+    | 'scored_provider_routing'
+    | 'danilabs_percent'
+    | 'run_cost_ceiling_microusd'
+    | 'cost_ceiling_mode'
+    | 'case_cost_report_microusd'
   >,
   context: z.RefinementCtx,
 ) => {
@@ -3826,22 +4216,31 @@ const refineInferenceConcurrencyHierarchy = (
   }
 }
 
-export const inferenceConcurrencySettingsSchema =
-  inferenceConcurrencySettingsBaseSchema.superRefine(refineInferenceConcurrencyHierarchy)
+export const inferenceConcurrencySettingsSchema = inferenceConcurrencySettingsBaseSchema
+  .superRefine(refineInferenceConcurrencyHierarchy)
+  .superRefine(refineCostCeiling)
 
 // decision_lane is optional on writes and never defaulted: Platform preserves
 // the effective lane when a revision omits it, so a concurrency change can
 // never silently switch the decision lane off (or on).
 const inferenceConcurrencySettingsWriteSchema = inferenceConcurrencySettingsBaseSchema
   .extend({
-    benchmark_runtime: benchmarkRuntimeSettingsSchema,
+    benchmark_runtime: benchmarkRuntimeSettingsWriteSchema,
     decision_lane: decisionLaneSettingsSchema.optional(),
+    seed_lane: seedLaneSettingsSchema.optional(),
     // Optional on writes for the same reason: an omitted value keeps the
     // effective route, so a concurrency change never flips provider routing.
     scored_provider_routing: scoredProviderRoutingSchema.optional(),
     danilabs_percent: z.number().int().min(0).max(100).optional(),
+    // Optional on writes like the fields above: omitting one keeps its
+    // effective value, so a concurrency change never arms or disarms the
+    // cost ceiling. Send null to clear a ceiling or the case threshold.
+    run_cost_ceiling_microusd: runCostMicrousdSchema.nullable().optional(),
+    cost_ceiling_mode: costCeilingModeSchema.optional(),
+    case_cost_report_microusd: runCostMicrousdSchema.nullable().optional(),
   })
   .superRefine(refineInferenceConcurrencyHierarchy)
+  .superRefine(refineCostCeiling)
 
 export const inferenceConcurrencySettingsRevisionSchema = z.object({
   revision: z.number().int().nonnegative(),
@@ -5381,6 +5780,21 @@ export const validatorUpdaterStatusSchema = z
   .optional()
   .catch(null)
 
+// Run time and dropped leases against peers on the same agents (#2921).
+// Telemetry only; reasons mirror Platform's ValidatorRunHealthReason.
+export const validatorRunHealthSchema = z.object({
+  scored_runs: z.number().int().nonnegative(),
+  shared_agent_runs: z.number().int().nonnegative(),
+  median_run_seconds: z.number().nonnegative().nullable(),
+  median_peer_run_ratio: z.number().nonnegative().nullable(),
+  dropped_leases: z.number().int().nonnegative(),
+  drop_rate: z.number().min(0).max(1).nullable(),
+  seed_deadline_expiries: z.number().int().nonnegative(),
+  reasons: z.array(z.enum(['slow_runs', 'peer_scored_expiries', 'seed_deadline_expiries'])),
+} satisfies PlatformResponseShape<GeneratedValidatorRunHealth>)
+
+export type ValidatorRunHealth = z.infer<typeof validatorRunHealthSchema>
+
 export const validatorFleetMemberSchema = z
   .object({
     validator_hotkey: z.string(),
@@ -5412,6 +5826,10 @@ export const validatorFleetMemberSchema = z
     // is NOT free capacity.
     orphaned_slots: z.array(publicOrphanedSlotSchema).catch([]),
     updater_status: validatorUpdaterStatusSchema,
+    // Aggregate 48h drop rate, peer run ratio, and /seed stall counts.
+    // `catch(null)` so a malformed advisory field never blanks the kill-switch
+    // console and an older Platform that omits it resolves cleanly to null.
+    run_health: validatorRunHealthSchema.nullable().optional().catch(null),
   })
   .transform((member) => ({
     validator_hotkey: member.validator_hotkey,
@@ -5426,6 +5844,7 @@ export const validatorFleetMemberSchema = z
     bench_serviceability: member.bench_serviceability,
     orphaned_slots: member.orphaned_slots,
     updater_status: member.updater_status ?? null,
+    run_health: member.run_health ?? null,
   }))
 
 export const validatorFleetSchema = z.object({
@@ -5434,6 +5853,9 @@ export const validatorFleetSchema = z.object({
   // issued against. Nullish for a platform that predates the field; the console
   // omits the era label rather than guessing one.
   active_bench_version: z.number().int().positive().nullish().default(null),
+  // Window covered by each validator's `run_health` summary; optional for
+  // backward compatibility with older Platform builds.
+  run_health_window_hours: z.number().int().positive().optional(),
   validators: z.array(validatorFleetMemberSchema).catch([]),
 })
 
@@ -5474,6 +5896,10 @@ export const validatorFleetObservabilityMemberSchema = z
     protocol_version: z.number().int().positive().catch(0),
     configured_slots: z.number().int().nonnegative().catch(1),
     allowed_slots: z.number().int().nonnegative().nullish().catch(null),
+    // Host memory admission at the live cap and its fix path (SN-488).
+    memory_admitted_slots: z.number().int().nonnegative().nullish().catch(null),
+    memory_required_mib: z.number().int().nonnegative().nullish().catch(null),
+    memory_note: z.string().nullish().catch(null),
     issuance_paused: z.boolean().catch(false),
     healthy_slots: z.array(z.string()).catch([]),
     admission: z.string().catch('accepting'),
@@ -5486,6 +5912,8 @@ export const validatorFleetObservabilityMemberSchema = z
     bench_serviceability: z
       .enum(['serving', 'scorer_unverified', 'software_obsolete'])
       .catch('serving'),
+    source_free_screened_images: z.boolean().optional(),
+    scorer_benchmarks_status: z.string().nullish().catch(null),
     system_metrics: z
       .object({
         disk_percent: z.number().int().min(0).max(100).nullish().catch(null),
@@ -5516,6 +5944,7 @@ export const validatorFleetObservabilityMemberSchema = z
       )
       .catch([]),
     updater_status: validatorUpdaterStatusSchema,
+    run_health: validatorRunHealthSchema.nullable().optional().catch(null),
     stack: z
       .object({
         mode: z.string().catch('unknown'),
@@ -5554,6 +5983,7 @@ export const validatorFleetObservabilityMemberSchema = z
               .array(z.number().int())
               .nullish()
               .catch(null),
+            source_free_screened_images: z.boolean().catch(false),
           })
           .nullish()
           .catch(null),
@@ -5561,38 +5991,51 @@ export const validatorFleetObservabilityMemberSchema = z
       .nullish()
       .catch(null),
   })
-  .transform((member) => ({
-    validator_hotkey: member.validator_hotkey,
-    software_version: member.software_version,
-    protocol_version: member.protocol_version > 0 ? member.protocol_version : null,
-    online: member.online,
-    health: member.health,
-    scorer_liveness: member.scorer_liveness,
-    health_reasons: member.health_reasons,
-    bench_serviceability: member.bench_serviceability,
-    admission: member.admission,
-    issuance_paused: member.issuance_paused,
-    configured_slots: member.configured_slots,
-    allowed_slots: member.allowed_slots,
-    healthy_slot_count: member.healthy_slots.length,
-    active_benchmark_count: member.active_benchmarks.length,
-    confirmation_benchmark_count: member.confirmation_benchmarks.length,
-    active_benchmarks: member.active_benchmarks.slice(0, 8).flatMap((raw) => {
-      const parsed = validatorRunProgressSchema.safeParse(raw)
-      return parsed.success ? [parsed.data] : []
-    }),
-    orphaned_slot_count: member.orphaned_slots.length,
-    claimed_slots: member.claimed_slots,
-    disk_percent: member.system_metrics?.disk_percent ?? null,
-    cpu_percent: member.system_metrics?.cpu_percent ?? null,
-    memory_percent: member.system_metrics?.memory_percent ?? null,
-    host_specs: member.host_specs ?? null,
-    reported_at: member.reported_at,
-    seen_at: member.seen_at,
-    stack: member.stack,
-    scorer: member.capabilities?.scorer_benchmarks ?? null,
-    updater_status: member.updater_status ?? null,
-  }))
+  .transform((member) => {
+    const scorer = member.capabilities?.scorer_benchmarks ?? null
+    const scorerStatus = member.scorer_benchmarks_status ?? scorer?.status ?? null
+    const sourceFree =
+      member.source_free_screened_images ??
+      (scorer?.status === 'fresh_verified' && scorer?.source_free_screened_images === true)
+    return {
+      validator_hotkey: member.validator_hotkey,
+      software_version: member.software_version,
+      protocol_version: member.protocol_version > 0 ? member.protocol_version : null,
+      online: member.online,
+      health: member.health,
+      scorer_liveness: member.scorer_liveness,
+      health_reasons: member.health_reasons,
+      bench_serviceability: member.bench_serviceability,
+      source_free_screened_images: sourceFree,
+      scorer_benchmarks_status: scorerStatus,
+      admission: member.admission,
+      issuance_paused: member.issuance_paused,
+      configured_slots: member.configured_slots,
+      allowed_slots: member.allowed_slots,
+      memory_admitted_slots: member.memory_admitted_slots ?? null,
+      memory_required_mib: member.memory_required_mib ?? null,
+      memory_note: member.memory_note ?? null,
+      healthy_slot_count: member.healthy_slots.length,
+      active_benchmark_count: member.active_benchmarks.length,
+      confirmation_benchmark_count: member.confirmation_benchmarks.length,
+      active_benchmarks: member.active_benchmarks.slice(0, 8).flatMap((raw) => {
+        const parsed = validatorRunProgressSchema.safeParse(raw)
+        return parsed.success ? [parsed.data] : []
+      }),
+      orphaned_slot_count: member.orphaned_slots.length,
+      claimed_slots: member.claimed_slots,
+      disk_percent: member.system_metrics?.disk_percent ?? null,
+      cpu_percent: member.system_metrics?.cpu_percent ?? null,
+      memory_percent: member.system_metrics?.memory_percent ?? null,
+      host_specs: member.host_specs ?? null,
+      reported_at: member.reported_at,
+      seen_at: member.seen_at,
+      stack: member.stack,
+      scorer,
+      updater_status: member.updater_status ?? null,
+      run_health: member.run_health ?? null,
+    }
+  })
 
 export const validatorFleetObservabilitySchema = z.object({
   generated_at: z.string(),
@@ -5601,6 +6044,8 @@ export const validatorFleetObservabilitySchema = z.object({
   stale_window_seconds: z.number().int().positive().nullish().default(null),
   reported_count: z.number().int().nonnegative().nullish().default(null),
   online_count: z.number().int().nonnegative().nullish().default(null),
+  require_source_free_screened_images: z.boolean().catch(false),
+  run_health_window_hours: z.number().int().positive().optional(),
   validators: z.array(validatorFleetObservabilityMemberSchema).catch([]),
 })
 
@@ -6491,6 +6936,11 @@ export const screeningSubmissionSchema = z.object({
   agent_version: z.number().int().positive().nullish().default(null),
   artifact_sha256: z.string(),
   agent_status: z.string(),
+  // SN-483: what the miner sees. A row the queue will never finish can still
+  // store `evaluating`; this carries the miner projection's close-out
+  // (`retired`, `scoring_failed`, `not_queued`, `era_changed`). Nullish for a
+  // platform that predates the field.
+  public_status: z.string().nullish().default(null),
   screening_policy_version: z.number().int().nonnegative(),
   screening_reason: z.string().nullable(),
   screening_reason_code: z.string().nullable().optional(),
@@ -6929,7 +7379,9 @@ export const screeningQuarantineBatchExecuteInputSchema = z
 
 export const screeningQuarantineBatchExecuteItemSchema = z.object({
   quarantine_id: z.string().uuid(),
-  status: z.enum(['applied', 'already_applied', 'failed']),
+  // `unconfirmed` is Backroom's own: after a batch request whose answer was
+  // lost, an item the read-back could not show as recorded (#3042).
+  status: z.enum(['applied', 'already_applied', 'failed', 'unconfirmed']),
   agent_status: z.string().nullable().default(null),
   terminal_reconciliation: z.boolean().nullish().default(false),
   terminal_ruling: screeningQuarantineTerminalRulingSchema.nullish().default(null),
@@ -6941,6 +7393,10 @@ export const screeningQuarantineBatchExecuteResponseSchema = z.object({
   applied_count: z.number().int().nonnegative(),
   already_applied_count: z.number().int().nonnegative(),
   failed_count: z.number().int().nonnegative(),
+  unconfirmed_count: z.number().int().nonnegative().default(0),
+  // Set when the batch request's answer was lost and these rows are a
+  // read-back of what Platform recorded, not its answer to the batch.
+  reconciled_after: z.enum(['timeout', 'transport', 'gateway']).nullable().default(null),
 })
 
 export const quarantineContextInputSchema = z.object({
@@ -7086,6 +7542,46 @@ export const screeningArtifactSchema = z.object({
   sha256: z.string(),
   download_url: z.string().url(),
   expires_at: z.string(),
+})
+
+// Whole-archive downloads for an operator agent (agent tarball or generator
+// source). Platform re-hashes the WHOLE stored archive against its recorded
+// digest before cutting each chunk, and audits every chunk it serves.
+export const ARCHIVE_CHUNK_MAX_BYTES = 4 * 1024 * 1024
+export const ARCHIVE_CHUNK_DEFAULT_BYTES = 1024 * 1024
+// Platform reads and re-hashes the whole stored archive (agent tarballs reach
+// 64 MiB) before cutting a chunk, which can outlast the 20 s request default.
+export const ARCHIVE_CHUNK_TIMEOUT_MS = 120_000
+export const archiveChunkRangeInputSchema = {
+  offset: z.number().int().min(0).default(0),
+  maxBytes: z
+    .number()
+    .int()
+    .min(1)
+    .max(ARCHIVE_CHUNK_MAX_BYTES)
+    .default(ARCHIVE_CHUNK_DEFAULT_BYTES),
+}
+export const screeningArtifactDownloadInputSchema = z.object({
+  agentId: z.string().uuid(),
+  ...archiveChunkRangeInputSchema,
+})
+const hex64 = z.string().regex(/^[0-9a-f]{64}$/)
+export const archiveChunkSchema = z.object({
+  kind: z.enum(['agent_tarball', 'generator_source']),
+  submission_id: z.string().uuid(),
+  miner_hotkey: z.string(),
+  status: z.string(),
+  filename: z.string(),
+  sha256: hex64,
+  digest_verified: z.literal(true),
+  tree_sha256: hex64.nullable().optional(),
+  tree_sha256_verified: z.boolean().nullable().optional(),
+  size_bytes: z.number().int().nonnegative(),
+  offset: z.number().int().nonnegative(),
+  chunk_bytes: z.number().int().nonnegative(),
+  chunk_sha256: hex64,
+  data_base64: z.string(),
+  next_offset: z.number().int().nonnegative().nullable(),
 })
 
 export const validatorAssignmentSchema = z.object({
@@ -7503,6 +7999,15 @@ export const listStuckSubmissionsInputSchema = z.object({
   offset: z.number().int().min(0).default(0),
 })
 
+// The miner-facing `era_changed` reason (SN-485), quoted on operator rows so
+// Backroom names the same cause the dashboard shows. Read-only projection.
+export const eraChangeSchema = z.object({
+  reason: z.literal('not_admitted_to_active_bench'),
+  bench_version: z.number().int().positive(),
+  scored_bench_version: z.number().int().positive().nullish().default(null),
+  next_step: z.literal('resubmit'),
+})
+
 export const stuckSubmissionSchema = z.object({
   agent_id: z.string().uuid(),
   miner_hotkey: z.string(),
@@ -7515,6 +8020,13 @@ export const stuckSubmissionSchema = z.object({
   automatic_retry_available: z.boolean(),
   recovery_allowed: z.boolean(),
   blocking_reason: z.string().nullable(),
+  // Set when the active bench's era boundary refuses the row; its
+  // blocking_reason then quotes the miner's `era_changed` label.
+  era_change: eraChangeSchema.nullish().default(null),
+  // False when nothing this retry state describes can run: its era is older
+  // than the active bench, or the active bench does not admit it. Absent from
+  // an older Platform, which means "unknown", not "serves".
+  serves_active_bench: z.boolean().nullish().default(null),
   recommended_action: z.enum(['retry', 'withdraw']).nullish().default(null),
   dominant_failure_code: z.string().nullish().default(null),
   ...providerOutageRetryFields,
@@ -7661,6 +8173,8 @@ export const agentScoringReadinessSchema = z.object({
   agent_name: z.string(),
   miner_hotkey: z.string(),
   status: z.string(),
+  // SN-483: the status the miner sees, beside the stored `status`.
+  public_status: z.string().nullish().default(null),
   active_bench_version: z.number().int().positive().nullable(),
   screening_policy_version: z.number().int().nonnegative().nullable(),
   required_screening_policy_version: z.number().int().nonnegative().nullable(),
@@ -7669,6 +8183,7 @@ export const agentScoringReadinessSchema = z.object({
   screened_image: scoringReadinessScreenedImageSchema,
   leaseable: z.boolean(),
   blocking_reasons: z.array(z.string()),
+  era_change: eraChangeSchema.nullish().default(null),
 })
 
 export const validatorScoreReplacementLookupInputSchema = z.object({
@@ -8077,6 +8592,28 @@ export const activeContractCandidateSchema = z.object({
   blocked_reason: z.string().nullable(),
 })
 
+export const duelingSeasonGateSchema = z.object({
+  bench_version: z.number().int().positive(),
+  open: z.boolean(),
+  next_round_epoch: z.number().int().nonnegative().nullable().default(null),
+  next_opens_at: z.string().nullable().default(null),
+  scheduled: z.boolean().default(true),
+})
+
+// Payout receipt coverage of the active bench version (ditto-subnet #2661).
+// Report-only evidence for setting the validator's
+// MIN_PAYOUT_RECEIPT_BENCH_VERSION floor: how many canonical score rows carry a
+// verified payout receipt, and whether every live scorer of the version
+// reports heartbeat protocol 37 (the release that signs them).
+export const payoutReceiptCoverageSchema = z.object({
+  bench_version: z.number().int().positive(),
+  score_rows: z.number().int().nonnegative(),
+  score_rows_with_receipt: z.number().int().nonnegative(),
+  score_rows_without_receipt: z.number().int().nonnegative(),
+  required_protocol: z.number().int().positive(),
+  fleet_supports_protocol: z.boolean(),
+})
+
 export const benchmarkRolloutControlSchema = benchmarkRolloutStateSchema.extend({
   retry_diagnostics: z.array(z.object({
     agent_id: z.string().uuid(),
@@ -8092,6 +8629,12 @@ export const benchmarkRolloutControlSchema = benchmarkRolloutStateSchema.extend(
   contracts: z.array(benchmarkContractSchema),
   available_target_versions: z.array(z.number().int().positive()),
   active_contract_candidates: z.array(activeContractCandidateSchema),
+  // Dueling-season gate for the rollout's target bench version (v16+), or null
+  // on pre-dueling versions / platforms before this field shipped.
+  dueling_season: duelingSeasonGateSchema.nullable().optional().default(null),
+  // Nullish so an older Platform still parses; null with
+  // "payout_receipt_coverage" in degraded_sections when the read overran.
+  payout_receipt_coverage: payoutReceiptCoverageSchema.nullish().default(null),
   // Sections the platform bounded out of a slow read. Optional because a
   // platform deployed before the bounded read simply never sends it, and an
   // absent key means "nothing was omitted", not "unknown".
@@ -8236,6 +8779,15 @@ export const copyReviewLanguageInventorySchema = z.object({
   excluded_bytes: z.number().int().nonnegative().nullish().default(null),
 })
 
+export const copyReviewCodeEmbeddingSchema = z.object({
+  status: z.enum(['available', 'missing', 'model_mismatch', 'dimension_mismatch']),
+  candidate_model: z.string().nullish().default(null),
+  reference_model: z.string().nullish().default(null),
+  applicable: z.boolean(),
+  cosine: z.number().min(-1).max(1).nullish().default(null),
+  decision_role: z.string().default('advisory'),
+})
+
 export const availableCopyReviewComparisonSchema = z.object({
   availability: z.literal('available'),
   bulk_eligible: z.boolean(),
@@ -8262,6 +8814,7 @@ export const availableCopyReviewComparisonSchema = z.object({
   current_decision: z.string(),
   candidate_languages: copyReviewLanguageInventorySchema.nullish().default(null),
   reference_languages: copyReviewLanguageInventorySchema.nullish().default(null),
+  code_embedding: copyReviewCodeEmbeddingSchema.nullish().default(null),
 })
 
 export const unavailableCopyReviewComparisonSchema = z.object({
@@ -8352,6 +8905,13 @@ export const athReviewKindSchema = z.enum([
 
 export type AthReviewKind = z.infer<typeof athReviewKindSchema>
 
+export const copyReviewReferenceReleaseSchema = z.object({
+  reference_agent_id: z.string().uuid(),
+  published_at: z.string().nullable(),
+  public_before_upload: z.boolean(),
+  source: z.enum(['recorded', 'derived']),
+})
+
 export const copyReviewOriginalSchema = z.object({
   review_kind: athReviewKindSchema.default('copy'),
   duplicate_of: z.string().uuid().nullable(),
@@ -8388,6 +8948,14 @@ export const copyReviewOriginalSchema = z.object({
   // Public-safe score trigger and terminal screener evidence only. Source,
   // prompts, responses and private rules never enter this admin projection.
   deferred_review: deferredReviewEvidenceSchema.nullish().default(null),
+  // SN-499: whether duplicate_of was publicly released at or before the held
+  // upload. Queue-priority evidence only; the copy gate's alibi test still
+  // decides whether the release explains the match. `recorded` at hold open,
+  // `derived` at read time for an older hold. Null when the hold names no
+  // reference or the platform predates the field.
+  reference_public_release: copyReviewReferenceReleaseSchema
+    .nullish()
+    .default(null),
 })
 
 export const copyReviewItemSchema = z.object({
@@ -8425,6 +8993,10 @@ export const copyReviewListSchema = z.object({
   limit: z.number().int().positive(),
   offset: z.number().int().nonnegative(),
   review_kind: athReviewKindSchema.nullish().default(null),
+  order: z
+    .enum(['oldest', 'public_reference_first'])
+    .nullish()
+    .default('oldest'),
   generation: z.enum(['active', 'rollout', 'history', 'all']),
   active_bench_version: z.number().int().positive(),
   rollout_bench_version: z.number().int().positive().nullable().default(null),
@@ -8483,6 +9055,21 @@ export const resolveCopyReviewResponseSchema = z.object({
   // Active screening quarantines a terminal reject closed in the same
   // transaction (ditto-subnet#2038).
   reconciled_quarantine_ids: z.array(z.string().uuid()).nullish().default([]),
+  // SN-486: a clear that leaves a bench v16+ agent scored with less than a
+  // full quorum in the open dueling season queues one free platform re-test
+  // per accepted score on it, so the hold cannot expire the agent. Null for
+  // a reject or an idempotent replay.
+  season_retest: z.object({
+    queued: z.number().int().nonnegative().default(0),
+    already_current: z.number().int().nonnegative().default(0),
+    busy: z.number().int().nonnegative().default(0),
+    replaced: z.number().int().nonnegative().default(0),
+    bench_version: z.number().int().nullable().default(null),
+    dueling_season_id: z.string().uuid().nullable().default(null),
+    catch_up_source: z.literal('ath_clear').nullable().default(null),
+    skipped: z.string().nullable().default(null),
+    error: z.string().nullable().default(null),
+  }).nullish().default(null),
 })
 
 export const getAthReviewInputSchema = z.object({
@@ -9284,6 +9871,19 @@ const emptyRetestCutoff = {
   within_tie_band: null,
 }
 
+
+// SN-486: why an expired bench v16+ agent is or is not being re-scored.
+export const seasonRetestSchema = z.object({
+  state: z.enum(['queued', 'not_queued']),
+  reason: z.enum([
+    'rotation', 'board', 'board_overflow', 'off_board', 'ath_clear',
+    'retested', 'over_budget', 'board_cap', 'below_board_floor',
+    'owner_has_better_agent', 'superseded_rerun', 'already_retested', 'unranked',
+    'catchup_disabled', 'not_considered',
+  ]),
+  dueling_season_id: z.string().uuid().nullable().default(null),
+  note: z.string(),
+})
 export const continualRetestDiagnosticSchema = z.object({
   generated_at: z.string(),
   agent_id: z.string().uuid(),
@@ -9331,6 +9931,10 @@ export const continualRetestDiagnosticSchema = z.object({
   window_dueling_season_ids: z.array(z.string().uuid()).default([]),
   in_window_score_count: z.number().int().nonnegative().nullable().default(null),
   last_valid_composite: z.number().min(0).max(1).nullable().default(null),
+  // SN-486, expired_dueling_season only: whether a free platform re-test on
+  // the open season is queued (season catch-up or an ATH clear) and, if not,
+  // the recorded reason -- the label miners see on the board and agent card.
+  season_retest: seasonRetestSchema.nullish().default(null),
   in_current_pin: z.boolean().nullable().default(null),
   canonical_sample_count: z.number().int().nonnegative().default(0),
   completed_wave_depth: z.number().int().nonnegative().default(0),
@@ -9352,7 +9956,7 @@ export const continualRetestDiagnosticSchema = z.object({
   representative_margin: z.number().nullable().default(null),
   representative_selection: z.enum([
     'self', 'official_composite', 'efficiency_tiebreak',
-    'newest_generation', 'agent_id_tiebreak', 'none',
+    'newest_generation', 'agent_id_tiebreak', 'superseded_rerun', 'none',
   ]).default('none'),
   cohort_cutoff: retestCutoffComparisonSchema.default(() => emptyRetestCutoff),
   emission_cutoff: retestCutoffComparisonSchema.default(() => emptyRetestCutoff),
@@ -9470,6 +10074,13 @@ export const publicEmissionRecipientSchema = z.object({
   // False only for a provisional incumbent whose share validators burn;
   // Platform omits it when true.
   paid: z.boolean().default(true),
+  // Clean-board partial burn (#2911). Platform omits each at its default:
+  // attested when not evaluated, unpaid_fraction at 0, paid_fraction at 1.
+  // paid_fraction is what validators actually pay (1 - unpaid_fraction only
+  // under clean_board_mode "enforce"); a shadow fraction is never applied.
+  attested: z.boolean().nullish(),
+  unpaid_fraction: z.number().min(0).max(1).nullish(),
+  paid_fraction: z.number().min(0).max(1).nullish(),
   // Confirmation-seed depth: distinct champion-anchored CRN seeds this top-5
   // agent has been re-scored on by the continual rescore lane.
   shared_seed_confirmations: z.number().int().nonnegative().default(0),
@@ -9531,6 +10142,11 @@ export const publicKothEmissionsSchema = z.object({
   raw_leader_miner_hotkey: z.string(),
   raw_leader_decision: publicDethroneDecisionSchema.nullable().optional(),
   recipients: z.array(publicEmissionRecipientSchema),
+  // Clean-board partial burn (#2911): enforce when validators apply it,
+  // shadow when it is only published. Absent on an older Platform.
+  clean_board_mode: z.enum(['enforce', 'shadow']).nullish(),
+  clean_board_required_protocol: z.number().int().positive().nullish(),
+  unattested_burn_share: z.number().min(0).max(1).nullish(),
   crown_rules: publicCrownRulesSchema.nullish().default(null),
   king: publicCrownKingSchema.nullish().default(null),
   challengers: z.array(publicCrownChallengerSchema).default([]),
@@ -9774,6 +10390,8 @@ export const publicDuelingBreakdownSchema = z.object({
   datagen_raw: z.number().min(0).max(1),
   datagen_gate: z.number().min(0).max(1),
   column_weight: z.number().min(0).max(1),
+  // Bench v19+: min(1, datagen_raw / 0.8), a factor on the whole composite.
+  datagen_qualifier: z.number().min(0).max(1).nullish().default(null),
   counted_columns: z.number().int().nonnegative(),
   datagen_share: z.number().min(0).max(1),
   generator_sum: z.number().min(0).max(1),
@@ -9786,6 +10404,10 @@ export const publicDuelingBreakdownSchema = z.object({
   priced_cost_posture: z.string().nullish().default(null),
   priced_cost_result: z.string().nullish().default(null),
   priced_cost_window: z.string().max(32).nullish().default(null),
+  // SN-500: present only once a P95 memory factor changed the score.
+  memory_factor_applied_factor_bps: gateBps.nullish().default(null),
+  memory_factor: z.number().min(0).max(1).nullish().default(null),
+  memory_factor_p95_bytes: z.number().int().nonnegative().nullish().default(null),
   other_gate_factor: z.number().min(0).max(1).nullish().default(null),
   columns: z.array(duelingColumnAggregateSchema.extend({
     grading_bench_version: z.number().int().positive().nullish().default(null),
@@ -10112,7 +10734,7 @@ export const traceObjectListSchema = z.object({
 export const listInferenceTracesInputSchema = z.object({
   scope: z.enum(['traces', 'ledger']).default('traces'),
   lane: z.enum(['inference', 'confirmation', 'screening']).optional(),
-  kind: z.enum(['chat', 'embedding', 'decision', 'kaniko', 'smoke', 'review']).optional(),
+  kind: z.enum(['chat', 'embedding', 'decision', 'seed_chat', 'kaniko', 'smoke', 'review']).optional(),
   dt: z
     .string()
     .regex(/^\d{4}-\d{2}-\d{2}$/, 'dt is a UTC day like 2026-08-24')
@@ -10161,6 +10783,10 @@ export const traceRecordSummarySchema = z.object({
   status: z.string().nullish(),
   prompt_tokens: z.number().int().nullish(),
   completion_tokens: z.number().int().nullish(),
+  // Ledger cost (#3271): what the call booked against the run's cost ceiling
+  // and the grant's settled total after it. Absent on older records.
+  ledger_cost_microusd: z.number().int().nonnegative().nullish(),
+  ledger_cost_after: z.number().int().nonnegative().nullish(),
   provider: z.string().nullish(),
   latency_ms: z.number().int().nullish(),
   body_bytes: z.number().int().nullish(),
@@ -10443,8 +11069,9 @@ export type ConfirmationSeedAnchorList = z.infer<
 >
 
 // Ordinary (pre-score) source-review queue-age SLO, ditto-subnet#2042 slice 1.
-// Read-only observability: overdue_count and p95_exceeds_threshold are null
-// until an operator configures a threshold, and this board enforces nothing.
+// Read-only observability. Platform ships thresholds (SN-499), so
+// overdue_count and p95_exceeds_threshold are null only when an operator turns
+// a threshold off. This board enforces nothing.
 // Copy, ATH, and top-five double-check review report through
 // athReviewQueueSloSchema below; human escalation is a later clock.
 export const sourceReviewQueueSloSchema = z.object({
@@ -10476,7 +11103,7 @@ export type SourceReviewQueueSlo = z.infer<typeof sourceReviewQueueSloSchema>
 
 // ATH-hold queue-age SLO, ditto-subnet#2042 slice 2: every pending ath_reviews
 // hold, one clock per class (copy review included), and stranded-hold ghosts.
-// Read-only; thresholds report null until an operator configures them.
+// Read-only; each clock ships its own threshold (SN-499), null when turned off.
 type GeneratedAthReviewQueueStats = PlatformComponents['schemas']['AthReviewQueueStats']
 type GeneratedAthReviewQueueSlo = PlatformComponents['schemas']['AthReviewQueueSlo']
 
@@ -10535,6 +11162,12 @@ type GeneratedValidatorCapacityAssignment =
   PlatformComponents['schemas']['ValidatorCapacityAssignment']
 type GeneratedValidatorCapacityEntry = PlatformComponents['schemas']['ValidatorCapacityEntry']
 type GeneratedRequestOutcomeCount = PlatformComponents['schemas']['RequestOutcomeCount']
+type GeneratedValidatorCapacitySlot = PlatformComponents['schemas']['ValidatorCapacitySlot']
+type GeneratedDispatchFenceHolder = PlatformComponents['schemas']['DispatchFenceHolder']
+type GeneratedDispatchFenceValidatorHolds =
+  PlatformComponents['schemas']['DispatchFenceValidatorHolds']
+type GeneratedDispatchFenceBusyPair = PlatformComponents['schemas']['DispatchFenceBusyPair']
+type GeneratedDispatchFenceSnapshot = PlatformComponents['schemas']['DispatchFenceSnapshot']
 type GeneratedValidatorRequestOutcomes =
   PlatformComponents['schemas']['ValidatorRequestOutcomes']
 type GeneratedValidatorRequestOutcomeSummary =
@@ -10542,6 +11175,7 @@ type GeneratedValidatorRequestOutcomeSummary =
 type GeneratedRelayLaneSaturation = PlatformComponents['schemas']['RelayLaneSaturation']
 type GeneratedValidatorCapacitySummary =
   PlatformComponents['schemas']['ValidatorCapacitySummary']
+type GeneratedValidatorRunHealth = PlatformComponents['schemas']['ValidatorRunHealth']
 
 const validatorCapacityAssignmentSchema = z.object({
   agent_id: z.string().uuid(),
@@ -10584,6 +11218,28 @@ const validatorCapacityAssignmentSchema = z.object({
   inference_idle_seconds: z.number().int().nonnegative().nullable().default(null),
 } satisfies PlatformResponseShape<GeneratedValidatorCapacityAssignment>)
 
+// One configured slot: what it is doing or, when unusable, why. Reasons mirror
+// Platform's SlotUnusableReason; add a new one here in the same change.
+const validatorCapacitySlotSchema = z.object({
+  slot_id: z.string(),
+  state: z.enum(['claimed', 'free', 'reserved_round', 'unusable']),
+  reason: z
+    .enum([
+      'admission_draining',
+      'admission_paused',
+      'admission_resource_constrained',
+      'host_memory_admission',
+      'validator_unhealthy',
+      'bench_scorer_unverified',
+      'bench_software_obsolete',
+      'source_free_required',
+      'issuance_paused',
+      'platform_slot_cap',
+    ])
+    .nullable()
+    .default(null),
+} satisfies PlatformResponseShape<GeneratedValidatorCapacitySlot>)
+
 export const validatorCapacityEntrySchema = z.object({
   validator_hotkey: z.string(),
   seen_at: z.string(),
@@ -10597,10 +11253,21 @@ export const validatorCapacityEntrySchema = z.object({
   reserved_round_slots: z.number().int().nonnegative().default(0),
   claimed_slots: z.number().int().nonnegative(),
   assignments: z.array(validatorCapacityAssignmentSchema),
+  // Per-slot breakdown: defaulted so a Backroom deployed ahead of Platform
+  // still reads capacity, just without the reasons.
+  memory_admitted_slots: z.number().int().nonnegative().nullable().default(null),
+  // Host memory that admits every configured slot, and the operator-facing
+  // reason plus fix path when memory admits fewer (SN-488).
+  memory_required_mib: z.number().int().nonnegative().nullable().default(null),
+  memory_note: z.string().nullable().default(null),
+  unusable_slots: z.number().int().nonnegative().default(0),
+  slots: z.array(validatorCapacitySlotSchema).default([]),
+  // Defaulted so a Backroom deployed ahead of Platform still reads capacity.
+  run_health: validatorRunHealthSchema.nullable().default(null),
 } satisfies PlatformResponseShape<GeneratedValidatorCapacityEntry>)
 
 const relayLaneSaturationSchema = z.object({
-  request_kind: z.enum(['chat', 'embedding', 'decision']),
+  request_kind: inferenceRequestKindSchema,
   active_requests: z.number().int().nonnegative(),
   global_limit: z.number().int().positive(),
   saturation: z.number().nonnegative(),
@@ -10612,7 +11279,12 @@ export const validatorCapacitySummarySchema = z.object({
   online_window_seconds: z.number().int().positive(),
   live_validator_count: z.number().int().nonnegative(),
   serviceable_validator_count: z.number().int().nonnegative(),
+  configured_slots: z.number().int().nonnegative().default(0),
+  // The most slots the fleet's hosts can run at the live cap (SN-488).
+  memory_admitted_slots: z.number().int().nonnegative().default(0),
   serviceable_slots: z.number().int().nonnegative(),
+  unusable_slots_by_reason: z.record(z.string(), z.number().int().nonnegative()).default({}),
+  sandbox_memory_limit_mib: z.number().int().positive().nullable().default(null),
   claimed_slots: z.number().int().nonnegative(),
   active_assignment_count: z.number().int().nonnegative(),
   estimated_remaining_slot_minutes: z.number().nonnegative(),
@@ -10620,6 +11292,8 @@ export const validatorCapacitySummarySchema = z.object({
   eligible_unleased_count: z.number().int().nonnegative(),
   oldest_eligible_unleased_age_seconds: z.number().int().nonnegative().nullable(),
   relay: z.array(relayLaneSaturationSchema),
+  run_health_window_hours: z.number().int().positive().default(48),
+  run_health_flagged_validator_count: z.number().int().nonnegative().default(0),
   validators: z.array(validatorCapacityEntrySchema),
   validators_truncated: z.boolean(),
 } satisfies PlatformResponseShape<GeneratedValidatorCapacitySummary>)
@@ -10753,6 +11427,59 @@ export const outlierEscalationInputSchema = z.object({
 })
 
 export type OutlierEscalation = z.infer<typeof outlierEscalationSchema>
+
+type GeneratedTransformAuditPosture =
+  PlatformComponents['schemas']['TransformAuditPostureView']
+type GeneratedTransformAuditEntry =
+  PlatformComponents['schemas']['TransformAuditEntryView']
+type GeneratedTransformAuditResponse =
+  PlatformComponents['schemas']['AdminTransformAuditResponse']
+
+const transformAuditPostureSchema = z.object({
+  audit_bps: z.number().int().min(0).max(10000),
+  audit_alpha: z.number().gt(0).lte(1),
+  min_discordant: z.number().int().positive(),
+  platform_hold_enforced: z.boolean(),
+  scorer_enforced_min_bench_version: z.number().int().positive(),
+  scorer_max_penalty: z.number().min(0).max(1),
+} satisfies PlatformResponseShape<GeneratedTransformAuditPosture>)
+
+const transformAuditEntrySchema = z.object({
+  seq: z.number().int().positive(),
+  agent_id: z.string().uuid(),
+  bench_version: z.number().int().positive().nullish(),
+  created_at: z.string(),
+  both_correct: z.number().int().nonnegative().default(0),
+  base_only: z.number().int().nonnegative().default(0),
+  transform_only: z.number().int().nonnegative().default(0),
+  both_wrong: z.number().int().nonnegative().default(0),
+  discordant: z.number().int().nonnegative(),
+  pvalue: z.number().nullish(),
+  failed: z.boolean(),
+  enforced: z.boolean(),
+} satisfies PlatformResponseShape<GeneratedTransformAuditEntry>)
+
+export const transformAuditSchema = z.object({
+  generated_at: z.string(),
+  posture: transformAuditPostureSchema,
+  total_events: z.number().int().nonnegative(),
+  failed_count: z.number().int().nonnegative(),
+  enforced_count: z.number().int().nonnegative(),
+  latest_created_at: z.string().nullish(),
+  bench_version: z.number().int().positive().nullish(),
+  failed_only: z.boolean().default(false),
+  limit: z.number().int().positive(),
+  events: z.array(transformAuditEntrySchema).max(100),
+  truncated: z.boolean(),
+} satisfies PlatformResponseShape<GeneratedTransformAuditResponse>)
+
+export const transformAuditInputSchema = z.object({
+  limit: z.number().int().min(1).max(100).default(20),
+  failedOnly: z.boolean().default(false),
+  benchVersion: z.number().int().positive().optional(),
+})
+
+export type TransformAudit = z.infer<typeof transformAuditSchema>
 
 // Operator-only per-case v13 claim provenance (issue #1852): the persisted
 // per-case record behind a run's shadow claim-provenance aggregate, keyed by
@@ -10923,6 +11650,7 @@ const requestOutcomeCountSchema = z.object({
   outcome: z.string(),
   total: z.number().int().nonnegative(),
   recent_15m: z.number().int().nonnegative(),
+  recent_15m_by_slot: z.record(z.string(), z.number().int().nonnegative()).default({}),
   first_at: z.string().nullable(),
   last_at: z.string().nullable(),
   last_detail: z.string().nullable(),
@@ -10937,13 +11665,148 @@ const validatorRequestOutcomesSchema = z.object({
   outcomes: z.array(requestOutcomeCountSchema),
 } satisfies PlatformResponseShape<GeneratedValidatorRequestOutcomes>)
 
+const dispatchFenceSnapshotSchema = z.object({
+  observed_at: z.string(),
+  tracking_since: z.string(),
+  recent_window_seconds: z.number().int().positive(),
+  holder: z
+    .object({
+      validator_hotkey: z.string(),
+      slot_id: z.string(),
+      acquired_at: z.string(),
+      held_seconds: z.number().nonnegative(),
+    } satisfies PlatformResponseShape<GeneratedDispatchFenceHolder>)
+    .nullable(),
+  recent_holds: z.number().int().nonnegative(),
+  recent_held_seconds: z.number().nonnegative(),
+  recent_utilization: z.number().min(0).max(1),
+  hold_p50_seconds: z.number().nonnegative().nullable(),
+  hold_p95_seconds: z.number().nonnegative().nullable(),
+  hold_max_seconds: z.number().nonnegative().nullable(),
+  hold_outcomes: z.record(z.string(), z.number().int().nonnegative()),
+  recent_busy_declines: z.number().int().nonnegative(),
+  recent_busy_same_validator: z.number().int().nonnegative(),
+  recent_busy_untracked_holder: z.number().int().nonnegative(),
+  holds_by_validator: z.array(
+    z.object({
+      validator_hotkey: z.string(),
+      holds: z.number().int().nonnegative(),
+      held_seconds: z.number().nonnegative(),
+      max_hold_seconds: z.number().nonnegative(),
+    } satisfies PlatformResponseShape<GeneratedDispatchFenceValidatorHolds>),
+  ),
+  busy_by_validator: z.array(
+    z.object({
+      validator_hotkey: z.string(),
+      holder_hotkey: z.string().nullable(),
+      busy_declines: z.number().int().nonnegative(),
+      same_validator: z.boolean(),
+      by_slot: z.record(z.string(), z.number().int().nonnegative()),
+    } satisfies PlatformResponseShape<GeneratedDispatchFenceBusyPair>),
+  ),
+} satisfies PlatformResponseShape<GeneratedDispatchFenceSnapshot>)
+
 export const validatorRequestOutcomeSummarySchema = z.object({
   observed_at: z.string(),
   tracking_since: z.string(),
   recent_window_seconds: z.number().int().positive(),
   unauthenticated: z.record(z.string(), z.number().int().nonnegative()),
   validators: z.array(validatorRequestOutcomesSchema),
+  // What the dispatch fence behind allocator_busy is busy with. Null on a
+  // Platform that predates the monitor.
+  allocator: dispatchFenceSnapshotSchema.nullable().default(null),
 } satisfies PlatformResponseShape<GeneratedValidatorRequestOutcomeSummary>)
+
+type GeneratedApiSaturation = PlatformComponents['schemas']['ApiSaturation']
+type GeneratedDbPoolSaturation = PlatformComponents['schemas']['DbPoolSaturation']
+type GeneratedPublicReadAdmissionState =
+  PlatformComponents['schemas']['PublicReadAdmissionState']
+
+// Platform API saturation (SN-531): the DB pool's checkout state, pool
+// checkout timeouts since the process started, and the anonymous public-read
+// admission gate. Platform answers it without a DB session, so it still
+// responds while the pool is exhausted.
+export const apiSaturationSchema = z.object({
+  observed_at: z.string(),
+  tracking_since: z.string(),
+  db_pool: z
+    .object({
+      max_connections: z.number().int().nonnegative(),
+      checked_out: z.number().int().nonnegative(),
+      idle: z.number().int().nonnegative(),
+      checkout_timeout_seconds: z.number().nonnegative(),
+      checkout_timeouts_total: z.number().int().nonnegative(),
+      first_checkout_timeout_at: z.string().nullable().default(null),
+      last_checkout_timeout_at: z.string().nullable().default(null),
+    } satisfies PlatformResponseShape<GeneratedDbPoolSaturation>)
+    .nullable()
+    .default(null),
+  public_read_admission: z.object({
+    enabled: z.boolean(),
+    limit: z.number().int().nonnegative(),
+    queue_timeout_seconds: z.number().nonnegative(),
+    in_flight: z.number().int().nonnegative(),
+    waiting: z.number().int().nonnegative(),
+    admitted_total: z.number().int().nonnegative(),
+    shed_total: z.number().int().nonnegative(),
+  } satisfies PlatformResponseShape<GeneratedPublicReadAdmissionState>),
+} satisfies PlatformResponseShape<GeneratedApiSaturation>)
+
+// Per-agent harness memory (SN-500 step 1). Operator-only: peak and
+// time-weighted P50/P95 of the harness cgroup per run and per agent version.
+// Never shown to miners; there is no data from before the telemetry shipped.
+type GeneratedHarnessMemoryRollupView = PlatformComponents['schemas']['HarnessMemoryRollupView']
+type GeneratedHarnessMemoryRunView = PlatformComponents['schemas']['HarnessMemoryRunView']
+type GeneratedHarnessMemoryList = PlatformComponents['schemas']['HarnessMemoryList']
+type GeneratedAgentHarnessMemory = PlatformComponents['schemas']['AgentHarnessMemory']
+
+const harnessMemoryBytes = z.number().int().nonnegative()
+
+const harnessMemoryRollupViewSchema = z.object({
+  agent_id: z.string(),
+  agent_name: z.string().nullable().optional(),
+  miner_hotkey: z.string().nullable().optional(),
+  runs: z.number().int().nonnegative(),
+  scored_runs: z.number().int().nonnegative(),
+  failed_runs: z.number().int().nonnegative(),
+  oom_runs: z.number().int().nonnegative(),
+  peak_bytes_max: harnessMemoryBytes,
+  p50_bytes_median: harnessMemoryBytes,
+  p95_bytes_median: harnessMemoryBytes,
+  p95_bytes_max: harnessMemoryBytes,
+  limit_bytes_max: harnessMemoryBytes.nullable().optional(),
+  last_recorded_at: z.string(),
+} satisfies PlatformResponseShape<GeneratedHarnessMemoryRollupView>)
+
+const harnessMemoryRunViewSchema = z.object({
+  validator_hotkey: z.string(),
+  bench_version: z.number().int(),
+  lease_issued_at: z.string(),
+  outcome: z.enum(['scored', 'failed']),
+  failure_reason: z.string().nullable().optional(),
+  failure_detail: z.string().nullable().optional(),
+  peak_bytes: harnessMemoryBytes,
+  p50_bytes: harnessMemoryBytes,
+  p95_bytes: harnessMemoryBytes,
+  samples: z.number().int().nonnegative(),
+  sampled_seconds: z.number().nonnegative(),
+  limit_bytes: harnessMemoryBytes.nullable().optional(),
+  recorded_at: z.string(),
+} satisfies PlatformResponseShape<GeneratedHarnessMemoryRunView>)
+
+export const harnessMemoryListSchema = z.object({
+  generated_at: z.string(),
+  agents: z.array(harnessMemoryRollupViewSchema),
+  offset: z.number().int().nonnegative().default(0),
+  has_more: z.boolean().default(false),
+  note: z.string(),
+} satisfies PlatformResponseShape<GeneratedHarnessMemoryList>)
+
+export const agentHarnessMemorySchema = z.object({
+  agent_id: z.string(),
+  rollup: harnessMemoryRollupViewSchema.nullable(),
+  runs: z.array(harnessMemoryRunViewSchema),
+} satisfies PlatformResponseShape<GeneratedAgentHarnessMemory>)
 
 // Unreleased-copy signal (shadow). Evidence carries normalized source text
 // from two submissions, so the per-agent read is gated on the artifact scope.
@@ -11141,7 +12004,7 @@ export const unreleasedCopyOverviewSchema = z.object({
 export const applyUnreleasedCopySettingsInputSchema = z.object({
   expectedRevision: z.number().int().nonnegative(),
   mode: unreleasedCopyModeSchema,
-  threshold: z.number().positive().max(100000).default(40),
+  threshold: z.number().positive().max(100000),
   reason: auditReasonSchema(8),
   confirmation: z.string(),
 })
@@ -11156,4 +12019,90 @@ export const unreleasedCopySignalsInputSchema = z.object({
   minScore: z.number().min(0).default(0),
   limit: z.number().int().min(1).max(200).default(50),
   offset: z.number().int().min(0).default(0),
+})
+
+export const quorumIntegrityInputSchema = z.object({
+  benchVersion: z.number().int().positive().optional(),
+  minSpread: z.number().min(0).max(1).default(0.15),
+  tightPairGap: z.number().min(0).max(1).default(0.03),
+  minSharedQuorums: z.number().int().min(1).max(1000).default(3),
+  limit: z.number().int().min(1).max(200).default(50),
+})
+
+export const quorumIntegrityScoreSchema = z.object({
+  validator_hotkey: z.string(),
+  run_id: z.string(),
+  composite: z.number(),
+  transcript_declared: z.boolean(),
+})
+
+export const quorumIntegrityWideSpreadSchema = z.object({
+  agent_id: z.string().uuid(),
+  agent_name: z.string(),
+  miner_hotkey: z.string(),
+  agent_status: z.string(),
+  kind: z.enum(['single_outlier', 'broad_spread']),
+  spread: z.number().nonnegative(),
+  median_composite: z.number(),
+  min_composite: z.number(),
+  max_composite: z.number(),
+  outlier_validator_hotkey: z.string().nullable(),
+  outlier_direction: z.enum(['high', 'low']).nullable(),
+  scores: z.array(quorumIntegrityScoreSchema),
+})
+
+export const quorumIntegrityValidatorSummarySchema = z.object({
+  validator_hotkey: z.string(),
+  quorum_count: z.number().int().nonnegative(),
+  outlier_high_count: z.number().int().nonnegative(),
+  outlier_low_count: z.number().int().nonnegative(),
+  mean_signed_deviation: z.number(),
+  transcript_declared_count: z.number().int().nonnegative(),
+})
+
+export const quorumIntegritySuspiciousPairSchema = z.object({
+  validator_a: z.string(),
+  validator_b: z.string(),
+  shared_quorums: z.number().int().nonnegative(),
+  tight_pair_distant_third_count: z.number().int().nonnegative(),
+  pair_higher_count: z.number().int().nonnegative(),
+  pair_lower_count: z.number().int().nonnegative(),
+  mean_pair_gap: z.number().nonnegative(),
+})
+
+export const quorumIntegrityTranscriptCoverageSchema = z.object({
+  total_scores: z.number().int().nonnegative(),
+  declared_count: z.number().int().nonnegative(),
+  missing_count: z.number().int().nonnegative(),
+  coverage_ratio: z.number().min(0).max(1),
+})
+
+export const quorumIntegritySchema = z.object({
+  bench_version: z.number().int().positive(),
+  quorum_size: z.number().int().positive(),
+  min_spread: z.number().nonnegative(),
+  tight_pair_gap: z.number().nonnegative(),
+  min_shared_quorums: z.number().int().positive(),
+  quorums_analyzed: z.number().int().nonnegative(),
+  wide_spread_quorum_count: z.number().int().nonnegative(),
+  single_outlier_count: z.number().int().nonnegative(),
+  broad_spread_count: z.number().int().nonnegative(),
+  wide_spread_quorums: z.array(quorumIntegrityWideSpreadSchema),
+  validator_summaries: z.array(quorumIntegrityValidatorSummarySchema),
+  suspicious_pairs: z.array(quorumIntegritySuspiciousPairSchema),
+  transcript_coverage: quorumIntegrityTranscriptCoverageSchema,
+})
+
+export const transcriptMirrorSettingsRevisionSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  parent_revision: z.number().int().nonnegative(),
+  enabled: z.boolean(),
+  reason: z.string(),
+  actor: z.string(),
+  created_at: z.string().nullable(),
+})
+
+export const transcriptMirrorSettingsSchema = z.object({
+  current: transcriptMirrorSettingsRevisionSchema,
+  history: z.array(transcriptMirrorSettingsRevisionSchema),
 })

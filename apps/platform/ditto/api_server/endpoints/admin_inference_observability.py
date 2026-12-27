@@ -14,6 +14,14 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ditto.api_models.inference_concurrency_settings import (
+    InferenceConcurrencySettings,
+)
+from ditto.api_models.inference_cost_ceiling import (
+    InferenceAllowanceWallWindow,
+    InferenceLedgerCostBench,
+    InferenceLedgerCostDistribution,
+)
 from ditto.api_models.inference_costs import (
     InferenceGrantCostGroup,
     InferenceGrantCostSnapshot,
@@ -28,9 +36,11 @@ from ditto.api_models.inference_failure_taxonomy import (
     InferenceGateway,
     InferenceRateLimitBurst,
     InferenceRateLimitedTicket,
+    InferenceRequestKind,
     InferenceRouteBasis,
 )
 from ditto.api_models.inference_observability import (
+    DaniLabsBindingSnapshot,
     InferenceLaneCurrent,
     InferenceLaneWindow,
     InferenceRuntimeMetrics,
@@ -57,6 +67,13 @@ from ditto.db.queries.confirmation_failure_taxonomy import (
 )
 from ditto.db.queries.inference_concurrency_settings import (
     latest_inference_concurrency_settings_revision,
+)
+from ditto.db.queries.inference_cost_ceiling import (
+    ALLOWANCE_WALL_WINDOWS_SECONDS,
+    LEDGER_COST_DEFAULT_HOURS,
+    LEDGER_COST_MAX_HOURS,
+    load_allowance_wall_rows,
+    load_ledger_cost_distribution,
 )
 from ditto.db.queries.inference_costs import load_inference_grant_costs
 from ditto.db.queries.inference_failure_taxonomy import (
@@ -97,20 +114,70 @@ async def get_inference_grant_costs(
     )
     groups = [InferenceGrantCostGroup.model_validate(dict(row)) for row in rows]
     unknown = [group for group in groups if group.classification_basis == "unknown"]
+    chat_cost = sum(group.chat_cost_microusd for group in groups)
+    embedding_cost = sum(group.embedding_cost_microusd for group in groups)
+    decision_cost = sum(group.decision_cost_microusd for group in groups)
+    platform_seed_cost = sum(group.platform_seed_cost_microusd for group in groups)
+    miner_seed_cost = sum(group.miner_seed_cost_microusd for group in groups)
+    platform_actual_cost = sum(group.platform_actual_cost_microusd for group in groups)
+    ledger_cost = sum(group.ledger_cost_microusd for group in groups)
+    unclassified_actual_cost = sum(
+        group.platform_actual_cost_microusd for group in unknown
+    )
+    unclassified_ledger_cost = sum(group.ledger_cost_microusd for group in unknown)
     return InferenceGrantCostSnapshot(
         observed_at=observed_at,
         window_start=window_start,
         window_end=observed_at,
         groups=groups,
-        total_cost_microusd=sum(
-            group.chat_cost_microusd + group.embedding_cost_microusd for group in groups
-        ),
-        unclassified_cost_microusd=sum(
-            group.chat_cost_microusd + group.embedding_cost_microusd
-            for group in unknown
-        ),
+        total_cost_microusd=platform_actual_cost,
+        unclassified_cost_microusd=unclassified_actual_cost,
+        chat_cost_microusd=chat_cost,
+        embedding_cost_microusd=embedding_cost,
+        decision_cost_microusd=decision_cost,
+        platform_seed_cost_microusd=platform_seed_cost,
+        miner_billed_seed_cost_microusd=miner_seed_cost,
+        platform_actual_cost_microusd=platform_actual_cost,
+        ledger_cost_microusd=ledger_cost,
+        unclassified_ledger_cost_microusd=unclassified_ledger_cost,
         grants=sum(group.grants for group in groups),
         unclassified_grants=sum(group.grants for group in unknown),
+    )
+
+
+@router.get(
+    "/admin/inference-ledger-cost-distribution",
+    response_model=InferenceLedgerCostDistribution,
+)
+async def get_inference_ledger_cost_distribution(
+    _admin: AdminDep,
+    session: SessionDep,
+    hours: Annotated[
+        int, Query(ge=1, le=LEDGER_COST_MAX_HOURS)
+    ] = LEDGER_COST_DEFAULT_HOURS,
+) -> InferenceLedgerCostDistribution:
+    """Ledger cost per run, per bench version, for sizing the cost ceiling.
+
+    Reads leases that ended in the window, so a live run's partial spend never
+    drags a percentile down. Ledger cost is list price, never the provider
+    bill (#3271).
+    """
+    observed_at = datetime.now(UTC)
+    window_start = observed_at - timedelta(hours=hours)
+    rows = await load_ledger_cost_distribution(
+        session, window_start=window_start, window_end=observed_at
+    )
+    settings = settings_from_row(
+        await latest_inference_concurrency_settings_revision(session)
+    )
+    return InferenceLedgerCostDistribution(
+        observed_at=observed_at,
+        window_start=window_start,
+        window_end=observed_at,
+        run_cost_ceiling_microusd=settings.run_cost_ceiling_microusd,
+        cost_ceiling_mode=settings.cost_ceiling_mode,
+        case_cost_report_microusd=settings.case_cost_report_microusd,
+        benches=[InferenceLedgerCostBench.model_validate(dict(row)) for row in rows],
     )
 
 
@@ -119,6 +186,10 @@ _CAPACITY_RE = re.compile(
     r'lane="([^"]+)",scope="([^"]+)"\} ([0-9.eE+-]+)$'
 )
 _PROCESS_START_RE = re.compile(r"^process_start_time_seconds ([0-9.eE+-]+)$")
+_DANILABS_BINDING_RE = re.compile(
+    r"^ditto_danilabs_binding_"
+    r"(key_present|scope|deadline_seconds|router_competition) ([0-9.eE+-]+)$"
+)
 _RELAY_PORTS: dict[RuntimeProfileTarget, int] = {
     "platform-relay-1": 8010,
     "platform-relay-2": 8011,
@@ -127,6 +198,49 @@ _RELAY_PORTS: dict[RuntimeProfileTarget, int] = {
 
 def _profile_store(request: Request) -> RuntimeProfileStore:
     return request.app.state.runtime_profiles
+
+
+def _danilabs_binding(metrics: str) -> DaniLabsBindingSnapshot | None:
+    """Return unknown for older relays or incomplete/invalid metric samples."""
+    values: dict[str, int] = {}
+    for line in metrics.splitlines():
+        if match := _DANILABS_BINDING_RE.match(line):
+            name, raw = match.groups()
+            try:
+                number = float(raw)
+                value = int(number)
+            except (ValueError, OverflowError):
+                return None
+            if name in values or number != value:
+                return None
+            values[name] = value
+    if set(values) != {
+        "key_present",
+        "scope",
+        "deadline_seconds",
+        "router_competition",
+    }:
+        return None
+    if (
+        values["key_present"] not in (0, 1)
+        or values["router_competition"] not in (0, 1)
+        or values["scope"] not in (0, 1, 2)
+    ):
+        return None
+    timestamp = values["deadline_seconds"]
+    if timestamp < 0 or timestamp > 253402300799:
+        return None
+    scopes: tuple[Literal["unset_or_invalid", "canary", "fleet"], ...] = (
+        "unset_or_invalid",
+        "canary",
+        "fleet",
+    )
+    return DaniLabsBindingSnapshot(
+        key_present=bool(values["key_present"]),
+        router_competition=bool(values["router_competition"]),
+        scope=scopes[values["scope"]],
+        deadline=datetime.fromtimestamp(timestamp, UTC) if timestamp else None,
+    )
 
 
 async def _relay_snapshot(
@@ -162,6 +276,7 @@ async def _relay_snapshot(
             revision_drift=health.get("commit_drift"),
             process_started_at=process_started_at,
             capacity_declines=capacity_declines,
+            danilabs_binding=_danilabs_binding(metrics_response.text),
         )
     except (httpx.HTTPError, ValueError, KeyError) as error:
         return RelayRuntimeSnapshot(
@@ -169,6 +284,49 @@ async def _relay_snapshot(
             status="unavailable",
             error=type(error).__name__,
         )
+
+
+def _lane_limits(
+    settings: InferenceConcurrencySettings, kind: InferenceRequestKind
+) -> tuple[int, int, int, int, int, int]:
+    """Return concurrency and RPM limits (ticket, validator, global) for a lane."""
+    if kind == "chat":
+        return (
+            settings.chat_per_ticket_concurrency,
+            settings.chat_per_validator_concurrency,
+            settings.chat_global_concurrency,
+            settings.chat_per_ticket_requests_per_minute,
+            settings.chat_per_validator_requests_per_minute,
+            settings.chat_global_requests_per_minute,
+        )
+    if kind == "embedding":
+        return (
+            settings.embedding_per_ticket_concurrency,
+            settings.embedding_per_validator_concurrency,
+            settings.embedding_global_concurrency,
+            settings.embedding_per_ticket_requests_per_minute,
+            settings.embedding_per_validator_requests_per_minute,
+            settings.embedding_global_requests_per_minute,
+        )
+    if kind == "decision":
+        lane = settings.decision_lane
+        return (
+            lane.per_ticket_concurrency,
+            lane.per_validator_concurrency,
+            lane.global_concurrency,
+            lane.per_ticket_requests_per_minute,
+            lane.per_validator_requests_per_minute,
+            lane.global_requests_per_minute,
+        )
+    seed = settings.seed_lane
+    return (
+        seed.per_ticket_concurrency,
+        seed.per_validator_concurrency,
+        seed.global_concurrency,
+        seed.per_ticket_requests_per_minute,
+        seed.per_validator_requests_per_minute,
+        seed.global_requests_per_minute,
+    )
 
 
 @router.get(
@@ -202,9 +360,7 @@ async def get_inference_runtime_metrics(
     windows = [
         InferenceLaneWindow(
             window_seconds=int(row["window_seconds"]),
-            request_kind=cast(
-                Literal["chat", "embedding", "decision"], str(row["request_kind"])
-            ),
+            request_kind=cast(InferenceRequestKind, str(row["request_kind"])),
             calls=int(row["calls"]),
             calls_per_second=round(float(row["calls_per_second"]), 4),
             tokens=int(row["tokens"]),
@@ -235,21 +391,15 @@ async def get_inference_runtime_metrics(
     }
     lanes: list[InferenceLaneCurrent] = []
     for row in current_rows:
-        kind = cast(Literal["chat", "embedding", "decision"], str(row["request_kind"]))
-        if kind == "chat":
-            per_ticket = settings.chat_per_ticket_concurrency
-            per_validator = settings.chat_per_validator_concurrency
-            global_limit = settings.chat_global_concurrency
-            per_ticket_rpm = settings.chat_per_ticket_requests_per_minute
-            per_validator_rpm = settings.chat_per_validator_requests_per_minute
-            global_rpm = settings.chat_global_requests_per_minute
-        else:
-            per_ticket = settings.embedding_per_ticket_concurrency
-            per_validator = settings.embedding_per_validator_concurrency
-            global_limit = settings.embedding_global_concurrency
-            per_ticket_rpm = settings.embedding_per_ticket_requests_per_minute
-            per_validator_rpm = settings.embedding_per_validator_requests_per_minute
-            global_rpm = settings.embedding_global_requests_per_minute
+        kind = cast(InferenceRequestKind, str(row["request_kind"]))
+        (
+            per_ticket,
+            per_validator,
+            global_limit,
+            per_ticket_rpm,
+            per_validator_rpm,
+            global_rpm,
+        ) = _lane_limits(settings, kind)
         lanes.append(
             InferenceLaneCurrent(
                 request_kind=kind,
@@ -316,7 +466,7 @@ async def get_inference_failure_taxonomy(
         groups.append(
             InferenceFailureGroup(
                 window_seconds=key[0],
-                request_kind=cast(Literal["chat", "embedding", "decision"], key[1]),
+                request_kind=cast(InferenceRequestKind, key[1]),
                 model=str(row["model"]),
                 gateway=cast(InferenceGateway, str(row["gateway"])),
                 upstream_route=row["upstream_route"],
@@ -328,7 +478,7 @@ async def get_inference_failure_taxonomy(
                 failed=int(row["failed"]),
                 canceled=int(row["canceled"]),
                 timed_out=int(row["timed_out"]),
-                openrouter_attempts_max=int(row["openrouter_attempts_max"]),
+                openrouter_attempts_max=int(row["openrouter_attempts_max"] or 0),
                 share_of_settled_calls=(
                     round(calls / settled, 4) if settled > 0 else 0.0
                 ),
@@ -344,7 +494,7 @@ async def get_inference_failure_taxonomy(
         lanes.append(
             InferenceFailureLaneWindow(
                 window_seconds=key[0],
-                request_kind=cast(Literal["chat", "embedding", "decision"], key[1]),
+                request_kind=cast(InferenceRequestKind, key[1]),
                 calls=int(row["calls"]),
                 settled=settled,
                 completed=int(row["completed"]),
@@ -360,8 +510,13 @@ async def get_inference_failure_taxonomy(
             )
         )
     confirmation_lanes, confirmation_groups = await _confirmation_failure_rows(session)
+    observed_at = datetime.now(UTC)
+    allowance_walls = [
+        InferenceAllowanceWallWindow.model_validate(dict(row))
+        for row in await load_allowance_wall_rows(session, now=observed_at)
+    ]
     return InferenceFailureTaxonomy(
-        observed_at=datetime.now(UTC),
+        observed_at=observed_at,
         window_seconds=list(FAILURE_WINDOWS_SECONDS),
         group_limit=FAILURE_GROUP_LIMIT,
         lanes=lanes,
@@ -370,6 +525,8 @@ async def get_inference_failure_taxonomy(
         confirmation_window_seconds=list(CONFIRMATION_FAILURE_WINDOWS_SECONDS),
         confirmation_lanes=confirmation_lanes,
         confirmation_groups=confirmation_groups,
+        allowance_window_seconds=list(ALLOWANCE_WALL_WINDOWS_SECONDS),
+        allowance_walls=allowance_walls,
     )
 
 
@@ -457,9 +614,11 @@ async def _rate_limit_bursts(
     settings = settings_from_row(
         await latest_inference_concurrency_settings_revision(session)
     )
-    limits = {
+    limits: dict[InferenceRequestKind, int] = {
         "chat": settings.chat_global_concurrency,
         "embedding": settings.embedding_global_concurrency,
+        "decision": settings.decision_lane.global_concurrency,
+        "seed_chat": settings.seed_lane.global_concurrency,
     }
     rate_limited = {
         lane.request_kind: lane.rate_limited_failures
@@ -484,7 +643,8 @@ async def _rate_limit_bursts(
         )
     bursts: list[InferenceRateLimitBurst] = []
     for row in peak_rows:
-        kind = cast(Literal["chat", "embedding", "decision"], str(row["request_kind"]))
+        kind = cast(InferenceRequestKind, str(row["request_kind"]))
+        limit = limits[kind]
         count = rate_limited.get(kind, 0)
         peak = int(row["peak_global_concurrency"])
         returned = tickets.get(kind, [])
@@ -495,8 +655,8 @@ async def _rate_limit_bursts(
                 rate_limited_failures=count,
                 threshold=RATE_LIMIT_BURST_THRESHOLD,
                 peak_global_concurrency=peak,
-                global_concurrency_limit=limits[kind],
-                active=count >= RATE_LIMIT_BURST_THRESHOLD and peak < limits[kind],
+                global_concurrency_limit=limit,
+                active=count >= RATE_LIMIT_BURST_THRESHOLD and peak < limit,
                 tickets_total=tickets_total.get(kind, 0),
                 tickets_truncated=tickets_total.get(kind, 0) > len(returned),
                 tickets=returned,

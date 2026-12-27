@@ -142,6 +142,12 @@ resource "google_compute_subnetwork" "preview" {
   region        = var.region
   network       = google_compute_network.preview.id
   ip_cidr_range = "10.42.0.0/24"
+
+  log_config {
+    aggregation_interval = "INTERVAL_5_MIN"
+    flow_sampling        = 0.1
+    metadata             = "EXCLUDE_ALL_METADATA"
+  }
 }
 
 resource "google_compute_firewall" "web" {

@@ -30,6 +30,8 @@ applied to an existing version. It ships as a new one.
 | 16 (shadow, pre-activation) | `2027-08-01` | The dueling contract's datagen half ([dueling-bench.md](dueling-bench.md)): the v15 contract at the dueling profile (50 tool + 125 memory cases; Platform delivers the 175-case generator slice), connector tools that no longer self-identify, two to four linked connectors per seed that some cases need, and wording decoys. The composite carries the enforced priced inference cost factor (`details.priced_cost`: whole-run tokens at locked public rates, $1.00 per 350-case reference, floor 0.6; [PROTOCOL.md](../../../services/dittobench-api/PROTOCOL.md)). Supported and advertised (`dueling-slice-v1`); not active. Rollout: [benchmark-v16-rollout.md](../../../docs/benchmark-v16-rollout.md). |
 | 17 | `2027-09-01` | The v16 dueling datagen half with the answer-pool fix (`answerPoolFixBenchVersion`), scored with priced-cost-v2 (whole-run tokens at locked public rates, $0.50 per 350-case reference, floor 0.3). Active on 2026-11-07 (Backroom leaderboard `active_bench_version`). Known vector `68df415cf0b8b92525f1011b6c1a92bf9fc5d65bae96e76b3fcaa1787c166c48` (`TestV17KnownVector`). |
 | 18 (pre-activation) | `2027-10-01` | The accuracy contract: the v17 dueling datagen half with the first-party mix hardened so accuracy separates agents again (section below). Scored with priced-cost-v2 exactly as v17, plus a per-run cost budget ($1.00 per 350 cases; unrun cases score 0); the one token lever is a per-seed production catalog of 1,400-2,000 real tools (pinned snapshot). Known vector `85ffc23800d9b874a7f9af6b45dc0706cba800bac5746b7e2e504350b6b466fb` (`TestV18KnownVector`). |
+| 19 | `2027-11-01` | The generalization contract: eight shortcut and multi-hop breaker families, full seeded phrase grammar, 75/25 held-out dueling composite with 0.80 datagen qualifier, `z-ai/glm-5.3-flash` main model on price-ordered ZDR, and priced-cost-v3 ($0.20 reference, 0.20 floor, $0.10 full-credit threshold, $0.50 cap). Known vector `371a570ab815f738bbae89b17165fc543b9e0e67454deaf994b836fabb9a63fb` (`TestV19KnownVector`). |
+| 20 (pre-activation) | `2027-12-01` | The un-regexable generalization contract ([bench-v20-generalization.md](bench-v20-generalization.md)): scorer-side seeded realization and semantic decoys (`challenge/realize.go`), automated red-team `rx`-weighted column scoring and generator credit (`DuelingRxSolvedWeight = 0.25`), pack policy 20 cross-seed template-coverage floor (`v20_seed_sensitivity`), and four Top-5 cue-word / implicit-transition datagen breaker families (`universe/v20_breakers.go`). Known vector `bedd51e8cf0569e0919435edeea78b31c1787efcec48cfbeed8ea9fa6e39a142` (`TestV20KnownVector`). |
 
 ## Answer-pool collision audit
 
@@ -777,8 +779,7 @@ technically ready.
   `TestV13ToolBenchContractAcrossFortySeeds` (#1843)). Catalog mirrors are
   regenerated from `catalog.CatalogForVersion` and drift-tested
   (`TestStarterKitCatalogMirrorMatchesV13Surface` (#1843),
-  `TestScreenerOracleToolNamesMatchV13Surface` (#1843),
-  `TestOpenClawPluginToolsMatchV13Surface` (#1843)).
+  `TestScreenerOracleToolNamesMatchV13Surface` (#1843)).
 - *Discovery inventories and dropped families.* Accent colours and fonts come
   from the public corpora with a planted near-miss pair; a 1–3-edit alias has
   a unique nearest listed option with margin ≥ 1
@@ -1713,6 +1714,171 @@ For seed `123456789`, full profile, public surface salt 0,
 epoch `2027-10-01T00:00:00Z`. Contract tests: `gen/v18_contract_test.go`,
 `datagen/v18_test.go`, `services/dittobench-api/internal/scorer/v18_unlinked_reply_test.go`.
 
+## Bench v19 generalization contract (pre-activation)
+
+Epic DITTO-2736. On v18 the public datagen memory half no longer ranks the top
+of the board: the top four agents score .955-.969 on it, a spread of .014. They
+reach that partly by keying routing regexes and prompt notes to this module's
+own question wording and data habits. Policy allows this (the I5 routed-guidance
+clarification of 2026-10-23), so v19 does not ban it. Instead, v19 makes it
+earn nothing.
+
+Each of these is gated on `bench_version >= 19`, so v2..v18 regenerate and
+re-score byte-identically:
+
+1. **Shortcut-breaker families** (DITTO-2737). The answer is wrong for a rule
+   built on a habit of this generator, and right for a general memory system.
+   The habits covered:
+   - trigger words in fact questions;
+   - late-recorded story changes;
+   - a company as the correct holder;
+   - near-twin people's names;
+   - next steps whose condition is part of the answer.
+2. **Seeded phrase grammar** (DITTO-2738). Question wording is composed per seed
+   from intent frames, synonym slots and clause order, not drawn from short
+   fixed lists.
+3. **Held-out weight** (DITTO-2739). The public datagen half's share of the
+   composite falls, and the generator columns' share rises: each counted column
+   weighs 0.15 (0.1 on 16..18), so five columns carry 75% and the datagen half
+   25%. A datagen qualifier `min(1, datagen_raw / 0.8)` scales the whole
+   composite, so the public bench cannot be skipped. `details.dueling` gains
+   `datagen_qualifier`. See [dueling-bench.md](dueling-bench.md) section 9,
+   including the tool-share tradeoff (about 12.5% of the composite) that must
+   be accepted before activation.
+
+V19 keeps v18's run size (`ProfileForVersion`), with epoch
+`2027-11-01T00:00:00Z`. `TestV19KnownVector` pins
+`371a570ab815f738bbae89b17165fc543b9e0e67454deaf994b836fabb9a63fb`.
+Main chat model switches to `z-ai/glm-5.3-flash` on OpenRouter price-ordered
+ZDR routing with `priced-cost-v3` (`$0.20` reference, `0.20` floor, `$0.10`
+full-credit threshold, `$0.50` derived run-budget cutoff).
+
+### Shortcut-breaker families (DITTO-2737)
+
+Released v18 agent sources encode five habits of this generator as rules. Each
+rule is correct on v18 data and wrong on the matching v19 family:
+
+| Family (`QuestionType`) | Rule it breaks | v19 records | Correct answer | Rule's answer |
+| --- | --- | --- | --- | --- |
+| `v19-breaker-trigger-fact` | `LESSON_RE`: a question saying lesson, teach, learn, moral or "stuck with me" is answered with the user's saying | a fact note (a pet's dose, a service due date, who taught a skill, the days to appeal a ticket), then a note with the user's proverb, "that one stuck with me" | the fact | the proverb (a distractor) |
+| `v19-breaker-late-recorded` | `DATED_NOTE`: go by the date a record was saved, not the dates it names | a work account's value on day S; a note saved on day R saying it changed "in effect from" E, with S < E < R | the new value, for an as-of date between E and R | the old value (a distractor) |
+| `v19-breaker-company-holder` | `HOLDER_CHECK`: a company is never the holder | a work item handed to a person, then "Org took over the item from the person and keeps it until ..." | the company | the person (a distractor) |
+| `v19-breaker-near-twin` | a typo budget: any word within 1-3 edits is the same name | two people one or two edits apart (Dan/Dana, Lena/Lana), each with an allergy, a new city or a birthday; the asked twin's note comes first | the asked twin's fact | the later twin's fact (a distractor) |
+| `v19-breaker-conditional-next` | `TASK_CHECK`: drop any time or condition from the task of a "person ; task ; channel" answer | "Next step on the work thread: Person will task condition, by channel" | person; task with its condition; channel | the bare task, which misses the action claim |
+| `v19-breaker-swapped-key` | single-hop retrieval / stale-key lookup (no topic overlap on target card) | four separate sessions: dossier filed under Code A; stale Code A card names a distractor; audit note redirects Code A to Code B; topic-free Code B card names the custodian | custodian under Code B | stale Code A custodian (distractor) |
+| `v19-breaker-computed-key` | lexical/dense retrieval without arithmetic offset computation | four separate sessions: starting catalog number + ordered 7-section list; topic-free catalog cards at base+pos-1, base+pos, and base+pos+1 | lead at base+pos | off-by-one neighbor leads (distractors) |
+| `v19-breaker-constraint-elim` | single-note extraction / recency bias | three separate sessions: 4-option shortlist; two options eliminated; third option eliminated without naming the survivor | surviving fourth option | eliminated options (distractors) |
+
+All eight families come from `universe.GenerateV19Breakers`
+(`universe/v19_breakers.go`, `universe/v19_breakers_multihop.go`), and every
+breaker family renders its question through the v19 seeded phrase grammar
+(`universe/v19_breaker_phrasing.go`). Each case adds no state to the v15 world,
+so v2..v18 regenerate byte-identically. The three multi-hop families scatter
+their notes across distinct `SessionID` values so session grouping cannot
+shortcut retrieval. The draws are seeded per case. People and pets come from the `humandata` name
+banks, and organisations and cities from `publicdata`. No breaker name repeats a
+world person's first name or nickname. A near twin is at least two edits from
+every other name in the run except its twin, and every other breaker name is at
+least three edits from all the rest. That is a rule about people. The
+story subject-alias guarantee (4 edits) is unchanged. Every graded value
+appears in the case's records and never in its question, and the trigger word,
+names and dates are protected from typo noise.
+
+**Grading is unchanged.** Each case carries typed claims for the shipped v13+
+claim grader. The conditional-next action claim's expected phrase includes the
+condition, so "contains the expected phrase" still applies. The full sentence
+passes in either clause order ("Ana will send the revised quote before Friday,
+by email"; "before Friday, send the revised quote"). A reply without the
+condition misses a critical claim and scores 0. `grade/` has no v19 branch.
+
+**Table.** The full table stays at 125 memory cases, and the tool half is
+unchanged (`gen/v19_envelope.go`, slot `shortcut-breakers`):
+
+| Slot | v18 | v19 |
+| --- | ---: | ---: |
+| Story | 35 (7 arcs x 5) | 20 (4 arcs x 5) |
+| Ordinary world | 19 | 18 |
+| Shortcut breakers | 0 | 16 (2 per family across 8 families) |
+| Every other slot | unchanged | unchanged |
+
+The slots come from story, the most saturated slot in the v17 evidence (six
+oracles averaged 0.96-0.99 per arc). Four of the five families also target
+rules that agents learned from story arcs. Per-family v18 means were not
+read for this move; the top four v18 agents score .921-.988 on the memory half.
+Business programs could not give slots: they move in four-case groups, and
+four fewer business cases put every seed under the 0.40 business floor (0.384).
+The late-recorded, company-holder and conditional-next threads are work
+records, so the mix audit counts them as business. Trigger-fact and near-twin
+are personal, and none of them joins the contacts sub-domain.
+`go run ./cmd/mixaudit -bench-version 19 -seeds 40 -gate` passes on all 40
+seeds (business 0.420, personal 0.580). Medium and small ask no breakers.
+
+**Regression.** `TestV19ShortcutRulesLoseOnBreakerFamilies`
+(`gen/v19_breakers_test.go`) writes each rule as a small Go answerer over the
+case's records, beside an oracle reader, and grades both with `grade.Memory`.
+Over 40 seeds (80 cases per family) the oracle scores 1.000 on every family
+and each rule scores 0.000 on its own. `TestV19ConditionalNextGradesTheFullSentence`
+pins the contains-phrase behaviour, and `TestV19MixGate` pins the gate and the
+slot counts.
+
+### Seeded phrase grammar (DITTO-2738)
+
+Through v18 each memory question family takes its wording from a short fixed
+list, picked per seed: twelve task frames per story oracle, three body forms
+per business family, three per personal domain and abstention probe. At
+`bench_version >= 19`, `universe/v19_phrasing.go` composes the wording instead.
+Each family has:
+
+- several intent frames, in more than one clause order ("On March 3, which …"
+  / "Which … as of March 3?");
+- synonym classes for verbs, nouns and time phrases (`<now>`: now / currently /
+  these days / at the moment …);
+- an optional politeness or filler lead ("Quick question:", "Remind me,",
+  "Do you know");
+- an optional casual register (contractions, lower-case lead);
+- an optional answer-format closer.
+
+Every pick is a seeded hash draw keyed by (family, seed, question identity), so
+rendering is deterministic, independent per question, and never calls an LLM.
+Slot values (entity, alias, date, quantity, schema label) are filled verbatim
+after composition. The question never names a graded value, and the oracle,
+answer, accept sets, claims, distractors, grounding tokens and evidence are
+unchanged.
+
+Every family declares the meaning markers each rendering must carry and the
+terms it must not carry. For example, an as-of question always says "on
+<date>" or "as of <date>" and never "now", "after" or "since"; a "right before"
+sequence question never says "after". Each grounded-abstention probe and its
+answerable twin draw from the same frames (the near-miss probe adds its
+colleague clause), so the wording cannot tell the decline from the answer.
+
+Hooks: story oracles (`questions_v13.go`); business and v14 role, temporal,
+supersession and state-fold families (`v13Member.ask`); personal domains
+(`v13Member.askPersonal`); and the abstention probes with their answerable
+twins (`v13_absence.go`, `questions.go`). Below 19 every hook renders the v18
+list unchanged. Typos still come from the existing `textnoise` pass. Other
+generators can call `universe.V19Phrase(family, seed, identity, slots)`.
+
+Acceptance, measured over 24 v18 seeds and 24 disjoint v19 seeds
+(`universe/v19_phrasing_test.go`):
+
+| Measure | v18 | v19 |
+|---|---|---|
+| A copying miner's 3-word regex suite (terms that recur in a family's v18 wording and in at most two other families, slot values masked): share of the family's questions it matches | 31-100% (33 of 37 families at 100%) | 0-35% (ceiling 40%) |
+| The same suite, all story oracles pooled (the anchor wording) | 77.1% | 12.7% |
+| Verbatim routing terms quoted from a top v18 agent ("rule did i set", "owes the next", "has the ball", "as far as the records go", …) | present | 0 renderings |
+| Wordings per family | the fixed list: 12 story task frames, 3 body forms per program family | 288-400 distinct of 400 identities with fixed slot values (anchor tail: 113) |
+| Lexical-shortcut proof trips on twin and story wordings | 0.10% | 0.06% |
+| `cmd/parserprobe` GIH memory mean, 8 full seeds | 0.866 | 0.562 |
+| `cmd/parserprobe` story family identification | 0.986 | 0.000 |
+
+`TestV19PhrasingLeavesAnswersUnchanged` checks that a v19 world renders the
+same answers, claims, evidence and grounding as v18 for every story,
+abstention and program case. Each v19 story case still resolves through the
+generation-time oracle (`resolveWithEvidence`).
+`gen/TestV19DatasetRephrasesQuestionsNotAnswers` checks the same on full
+datasets. v2..v18 known vectors do not move.
+
 ## Bench v15 grading policy (shipped ahead of the generation contract)
 
 `grade.PolicyFloorV15` exists only as a grading-policy floor, as v13's grader floor once did; `protocol` gains `BenchVersionV15` only with the generation contract. It
@@ -1736,6 +1902,57 @@ cheese` (1 of 952 world seeds; its behaviour and acknowledgement cases) and,
 only as decoys, the fonts `Swanky and Moo Moo`, `Black And White Picture`,
 `Stick No Bills` and `Playwrite NO`. The audit bank is `v15-1`
 (`grade.AuditBankV15`).
+
+## Bench v21 everyday use (staged)
+
+v21 is generatable but not scored. It keeps v20's run size and gives 40 of the
+125 memory cases and 12 of the 50 tool cases to short, plain requests like the
+ones people send Ditto. See [bench-v21-everyday-use.md](bench-v21-everyday-use.md)
+for the design, the pinned vector and what must happen before activation.
+
+## Generator PoBI Semantic Versioning (`20.1.0`)
+
+Generator PoBI (Proof of Benchmark Improvement) releases of
+`dittobench-datagen` track a dedicated `MAJOR.MINOR.PATCH` semantic version in
+`protocol.GeneratorSemVer` (re-exported as `challenge.GeneratorSemVer`,
+validated by `TestGeneratorSemVer` against `^\d+\.\d+\.\d+$`), orthogonal to
+the immutable integer `bench_version` wire contracts (`v2..v20`) and
+`protocol.CurrentBenchVersion`:
+
+| Bump | Example | PoBI Tier | Scope & Leaderboard Impact |
+| --- | --- | --- | --- |
+| `PATCH` (`x.y.z`) | `20.0.1` | `T1` | Bug, verifier, or realism fixes within the current benchmark. Zero leaderboard reset; immutable `v2..vN` known vectors stay byte-identical. |
+| `MINOR` (`x.y.0`) | `20.1.0` | `T2` | Reusable new failure-mode or simulator family ported from a council-accepted miner submission; additive within the active integer `bench_version`, zero leaderboard reset, immutable `v2..vN` known vectors stay byte-identical. |
+| `MAJOR` (`x.0.0`) | `21.0.0` | `T3` | Structural benchmark paradigm shift introducing a new immutable integer `bench_version` contract. |
+
+### `20.1.0` — `challenge/temporalpack` (Terry v8 / `waymark` port)
+
+`20.1.0` is the first Generator PoBI `MINOR` (`T2`) release. It ports the
+unanimously council-accepted Terry v8 (`waymark`, verdict `ACCEPT T2`)
+challenge-pack generator into the zero-external-dependency Go package
+`challenge/temporalpack` without modifying any `v2..v20` known vector, grading
+policy, or `protocol.CurrentBenchVersion`:
+
+- **Constraint-aware dated timeline packer** (`Builder`, `Pin`, `PinLink`,
+  `Run`, `packDated`): schedules waves one session per calendar day with
+  per-theme day isolation for consecutive-day and same-day pins, tight/loose
+  multi-message episode runs, logical fact handle remapping to final evidence
+  pair IDs, post-scheduling exact-date / weekday / as-of placeholder
+  resolution, and timestamp-consistent time-word rewriting.
+- **Multi-hop reasoning families** (`LotPair`, `Borrow`, `OwnerPair`,
+  `VanRun`, plus lineage families `SwapRelay`, `Reroute`, and `Trail`):
+  hundred-boundary-straddling contiguous code runs, ordinal arrival indexing,
+  spoken-number endpoints, name-free temporal bridging, state-mutating swaps,
+  and multi-message van-run episode/return reconciliation (including
+  lexical-disjoint paraphrased event-kind and head-noun return notes).
+- **Structured haystack & competitor synthesis** (`lookalikes`,
+  `crossDistract`, `Step.Variants`): same-theme look-alike records,
+  off-by-one neighbors, range neighbors, stale traded answers, and cross-case
+  distractors paired with orthogonal per-case difficulty variants.
+- **Contract-compatible entrypoint** (`temporalpack.Generate` and
+  `temporalpack.GenerateStep`): deterministic pure function of
+  `challenge.GenerateRequest`, emitting `challenge.Validate`-compliant packs
+  through `challenge.GradingBenchVersionV20`.
 
 ## Auditing an old score
 

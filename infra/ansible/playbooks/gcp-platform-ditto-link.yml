@@ -1,0 +1,18 @@
+---
+# Sign in with Ditto OAuth activation / origin-challenge update only; preserves
+# all other .env settings. For full activation (platform_ditto_link_enabled: true),
+# apply infra/terraform/stacks/gcp-platform/ditto-link.tf and rotate the secret
+# payload first via `heyditto apps secret rotate`.
+- ansible.builtin.import_playbook: require-hosts.yml
+  vars:
+    required_group: role_platform_app
+
+- name: Configure Platform Sign in with Ditto OAuth linking
+  hosts: role_platform_app
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Configure only Sign in with Ditto linking
+      ansible.builtin.include_role:
+        name: platform_app
+        tasks_from: ditto-link.yml

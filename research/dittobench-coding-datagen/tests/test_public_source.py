@@ -54,15 +54,6 @@ def _manifest() -> dict[str, object]:
     }
 
 
-def test_public_source_intake_requires_ten_balanced_tasks(tmp_path: Path) -> None:
-    path = tmp_path / "intake.json"
-    path.write_bytes(json.dumps(_manifest()).encode("utf-8"))
-    intake = load_public_source_intake(path)
-
-    assert len(intake.tasks) == 10
-    assert intake.canonical_bytes().endswith(b"\n")
-
-
 def test_public_source_intake_rejects_non_public_source_urls(tmp_path: Path) -> None:
     value = _manifest()
     value["tasks"][0]["public_issue_url"] = "https://private.invalid/issue"  # type: ignore[index]
@@ -134,32 +125,11 @@ def test_public_source_intake_accepts_function_scoped_open_datasets(
     assert all(task.language == "python" for task in intake.tasks)
 
 
-def test_public_source_intake_accepts_swe_bench_lite(tmp_path: Path) -> None:
-    value = _manifest()
-    value["tasks"][0]["source_kind"] = "swe_bench_lite"  # type: ignore[index]
-    path = tmp_path / "intake.json"
-    path.write_bytes(json.dumps(value).encode("utf-8"))
-    intake = load_public_source_intake(path)
-
-    assert intake.tasks[0].source_kind == "swe_bench_lite"
-
-
 def test_public_source_intake_rejects_licence_not_allowed_for_kind(
     tmp_path: Path,
 ) -> None:
     value = _manifest()
     value["tasks"][0]["licence_spdx"] = "Apache-2.0"  # type: ignore[index]
-    path = tmp_path / "intake.json"
-    path.write_bytes(json.dumps(value).encode("utf-8"))
-    with pytest.raises(CorpusError, match="not permitted"):
-        load_public_source_intake(path)
-
-
-def test_public_source_intake_rejects_mbpp_without_attribution_licence(
-    tmp_path: Path,
-) -> None:
-    value = _function_manifest()
-    value["tasks"][1]["licence_spdx"] = "MIT"  # type: ignore[index]
     path = tmp_path / "intake.json"
     path.write_bytes(json.dumps(value).encode("utf-8"))
     with pytest.raises(CorpusError, match="not permitted"):

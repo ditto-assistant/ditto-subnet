@@ -51,8 +51,66 @@ class ArtifactFetchAudit(BaseModel):
     rows: list[ArtifactFetchAuditRow]
     absence_proves_no_fetch: Literal[False] = False
     limitations: str = (
+        "The fetch audit is fail-open: a dropped audit write leaves no row "
+        "(counted by ditto_artifact_fetch_audit_drops_total and logged under "
+        "'artifact fetch audit write failed'), so absence never proves an "
+        "artifact was not served. A row records a served presigned URL or "
+        "inline source payload, not a completed download. Screener node jobs "
+        "share fleet identities; requester_id names the node or provider."
+    )
+
+
+class ValidatorArtifactFetchEndpointCount(BaseModel):
+    """Validator fetch counts grouped by route and served-artifact flags."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    endpoint: str
+    served_source: bool
+    served_screened_image: bool | None
+    fetch_count: int = Field(ge=0)
+
+
+class ValidatorArtifactFetchValidatorCount(BaseModel):
+    """Per-validator fetch counts identified only by truncated prefix and hash."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    validator_hotkey_prefix: str
+    validator_hotkey_hash: str
+    total_fetches: int = Field(ge=0)
+    served_source_true_count: int = Field(ge=0)
+    served_source_false_count: int = Field(ge=0)
+    served_screened_image_true_count: int = Field(ge=0)
+    served_screened_image_false_count: int = Field(ge=0)
+    served_screened_image_unknown_count: int = Field(ge=0)
+    first_fetched_at: datetime
+    last_fetched_at: datetime
+
+
+class ValidatorArtifactFetchSummary(BaseModel):
+    """Fleet-wide validator artifact fetch counts for a bounded time window."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    requester_kind: Literal["validator"] = "validator"
+    window_days: int = Field(ge=1, le=90)
+    window_start: datetime
+    window_end: datetime
+    total_fetches: int = Field(ge=0)
+    served_source_true_count: int = Field(ge=0)
+    served_source_false_count: int = Field(ge=0)
+    served_screened_image_true_count: int = Field(ge=0)
+    served_screened_image_false_count: int = Field(ge=0)
+    served_screened_image_unknown_count: int = Field(ge=0)
+    distinct_validator_count: int = Field(ge=0)
+    validators_truncated: bool = False
+    by_endpoint: list[ValidatorArtifactFetchEndpointCount]
+    by_validator: list[ValidatorArtifactFetchValidatorCount]
+    absence_proves_no_fetch: Literal[False] = False
+    limitations: str = (
         "The fetch audit is fail-open: a dropped audit write leaves no row, so "
         "absence never proves an artifact was not served. A row records a "
-        "served presigned URL, not a completed download. Screener node jobs "
-        "share fleet identities; requester_id names the node or provider."
+        "served presigned URL, not a completed download. Validator hotkeys are "
+        "truncated to a short prefix and keyed hash rather than returned in full."
     )

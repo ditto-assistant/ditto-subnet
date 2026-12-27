@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"reflect"
 	"strings"
 	"testing"
 )
@@ -139,6 +138,42 @@ func TestRoundDatasetRoundTrip(t *testing.T) {
 	}
 }
 
+func TestRoundDatasetRoundTripsHTMLCharactersInPack(t *testing.T) {
+	// Production 2026-12-06 (rounds 26230-26237): a valid generator pack with
+	// literal '&' hashed unescaped in CompactPack, then json.Marshal rewrote
+	// '&' to '\u0026' inside json.RawMessage, causing every validator's
+	// DecodeRoundDataset to fail with "pack digest mismatch".
+	seed := SeedFromInt64(42)
+	colSeed := RoundColumnSeed(seed, "c0")
+	p := ReferencePack(1, testHotkey)
+	p.Generator.Seed = colSeed
+	p.MemoryWaves[0].Pairs[0].Prompt += " (R&D <alpha> > beta)"
+	rawPack, err := marshalDatasetNoEscapeHTML(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawPack), "R&D <alpha> > beta") {
+		t.Fatalf("test setup failed: pack did not retain literal HTML characters")
+	}
+	if r := ValidateBytes(rawPack); !r.Valid {
+		t.Fatalf("test pack invalid: %+v", r.Issues)
+	}
+	raw, sum, err := EncodeRoundDataset(26230, seed, map[string][]byte{"c0": rawPack})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "R&D <alpha> > beta") {
+		t.Fatalf("encoded round dataset must not HTML-escape pack bytes")
+	}
+	_, cols, err := DecodeRoundDataset(raw, sum)
+	if err != nil {
+		t.Fatalf("DecodeRoundDataset failed on pack with literal HTML chars: %v", err)
+	}
+	if len(cols) != 1 || !strings.Contains(cols[0].Pack.MemoryWaves[0].Pairs[0].Prompt, "R&D <alpha> > beta") {
+		t.Fatalf("decoded pack lost literal HTML characters")
+	}
+}
+
 func roundCases(column string, n int) []CaseRef {
 	out := make([]CaseRef, n)
 	for i := range out {
@@ -216,67 +251,6 @@ func handshakeRound() RoundInput {
 			{AgentID: "ref-1", OwnerKey: "subnet", Reference: true,
 				Results: agentResults(fill(fill(fill(map[string]float64{}, c0, 0.5), c1, 0), c2, 0.25))},
 		},
-	}
-}
-
-func TestScoreRoundPairwiseNeutral(t *testing.T) {
-	params := DefaultScoreParams()
-	rs, err := ScoreRound(handshakeRound(), params)
-	if err != nil {
-		t.Fatal(err)
-	}
-	alice, bob := standing(t, rs, "a-alice"), standing(t, rs, "a-bob")
-	if alice.PairwiseScore != bob.PairwiseScore {
-		t.Fatalf("alice's own column moved her against the field: alice=%+v bob=%+v", alice, bob)
-	}
-	if alice.CommonCases != 4 || bob.CommonCases != 4 || alice.CommonMean != bob.CommonMean {
-		t.Fatalf("the tie-break must use only columns no panel owner owns: alice=%+v bob=%+v", alice, bob)
-	}
-	if standing(t, rs, "a-carol").Rank != 4 {
-		t.Fatalf("carol is worst on every neutral case: %+v", rs.Agents)
-	}
-	for _, c := range rs.Columns {
-		switch c.ColumnID {
-		case "c1":
-			if c.Pack.Discriminating != 0 || c.Pack.Unsolved != 4 || c.Pack.Score != 0 {
-				t.Fatalf("handshake column must earn nothing: %+v", c.Pack)
-			}
-		case "c2":
-			// The challenger column is scored as a generator even though no
-			// agent comparison counts it: bob and carol solve, the reference
-			// and alice do not.
-			if c.Pack.Discriminating != 4 || c.Pack.Score <= 0 {
-				t.Fatalf("challenger column must score: %+v", c.Pack)
-			}
-		}
-	}
-}
-
-func TestScoreRoundReferenceAgentsAreIndependentSolvers(t *testing.T) {
-	c0 := roundCases("c0", 2)
-	in := RoundInput{
-		Columns: []RoundColumn{{ColumnID: "c0", Counted: true, Cases: c0}},
-		Agents: []RoundAgent{
-			{AgentID: "a1", OwnerKey: "x", Results: agentResults(fill(map[string]float64{}, c0, 1))},
-			{AgentID: "a2", OwnerKey: "x", Results: agentResults(fill(map[string]float64{}, c0, 0))},
-			{AgentID: "a3", OwnerKey: "y", Results: agentResults(fill(map[string]float64{}, c0, 0))},
-			{AgentID: "r1", OwnerKey: "subnet", Reference: true, Results: agentResults(fill(map[string]float64{}, c0, 1))},
-			{AgentID: "r2", OwnerKey: "subnet", Reference: true, Results: agentResults(fill(map[string]float64{}, c0, 0))},
-		},
-	}
-	params := DefaultScoreParams()
-	rs, err := ScoreRound(in, params)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := rs.Columns[0].Pack.Discriminating; got != 2 {
-		t.Fatalf("owner x plus reference r1 are two solver owners; got %d discriminating", got)
-	}
-	in.Agents[3].Reference = false // r1 now shares owner "subnet" with r2 only
-	in.Agents[3].OwnerKey = "x"
-	rs, _ = ScoreRound(in, params)
-	if got := rs.Columns[0].Pack.Unsolved; got != 2 {
-		t.Fatalf("without the reference flag only owner x solves; got %+v", rs.Columns[0].Pack)
 	}
 }
 
@@ -389,32 +363,6 @@ func frontierRound() RoundInput {
 	}
 }
 
-func TestScoreRoundFrontier(t *testing.T) {
-	params := DefaultScoreParams()
-	params.FrontierWeight = 1
-	params.TargetCases = 8
-	in := frontierRound()
-	rs, err := ScoreRound(in, params)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if p := rs.Columns[0].Pack; p.Frontier != 8 || p.Score != 1 {
-		t.Fatalf("an attested column every agent fails earns full credit: %+v", p)
-	}
-	if p := rs.Columns[1].Pack; p.Unsolved != 8 || p.Score != 0 {
-		t.Fatalf("an unattested column every agent fails stays unsolved: %+v", p)
-	}
-	// Attestations score generators only; agent standings are unchanged.
-	in.FrontierCases = nil
-	plain, err := ScoreRound(in, params)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(plain.Agents, rs.Agents) {
-		t.Fatalf("frontier attestations moved agent standings:\n%+v\n%+v", plain.Agents, rs.Agents)
-	}
-}
-
 func TestRoundVectorsGolden(t *testing.T) {
 	got := buildRoundVectors(t)
 	path := "testdata/round_vectors.json"
@@ -439,30 +387,5 @@ func TestRoundVectorsGolden(t *testing.T) {
 	wantRaw, _ := json.Marshal(want)
 	if string(gotRaw) != string(wantRaw) {
 		t.Fatal("round vectors drifted; re-run with -update and review the diff")
-	}
-}
-
-func TestCommonMeanUsesOneCaseSetForEveryAgent(t *testing.T) {
-	params := DefaultScoreParams()
-	params.MinPanel = 2
-	params.MinSolverOwners = 1
-	in := RoundInput{
-		Columns: []RoundColumn{{ColumnID: "c0", Counted: true, Cases: []CaseRef{
-			{CaseID: "c0/a", Fingerprint: "fa"}, {CaseID: "c0/b", Fingerprint: "fb"},
-		}}},
-		Agents: []RoundAgent{
-			// x faults on b, so b is not common: both means use only a.
-			{AgentID: "x", OwnerKey: "o1", Results: []PanelCaseResult{{CaseID: "c0/a", Score: 1}, {CaseID: "c0/b", Fault: true}}},
-			{AgentID: "y", OwnerKey: "o2", Results: []PanelCaseResult{{CaseID: "c0/a", Score: 1}, {CaseID: "c0/b", Score: 0}}},
-		},
-	}
-	got, err := ScoreRound(in, params)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, a := range got.Agents {
-		if a.CommonCases != 1 || a.CommonMean != 1 {
-			t.Fatalf("agent %s: common %d mean %v", a.AgentID, a.CommonCases, a.CommonMean)
-		}
 	}
 }

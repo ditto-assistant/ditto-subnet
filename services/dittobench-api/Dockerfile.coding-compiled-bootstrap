@@ -1,16 +1,16 @@
 # Development fixture only: this does not contain a trusted test oracle.
-FROM golang:1.27.3-bookworm@sha256:972b4110ba0f47539a975c31e52c64765e1ff19f2d74469ae4a595c6676e80a5 AS go-build
+FROM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS go-build
 COPY services/dittobench-api/coding_runtime/compiled/bootstrap.c services/dittobench-api/coding_runtime/compiled/probe.c services/dittobench-api/coding_runtime/compiled/abi.c services/dittobench-api/coding_runtime/compiled/probe.go /src/
 RUN mkdir /out && cc -O2 -Wall -Wextra -Werror /src/bootstrap.c -o /out/bootstrap \
     && cc -O2 -Wall -Wextra -Werror -pthread /src/probe.c -o /out/c-init \
     && cc -O2 -Wall -Wextra -Werror /src/abi.c -o /out/abi \
     && GOTOOLCHAIN=local CGO_ENABLED=0 go build -trimpath -o /out/go-init /src/probe.go
 
-FROM rust:1.98.0-bookworm@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922 AS rust-build
+FROM rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS rust-build
 COPY services/dittobench-api/coding_runtime/compiled/probe.rs /src/probe.rs
 RUN rustc --version && rustc --edition=2021 -D warnings /src/probe.rs -o /rust-init
 
-FROM python:3.13.14-slim@sha256:69e18bd8d831d88e0ef70239dc7771ab7c28bc296ae78ac75cde71e60aa4434f
+FROM python:3.13.17-slim@sha256:d98cc29d3266e535dd9da1099688d9cb3ca4753813571e071763d17725460962
 RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade ca-certificates && rm -rf /var/lib/apt/lists/*
 LABEL io.heyditto.dittobench.coding-supervisor-fixture="true"
 COPY --from=go-build --chmod=0555 /out/bootstrap /usr/local/libexec/dittobench-compiled-bootstrap

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from prometheus_client import Counter, Histogram
+from prometheus_client import Counter, Gauge, Histogram
 
 # Fires whenever a *signed, authenticated* heartbeat kept its liveness columns
 # (``seen_at`` / ``reported_at``) but had its work payload dropped because the
@@ -61,6 +61,18 @@ VALIDATOR_DISPATCH_DECLINED = Counter(
     "ditto_validator_dispatch_declined_total",
     "Validator job polls that were answered 204, by the gate that declined them.",
     ("reason",),
+)
+
+VALIDATOR_DISPATCH_FENCE_HOLD_SECONDS = Histogram(
+    "ditto_validator_dispatch_fence_hold_seconds",
+    "How long one validator job transaction held the allocator dispatch fence.",
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
+)
+VALIDATOR_DISPATCH_FENCE_BUSY = Counter(
+    "ditto_validator_dispatch_fence_busy_total",
+    "Job polls answered allocator_busy, by whom the fence holder was: the same "
+    "validator (a sibling slot), another validator, or an untracked holder.",
+    ("collision",),
 )
 
 VALIDATOR_NONCE_JANITOR_RUNS = Counter(
@@ -129,13 +141,66 @@ INFERENCE_ADMISSION_AT_CAPACITY = Counter(
     ("lane", "scope"),
 )
 
-# Fires on every 429 from the opt-in per-client-IP limit on unauthenticated
-# routes (``DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE``). ``route`` is the limited
-# router -- ``upload``, ``retrieval``, ``public``, or ``cla`` -- a closed set.
-# The client address stays off the label so a flood cannot inflate cardinality. A steady
-# non-zero rate on ``upload`` is worth a look: miners share that path.
+# Shadow-mode cost ceiling (#3271): admissions ``enforce`` would have declined
+# with 4110 because settled ledger cost already met the grant's stamped
+# ceiling. The grant row keeps the per-run count
+# (``inference_grants.cost_ceiling_would_decline``); this is the fleet rate the
+# operator watches before switching to ``enforce``.
+INFERENCE_COST_CEILING_WOULD_DECLINE = Counter(
+    "ditto_inference_cost_ceiling_would_decline_total",
+    "Hosted-inference admissions a shadow cost ceiling would have declined, by lane.",
+    ("lane",),
+)
+
+# Fires on every 429 from the per-client-IP rate limit on unauthenticated /
+# wallet-signed routes (``DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE`` and
+# ``DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE``). ``route`` is the closed
+# router label set from ``middleware/public_rate_limit.py``. The client address
+# stays off the label so a flood cannot inflate cardinality. A steady non-zero
+# rate on ``upload`` is worth a look: miners share that path.
 PUBLIC_RATE_LIMITED = Counter(
     "ditto_public_rate_limited_total",
     "Unauthenticated requests refused by the per-client-IP rate limit, by router.",
     ("route",),
+)
+# The anonymous public-read admission gate (middleware/public_read_admission.py).
+# A sustained shed rate means public load is past its share of the DB pool; the
+# authenticated control plane is still served.
+PUBLIC_READ_SHED = Counter(
+    "ditto_public_read_shed_total",
+    "Anonymous public reads answered 503 because their admission lane was full.",
+    ("lane",),
+)
+DB_POOL_CHECKOUT_TIMEOUTS = Counter(
+    "ditto_db_pool_checkout_timeouts_total",
+    "Requests that waited the full pool timeout without getting a DB connection.",
+    ("pool",),
+)
+PUBLIC_READ_IN_FLIGHT = Gauge(
+    "ditto_public_read_in_flight",
+    "Anonymous public reads currently admitted, by admission lane.",
+    ("lane",),
+)
+
+# Fires on every PUT /validator/agent/{id}/transcript/{run_id} request,
+# labelled with a closed low-cardinality outcome (stored, already_stored,
+# invalid_signature, stale_signature, replay_nonce, invalid_payload,
+# payload_too_large, missing_score, undeclared_digest, hash_mismatch).
+VALIDATOR_TRANSCRIPT_UPLOADS = Counter(
+    "ditto_validator_transcript_uploads_total",
+    "Validator transcript upload attempts, by verification and storage outcome.",
+    ("outcome",),
+)
+
+# Within-quorum composite spread (max - min) recorded at every quorum
+# finalization (initial, rollout-era, and replacement). Observational only:
+# never alters finalized scores, statuses, or weights.
+VALIDATOR_QUORUM_SPREAD = Histogram(
+    "ditto_validator_quorum_spread",
+    "Within-quorum max-minus-min validator composite spread at finalization.",
+    buckets=(0.0, 0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 1.0),
+)
+VALIDATOR_QUORUM_EXTREME_SPREAD = Counter(
+    "ditto_validator_quorum_extreme_spread_total",
+    "Quorum finalizations where max-minus-min composite spread met or exceeded 0.15.",
 )

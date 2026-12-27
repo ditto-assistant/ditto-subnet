@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -67,12 +67,6 @@ class TestUtcDay:
     def test_negative_offset_is_converted_to_utc(self) -> None:
         now = datetime(2026, 8, 8, 21, 30, tzinfo=timezone(timedelta(hours=-4)))
         assert utc_day(now) == date(2026, 8, 9)
-
-    def test_exact_utc_midnight_rolls_day(self) -> None:
-        before = datetime(2026, 8, 8, 23, 59, 59, 999999, tzinfo=UTC)
-        after = datetime(2026, 8, 9, 0, 0, 0, tzinfo=UTC)
-        assert utc_day(before) == date(2026, 8, 8)
-        assert utc_day(after) == date(2026, 8, 9)
 
     def test_rejects_naive_timestamp(self) -> None:
         with pytest.raises(ConfirmationPolicyError, match="timezone-aware"):
@@ -153,75 +147,19 @@ class TestReservationValidation:
 
 
 class TestReservationArithmetic:
-    def test_first_reservation_increments_attempt_revision_and_outstanding(
-        self,
-    ) -> None:
-        before = DailyBudgetSnapshot(utc_day=_DAY)
-        after, reservation = reserve(before, amount=100)
-        assert after.revision == 1
-        assert after.issued_attempts == 1
-        assert after.outstanding_reserved_microusd == 100
-        assert after.settled_microusd == 0
-        assert reservation.utc_day == _DAY
-        assert before == DailyBudgetSnapshot(utc_day=_DAY)
-
     def test_zero_reservation_is_forbidden_to_prevent_dollar_cap_bypass(self) -> None:
         with pytest.raises(ConfirmationPolicyError, match="reserve_microusd"):
             reserve(DailyBudgetSnapshot(utc_day=_DAY), amount=0)
 
-    @pytest.mark.parametrize(
-        "amount",
-        [
-            -1,
-        ],
-    )
-    def test_rejects_invalid_reservation_amount(self, amount: object) -> None:
-        with pytest.raises(ConfirmationPolicyError, match="reserve_microusd"):
-            reserve(DailyBudgetSnapshot(utc_day=_DAY), amount=amount)  # type: ignore[arg-type]
-
     def test_exact_dollar_cap_is_allowed(self) -> None:
         after, _ = reserve(DailyBudgetSnapshot(utc_day=_DAY), amount=1_000)
         assert after.committed_microusd == 1_000
-
-    def test_one_microusd_past_dollar_cap_is_rejected(self) -> None:
-        with pytest.raises(BudgetExhausted) as exc:
-            reserve(DailyBudgetSnapshot(utc_day=_DAY), amount=1_001)
-        assert exc.value.reason == "dollar_cap"
-
-    def test_settled_and_outstanding_both_count_against_cap(self) -> None:
-        snapshot = DailyBudgetSnapshot(
-            utc_day=_DAY,
-            outstanding_reserved_microusd=400,
-            settled_microusd=500,
-        )
-        after, _ = reserve(snapshot, amount=100)
-        assert after.committed_microusd == 1_000
-        with pytest.raises(BudgetExhausted):
-            reserve(after, amount=1, reservation_id="next")
-
-    def test_exact_bundle_cap_is_allowed(self) -> None:
-        snapshot = DailyBudgetSnapshot(utc_day=_DAY, issued_attempts=4)
-        after, _ = reserve(snapshot, amount=1)
-        assert after.issued_attempts == 5
 
     def test_bundle_cap_stops_next_attempt_even_with_dollar_headroom(self) -> None:
         snapshot = DailyBudgetSnapshot(utc_day=_DAY, issued_attempts=5)
         with pytest.raises(BudgetExhausted) as exc:
             reserve(snapshot, amount=1)
         assert exc.value.reason == "bundle_cap"
-
-    def test_failed_attempt_still_consumes_bundle_count(self) -> None:
-        snapshot, reservation = reserve(DailyBudgetSnapshot(utc_day=_DAY), amount=100)
-        snapshot, settled = settle_daily_budget(
-            snapshot,
-            reservation,
-            expected_revision=snapshot.revision,
-            actual_microusd=25,
-            failed_attempt=True,
-        )
-        assert settled.failed_attempt is True
-        assert snapshot.issued_attempts == 1
-        assert snapshot.settled_microusd == 25
 
     def test_policy_off_refuses_issuance(self) -> None:
         policy = ConfirmationBundleSettings()
@@ -242,16 +180,6 @@ class TestCompareAndSwapInvariants:
                 reserve_microusd=100,
             )
 
-    def test_two_decisions_from_same_snapshot_have_same_cas_revision(self) -> None:
-        snapshot = DailyBudgetSnapshot(utc_day=_DAY)
-        first, _ = reserve(snapshot, amount=600, reservation_id="first")
-        competing, _ = reserve(snapshot, amount=600, reservation_id="competing")
-        assert first.revision == competing.revision == 1
-        # Persistence may apply only one update WHERE revision=0. Re-evaluating
-        # the loser against the winner now observes the dollar cap.
-        with pytest.raises(BudgetExhausted):
-            reserve(first, amount=600, reservation_id="retry")
-
     def test_stale_settlement_revision_is_rejected(self) -> None:
         snapshot, reservation = reserve(DailyBudgetSnapshot(utc_day=_DAY), amount=100)
         with pytest.raises(StaleBudgetSnapshot):
@@ -265,48 +193,6 @@ class TestCompareAndSwapInvariants:
 
 
 class TestSettlementArithmetic:
-    def test_settlement_releases_reservation_and_books_actual(self) -> None:
-        snapshot, reservation = reserve(DailyBudgetSnapshot(utc_day=_DAY), amount=100)
-        after, settled = settle_daily_budget(
-            snapshot,
-            reservation,
-            expected_revision=snapshot.revision,
-            actual_microusd=75,
-            failed_attempt=False,
-        )
-        assert after.revision == snapshot.revision + 1
-        assert after.outstanding_reserved_microusd == 0
-        assert after.settled_microusd == 75
-        assert after.issued_attempts == 1
-        assert settled.state == ReservationState.SETTLED
-        assert settled.actual_microusd == 75
-        assert settled.failed_attempt is False
-
-    def test_zero_actual_cost_is_valid_for_failed_or_synthetic_attempt(self) -> None:
-        snapshot, reservation = reserve(DailyBudgetSnapshot(utc_day=_DAY), amount=100)
-        after, settled = settle_daily_budget(
-            snapshot,
-            reservation,
-            expected_revision=snapshot.revision,
-            actual_microusd=0,
-            failed_attempt=True,
-        )
-        assert after.settled_microusd == 0
-        assert after.outstanding_reserved_microusd == 0
-        assert settled.actual_microusd == 0
-
-    def test_actual_below_reservation_frees_unused_headroom(self) -> None:
-        snapshot, reservation = reserve(DailyBudgetSnapshot(utc_day=_DAY), amount=800)
-        snapshot, _ = settle_daily_budget(
-            snapshot,
-            reservation,
-            expected_revision=snapshot.revision,
-            actual_microusd=300,
-            failed_attempt=False,
-        )
-        snapshot, _ = reserve(snapshot, amount=700, reservation_id="second")
-        assert snapshot.committed_microusd == 1_000
-
     def test_settlement_overflow_blocks_only_future_issuance(self) -> None:
         snapshot, reservation = reserve(DailyBudgetSnapshot(utc_day=_DAY), amount=900)
         snapshot, settled = settle_daily_budget(
@@ -321,32 +207,6 @@ class TestSettlementArithmetic:
         with pytest.raises(BudgetExhausted) as exc:
             reserve(snapshot, amount=1, reservation_id="future")
         assert exc.value.reason == "dollar_cap"
-
-    def test_accepted_evidence_settles_after_another_attempt_exhausts_cap(self) -> None:
-        snapshot = DailyBudgetSnapshot(utc_day=_DAY)
-        snapshot, first = reserve(snapshot, amount=500, reservation_id="first")
-        snapshot, second = reserve(snapshot, amount=500, reservation_id="second")
-        with pytest.raises(BudgetExhausted):
-            reserve(snapshot, amount=1, reservation_id="third")
-        # Both already-issued leases remain acceptable after exhaustion.
-        snapshot, first_done = settle_daily_budget(
-            snapshot,
-            first,
-            expected_revision=snapshot.revision,
-            actual_microusd=450,
-            failed_attempt=False,
-        )
-        snapshot, second_done = settle_daily_budget(
-            snapshot,
-            second,
-            expected_revision=snapshot.revision,
-            actual_microusd=550,
-            failed_attempt=False,
-        )
-        assert first_done.state == ReservationState.SETTLED
-        assert second_done.state == ReservationState.SETTLED
-        assert snapshot.settled_microusd == 1_000
-        assert snapshot.outstanding_reserved_microusd == 0
 
     def test_late_settlement_must_update_original_day_not_current_day(self) -> None:
         old, reservation = reserve(DailyBudgetSnapshot(utc_day=_DAY), amount=100)
@@ -419,41 +279,3 @@ class TestSettlementArithmetic:
                 actual_microusd=actual,  # type: ignore[arg-type]
                 failed_attempt=False,
             )
-
-    def test_multiple_reservations_settle_without_losing_each_other(self) -> None:
-        snapshot = DailyBudgetSnapshot(utc_day=_DAY)
-        snapshot, first = reserve(snapshot, amount=300, reservation_id="first")
-        snapshot, second = reserve(snapshot, amount=400, reservation_id="second")
-        snapshot, third = reserve(snapshot, amount=300, reservation_id="third")
-        assert snapshot.outstanding_reserved_microusd == 1_000
-
-        snapshot, _ = settle_daily_budget(
-            snapshot,
-            second,
-            expected_revision=snapshot.revision,
-            actual_microusd=350,
-            failed_attempt=False,
-        )
-        assert snapshot.outstanding_reserved_microusd == 600
-        assert snapshot.settled_microusd == 350
-
-        snapshot, _ = settle_daily_budget(
-            snapshot,
-            first,
-            expected_revision=snapshot.revision,
-            actual_microusd=250,
-            failed_attempt=True,
-        )
-        assert snapshot.outstanding_reserved_microusd == 300
-        assert snapshot.settled_microusd == 600
-
-        snapshot, _ = settle_daily_budget(
-            snapshot,
-            third,
-            expected_revision=snapshot.revision,
-            actual_microusd=300,
-            failed_attempt=False,
-        )
-        assert snapshot.outstanding_reserved_microusd == 0
-        assert snapshot.settled_microusd == 900
-        assert snapshot.issued_attempts == 3

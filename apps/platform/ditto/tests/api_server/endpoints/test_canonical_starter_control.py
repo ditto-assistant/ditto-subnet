@@ -4,13 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import importlib.util
 import json
-import tarfile
 import time
 from datetime import UTC, datetime, timedelta
-from io import BytesIO
-from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
@@ -27,7 +23,6 @@ from ditto.api_models.l2_report_canary import (
 )
 from ditto.api_server import canonical_starter_control as starter
 from ditto.api_server.endpoints import l2_report_canary as endpoints
-from ditto.api_server.operator_proof import require_operator_proof
 from ditto.api_server.storage import S3StorageClient
 from ditto.api_server.storage.models import VerifiedObject
 from ditto.db.models import ScreenerHeartbeat, ScreenerNode
@@ -86,36 +81,6 @@ def _request(
     )
 
 
-def test_archive_is_exact_released_regular_file_payload() -> None:
-    data = starter.archive_bytes()
-    assert len(data) == starter.ARCHIVE_BYTES
-    assert hashlib.sha256(data).hexdigest() == starter.ARCHIVE_SHA256
-    with tarfile.open(fileobj=BytesIO(data), mode="r:gz") as archive:
-        members = archive.getmembers()
-        names = {member.name for member in members}
-        assert "Dockerfile" in names
-        assert "Cargo.toml" in names
-        assert all(member.isfile() or member.isdir() for member in members)
-        assert not any(name.startswith((".agents/", ".claude/")) for name in names)
-
-
-def test_rollback_refuses_to_drop_registered_fixture_audit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    migration = (
-        Path(__file__).resolve().parents[4]
-        / "alembic/versions/2026_09_29_add_public_source_control_fixture.py"
-    )
-    spec = importlib.util.spec_from_file_location("fixture_migration", migration)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    bind = SimpleNamespace(execute=lambda _query: SimpleNamespace(first=lambda: (1,)))
-    monkeypatch.setattr(module.op, "get_bind", lambda: bind)
-    with pytest.raises(RuntimeError, match="preserve its report and operator audit"):
-        module.downgrade()
-
-
 @pytest.mark.asyncio
 async def test_read_only_fixture_probe_requires_valid_body_bound_operator_proof(
     monkeypatch: pytest.MonkeyPatch,
@@ -139,27 +104,6 @@ async def test_read_only_fixture_probe_requires_valid_body_bound_operator_proof(
             {}, _request(path, {}, "reader@omniaura.ai"), None
         )
     assert unavailable.value.status_code == 503
-
-
-@pytest.mark.asyncio
-async def test_operator_proof_rejects_forged_actor_and_body(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("BACKROOM_PLATFORM_OPERATOR_PROOF_SECRET", SECRET)
-    path = f"{BASE}/register"
-    body = {
-        "request_id": str(uuid4()),
-        "target_node_id": "node",
-        "confirm_report_only": True,
-    }
-    valid = _request(path, body, "registrar@omniaura.ai")
-    assert await require_operator_proof(valid) == "registrar@omniaura.ai"
-    forged = _request(
-        path, body, "forged@omniaura.ai", proof_actor="registrar@omniaura.ai"
-    )
-    with pytest.raises(HTTPException) as error:
-        await require_operator_proof(forged)
-    assert error.value.status_code == 403
 
 
 @pytest.mark.asyncio

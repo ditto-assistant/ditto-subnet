@@ -20,6 +20,17 @@ class InferenceGrantCostGroup(BaseModel):
     embedding_calls: int
     embedding_tokens: int
     embedding_cost_microusd: int
+    decision_calls: int = 0
+    decision_tokens: int = 0
+    decision_cost_microusd: int = 0
+    seed_calls: int = 0
+    seed_prompt_tokens: int = 0
+    seed_completion_tokens: int = 0
+    seed_cost_microusd: int = 0
+    platform_seed_cost_microusd: int = 0
+    miner_seed_cost_microusd: int = 0
+    platform_actual_cost_microusd: int = 0
+    ledger_cost_microusd: int = 0
 
 
 class InferenceGrantCostSnapshot(BaseModel):
@@ -35,5 +46,13 @@ class InferenceGrantCostSnapshot(BaseModel):
     groups: list[InferenceGrantCostGroup]
     total_cost_microusd: int
     unclassified_cost_microusd: int
+    chat_cost_microusd: int = 0
+    embedding_cost_microusd: int = 0
+    decision_cost_microusd: int = 0
+    platform_seed_cost_microusd: int = 0
+    miner_billed_seed_cost_microusd: int = 0
+    platform_actual_cost_microusd: int = 0
+    ledger_cost_microusd: int = 0
+    unclassified_ledger_cost_microusd: int = 0
     grants: int
     unclassified_grants: int

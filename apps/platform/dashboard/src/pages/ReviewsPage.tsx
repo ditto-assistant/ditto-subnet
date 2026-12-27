@@ -5,6 +5,13 @@ import type { JSX } from "solid-js";
 import { HandleBadge } from "../components/ui/HandleBadge";
 import { MinerAvatar } from "../components/ui/MinerAvatar";
 import { API_BASE } from "../lib/config";
+import {
+  ColdkeyDittoLink,
+  DittoLinkBadge,
+  DittoLinkedAccount,
+  PaymentConsent,
+} from "../components/account/ColdkeyDittoLink";
+import type { ColdkeyLink, DittoAccountLink, DittoLinkAvailability } from "../lib/ditto-link";
 import { SubmissionDownload } from "../components/account/SubmissionDownload";
 import { authJSON, HTTPError, postJSON } from "../lib/api";
 import { copyText } from "../lib/copy";
@@ -16,6 +23,8 @@ import {
   setMinerSession,
 } from "../stores/sessionStore";
 import { gateNoteLabel, percentage, postureState } from "../components/evidence/GateEvidence";
+import { eraChangedLabel } from "../components/pipeline/status";
+import type { EraChange } from "../types/pipeline";
 import type { GatePosture, NameHandle } from "../types/leaderboard";
 
 const SCOPES: Array<{ id: string; label: string; hint: string }> = [
@@ -84,17 +93,80 @@ interface MinerMe {
   commands: Array<{ action: string; command: string; reason: string }>;
 }
 
-interface DittoLinkView {
-  miner_hotkey: string;
-  ditto_user_id: string;
-  ditto_email?: string | null;
-  linked_via: "dashboard" | "cli";
+interface DittoLinkStatus extends DittoLinkAvailability {
+  link: DittoAccountLink | null;
+  coldkey_link?: ColdkeyLink | null;
+}
+
+interface SeedBillingRunView {
+  grant_id: string;
+  agent_id: string;
+  agent_name?: string | null;
+  bench_version: number;
+  run_kind: string;
+  seed_model: string;
+  seed_billing_mode: "platform" | "miner_ditto_balance";
+  seed_requests: number;
+  seed_prompt_tokens: number;
+  seed_completion_tokens: number;
+  seed_cost_microusd: number;
+  seed_cost_ceiling_microusd: number;
+  balance_exhausted: boolean;
+  balance_exhausted_at?: string | null;
   created_at: string;
 }
 
-interface DittoLinkStatus {
-  enabled: boolean;
-  link: DittoLinkView | null;
+interface SeedBillingStatus {
+  billing_mode: "platform" | "miner_ditto_balance";
+  seed_lane_enabled: boolean;
+  seed_model?: string | null;
+  platform_default_per_run_cap_microusd: number;
+  platform_max_per_run_cap_microusd: number;
+  linked: boolean;
+  link_source?: "hotkey" | "coldkey" | null;
+  ditto_user_id?: string | null;
+  ditto_email?: string | null;
+  credits_spend_enabled: boolean;
+  paid_seeding_eligible: boolean;
+  ineligible_reason?: string | null;
+  per_run_cap_microusd: number;
+  daily_cap_microusd?: number | null;
+  spent_24h_microusd: number;
+  spent_30d_microusd: number;
+  runs_24h: number;
+  runs_30d: number;
+  balance_paused: boolean;
+  last_balance_exhausted_at?: string | null;
+  ongoing_spend_notice: string;
+  recent_runs: SeedBillingRunView[];
+}
+
+function formatMicroUsd(microusd: number): string {
+  const usd = microusd / 1_000_000;
+  return "$" + (usd >= 0.01 || usd === 0 ? usd.toFixed(2) : usd.toFixed(4));
+}
+
+function parseUsdToMicroUsd(raw: string): number | null {
+  const trimmed = raw.trim().replace(/^\$/, "");
+  if (trimmed === "") return null;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0) return Number.NaN;
+  return Math.round(num * 1_000_000);
+}
+
+function formatRunKind(kind: string): string {
+  switch (kind) {
+    case "canonical_quorum":
+      return "Initial quorum";
+    case "continual_retest":
+      return "Continual retest";
+    case "generator_round":
+      return "Generator / dueling round";
+    case "benchmark_canary":
+      return "Canary";
+    default:
+      return kind.replace(/_/g, " ");
+  }
 }
 
 interface DittoLinkAttempt {
@@ -104,8 +176,9 @@ interface DittoLinkAttempt {
   ditto_user_id?: string | null;
   ditto_email?: string | null;
   miner_hotkey?: string | null;
-  link?: DittoLinkView | null;
   github_proof_attempt_id?: string | null;
+  link?: DittoAccountLink | null;
+  credits_spend_enabled?: boolean;
 }
 
 interface MinerSubmission {
@@ -113,6 +186,8 @@ interface MinerSubmission {
   name: string;
   version?: number | null;
   status: string;
+  /** Set only on an `era_changed` row (SN-485). */
+  era_change?: EraChange | null;
   created_at: string;
 }
 
@@ -311,11 +386,37 @@ export function ReviewsPage(): JSX.Element {
   const presetCode = () => params().get("code") || params().get("login") || "";
   const completeToken = () => params().get("complete") || "";
 
+  // The separate OAuth tab returns here after the Ditto side has decided.
+  // The original tab holds the attempt token and the selected wallet.
+  if (params().get("coldkey-ditto") === "1") {
+    const result = params().get("ditto");
+    const text =
+      result === "confirm"
+        ? "Ditto approved the sign-in. Return to the original tab to confirm with your coldkey."
+        : "Return to the original tab to check the result of your Ditto sign-in.";
+    return (
+      <section class="page active account-page" data-page="reviews">
+        <div class="account-card">
+          <h2>Coldkey sign-in</h2>
+          <p>{text}</p>
+        </div>
+      </section>
+    );
+  }
+
   return (
     <section class="page active account-page" data-page="reviews">
       <Show
         when={minerSession()}
-        fallback={<SignInPanel presetCode={presetCode()} completeToken={completeToken()} />}
+        fallback={
+          <>
+            <SignInPanel presetCode={presetCode()} completeToken={completeToken()} />
+            <div class="account-card" aria-label="Ditto account">
+              <h3>Ditto account</h3>
+              <ColdkeyDittoLink />
+            </div>
+          </>
+        }
       >
         <AccountPanel />
       </Show>
@@ -580,8 +681,10 @@ function AccountPanel(): JSX.Element {
   const [error, setError] = createSignal("");
   const [saved, setSaved] = createSignal("");
   const [dittoLink, setDittoLink] = createSignal<DittoLinkStatus | null>(null);
-  const [dittoNotice, setDittoNotice] = createSignal(readDittoResult());
+  const initialDittoNotice = readDittoResult();
+  const [dittoNotice, setDittoNotice] = createSignal(initialDittoNotice);
   const [dittoBusy, setDittoBusy] = createSignal(false);
+  const [dittoPayments, setDittoPayments] = createSignal(false);
   const [dittoAttempt, setDittoAttempt] = createSignal<DittoLinkAttempt | null>(null);
   let dittoLinkGeneration = 0;
   const proofHintKey = () =>
@@ -609,7 +712,7 @@ function AccountPanel(): JSX.Element {
   }
 
   async function restoreProofHint(
-    link: DittoLinkView,
+    link: DittoAccountLink,
     key: string,
     generation: number,
   ): Promise<void> {
@@ -664,11 +767,17 @@ function AccountPanel(): JSX.Element {
       // A later visit can retry; no command is shown without verification.
     }
   }
+  const [seedBilling, setSeedBilling] = createSignal<SeedBillingStatus | null>(null);
+  const [seedPerRunUsd, setSeedPerRunUsd] = createSignal("0.50");
+  const [seedDailyUsd, setSeedDailyUsd] = createSignal("");
+  const [seedBillingBusy, setSeedBillingBusy] = createSignal(false);
+  const [seedBillingNotice, setSeedBillingNotice] = createSignal("");
 
   createEffect(() => {
     void loadMe();
     void loadDittoLink();
-    const pending = dittoNotice()?.attempt;
+    void loadSeedBilling();
+    const pending = initialDittoNotice?.attempt;
     if (pending) void loadDittoAttempt(pending);
   });
 
@@ -729,6 +838,7 @@ function AccountPanel(): JSX.Element {
       retainProofHint(confirmed);
       setDittoNotice({ ok: confirmed.status === "linked", text: "Ditto account linked." });
       await loadDittoLink();
+      void loadSeedBilling();
     } catch (err) {
       if (generation !== dittoLinkGeneration || key !== proofHintKey()) return;
       setError(err instanceof Error ? err.message : "Could not confirm the Ditto link.");
@@ -764,6 +874,66 @@ function AccountPanel(): JSX.Element {
     }
   }
 
+  async function loadSeedBilling(): Promise<void> {
+    try {
+      const data = await authJSON<unknown>("/me/seed-billing", { headers: sessionAuthHeader() });
+      if (data && typeof data === "object" && !Array.isArray(data) && "billing_mode" in data) {
+        const parsed = data as SeedBillingStatus;
+        setSeedBilling(parsed);
+        setSeedPerRunUsd((parsed.per_run_cap_microusd / 1_000_000).toFixed(2));
+        setSeedDailyUsd(
+          parsed.daily_cap_microusd != null
+            ? (parsed.daily_cap_microusd / 1_000_000).toFixed(2)
+            : "",
+        );
+      } else {
+        setSeedBilling(null);
+      }
+    } catch {
+      setSeedBilling(null);
+    }
+  }
+
+  async function saveSeedBilling(): Promise<void> {
+    const current = seedBilling();
+    if (!current) return;
+    setError("");
+    setSeedBillingNotice("");
+    const perRun = parseUsdToMicroUsd(seedPerRunUsd());
+    if (perRun === null || Number.isNaN(perRun)) {
+      setError("Per-run cap must be a non-negative dollar amount (for example 0.50 or 0).");
+      return;
+    }
+    const daily = parseUsdToMicroUsd(seedDailyUsd());
+    if (daily !== null && Number.isNaN(daily)) {
+      setError("Daily cap must be blank or a non-negative dollar amount.");
+      return;
+    }
+    setSeedBillingBusy(true);
+    try {
+      const updated = await authJSON<SeedBillingStatus>("/me/seed-billing", {
+        method: "PUT",
+        headers: { ...sessionAuthHeader(), "content-type": "application/json" },
+        body: JSON.stringify({
+          per_run_cap_microusd: perRun,
+          daily_cap_microusd: daily,
+        }),
+      });
+      setSeedBilling(updated);
+      setSeedPerRunUsd((updated.per_run_cap_microusd / 1_000_000).toFixed(2));
+      setSeedDailyUsd(
+        updated.daily_cap_microusd != null
+          ? (updated.daily_cap_microusd / 1_000_000).toFixed(2)
+          : "",
+      );
+      setSeedBillingNotice("Seeding spend caps saved.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save seeding spend caps.");
+    } finally {
+      setSeedBillingBusy(false);
+    }
+  }
+
   async function startDittoLink(): Promise<void> {
     setDittoBusy(true);
     setError("");
@@ -774,6 +944,9 @@ function AccountPanel(): JSX.Element {
         body: JSON.stringify({
           client: "dashboard",
           return_to: location.origin + location.pathname + "#/reviews",
+          ...(dittoLink()?.allow_spend_scope === true && dittoPayments()
+            ? { enable_payments: true }
+            : {}),
         }),
       });
       location.assign(started.authorize_url);
@@ -793,8 +966,10 @@ function AccountPanel(): JSX.Element {
       dittoLinkGeneration++;
       setDittoAttempt(null);
       clearProofHint(proofKey);
+      setDittoPayments(false);
       setSaved("Ditto account unlinked.");
       await loadDittoLink();
+      void loadSeedBilling();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not unlink the Ditto account.");
     } finally {
@@ -1015,104 +1190,213 @@ function AccountPanel(): JSX.Element {
           {(status) => (
             <div class="account-card" data-testid="ditto-account-card">
               <h3>Ditto account</h3>
-              <Show when={dittoNotice()}>
-                {(notice) => <p class={notice().ok ? "muted" : "account-error"}>{notice().text}</p>}
-              </Show>
-              <Show when={dittoAttempt()?.status === "authenticated" && dittoAttempt()}>
-                {(attempt) => (
-                  <div data-testid="ditto-link-confirm">
-                    <p>
-                      Link hotkey <span class="mono">{attempt().miner_hotkey}</span> to Ditto
-                      account <strong>{attempt().ditto_email || attempt().ditto_user_id}</strong>?
-                    </p>
-                    <p class="muted">
-                      Only confirm if this is the account you just signed in with and accepted on
-                      the Ditto page. Both sides agree before anything is written: the Ditto account
-                      holder accepts this hotkey there, and you confirm here.
-                    </p>
-                    <button
-                      class="btn"
-                      disabled={dittoBusy()}
-                      onClick={() => void confirmDittoLink()}
-                    >
-                      Confirm link
-                    </button>{" "}
-                    <button class="btn ghost" disabled={dittoBusy()} onClick={declineDittoLink}>
-                      Not me
-                    </button>
-                  </div>
-                )}
-              </Show>
-              <Show
-                when={
-                  dittoAttempt()?.status === "linked" && dittoAttempt()?.github_proof_attempt_id
-                }
-              >
-                {(attemptId) => (
-                  <div>
-                    <p>
-                      GitHub is connected through your Ditto account. If you need a miner GitHub
-                      proof, finish the hotkey signature in your terminal:
-                    </p>
-                    <code>ditto link-github --ditto-attempt {attemptId()}</code>
-                    <p class="muted">
-                      This uses the same sign-in. Existing signed proofs and their history remain
-                      available.
-                    </p>
-                  </div>
-                )}
-              </Show>
-              <Show
-                when={status().link}
-                fallback={
-                  <>
-                    <p class="muted">
-                      Connect Ditto to attach your account and reuse its GitHub connection. The link
-                      lets DittoBench attribute Router inference to your consenting account and
-                      credit Feedback Track contributions to it. No TAO moves. A GitHub miner proof
-                      still needs your hotkey signature; the account is verified by Ditto.
-                    </p>
-                    <Show
-                      when={status().enabled}
-                      fallback={<p class="muted">Linking is not enabled on this deployment yet.</p>}
-                    >
+              <section class="ditto-link-section" aria-label="Hotkey Ditto account">
+                <h4>Hotkey</h4>
+                <Show when={dittoNotice()}>
+                  {(notice) => (
+                    <p class={notice().ok ? "muted" : "account-error"}>{notice().text}</p>
+                  )}
+                </Show>
+                <Show when={dittoAttempt()?.status === "authenticated" && dittoAttempt()}>
+                  {(attempt) => (
+                    <div data-testid="ditto-link-confirm">
+                      <p>
+                        Link hotkey <span class="mono">{attempt().miner_hotkey}</span> to Ditto
+                        account <strong>{attempt().ditto_email || attempt().ditto_user_id}</strong>?{" "}
+                        <DittoLinkBadge enabled={attempt().credits_spend_enabled} />
+                      </p>
+                      <p class="muted">
+                        Only confirm if this is the account you just signed in with and accepted on
+                        the Ditto page. Both sides agree before anything is written: the Ditto
+                        account holder accepts this hotkey there, and you confirm here.
+                      </p>
                       <button
                         class="btn"
                         disabled={dittoBusy()}
-                        onClick={() => void startDittoLink()}
+                        onClick={() => void confirmDittoLink()}
                       >
-                        Connect Ditto
+                        Confirm link
+                      </button>{" "}
+                      <button class="btn ghost" disabled={dittoBusy()} onClick={declineDittoLink}>
+                        Not me
                       </button>
-                    </Show>
-                    <p class="muted">
-                      From a terminal: <code>ditto link-ditto</code> (uses your saved{" "}
-                      <code>ditto login</code> session).
-                    </p>
-                  </>
-                }
-              >
-                {(link) => (
-                  <>
-                    <p>
-                      Linked to <strong>{link().ditto_email || link().ditto_user_id}</strong>
-                      <span class="muted">
-                        {" "}
-                        · via {link().linked_via} · {link().created_at}
-                      </span>
-                    </p>
-                    <p class="muted">
-                      Other hotkeys can link to the same Ditto account; each one signs in on its
-                      own. Unlinking here stops attribution for this hotkey only.
-                    </p>
-                    <button
-                      class="btn ghost"
-                      disabled={dittoBusy()}
-                      onClick={() => void unlinkDitto()}
-                    >
-                      Unlink Ditto account
-                    </button>
-                  </>
-                )}
+                    </div>
+                  )}
+                </Show>
+                <Show
+                  when={
+                    dittoAttempt()?.status === "linked" && dittoAttempt()?.github_proof_attempt_id
+                  }
+                >
+                  {(attemptId) => (
+                    <div>
+                      <p>
+                        GitHub is connected through your Ditto account. If you need a miner GitHub
+                        proof, finish the hotkey signature in your terminal:
+                      </p>
+                      <code>ditto link-github --ditto-attempt {attemptId()}</code>
+                      <p class="muted">
+                        This uses the same sign-in. Existing signed proofs and their history remain
+                        available.
+                      </p>
+                    </div>
+                  )}
+                </Show>
+                <Show
+                  when={status().link}
+                  fallback={
+                    <>
+                      <p class="muted">
+                        Link this hotkey to attribute Router inference and Feedback Track
+                        contributions to your Ditto account.
+                      </p>
+                      <Show
+                        when={status().enabled && dittoAttempt()?.status !== "authenticated"}
+                        fallback={
+                          <Show when={!status().enabled}>
+                            <p class="muted">Linking is not enabled on this deployment yet.</p>
+                          </Show>
+                        }
+                      >
+                        <PaymentConsent
+                          allowed={status().allow_spend_scope}
+                          checked={dittoPayments()}
+                          disabled={dittoBusy()}
+                          onChange={setDittoPayments}
+                        />
+                        <button
+                          class="btn"
+                          disabled={dittoBusy()}
+                          onClick={() => void startDittoLink()}
+                        >
+                          Sign in with Ditto
+                        </button>
+                      </Show>
+                      <p class="muted">
+                        From a terminal: <code>ditto link-ditto</code> (uses your saved{" "}
+                        <code>ditto login</code> session).
+                      </p>
+                    </>
+                  }
+                >
+                  {(link) => (
+                    <>
+                      <DittoLinkedAccount link={link()} />
+                      <button
+                        class="btn ghost"
+                        disabled={dittoBusy()}
+                        onClick={() => void unlinkDitto()}
+                      >
+                        Unlink Ditto account
+                      </button>
+                    </>
+                  )}
+                </Show>
+              </section>
+              <ColdkeyDittoLink
+                linked={status().coldkey_link}
+                enabled={status().enabled}
+                onChange={() => {
+                  void loadDittoLink();
+                  void loadSeedBilling();
+                }}
+              />
+            </div>
+          )}
+        </Show>
+        <Show when={seedBilling()}>
+          {(sb) => (
+            <div class="account-card" data-testid="seed-billing-card">
+              <h3>Seeding inference budget &amp; spend</h3>
+              <p class="muted">{sb().ongoing_spend_notice}</p>
+              <p>
+                Mode:{" "}
+                <strong>
+                  {sb().billing_mode === "miner_ditto_balance"
+                    ? "Miner Ditto credits"
+                    : "Platform-funded"}
+                </strong>
+                <Show when={sb().seed_model}>
+                  <span class="muted"> · model {sb().seed_model}</span>
+                </Show>
+                <span class="muted">
+                  {" "}
+                  · platform max {formatMicroUsd(sb().platform_max_per_run_cap_microusd)}/run
+                </span>
+              </p>
+              <Show when={sb().balance_paused}>
+                <p class="account-error" data-testid="seed-balance-paused">
+                  Paid seeding paused: your linked Ditto credit balance returned HTTP 402
+                  (exhausted). Top up your Ditto credits to resume paid <code>POST /seed</code>{" "}
+                  runs. Uploads, screening, live QA, and emissions continue unaffected.
+                </p>
+              </Show>
+              <Show when={!sb().paid_seeding_eligible && sb().ineligible_reason}>
+                <p class="muted" data-testid="seed-ineligible-note">
+                  {sb().ineligible_reason === "unlinked"
+                    ? "No Ditto account linked — paid POST /seed LLM inference is disabled ($0). Normal mining, hosted embeddings, and live QA are unaffected."
+                    : sb().ineligible_reason === "spend_consent_missing"
+                      ? "Your linked Ditto account does not have credits:spend enabled — re-link with credits:spend to enable paid POST /seed inference."
+                      : sb().ineligible_reason === "per_run_cap_zero"
+                        ? "Paid POST /seed inference is paused because your per-run cap is $0.00."
+                        : sb().ineligible_reason === "daily_cap_reached"
+                          ? "Paid POST /seed inference is paused because your rolling 24h daily cap has been reached."
+                          : "Dedicated POST /seed inference is currently disabled."}
+                </p>
+              </Show>
+              <p class="muted">
+                Last 24h: <strong>{formatMicroUsd(sb().spent_24h_microusd)}</strong> (
+                {sb().runs_24h} runs) · Last 30d:{" "}
+                <strong>{formatMicroUsd(sb().spent_30d_microusd)}</strong> ({sb().runs_30d} runs)
+              </p>
+              <Show when={sb().linked}>
+                <label class="account-field">
+                  Per-run cap (USD, $0.00 pauses paid seeding)
+                  <input
+                    data-testid="seed-per-run-cap-input"
+                    value={seedPerRunUsd()}
+                    onInput={(ev) => setSeedPerRunUsd(ev.currentTarget.value)}
+                    placeholder="0.50"
+                  />
+                </label>
+                <label class="account-field">
+                  Optional rolling 24h daily cap (USD, blank = no daily cap)
+                  <input
+                    data-testid="seed-daily-cap-input"
+                    value={seedDailyUsd()}
+                    onInput={(ev) => setSeedDailyUsd(ev.currentTarget.value)}
+                    placeholder="e.g. 5.00"
+                  />
+                </label>
+                <Show when={seedBillingNotice()}>
+                  <p class="muted">{seedBillingNotice()}</p>
+                </Show>
+                <button
+                  class="btn"
+                  disabled={seedBillingBusy()}
+                  onClick={() => void saveSeedBilling()}
+                >
+                  Save seeding caps
+                </button>
+              </Show>
+              <Show when={sb().recent_runs.length > 0}>
+                <h4>Recent POST /seed runs</h4>
+                <ul class="account-list" data-testid="seed-recent-runs">
+                  <For each={sb().recent_runs}>
+                    {(run) => (
+                      <li>
+                        <strong>{run.agent_name || run.agent_id}</strong>{" "}
+                        <span class="muted">
+                          · {formatRunKind(run.run_kind)} · {run.seed_requests} req ·{" "}
+                          {formatMicroUsd(run.seed_cost_microusd)} /{" "}
+                          {formatMicroUsd(run.seed_cost_ceiling_microusd)}
+                          {run.balance_exhausted ? " · 402 balance exhausted" : ""} ·{" "}
+                          {run.created_at}
+                        </span>
+                      </li>
+                    )}
+                  </For>
+                </ul>
               </Show>
             </div>
           )}
@@ -1128,7 +1412,8 @@ function AccountPanel(): JSX.Element {
                   <li>
                     <a href={"/agent/" + item.agent_id}>{item.name}</a>
                     <span class="muted">
-                      {item.version == null ? "Unversioned" : "v" + item.version} · {item.status} ·{" "}
+                      {item.version == null ? "Unversioned" : "v" + item.version} ·{" "}
+                      {item.status === "era_changed" ? eraChangedLabel(item) : item.status} ·{" "}
                       {item.created_at}
                     </span>
                     <div class="account-submission-actions">

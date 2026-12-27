@@ -121,15 +121,19 @@ def _accepted(claim: BountyClaimView) -> BountyReportAccepted | None:
             BountyReportReceipt(
                 obligation_id=owed.obligation_id,
                 kind=owed.kind,
+                asset=owed.asset,
                 amount_alpha_rao=owed.amount_alpha_rao,
+                amount_credits=owed.amount_credits,
                 round=transfer.round,
                 receipt=transfer.receipt,
+                external_receipt=transfer.external_receipt,
                 simulated=transfer.simulated,
                 settled_at=transfer.settled_at,
             )
             for owed in claim.obligations
             for transfer in owed.transfers
-            if transfer.state == "confirmed" and transfer.receipt is not None
+            if transfer.state == "confirmed"
+            and (transfer.receipt is not None or transfer.external_receipt is not None)
         ],
     )
 
@@ -144,6 +148,7 @@ def _claim(claim: BountyClaimView) -> BountyReportClaim:
         outcome=claim.slot_status if claim.state == "claimed" else claim.state,
         fee=_fee(claim),
         award_alpha_rao=award.amount_alpha_rao if award else 0,
+        award_credits=(award.amount_credits or 0) if award else 0,
         award_state=award.state if award else None,
         attribution=award.attribution if award else None,
         submissions=len(claim.submissions),
@@ -161,20 +166,52 @@ def _awards_within_pools(detail: BountyDetail, claims: list[BountyClaimView]) ->
     every award recorded before it and its own amount. Awards recorded at the
     same instant count against each other, so a tie never hides an over-award.
     """
-    pools = {r.revision: r.terms.reward_pool_alpha_rao for r in detail.revisions}
+    pools_alpha = {r.revision: r.terms.reward_pool_alpha_rao for r in detail.revisions}
+    pools_credits = {
+        r.revision: r.terms.reward_pool_credits or 0 for r in detail.revisions
+    }
     awards = [(c.revision, award) for c in claims if (award := _award(c)) is not None]
-    return all(
-        sum(o.amount_alpha_rao for _, o in awards if o.created_at <= award.created_at)
-        <= pools[revision]
-        for revision, award in awards
-    )
+    for revision, award in awards:
+        if award.asset == "ditto_credits":
+            total_credits = sum(
+                o.amount_credits or 0
+                for _, o in awards
+                if o.asset == "ditto_credits" and o.created_at <= award.created_at
+            )
+            if total_credits > pools_credits[revision]:
+                return False
+        else:
+            total_alpha = sum(
+                o.amount_alpha_rao
+                for _, o in awards
+                if o.asset == "alpha" and o.created_at <= award.created_at
+            )
+            if total_alpha > pools_alpha[revision]:
+                return False
+    return True
 
 
 def _signed_pools(detail: BountyDetail, claims: list[BountyClaimView]) -> str:
     """The bounds ``_awards_within_pools`` checks: each awarded claim's pool."""
-    pools = {r.revision: r.terms.reward_pool_alpha_rao for r in detail.revisions}
+    revs = {r.revision: r.terms for r in detail.revisions}
     signed = sorted({c.revision for c in claims if _award(c) is not None})
-    return ", ".join(f"{pools[revision]} in revision {revision}" for revision in signed)
+    parts = []
+    for revision in signed:
+        terms = revs[revision]
+        if terms.payout_asset == "ditto_credits":
+            parts.append(
+                f"{terms.reward_pool_credits or 0} credits in revision {revision}"
+            )
+        else:
+            parts.append(f"{terms.reward_pool_alpha_rao} in revision {revision}")
+    return ", ".join(parts)
+
+
+def _transfer_has_receipt(transfer: object) -> bool:
+    asset = getattr(transfer, "asset", "alpha")
+    if asset == "ditto_credits":
+        return getattr(transfer, "external_receipt", None) is not None
+    return getattr(transfer, "receipt", None) is not None
 
 
 def _checks(
@@ -185,8 +222,16 @@ def _checks(
     paid = [claim for claim in claims if claim.claimed_at is not None]
     awards = [o for o in obligations if o.kind == "award"]
     awarded = sum(o.amount_alpha_rao for o in awards)
+    awarded_credits = sum(o.amount_credits or 0 for o in awards)
     confirmed = [t for t in transfers if t.state == "confirmed"]
     signed = _signed_pools(detail, claims)
+    award_summary = (
+        f"{awarded_credits} ditto credits awarded"
+        if awarded_credits and not awarded
+        else f"{awarded} alpha rao and {awarded_credits} ditto credits awarded"
+        if awarded_credits
+        else f"{awarded} alpha rao awarded"
+    )
     return [
         BountyReportCheck(
             name="awards_within_pool",
@@ -194,10 +239,9 @@ def _checks(
             # The bound checked is the pool each claim signed, which a later
             # revision never changes, so the current pool is not evidence.
             detail=(
-                f"{awarded} alpha rao awarded, each bounded by the pool its claim "
-                f"signed: {signed}"
+                f"{award_summary}, each bounded by the pool its claim signed: {signed}"
                 if signed
-                else f"{awarded} alpha rao awarded"
+                else award_summary
             ),
         ),
         BountyReportCheck(
@@ -239,7 +283,7 @@ def _checks(
         ),
         BountyReportCheck(
             name="confirmed_transfers_have_receipts",
-            ok=all(t.receipt is not None for t in confirmed),
+            ok=all(_transfer_has_receipt(t) for t in confirmed),
             detail=f"{len(confirmed)} confirmed transfers",
         ),
         BountyReportCheck(
@@ -341,8 +385,14 @@ def bounty_report(
         payments_returned=_amount([o for o in returned if o.state == "confirmed"]),
         payments_return_owed=_amount([o for o in returned if o.state != "confirmed"]),
         reward_pool_alpha_rao=summary.reward_pool_alpha_rao,
+        payout_asset=summary.payout_asset,
+        reward_pool_credits=summary.reward_pool_credits,
         awarded=_amount(awards),
         awards_paid=_amount([o for o in awards if o.state == "confirmed"]),
+        awarded_credits=sum(o.amount_credits or 0 for o in awards),
+        awards_paid_credits=sum(
+            o.amount_credits or 0 for o in awards if o.state == "confirmed"
+        ),
         transfers=dict(Counter(t.state for t in transfers)),
         decisions=dict(
             Counter(s.decision for s in submissions if s.decision is not None)

@@ -91,23 +91,6 @@ func TestValidateRejectsBrokenCases(t *testing.T) {
 	}
 }
 
-// The reference cases must credit an ordinary prose answer from an agent that
-// retrieved the right fact, not just the canonical slot string.
-func TestReferenceCasesCreditProseAnswers(t *testing.T) {
-	p := ReferencePack(5, testHotkey)
-	for _, c := range p.Cases {
-		mc := c.GradingCase()
-		prose := "Based on what you told me, it's " + goldResponse(mc, mc.AnswerKind) + "."
-		if s := grade.Memory(mc, protocol.RunResponse{FinalText: prose}).Score; s < correctLine {
-			t.Errorf("%s: prose answer %q scored %.2f", c.ID, prose, s)
-		}
-		wrong := "It's " + c.DistractorAnswers[0] + "."
-		if s := grade.Memory(mc, protocol.RunResponse{FinalText: wrong}).Score; s >= correctLine {
-			t.Errorf("%s: distractor prose %q scored %.2f", c.ID, wrong, s)
-		}
-	}
-}
-
 func TestMoneyCaseGrounding(t *testing.T) {
 	p := ReferencePack(5, testHotkey)
 	p.MemoryWaves[2].Pairs = append(p.MemoryWaves[2].Pairs, protocol.MemoryPair{
@@ -142,12 +125,28 @@ func TestGroupThousands(t *testing.T) {
 	}
 }
 
-func TestTheSameQuestionMayBeAskedAgainAfterALaterWave(t *testing.T) {
-	p := ReferencePack(1, testHotkey)
-	p.Cases[1].UserID = p.Cases[0].UserID
-	p.Cases[1].Question = p.Cases[0].Question
-	p.Cases[1].RunAfterWave = p.Cases[0].RunAfterWave + 1
-	if r := Validate(p); hasRule(r, "", "duplicate_question") {
-		t.Fatalf("a question re-asked after a later wave was refused: %+v", r.Issues)
+func TestGroundingReadsNumbersByThePackPolicy(t *testing.T) {
+	build := func(version int) Pack {
+		p := ReferencePack(5, testHotkey)
+		p.GradingBenchVersion = version
+		p.MemoryWaves[2].Pairs = append(p.MemoryWaves[2].Pairs, protocol.MemoryPair{
+			PairID: "jar-count", SessionID: "s99", Timestamp: "2026-02-01T10:00:00Z",
+			Prompt:   "Counted the coins in the jar: 138, so the trip fund is growing.",
+			Response: "Noted.",
+		})
+		p.Cases = append(p.Cases, Case{
+			MemoryCase: protocol.MemoryCase{
+				ID: "jar-coins", QuestionType: "single-session-user", Question: "How many coins were in the jar?",
+				ExpectedAnswer: "138",
+			},
+			RunAfterWave: 2, EvidencePairIDs: []string{"jar-count"},
+		})
+		return p
+	}
+	if r := Validate(build(GradingBenchVersionV18)); hasRule(r, "jar-coins", "grounding") {
+		t.Fatalf("v18 refused a number followed by a comma: %+v", r.Issues)
+	}
+	if r := Validate(build(GradingBenchVersion)); !hasRule(r, "jar-coins", "grounding") {
+		t.Fatalf("v13 grounding changed: %+v", r.Issues)
 	}
 }

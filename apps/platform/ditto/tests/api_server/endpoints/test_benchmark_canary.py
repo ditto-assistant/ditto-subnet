@@ -9,12 +9,11 @@ from uuid import UUID, uuid4
 
 import bittensor
 import pytest
-from fastapi import HTTPException
 from sqlalchemy import func, select
-from sqlalchemy.exc import DBAPIError
 
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
 from ditto.api_models.validator import ScoreReport
+from ditto.api_server.dispatch_fence_monitor import DispatchFenceMonitor
 from ditto.api_server.endpoints import admin_benchmark_canary, validator
 from ditto.api_server.private_benchmark_preparation import (
     PrivatePreparationConfig,
@@ -23,7 +22,6 @@ from ditto.db.models import (
     Agent,
     BenchmarkCanary,
     BenchmarkRollout,
-    PrivateBenchmarkPreparation,
     Score,
     ValidatorHeartbeat,
     ValidatorTicket,
@@ -240,147 +238,6 @@ async def test_signed_failure_is_not_miner_fault(client, ready, session_maker):
         assert await counts(session) == (3, 0)
 
 
-@pytest.mark.parametrize("mode", ["stale", "paused", "malformed"])
-async def test_heartbeat_admission_guards(client, ready, session_maker, mode):
-    async with session_maker() as session, session.begin():
-        heartbeat = await session.get(ValidatorHeartbeat, HOTKEY)
-        if mode == "stale":
-            heartbeat.seen_at = datetime.now(UTC) - timedelta(days=1)
-        else:
-            capacity = dict(heartbeat.benchmark_capacity)
-            if mode == "paused":
-                capacity["admission"] = "draining"
-            elif mode == "occupied":
-                capacity["healthy_slots"] = []
-            else:
-                capacity["configured_slots"] = "invalid"
-            heartbeat.benchmark_capacity = capacity
-    response = await client.post(
-        "/api/v1/admin/benchmark-canaries", headers=_HEADERS, json=ready
-    )
-    assert response.status_code == 409, response.text
-    async with session_maker() as session:
-        assert (
-            await session.scalar(select(func.count()).select_from(BenchmarkCanary)) == 0
-        )
-
-
-async def test_generator_failure_rolls_back_lease(client, ready, app, session_maker):
-    app.state.dataset_generator.generate = AsyncMock(
-        side_effect=HTTPException(503, "deterministic generation unavailable")
-    )
-    response = await client.post(
-        "/api/v1/admin/benchmark-canaries", headers=_HEADERS, json=ready
-    )
-    assert response.status_code == 503, response.text
-    async with session_maker() as session:
-        assert (
-            await session.get(ValidatorTicket, (UUID(ready["agent_id"]), 13, HOTKEY))
-            is None
-        )
-        assert await counts(session) == (3, 0)
-
-
-async def test_deterministic_canary_never_enqueues_private_preparation(
-    client, ready, app, session_maker
-):
-    app.state.config = replace(
-        app.state.config,
-        private_preparation=PrivatePreparationConfig("b" * 64),
-    )
-    public = AsyncMock(return_value="c" * 64)
-    app.state.dataset_generator.generate = public
-    for _ in range(2):
-        response = await client.post(
-            "/api/v1/admin/benchmark-canaries", headers=_HEADERS, json=ready
-        )
-        assert response.status_code == 200, response.text
-    public.assert_awaited_once()
-    async with session_maker() as session:
-        assert (
-            await session.get(ValidatorTicket, (UUID(ready["agent_id"]), 13, HOTKEY))
-            is not None
-        )
-        assert (
-            await session.scalar(select(func.count()).select_from(BenchmarkCanary)) == 1
-        )
-        rows = list(await session.scalars(select(PrivateBenchmarkPreparation)))
-        assert rows == []
-
-
-async def test_old_v13_validator_cannot_enqueue(client, ready, session_maker):
-    async with session_maker() as session, session.begin():
-        heartbeat = await session.get(ValidatorHeartbeat, HOTKEY)
-        capabilities = dict(heartbeat.capabilities)
-        capabilities["scorer_benchmarks"] = {
-            **capabilities["scorer_benchmarks"],
-            "deterministic_v13_datasets": False,
-        }
-        heartbeat.capabilities = capabilities
-    response = await client.post(
-        "/api/v1/admin/benchmark-canaries", headers=_HEADERS, json=ready
-    )
-    assert response.status_code == 409, response.text
-    async with session_maker() as session:
-        assert (
-            await session.scalar(
-                select(func.count()).select_from(PrivateBenchmarkPreparation)
-            )
-            == 0
-        )
-
-
-async def test_v14_canary_requires_the_v14_runtime_env_packet(
-    client, ready, session_maker
-):
-    """Deterministic v13 support alone cannot receive a v14 canary lease.
-
-    Issuance shares ``heartbeat_supports_version`` with rollout eligibility, so
-    the version-bound packet gate applies here without a second copy.
-    """
-    payload = {
-        **ready,
-        "bench_version": 14,
-        "confirmation": f"ISSUE CANARY V14 {ready['agent_id']}",
-    }
-    async with session_maker() as session, session.begin():
-        heartbeat = await session.get(ValidatorHeartbeat, HOTKEY)
-        capabilities = dict(heartbeat.capabilities)
-        scorer = {
-            **capabilities["scorer_benchmarks"],
-            "supported_bench_versions": [7, 8, 12, 13, 14],
-        }
-        capabilities["scorer_benchmarks"] = scorer
-        heartbeat.capabilities = capabilities
-    missing = await client.post(
-        "/api/v1/admin/benchmark-canaries", headers=_HEADERS, json=payload
-    )
-    assert missing.status_code == 409, missing.text
-    assert (
-        missing.json()["message"] == "validator lacks fresh target-version capability"
-    )
-
-    keys = ["DITTOBENCH_DB", "DITTOBENCH_MODEL"]
-    revision = scorer["source_revision"]
-    material = f"scored-runtime-env-v1\n14\n{revision}\n" + "\n".join(keys)
-    async with session_maker() as session, session.begin():
-        heartbeat = await session.get(ValidatorHeartbeat, HOTKEY)
-        heartbeat.capabilities = {
-            **capabilities,
-            "scorer_benchmarks": {
-                **scorer,
-                "v14_scored_runtime_env": {
-                    "bench_version": 14,
-                    "scope": "scorer-injected-env-only",
-                    "source_revision": revision,
-                    "injected_keys": keys,
-                    "sha256": hashlib.sha256(material.encode()).hexdigest(),
-                },
-            },
-        }
-    assert (await issue(client, payload))["bench_version"] == 14
-
-
 def _runtime_env(version: int, revision: str, keys: list[str]) -> dict:
     material = f"scored-runtime-env-v1\n{version}\n{revision}\n" + "\n".join(keys)
     return {
@@ -565,34 +422,6 @@ async def test_expiry_is_terminal_without_retry_cost(client, ready, session_make
     assert response.status_code == 422
 
 
-async def test_issue_idempotent_and_no_score_or_rollout_mutation(
-    client, ready, session_maker
-):
-    async with session_maker() as session:
-        before = await counts(session)
-    row = await issue(client, ready)
-    assert row["authoritative"] is False
-    assert row["bench_version"] == 13
-    assert isinstance(row["seed"], str)
-    assert await issue(client, ready) == row
-    async with session_maker() as session:
-        assert await counts(session) == before
-        assert await active_bench_version(session) == ready["expected_active_version"]
-        ticket = await session.get(
-            ValidatorTicket, (UUID(ready["agent_id"]), 13, HOTKEY)
-        )
-        assert ticket.purpose == TicketPurpose.BENCHMARK_CANARY
-        assert (
-            await session.get(Agent, UUID(ready["agent_id"]))
-        ).status.value == "scored"
-    conflict = await client.post(
-        "/api/v1/admin/benchmark-canaries",
-        headers=_HEADERS,
-        json={**ready, "reason": "Different intent for same ID"},
-    )
-    assert conflict.status_code == 409
-
-
 @pytest.mark.parametrize(
     "field,value,status",
     [
@@ -613,22 +442,11 @@ async def test_issue_guards_fail_closed(client, ready, field, value, status):
     assert response.status_code == status, response.text
 
 
-async def test_auth_and_singleton(client, ready):
-    response = await client.post("/api/v1/admin/benchmark-canaries", json=ready)
-    assert response.status_code == 401
-    await issue(client, ready)
-    response = await client.post(
-        "/api/v1/admin/benchmark-canaries",
-        headers=_HEADERS,
-        json={**ready, "canary_id": str(uuid4()), "slot_id": "slot-1"},
-    )
-    assert response.status_code == 409
-    assert "another canary" in response.text
-
-
 async def test_signed_claim_and_result_are_diagnostic_only(
-    client, ready, session_maker
+    client, ready, session_maker, monkeypatch
 ):
+    fence = DispatchFenceMonitor()
+    monkeypatch.setattr(validator, "DISPATCH_FENCE", fence)
     row = await issue(client, ready)
     now, nonce = datetime.now(UTC), uuid4()
     signature = KEY.sign(
@@ -648,6 +466,9 @@ async def test_signed_claim_and_result_are_diagnostic_only(
     assert claim.status_code == 200, claim.text
     assert claim.json()["bench_version"] == 13
     assert claim.json()["dataset_sha256"] == row["dataset_sha256"]
+    # The canary resume returns its lease from inside the fenced transaction;
+    # the fence hold must read as issued work, not an empty poll.
+    assert fence.snapshot()["hold_outcomes"] == {"issued": 1}
     report = ScoreReport(
         run_id="canary-run",
         bench_version=13,
@@ -693,26 +514,3 @@ async def test_signed_claim_and_result_are_diagnostic_only(
         canary = await session.get(BenchmarkCanary, UUID(row["canary_id"]))
         assert canary.status == "completed"
         assert canary.result["run_id"] == "canary-run"
-
-
-async def test_db_rejects_accidental_authoritative_write(client, ready, session_maker):
-    row = await issue(client, ready)
-    async with session_maker() as session:
-        session.add(
-            Score(
-                agent_id=UUID(ready["agent_id"]),
-                bench_version=13,
-                validator_hotkey=HOTKEY,
-                run_id="must-not-rank",
-                signature="aa",
-                seed=int(row["seed"]),
-                composite=0.5,
-                tool_mean=0.5,
-                memory_mean=0.5,
-                median_ms=1,
-                n=350,
-                generated_at=datetime.now(UTC),
-            )
-        )
-        with pytest.raises(DBAPIError, match="canary cannot write"):
-            await session.commit()

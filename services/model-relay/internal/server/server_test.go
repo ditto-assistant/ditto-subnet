@@ -11,8 +11,6 @@ import (
 
 	"github.com/ditto-assistant/model-relay/internal/config"
 	"github.com/ditto-assistant/model-relay/internal/server"
-
-	"github.com/ditto-assistant/model-relay/internal/metrics"
 )
 
 func testConfig() *config.Config {
@@ -37,31 +35,47 @@ func newTestServer(opts ...server.Option) http.Handler {
 	return s.Handler()
 }
 
-func TestMetricsEndpointShape(t *testing.T) {
-	// Unlike the Python client, client_golang only exposes a labeled family
-	// once it has at least one child; touch the one counter the relay
-	// request paths increment so the family (and its exact name and labels)
-	// is asserted here.
-	metrics.AdmissionAtCapacity.WithLabelValues(metrics.LaneChat, metrics.ScopePerTicket).Add(0)
-
-	h := newTestServer()
-	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+func TestMetricsExposeOnlyLoadedDaniLabsBindingMetadata(t *testing.T) {
+	cfg := testConfig()
+	cfg.Inference.DaniLabsAPIKey = "secret-that-must-not-be-exposed"
+	cfg.Inference.DaniLabsTrialScope = "canary"
+	cfg.Inference.DaniLabsTrialUntil = "2026-11-11T16:00:00Z"
+	cfg.DittoRouter.Enabled = true
+	cfg.DittoRouter.APIKey = "router-secret-that-must-not-be-exposed"
+	cfg.DittoRouter.Lanes = []string{config.DittoRouterLaneCompetition}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := server.New(cfg, logger, nil, nil, "deadbeef").Handler()
 	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.RemoteAddr = "127.0.0.1:12345"
 	h.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status: %d", rec.Code)
-	}
-	ct := rec.Header().Get("Content-Type")
-	if !strings.HasPrefix(ct, "text/plain") || !strings.Contains(ct, "version=0.0.4") {
-		t.Fatalf("prometheus exposition content type expected, got %q", ct)
-	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "ditto_inference_admission_at_capacity_total") {
-		t.Fatalf("admission counter family must be declared in exposition")
+	for _, want := range []string{
+		"ditto_danilabs_binding_key_present 1\n",
+		"ditto_danilabs_binding_scope 1\n",
+		"ditto_danilabs_binding_router_competition 1\n",
+		"ditto_danilabs_binding_deadline_seconds 1.7944128e+09\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing metric %q", want)
+		}
 	}
-	if rec.Header().Get("X-Request-ID") == "" {
-		t.Fatalf("middleware must echo X-Request-ID on /metrics too")
+	if strings.Contains(body, cfg.Inference.DaniLabsAPIKey) || strings.Contains(body, cfg.DittoRouter.APIKey) {
+		t.Fatal("metrics exposed credential")
+	}
+	cfg.DittoRouter.APIKey = ""
+	withoutRouterKey := httptest.NewRecorder()
+	server.New(cfg, logger, nil, nil, "deadbeef").Handler().ServeHTTP(withoutRouterKey, req)
+	if !strings.Contains(withoutRouterKey.Body.String(), "ditto_danilabs_binding_router_competition 0\n") {
+		t.Fatal("router without a key must not report an active competition lane")
+	}
+	remote := httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.RemoteAddr = "192.0.2.1:12345"
+	req.Header.Set("X-Forwarded-For", "127.0.0.1")
+	h.ServeHTTP(remote, req)
+	if strings.Contains(remote.Body.String(), "ditto_danilabs_binding_") {
+		t.Fatal("remote caller received private binding metadata")
 	}
 }
 

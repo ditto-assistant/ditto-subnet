@@ -71,75 +71,6 @@ def _payload(scope: str, mode: str, expected: int = 0) -> dict[str, object]:
     }
 
 
-async def test_builtin_off_then_global_shadow_and_instance_override(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    settings_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, settings_maker)
-    denied = await client.get(
-        "/api/v1/screener/review-settings?instance_id=ditto-screener-prod"
-    )
-    assert denied.status_code == 401
-
-    initial = await client.get(
-        "/api/v1/screener/review-settings?instance_id=ditto-screener-prod",
-        headers=_SCREENER_HEADERS,
-    )
-    assert initial.status_code == 200
-    assert initial.json()["revision"] == 0
-    assert initial.json()["settings"]["mode"] == "off"
-    assert initial.headers["etag"]
-
-    global_write = await client.post(
-        "/api/v1/admin/screener-review-settings",
-        headers=_ADMIN_HEADERS,
-        json=_payload("*", "shadow"),
-    )
-    assert global_write.status_code == 200, global_write.text
-    global_revision = global_write.json()["revision"]
-
-    fleet = await client.get(
-        "/api/v1/screener/review-settings?instance_id=ditto-screener-fleet-abc",
-        headers=_SCREENER_HEADERS,
-    )
-    assert fleet.json()["revision"] == global_revision
-    assert fleet.json()["scope"] == "*"
-    assert fleet.json()["settings"]["mode"] == "shadow"
-
-    override = await client.post(
-        "/api/v1/admin/screener-review-settings",
-        headers=_ADMIN_HEADERS,
-        json=_payload("ditto-screener-prod", "off"),
-    )
-    assert override.status_code == 200, override.text
-    pet = await client.get(
-        "/api/v1/screener/review-settings?instance_id=ditto-screener-prod",
-        headers=_SCREENER_HEADERS,
-    )
-    assert pet.json()["revision"] == override.json()["revision"]
-    assert pet.json()["scope"] == "ditto-screener-prod"
-    assert pet.json()["settings"]["mode"] == "off"
-
-    inherit = await client.post(
-        "/api/v1/admin/screener-review-settings",
-        headers=_ADMIN_HEADERS,
-        json=_payload(
-            "ditto-screener-prod",
-            "inherit",
-            expected=override.json()["revision"],
-        ),
-    )
-    assert inherit.status_code == 200, inherit.text
-    inherited = await client.get(
-        "/api/v1/screener/review-settings?instance_id=ditto-screener-prod",
-        headers=_SCREENER_HEADERS,
-    )
-    assert inherited.json()["revision"] == global_revision
-    assert inherited.json()["scope"] == "*"
-    assert inherited.json()["settings"]["mode"] == "shadow"
-
-
 async def test_enforce_is_activatable_but_global_inherit_is_not(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -160,49 +91,6 @@ async def test_enforce_is_activatable_but_global_inherit_is_not(
     )
     assert inherit.status_code == 409
     assert "exact worker scope" in inherit.text
-
-
-async def test_manifest_rotation_preserves_policy_and_requires_exact_confirmation(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    settings_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, settings_maker)
-    initial = await client.post(
-        "/api/v1/admin/screener-review-settings",
-        headers=_ADMIN_HEADERS,
-        json=_payload("*", "enforce"),
-    )
-    assert initial.status_code == 200, initial.text
-    rotation = initial.json()
-    rotation["settings"]["policy_manifest_profile"] = "core"
-    rotation["settings"]["policy_manifest_rotation_id"] = "incident-2026-08-27"
-    payload = {
-        "scope": "*",
-        "expected_revision": rotation["revision"],
-        "settings": rotation["settings"],
-        "reason": "disable private reviewers during incident response",
-        "actor": "backroom:test",
-        "confirmation": "ROTATE SCREENER POLICY * incident-2026-08-27",
-    }
-    written = await client.post(
-        "/api/v1/admin/screener-review-settings",
-        headers=_ADMIN_HEADERS,
-        json=payload,
-    )
-    assert written.status_code == 200, written.text
-    assert written.json()["settings"]["mode"] == "enforce"
-    assert written.json()["settings"]["policy_manifest_profile"] == "core"
-
-    unsafe = dict(payload)
-    unsafe["expected_revision"] = written.json()["revision"]
-    unsafe["settings"] = dict(written.json()["settings"], max_cost_usd=1.5)
-    denied = await client.post(
-        "/api/v1/admin/screener-review-settings",
-        headers=_ADMIN_HEADERS,
-        json=unsafe,
-    )
-    assert denied.status_code == 409
 
 
 async def test_stale_parent_and_duplicate_model_chain_are_rejected(

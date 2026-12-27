@@ -1,6 +1,6 @@
 // The submission-pipeline page. The top is the pipeline theater: the same
 // flow told as three acts (a factory that builds each submission into its
-// Paper Ditto, airport-style screening, and the scoring arena), each with its
+// Ditto Pixel, airport-style screening, and the scoring arena), each with its
 // authoritative counts and cast. Beneath it the atlas map (board, rescreen
 // notice, deferred source review branch) stays as the stage-by-stage
 // manifest with every row, filter and link. Every panel consumes exactly ONE

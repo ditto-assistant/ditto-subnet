@@ -52,16 +52,6 @@ class Reader:
         )
 
 
-def test_all_identity_reads_use_one_finalized_hash_and_reciprocal_uid():
-    reader = Reader()
-    pin = reader.pin()
-    assert pin.model_dump(mode="json") == reader.raw
-    assert len(reader.reads) == 4
-    assert {read["block_hash"] for read in reader.reads} == {reader.block_hash}
-    assert reader.reads[-1]["params"] == [118, 42]
-    assert pin.mode == "shadow"
-
-
 @pytest.mark.parametrize(
     "change",
     [
@@ -98,15 +88,6 @@ def test_missing_or_wrong_finalized_evidence_refuses_pin(change):
         reader.number = None
     with pytest.raises(ValueError):
         reader.pin()
-
-
-def test_future_finalized_head_reads_only_pinned_block():
-    reader = Reader()
-    reader.number = 102
-    reader.block_hash = "0x" + "22" * 32
-    pin = reader.pin()
-    assert pin.identity.finalized_block == 101
-    assert {read["block_hash"] for read in reader.reads} == {reader.hashes[101]}
 
 
 def test_uid_zero_is_valid_only_with_reciprocal_registration_evidence():

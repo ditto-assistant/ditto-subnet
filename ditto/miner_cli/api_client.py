@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 from typing import IO, Any
+from urllib.parse import quote
 from uuid import UUID
 
 import httpx
@@ -72,6 +73,11 @@ from ditto.api_models.contributor_identity import (
     GithubUnlinkRequest,
 )
 from ditto.api_models.miner_ditto_link import (
+    ColdkeyDittoLinkConfirmRequest,
+    ColdkeyDittoLinkResponse,
+    ColdkeyDittoLinkSignedRequest,
+    ColdkeyDittoLinkStartRequest,
+    ColdkeyDittoLinkStartResponse,
     MinerDittoLinkAttemptResponse,
     MinerDittoLinkResponse,
     MinerDittoLinkStartRequest,
@@ -79,6 +85,10 @@ from ditto.api_models.miner_ditto_link import (
 )
 from ditto.api_models.miner_logs import (
     MinerHarnessLogsResponse,
+)
+from ditto.api_models.miner_seed_billing import (
+    MinerSeedBillingResponse,
+    MinerSeedBillingUpdateRequest,
 )
 from ditto.miner_cli.errors import (
     AgentNotFoundError,
@@ -94,6 +104,8 @@ from ditto.miner_cli.errors import (
     PaymentRecoveryExpiredError,
     PaymentReplayedError,
     PreCheckRejectedError,
+    ReadmissionPaymentRejectedError,
+    ReadmissionUnavailableError,
     SubmissionCooldownError,
     TransientApiError,
     UploadAgentRejectedError,
@@ -417,7 +429,51 @@ class ApiClient:
             raise AttestationRejectedError(_format_error(response, prefix="owner-link"))
         return OwnerLinkResponse.model_validate(response.json())
 
-    # ---- /generator (generator competition, shadow) ---------------------
+    # ---- /readmission (SN-485) ------------------------------------------
+
+    def post_readmission_check(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Pre-payment readmission check; ``ok=False`` is returned, not raised.
+
+        Raises :class:`ReadmissionUnavailableError` on a Platform without the
+        endpoint, so nothing is ever paid against one.
+        """
+        response = self._request("POST", "/api/v1/readmission/check", json=body)
+        if response.status_code == 404:
+            raise ReadmissionUnavailableError(
+                "this Platform does not offer readmission yet; no payment was sent"
+            )
+        if response.status_code in _RETRYABLE_UPLOAD_STATUS_CODES:
+            raise TransientApiError(_format_error(response, prefix="readmission check"))
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="readmission check"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    def post_readmission_commit(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Commit a paid readmission: admitted, or credited when refused after
+        payment. A definitive proof refusal raises
+        :class:`ReadmissionPaymentRejectedError`."""
+        response = self._request(
+            "POST",
+            "/api/v1/readmission/commit",
+            json=body,
+            timeout=UPLOAD_TIMEOUT_S,
+        )
+        if response.status_code != 200:
+            message = _format_error(response, prefix="readmission")
+            if (
+                response.status_code == 402
+                and _safe_envelope(response).get("error_code")
+                in _DEFINITIVE_GENERATOR_PAYMENT_CODES
+            ):
+                raise ReadmissionPaymentRejectedError(message)
+            if response.status_code in _RETRYABLE_UPLOAD_STATUS_CODES:
+                raise TransientApiError(message)
+            raise ApiResponseError(message)
+        result: dict[str, Any] = response.json()
+        return result
+
+    # ---- /generator (generator competition) -----------------------------
 
     def post_generator_submission(self, body: dict[str, Any]) -> dict[str, Any]:
         response = self._request("POST", "/api/v1/generator/submissions", json=body)
@@ -475,6 +531,223 @@ class ApiClient:
         response = self._request("GET", "/api/v1/generator/board")
         if response.status_code != 200:
             raise ApiResponseError(_format_error(response, prefix="generator board"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_generator_submission(self, *, submission_id: str) -> dict[str, Any]:
+        response = self._request(
+            "GET", f"/api/v1/generator/submissions/{submission_id}"
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="generator submission")
+            )
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_generator_queue(self) -> dict[str, Any]:
+        response = self._request("GET", "/api/v1/generator/queue")
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="generator queue"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    def list_generator_rounds(
+        self, *, limit: int = 10, offset: int = 0
+    ) -> dict[str, Any]:
+        response = self._request(
+            "GET",
+            "/api/v1/generator/rounds",
+            params={"limit": limit, "offset": offset},
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="generator rounds"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_generator_round(self, *, round_index: int) -> dict[str, Any]:
+        response = self._request("GET", f"/api/v1/generator/rounds/{round_index}")
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="generator round"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    # ---- /public/popi (Proof of Product Improvement) ---------------------
+
+    def get_popi_leaderboard(self, *, limit: int = 100) -> dict[str, Any]:
+        """Fetch the public PoPI/PoBI leaderboard and dynamic burn summary."""
+        response = self._request(
+            "GET",
+            "/api/v1/public/popi/leaderboard",
+            params={"limit": limit},
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="popi leaderboard"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_popi_capabilities(
+        self,
+        *,
+        track: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Fetch the Public Shipped-Capabilities Catalog."""
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        if track is not None:
+            params["track"] = track
+        response = self._request(
+            "GET",
+            "/api/v1/public/popi/capabilities",
+            params=params,
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="popi capabilities"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_popi_receipts(
+        self,
+        *,
+        track: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Fetch active public PoPI receipts with their impact labels."""
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        if track is not None:
+            params["track"] = track
+        response = self._request("GET", "/api/v1/public/popi/receipts", params=params)
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="popi receipts"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_popi_evaluations(
+        self,
+        *,
+        submission_id: str,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Fetch public PoPI evaluation and rejection records for a submission."""
+        encoded = quote(submission_id, safe="")
+        response = self._request(
+            "GET",
+            f"/api/v1/public/popi/evaluations/{encoded}",
+            params={"limit": limit, "offset": offset},
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(_format_error(response, prefix="popi evaluations"))
+        result: dict[str, Any] = response.json()
+        return result
+
+    # ---- /model-context (CPM competition, shadow) ------------------------
+
+    def get_model_context_upload_terms(
+        self, *, hotkey: str | None = None
+    ) -> dict[str, Any]:
+        params = {"hotkey": hotkey} if hotkey is not None else None
+        response = self._request(
+            "GET", "/api/v1/model-context/upload-terms", params=params
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="model-context upload terms")
+            )
+        result: dict[str, Any] = response.json()
+        return result
+
+    def post_model_context_submission(self, body: dict[str, Any]) -> dict[str, Any]:
+        response = self._request("POST", "/api/v1/model-context/submissions", json=body)
+        if response.status_code != 200:
+            message = _format_error(response, prefix="model-context submit")
+            if response.status_code in _RETRYABLE_UPLOAD_STATUS_CODES:
+                raise TransientApiError(message)
+            raise ApiResponseError(message)
+        result: dict[str, Any] = response.json()
+        return result
+
+    def list_model_context_submissions(
+        self, *, hotkey: str, limit: int = 25
+    ) -> dict[str, Any]:
+        response = self._request(
+            "GET",
+            "/api/v1/model-context/submissions",
+            params={"hotkey": hotkey, "limit": limit},
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="model-context submissions")
+            )
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_model_context_board(self) -> dict[str, Any]:
+        response = self._request("GET", "/api/v1/model-context/board")
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="model-context board")
+            )
+        result: dict[str, Any] = response.json()
+        return result
+
+    # ---- /model-training (Data + Methodology + Weights, shadow) ----------
+
+    def get_model_training_upload_terms(self) -> dict[str, Any]:
+        response = self._request("GET", "/api/v1/model-training/upload-terms")
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="model-training upload terms")
+            )
+        result: dict[str, Any] = response.json()
+        return result
+
+    def post_model_training_submission(self, body: dict[str, Any]) -> dict[str, Any]:
+        response = self._request(
+            "POST", "/api/v1/model-training/submissions", json=body
+        )
+        if response.status_code not in (200, 201):
+            message = _format_error(response, prefix="model-training submit")
+            if response.status_code in _RETRYABLE_UPLOAD_STATUS_CODES:
+                raise TransientApiError(message)
+            raise ApiResponseError(message)
+        result: dict[str, Any] = response.json()
+        return result
+
+    def list_model_training_submissions(
+        self, *, hotkey: str, limit: int = 25
+    ) -> dict[str, Any]:
+        response = self._request(
+            "GET",
+            "/api/v1/model-training/submissions",
+            params={"hotkey": hotkey, "limit": limit},
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="model-training submissions")
+            )
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_model_training_board(self) -> dict[str, Any]:
+        response = self._request("GET", "/api/v1/model-training/board")
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="model-training board")
+            )
+        result: dict[str, Any] = response.json()
+        return result
+
+    def list_model_training_releases(self, *, limit: int = 25) -> dict[str, Any]:
+        response = self._request(
+            "GET", "/api/v1/model-training/releases", params={"limit": limit}
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="model-training releases")
+            )
         result: dict[str, Any] = response.json()
         return result
 
@@ -647,6 +920,95 @@ class ApiClient:
             "DELETE",
             "/api/v1/me/ditto-link",
             headers={"authorization": f"Bearer {token}"},
+        )
+        if response.status_code not in (200, 204):
+            raise self._ditto_link_error(response)
+
+    # ---- /me/seed-billing (miner-billed POST /seed controls) -------------
+
+    def _seed_billing_error(self, response: httpx.Response) -> ApiResponseError:
+        if response.status_code == 401:
+            return LoginRequiredError("miner session is invalid or expired")
+        return ApiResponseError(_format_error(response, prefix="seed-billing"))
+
+    def get_seed_billing(self, *, token: str) -> MinerSeedBillingResponse:
+        response = self._request(
+            "GET",
+            "/api/v1/me/seed-billing",
+            headers={"authorization": f"Bearer {token}"},
+        )
+        if response.status_code != 200:
+            raise self._seed_billing_error(response)
+        return MinerSeedBillingResponse.model_validate(response.json())
+
+    def update_seed_billing(
+        self, *, token: str, body: MinerSeedBillingUpdateRequest
+    ) -> MinerSeedBillingResponse:
+        response = self._request(
+            "PUT",
+            "/api/v1/me/seed-billing",
+            headers={"authorization": f"Bearer {token}"},
+            json=body.model_dump(mode="json", exclude_unset=True),
+        )
+        if response.status_code != 200:
+            raise self._seed_billing_error(response)
+        return MinerSeedBillingResponse.model_validate(response.json())
+
+    # ---- /coldkey/ditto-link (coldkey-signed Sign in with Ditto) ---------
+
+    def get_coldkey_ditto_link(
+        self, *, body: ColdkeyDittoLinkSignedRequest
+    ) -> ColdkeyDittoLinkResponse:
+        response = self._request(
+            "POST",
+            "/api/v1/coldkey/ditto-link/status",
+            json=body.model_dump(mode="json"),
+        )
+        if response.status_code != 200:
+            raise self._ditto_link_error(response)
+        return ColdkeyDittoLinkResponse.model_validate(response.json())
+
+    def start_coldkey_ditto_link(
+        self, *, body: ColdkeyDittoLinkStartRequest
+    ) -> ColdkeyDittoLinkStartResponse:
+        response = self._request(
+            "POST",
+            "/api/v1/coldkey/ditto-link/start",
+            json=body.model_dump(mode="json"),
+        )
+        if response.status_code != 200:
+            raise self._ditto_link_error(response)
+        return ColdkeyDittoLinkStartResponse.model_validate(response.json())
+
+    def get_coldkey_ditto_link_attempt(
+        self, *, poll_token: str, attempt_id: UUID
+    ) -> MinerDittoLinkAttemptResponse:
+        response = self._request(
+            "GET",
+            f"/api/v1/coldkey/ditto-link/attempts/{attempt_id}",
+            headers={"authorization": f"Bearer {poll_token}"},
+        )
+        if response.status_code != 200:
+            raise self._ditto_link_error(response)
+        return MinerDittoLinkAttemptResponse.model_validate(response.json())
+
+    def confirm_coldkey_ditto_link(
+        self, *, attempt_id: UUID, body: ColdkeyDittoLinkConfirmRequest
+    ) -> MinerDittoLinkAttemptResponse:
+        response = self._request(
+            "POST",
+            f"/api/v1/coldkey/ditto-link/attempts/{attempt_id}/confirm",
+            json=body.model_dump(mode="json"),
+        )
+        if response.status_code != 200:
+            raise self._ditto_link_error(response)
+        return MinerDittoLinkAttemptResponse.model_validate(response.json())
+
+    def delete_coldkey_ditto_link(self, *, body: ColdkeyDittoLinkSignedRequest) -> None:
+        response = self._request(
+            "POST",
+            "/api/v1/coldkey/ditto-link/unlink",
+            json=body.model_dump(mode="json"),
         )
         if response.status_code not in (200, 204):
             raise self._ditto_link_error(response)

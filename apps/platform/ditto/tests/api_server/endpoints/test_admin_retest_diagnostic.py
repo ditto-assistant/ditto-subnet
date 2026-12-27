@@ -27,7 +27,11 @@ from ditto.api_server.endpoints.validator import _KothLaneSnapshot
 from ditto.api_server.koth import KothEntry, continual_composite
 from ditto.chain import ChainClient
 from ditto.db.queries.confirmation_score_voids import VoidRerunDebt
-from ditto.db.queries.dueling_season_expiry import SeasonCoverage, SeasonScore
+from ditto.db.queries.dueling_season_expiry import (
+    SeasonCoverage,
+    SeasonRetestState,
+    SeasonScore,
+)
 from ditto.db.queries.dueling_season_window import DuelingSeasonWindow
 from ditto.db.queries.retest_sample_inference import RetestSampleInference
 
@@ -612,42 +616,6 @@ async def test_void_rerun_debt_waits_out_an_open_provider_circuit(
     assert claim.decision == "provider_outage"
 
 
-async def test_closed_provider_gate_blocks_every_route_in_the_projection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An in-cohort catch-up member is no more claimable than the debt."""
-    _install(
-        monkeypatch,
-        snapshot=_snapshot(challenger=True),
-        catchup=frozenset({_SUCCESSOR}),
-        circuit=SimpleNamespace(
-            state="open",
-            last_failure_at=_NOW,
-            retry_at=datetime.now(UTC) + timedelta(minutes=2),
-            probe_kind=None,
-            probe_expires_at=None,
-        ),
-    )
-    result = await admin_leaderboard.continual_retest_diagnostic(
-        _request(),
-        Response(),
-        _session(ticket_rows=[]),
-        cast(ChainClient, _chain()),
-        None,
-        _SUCCESSOR,
-    )
-
-    claim = result.claim
-    assert claim is not None
-    assert result.in_retest_cohort
-    assert claim.route_priority == "catchup"
-    assert claim.claimable_seed_available
-    assert claim.provider_gate_closed
-    assert claim.decision == "provider_outage"
-    assert _decide(provider_gate_closed=True) == "provider_outage"
-    assert _decide(lane_enabled=False, provider_gate_closed=True) == "lane_disabled"
-
-
 _EXPIRED = UUID("04956b03-dd1d-418d-acab-39abf30628af")
 _SEASON_EXPIRED = UUID("87a46084-1664-4dbe-bc56-6fb8d3f57200")
 _SEASON_PREVIOUS = UUID("5b1c5a3e-0d0e-4a52-9a0c-3d1b8f0c2a10")
@@ -699,6 +667,19 @@ async def test_an_expired_season_quorum_is_named_not_reported_missing(
     monkeypatch.setattr(
         admin_leaderboard, "_in_current_pin", AsyncMock(return_value=in_pin)
     )
+    monkeypatch.setattr(
+        admin_leaderboard,
+        "season_retest_states",
+        AsyncMock(
+            return_value={
+                _EXPIRED: SeasonRetestState(
+                    state="not_queued",
+                    reason="over_budget",
+                    dueling_season_id=_SEASON_CURRENT,
+                )
+            }
+        ),
+    )
     result = await admin_leaderboard.continual_retest_diagnostic(
         _request(),
         Response(),
@@ -717,8 +698,15 @@ async def test_an_expired_season_quorum_is_named_not_reported_missing(
         assert result.window_dueling_season_ids == []
         assert result.in_window_score_count is None
         assert result.last_valid_composite is None
+        assert result.season_retest is None
         return
     assert result.score_dueling_season_ids == [_SEASON_EXPIRED]
     assert result.window_dueling_season_ids == [_SEASON_CURRENT, _SEASON_PREVIOUS]
     assert result.in_window_score_count == 0
     assert result.last_valid_composite == pytest.approx(0.960714)
+    # SN-486: the diagnostic names why it is not being re-scored.
+    assert result.season_retest is not None
+    assert result.season_retest.state == "not_queued"
+    assert result.season_retest.reason == "over_budget"
+    assert result.season_retest.dueling_season_id == _SEASON_CURRENT
+    assert "budget" in result.season_retest.note

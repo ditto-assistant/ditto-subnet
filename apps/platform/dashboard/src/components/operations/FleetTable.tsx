@@ -22,12 +22,15 @@ import { EntityButton } from "../ui/EntityButton";
 import {
   anyBenchmarkStage,
   cappedSlotIds,
+  memoryLimitedSlotIds,
   fleetStatusFor,
   fleetWork,
   fundedSlotCount,
   hasVisibleSlotWork,
   offlineAwareFleetStatusFor,
   orphanedSlotView,
+  runHealthTooltip,
+  runHealthWarningParts,
   slotCapacityTitle,
   screenerWorkerLabel,
   validatorAssignmentView,
@@ -184,6 +187,7 @@ function FleetIdentity(props: {
   singular: FleetSingular;
   names: Record<string, string>;
   status: [string, string];
+  runHealthWindowHours?: number;
   screenerHostId?: string;
   /** Retired screeners name themselves "Unknown screener" (8890). */
   screenerFallback?: string;
@@ -199,6 +203,22 @@ function FleetIdentity(props: {
         ? screenerWorkerLabel(props.entry, props.screenerHostId)
         : props.entry.instance_id || props.screenerFallback || "";
   const tone = () => props.status[1] || "unknown";
+  const statusTitle = () =>
+    props.entry.health_reasons && props.entry.health_reasons.length > 0
+      ? props.entry.health_reasons.join(" · ")
+      : undefined;
+  const runHealthNotice = createMemo(() => {
+    if (props.singular !== "validator") return null;
+    const runHealth = props.entry.run_health;
+    if (!runHealth || !runHealth.reasons.length) return null;
+    const windowHours = props.runHealthWindowHours ?? 48;
+    const parts = runHealthWarningParts(runHealth, windowHours);
+    if (!parts.length) return null;
+    return {
+      summary: parts.join(" · "),
+      title: runHealthTooltip(runHealth, windowHours, props.entry.health_reasons),
+    };
+  });
   const keyNode = (): JSX.Element => (
     <>
       <span>
@@ -231,7 +251,9 @@ function FleetIdentity(props: {
           {keyNode()}
         </span>
         <span class="fleet-node-state">
-          <span class={"fleet-node-status " + tone()}>{props.status[0]}</span>
+          <span class={"fleet-node-status " + tone()} title={statusTitle()}>
+            {props.status[0]}
+          </span>
           <span class="fleet-node-state-sep" aria-hidden="true">
             ·
           </span>
@@ -239,6 +261,13 @@ function FleetIdentity(props: {
             {relTime(reportedAt())}
           </span>
         </span>
+        <Show when={runHealthNotice()}>
+          {(notice) => (
+            <span class="fleet-run-health-warn" title={notice().title}>
+              {notice().summary}
+            </span>
+          )}
+        </Show>
       </span>
     </span>
   );
@@ -538,6 +567,7 @@ function SlotRows(props: { entry: FleetEntryExt; slotPolicy: SlotPolicy | null }
     return { active, assigned, orphans };
   });
   const capped = createMemo(() => cappedSlotIds(props.entry));
+  const memoryLimited = createMemo(() => memoryLimitedSlotIds(props.entry));
   const cappedTitle = () =>
     props.slotPolicy && isFinite(Number(props.slotPolicy.max_concurrent_slots))
       ? "Operator cap: " +
@@ -559,8 +589,10 @@ function SlotRows(props: { entry: FleetEntryExt; slotPolicy: SlotPolicy | null }
     let idle = 0;
     let cappedCount = 0;
     let unavailable = 0;
+    let memoryLimitedCount = 0;
     inactiveSlots().forEach((slotId) => {
       if (props.entry.admission !== "accepting") unavailable += 1;
+      else if (memoryLimited()[slotId]) memoryLimitedCount += 1;
       else if ((props.entry.healthy_slots || []).indexOf(slotId) < 0) unavailable += 1;
       else if (capped()[slotId]) cappedCount += 1;
       else idle += 1;
@@ -572,6 +604,7 @@ function SlotRows(props: { entry: FleetEntryExt; slotPolicy: SlotPolicy | null }
       idle,
       capped: cappedCount,
       unavailable,
+      memoryLimited: memoryLimitedCount,
     };
   });
   const summary = () => {
@@ -581,12 +614,22 @@ function SlotRows(props: { entry: FleetEntryExt; slotPolicy: SlotPolicy | null }
     if (counts.idle) parts.push(counts.idle + " idle");
     if (counts.capped) parts.push(counts.capped + " capped");
     if (counts.unavailable) parts.push(counts.unavailable + " unavailable");
+    if (counts.memoryLimited) parts.push(counts.memoryLimited + " memory-limited");
     return parts.join(" · ");
   };
 
   const inactiveState = (slotId: string): { label: string; tone: string; title?: string } => {
+    // The validator's own admission wins; then memory explains a slot it does
+    // not offer (only those are ever marked memory-limited).
     if (props.entry.admission !== "accepting") {
       return { label: String(props.entry.admission), tone: "warn" };
+    }
+    if (memoryLimited()[slotId]) {
+      return {
+        label: "Memory-limited",
+        tone: "warn",
+        title: props.entry.memory_note || undefined,
+      };
     }
     if ((props.entry.healthy_slots || []).indexOf(slotId) < 0) {
       return { label: "Unavailable", tone: "warn" };
@@ -763,11 +806,9 @@ function FleetChainWeights(props: {
           <span class="chain-weights-stale">stale</span>
         </Show>
         <Show when={vector()?.matchesPin && vector()?.matchesPin !== "unknown"}>
-          {(_) => (
-            <span class={"pin-badge chain-vector-pin " + vector()?.matchesPin}>
-              {matchesPinLabel(vector()?.matchesPin)}
-            </span>
-          )}
+          <span class={"pin-badge chain-vector-pin " + vector()?.matchesPin}>
+            {matchesPinLabel(vector()?.matchesPin)}
+          </span>
         </Show>
       </span>
       <Show when={vector()} fallback={<span class="fleet-chain-weights-none">none revealed</span>}>
@@ -1023,6 +1064,7 @@ export interface FleetRowProps {
   slotPolicy: SlotPolicy | null;
   benchVersion: number | null;
   highlightId: string | null;
+  runHealthWindowHours?: number;
   /** Null while no weight snapshot has loaded (nothing renders — absence of
    * data is not "no weights"); validators only. */
   chainVectors?: FleetChainVectors | null;
@@ -1066,6 +1108,7 @@ export function FleetRow(props: FleetRowProps): JSX.Element {
           singular={props.singular}
           names={props.names}
           status={status()}
+          runHealthWindowHours={props.runHealthWindowHours}
           screenerHostId={props.groupedScreenerHostId}
         />
       </td>
@@ -1137,6 +1180,7 @@ export interface RetiredFleetRowProps {
   names: Record<string, string>;
   benchVersion: number | null;
   highlightId: string | null;
+  runHealthWindowHours?: number;
 }
 
 /**
@@ -1162,6 +1206,7 @@ export function RetiredFleetRow(props: RetiredFleetRowProps): JSX.Element {
           singular={props.singular}
           names={props.names}
           status={status()}
+          runHealthWindowHours={props.runHealthWindowHours}
           screenerFallback="Unknown screener"
         />
       </td>

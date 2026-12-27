@@ -39,17 +39,18 @@ LONGMEM_DIR = API_DIR / "integrations" / "longmemeval"
 # constant is only the offline fallback. Keep it at the activated version
 # (Backroom get_benchmark_rollout_control); do not confuse with research
 # CurrentBenchVersion (still v8).
-LIVE_SCORING_BENCH_VERSION = 18
+LIVE_SCORING_BENCH_VERSION = 20
 PUBLIC_ROLLOUT_URL = "https://dittobench.ai/api/v1/public/bench/rollout"
 # Override (or set to "off" to skip the lookup) for air-gapped rehearsals.
 PUBLIC_ROLLOUT_URL_ENV = "DITTOBENCH_PUBLIC_ROLLOUT_URL"
 MIN_BENCH_VERSION = 8
-# Bench 17 is the live scoring contract (activated 2026-11-07): the dueling
-# bench with the priced-cost-v2 factor ($0.50 reference, 0.3 floor). The
-# harness wire stays 9.
+# Bench 20 is the live scoring contract (activated 2026-12-19): the
+# generalization contract on the dueling bench (25% datagen + 5 x 15% generator
+# slice with datagen qualifier, priced-cost-v3, v20 breaker families, and
+# policy 20 seed-sensitivity floor). The harness wire stays 9.
 # Inclusive ceiling; tracks the shared MAX_SUPPORTED_BENCH_VERSION that
 # ditto/tests/test_bench_version_pins.py diffs across every layer.
-MAX_BENCH_VERSION = 18
+MAX_BENCH_VERSION = 20
 # Bench 16+ canonical runs are a datagen half plus a five-column generator
 # slice (research/dittobench-datagen/docs/dueling-bench.md). A local rehearsal
 # at 16+ builds its own slice from the PUBLIC default generator only: miner
@@ -89,7 +90,7 @@ RUNTIME_ENVELOPE_PATH = (
     / "data"
     / "runtime_envelope.json"
 )
-_ENVELOPE_FALLBACK = {"memory_limit_mib": 8192, "cpus": 2, "case_concurrency": 8}
+_ENVELOPE_FALLBACK = {"memory_limit_mib": 2048, "cpus": 2, "case_concurrency": 8}
 MEMORY_WARN_FRACTION = 0.85
 SECRET_PATTERNS = (
     re.compile(r"sk-or-v1-[A-Za-z0-9_-]+"),
@@ -596,6 +597,14 @@ def format_dueling_summary(report: dict[str, Any]) -> str:
         f"datagen_raw:         {float(dueling.get('datagen_raw') or 0):.3f}",
         f"datagen_gate:        {float(dueling.get('datagen_gate') or 0):.3f}",
         f"column_weight:       {float(dueling.get('column_weight') or 0):.3f}",
+    ]
+    if dueling.get("datagen_qualifier") is not None:
+        # Bench 19+: min(1, datagen_raw / 0.8) scales the whole composite.
+        lines.append(
+            f"datagen_qualifier:   {float(dueling['datagen_qualifier']):.3f}"
+            " (bench 19+: min(1, datagen_raw / 0.8))"
+        )
+    lines += [
         f"composite_stderr:    {float(dueling.get('composite_stderr') or 0):.3f}",
     ]
     for column in dueling.get("columns") or []:

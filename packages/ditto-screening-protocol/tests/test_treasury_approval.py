@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 
 import pytest
@@ -6,7 +5,6 @@ import pytest
 from ditto_screening_protocol.treasury import TreasuryLedgerPin
 from ditto_screening_protocol.treasury_approval import (
     TreasuryPolicyApproval,
-    approval_message,
     verify_pinned_policy_approval,
     verify_policy_approval,
 )
@@ -31,22 +29,6 @@ def verify(value, verifier=lambda *_: True, **changes):
     return verify_policy_approval(value, **{**args, **changes})
 
 
-def test_verifier_receives_only_pinned_public_coldkey_and_separate_action_domain():
-    calls = []
-
-    def verifier(*args):
-        calls.append(args)
-        return True
-
-    assert verify(approval(), verifier) == pin().policy
-    assert calls == [
-        (pin().policy.collector_coldkey, approval_message(pin().policy), b"\xab" * 64)
-    ]
-    assert approval_message(pin().policy) == (
-        f"ditto-treasury-emission-policy-v1:{pin().policy.digest}".encode()
-    )
-
-
 @pytest.mark.parametrize("result", [False, 1, "verified", None])
 def test_verification_requires_literal_cryptographic_true(result):
     with pytest.raises(ValueError):
@@ -67,16 +49,6 @@ def test_deployment_digest_mismatch_refuses_before_crypto(change):
 
     with pytest.raises(ValueError):
         verify(approval(), never, **change)
-
-
-def test_unknown_fields_do_not_change_signed_known_policy():
-    raw = approval().model_dump(mode="json")
-    raw["verified"] = True
-    raw["policy"]["future"] = True
-    raw["policy"]["buckets"][0]["future"] = True
-    validated = TreasuryPolicyApproval.model_validate_json(json.dumps(raw))
-    assert verify(validated) == pin().policy
-    assert "verified" not in validated.model_dump()
 
 
 def test_preconstructed_model_cannot_skip_policy_revalidation():

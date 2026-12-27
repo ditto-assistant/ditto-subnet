@@ -52,6 +52,11 @@ PINS = (
         9346596,
         "0x99856ec64a61eb8011999a803bd336979512275214a173fea583abd5c89952d2",
     ),
+    (
+        "v600",
+        9752877,
+        "0x334855c0480954ea8f29ec080bf073fc6df55448b8a37c581de2983472f18a27",
+    ),
 )
 # The runtime the treasury signer's cold-signed policy binds; its per-call
 # digests are the baseline the treasury runtime report compares against.

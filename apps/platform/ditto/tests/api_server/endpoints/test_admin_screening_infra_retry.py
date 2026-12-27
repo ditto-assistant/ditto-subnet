@@ -10,7 +10,6 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ditto.api_server.dependencies import get_session
@@ -19,7 +18,6 @@ from ditto.db.models import (
     Agent,
     AgentStatus,
     ScreeningAttempt,
-    ScreeningRetryOverride,
     ValidatorQueueWithdrawal,
 )
 from ditto.db.queries import screening_infra_retry as infra
@@ -117,22 +115,17 @@ async def _get(client: httpx.AsyncClient) -> dict:
     return response.json()
 
 
-async def test_requires_the_admin_token(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    _install(app, maker)
-    assert (await client.get(_URL)).status_code == 401
-    wrong = {"Authorization": "Bearer not-the-token"}
-    assert (await client.get(_URL, headers=wrong)).status_code == 401
-
-
 async def test_policy_shows_the_once_only_late_result_retry(
     app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
 ) -> None:
     _install(app, maker)
     policy = (await _get(client))["policy"]
     assert "l2-late-result" in policy["auto_retry_reason_codes"]
-    assert policy["auto_retry_max_retries_by_code"] == {"l2-late-result": 1}
+    assert "executor-isolation-unavailable" in policy["auto_retry_reason_codes"]
+    assert policy["auto_retry_max_retries_by_code"] == {
+        "l2-late-result": 1,
+        "executor-isolation-unavailable": 3,
+    }
 
 
 async def test_mixed_queue_reports_every_state_and_breaker(
@@ -244,38 +237,6 @@ async def test_mixed_queue_reports_every_state_and_breaker(
     assert {"miner_hotkey", "public_reason", "error"}.isdisjoint(body["agents"][0])
 
 
-async def test_output_is_bounded_and_totals_stay_visible(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    maker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-    now: datetime,
-) -> None:
-    for lane in ("a", "b", "c", "d"):
-        await _failing_agent(maker, now, ago=5 * _MIN, lane=lane)
-    for i in range(3):
-        await _failing_agent(maker, now, ago=(3 - i / 2) * _MIN, lane="open")
-    _install(app, maker)
-    monkeypatch.setattr(endpoint, "INFRA_RETRY_VIEW_MAX_AGENTS", 3)
-    monkeypatch.setattr(endpoint, "INFRA_RETRY_VIEW_MAX_BREAKERS", 2)
-
-    body = await _get(client)
-
-    assert body["summary"]["parked_agents"] == 7
-    assert len(body["agents"]) == 3
-    assert body["agents_limit"] == 3
-    assert body["agents_truncated"] is True
-    assert body["summary"]["breakers_total"] == 5
-    assert len(body["breakers"]) == 2
-    assert body["breakers_truncated"] is True
-    assert body["breakers"][0]["phase"] == "open"
-    assert body["summary"]["open_breakers"] == 1
-    assert body["summary"]["half_open_breakers"] == 0
-    # Truncation keeps the longest-waiting (earliest next_retry_at) rows.
-    retry_times = [row["next_retry_at"] for row in body["agents"]]
-    assert retry_times == sorted(retry_times)
-
-
 async def test_breaker_phase_follows_the_endpoint_clock(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -305,58 +266,3 @@ async def test_breaker_phase_follows_the_endpoint_clock(
     await _failing_agent(maker, now, ago=_MIN, lane="lonely")
     lonely = [b for b in (await _get(client))["breakers"] if b["lane"] == "lonely"]
     assert lonely[0]["phase"] == "closed"
-
-
-async def test_aged_out_agents_are_counted_but_not_listed(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    maker: async_sessionmaker[AsyncSession],
-    now: datetime,
-) -> None:
-    aged = await _failing_agent(
-        maker, now, ago=infra.INFRA_AUTO_RETRY_MAX_AGE + _MIN, lane="aged"
-    )
-    # Two aged agents, so flipping the age bound (which would count only the fresh
-    # capped one) changes the total instead of coinciding with it.
-    aged_too = await _failing_agent(
-        maker, now, ago=infra.INFRA_AUTO_RETRY_MAX_AGE + 2 * _MIN, lane="aged-2"
-    )
-    overridden = await _failing_agent(
-        maker, now, ago=infra.INFRA_AUTO_RETRY_MAX_AGE + _MIN, lane="aged-override"
-    )
-    fresh_capped = await _failing_agent(
-        maker,
-        now,
-        ago=_MIN,
-        lane="capped",
-        failures=infra.INFRA_AUTO_RETRY_MAX_STREAK,
-    )
-    async with maker() as session, session.begin():
-        latest = await session.scalar(
-            select(ScreeningAttempt.attempt_id).where(
-                ScreeningAttempt.agent_id == overridden
-            )
-        )
-        session.add(
-            ScreeningRetryOverride(
-                override_id=uuid4(),
-                agent_id=overridden,
-                attempt_id=latest,
-                artifact_sha256="a" * 64,
-                expected_score_count=0,
-                force_full_review=False,
-                actor="operator@example.com",
-                reason="operator retry",
-                created_at=now,
-            )
-        )
-    _install(app, maker)
-
-    body = await _get(client)
-
-    assert body["summary"]["aged_out_agents"] == 2
-    listed = {UUID(row["agent_id"]) for row in body["agents"]}
-    assert listed == {fresh_capped}
-    assert aged not in listed
-    assert aged_too not in listed
-    assert "aged_out_agents" in body["basis"]

@@ -175,12 +175,25 @@ const (
 	BenchVersionV16     = 16
 	BenchVersionV17     = 17
 	BenchVersionV18     = 18
+	BenchVersionV19     = 19
+	BenchVersionV20     = 20
 	CurrentBenchVersion = BenchVersionV8
 
 	// BenchVersion is retained as a source-compatible alias for consumers that
 	// report the active release. Generation code must not use it to select a
 	// dataset contract.
 	BenchVersion = CurrentBenchVersion
+
+	// GeneratorSemVer is the current Generator PoBI semantic version for this
+	// module (MAJOR.MINOR.PATCH, matching ^\d+\.\d+\.\d+$). Major tracks the
+	// newest immutable integer bench_version contract (20); Minor tracks
+	// additive Generator PoBI T2 releases (e.g. 20.1.0 for the Terry v8
+	// waymark temporal-pack port) with zero leaderboard reset; Patch tracks T1
+	// verifier, realism, or bug fixes within the same contract.
+	//
+	// Immutable bench contracts v2..v20 and CurrentBenchVersion are unaffected
+	// by MINOR or PATCH bumps.
+	GeneratorSemVer = "20.1.0"
 )
 
 var (
@@ -201,6 +214,8 @@ var (
 	datasetEpochV16 = time.Date(2027, 8, 1, 0, 0, 0, 0, time.UTC)
 	datasetEpochV17 = time.Date(2027, 9, 1, 0, 0, 0, 0, time.UTC)
 	datasetEpochV18 = time.Date(2027, 10, 1, 0, 0, 0, 0, time.UTC)
+	datasetEpochV19 = time.Date(2027, 11, 1, 0, 0, 0, 0, time.UTC)
+	datasetEpochV20 = time.Date(2027, 12, 1, 0, 0, 0, 0, time.UTC)
 
 	// DatasetEpoch and DatasetEpochRFC3339 retain the v2 values for legacy
 	// package callers. Canonical versioned generation uses DatasetEpochForVersion.
@@ -218,7 +233,7 @@ var supportedBenchVersions = []int{
 	BenchVersionV2, BenchVersionV3, BenchVersionV4, BenchVersionV5,
 	BenchVersionV6, BenchVersionV7, BenchVersionV8, BenchVersionV9,
 	BenchVersionV10, BenchVersionV11, BenchVersionV12, BenchVersionV13, BenchVersionV14,
-	BenchVersionV15, BenchVersionV16, BenchVersionV17, BenchVersionV18,
+	BenchVersionV15, BenchVersionV16, BenchVersionV17, BenchVersionV18, BenchVersionV19, BenchVersionV20,
 }
 
 // SupportedBenchVersions returns a copy of the ordered list of versions this
@@ -292,6 +307,10 @@ func DatasetEpochForVersion(version int) (time.Time, error) {
 		return datasetEpochV17, nil
 	case BenchVersionV18:
 		return datasetEpochV18, nil
+	case BenchVersionV19:
+		return datasetEpochV19, nil
+	case BenchVersionV20:
+		return datasetEpochV20, nil
 	default:
 		if epoch, staged := stagedDatasetEpoch(version); staged {
 			return epoch, nil

@@ -102,21 +102,6 @@ class TestPreflightPaymentSigner:
                 subtensor_network="finney",
             )
 
-    def test_chain_endpoint_is_used_for_owner_lookup(self, monkeypatch) -> None:
-        subtensor = MagicMock()
-        subtensor.get_hotkey_owner.return_value = self.COLDKEY
-        ctor = MagicMock(return_value=subtensor)
-        monkeypatch.setattr(bittensor, "Subtensor", ctor)
-
-        preflight_payment_signer(
-            live_wallet=self._wallet(),
-            hotkey_ss58=self.HOTKEY,
-            subtensor_network="local",
-            chain_endpoint="ws://example.org:9944",
-        )
-
-        ctor.assert_called_once_with(network="ws://example.org:9944")
-
 
 def make_extrinsic_receipt(
     *,
@@ -146,37 +131,6 @@ def make_response(
 
 class TestSubmitEvalPayment:
     HOTKEY_DEST = "5DhaT8U7LVwnnJNUU8VL1XEipicatoaDVVq7cHo227gogVZm"
-
-    def test_happy_path_returns_payment_receipt(self, monkeypatch) -> None:
-        captured: dict = {}
-
-        fake_subtensor = MagicMock()
-        fake_subtensor.transfer = MagicMock(return_value=make_response())
-
-        def fake_ctor(*, network: str) -> MagicMock:
-            captured["network"] = network
-            return fake_subtensor
-
-        monkeypatch.setattr(bittensor, "Subtensor", fake_ctor)
-
-        result = submit_eval_payment(
-            live_wallet=MagicMock(),
-            subtensor_network="finney",
-            amount_rao=1_500_000_000,
-            dest_address=self.HOTKEY_DEST,
-        )
-
-        assert captured["network"] == "finney"
-
-        call = fake_subtensor.transfer.call_args
-        assert call.kwargs["destination_ss58"] == self.HOTKEY_DEST
-        assert call.kwargs["amount"].rao == 1_500_000_000
-        assert call.kwargs["wait_for_finalization"] is True
-
-        assert isinstance(result, PaymentReceipt)
-        assert result.block_hash == "0x" + "ab" * 32
-        assert result.block_number == 42
-        assert result.extrinsic_index == 3
 
     def test_subtensor_construction_failure_raises_submission_error(
         self, monkeypatch
@@ -360,54 +314,132 @@ class TestSubmitEvalPayment:
         assert "block_number" in str(e.value)
         assert "0x" + "ef" * 32 in str(e.value)
 
-    def test_chain_endpoint_url_passed_as_network_when_set(self, monkeypatch) -> None:
-        """When ``chain_endpoint`` is provided, the bittensor Subtensor
-        constructor receives the URL via the ``network`` kwarg. The SDK
-        accepts either a known identifier or a full WebSocket URL on
-        that arg; supplying the URL there is how btcli's
-        ``--subtensor.chain_endpoint`` ultimately resolves.
-        """
-        captured: dict = {}
 
-        fake_subtensor = MagicMock()
-        fake_subtensor.transfer = MagicMock(return_value=make_response())
+class TestReadTransfer:
+    """The read-only lookup ``ditto readmit`` uses to match recovery flags."""
 
-        def fake_ctor(**kwargs: object) -> MagicMock:
-            captured.update(kwargs)
-            return fake_subtensor
+    _HASH = "0x" + "ab" * 32
 
-        monkeypatch.setattr(bittensor, "Subtensor", fake_ctor)
+    def _substrate(self, *, canonical: str, dest: object) -> MagicMock:
+        alice = bittensor.Keypair.create_from_uri("//Alice")
+        extrinsic = MagicMock()
+        extrinsic.value = {
+            "address": "0x" + bytes(alice.public_key or b"").hex(),
+            "call": {
+                "call_module": "Balances",
+                "call_function": "transfer_keep_alive",
+                "call_args": [
+                    {"name": "dest", "type": "AccountIdLookupOf", "value": dest},
+                    {"name": "value", "type": "Compact<Balance>", "value": 75},
+                ],
+            },
+        }
+        substrate = MagicMock()
+        substrate.get_block_hash.return_value = canonical
+        substrate.get_extrinsics.return_value = [MagicMock(), extrinsic]
+        substrate.query.side_effect = self._query(outcome="ExtrinsicSuccess")
+        return substrate
 
-        submit_eval_payment(
-            live_wallet=MagicMock(),
+    @staticmethod
+    def _query(*, outcome: str | None, nested: bool = False):  # type: ignore[no-untyped-def]
+        def query(module: str, function: str, block_hash: str) -> MagicMock:
+            assert block_hash == "0x" + "ab" * 32
+            if (module, function) == ("Timestamp", "Now"):
+                return MagicMock(value=1_763_000_000_000)
+            assert (module, function) == ("System", "Events")
+            records: list[dict[str, object]] = []
+            if outcome is not None:
+                if nested:
+                    records.append(
+                        {
+                            "phase": {"ApplyExtrinsic": 1},
+                            "event": {"module_id": "System", "event_id": outcome},
+                        }
+                    )
+                else:
+                    records.append(
+                        {
+                            "phase": "ApplyExtrinsic",
+                            "extrinsic_idx": 1,
+                            "module_id": "System",
+                            "event_id": outcome,
+                        }
+                    )
+            # An unrelated extrinsic's outcome must not be read as this one's.
+            records.insert(
+                0,
+                {
+                    "phase": "ApplyExtrinsic",
+                    "extrinsic_idx": 0,
+                    "module_id": "System",
+                    "event_id": "ExtrinsicSuccess",
+                },
+            )
+            return MagicMock(value=records)
+
+        return query
+
+    def _read(self, monkeypatch: pytest.MonkeyPatch, substrate: MagicMock):  # type: ignore[no-untyped-def]
+        from ditto.miner_cli import payment
+
+        monkeypatch.setattr(
+            payment, "_connect_subtensor", lambda _t: MagicMock(substrate=substrate)
+        )
+        return payment.read_transfer(
+            receipt=PaymentReceipt(
+                block_hash=self._HASH, block_number=77, extrinsic_index=1
+            ),
             subtensor_network="local",
-            amount_rao=1_000_000_000,
-            dest_address=self.HOTKEY_DEST,
-            chain_endpoint="ws://example.org:9944",
         )
 
-        assert captured == {"network": "ws://example.org:9944"}
-
-    def test_subtensor_network_used_when_chain_endpoint_none(self, monkeypatch) -> None:
-        """When no ``chain_endpoint`` override, the Subtensor constructor
-        receives the network identifier from the locked-pair lookup."""
-        captured: dict = {}
-
-        fake_subtensor = MagicMock()
-        fake_subtensor.transfer = MagicMock(return_value=make_response())
-
-        def fake_ctor(**kwargs: object) -> MagicMock:
-            captured.update(kwargs)
-            return fake_subtensor
-
-        monkeypatch.setattr(bittensor, "Subtensor", fake_ctor)
-
-        submit_eval_payment(
-            live_wallet=MagicMock(),
-            subtensor_network="finney",
-            amount_rao=1_000_000_000,
-            dest_address=self.HOTKEY_DEST,
-            # chain_endpoint omitted (default None)
+    def test_decodes_signer_dest_amount_and_time(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bob = bittensor.Keypair.create_from_uri("//Bob")
+        substrate = self._substrate(
+            canonical=self._HASH, dest={"Id": "0x" + bytes(bob.public_key or b"").hex()}
         )
+        transfer = self._read(monkeypatch, substrate)
+        assert transfer.call == "Balances.transfer_keep_alive"
+        assert (
+            transfer.signer == bittensor.Keypair.create_from_uri("//Alice").ss58_address
+        )
+        assert transfer.dest == bob.ss58_address
+        assert transfer.amount_rao == 75
+        assert transfer.timestamp_ms == 1_763_000_000_000
+        assert transfer.succeeded is True
+        substrate.get_block_hash.assert_called_once_with(77)
 
-        assert captured == {"network": "finney"}
+    @pytest.mark.parametrize(
+        ("outcome", "nested", "expected"),
+        [
+            ("ExtrinsicFailed", False, False),
+            ("ExtrinsicFailed", True, False),
+            ("ExtrinsicSuccess", True, True),
+            (None, False, None),
+        ],
+    )
+    def test_reads_the_dispatch_outcome_at_the_index(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        outcome: str | None,
+        nested: bool,
+        expected: bool | None,
+    ) -> None:
+        """4607620558: a finalized but failed transfer is not a payment."""
+        substrate = self._substrate(canonical=self._HASH, dest="5Dest")
+        substrate.query.side_effect = self._query(outcome=outcome, nested=nested)
+        assert self._read(monkeypatch, substrate).succeeded is expected
+
+    def test_a_hash_from_another_block_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        substrate = self._substrate(canonical="0x" + "cd" * 32, dest="5Dest")
+        with pytest.raises(PaymentSubmissionError, match="block 77 is"):
+            self._read(monkeypatch, substrate)
+
+    def test_a_missing_index_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        substrate = self._substrate(canonical=self._HASH, dest="5Dest")
+        substrate.get_extrinsics.return_value = []
+        with pytest.raises(PaymentSubmissionError, match="no extrinsic 1"):
+            self._read(monkeypatch, substrate)

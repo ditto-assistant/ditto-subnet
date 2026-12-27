@@ -16,7 +16,7 @@ from ditto.api_models.operator_diagnostic import (
     OperatorDiagnosticView,
     OperatorDiagnosticWithdrawal,
 )
-from ditto.api_models.ticket_status import TicketPurpose
+from ditto.api_models.ticket_status import DIAGNOSTIC_LEASE_PURPOSES
 from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.api_server.endpoints.validator import SessionDep
 from ditto.api_server.operator_diagnostic import (
@@ -77,10 +77,10 @@ async def _view(session: SessionDep, agent: Agent) -> OperatorDiagnosticView:
             for w in withdrawals
         ],
         ordinary_lease_count=sum(
-            1 for t in tickets if t.purpose != TicketPurpose.BENCHMARK_CANARY
+            1 for t in tickets if t.purpose not in DIAGNOSTIC_LEASE_PURPOSES
         ),
         diagnostic_lease_count=sum(
-            1 for t in tickets if t.purpose == TicketPurpose.BENCHMARK_CANARY
+            1 for t in tickets if t.purpose in DIAGNOSTIC_LEASE_PURPOSES
         ),
         score_count=int(score_count or 0),
         isolation_refusal=await isolation_refusal(

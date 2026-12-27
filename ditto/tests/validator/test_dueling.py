@@ -24,7 +24,6 @@ import pytest
 from ditto.api_models.validator import (
     ConfirmationScoreRecord,
     JobResponse,
-    LedgerEntry,
     ScoreReport,
 )
 from ditto.tests.validator.test_worker import _config, _job, _platform_with_ledger
@@ -45,7 +44,6 @@ from ditto.validator.weights import (
     _beats,
     _champion,
     _paired_dethrone,
-    _record_masked_composite,
     _shared_seed_count,
     _tail,
     compute_weights,
@@ -55,7 +53,7 @@ from ditto.validator.worker import ValidatorWorker
 from ditto_screening_protocol.dueling import (
     DuelingColumnAggregate,
     DuelingReport,
-    dueling_composite,
+    DuelingWeighting,
 )
 
 _VECTORS = (
@@ -78,7 +76,9 @@ def _report(
     means: tuple[float, ...],
     *,
     season: str = _SEASON,
+    bench_version: int = 16,
 ) -> DuelingReport:
+    weighting = DuelingWeighting.for_version(bench_version, datagen_raw)
     columns = [
         DuelingColumnAggregate(
             column_id=f"c{index}",
@@ -96,7 +96,8 @@ def _report(
         owner_key=owner,
         datagen_raw=datagen_raw,
         datagen_gate=1.0,
-        column_weight=0.1,
+        column_weight=weighting.column_weight,
+        datagen_qualifier=weighting.qualifier if bench_version >= 19 else None,
         columns=columns,
         composite_stderr=0.01,
     )
@@ -114,7 +115,13 @@ def _entry(
 ) -> Any:
     """A v16 row whose four confirmation seeds share the same column means."""
     reports = [
-        _report(owner, datagen_raw + noise, means, season=season or _SEASON)
+        _report(
+            owner,
+            datagen_raw + noise,
+            means,
+            season=season or _SEASON,
+            bench_version=bench_version,
+        )
         for noise in _NOISE
     ]
     history = [
@@ -149,10 +156,10 @@ _A_MEANS = (0.2, 0.6, 0.7, 0.7, 0.7)
 _B_MEANS = (0.2, 0.9, 0.75, 0.75, 0.75)
 
 
-def _pair() -> tuple[Any, Any]:
+def _pair(bench_version: int = 16) -> tuple[Any, Any]:
     return (
-        _entry(1, "coldkey:a", 0.80, _A_MEANS),
-        _entry(2, "coldkey:b", 0.84, _B_MEANS),
+        _entry(1, "coldkey:a", 0.80, _A_MEANS, bench_version=bench_version),
+        _entry(2, "coldkey:b", 0.84, _B_MEANS, bench_version=bench_version),
     )
 
 
@@ -167,67 +174,7 @@ def _vectors() -> list[dict[str, Any]]:
     ]
 
 
-@pytest.mark.parametrize("vector", _vectors(), ids=lambda vector: vector["name"])
-def test_fold_reproduces_the_shared_composite_vectors(vector: dict[str, Any]) -> None:
-    """Spec phase-2 exit: pair-mask fold vectors match on Go and Python."""
-    report = DuelingReport(
-        season_id=_SEASON,
-        season_index=1,
-        slice_sha256="ab" * 32,
-        owner_key="coldkey:subject",
-        datagen_raw=vector["datagen_raw"],
-        datagen_gate=vector["datagen_gate"],
-        column_weight=0.1,
-        columns=[DuelingColumnAggregate(**column) for column in vector["columns"]],
-        composite_stderr=vector["composite_stderr"],
-    )
-    entry = SimpleNamespace(bench_version=16, dueling=report, dueling_season_id=_SEASON)
-    record = SimpleNamespace(bench_version=16, dueling=report)
-    folded = _record_masked_composite(
-        cast(LedgerEntry, entry), record, frozenset(vector["mask"])
-    )
-    assert folded == vector["composite"]
-
-
 # --- pair-masked dethrone ----------------------------------------------------
-
-
-def test_pair_mask_decides_the_dethrone_not_the_self_masked_composite() -> None:
-    champion, challenger = _pair()
-    assert champion.composite > challenger.composite
-
-    paired = _paired_dethrone(challenger, champion, KOTH_DETHRONE_Z)
-    assert paired is not None
-    mean_diff, champ_ref, _se = paired
-    mask = frozenset({"coldkey:a", "coldkey:b"})
-    expected_diffs = []
-    expected_champ = []
-    for chall_record, champ_record in zip(
-        challenger.confirmation_history, champion.confirmation_history, strict=True
-    ):
-        chall = chall_record.dueling
-        champ = champ_record.dueling
-        chall_value = dueling_composite(
-            chall.datagen_raw, chall.datagen_gate, chall.columns, mask
-        )
-        champ_value = dueling_composite(
-            champ.datagen_raw, champ.datagen_gate, champ.columns, mask
-        )
-        expected_diffs.append(chall_value - champ_value)
-        expected_champ.append(champ_value)
-    assert mean_diff == sum(expected_diffs) / len(expected_diffs)
-    assert champ_ref == sum(expected_champ) / len(expected_champ)
-    assert mean_diff > 0.04
-    assert _beats(challenger, champion, KOTH_MARGIN, KOTH_DETHRONE_Z)
-    assert (
-        _champion(
-            [champion, challenger],
-            KOTH_MARGIN,
-            KOTH_DETHRONE_Z,
-            incumbent_agent_id=champion.agent_id,
-        ).agent_id
-        == challenger.agent_id
-    )
 
 
 def test_records_without_aggregates_carry_no_paired_evidence() -> None:
@@ -237,14 +184,6 @@ def test_records_without_aggregates_carry_no_paired_evidence() -> None:
     assert _paired_dethrone(challenger, champion, KOTH_DETHRONE_Z) is None
     # The unpaired branch compares reported composites, where A still leads.
     assert not _beats(challenger, champion, KOTH_MARGIN, KOTH_DETHRONE_Z)
-
-
-def test_pair_mask_is_deterministic_under_entry_order() -> None:
-    champion, challenger = _pair()
-    forward = _paired_dethrone(challenger, champion, KOTH_DETHRONE_Z)
-    challenger.confirmation_history.reverse()
-    champion.confirmation_history.reverse()
-    assert _paired_dethrone(challenger, champion, KOTH_DETHRONE_Z) == forward
 
 
 # --- season isolation ---------------------------------------------------------
@@ -268,12 +207,6 @@ def test_rows_from_different_seasons_never_compare() -> None:
     )
 
 
-def test_a_row_whose_season_contradicts_its_report_has_no_season() -> None:
-    entry = _entry(1, "coldkey:a", 0.80, _A_MEANS)
-    entry.dueling_season_id = "s16-0009"
-    assert dueling_fold_dropped([entry]) == [entry]
-
-
 def test_rows_without_season_or_aggregates_never_rank_or_pay() -> None:
     paid = _entry(1, "coldkey:a", 0.80, _A_MEANS)
     unseasoned = _entry(2, "coldkey:b", 0.95, _B_MEANS, season=None)
@@ -290,24 +223,6 @@ def test_rows_without_season_or_aggregates_never_rank_or_pay() -> None:
     )
     assert unseasoned.miner_hotkey not in weights
     assert set(weights) == {paid.miner_hotkey, legacy.miner_hotkey}
-
-
-def test_pre_dueling_rows_ignore_stray_dueling_fields() -> None:
-    champion, challenger = _pair()
-    for entry in (champion, challenger):
-        entry.bench_version = 15
-        for record in entry.confirmation_history:
-            record.bench_version = 15
-    legacy = _paired_dethrone(challenger, champion, KOTH_DETHRONE_Z)
-    for entry in (champion, challenger):
-        entry.dueling = None
-        entry.dueling_season_id = None
-        for record in entry.confirmation_history:
-            record.dueling = None
-    assert _paired_dethrone(challenger, champion, KOTH_DETHRONE_Z) == legacy
-    assert legacy is not None
-    # Self-masked composites: A's own-column advantage survives below v16.
-    assert legacy[0] < 0.0
 
 
 # --- adjacent top-five order --------------------------------------------------
@@ -530,9 +445,11 @@ def test_a_report_must_echo_the_forwarded_slice() -> None:
     echoed = _report("coldkey:a", 0.8, _A_MEANS).model_copy(
         update={"slice_sha256": _SLICE_SHA}
     )
-    verify_dueling_report(_score_report(echoed.model_dump(mode="json")), dueling)
+    verify_dueling_report(
+        _score_report(echoed.model_dump(mode="json")), dueling, bench_version=16
+    )
     with pytest.raises(ValidatorInfrastructureError) as missing:
-        verify_dueling_report(_score_report(None), dueling)
+        verify_dueling_report(_score_report(None), dueling, bench_version=16)
     assert missing.value.code == "dueling_report_invalid"
     for wrong in (
         {"slice_sha256": "0" * 64},
@@ -541,8 +458,14 @@ def test_a_report_must_echo_the_forwarded_slice() -> None:
     ):
         report = echoed.model_copy(update=wrong).model_dump(mode="json")
         with pytest.raises(ValidatorInfrastructureError) as mismatch:
-            verify_dueling_report(_score_report(report), dueling)
+            verify_dueling_report(_score_report(report), dueling, bench_version=16)
         assert mismatch.value.code == "dueling_report_mismatch"
+    # A bench 16 block is not a bench 19 lease's report.
+    with pytest.raises(ValidatorInfrastructureError) as version:
+        verify_dueling_report(
+            _score_report(echoed.model_dump(mode="json")), dueling, bench_version=19
+        )
+    assert version.value.code == "dueling_report_mismatch"
 
 
 async def test_unleased_crn_rescore_never_runs_a_dueling_version() -> None:

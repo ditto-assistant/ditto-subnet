@@ -6,16 +6,15 @@ import base64
 import json
 import time
 
+import httpx
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from ditto.api_server.ditto_link import (
+    DittoLinkClient,
     DittoLinkConfig,
     DittoLinkRejected,
-    authorize_url,
-    code_challenge_s256,
-    hash_state,
     safe_return_to,
     verify_id_token,
     with_result,
@@ -80,20 +79,6 @@ def claims(**over: object) -> dict:
     }
     base.update(over)
     return base
-
-
-def test_verify_id_token_accepts_a_good_token() -> None:
-    key = make_key()
-    identity = verify_id_token(
-        sign_id_token(key, claims()),
-        jwks=jwks_for(key),
-        issuer=ISSUER + "/",
-        client_id=CLIENT_ID,
-        nonce="n0nce",
-    )
-    assert identity.user_id == "firebase-uid-123"
-    assert identity.email == "miner@example.com"
-    assert identity.email_verified is True
 
 
 @pytest.mark.parametrize(
@@ -164,19 +149,6 @@ def _config(**over: object) -> DittoLinkConfig:
     return DittoLinkConfig(**base)  # type: ignore[arg-type]
 
 
-def test_authorize_url_is_pkce_code_flow() -> None:
-    url = authorize_url(
-        _config(), state="st", nonce="nn", code_challenge=code_challenge_s256("v" * 43)
-    )
-    assert url.startswith(ISSUER + "/authorize?")
-    assert "response_type=code" in url
-    assert f"client_id={CLIENT_ID}" in url
-    assert "code_challenge_method=S256" in url
-    assert "scope=openid+email" in url
-    assert "client_secret" not in url
-    assert len(hash_state("st")) == 64
-
-
 def test_safe_return_to_only_allows_the_dashboard_origin() -> None:
     config = _config()
     assert safe_return_to(config, None) == config.return_url
@@ -228,3 +200,43 @@ def test_safe_return_to_rejects_authority_confusion_and_preseeded_results() -> N
     assert with_result(
         "https://dittobench.ai/#/reviews", outcome="confirm", attempt="a-1"
     ) == ("https://dittobench.ai/#/reviews?ditto=confirm&attempt=a-1")
+
+
+@pytest.mark.asyncio
+async def test_exchange_code_omitted_scope_uses_requested_scopes() -> None:
+    key = make_key()
+    token = sign_id_token(key, claims(nonce="nn-1"))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/.well-known/jwks.json":
+            return httpx.Response(200, json=jwks_for(key))
+        if request.url.path == "/token":
+            # OAuth 2.0 RFC 6749 §5.1: scope omitted means identical to requested.
+            return httpx.Response(200, json={"access_token": "at", "id_token": token})
+        return httpx.Response(404)
+
+    client = DittoLinkClient(
+        _config(allow_spend_scope=True), transport=httpx.MockTransport(handler)
+    )
+    try:
+        # Payment-enabled request with omitted token scope preserves credits:spend.
+        paid = await client.exchange_code(
+            code="c1",
+            code_verifier="v" * 43,
+            nonce="nn-1",
+            requested_scopes="openid email credits:spend",
+        )
+        assert paid.granted_scopes == ("openid", "email", "credits:spend")
+        assert paid.credits_spend_enabled is True
+
+        # Identity-only request with omitted token scope does NOT grant credits:spend.
+        identity_only = await client.exchange_code(
+            code="c2",
+            code_verifier="v" * 43,
+            nonce="nn-1",
+            requested_scopes="openid email",
+        )
+        assert identity_only.granted_scopes == ("openid", "email")
+        assert identity_only.credits_spend_enabled is False
+    finally:
+        await client.aclose()

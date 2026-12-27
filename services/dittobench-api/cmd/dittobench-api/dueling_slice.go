@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 
 	"github.com/ditto-assistant/dittobench-api/internal/challengerun"
+	"github.com/ditto-assistant/dittobench-api/internal/runner"
 	"github.com/ditto-assistant/dittobench-api/internal/scoregates"
 	"github.com/ditto-assistant/dittobench-api/internal/scorer"
 	"github.com/ditto-assistant/dittobench-datagen/challenge"
@@ -209,6 +211,11 @@ type duelingSliceEnv struct {
 	// budget, when set, is the run's bench v18 cost budget; a slice case it
 	// refuses never runs and scores 0 (run_budget.go).
 	budget *runBudget
+	// seedBudget and beginSeedWave carry the run's SN-508 cumulative /seed
+	// wall-clock cap (45m) and wave-scoped seeding inference capability into
+	// slice column seeding waves.
+	seedBudget    *runner.SeedBudget
+	beginSeedWave func() (string, func())
 }
 
 // duelingSliceResult is everything about a slice run that leaves the scorer:
@@ -243,6 +250,17 @@ func executeDuelingSlice(ctx context.Context, slice *duelingSlice, env duelingSl
 		columns: make([]protocol.DuelingColumnDetails, 0, len(slice.columns)),
 		rows:    make([]protocol.CaseScore, 0, len(slice.cases)),
 	}
+	var progressMu sync.Mutex
+	completedCases := 0
+	var onCaseDone func()
+	if env.progress != nil {
+		onCaseDone = func() {
+			progressMu.Lock()
+			completedCases++
+			env.progress(completedCases)
+			progressMu.Unlock()
+		}
+	}
 	for _, col := range slice.columns {
 		id := col.Column.ColumnID
 		agg := protocol.DuelingColumnDetails{
@@ -269,7 +287,10 @@ func executeDuelingSlice(ctx context.Context, slice *duelingSlice, env duelingSl
 				result.rows = append(result.rows, budgetExhaustedCase(challenge.RoundCaseID(id, c.ID), challenge.SliceCaseCategory, protocol.KindMemory, note))
 			}
 			if env.progress != nil {
-				env.progress(len(result.rows))
+				progressMu.Lock()
+				completedCases = len(result.rows)
+				env.progress(completedCases)
+				progressMu.Unlock()
 			}
 		} else if len(wanted) > 0 {
 			outcomes, err := challengerun.Execute(ctx, env.harnessURL, col.Pack, challengerun.Options{
@@ -293,12 +314,16 @@ func executeDuelingSlice(ctx context.Context, slice *duelingSlice, env duelingSl
 					env.budget.refuse("slice")
 					return false
 				},
-				RefusalNote: env.budget.refusalNote,
-				Exhausted:   env.budget.isExhausted,
+				RefusalNote:   env.budget.refusalNote,
+				Exhausted:     env.budget.isExhausted,
+				SeedBudget:    env.seedBudget,
+				BeginSeedWave: env.beginSeedWave,
+				OnCaseDone:    onCaseDone,
 			})
 			if err != nil {
 				return duelingSliceResult{}, fmt.Errorf("column %s: %w", id, err)
 			}
+			hasRx := protocol.DuelingRealizedBenchVersion(env.benchVersion) && len(col.Column.CaseRxWeights) > 0
 			for _, o := range outcomes {
 				// A failed /run is a 0, exactly as a datagen case that never
 				// answered: the column mean must not reward silence.
@@ -313,8 +338,21 @@ func executeDuelingSlice(ctx context.Context, slice *duelingSlice, env duelingSl
 					agg.BudgetExhausted++
 				}
 				agg.N++
-				agg.Sum += score
-				agg.SumSq += score * score
+				if hasRx {
+					rx := 1.0
+					if w, ok := col.Column.CaseRxWeights[o.CaseID]; ok && w > 0 && w <= 1 {
+						rx = w
+						if rx < 1.0 {
+							agg.RxDiscounted++
+						}
+					}
+					agg.Sum += float64(rx * score)
+					agg.SumSq += float64(rx * float64(score*score))
+					agg.RxWeightSum += rx
+				} else {
+					agg.Sum += score
+					agg.SumSq += score * score
+				}
 				row := protocol.CaseScore{
 					CaseID:          challenge.RoundCaseID(id, o.CaseID),
 					Category:        challenge.SliceCaseCategory,
@@ -327,6 +365,9 @@ func executeDuelingSlice(ctx context.Context, slice *duelingSlice, env duelingSl
 					row.Notes = append([]string(nil), o.Notes...)
 				}
 				result.rows = append(result.rows, row)
+			}
+			if agg.RxDiscounted == 0 {
+				agg.RxWeightSum = 0
 			}
 			if env.progress != nil {
 				env.progress(len(result.rows))
@@ -343,6 +384,7 @@ func duelingAggregates(columns []protocol.DuelingColumnDetails) []challenge.Duel
 	for i, c := range columns {
 		out[i] = challenge.DuelingColumnAggregate{
 			ColumnID: c.ColumnID, OwnerKey: c.OwnerKey, N: c.N, Sum: c.Sum, SumSq: c.SumSq, Substituted: c.Substituted,
+			RxWeightSum: c.RxWeightSum,
 		}
 	}
 	return out
@@ -355,10 +397,13 @@ func duelingSelfMask(ownerKey string) map[string]bool {
 }
 
 // duelingOrdinaryScore is the composite the datagen-only gate stack (v9 score
-// gates) then scales: gate_datagen x ((1 - w x |U|) x datagen + w x sum col_c)
-// with the composite gate alone, quantized to micros like every ordinary
-// composite. Every gate input is a datagen case: the generator slice lowers a
-// score through its column means, never through a gate.
+// gates) then scales: gate_datagen x q x ((1 - w x |U|) x datagen + w x sum
+// col_c) with the composite gate alone, quantized to micros like every
+// ordinary composite. w and q are the bench version's weighting
+// (challenge.DuelingWeightingForVersion: from bench 19 w = 0.15 and the datagen
+// qualifier q = min(1, datagen / 0.8)). Every gate input is a datagen case: the
+// generator slice lowers a score through its column means, never through a
+// gate.
 //
 // The stderr is deliberately at the composite gate only, like the composite:
 // applyV9BaseEvidence then scales both by the applied v9 factor
@@ -366,14 +411,15 @@ func duelingSelfMask(ownerKey string) map[string]bool {
 // signed effective_stderr_micros. DuelingCompositeStderr is linear in the
 // gate, so the result matches details.dueling.composite_stderr (computed with
 // the post-v9 gate) to within micro rounding.
-func duelingOrdinaryScore(half scorer.DatagenHalf, columns []protocol.DuelingColumnDetails, ownerKey string) (composite, stderr float64, err error) {
+func duelingOrdinaryScore(benchVersion int, half scorer.DatagenHalf, columns []protocol.DuelingColumnDetails, ownerKey string) (composite, stderr float64, err error) {
 	aggs := duelingAggregates(columns)
 	if err := challenge.CheckDuelingColumns(aggs); err != nil {
 		return 0, 0, err
 	}
+	weighting := challenge.DuelingWeightingForVersion(benchVersion, half.Raw)
 	mask := duelingSelfMask(ownerKey)
-	composite = challenge.DuelingComposite(half.Raw, half.Gate, aggs, mask)
-	stderr = challenge.DuelingCompositeStderr(half.RawStderr, half.Gate, aggs, mask)
+	composite = challenge.DuelingComposite(weighting, half.Raw, half.Gate, aggs, mask)
+	stderr = challenge.DuelingCompositeStderr(weighting, half.RawStderr, half.Gate, aggs, mask)
 	return math.Round(composite*1e6) / 1e6, math.Round(stderr*1e6) / 1e6, nil
 }
 
@@ -383,10 +429,13 @@ func duelingOrdinaryScore(half scorer.DatagenHalf, columns []protocol.DuelingCol
 // applyPricedCostToHalf),
 // the token-efficiency multiplier (always 1 under the v7+ quality-only
 // contract, carried so the identity holds by construction) and, from v9, the
-// applied score-gate factor of the signed base evidence. With it
-// the validator fold recomputes the composite under any owner mask; under the
-// self mask it reproduces the reported composite to within its micro rounding.
-func duelingReportDetails(slice *duelingSlice, half scorer.DatagenHalf, efficiency *protocol.TokenEfficiency, v9 *protocol.V9BaseDetails, columns []protocol.DuelingColumnDetails) *protocol.DuelingDetails {
+// applied score-gate factor of the signed base evidence. column_weight is the
+// bench version's column weight, and from bench 19 datagen_qualifier carries
+// the qualifier apart from the gate (absent below bench 19, so those reports
+// are unchanged). With them the validator fold recomputes the composite under
+// any owner mask; under the self mask it reproduces the reported composite to
+// within its micro rounding.
+func duelingReportDetails(benchVersion int, slice *duelingSlice, half scorer.DatagenHalf, efficiency *protocol.TokenEfficiency, v9 *protocol.V9BaseDetails, columns []protocol.DuelingColumnDetails) *protocol.DuelingDetails {
 	gate := half.Gate
 	if efficiency != nil {
 		gate = gate * efficiency.Multiplier
@@ -395,17 +444,56 @@ func duelingReportDetails(slice *duelingSlice, half scorer.DatagenHalf, efficien
 		gate = gate * (float64(v9.AppliedGateFactorBPS) / float64(scoregates.BasisPointScale))
 	}
 	aggs := duelingAggregates(columns)
-	return &protocol.DuelingDetails{
+	weighting := challenge.DuelingWeightingForVersion(benchVersion, half.Raw)
+	details := &protocol.DuelingDetails{
 		SeasonID:        slice.dataset.SeasonID,
 		SeasonIndex:     slice.dataset.SeasonIndex,
 		SliceSHA256:     slice.sha256,
 		OwnerKey:        slice.ownerKey,
 		DatagenRaw:      half.Raw,
 		DatagenGate:     gate,
-		ColumnWeight:    protocol.DuelingColumnWeight,
+		ColumnWeight:    weighting.ColumnWeight,
 		Columns:         columns,
-		CompositeStderr: challenge.DuelingCompositeStderr(half.RawStderr, gate, aggs, duelingSelfMask(slice.ownerKey)),
+		CompositeStderr: challenge.DuelingCompositeStderr(weighting, half.RawStderr, gate, aggs, duelingSelfMask(slice.ownerKey)),
 	}
+	if protocol.DuelingHeldOutBenchVersion(benchVersion) {
+		q := weighting.Qualifier
+		details.DatagenQualifier = &q
+	}
+	if protocol.DuelingRealizedBenchVersion(benchVersion) {
+		var realCols, fallbacks, decoys, dropped, rxDisc int
+		var model string
+		for _, col := range slice.columns {
+			if r := col.Column.Realization; r != nil {
+				realCols++
+				fallbacks += r.FallbackRecords
+				decoys += r.DecoysInjected
+				dropped += len(r.DroppedCaseIDs)
+				if model == "" && r.Model != "" {
+					model = r.Model
+				}
+			}
+		}
+		for _, c := range columns {
+			rxDisc += c.RxDiscounted
+		}
+		if realCols > 0 || rxDisc > 0 {
+			posture := "enforce"
+			if realCols == 0 {
+				posture = "rx_only"
+			}
+			details.Realization = &protocol.DuelingRealizationDetails{
+				Posture:         posture,
+				Model:           model,
+				RealizedColumns: realCols,
+				FallbackRecords: fallbacks,
+				DecoyRecords:    decoys,
+				DroppedCases:    dropped,
+				RxDiscounted:    rxDisc,
+			}
+		}
+	}
+	return details
 }
 
 // relayDatagenInterval is a dueling run's relay accounting up to the

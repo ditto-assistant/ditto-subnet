@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -39,7 +40,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/ditto-assistant/dittobench-api/internal/astfp"
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
@@ -54,6 +57,15 @@ const (
 	openRouterShimHost         = "openrouter.ai"
 	brokerCapabilityHostSuffix = ".host.docker.internal"
 	isolatedDaemonLabel        = "io.heyditto.dittobench.isolated=true"
+
+	// DefaultSeccompProfilePath is the reviewed seccomp profile baked into the
+	// validator sandbox image.
+	DefaultSeccompProfilePath = "/opt/ditto/sandbox/seccomp-miner.json"
+	// AppArmorProfileAuto applies Docker's default AppArmor profile when the
+	// daemon advertises AppArmor support and logs a fallback otherwise.
+	AppArmorProfileAuto    = "auto"
+	AppArmorProfileDefault = "docker-default"
+	maxSeccompProfileBytes = 1 << 20
 )
 
 // Sandbox builds a submission into a runnable image and runs it as an
@@ -183,15 +195,19 @@ type RuntimeDiagnostics struct {
 	// HostMemAvailableMinBytes is the lowest host MemAvailable sampled in the
 	// window that ended when the container stopped (or now, if it is alive).
 	HostMemAvailableMinBytes *uint64 `json:"host_mem_available_min_bytes,omitempty"`
+	// MemoryCurrentBytes is the cgroup's memory.current at this sample: the
+	// usage the SN-500 percentiles are built from. Not part of the failure wire.
+	MemoryCurrentBytes *uint64 `json:"-"`
 }
 
 // Stable resource failure codes. docs/RUNTIME-ENVELOPE.md publishes each rule.
 const (
-	// CodeHarnessOOM is the miner's: the harness reached its own published cap
-	// while the host still had headroom.
+	// CodeHarnessOOM is the miner's: the harness's own cgroup hit its memory
+	// cap (proven by memory.events "oom"), or its peak reached the cap while
+	// the host still had headroom. A failed agent run, never an infra retry.
 	CodeHarnessOOM = "harness_oom"
 	// CodeHostMemoryPressure is the validator's: a kill the evidence cannot
-	// pin on the harness's own cap, or one taken while the host was short.
+	// pin on the harness's own cap. Genuine infrastructure; retried.
 	CodeHostMemoryPressure = "host_memory_pressure"
 	// CodeHarnessKilled137 is a SIGKILL with no OOM flag. Nothing proves who
 	// sent it, so it is infrastructure; Platform treats a repeat on a second
@@ -207,15 +223,25 @@ type ResourceFailure struct {
 	MinerFault bool
 }
 
-// ResourceFailure classifies a failed run from physical evidence alone. An
-// OOM is the miner's only when all three hold: the kernel flagged an OOM kill,
-// the cgroup reached its own cap (memory.peak within the published tolerance
-// of the limit, or memory.events counted an oom at the limit), and host
-// MemAvailable stayed above the published floor up to the kill. Missing
-// evidence never charges the miner.
+// ResourceFailure classifies a failed run from physical evidence alone.
+//
+// An OOM kill is the miner's -- a failed agent run, not an infra retry -- on
+// either of two kinds of proof:
+//
+//   - Proven: memory.events counted an "oom" in the harness's own cgroup. The
+//     kernel records that only when this cgroup reached its own memory.max;
+//     a host-wide OOM kill increments "oom_kill" without it. The harness's
+//     own cap killed it, so how much memory the host had left is irrelevant.
+//   - Inferred: memory.peak reached the cap within the published tolerance
+//     and host MemAvailable stayed above the published floor up to the kill.
+//     A host-wide kill of a harness near its cap looks the same, so the host
+//     must have had headroom.
+//
+// Every other OOM kill is host_memory_pressure, genuine validator
+// infrastructure. Missing evidence never charges the miner.
 func (d RuntimeDiagnostics) ResourceFailure() (ResourceFailure, bool) {
 	if d.OOMKilled || d.MemoryEvents["oom_kill"] > 0 {
-		if d.capReached() && d.hostHadHeadroom() {
+		if d.ownCgroupLimitReached() || (d.peakAtCap() && d.hostHadHeadroom()) {
 			return ResourceFailure{Code: CodeHarnessOOM, MinerFault: true}, true
 		}
 		return ResourceFailure{Code: CodeHostMemoryPressure}, true
@@ -230,14 +256,17 @@ func (d RuntimeDiagnostics) ResourceFailure() (ResourceFailure, bool) {
 	return ResourceFailure{}, false
 }
 
-func (d RuntimeDiagnostics) capReached() bool {
+// ownCgroupLimitReached is direct proof the harness hit its own cap:
+// memory.events "oom" counts only this cgroup reaching its own memory.max.
+func (d RuntimeDiagnostics) ownCgroupLimitReached() bool {
+	return d.MemoryEvents["oom"] > 0
+}
+
+// peakAtCap is the inferred form: the sampled peak came within the published
+// tolerance of the harness's limit.
+func (d RuntimeDiagnostics) peakAtCap() bool {
 	if d.MemoryLimitBytes == nil || *d.MemoryLimitBytes == 0 {
 		return false
-	}
-	// memory.events "oom" counts only this cgroup reaching its own limit; a
-	// host-wide OOM kill increments "oom_kill" without it.
-	if d.MemoryEvents["oom"] > 0 {
-		return true
 	}
 	tolerance := uint64(PublishedEnvelope.OOM.PeakToleranceMiB) * mib
 	return d.MemoryPeakBytes != nil && *d.MemoryPeakBytes+tolerance >= *d.MemoryLimitBytes
@@ -246,6 +275,15 @@ func (d RuntimeDiagnostics) capReached() bool {
 func (d RuntimeDiagnostics) hostHadHeadroom() bool {
 	floor := uint64(PublishedEnvelope.OOM.HostAvailableFloorMiB) * mib
 	return d.HostMemAvailableMinBytes != nil && *d.HostMemAvailableMinBytes > floor
+}
+
+// MemoryProfile is this run's memory summary (SN-500), or nil when the
+// sampler never ran. Read it before Stop: stopping freezes the sampler.
+func (h *Handle) MemoryProfile() *MemoryProfile {
+	if h == nil {
+		return nil
+	}
+	return h.watch.profile(h.memoryLimitBytes)
 }
 
 type memoryLimitKey struct{}
@@ -329,11 +367,17 @@ type LocalDocker struct {
 	// untrusted userland HTTP harness needs none. Hardening is on by default;
 	// DITTOBENCH_SANDBOX_HARDEN=0 is reserved for local debugging.
 	Harden bool
-	// SeccompProfile and AppArmorProfile are explicit runtime policy names.
-	// Docker's built-in seccomp profile remains active when SeccompProfile is
-	// empty. AppArmor is opt-in because it is unavailable on some hosts.
-	SeccompProfile  string
-	AppArmorProfile string
+	// SeccompProfile and AppArmorProfile are explicit runtime policy settings.
+	// SeccompProfile is a path to a reviewed default-deny seccomp JSON file and
+	// is required whenever Harden is paired with RequireIsolatedDaemon or
+	// RequireRootless (unless AllowBuiltinSeccomp is explicitly set by a
+	// subsystem that enforces its own seccomp policy). AppArmorProfile accepts
+	// "auto" (use docker-default when the daemon advertises AppArmor, otherwise
+	// log a fallback once) or an explicit profile name (fail closed if the
+	// daemon lacks AppArmor). "unconfined" is always rejected for both.
+	SeccompProfile      string
+	AppArmorProfile     string
+	AllowBuiltinSeccomp bool
 	// RequireRootless fails availability checks unless the selected Docker daemon
 	// advertises rootless mode. Operators can provision the endpoint first, then
 	// enable DITTOBENCH_REQUIRE_ROOTLESS_DOCKER without changing scoring.
@@ -372,6 +416,9 @@ type LocalDocker struct {
 	dockerCommand func(context.Context, ...string) ([]byte, error)
 	// hostMemAvailable is injectable only for tests; nil reads /proc/meminfo.
 	hostMemAvailable func() (uint64, bool)
+	// appArmorFallbackLogged deduplicates the one-time notice when
+	// AppArmorProfile="auto" runs on a daemon without AppArmor support.
+	appArmorFallbackLogged *atomic.Bool
 }
 
 // NewLocalDocker returns a LocalDocker with sensible defaults.
@@ -409,6 +456,7 @@ func NewLocalDocker() *LocalDocker {
 		OpenRouterShimCABundleHostPath: strings.TrimSpace(
 			os.Getenv("DITTOBENCH_OPENROUTER_SHIM_CA_BUNDLE_PATH"),
 		),
+		appArmorFallbackLogged: &atomic.Bool{},
 	}
 }
 
@@ -457,19 +505,160 @@ func envIntDefault(name string, def int) int {
 	return def
 }
 
+func (d *LocalDocker) validateSeccompProfile() (string, error) {
+	profile := strings.TrimSpace(d.SeccompProfile)
+	if strings.EqualFold(profile, "unconfined") {
+		return "", errors.New(`sandbox seccomp profile "unconfined" is forbidden`)
+	}
+	if profile == "" {
+		if d.Harden && (d.RequireIsolatedDaemon || d.RequireRootless) && !d.AllowBuiltinSeccomp {
+			return "", errors.New("sandbox seccomp profile is required when hardened isolated execution is enabled")
+		}
+		return "", nil
+	}
+	if err := validateSeccompProfileFile(profile); err != nil {
+		return "", err
+	}
+	return profile, nil
+}
+
+func validateSeccompProfileFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("sandbox seccomp profile %q unavailable: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("sandbox seccomp profile %q must be a regular file", path)
+	}
+	if info.Size() <= 0 || info.Size() > maxSeccompProfileBytes {
+		return fmt.Errorf("sandbox seccomp profile %q size %d is out of bounds", path, info.Size())
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read sandbox seccomp profile %q: %w", path, err)
+	}
+	var doc struct {
+		DefaultAction string            `json:"defaultAction"`
+		Syscalls      []json.RawMessage `json:"syscalls"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return fmt.Errorf("parse sandbox seccomp profile %q: %w", path, err)
+	}
+	action := strings.TrimSpace(doc.DefaultAction)
+	if action == "" || strings.EqualFold(action, "SCMP_ACT_ALLOW") {
+		return fmt.Errorf("sandbox seccomp profile %q must use a restrictive defaultAction", path)
+	}
+	if len(doc.Syscalls) == 0 {
+		return fmt.Errorf("sandbox seccomp profile %q must define explicit syscall rules", path)
+	}
+	return nil
+}
+
+func validAppArmorProfileName(value string) bool {
+	if len(value) == 0 || len(value) > 256 || strings.ContainsAny(value, ",\x00") {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func securityOptionsSupportAppArmor(options []string) bool {
+	for _, option := range options {
+		for _, part := range strings.Split(option, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "name=apparmor") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (d *LocalDocker) resolveAppArmorFromOptions(options []string) (string, error) {
+	profile := strings.TrimSpace(d.AppArmorProfile)
+	if profile == "" {
+		return "", nil
+	}
+	if strings.EqualFold(profile, "unconfined") {
+		return "", errors.New(`sandbox AppArmor profile "unconfined" is forbidden`)
+	}
+	if strings.EqualFold(profile, AppArmorProfileAuto) {
+		if securityOptionsSupportAppArmor(options) {
+			return AppArmorProfileDefault, nil
+		}
+		if d.appArmorFallbackLogged == nil || d.appArmorFallbackLogged.CompareAndSwap(false, true) {
+			log.Printf(
+				"sandbox: AppArmor profile %q requested, but Docker daemon does not advertise name=apparmor; continuing without AppArmor (seccomp + --cap-drop ALL + no-new-privileges remain active)",
+				AppArmorProfileAuto,
+			)
+		}
+		return "", nil
+	}
+	if !validAppArmorProfileName(profile) {
+		return "", fmt.Errorf("sandbox AppArmor profile %q is invalid", profile)
+	}
+	if !securityOptionsSupportAppArmor(options) {
+		return "", fmt.Errorf("sandbox AppArmor profile %q requested, but Docker daemon does not advertise AppArmor support", profile)
+	}
+	return profile, nil
+}
+
+func (d *LocalDocker) dockerSecurityOptions(ctx context.Context) ([]string, error) {
+	out, err := d.dockerOutput(ctx, "info", "--format", "{{json .SecurityOptions}}")
+	if err != nil {
+		return nil, fmt.Errorf("docker daemon unavailable: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	var options []string
+	if err := json.Unmarshal(out, &options); err != nil {
+		return nil, fmt.Errorf("docker daemon unavailable: invalid security options: %w", err)
+	}
+	return options, nil
+}
+
+func (d *LocalDocker) resolveSecurityPolicy(ctx context.Context) (string, string, error) {
+	seccompProfile, err := d.validateSeccompProfile()
+	if err != nil {
+		return "", "", err
+	}
+	rawAppArmor := strings.TrimSpace(d.AppArmorProfile)
+	if rawAppArmor == "" {
+		return seccompProfile, "", nil
+	}
+	if strings.EqualFold(rawAppArmor, "unconfined") {
+		return "", "", errors.New(`sandbox AppArmor profile "unconfined" is forbidden`)
+	}
+	if !strings.EqualFold(rawAppArmor, AppArmorProfileAuto) && !validAppArmorProfileName(rawAppArmor) {
+		return "", "", fmt.Errorf("sandbox AppArmor profile %q is invalid", rawAppArmor)
+	}
+	options, err := d.dockerSecurityOptions(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	appArmorProfile, err := d.resolveAppArmorFromOptions(options)
+	if err != nil {
+		return "", "", err
+	}
+	return seccompProfile, appArmorProfile, nil
+}
+
 // Available checks that Docker is reachable and satisfies operator policy.
 func (d *LocalDocker) Available(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := d.dockerOutput(ctx, "info", "--format", "{{json .SecurityOptions}}")
+	options, err := d.dockerSecurityOptions(ctx)
 	if err != nil {
-		return fmt.Errorf("docker daemon unavailable: %s: %w", strings.TrimSpace(string(out)), err)
+		return err
+	}
+	if _, err := d.validateSeccompProfile(); err != nil {
+		return fmt.Errorf("docker daemon unavailable: %w", err)
+	}
+	if _, err := d.resolveAppArmorFromOptions(options); err != nil {
+		return fmt.Errorf("docker daemon unavailable: %w", err)
 	}
 	if d.RequireRootless {
-		var options []string
-		if err := json.Unmarshal(out, &options); err != nil {
-			return fmt.Errorf("docker daemon unavailable: invalid security options: %w", err)
-		}
 		rootless := false
 		for _, option := range options {
 			if strings.Contains(strings.ToLower(option), "rootless") {
@@ -772,6 +961,25 @@ func (d *LocalDocker) runArgs(image string, env map[string]string) []string {
 }
 
 func (d *LocalDocker) runArgsForNetwork(image string, env map[string]string, network string, identity string) []string {
+	seccompProfile := strings.TrimSpace(d.SeccompProfile)
+	if strings.EqualFold(seccompProfile, "unconfined") {
+		seccompProfile = ""
+	}
+	appArmorProfile := strings.TrimSpace(d.AppArmorProfile)
+	if strings.EqualFold(appArmorProfile, AppArmorProfileAuto) || strings.EqualFold(appArmorProfile, "unconfined") {
+		appArmorProfile = ""
+	}
+	return d.runArgsForNetworkWithPolicy(image, env, network, identity, seccompProfile, appArmorProfile)
+}
+
+func (d *LocalDocker) runArgsForNetworkWithPolicy(
+	image string,
+	env map[string]string,
+	network string,
+	identity string,
+	seccompProfile string,
+	appArmorProfile string,
+) []string {
 	args := []string{
 		// Do not use --rm: Docker would erase an OOM-killed container before the
 		// scorer can inspect State.OOMKilled/ExitCode. Every successful Run path
@@ -811,11 +1019,11 @@ func (d *LocalDocker) runArgsForNetwork(image string, env map[string]string, net
 		// An untrusted userland HTTP harness needs no Linux capabilities.
 		args = append(args, "--cap-drop", "ALL")
 	}
-	if d.SeccompProfile != "" {
-		args = append(args, "--security-opt", "seccomp="+d.SeccompProfile)
+	if seccompProfile != "" {
+		args = append(args, "--security-opt", "seccomp="+seccompProfile)
 	}
-	if d.AppArmorProfile != "" {
-		args = append(args, "--security-opt", "apparmor="+d.AppArmorProfile)
+	if appArmorProfile != "" {
+		args = append(args, "--security-opt", "apparmor="+appArmorProfile)
 	}
 	if network != "" {
 		// The egress-restricted sandbox network (allowlisting proxy + host
@@ -1178,6 +1386,10 @@ func parseRuntimeMetrics(diagnostics *RuntimeDiagnostics, output string) {
 			if err == nil && (diagnostics.MemoryPeakBytes == nil || value > *diagnostics.MemoryPeakBytes) {
 				diagnostics.MemoryPeakBytes = &value
 			}
+			if err == nil && section == "__memory_current__" {
+				current := value
+				diagnostics.MemoryCurrentBytes = &current
+			}
 		case "__tmpfs__":
 			fields := strings.Fields(line)
 			if len(fields) < 6 {
@@ -1215,6 +1427,10 @@ func (d *LocalDocker) run(ctx context.Context, image string, env map[string]stri
 	if _, err := brokerCapabilityHostFromEnv(env); err != nil {
 		return nil, err
 	}
+	seccompProfile, appArmorProfile, err := d.resolveSecurityPolicy(runCtx)
+	if err != nil {
+		return nil, err
+	}
 
 	identity, err := isolatedIdentity()
 	if err != nil {
@@ -1236,11 +1452,11 @@ func (d *LocalDocker) run(ctx context.Context, image string, env map[string]stri
 			_, _ = d.dockerOutput(context.Background(), "network", "rm", network)
 		}
 	}
-	args := d.runArgsForNetwork(image, env, network, identity)
+	args := d.runArgsForNetworkWithPolicy(image, env, network, identity, seccompProfile, appArmorProfile)
 	if limit, ok := memoryLimitFromContext(ctx); ok {
 		scoped := *d
 		scoped.MemoryLimit = limit
-		args = scoped.runArgsForNetwork(image, env, network, identity)
+		args = scoped.runArgsForNetworkWithPolicy(image, env, network, identity, seccompProfile, appArmorProfile)
 	}
 	out, err := d.dockerOutput(runCtx, args...)
 	if err != nil {
@@ -1317,14 +1533,28 @@ func (d *LocalDocker) mappedPort(ctx context.Context, containerID string) (strin
 	return strings.TrimSpace(first[idx+1:]), nil
 }
 
+func isDockerContainerMissing(output []byte) bool {
+	lower := strings.ToLower(string(output))
+	return strings.Contains(lower, "no such object") ||
+		strings.Contains(lower, "no such container")
+}
+
+func isDockerNetworkMissing(output []byte) bool {
+	lower := strings.ToLower(string(output))
+	return strings.Contains(lower, "no such network") ||
+		strings.Contains(lower, "not found")
+}
+
 // Stop force-removes the container and its request-scoped image tag. Errors are
-// ignored (best-effort cleanup); removing the container first lets Docker reclaim
+// logged (best-effort cleanup); removing the container first lets Docker reclaim
 // the image layers when no concurrent run still references them.
 func (d *LocalDocker) Stop(ctx context.Context, h *Handle) {
 	if h == nil {
 		return
 	}
-	_ = d.StopRetainingImage(ctx, h)
+	if err := d.StopRetainingImage(ctx, h); err != nil {
+		log.Printf("sandbox stop cleanup failed container=%s network=%s: %v", h.ContainerID, h.NetworkName, err)
+	}
 	d.Release(ctx, h.ImageRef)
 }
 
@@ -1335,17 +1565,15 @@ func (d *LocalDocker) StopRetainingImage(ctx context.Context, h *Handle) error {
 	h.watch.stop()
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	removeOutput, removeErr := exec.CommandContext(ctx, "docker", "rm", "-f", h.ContainerID).CombinedOutput()
-	inspectOutput, inspectErr := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.Id}}", h.ContainerID).CombinedOutput()
+	removeOutput, removeErr := d.dockerOutput(ctx, "rm", "-f", h.ContainerID)
+	inspectOutput, inspectErr := d.dockerOutput(ctx, "inspect", "--format", "{{.Id}}", h.ContainerID)
 	if inspectErr == nil {
 		return fmt.Errorf("sandbox container removal was not confirmed")
 	}
-	missing := strings.Contains(string(inspectOutput), "No such object") ||
-		strings.Contains(string(inspectOutput), "No such container")
-	if !missing {
+	if !isDockerContainerMissing(inspectOutput) {
 		return fmt.Errorf("verify sandbox container removal: %w", inspectErr)
 	}
-	if removeErr != nil && !strings.Contains(string(removeOutput), "No such container") {
+	if removeErr != nil && !isDockerContainerMissing(removeOutput) {
 		return fmt.Errorf("remove sandbox container: %w", removeErr)
 	}
 	if h.NetworkName != "" {
@@ -1357,12 +1585,10 @@ func (d *LocalDocker) StopRetainingImage(ctx context.Context, h *Handle) error {
 		if networkInspectErr == nil {
 			return fmt.Errorf("sandbox network removal was not confirmed")
 		}
-		networkMissing := strings.Contains(string(networkInspectOutput), "No such network") ||
-			strings.Contains(string(networkInspectOutput), "not found")
-		if !networkMissing {
+		if !isDockerNetworkMissing(networkInspectOutput) {
 			return fmt.Errorf("verify sandbox network removal: %w", networkInspectErr)
 		}
-		if networkRemoveErr != nil && !strings.Contains(string(networkRemoveOutput), "No such network") {
+		if networkRemoveErr != nil && !isDockerNetworkMissing(networkRemoveOutput) {
 			return fmt.Errorf("remove sandbox network: %w", networkRemoveErr)
 		}
 	}

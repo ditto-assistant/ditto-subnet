@@ -116,6 +116,53 @@ run "on_demand_screener_size" {
   }
 }
 
+run "gpu_l4_size" {
+  command = plan
+  variables {
+    size  = "gpu-l4"
+    image = "ubuntu-24"
+  }
+
+  assert {
+    condition     = aws_instance.this.instance_type == "g6.xlarge"
+    error_message = "gpu-l4 maps to the x86 g6.xlarge class (one L4 24 GB)."
+  }
+  assert {
+    condition     = length(aws_instance.this.credit_specification) == 0
+    error_message = "The GPU class is not burstable."
+  }
+  assert {
+    condition = (
+      aws_instance.this.metadata_options[0].http_tokens == "required" &&
+      aws_instance.this.metadata_options[0].http_put_response_hop_limit == 1 &&
+      aws_instance.this.root_block_device[0].encrypted &&
+      aws_instance.this.disable_api_termination
+    )
+    error_message = "The GPU class keeps IMDSv2 (hop limit 1), an encrypted root volume and termination protection."
+  }
+}
+
+run "gzip_user_data_passes_through" {
+  command = plan
+  variables {
+    user_data_base64 = base64gzip("#!/bin/bash\necho synthetic\n")
+  }
+
+  assert {
+    condition     = aws_instance.this.user_data_base64 == base64gzip("#!/bin/bash\necho synthetic\n")
+    error_message = "Compressed user data reaches the instance unchanged."
+  }
+}
+
+run "user_data_and_base64_are_exclusive" {
+  command = plan
+  variables {
+    user_data        = "#!/bin/bash\n"
+    user_data_base64 = base64encode("#!/bin/bash\n")
+  }
+  expect_failures = [aws_instance.this]
+}
+
 run "unsupported_shutdown_behavior_fails" {
   command = plan
   variables {

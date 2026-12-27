@@ -10,6 +10,7 @@ import signal
 import time
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import httpx
 
@@ -92,6 +93,7 @@ class ReplayHeartbeatPublisher:
             "review_settings": self._review_settings,
             "host_specs": self._host_specs,
             "release": self._release,
+            "nonce": uuid4(),
             "timestamp": timestamp,
         }
         signature = sign_heartbeat(self._keypair, **fields)

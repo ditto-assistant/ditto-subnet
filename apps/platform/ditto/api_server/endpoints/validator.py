@@ -87,6 +87,7 @@ from ditto.api_models.confirmation_progress import (
     confirmation_progress_signing_token,
 )
 from ditto.api_models.continual_retest_settings import ContinualRetestSettings
+from ditto.api_models.http_errors import HttpErrorEnvelope
 from ditto.api_models.inference import InferenceGrantOffer
 from ditto.api_models.queue_policy_settings import (
     PrevGenCarryoverSettings,
@@ -107,7 +108,11 @@ from ditto.api_models.system_health import (
     host_specs_signing_token,
     system_metrics_signing_token,
 )
-from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_models.ticket_status import (
+    DIAGNOSTIC_LEASE_PURPOSES,
+    TicketPurpose,
+    TicketStatus,
+)
 from ditto.api_models.upload import _SS58_PATTERN
 from ditto.api_models.validator import (
     HARNESS_OOM_FAILURE_DETAIL,
@@ -138,6 +143,7 @@ from ditto.api_models.weight_receipt import (
     SubmitWeightReceiptResponse,
     weight_receipt_signing_message,
 )
+from ditto.api_server import harness_oom_policy
 from ditto.api_server.anti_copy_comparison import ANTI_COPY_ALGORITHM_VERSION
 from ditto.api_server.artifact_audit import client_ip, request_detail
 from ditto.api_server.attestation import expected_netuid
@@ -172,11 +178,13 @@ from ditto.api_server.dependencies import (
     get_session,
     get_storage_client,
 )
+from ditto.api_server.dispatch_fence_monitor import DISPATCH_FENCE
 from ditto.api_server.dueling_seasons import (
     DuelingEvidenceRejected,
     DuelingSliceUnavailable,
     agent_owner_key,
     dueling_score_evidence,
+    ensure_dueling_slice_queued,
     resolve_dueling_slice,
 )
 from ditto.api_server.efficiency import (
@@ -232,6 +240,7 @@ from ditto.api_server.rotation_duel_seeds import (
     assign_rotation_seed,
     defer_for_season_anchor,
     mirror_season_seeded_score,
+    rotation_seed_index,
     rotation_seeds_active,
     season_seed_binding,
 )
@@ -258,6 +267,7 @@ from ditto.api_server.v13_scorer_cohort import (
     pinned_validator_may_submit,
 )
 from ditto.api_server.validator_request_outcomes import (
+    current_decline_reason,
     note_decline_reason,
     track_request_outcomes,
 )
@@ -267,22 +277,29 @@ from ditto.api_server.validator_slot_settings import (
 from ditto.api_server.validator_slot_settings import (
     HostResourceSample,
     allowed_slot_count,
+    funded_and_non_reserved_slots,
+    heartbeat_active_identities,
+    heartbeat_resource_sample,
     reserved_round_slots,
     resolve_slot_settings,
     validator_issuance_paused,
 )
 from ditto.chain import ChainError
+from ditto.db.builtin_oracle import BUILTIN_ORACLE_AGENT_ID
 from ditto.db.models import (
     Agent,
     AthReview,
+    AthReviewAction,
     BenchmarkDataset,
     BenchmarkRollout,
     ConfirmationBundleSubject,
     ConfirmationBundleTicket,
     ConfirmationScore,
     InferenceGrant,
+    LedgerEpochSnapshot,
     PrivateBenchmarkDataset,
     Score,
+    ScoreAuditEntry,
     ValidatorHeartbeat,
     ValidatorReceiptDiagnostic,
     ValidatorTicket,
@@ -301,6 +318,7 @@ from ditto.db.queries.audit import (
     EVENT_FINALIZED,
     EVENT_SCORE,
     EVENT_SCORE_INVALIDATED,
+    EVENT_SCORE_RETEST_QUEUED,
     EVENT_SCORE_RETEST_REQUESTED,
     append_audit_entry,
     get_latest_score_retest_event,
@@ -334,7 +352,13 @@ from ditto.db.queries.confirmation_scores import (
     confirmation_history_by_agent,
     fold_eligible_seeds_by_agent,
 )
+from ditto.db.queries.copy_hold_reference import (
+    PROVENANCE_KEY as COPY_HOLD_REFERENCE_PROVENANCE_KEY,
+)
+from ditto.db.queries.copy_hold_reference import derive_reference_public_release
 from ditto.db.queries.desired_era_backlog import desired_era_work_outstanding
+from ditto.db.queries.dueling_season_window import DeferredDuelingSlice
+from ditto.db.queries.harness_memory import record_harness_memory
 from ditto.db.queries.heartbeats import (
     HeartbeatProgressRegressionError,
     _validate_same_lease_progress,
@@ -376,14 +400,20 @@ from ditto.db.queries.score_ranking import (
 )
 from ditto.db.queries.score_retests import (
     DUELING_ROTATION_RETEST_BASIS,
+    OUTAGE_VOID_RETEST_BASIS,
     V9_CONTRACT_RETEST_BASIS,
     activate_next_score_retest,
+    adopt_stranded_score_retest,
+    latest_retest_events_for_validator,
+    retest_probe_may_enter_lock,
+    slot_can_adopt_retest,
 )
 from ditto.db.queries.scores import (
     SCORING_QUORUM,
     get_score_for_validator,
     list_anti_copy_history,
     list_eligible_ledger,
+    list_owner_anti_copy_history,
     list_rejected_artifacts,
     list_scores_for_agent,
     quorum_composites,
@@ -422,6 +452,9 @@ from ditto.db.queries.weights_fold_history import record_verified_weights_fold
 from ditto.metrics import (
     VALIDATOR_DISPATCH_DECLINED,
     VALIDATOR_HEARTBEAT_PAYLOAD_DEGRADED,
+    VALIDATOR_QUORUM_EXTREME_SPREAD,
+    VALIDATOR_QUORUM_SPREAD,
+    VALIDATOR_TRANSCRIPT_UPLOADS,
     DispatchDeclineReason,
 )
 from ditto.score_order import rank_submissions
@@ -476,16 +509,8 @@ def _assert_private_dataset_capability(heartbeat: ValidatorHeartbeat | None) -> 
         raise HTTPException(503, "validator cannot execute private datasets")
 
 
-async def _validator_scores_source_free(
-    session: AsyncSession, *, validator_hotkey: str
-) -> bool:
-    """Whether this validator's scorer runs a screened image without source.
-
-    Read from the signed heartbeat capability. Validators that do not
-    advertise it still receive the source URL so the existing fleet keeps
-    scoring until it updates.
-    """
-    heartbeat = await session.get(ValidatorHeartbeat, validator_hotkey)
+def heartbeat_scores_source_free(heartbeat: ValidatorHeartbeat | None) -> bool:
+    """Whether a signed heartbeat advertises verified source-free scoring."""
     capabilities = heartbeat.capabilities if heartbeat is not None else None
     scorer = (
         capabilities.get("scorer_benchmarks")
@@ -497,6 +522,55 @@ async def _validator_scores_source_free(
         and scorer.get("source_free_screened_images") is True
         and scorer.get("status") == "fresh_verified"
     )
+
+
+def _assert_validator_source_free(
+    heartbeat: ValidatorHeartbeat | None,
+    *,
+    now: datetime,
+    heartbeat_max_age_seconds: int,
+) -> None:
+    """Refuse work when source-free enforcement is on and the scorer lacks it."""
+    if heartbeat is None:
+        raise HTTPException(
+            status_code=428,
+            detail=(
+                "validator heartbeat required before requesting work; "
+                "update and restart ditto-subnet"
+            ),
+        )
+    seen_at = heartbeat.seen_at
+    if seen_at.tzinfo is None:
+        seen_at = seen_at.replace(tzinfo=UTC)
+    if now - seen_at > timedelta(seconds=heartbeat_max_age_seconds):
+        raise HTTPException(
+            status_code=428,
+            detail=(
+                "validator heartbeat is stale; confirm the current validator "
+                "release is running before requesting work"
+            ),
+        )
+    if not heartbeat_scores_source_free(heartbeat):
+        raise HTTPException(
+            status_code=426,
+            detail=(
+                "validator scorer does not advertise fresh_verified "
+                "source_free_screened_images; update ditto-subnet and dittobench-api"
+            ),
+        )
+
+
+async def _validator_scores_source_free(
+    session: AsyncSession, *, validator_hotkey: str
+) -> bool:
+    """Whether this validator's scorer runs a screened image without source.
+
+    Read from the signed heartbeat capability. Validators that do not
+    advertise it still receive the source URL when enforcement is off so the
+    existing fleet keeps scoring until it updates.
+    """
+    heartbeat = await session.get(ValidatorHeartbeat, validator_hotkey)
+    return heartbeat_scores_source_free(heartbeat)
 
 
 def _inference_grant_offer(
@@ -541,7 +615,6 @@ AUDIT_ALPHA = 0.01
 # Fewest discordant pairs that can produce a verdict: below this the exact test
 # cannot reach ALPHA even on a perfect one-directional run.
 AUDIT_MIN_DISCORDANT = 6
-TRANSFORM_AUDIT_REVIEW_REASON = "transform_audit_brittleness"
 
 # Out-of-band composite escalation settings (issue #476). Score finalization no
 # longer opens an automatic hold from them (automatic score holds retired
@@ -682,7 +755,7 @@ async def _fresh_submission_lane_due(
             ValidatorTicket.validator_hotkey == validator_hotkey,
             ValidatorTicket.bench_version == bench_version,
             ValidatorTicket.created_at >= rollout_started_at,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             or_(
                 ValidatorTicket.status == TicketStatus.SCORED,
                 (
@@ -748,6 +821,11 @@ class _LiveSlotLeases:
     """Slots holding a live lease that is not generator-round work: what the
     round reservation charges against ``allowed - reserved``."""
 
+    unstarted_retest_slots: frozenset[str] = frozenset()
+    """Slots holding an unstarted canonical re-test candidate (``purpose_revision > 0``
+    and ``first_reported_at is None``). Used to detect stranded admin replacement
+    tickets with zero extra queries on ordinary polls."""
+
 
 async def _live_slot_leases(
     session: AsyncSession, *, validator_hotkey: str, now: datetime
@@ -755,7 +833,12 @@ async def _live_slot_leases(
     """Live leases by slot and purpose, read like :func:`_held_lease_slots`."""
     rows = (
         await session.execute(
-            select(ValidatorTicket.slot_id, ValidatorTicket.purpose).where(
+            select(
+                ValidatorTicket.slot_id,
+                ValidatorTicket.purpose,
+                ValidatorTicket.purpose_revision,
+                ValidatorTicket.first_reported_at,
+            ).where(
                 ValidatorTicket.validator_hotkey == validator_hotkey,
                 ValidatorTicket.status == TicketStatus.ISSUED,
                 ValidatorTicket.deadline > now,
@@ -763,11 +846,23 @@ async def _live_slot_leases(
         )
     ).all()
     return _LiveSlotLeases(
-        slots=frozenset(slot for slot, _ in rows),
+        slots=frozenset(slot for slot, _, _, _ in rows),
         non_round_slots=frozenset(
-            slot for slot, purpose in rows if purpose != TicketPurpose.GENERATOR_ROUND
+            slot
+            for slot, purpose, _, _ in rows
+            if purpose != TicketPurpose.GENERATOR_ROUND
+        ),
+        unstarted_retest_slots=frozenset(
+            slot
+            for slot, purpose, purpose_revision, first_reported_at in rows
+            if purpose == TicketPurpose.CANONICAL_QUORUM
+            and purpose_revision > 0
+            and first_reported_at is None
         ),
     )
+
+
+_heartbeat_active_identities = heartbeat_active_identities
 
 
 def _round_reservation_declines(
@@ -1050,32 +1145,7 @@ async def _idle_retest_slot(
     return min(free, key=_slot_ordinal)
 
 
-def _heartbeat_percent(metrics: object, key: str) -> int | None:
-    """Read one coarse percentage out of the stored metrics blob."""
-    if not isinstance(metrics, dict):
-        return None
-    value = metrics.get(key)
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value
-
-
-def _heartbeat_resource_sample(
-    heartbeat: ValidatorHeartbeat | None,
-) -> HostResourceSample:
-    """Read the last reported host utilisation, per resource.
-
-    Unknown is deliberately not treated as a tripped breaker: a validator that
-    reports no metrics must not lose the slots it already had.
-    """
-    if heartbeat is None:
-        return HostResourceSample()
-    metrics = heartbeat.system_metrics
-    return HostResourceSample(
-        cpu_percent=_heartbeat_percent(metrics, "cpu_percent"),
-        memory_percent=_heartbeat_percent(metrics, "memory_percent"),
-        disk_percent=_heartbeat_percent(metrics, "disk_percent"),
-    )
+_heartbeat_resource_sample = heartbeat_resource_sample
 
 
 async def _validator_slot_settings(request: Request) -> ValidatorSlotSettings:
@@ -1174,6 +1244,7 @@ async def _issue_source_backfill_ticket(
     ),
     resume_only: bool = False,
     ticket_ttl: timedelta = DEFAULT_SCORING_TICKET_TTL,
+    deferred_dueling_slices: list[DeferredDuelingSlice] | None = None,
 ) -> ValidatorTicket | None:
     """Use otherwise-idle capacity after the desired era has nothing to give.
 
@@ -1269,6 +1340,7 @@ async def _issue_source_backfill_ticket(
             similarity_concurrent_submission_limit=(
                 similarity_concurrent_submission_limit
             ),
+            deferred_dueling_slices=deferred_dueling_slices,
         )
     if resume_only:
         return None
@@ -1380,6 +1452,7 @@ async def _issue_source_backfill_ticket(
         owner_concurrent_submission_limit=owner_concurrent_submission_limit,
         similarity_policy=similarity_policy,
         similarity_concurrent_submission_limit=(similarity_concurrent_submission_limit),
+        deferred_dueling_slices=deferred_dueling_slices,
     )
 
 
@@ -1401,6 +1474,7 @@ async def _issue_prev_gen_carryover_ticket(
         SIMILARITY_CONCURRENT_SUBMISSION_LIMIT_DEFAULT
     ),
     ticket_ttl: timedelta = DEFAULT_SCORING_TICKET_TTL,
+    deferred_dueling_slices: list[DeferredDuelingSlice] | None = None,
 ) -> ValidatorTicket | None:
     """Lease an adopted previous-generation submission in the new era.
 
@@ -1460,6 +1534,7 @@ async def _issue_prev_gen_carryover_ticket(
         owner_concurrent_submission_limit=owner_concurrent_submission_limit,
         similarity_policy=similarity_policy,
         similarity_concurrent_submission_limit=(similarity_concurrent_submission_limit),
+        deferred_dueling_slices=deferred_dueling_slices,
     )
 
 
@@ -1569,6 +1644,14 @@ async def _backfill_structural_fingerprint(
 # ``ath_pending_review`` is included so a re-score of a held agent updates its
 # score row (feeding the eventual review) without un-holding it.
 _SCOREABLE_STATUSES = SCOREABLE_AGENT_STATUSES
+
+
+def _runs_on_validators(agent: Agent | None) -> bool:
+    """A live lease on ``agent`` is real work a validator may report on: a
+    submission in a scoreable state, or the built-in frontier oracle."""
+    return agent is not None and (
+        agent.status in _SCOREABLE_STATUSES or agent.agent_id == BUILTIN_ORACLE_AGENT_ID
+    )
 
 
 async def _refresh_qualification_if_due(
@@ -1792,6 +1875,13 @@ def _reported_v9_base_evidence(report: ScoreReport) -> V9BaseEvidence | None:
     return V9BaseEvidence.model_validate(raw)
 
 
+class _DeferredRotationSlice(Exception):
+    """Sentinel to roll back a rotation retest savepoint while its slice is pending."""
+
+    def __init__(self, exc: HTTPException) -> None:
+        self.exc = exc
+
+
 async def _dueling_lease_fields(
     request: Request,
     session: AsyncSession,
@@ -1800,6 +1890,8 @@ async def _dueling_lease_fields(
     agent: Agent,
     run_seed: int | None,
     now: datetime,
+    priority: bool = False,
+    season_duel: bool = False,
 ) -> dict[str, Any]:
     """The generator slice a bench v16+ lease carries, pinned on the ticket.
 
@@ -1824,6 +1916,9 @@ async def _dueling_lease_fields(
             pinned_season_id=ticket.dueling_season_id,
             pinned_slice_sha256=ticket.slice_sha256,
             now=now,
+            priority=priority,
+            season_duel=season_duel,
+            storage=getattr(request.app.state, "storage", None),
         )
     except DuelingSliceUnavailable as exc:
         raise HTTPException(
@@ -1862,6 +1957,8 @@ async def _activate_dueling_rotation_retest(
     ttl: timedelta,
     settings: ContinualRetestSettings | None = None,
     season_seeds: bool = True,
+    skip_agent_ids: Collection[UUID] = (),
+    prefetched_latest: dict[UUID, ScoreAuditEntry] | None = None,
 ) -> ValidatorTicket | None:
     """Promote this validator's next dueling season rotation re-test, if any.
 
@@ -1874,6 +1971,17 @@ async def _activate_dueling_rotation_retest(
     re-scores (:mod:`ditto.api_server.rotation_duel_seeds`): the promoted
     ticket moves onto its duel seed, or back to its canonical seed.
     """
+    if prefetched_latest is not None and not retest_probe_may_enter_lock(
+        prefetched_latest,
+        required_basis=DUELING_ROTATION_RETEST_BASIS,
+        skip_agent_ids=skip_agent_ids,
+    ):
+        return None
+    from ditto.api_server import popi as popi_lane
+
+    popi_settings, _ = await popi_lane.load_settings(session)
+    if popi_settings.disable_dueling_seasons:
+        return None
     protocol = heartbeat.protocol_version if heartbeat is not None else None
     if (
         season_seeds
@@ -1918,6 +2026,8 @@ async def _activate_dueling_rotation_retest(
         allow_parallel_ordinary=True,
         allow_parallel_contract_retests=True,
         ttl=ttl,
+        skip_agent_ids=skip_agent_ids,
+        prefetched_latest=prefetched_latest,
     )
     if ticket is not None and settings is not None and ticket.agent_id not in resumable:
         await assign_rotation_seed(
@@ -1928,6 +2038,226 @@ async def _activate_dueling_rotation_retest(
             allow_season_seed=season_seeds,
         )
     return ticket
+
+
+async def _pre_skip_promoted_pending_rotation_agents(
+    session: AsyncSession,
+    *,
+    validator_hotkey: str,
+    heartbeat: ValidatorHeartbeat | None,
+    bench_version: int,
+    settings: ContinualRetestSettings | None,
+    prefetched_latest: dict[UUID, ScoreAuditEntry] | None = None,
+) -> list[UUID]:
+    """Return queued rotation-retest agent IDs whose open-season slice is
+    already ``leased`` or ``pending`` at its target priority (``season_duel``
+    for season-seeded rotations, ``season_duel`` or ``lease_priority`` for
+    canonical rotations).
+
+    Avoids repeating savepoint promotion + rollback + secondary DB round-trips
+    inside the global allocator lock on every poll while ``challenge-scorer``
+    is already building the slice. Never skips ready, failed, unreserved, or
+    unpromoted slices.
+    """
+    from ditto.api_models.continual_retest_settings import CROWN_DUEL_PROTOCOL
+    from ditto.api_server.dueling_seasons import open_season
+    from ditto.db.models import DuelingSlicePreparation
+
+    if prefetched_latest is not None and not any(
+        entry.event == EVENT_SCORE_RETEST_QUEUED
+        and entry.payload.get("basis") == DUELING_ROTATION_RETEST_BASIS
+        and int(entry.payload.get("bench_version", -1)) == bench_version
+        for entry in prefetched_latest.values()
+    ):
+        return []
+    season = await open_season(session, bench_version)
+    if season is None or season.season_seed is None:
+        return []
+    season_id_str = str(season.id)
+    latest = (
+        prefetched_latest
+        if prefetched_latest is not None
+        else await latest_retest_events_for_validator(
+            session, validator_hotkey=validator_hotkey
+        )
+    )
+    queued_agent_ids = [
+        entry.agent_id
+        for entry in latest.values()
+        if entry.event == EVENT_SCORE_RETEST_QUEUED
+        and entry.payload.get("basis") == DUELING_ROTATION_RETEST_BASIS
+        and int(entry.payload.get("bench_version", -1)) == bench_version
+        and entry.payload.get("dueling_season_id") == season_id_str
+    ]
+    if not queued_agent_ids:
+        return []
+    protocol = heartbeat.protocol_version if heartbeat is not None else None
+    if (
+        settings is not None
+        and not season.shadow
+        and rotation_seeds_active(settings, bench_version=bench_version)
+        and protocol is not None
+        and protocol >= CROWN_DUEL_PROTOCOL
+    ):
+        from ditto.api_server.confirmation_seed_anchor import anchor_season_key
+        from ditto.api_server.season_duel import (
+            season_duel_seed_count,
+            season_duel_seeds,
+        )
+        from ditto.db.models import ConfirmationSeedAnchor
+
+        duel_count = season_duel_seed_count(settings, bench_version=bench_version)
+        if duel_count is not None:
+            season_key = await anchor_season_key(session, bench_version)
+            anchor = await session.scalar(
+                select(ConfirmationSeedAnchor)
+                .where(
+                    ConfirmationSeedAnchor.bench_version == bench_version,
+                    ConfirmationSeedAnchor.season_key == season_key,
+                    ConfirmationSeedAnchor.anchor_block_hash.is_not(None),
+                )
+                .order_by(
+                    ConfirmationSeedAnchor.anchor_block,
+                    ConfirmationSeedAnchor.champion_agent_id,
+                )
+                .limit(1)
+            )
+            if anchor is not None and anchor.anchor_block_hash is not None:
+                duel_seeds = [
+                    int(s)
+                    for s in season_duel_seeds(
+                        anchor.champion_agent_id,
+                        version=bench_version,
+                        count=duel_count,
+                        block_hash=anchor.anchor_block_hash,
+                        allow_fresh_seeds=True,
+                    )
+                ]
+                rows = (
+                    await session.execute(
+                        select(
+                            DuelingSlicePreparation.run_seed,
+                            DuelingSlicePreparation.status,
+                            DuelingSlicePreparation.requested_by,
+                        ).where(
+                            DuelingSlicePreparation.season_id == season.id,
+                            DuelingSlicePreparation.run_seed.in_(duel_seeds),
+                        )
+                    )
+                ).all()
+                promoted_pending_duel_seeds = {
+                    int(run_seed)
+                    for run_seed, status, requested_by in rows
+                    if status == "leased"
+                    or (status == "pending" and requested_by == "season_duel")
+                }
+                if not promoted_pending_duel_seeds:
+                    return []
+                scorers_by_agent: dict[UUID, list[str]] = {}
+                for agent_id, scorer_hotkey in (
+                    await session.execute(
+                        select(Score.agent_id, Score.validator_hotkey).where(
+                            Score.agent_id.in_(queued_agent_ids),
+                            Score.bench_version == bench_version,
+                        )
+                    )
+                ).all():
+                    scorers_by_agent.setdefault(agent_id, []).append(scorer_hotkey)
+                return [
+                    aid
+                    for aid in queued_agent_ids
+                    if duel_seeds[
+                        rotation_seed_index(
+                            validator_hotkey,
+                            scorers_by_agent.get(aid, ()),
+                            duel_count,
+                        )
+                    ]
+                    in promoted_pending_duel_seeds
+                ]
+
+    seed_rows = (
+        await session.execute(
+            select(
+                Agent.agent_id,
+                BenchmarkDataset.seed_block_hash,
+                Agent.dataset_seed_block_hash,
+            )
+            .outerjoin(
+                BenchmarkDataset,
+                (BenchmarkDataset.agent_id == Agent.agent_id)
+                & (BenchmarkDataset.bench_version == bench_version),
+            )
+            .where(Agent.agent_id.in_(queued_agent_ids))
+        )
+    ).all()
+    seed_by_agent: dict[UUID, int] = {}
+    for aid, ds_hash, agent_hash in seed_rows:
+        bh = ds_hash or agent_hash
+        if bh:
+            seed_by_agent[aid] = derive_validator_seed(bh, aid, validator_hotkey)
+    if not seed_by_agent:
+        return []
+    prep_rows = (
+        await session.execute(
+            select(
+                DuelingSlicePreparation.run_seed,
+                DuelingSlicePreparation.status,
+                DuelingSlicePreparation.requested_by,
+            ).where(
+                DuelingSlicePreparation.season_id == season.id,
+                DuelingSlicePreparation.run_seed.in_(set(seed_by_agent.values())),
+            )
+        )
+    ).all()
+    promoted_pending_seeds = {
+        int(run_seed)
+        for run_seed, status, requested_by in prep_rows
+        if status == "leased"
+        or (status == "pending" and requested_by in ("season_duel", "lease_priority"))
+    }
+    return [
+        aid
+        for aid in queued_agent_ids
+        if seed_by_agent.get(aid) in promoted_pending_seeds
+    ]
+
+
+async def _activate_outage_void_retest(
+    session: AsyncSession,
+    *,
+    validator_hotkey: str,
+    heartbeat: ValidatorHeartbeat | None,
+    bench_version: int,
+    now: datetime,
+    validator_running_benchmark: bool,
+    slot_id: str,
+    ttl: timedelta,
+    prefetched_latest: dict[UUID, ScoreAuditEntry] | None = None,
+) -> ValidatorTicket | None:
+    """Promote this validator's next provider-outage void re-test, if any.
+
+    Only at ``bench_version`` and only on a slot whose heartbeat serves it.
+    The replacement runs the validator's canonical seed for the agent again
+    (a continual retest's pin on the reused row is dropped first).
+    """
+    return await activate_next_score_retest(
+        session,
+        validator_hotkey=validator_hotkey,
+        now=now,
+        supports_version=lambda version: (
+            heartbeat is not None
+            and version == bench_version
+            and heartbeat_supports_version(heartbeat, now=now, version=version)
+        ),
+        validator_running_benchmark=validator_running_benchmark,
+        slot_id=slot_id,
+        required_basis=OUTAGE_VOID_RETEST_BASIS,
+        allow_parallel_ordinary=True,
+        allow_parallel_contract_retests=True,
+        ttl=ttl,
+        prefetched_latest=prefetched_latest,
+    )
 
 
 async def _dueling_evidence(
@@ -2043,6 +2373,36 @@ def _score_signing_message(
     return msg.encode()
 
 
+def _score_payout_signing_message(
+    *,
+    netuid: int,
+    validator_hotkey: str,
+    agent_id: UUID,
+    ticket_deadline: datetime,
+    run_id: str,
+    miner_hotkey: str,
+    n: int,
+) -> bytes:
+    """Canonical bytes a score payout receipt is verified against (#2661).
+
+    Must match the validator's ``score_payout_signing_message`` byte-for-byte:
+    ``ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:``
+    ``{ticket_deadline}:{run_id}:{miner_hotkey}:{n}``, with the lease token
+    formatted as in :func:`_score_signing_message`. It is a second signature
+    next to the score signature, never a suffix of it, so the score message
+    keeps the bytes every deployed reader verifies. Both sides pin one test
+    vector. A malformed field raises ``ValueError``.
+    """
+    if n < 0:
+        raise ValueError("a score payout receipt requires a non-negative case count")
+    if not miner_hotkey or ":" in miner_hotkey:
+        raise ValueError("a score payout receipt requires a miner hotkey")
+    return (
+        f"ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:"
+        f"{_lease_token(ticket_deadline)}:{run_id}:{miner_hotkey}:{n}"
+    ).encode()
+
+
 def _job_signing_message(
     validator_hotkey: str,
     nonce: UUID,
@@ -2130,6 +2490,26 @@ def _artifact_signing_message(
     ).encode()
 
 
+def _transcript_signing_message(
+    *,
+    validator_hotkey: str,
+    agent_id: UUID,
+    run_id: str,
+    transcript_sha256: str,
+    nonce: UUID,
+    requested_at: datetime,
+) -> bytes:
+    """Canonical proof-of-possession bytes for one transcript upload.
+
+    Mirrored byte-for-byte by ``ditto/validator/signing.py:transcript_signing_message``.
+    """
+    requested = requested_at.astimezone(UTC).isoformat(timespec="microseconds")
+    return (
+        f"validator-transcript:v1:{validator_hotkey}:{agent_id}:{run_id}:"
+        f"{transcript_sha256}:{nonce}:{requested}"
+    ).encode()
+
+
 def _job_fail_signing_message(
     validator_hotkey: str,
     agent_id: UUID,
@@ -2171,8 +2551,53 @@ def _heartbeat_signing_message(
     updater_status: ValidatorUpdaterStatus | None = None,
     weights_fold: WeightsFold | None = None,
     host_specs: HostSpecs | None = None,
+    nonce: UUID | None = None,
 ) -> bytes:
     """Canonical heartbeat payload, mirrored by ``ditto-subnet``."""
+    base = _heartbeat_signing_message_base(
+        validator_hotkey=validator_hotkey,
+        software_version=software_version,
+        protocol_version=protocol_version,
+        code_digest=code_digest,
+        state=state,
+        timestamp=timestamp,
+        active_agent_id=active_agent_id,
+        system_metrics=system_metrics,
+        benchmark_progress=benchmark_progress,
+        capabilities=capabilities,
+        stack=stack,
+        stack_health=stack_health,
+        benchmark_capacity=benchmark_capacity,
+        confirmation_progress=confirmation_progress,
+        updater_status=updater_status,
+        weights_fold=weights_fold,
+        host_specs=host_specs,
+    )
+    if nonce is not None:
+        return base + f":nonce={nonce}".encode()
+    return base
+
+
+def _heartbeat_signing_message_base(
+    *,
+    validator_hotkey: str,
+    software_version: str,
+    protocol_version: int,
+    code_digest: str,
+    state: str,
+    timestamp: int,
+    active_agent_id: UUID | None = None,
+    system_metrics: SystemMetrics | None = None,
+    benchmark_progress: BenchmarkProgress | None = None,
+    capabilities: ValidatorCapabilities | None = None,
+    stack: ValidatorStackIdentity | None = None,
+    stack_health: ValidatorStackHealth | None = None,
+    benchmark_capacity: BenchmarkCapacity | None = None,
+    confirmation_progress: list[ConfirmationProgress] | None = None,
+    updater_status: ValidatorUpdaterStatus | None = None,
+    weights_fold: WeightsFold | None = None,
+    host_specs: HostSpecs | None = None,
+) -> bytes:
     if weights_fold is not None and protocol_version < 27:
         raise ValueError("weights fold requires heartbeat protocol v27")
     if host_specs is not None and protocol_version < 32:
@@ -2583,9 +3008,7 @@ async def _validated_heartbeat_work(
         valid_identities = {
             identity
             for identity, ticket in tickets_by_slot.items()
-            if ticket is not None
-            and (agent := agents_by_id.get(identity[1])) is not None
-            and agent.status in _SCOREABLE_STATUSES
+            if ticket is not None and _runs_on_validators(agents_by_id.get(identity[1]))
         }
         stampable = await list_live_slot_tickets(
             session,
@@ -2604,11 +3027,7 @@ async def _validated_heartbeat_work(
             # the stored capacity: its progress vanished from the fleet view and
             # the revoker then read the absence as proof the slot was idle.
             slot_ticket = tickets_by_slot.get((slot.slot_id, slot.agent_id))
-            if (
-                slot_ticket is not None
-                and agent is not None
-                and agent.status in _SCOREABLE_STATUSES
-            ):
+            if slot_ticket is not None and _runs_on_validators(agent):
                 previous_slot = previous_slots.get(slot.slot_id)
                 if previous_slot is not None:
                     try:
@@ -2673,7 +3092,7 @@ async def _validated_heartbeat_work(
             deadline=request_body.benchmark_progress.ticket_deadline,
             bench_version=None,
         )
-        if ticket is None or agent is None or agent.status not in _SCOREABLE_STATUSES:
+        if ticket is None or not _runs_on_validators(agent):
             # Ticket-bound progress is optional decoration. A benchmark can
             # outlive or lose its lease, but that must not discard an
             # otherwise valid signed liveness/health report. Persist the
@@ -2800,6 +3219,7 @@ async def submit_weight_receipt(
     response_model=ValidatorHeartbeatResponse,
     responses={
         401: {"description": "Invalid permit, identity, signature, or timestamp."},
+        409: {"description": "Heartbeat nonce has already been used."},
         503: {"description": "Chain unavailable for the permit check."},
     },
 )
@@ -2822,6 +3242,8 @@ async def heartbeat(
         raise HTTPException(status_code=413, detail="heartbeat payload too large")
     if request_body.validator_hotkey != validator_hotkey:
         raise ValidatorAuthError("heartbeat body hotkey does not match header")
+    if request.app.state.config.heartbeat_require_nonce and request_body.nonce is None:
+        raise ValidatorAuthError("heartbeat nonce is required")
 
     now = datetime.now(UTC)
     if abs(int(now.timestamp()) - request_body.timestamp) > _HEARTBEAT_MAX_SKEW_SECONDS:
@@ -2907,12 +3329,30 @@ async def heartbeat(
         updater_status=request_body.updater_status,
         weights_fold=request_body.weights_fold,
         host_specs=request_body.host_specs,
+        nonce=request_body.nonce,
     )
     if not _verify_signature(validator_hotkey, payload, request_body.signature):
         raise ValidatorAuthError("heartbeat signature verification failed")
 
     reported_at = datetime.fromtimestamp(request_body.timestamp, tz=UTC)
     async with session.begin():
+        if request_body.nonce is not None:
+            try:
+                await consume_validator_nonce(
+                    session,
+                    nonce=request_body.nonce,
+                    validator_hotkey=validator_hotkey,
+                    now=now,
+                    expires_at=nonce_expires_at(
+                        now=now,
+                        requested_at=reported_at,
+                        max_age=timedelta(seconds=_HEARTBEAT_MAX_SKEW_SECONDS),
+                    ),
+                )
+            except ValidatorRequestReplayError as exc:
+                raise HTTPException(
+                    status_code=409, detail="heartbeat nonce has already been used"
+                ) from exc
         try:
             # SAVEPOINT, not a bare try: a database-level failure while deriving
             # the optional work payload would otherwise poison the surrounding
@@ -3002,6 +3442,11 @@ async def heartbeat(
                 if request_body.host_specs is not None
                 else None
             ),
+            cathedral_verifier=(
+                request_body.cathedral_verifier.model_dump(mode="json")
+                if request_body.cathedral_verifier is not None
+                else None
+            ),
             benchmark_capacity=(
                 work.benchmark_capacity.model_dump(mode="json")
                 if work.benchmark_capacity is not None
@@ -3038,7 +3483,29 @@ async def heartbeat(
     seen_at = row.seen_at
     if seen_at.tzinfo is None:
         seen_at = seen_at.replace(tzinfo=UTC)
-    return ValidatorHeartbeatResponse(accepted=accepted, seen_at=seen_at, leases=leases)
+    return ValidatorHeartbeatResponse(
+        accepted=accepted,
+        seen_at=seen_at,
+        leases=leases,
+        sandbox_memory_limit_mib=await _heartbeat_sandbox_memory_limit_mib(request),
+    )
+
+
+async def _heartbeat_sandbox_memory_limit_mib(request: Request) -> int | None:
+    """The live harness cap for the heartbeat reply, or ``None`` if unreadable.
+
+    Resolved after the heartbeat transaction commits, through the cached
+    resolver on its own session, and never allowed to fail a heartbeat:
+    ``None`` tells the validator to keep the cap it last saw.
+    """
+    try:
+        settings = await request.app.state.inference_concurrency_settings.resolve(
+            getattr(request.app.state, "session_maker", None)
+        )
+        return int(settings.benchmark_runtime.sandbox_memory_limit_mib)
+    except Exception:  # noqa: BLE001 - liveness must not depend on this read
+        logger.warning("heartbeat could not resolve the sandbox memory cap")
+        return None
 
 
 async def _bind_unverified_v13_dataset(
@@ -3188,22 +3655,49 @@ async def request_job(
     # the boards above. It is stamped only onto a ticket minted in this poll; a
     # resumed live ticket keeps the deadline it was issued with.
     ticket_ttl = await resolve_scoring_ticket_ttl(request.app.state)
+    # Season duels: elect and pin the open season's duel anchor here, before
+    # the dispatch transaction, so rotation re-scores land on shared duel seeds
+    # even while every slot is busy with them (throttled; never raises).
+    await _bootstrap_season_duel_anchor(
+        session,
+        chain,
+        settings=await _continual_settings(request),
+        efficiency_config=efficiency_config,
+        now=now,
+    )
 
     job: JobResponse | None = None
-    async with session.begin():
+    # Entered before the transaction so it exits after the commit that releases
+    # the transaction-scoped fence: Backroom then sees the true hold time, who
+    # holds the fence now, and whose polls bounced off whose.
+    fence = DISPATCH_FENCE.attempt(
+        payload.validator_hotkey, payload.slot_id or "slot-0"
+    )
+    deferred_dueling_slices: list[DeferredDuelingSlice] = []
+    async with fence, session.begin():
         # The allocator has several independently-correct lanes whose row-lock
         # orders are not interchangeable (ordinary tickets, rollout members,
         # and queued score re-tests).  Fence the complete dispatch transaction
         # before the first one can lock a row.  Pollers are retry loops, so a
         # busy fence is a cheap 204 rather than another waiter extending the
         # control-plane saturation incident.
+        fence.before_lock_check()
         if not await try_lock_rollout_dispatch(session):
+            fence.busy()
             _record_dispatch_decline(
                 "allocator_busy",
                 validator_hotkey=payload.validator_hotkey,
                 slot_id=payload.slot_id or "slot-0",
             )
             return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        # Label the hold by how the transaction ended: a gate's decline, or,
+        # read after the commit, whether the candidate walk issued a ticket.
+        fence.acquired(
+            lambda: (
+                current_decline_reason()
+                or ("issued" if job is not None else "no_candidate")
+            )
+        )
         await _assert_validator_compatible(
             session,
             validator_hotkey=payload.validator_hotkey,
@@ -3330,6 +3824,12 @@ async def request_job(
             )
             return Response(status_code=204, headers={"Cache-Control": "no-store"})
         slot_running_benchmark = validator_state == "running_benchmark"
+        funded_slots: tuple[str, ...] | None = None
+        eligible_non_reserved_slots: tuple[str, ...] | None = None
+        heartbeat_active_slots: frozenset[str] = frozenset()
+        heartbeat_active_agents: frozenset[UUID] = frozenset()
+        has_stranded_unstarted_retest = False
+        adopt_only_decline_reason: DispatchDeclineReason | None = None
         if heartbeat is not None and heartbeat.protocol_version >= 10:
             if payload.slot_id is None:
                 raise HTTPException(
@@ -3392,52 +3892,114 @@ async def request_job(
                 validator_hotkey=payload.validator_hotkey,
                 now=now,
             )
-            if _slot_cap_declines(
+            reserved_slots = reserved_round_slots(
+                slot_settings,
+                validator_hotkey=payload.validator_hotkey,
+                allowed_slots=allowed_slots,
+                rounds_active=(
+                    rounds_reserved_now and validator_advertises_rounds(heartbeat)
+                ),
+                healthy_slots=len(capacity.healthy_slots),
+            )
+            funded_slots, eligible_non_reserved_slots = funded_and_non_reserved_slots(
+                healthy_slots=capacity.healthy_slots,
+                allowed_slots=allowed_slots,
+                reserved_slots=reserved_slots,
+            )
+            heartbeat_active_slots, heartbeat_active_agents = (
+                _heartbeat_active_identities(heartbeat, capacity)
+            )
+            if live_leases.unstarted_retest_slots:
+                confirmation_slots = set(
+                    (
+                        await session.scalars(
+                            select(ConfirmationBundleTicket.slot_id).where(
+                                ConfirmationBundleTicket.validator_hotkey
+                                == payload.validator_hotkey,
+                                ConfirmationBundleTicket.status == "issued",
+                                ConfirmationBundleTicket.deadline > now,
+                            )
+                        )
+                    ).all()
+                )
+                if confirmation_slots:
+                    eligible_non_reserved_slots = tuple(
+                        slot
+                        for slot in eligible_non_reserved_slots
+                        if slot not in confirmation_slots
+                    )
+                    funded_slots = tuple(
+                        slot for slot in funded_slots if slot not in confirmation_slots
+                    )
+                has_stranded_unstarted_retest = any(
+                    slot_can_adopt_retest(
+                        polling_slot_id=slot_id,
+                        ticket_slot_id=held_slot,
+                        eligible_non_reserved_slots=eligible_non_reserved_slots,
+                        funded_slots=funded_slots,
+                    )
+                    for held_slot in live_leases.unstarted_retest_slots
+                )
+            cap_declines = _slot_cap_declines(
                 slot_id=slot_id,
                 slot_running_benchmark=slot_running_benchmark,
                 allowed_slots=allowed_slots,
                 held_slots=live_leases.slots,
-            ):
-                # Same disk sample the decision used, so the label can never
-                # describe a different heartbeat than the refusal did.
-                _record_dispatch_decline(
+            )
+            # Generator-round reservation: hold ``reserved`` of this
+            # validator's allowed slots for round panel runs, so canonical work
+            # and continual retests can never starve a round. Every lane below
+            # issues non-round work, so the gate sits here, once, ahead of all
+            # of them. Nothing is reserved while rounds are disabled.
+            round_declines = (
+                False
+                if cap_declines
+                else _round_reservation_declines(
+                    slot_id=slot_id,
+                    slot_running_benchmark=slot_running_benchmark,
+                    allowed_slots=allowed_slots,
+                    reserved_slots=reserved_slots,
+                    non_round_slots=live_leases.non_round_slots,
+                )
+            )
+            if cap_declines or round_declines:
+                decline_reason: DispatchDeclineReason = (
                     _slot_cap_decline_reason(
                         slot_id=slot_id,
                         settings=slot_settings,
                         advertised_slots=capacity.configured_slots,
                         sample=resource_sample,
                         validator_hotkey=payload.validator_hotkey,
-                    ),
-                    validator_hotkey=payload.validator_hotkey,
-                    slot_id=slot_id,
+                    )
+                    if cap_declines
+                    else "round_reservation"
                 )
-                return Response(status_code=204)
-            # Generator-round reservation: hold ``reserved`` of this
-            # validator's allowed slots for round panel runs, so canonical work
-            # and continual retests can never starve a round. Every lane below
-            # issues non-round work, so the gate sits here, once, ahead of all
-            # of them. Nothing is reserved while rounds are disabled.
-            if _round_reservation_declines(
-                slot_id=slot_id,
-                slot_running_benchmark=slot_running_benchmark,
-                allowed_slots=allowed_slots,
-                reserved_slots=reserved_round_slots(
-                    slot_settings,
-                    validator_hotkey=payload.validator_hotkey,
-                    allowed_slots=allowed_slots,
-                    rounds_active=(
-                        rounds_reserved_now and validator_advertises_rounds(heartbeat)
-                    ),
-                    healthy_slots=len(capacity.healthy_slots),
-                ),
-                non_round_slots=live_leases.non_round_slots,
-            ):
-                _record_dispatch_decline(
-                    "round_reservation",
-                    validator_hotkey=payload.validator_hotkey,
-                    slot_id=slot_id,
+                # Adopting an already-issued, unstarted replacement ticket from
+                # a reserved/unusable slot onto this free polling slot moves one
+                # existing non-round lease without increasing concurrent lease
+                # count. Allow ONLY that adoption when total/non-round leases
+                # remain within cap; otherwise decline immediately as usual.
+                can_adopt_under_caps = (
+                    has_stranded_unstarted_retest
+                    and not slot_running_benchmark
+                    and rollout is None
+                    and slot_id not in live_leases.slots
+                    and _slot_ordinal(slot_id) < HARD_SLOT_CEILING
+                    and len(live_leases.slots) <= allowed_slots
+                    and (
+                        reserved_slots <= 0
+                        or len(live_leases.non_round_slots)
+                        <= allowed_slots - reserved_slots
+                    )
                 )
-                return Response(status_code=204)
+                if not can_adopt_under_caps:
+                    _record_dispatch_decline(
+                        decline_reason,
+                        validator_hotkey=payload.validator_hotkey,
+                        slot_id=slot_id,
+                    )
+                    return Response(status_code=204)
+                adopt_only_decline_reason = decline_reason
             if target_version >= 7 and _inference_stage_cap_declines(
                 slot_id=slot_id,
                 slot_running_benchmark=slot_running_benchmark,
@@ -3531,7 +4093,8 @@ async def request_job(
                 run_seed=canary.seed,
                 now=now,
             )
-            return JobResponse(
+            # Bound to ``job`` so the dispatch-fence hold reads as issued.
+            job = JobResponse(
                 **dueling_fields,
                 agent_id=canary.agent_id,
                 miner_hotkey=agent.miner_hotkey,
@@ -3559,14 +4122,66 @@ async def request_job(
                     request=request, grant=grant, bench_version=canary.bench_version
                 ),
             )
-        if rollout is not None:
+            return job
+        # Share one unlocked retest audit-log probe across the empty-poll lanes
+        # in this transaction. Invalidate whenever a lane's probe could enter
+        # the locked activation/cleanup path (so an in-transaction audit append
+        # is never hidden from a later lane).
+        retest_latest_cache: dict[UUID, ScoreAuditEntry] | None = None
+
+        async def _shared_retest_latest() -> dict[UUID, ScoreAuditEntry]:
+            nonlocal retest_latest_cache
+            if retest_latest_cache is None:
+                retest_latest_cache = await latest_retest_events_for_validator(
+                    session, validator_hotkey=payload.validator_hotkey
+                )
+            return retest_latest_cache
+
+        def _adoption_supports_version(version: int) -> bool:
+            if heartbeat is None or not heartbeat_supports_version(
+                heartbeat, now=now, version=version
+            ):
+                return False
+            return not (
+                version == canonical_version
+                and inference_required
+                and not target_inference_ready
+            )
+
+        ticket: ValidatorTicket | None = None
+        prefetched_dueling_fields: dict[str, Any] | None = None
+        if adopt_only_decline_reason is not None:
+            if eligible_non_reserved_slots is not None:
+                adopt_probe = await _shared_retest_latest()
+                ticket = await adopt_stranded_score_retest(
+                    session,
+                    validator_hotkey=payload.validator_hotkey,
+                    now=now,
+                    supports_version=_adoption_supports_version,
+                    slot_id=slot_id,
+                    eligible_non_reserved_slots=eligible_non_reserved_slots,
+                    funded_slots=funded_slots,
+                    active_slots=heartbeat_active_slots,
+                    active_agent_ids=heartbeat_active_agents,
+                    require_screened_image=(artifact_mode == "screened_only"),
+                    prefetched_latest=adopt_probe,
+                )
+            if ticket is None:
+                _record_dispatch_decline(
+                    adopt_only_decline_reason,
+                    validator_hotkey=payload.validator_hotkey,
+                    slot_id=slot_id,
+                )
+                return Response(status_code=204)
+        elif rollout is not None:
             # A shadow/mismatched v9 score cannot satisfy rollout activation,
             # so its operator-authorized replacement is rollout work rather
             # than idle backfill. Dispatch only that typed basis here;
             # statistical outlier re-tests keep their lower-priority behavior
             # below, after ordinary work and only once no rollout is open.
-            ticket = (
-                await activate_next_score_retest(
+            if target_benchmark_ready:
+                contract_probe = await _shared_retest_latest()
+                ticket = await activate_next_score_retest(
                     session,
                     validator_hotkey=payload.validator_hotkey,
                     now=now,
@@ -3583,10 +4198,14 @@ async def request_job(
                     allow_parallel_ordinary=True,
                     allow_parallel_contract_retests=True,
                     ttl=ticket_ttl,
+                    prefetched_latest=contract_probe,
                 )
-                if target_benchmark_ready
-                else None
-            )
+                if ticket is not None or retest_probe_may_enter_lock(
+                    contract_probe, required_basis=V9_CONTRACT_RETEST_BASIS
+                ):
+                    retest_latest_cache = None
+            else:
+                ticket = None
             if (
                 ticket is None
                 and target_benchmark_ready
@@ -3596,6 +4215,7 @@ async def request_job(
                 # on the new generator set before any other desired-era work.
                 # Settings pass too, so a stale season binding is always reset
                 # (season seeds themselves only apply at the active version).
+                shadow_rotation_probe = await _shared_retest_latest()
                 ticket = await _activate_dueling_rotation_retest(
                     session,
                     validator_hotkey=payload.validator_hotkey,
@@ -3607,7 +4227,13 @@ async def request_job(
                     ttl=ticket_ttl,
                     settings=await _continual_settings(request),
                     season_seeds=False,
+                    prefetched_latest=shadow_rotation_probe,
                 )
+                if ticket is not None or retest_probe_may_enter_lock(
+                    shadow_rotation_probe,
+                    required_basis=DUELING_ROTATION_RETEST_BASIS,
+                ):
+                    retest_latest_cache = None
             # The activation boundary waits for every frozen member, not just
             # the first-five authority subset.  Give that bounded cohort first
             # refusal on every capable slot while the rollout is open.  The
@@ -3623,6 +4249,7 @@ async def request_job(
                     artifact_mode=artifact_mode,
                     validator_running_benchmark=slot_running_benchmark,
                     slot_id=slot_id,
+                    deferred_dueling_slices=deferred_dueling_slices,
                 )
             fresh_lane_due = (
                 ticket is None
@@ -3662,6 +4289,7 @@ async def request_job(
                         queue_policy.similarity_budget.concurrent_submission_limit
                     ),
                     ticket_ttl=ticket_ttl,
+                    deferred_dueling_slices=deferred_dueling_slices,
                 )
                 if relaxed_carryover_due
                 else None
@@ -3690,6 +4318,7 @@ async def request_job(
                         similarity_concurrent_submission_limit=(
                             queue_policy.similarity_budget.concurrent_submission_limit
                         ),
+                        deferred_dueling_slices=deferred_dueling_slices,
                     )
                     if fresh_lane_due
                     else None
@@ -3717,6 +4346,7 @@ async def request_job(
                     similarity_concurrent_submission_limit=(
                         queue_policy.similarity_budget.concurrent_submission_limit
                     ),
+                    deferred_dueling_slices=deferred_dueling_slices,
                 )
             if ticket is None and not fresh_lane_due and not relaxed_carryover_due:
                 ticket = await _issue_prev_gen_carryover_ticket(
@@ -3740,9 +4370,8 @@ async def request_job(
                         queue_policy.similarity_budget.concurrent_submission_limit
                     ),
                     ticket_ttl=ticket_ttl,
+                    deferred_dueling_slices=deferred_dueling_slices,
                 )
-        else:
-            ticket = None
         if ticket is None and rollout is None:
             # Resume only the active benchmark when there is no open rollout.
             # An open rollout is an exclusive desired-era transition: the v9
@@ -3865,7 +4494,9 @@ async def request_job(
                         ttl=ticket_ttl,
                         validator_running_benchmark=slot_running_benchmark,
                         slot_id=slot_id,
+                        deferred_dueling_slices=deferred_dueling_slices,
                     )
+                deferred_rotation_503: HTTPException | None = None
                 if (
                     not gated
                     and ticket is None
@@ -3873,7 +4504,173 @@ async def request_job(
                 ):
                     # A dueling season rotation re-scores the champion, then
                     # the retest cohort by rank, ahead of ordinary quorum work.
-                    ticket = await _activate_dueling_rotation_retest(
+                    # If the next rotation re-test's dueling slice is still
+                    # pending, reserve/promote it with priority, roll back the
+                    # savepoint, try later queued rotation re-tests, and fall
+                    # through to ready-slice ordinary work so free validator
+                    # slots do not stall behind one pending slice.
+                    continual_settings = await _continual_settings(request)
+                    rotation_probe = await _shared_retest_latest()
+                    skipped_rotation_agents = (
+                        await _pre_skip_promoted_pending_rotation_agents(
+                            session,
+                            validator_hotkey=payload.validator_hotkey,
+                            heartbeat=heartbeat,
+                            bench_version=canonical_version,
+                            settings=continual_settings,
+                            prefetched_latest=rotation_probe,
+                        )
+                    )
+                    if skipped_rotation_agents:
+                        from ditto.api_server.dueling_seasons import (
+                            SLICE_RETRY_AFTER_SECONDS,
+                        )
+
+                        deferred_rotation_503 = HTTPException(
+                            503,
+                            "dueling slice preparation pending",
+                            headers={
+                                "Retry-After": str(SLICE_RETRY_AFTER_SECONDS),
+                                "Cache-Control": "no-store",
+                            },
+                        )
+                    if retest_probe_may_enter_lock(
+                        rotation_probe,
+                        required_basis=DUELING_ROTATION_RETEST_BASIS,
+                        skip_agent_ids=skipped_rotation_agents,
+                    ):
+                        deferred_pending_slices: set[tuple[UUID | None, int, bool]] = (
+                            set()
+                        )
+                        for _ in range(16):
+                            try:
+                                async with session.begin_nested():
+                                    iter_probe = await _shared_retest_latest()
+                                    candidate_ticket = (
+                                        await _activate_dueling_rotation_retest(
+                                            session,
+                                            validator_hotkey=payload.validator_hotkey,
+                                            heartbeat=heartbeat,
+                                            bench_version=canonical_version,
+                                            now=now,
+                                            validator_running_benchmark=(
+                                                slot_running_benchmark
+                                            ),
+                                            slot_id=slot_id,
+                                            ttl=ticket_ttl,
+                                            settings=continual_settings,
+                                            skip_agent_ids=skipped_rotation_agents,
+                                            prefetched_latest=iter_probe,
+                                        )
+                                    )
+                                    if candidate_ticket is None:
+                                        # A committed savepoint may have closed
+                                        # stale/lapsed audit entries; drop cache
+                                        # so downstream lanes see fresh state.
+                                        retest_latest_cache = None
+                                        break
+                                    if candidate_ticket.slice_sha256 is not None:
+                                        ticket = candidate_ticket
+                                        retest_latest_cache = None
+                                        break
+                                    rot_agent = await get_agent_by_id(
+                                        session, agent_id=candidate_ticket.agent_id
+                                    )
+                                    assert rot_agent is not None
+                                    rot_dataset = await session.get(
+                                        BenchmarkDataset,
+                                        (
+                                            rot_agent.agent_id,
+                                            candidate_ticket.bench_version,
+                                        ),
+                                    )
+                                    rot_seed_block_hash = (
+                                        rot_dataset.seed_block_hash
+                                        if rot_dataset is not None
+                                        else rot_agent.dataset_seed_block_hash
+                                    )
+                                    if candidate_ticket.seed is not None:
+                                        rot_run_seed: int | None = candidate_ticket.seed
+                                    elif (
+                                        rot_seed_block_hash is not None
+                                        and generator.run_size is not None
+                                    ):
+                                        rot_run_seed = derive_validator_seed(
+                                            rot_seed_block_hash,
+                                            rot_agent.agent_id,
+                                            payload.validator_hotkey,
+                                        )
+                                    else:
+                                        rot_run_seed = (
+                                            rot_dataset.seed
+                                            if rot_dataset is not None
+                                            else rot_agent.dataset_seed
+                                        )
+                                    rot_is_season_duel = (
+                                        await season_seed_binding(
+                                            session, candidate_ticket
+                                        )
+                                    ) is not None
+                                    rot_slice_key = (
+                                        (
+                                            candidate_ticket.dueling_season_id,
+                                            int(rot_run_seed),
+                                            rot_is_season_duel,
+                                        )
+                                        if rot_run_seed is not None
+                                        else None
+                                    )
+                                    if (
+                                        rot_slice_key is not None
+                                        and rot_slice_key in deferred_pending_slices
+                                    ):
+                                        skipped_rotation_agents.append(
+                                            candidate_ticket.agent_id
+                                        )
+                                        assert deferred_rotation_503 is not None
+                                        raise _DeferredRotationSlice(
+                                            deferred_rotation_503
+                                        )
+                                    try:
+                                        rot_dueling_fields = (
+                                            await _dueling_lease_fields(
+                                                request,
+                                                session,
+                                                ticket=candidate_ticket,
+                                                agent=rot_agent,
+                                                run_seed=rot_run_seed,
+                                                now=now,
+                                                priority=True,
+                                                season_duel=rot_is_season_duel,
+                                            )
+                                        )
+                                    except HTTPException as exc:
+                                        if exc.status_code == 503 and "pending" in str(
+                                            exc.detail
+                                        ):
+                                            if rot_slice_key is not None:
+                                                deferred_pending_slices.add(
+                                                    rot_slice_key
+                                                )
+                                            skipped_rotation_agents.append(
+                                                candidate_ticket.agent_id
+                                            )
+                                            raise _DeferredRotationSlice(exc) from None
+                                        raise
+                                    ticket = candidate_ticket
+                                    prefetched_dueling_fields = rot_dueling_fields
+                                    retest_latest_cache = None
+                                    break
+                            except _DeferredRotationSlice as deferred:
+                                if deferred_rotation_503 is None:
+                                    deferred_rotation_503 = deferred.exc
+                if not gated and ticket is None:
+                    # SN-489: a canonical score that measured a provider
+                    # outage is re-run on its own validator ahead of ordinary
+                    # quorum work, beside it on any free slot, so the
+                    # contaminated run stops counting as soon as possible.
+                    outage_probe = await _shared_retest_latest()
+                    ticket = await _activate_outage_void_retest(
                         session,
                         validator_hotkey=payload.validator_hotkey,
                         heartbeat=heartbeat,
@@ -3882,8 +4679,39 @@ async def request_job(
                         validator_running_benchmark=slot_running_benchmark,
                         slot_id=slot_id,
                         ttl=ticket_ttl,
-                        settings=await _continual_settings(request),
+                        prefetched_latest=outage_probe,
                     )
+                    if ticket is not None or retest_probe_may_enter_lock(
+                        outage_probe, required_basis=OUTAGE_VOID_RETEST_BASIS
+                    ):
+                        retest_latest_cache = None
+                if (
+                    ticket is None
+                    and has_stranded_unstarted_retest
+                    and eligible_non_reserved_slots is not None
+                ):
+                    # An already-issued, unstarted replacement ticket stranded on
+                    # a reserved/unusable slot already consumes one of this
+                    # validator's non-round leases. Rebind it to this free
+                    # polling slot ahead of ordinary ``issue_ticket`` (matching
+                    # same-slot resume inside ``issue_ticket``) so ordinary work
+                    # cannot starve it until deadline expiry.
+                    adopt_probe = await _shared_retest_latest()
+                    ticket = await adopt_stranded_score_retest(
+                        session,
+                        validator_hotkey=payload.validator_hotkey,
+                        now=now,
+                        supports_version=_adoption_supports_version,
+                        slot_id=slot_id,
+                        eligible_non_reserved_slots=eligible_non_reserved_slots,
+                        funded_slots=funded_slots,
+                        active_slots=heartbeat_active_slots,
+                        active_agent_ids=heartbeat_active_agents,
+                        require_screened_image=(artifact_mode == "screened_only"),
+                        prefetched_latest=adopt_probe,
+                    )
+                    if ticket is not None:
+                        retest_latest_cache = None
                 ticket = (
                     ticket
                     if gated or ticket is not None
@@ -3906,11 +4734,16 @@ async def request_job(
                         similarity_concurrent_submission_limit=(
                             queue_policy.similarity_budget.concurrent_submission_limit
                         ),
+                        only_ready_dueling_slices=deferred_rotation_503 is not None,
+                        deferred_dueling_slices=deferred_dueling_slices,
                     )
                 )
+                if ticket is None and deferred_rotation_503 is not None:
+                    raise deferred_rotation_503
             if ticket is None and rollout is None:
                 # Operator score re-tests are idle-capacity backfill. Ordinary
                 # quorum scoring owns the slot whenever it has a candidate.
+                operator_probe = await _shared_retest_latest()
                 ticket = await activate_next_score_retest(
                     session,
                     validator_hotkey=payload.validator_hotkey,
@@ -3924,6 +4757,12 @@ async def request_job(
                     validator_running_benchmark=slot_running_benchmark,
                     slot_id=slot_id,
                     ttl=ticket_ttl,
+                    prefetched_latest=operator_probe,
+                    eligible_non_reserved_slots=eligible_non_reserved_slots,
+                    funded_slots=funded_slots,
+                    active_slots=heartbeat_active_slots,
+                    active_agent_ids=heartbeat_active_agents,
+                    require_screened_image=(artifact_mode == "screened_only"),
                 )
             if ticket is None and source_backfill_rollout is not None:
                 # Once the inherited top ten is fully established on the new
@@ -3961,6 +4800,7 @@ async def request_job(
                         queue_policy.similarity_budget.concurrent_submission_limit
                     ),
                     ticket_ttl=ticket_ttl,
+                    deferred_dueling_slices=deferred_dueling_slices,
                 )
             if ticket is None and rollout is not None:
                 # Every issuing lane an open rollout offers has been walked and
@@ -4037,6 +4877,7 @@ async def request_job(
             # Phase B2: a season-seeded rotation re-score keeps its duel seed
             # and the season anchor's binding; the validator re-derives it.
             season_binding = await season_seed_binding(session, ticket)
+            needs_dataset_sha = False
             if season_binding is not None:
                 if ticket.dataset_sha256 is None:
                     if generator.run_size is None:
@@ -4048,31 +4889,46 @@ async def request_job(
                             "is unavailable",
                         )
                     assert ticket.seed is not None
-                    ticket.dataset_sha256 = await lease_dataset_sha(
-                        request,
-                        generator,
-                        seed=ticket.seed,
-                        bench_version=ticket.bench_version,
-                    )
+                    needs_dataset_sha = True
             elif seed_block_hash is not None and generator.run_size is not None:
                 expected_seed = derive_validator_seed(
                     seed_block_hash, agent.agent_id, payload.validator_hotkey
                 )
                 if ticket.seed is None:
                     ticket.seed = expected_seed
-                    ticket.dataset_sha256 = await lease_dataset_sha(
-                        request,
-                        generator,
-                        seed=expected_seed,
-                        bench_version=ticket.bench_version,
-                    )
                     ticket.seed_block = seed_block
                     ticket.seed_block_hash = seed_block_hash
+                    needs_dataset_sha = True
                 elif ticket.seed != expected_seed:
                     raise HTTPException(
                         status_code=409,
                         detail="ticket seed does not match its validator identity",
                     )
+            # Check dueling-slice availability and inference capability BEFORE
+            # calling the external generate service (`lease_dataset_sha`). When
+            # no dueling season is open (e.g. a rollout waiting for its shadow
+            # season boundary) or a slice is still pending preparation, failing
+            # fast avoids holding the global dispatch lock for 4-7s per poll on
+            # a transaction that immediately rolls back.
+            dueling_fields = (
+                prefetched_dueling_fields
+                if prefetched_dueling_fields is not None
+                else await _dueling_lease_fields(
+                    request,
+                    session,
+                    ticket=ticket,
+                    agent=agent,
+                    run_seed=(
+                        ticket.seed
+                        if ticket.seed is not None
+                        else (
+                            dataset.seed if dataset is not None else agent.dataset_seed
+                        )
+                    ),
+                    now=now,
+                    season_duel=season_binding is not None,
+                )
+            )
             contract = benchmark_contract(ticket.bench_version)
             historical_source_ticket = (
                 source_backfill_rollout is not None
@@ -4112,18 +4968,14 @@ async def request_job(
                     status_code=503,
                     detail="ticket inference capability is unavailable",
                 )
-            dueling_fields = await _dueling_lease_fields(
-                request,
-                session,
-                ticket=ticket,
-                agent=agent,
-                run_seed=(
-                    ticket.seed
-                    if ticket.seed is not None
-                    else (dataset.seed if dataset is not None else agent.dataset_seed)
-                ),
-                now=now,
-            )
+            if needs_dataset_sha:
+                assert ticket.seed is not None
+                ticket.dataset_sha256 = await lease_dataset_sha(
+                    request,
+                    generator,
+                    seed=ticket.seed,
+                    bench_version=ticket.bench_version,
+                )
             job = JobResponse(
                 **dueling_fields,
                 agent_id=agent.agent_id,
@@ -4203,6 +5055,26 @@ async def request_job(
             inference_config=request.app.state.config.inference_proxy,
         )
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
+    if deferred_dueling_slices:
+        sessions = getattr(request.app.state, "session_maker", None)
+        if sessions is not None:
+            for deferred_slice in dict.fromkeys(deferred_dueling_slices):
+                try:
+                    await ensure_dueling_slice_queued(
+                        sessions,
+                        bench_version=deferred_slice.bench_version,
+                        run_seed=deferred_slice.run_seed,
+                        now=now,
+                        priority=deferred_slice.priority,
+                    )
+                except Exception:
+                    logger.warning(
+                        "failed to enqueue/promote deferred dueling slice "
+                        "bench_version=%d run_seed=%d",
+                        deferred_slice.bench_version,
+                        deferred_slice.run_seed,
+                        exc_info=True,
+                    )
     response.headers["Cache-Control"] = "no-store"
     logger.info(
         "issued job agent=%s validator=%s deadline=%s",
@@ -4247,6 +5119,9 @@ class _KothLaneSnapshot:
     folded_seeds_by_agent: dict[UUID, tuple[int, ...]]
     # (official owner representative, newer canonical-best generation).
     owner_challengers: tuple[tuple[UUID, KothEntry], ...]
+    # SN-485: runs a newer finalized run of the same artifact has replaced.
+    # They keep their scores for audit but can never represent the owner.
+    superseded_reruns: frozenset[UUID] = frozenset()
 
 
 async def _current_koth_entries(
@@ -4523,6 +5398,9 @@ async def _current_koth_entries(
             for row in rows
         },
         owner_challengers=owner_challengers,
+        superseded_reruns=frozenset(
+            row.agent_id for row in rows if row.superseded_rerun
+        ),
     )
 
 
@@ -4641,18 +5519,49 @@ async def _current_retest_cohort(
     # confirmation-enriched owner-dedupe already dropped (aceron_v23 vs v20).
     wave_members = snapshot.raw_emission
     emission_members = emission_set(projection)
+    retained_incumbent: KothEntry | None = None
+    if (
+        settings.crown_incumbent_mode == "fleet_ready"
+        and settings.crown_gate_mode == "fleet_ready"
+    ):
+        pinned_champion_id = await session.scalar(
+            select(LedgerEpochSnapshot.champion_agent_id)
+            .where(LedgerEpochSnapshot.bench_version == canonical_version)
+            .order_by(LedgerEpochSnapshot.epoch_index.desc())
+            .limit(1)
+        )
+        if pinned_champion_id is not None:
+            retained_incumbent = next(
+                (
+                    entry
+                    for entry in snapshot.all_entries
+                    if entry.agent_id == pinned_champion_id
+                ),
+                None,
+            )
     if season_duel_seed_count(settings, bench_version=canonical_version) is not None:
         # Season duels retest the top five only: the folded emission set plus
         # the public-board five whose shared coverage gates the fold. No tie
         # band, no cohort extension, no owner successors (title-duels.md).
-        seen_duel = {member.agent_id for member in emission_members}
+        # Keep a pinned reigning champion in the duel cohort when a newer
+        # same-owner upload displaced it from the raw/folded top five so it
+        # still receives the season's shared seeds while held on the ledger.
+        duel_cohort = [
+            *emission_members,
+            *(
+                m
+                for m in wave_members
+                if m.agent_id not in {member.agent_id for member in emission_members}
+            ),
+        ]
+        if retained_incumbent is not None and all(
+            m.agent_id != retained_incumbent.agent_id for m in duel_cohort
+        ):
+            duel_cohort.append(retained_incumbent)
         return (
             emission_members,
             wave_members,
-            (
-                *emission_members,
-                *(m for m in wave_members if m.agent_id not in seen_duel),
-            ),
+            tuple(duel_cohort),
             frozenset(),
         )
     configured_cohort = _configured_retest_cohort(
@@ -4666,7 +5575,7 @@ async def _current_retest_cohort(
         for incumbent_id, challenger in snapshot.owner_challengers
         if incumbent_id in emission_ids
     )
-    combined_cohort = (
+    combined_list = [
         *configured_cohort,
         *(member for member in wave_members if member.agent_id not in seen),
         *(
@@ -4674,7 +5583,12 @@ async def _current_retest_cohort(
             for member in challengers
             if member.agent_id not in seen and member.agent_id not in wave_ids
         ),
-    )
+    ]
+    if retained_incumbent is not None and all(
+        member.agent_id != retained_incumbent.agent_id for member in combined_list
+    ):
+        combined_list.append(retained_incumbent)
+    combined_cohort = tuple(combined_list)
     return (
         emission_members,
         wave_members,
@@ -5200,6 +6114,114 @@ async def _lock_top5_fairness(session: AsyncSession) -> None:
         )
 
 
+_SEASON_ANCHOR_BOOTSTRAP_INTERVAL_SECONDS = 15.0
+"""Most often one Platform process checks the open season's duel anchor from
+the canonical job poll. Once pinned the check is one indexed read."""
+
+_season_anchor_bootstrap_checked_at = 0.0
+
+
+async def _bootstrap_season_duel_anchor(
+    session: AsyncSession,
+    chain: ChainClient,
+    *,
+    settings: ContinualRetestSettings,
+    efficiency_config: EfficiencyBonusConfig | None,
+    now: datetime,
+) -> None:
+    """Create and pin the open season's duel anchor from the canonical poll.
+
+    The anchor used to be created only by a top-five lane claim, and
+    validators poll that lane only after a canonical sweep. At a season
+    rotation every scored agent is re-scored, so the sweep stays busy for
+    hours. With no anchor, rotation re-scores then fell back to canonical
+    seeds after :data:`~ditto.api_server.rotation_duel_seeds.ROTATION_ANCHOR_GRACE`.
+    That left the whole season without shared duel evidence until the lane
+    finally ran (season 26279 on 2026-12-15: anchor 1h53m after the open).
+
+    This elects the anchor exactly as the lane claim does: the public-board
+    champion under the fairness lock, through ``season_duel_anchor_champion``
+    and ``resolve_reign_seed_anchor``. It then pins the anchor from a
+    finalized hash read outside any write transaction. It never raises: the
+    lane claim remains the fallback.
+    """
+    global _season_anchor_bootstrap_checked_at
+    clock = time.monotonic()
+    if clock - _season_anchor_bootstrap_checked_at < (
+        _SEASON_ANCHOR_BOOTSTRAP_INTERVAL_SECONDS
+    ):
+        return
+    _season_anchor_bootstrap_checked_at = clock
+    from ditto.api_server.dueling_seasons import open_season
+    from ditto.api_server.rotation_duel_seeds import current_season_anchor
+
+    try:
+        async with session.begin():
+            version = await active_bench_version(session)
+            if version is None or not rotation_seeds_active(
+                settings, bench_version=version
+            ):
+                return
+            season = await open_season(session, version)
+            if season is None or season.shadow:
+                return
+            anchor = await current_season_anchor(session, bench_version=version)
+            if anchor is not None and anchor.anchor_block_hash is not None:
+                return
+        block = await chain.get_latest_block()
+        finalized = await prefetch_finalized_anchor_hashes(
+            session, chain, latest_block=block.number
+        )
+        async with session.begin():
+            await _lock_top5_fairness(session)
+            anchor = await current_season_anchor(session, bench_version=version)
+            if anchor is not None:
+                champion_agent_id = anchor.champion_agent_id
+            else:
+                snapshot = await _current_koth_entries(
+                    session,
+                    canonical_version=version,
+                    wave_membership=settings.wave_membership,
+                    efficiency_config=efficiency_config,
+                    now=now,
+                )
+                emission, wave, members, _ = await _current_retest_cohort(
+                    session,
+                    canonical_version=version,
+                    settings=settings,
+                    efficiency_config=efficiency_config,
+                    now=now,
+                    snapshot=snapshot,
+                )
+                # The lane claim's champion rule, verbatim.
+                leader = wave or emission or members
+                if not leader:
+                    return
+                champion_agent_id = await season_duel_anchor_champion(
+                    session,
+                    bench_version=version,
+                    champion_agent_id=leader[0].agent_id,
+                )
+            resolved = await resolve_reign_seed_anchor(
+                session,
+                champion_agent_id=champion_agent_id,
+                bench_version=version,
+                ready_block=block.number,
+                now=now,
+                finalized_hashes=finalized,
+            )
+        if resolved is not None:
+            logger.info(
+                "season duel anchor bootstrap season=%s champion=%s block=%d pinned=%s",
+                season.season_index,
+                resolved.champion_agent_id,
+                resolved.anchor_block,
+                resolved.pinned,
+            )
+    except Exception:  # noqa: BLE001 - the job poll must never fail on this
+        logger.exception("season duel anchor bootstrap failed")
+
+
 async def _void_rerun_debts(
     session: AsyncSession,
     *,
@@ -5675,6 +6697,20 @@ async def request_top5_confirmation_job(
                         "is deferred"
                     ),
                 )
+        from ditto.api_server import popi as popi_lane
+
+        popi_settings, _ = await popi_lane.load_settings(session)
+        if (
+            popi_settings.disable_continual_retests
+            or popi_settings.disable_top5_confirmations
+        ) and live_retest is None:
+            logger.info(
+                "declined continual retest reason=popi_cost_cut validator=%s member=%s",
+                payload.validator_hotkey,
+                payload.member_agent_id,
+            )
+            note_decline_reason("popi_cost_cut")
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
         heartbeat = await session.get(ValidatorHeartbeat, payload.validator_hotkey)
         if heartbeat is None or heartbeat.protocol_version < 13:
             raise HTTPException(
@@ -6309,34 +7345,6 @@ async def _issue_continual_retest_job(
                 status_code=503,
                 detail="top-5 confirmation dataset generation is unavailable",
             )
-        confirmation_datasets = [
-            ConfirmationDatasetPin(
-                seed=selected_wave_seed,
-                dataset_sha256=await lease_dataset_sha(
-                    request,
-                    generator,
-                    seed=selected_wave_seed,
-                    bench_version=canonical_version,
-                ),
-                run_size=generator.run_size,
-                anchor_agent_id=(
-                    seed_binding.anchor_agent_id if seed_binding is not None else None
-                ),
-                seed_index=(
-                    seed_binding.seed_index if seed_binding is not None else None
-                ),
-                seed_block=(
-                    seed_binding.seed_block if seed_binding is not None else None
-                ),
-                seed_block_hash=(
-                    seed_binding.seed_block_hash if seed_binding is not None else None
-                ),
-            )
-        ]
-    for pin in confirmation_datasets:
-        pin.private_dataset_mode = await _private_dataset_mode(
-            session, pin.dataset_sha256, heartbeat
-        )
     # Place this retest on a real execution slot. The lane occupies one
     # slot exactly like a canonical lease, so it answers the same two
     # questions the canonical lane already answers: which slots is this
@@ -6375,10 +7383,8 @@ async def _issue_continual_retest_job(
         now=now,
         ttl=ticket_ttl,
         bench_version=canonical_version,
-        seed=(selected_wave_seed if confirmation_datasets else None),
-        dataset_sha256=(
-            confirmation_datasets[0].dataset_sha256 if confirmation_datasets else None
-        ),
+        seed=(selected_wave_seed if canonical_version >= 3 else None),
+        dataset_sha256=None,
         slot_id=retest_slot,
     )
     if ticket is None:
@@ -6410,6 +7416,21 @@ async def _issue_continual_retest_job(
     dataset = await session.get(
         BenchmarkDataset, (agent.agent_id, ticket.bench_version)
     )
+    # Resolve the dueling slice and inference grant BEFORE calling the external
+    # generate service (`lease_dataset_sha`), mirroring ``request_job``.
+    dueling_fields = await _dueling_lease_fields(
+        request,
+        session,
+        ticket=ticket,
+        agent=agent,
+        run_seed=(
+            ticket.seed
+            if ticket.seed is not None
+            else (dataset.seed if dataset is not None else agent.dataset_seed)
+        ),
+        now=now,
+        season_duel=seed_binding is not None and ticket.seed == selected_wave_seed,
+    )
     contract = benchmark_contract(ticket.bench_version)
     inference_grant = await ensure_inference_grant(
         session,
@@ -6429,18 +7450,43 @@ async def _issue_continual_retest_job(
             status_code=503,
             detail="ticket inference capability is unavailable",
         )
-    dueling_fields = await _dueling_lease_fields(
-        request,
-        session,
-        ticket=ticket,
-        agent=agent,
-        run_seed=(
-            ticket.seed
-            if ticket.seed is not None
-            else (dataset.seed if dataset is not None else agent.dataset_seed)
-        ),
-        now=now,
-    )
+    if canonical_version >= 3:
+        assert generator.run_size is not None
+        dataset_sha256 = (
+            ticket.dataset_sha256
+            if ticket.seed == selected_wave_seed and ticket.dataset_sha256 is not None
+            else await lease_dataset_sha(
+                request,
+                generator,
+                seed=selected_wave_seed,
+                bench_version=canonical_version,
+            )
+        )
+        if ticket.seed == selected_wave_seed and ticket.dataset_sha256 is None:
+            ticket.dataset_sha256 = dataset_sha256
+        confirmation_datasets = [
+            ConfirmationDatasetPin(
+                seed=selected_wave_seed,
+                dataset_sha256=dataset_sha256,
+                run_size=generator.run_size,
+                anchor_agent_id=(
+                    seed_binding.anchor_agent_id if seed_binding is not None else None
+                ),
+                seed_index=(
+                    seed_binding.seed_index if seed_binding is not None else None
+                ),
+                seed_block=(
+                    seed_binding.seed_block if seed_binding is not None else None
+                ),
+                seed_block_hash=(
+                    seed_binding.seed_block_hash if seed_binding is not None else None
+                ),
+            )
+        ]
+    for pin in confirmation_datasets:
+        pin.private_dataset_mode = await _private_dataset_mode(
+            session, pin.dataset_sha256, heartbeat
+        )
     job = JobResponse(
         **dueling_fields,
         agent_id=agent.agent_id,
@@ -6507,6 +7553,14 @@ async def submit_top5_confirmation_score(
 ) -> SubmitScoreResponse:
     """Append shared-seed evidence without replacing the canonical k=3 score."""
     response.headers["Cache-Control"] = "no-store"
+    # A payout receipt (#2661) belongs to the canonical score on /score. This
+    # route neither verifies nor stores one, so refuse it rather than accept
+    # confirmation evidence while silently dropping what the caller signed.
+    if payload.payout_signature is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="top-5 confirmation scores do not accept a payout receipt",
+        )
     report = payload.report
     if payload.ticket_deadline is None:
         raise HTTPException(status_code=409, detail="confirmation lease is missing")
@@ -6874,6 +7928,14 @@ async def fail_job(
                 payload.reason == "sandbox_oom"
                 and payload.failure_detail != HARNESS_OOM_FAILURE_DETAIL
             )
+            # A proven harness OOM counts against the agent only on leases
+            # issued from the published effective time (SN-488). Before it,
+            # it is parked as no-fault infrastructure under its own detail.
+            grace_oom = (
+                payload.reason == "sandbox_oom"
+                and payload.failure_detail == HARNESS_OOM_FAILURE_DETAIL
+                and not harness_oom_policy.harness_oom_charged(ticket.issued_at)
+            )
             if grant_spent_allowance and payload.reason == "infrastructure":
                 # Correct both billing and diagnosis. The stuck-list withdraws
                 # only on named agent codes; leaving budget_evidence_absent
@@ -6899,6 +7961,20 @@ async def fail_job(
                     payload.validator_hotkey,
                     payload.failure_detail,
                 )
+            elif grace_oom:
+                ticket.failure_reason = "infrastructure"
+                ticket.failure_detail = (
+                    harness_oom_policy.HARNESS_OOM_GRACE_FAILURE_DETAIL
+                )
+                logger.warning(
+                    "harness OOM on a lease issued before the charge takes "
+                    "effect parked as infrastructure agent=%s validator=%s "
+                    "lease_issued_at=%s effective_at=%s",
+                    payload.agent_id,
+                    payload.validator_hotkey,
+                    ticket.issued_at,
+                    harness_oom_policy.HARNESS_OOM_CHARGE_EFFECTIVE_AT.isoformat(),
+                )
             else:
                 ticket.failure_reason = payload.reason
                 ticket.failure_detail = payload.failure_detail
@@ -6910,6 +7986,20 @@ async def fail_job(
                 ticket.attempt_count if payload.container_log_tail is not None else None
             )
             ticket.failed_at = now
+            if payload.harness_memory is not None:
+                # SN-500 operator telemetry, recorded with the stored (post-
+                # classification) reason; a savepoint, never fails the report.
+                await record_harness_memory(
+                    session,
+                    agent_id=ticket.agent_id,
+                    bench_version=ticket.bench_version,
+                    validator_hotkey=payload.validator_hotkey,
+                    lease_issued_at=ticket.issued_at,
+                    outcome="failed",
+                    telemetry=payload.harness_memory,
+                    failure_reason=ticket.failure_reason,
+                    failure_detail=ticket.failure_detail,
+                )
             if ticket.failure_reason == "infrastructure" or platform_revoked:
                 # Keep the historical cooldown timestamp as evidence/UI context;
                 # it cannot make the exhausted ticket claimable.
@@ -6993,46 +8083,56 @@ async def _assert_validator_compatible(
     config: ValidatorCompatibilityConfig,
 ) -> None:
     """Reject scoring work until a fresh, supported heartbeat is observed."""
-    if config.minimum_software_version is None:
+    if (
+        config.minimum_software_version is None
+        and not config.require_source_free_screened_images
+    ):
         return
     heartbeat = await session.get(ValidatorHeartbeat, validator_hotkey)
-    if heartbeat is None:
-        raise HTTPException(
-            status_code=428,
-            detail=(
-                "validator heartbeat required before requesting work; "
-                "update and restart ditto-subnet"
-            ),
-        )
-    seen_at = heartbeat.seen_at
-    if seen_at.tzinfo is None:
-        seen_at = seen_at.replace(tzinfo=UTC)
-    if now - seen_at > timedelta(seconds=config.heartbeat_max_age_seconds):
-        raise HTTPException(
-            status_code=428,
-            detail=(
-                "validator heartbeat is stale; confirm the current validator "
-                "release is running before requesting work"
-            ),
-        )
-    if heartbeat.protocol_version < config.minimum_protocol_version:
-        raise HTTPException(
-            status_code=426,
-            detail=(
-                f"validator protocol {heartbeat.protocol_version} is below required "
-                f"{config.minimum_protocol_version}; update ditto-subnet"
-            ),
-        )
-    current = _stable_version(heartbeat.software_version)
-    minimum = _stable_version(config.minimum_software_version)
-    assert minimum is not None  # validated at process boot
-    if current is None or current < minimum:
-        raise HTTPException(
-            status_code=426,
-            detail=(
-                f"validator software {heartbeat.software_version!r} is below required "
-                f"{config.minimum_software_version}; update ditto-subnet"
-            ),
+    if config.minimum_software_version is not None:
+        if heartbeat is None:
+            raise HTTPException(
+                status_code=428,
+                detail=(
+                    "validator heartbeat required before requesting work; "
+                    "update and restart ditto-subnet"
+                ),
+            )
+        seen_at = heartbeat.seen_at
+        if seen_at.tzinfo is None:
+            seen_at = seen_at.replace(tzinfo=UTC)
+        if now - seen_at > timedelta(seconds=config.heartbeat_max_age_seconds):
+            raise HTTPException(
+                status_code=428,
+                detail=(
+                    "validator heartbeat is stale; confirm the current validator "
+                    "release is running before requesting work"
+                ),
+            )
+        if heartbeat.protocol_version < config.minimum_protocol_version:
+            raise HTTPException(
+                status_code=426,
+                detail=(
+                    f"validator protocol {heartbeat.protocol_version} is below "
+                    f"required {config.minimum_protocol_version}; update ditto-subnet"
+                ),
+            )
+        current = _stable_version(heartbeat.software_version)
+        minimum = _stable_version(config.minimum_software_version)
+        assert minimum is not None  # validated at process boot
+        if current is None or current < minimum:
+            raise HTTPException(
+                status_code=426,
+                detail=(
+                    f"validator software {heartbeat.software_version!r} is below "
+                    f"required {config.minimum_software_version}; update ditto-subnet"
+                ),
+            )
+    if config.require_source_free_screened_images:
+        _assert_validator_source_free(
+            heartbeat,
+            now=now,
+            heartbeat_max_age_seconds=config.heartbeat_max_age_seconds,
         )
 
 
@@ -7222,12 +8322,20 @@ async def agent_artifact(
             key=_screened_image_key(agent_id, agent.screened_image_upload_id),
             expires_in=int(_ARTIFACT_URL_TTL.total_seconds()),
         )
+    compatibility = request.app.state.config.validator_compatibility
+    require_source_free = compatibility.require_source_free_screened_images
+    if require_source_free and image_url is None:
+        raise HTTPException(
+            status_code=409,
+            detail="screened image required; validator source tarballs are disabled",
+        )
     # The screened image is what runs, and Platform computes the structural
     # fingerprint itself, so a validator whose scorer can run the image alone
-    # never receives miner source.
+    # never receives miner source. When ``require_source_free`` is on, source
+    # URLs are never returned to validators regardless of heartbeat capability.
     url = (
         None
-        if source_free and image_url is not None
+        if require_source_free or (source_free and image_url is not None)
         else await storage.presigned_get_url(
             key=_artifact_key(agent_id),
             expires_in=int(_ARTIFACT_URL_TTL.total_seconds()),
@@ -7277,11 +8385,27 @@ async def agent_artifact(
     )
 
 
+def _already_cleared(review: AthReview | None, decision: ReviewDecision) -> bool:
+    """Whether an operator already cleared this artifact against this match."""
+    return (
+        decision.held
+        and review is not None
+        and review.resolution == "clear"
+        and review.original_duplicate_of is not None
+        and review.original_duplicate_of == decision.duplicate_of
+    )
+
+
 @router.post(
     "/agent/{agent_id}/score",
     response_model=SubmitScoreResponse,
     responses={
-        401: {"description": "Signature did not verify / not a permitted validator."},
+        401: {
+            "description": (
+                "Signature or payout receipt did not verify / not a permitted "
+                "validator."
+            )
+        },
         404: {"description": "No agent with the given id."},
         409: {"description": "Agent is not in a scoreable state."},
         422: {"description": "Malformed request body or UUID path parameter."},
@@ -7376,6 +8500,37 @@ async def submit_score(
                 status_code=409,
                 detail="score submission is missing its ticket lease deadline",
             )
+        # The optional payout receipt (#2661) binds the hotkey this score pays
+        # and the case count it scored. It is checked against the locked agent
+        # row, before any retry or canary branch, so a receipt that names a
+        # different miner, n or subnet is never accepted or stored. Absent, the
+        # submission is an older validator's and is accepted as before.
+        if payload.payout_signature is not None:
+            try:
+                payout_signed = _score_payout_signing_message(
+                    netuid=netuid,
+                    validator_hotkey=payload.validator_hotkey,
+                    agent_id=agent_id,
+                    ticket_deadline=payload.ticket_deadline,
+                    run_id=report.run_id,
+                    miner_hotkey=agent.miner_hotkey,
+                    n=report.n,
+                )
+            except ValueError:
+                payout_verified = False
+            else:
+                payout_verified = _verify_signature(
+                    payload.validator_hotkey, payout_signed, payload.payout_signature
+                )
+            if not payout_verified:
+                raise HTTPException(
+                    status_code=401,
+                    detail=(
+                        "score payout receipt did not verify against this agent's "
+                        f"miner hotkey, the report's n={report.n} and netuid "
+                        f"{netuid}"
+                    ),
+                )
         prior_ticket = await session.get(
             ValidatorTicket,
             (agent_id, report_version, payload.validator_hotkey),
@@ -7439,7 +8594,22 @@ async def submit_score(
                 == _aware_utc(report.generated_at)
                 and _retry_details_match(prior_score.details, retry_details)
             )
+            # A payout receipt is not part of the comparison: when present it
+            # already verified above over (netuid, lease, run_id, the agent's
+            # miner hotkey, n), every one of which the comparison pins, so any
+            # valid receipt attests the stored result. sr25519 signatures are
+            # randomized, so a re-signed retry differs in bytes, not meaning.
+            # A stored receipt is never replaced. A row first written without
+            # one (say, by the release before protocol 37, retried after the
+            # upgrade) takes the verified receipt, so the payout floor does not
+            # later refuse a score its validator did attest.
             if exact_retry:
+                if (
+                    payload.payout_signature is not None
+                    and prior_score is not None
+                    and prior_score.payout_signature is None
+                ):
+                    prior_score.payout_signature = payload.payout_signature
                 return SubmitScoreResponse(
                     agent_id=agent_id, status=agent.status, accepted=True
                 )
@@ -7584,10 +8754,12 @@ async def submit_score(
             bench_version=ticket.bench_version,
         )
         audit_now = datetime.now(UTC)
-        if replacement_event is not None and agent.status in {
-            AgentStatus.SCORED,
-            AgentStatus.LIVE,
-        }:
+        if replacement_event is not None and (
+            agent.status in {AgentStatus.SCORED, AgentStatus.LIVE}
+            # An outage void may replace a score before quorum; its lifecycle
+            # must still close, and the contaminated run stays on the record.
+            or replacement_event.payload.get("basis") == OUTAGE_VOID_RETEST_BASIS
+        ):
             assert existing_score is not None
             await append_audit_entry(
                 session,
@@ -7624,6 +8796,11 @@ async def submit_score(
                     },
                     "replacement_run_id": report.run_id,
                     "replacement_composite": report.composite,
+                    **(
+                        {"basis": replacement_event.payload["basis"]}
+                        if replacement_event.payload.get("basis")
+                        else {}
+                    ),
                 },
                 recorded_at=audit_now,
             )
@@ -7676,12 +8853,24 @@ async def submit_score(
             n=report.n,
             generated_at=report.generated_at,
             signature=payload.signature,
+            payout_signature=payload.payout_signature,
             details=score_details or None,
             model_usage=model_usage,
             gate_evidence=gate_evidence,
             dueling_season_id=dueling_season_id,
             dueling=dueling,
         )
+        if payload.harness_memory is not None:
+            # SN-500 operator telemetry; a savepoint, never fails the score.
+            await record_harness_memory(
+                session,
+                agent_id=agent_id,
+                bench_version=ticket.bench_version,
+                validator_hotkey=payload.validator_hotkey,
+                lease_issued_at=ticket.issued_at,
+                outcome="scored",
+                telemetry=payload.harness_memory,
+            )
         # Phase B2: a season-seeded rotation re-score is also that duel
         # seed's confirmation record (no-op for every canonical ticket), with
         # the run's audited cost evidence as a single-seed retest records it.
@@ -7794,6 +8983,9 @@ async def submit_score(
                 },
                 recorded_at=audit_now,
             )
+            _record_quorum_spread_telemetry(
+                agent_id, ticket.bench_version, replacement_scores
+            )
             await _publish_finalized_run(
                 storage,
                 session=session,
@@ -7824,10 +9016,14 @@ async def submit_score(
         # still ``evaluating`` here, so it is not yet in the eligible ledger (no
         # self-match). A below-quorum score just records the row and waits.
         if agent.status == AgentStatus.EVALUATING:
+            from ditto.api_server import popi as popi_lane
+
+            popi_settings, _ = await popi_lane.load_settings(session)
+            finalization_quorum = popi_lane.effective_agent_stage1_quorum(popi_settings)
             agent_scores = await list_scores_for_agent(
                 session, agent_id=agent_id, bench_version=ticket.bench_version
             )
-            if len(agent_scores) >= SCORING_QUORUM:
+            if len(agent_scores) >= finalization_quorum:
                 median_composite = statistics.median(s.composite for s in agent_scores)
                 finalized_dataset = await session.get(
                     BenchmarkDataset, (agent_id, ticket.bench_version)
@@ -7865,12 +9061,22 @@ async def submit_score(
                         netuid=expected_netuid(),
                     )
                 )
-                # Which earlier artifacts the subnet had itself published by the
-                # time this one was uploaded. Read against the release policy as
-                # it stood *then*, not as it stands now: judging a past upload
-                # by today's embargo would retroactively change what the miner
-                # could have downloaded. Audited public fetches remain proof of
-                # publication even after release policy is paused or tightened.
+                # This owner's full prior clean lineage across benchmark eras
+                # and statuses (including live champions, earlier-era scored
+                # generations, and earlier in-flight uploads that passed
+                # screening). Same-owner alibi only: never triggers a hold and
+                # never accuses another owner.
+                owner_history = await list_owner_anti_copy_history(
+                    session,
+                    miner_hotkey=agent.miner_hotkey,
+                    miner_coldkey=miner_coldkey,
+                    linked_owner_hotkeys=linked_hotkeys,
+                    before=agent.created_at,
+                    exclude_agent_id=agent_id,
+                )
+                # The policy this miner uploaded under labels the audit entry
+                # below. It does not decide what was public: that is
+                # `list_public_source_releases`, over every policy revision.
                 submitted_at_utc = (
                     agent.created_at.replace(tzinfo=UTC)
                     if agent.created_at.tzinfo is None
@@ -7879,11 +9085,41 @@ async def submit_score(
                 release_policy = await artifact_release_policy_as_of(
                     session, at=submitted_at_utc
                 )
+                # Every king that could have been released before this upload,
+                # in any release status and any bench era: a king that is live
+                # now, was banned after its source went public, or reigned on an
+                # earlier bench version is missing from the scored, same-era
+                # pools above, but its source is still public. Alibi only: the
+                # gate never triggers or attributes on these.
+                released_kings_outside_pool = await list_anti_copy_history(
+                    session,
+                    bench_version=ticket.bench_version,
+                    before=agent.created_at,
+                    statuses=(
+                        AgentStatus.SCORED,
+                        AgentStatus.LIVE,
+                        AgentStatus.BANNED,
+                    ),
+                    kings_only=True,
+                )
+                # Every earlier generation, not only each owner's representative:
+                # a released sibling of the representative is still public, and
+                # it is usually the artifact that explains a match. Source that
+                # went public under an earlier revision stays public here after
+                # a longer embargo or `disclosure = never`.
                 published_before = await list_public_source_releases(
                     session,
-                    agent_ids=[e.agent_id for e in eligible],
+                    agent_ids=list(
+                        {
+                            e.agent_id
+                            for e in (
+                                *eligible,
+                                *eligible_history,
+                                *released_kings_outside_pool,
+                            )
+                        }
+                    ),
                     quorum=SCORING_QUORUM,
-                    policy=release_policy,
                 )
                 decision = evaluate_duplicate_signals(
                     agent_id=agent_id,
@@ -7906,7 +9142,18 @@ async def submit_score(
                     prompt_fingerprint=agent.prompt_fingerprint,
                     eligible=eligible,
                     eligible_history=eligible_history,
+                    owner_history=owner_history,
+                    public_release_candidates=released_kings_outside_pool,
                 )
+                # A second finalization (a raised quorum, or a clear back to the
+                # queue) can meet the agent's earlier review. Each gate honors a
+                # clear against its own match, so a cleared reference never
+                # hides a different one that a later gate would name.
+                prior_review = await session.scalar(
+                    select(AthReview).where(AthReview.agent_id == agent_id)
+                )
+                if _already_cleared(prior_review, decision):
+                    decision = ReviewDecision(held=False)
                 if not decision.held:
                     # An artifact an operator already rejected, re-uploaded as a
                     # fresh agent row. This is deliberately a *second* gate
@@ -7929,7 +9176,9 @@ async def submit_score(
                     # `no_copy_opportunity` withdrawal, which the `else` branch
                     # below writes to the immutable audit chain; overwriting it
                     # with a bare not-held would silently drop that record.
-                    if resubmission.held:
+                    if resubmission.held and not _already_cleared(
+                        prior_review, resubmission
+                    ):
                         decision = resubmission
                 unreleased_copy_hold = False
                 if not decision.held:
@@ -7939,13 +9188,67 @@ async def submit_score(
                     # replaces only a not-held verdict and never rejects.
                     held_for = await unreleased_copy_finalization_hold(session, agent)
                     if held_for is not None:
-                        decision = ReviewDecision(
+                        unreleased = ReviewDecision(
                             held=True, duplicate_of=held_for[0], reason=held_for[1]
                         )
-                        unreleased_copy_hold = True
-                if decision.held:
+                        if not _already_cleared(prior_review, unreleased):
+                            decision = unreleased
+                            unreleased_copy_hold = True
+                if decision.held and prior_review is not None:
+                    # One review row per agent. A signal the operator has not
+                    # ruled on reopens it, the way a manual reopen does: the
+                    # original evidence stays and the action names the new
+                    # match. Inserting a second row would fail the whole score.
+                    await preserve_desired_authority(session, now=audit_now)
+                    prior_review.status = "pending"
+                    prior_review.reopened_at = audit_now
+                    prior_review.resolved_at = None
+                    prior_review.resolved_by = None
+                    prior_review.resolution = None
+                    prior_review.resolution_reason = None
+                    agent.status = AgentStatus.ATH_PENDING_REVIEW
+                    agent.duplicate_of = prior_review.original_duplicate_of
+                    agent.review_reason = prior_review.original_reason
+                    session.add(
+                        AthReviewAction(
+                            action_id=uuid4(),
+                            review_id=prior_review.review_id,
+                            action="reopen",
+                            reason=decision.reason or "Held again at finalization",
+                            actor="platform:score-finalization",
+                            evidence={
+                                "sha256": agent.sha256,
+                                "score_count": len(agent_scores),
+                                "previous_status": AgentStatus.SCORED.value,
+                                "duplicate_of": (
+                                    str(decision.duplicate_of)
+                                    if decision.duplicate_of is not None
+                                    else None
+                                ),
+                            },
+                            created_at=audit_now,
+                        )
+                    )
+                    logger.warning(
+                        "agent %s review reopened at finalization: %s",
+                        agent_id,
+                        decision.reason,
+                    )
+                elif decision.held:
                     await preserve_desired_authority(session, now=audit_now)
                     reference_provenance = reference_corpus_provenance()
+                    # SN-499: record whether the matched agent was already
+                    # public at upload, so the operator queue can rule forks
+                    # of a public release first. Evidence only.
+                    reference_release = (
+                        await derive_reference_public_release(
+                            session,
+                            reference_agent_id=decision.duplicate_of,
+                            held_uploaded_at=submitted_at_utc,
+                        )
+                        if decision.duplicate_of is not None
+                        else None
+                    )
                     agent.status = AgentStatus.ATH_PENDING_REVIEW
                     agent.duplicate_of = decision.duplicate_of
                     agent.review_reason = decision.reason
@@ -7993,6 +9296,15 @@ async def submit_score(
                                     if unreleased_copy_hold
                                     else {}
                                 ),
+                                **(
+                                    {
+                                        COPY_HOLD_REFERENCE_PROVENANCE_KEY: (
+                                            reference_release.as_provenance()
+                                        )
+                                    }
+                                    if reference_release is not None
+                                    else {}
+                                ),
                             },
                         )
                     )
@@ -8037,6 +9349,17 @@ async def submit_score(
                             agent_id,
                             withdrawal.kind,
                             withdrawal.detail,
+                        )
+                    if is_dueling_bench_version(ticket.bench_version):
+                        from ditto.api_server.dueling_seasons import (
+                            queue_stale_quorum_retests,
+                        )
+
+                        await queue_stale_quorum_retests(
+                            session,
+                            agent_id=agent_id,
+                            bench_version=ticket.bench_version,
+                            now=audit_now,
                         )
                 # Reproduce-under-transform audit (v3 Part A). A share of every
                 # run's cases is re-asked under a transform derived from the
@@ -8087,6 +9410,7 @@ async def submit_score(
                         event=EVENT_AUDIT,
                         payload={
                             "miner_hotkey": agent.miner_hotkey,
+                            "bench_version": ticket.bench_version,
                             "audit_pairs": audit_pairs,
                             "transform_audit_pvalue": audit_pvalue,
                             "audit_alpha": AUDIT_ALPHA,
@@ -8133,7 +9457,7 @@ async def submit_score(
                         "miner_hotkey": agent.miner_hotkey,
                         "median_composite": median_composite,
                         "bench_version": ticket.bench_version,
-                        "quorum": SCORING_QUORUM,
+                        "quorum": finalization_quorum,
                         "score_count": len(agent_scores),
                         "validator_hotkeys": sorted(
                             s.validator_hotkey for s in agent_scores
@@ -8161,6 +9485,9 @@ async def submit_score(
                         "status": agent.status.value,
                     },
                     recorded_at=audit_now,
+                )
+                _record_quorum_spread_telemetry(
+                    agent_id, ticket.bench_version, agent_scores
                 )
                 # Transparency mirror: publish the finalized run record to the
                 # public bucket so third parties can verify signatures and
@@ -8233,6 +9560,9 @@ async def submit_score(
                         "status": agent.status.value,
                     },
                     recorded_at=audit_now,
+                )
+                _record_quorum_spread_telemetry(
+                    agent_id, ticket.bench_version, migrated_scores
                 )
                 await _publish_finalized_run(
                     storage,
@@ -8593,6 +9923,124 @@ TRANSCRIPT_MAX_BYTES = 32 << 20
 
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 
+# Matches OUTLIER_MIN_DEVIATION in admin_validation_retry.py. Observational
+# threshold only — never modifies finalized composites, statuses, or weights.
+_QUORUM_EXTREME_SPREAD_THRESHOLD = 0.15
+
+
+def _record_quorum_spread_telemetry(
+    agent_id: UUID,
+    bench_version: int,
+    scores: Sequence[Score],
+) -> float | None:
+    """Record within-quorum composite spread at finalization (telemetry only).
+
+    Always observes :data:`VALIDATOR_QUORUM_SPREAD`. When the max-minus-min
+    spread meets or exceeds :data:`_QUORUM_EXTREME_SPREAD_THRESHOLD`, also
+    increments :data:`VALIDATOR_QUORUM_EXTREME_SPREAD` and emits a structured
+    warning. Never alters finalized scores, agent status, or weights.
+    """
+    if len(scores) < 2:
+        return None
+    ordered = sorted(scores, key=lambda s: (s.composite, s.validator_hotkey))
+    composites = [float(s.composite) for s in ordered]
+    spread = composites[-1] - composites[0]
+    VALIDATOR_QUORUM_SPREAD.observe(spread)
+    if spread >= _QUORUM_EXTREME_SPREAD_THRESHOLD:
+        VALIDATOR_QUORUM_EXTREME_SPREAD.inc()
+        median = float(statistics.median(composites))
+        sorted_scores = [
+            (s.validator_hotkey, round(float(s.composite), 6)) for s in ordered
+        ]
+        logger.warning(
+            "quorum extreme composite spread agent_id=%s bench_version=%d "
+            "spread=%.6f median=%.6f scores=%s",
+            agent_id,
+            bench_version,
+            spread,
+            median,
+            sorted_scores,
+        )
+    return spread
+
+
+def _validate_transcript_payload(body: bytes, *, score: Score) -> None:
+    """Validate transcript JSON structure and score-binding metadata.
+
+    Runs after SHA-256 verification and before storing to reject malformed or
+    cross-run/cross-dataset artifacts cleanly with HTTP 400.
+    """
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
+        raise HTTPException(
+            status_code=400, detail="transcript body must be valid UTF-8 JSON"
+        ) from exc
+    if not isinstance(parsed, dict):
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
+        raise HTTPException(
+            status_code=400, detail="transcript body must be a JSON object"
+        )
+    if "run_id" in parsed and parsed["run_id"] != score.run_id:
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"transcript run_id {parsed['run_id']!r} does not match "
+                f"recorded score run_id {score.run_id!r}"
+            ),
+        )
+    if "seed" in parsed and (
+        isinstance(parsed["seed"], bool) or parsed["seed"] != score.seed
+    ):
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"transcript seed {parsed['seed']!r} does not match "
+                f"recorded score seed {score.seed!r}"
+            ),
+        )
+    if "bench_version" in parsed and (
+        isinstance(parsed["bench_version"], bool)
+        or parsed["bench_version"] != score.bench_version
+    ):
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"transcript bench_version {parsed['bench_version']!r} does not "
+                f"match recorded score bench_version {score.bench_version!r}"
+            ),
+        )
+    score_dataset_sha = (
+        score.details.get("dataset_sha256") if isinstance(score.details, dict) else None
+    )
+    if "dataset_sha256" in parsed:
+        transcript_dataset_sha = parsed["dataset_sha256"]
+        if (
+            not isinstance(score_dataset_sha, str)
+            or not score_dataset_sha.strip()
+            or not isinstance(transcript_dataset_sha, str)
+            or transcript_dataset_sha.strip().lower()
+            != score_dataset_sha.strip().lower()
+        ):
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "transcript dataset_sha256 does not match recorded score "
+                    "dataset_sha256"
+                ),
+            )
+    if "cases" in parsed and not isinstance(parsed["cases"], list):
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
+        raise HTTPException(
+            status_code=400,
+            detail="transcript cases field must be a JSON list",
+        )
+
 
 def transcript_object_key(sha256_hex: str) -> str:
     """Public-bucket key for a transcript digest."""
@@ -8608,46 +10056,217 @@ def _score_transcript_sha256(score: Score) -> str | None:
     return None
 
 
+async def _read_bounded_transcript_body(request: Request) -> bytes:
+    """Stream the transcript body while enforcing ``TRANSCRIPT_MAX_BYTES``."""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > TRANSCRIPT_MAX_BYTES:
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="payload_too_large").inc()
+            raise HTTPException(status_code=413, detail="transcript exceeds size cap")
+        chunks.append(chunk)
+    if total == 0:
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
+        raise HTTPException(status_code=400, detail="empty transcript body")
+    return b"".join(chunks)
+
+
 @router.put(
     "/agent/{agent_id}/transcript/{run_id}",
     response_model=SubmitTranscriptResponse,
+    responses={
+        400: {
+            "model": HttpErrorEnvelope,
+            "description": "Invalid Content-Length or empty transcript body.",
+        },
+        401: {
+            "model": HttpErrorEnvelope,
+            "description": "Missing/invalid validator auth.",
+        },
+        409: {
+            "model": HttpErrorEnvelope,
+            "description": (
+                "Stale or replayed transcript proof, or no matching recorded "
+                "score for these bytes."
+            ),
+        },
+        413: {
+            "model": HttpErrorEnvelope,
+            "description": "Transcript exceeds size cap.",
+        },
+        422: {
+            "model": HttpErrorEnvelope,
+            "description": "Malformed UUID path parameter.",
+        },
+        503: {
+            "model": HttpErrorEnvelope,
+            "description": "Chain unavailable for the permit check.",
+        },
+    },
 )
 async def submit_transcript(
     agent_id: UUID,
     run_id: str,
     request: Request,
     response: Response,
+    chain: ChainDep,
     session: SessionDep,
-    validator: ValidatorDep,
     storage: StorageDep,
+    x_validator_hotkey: Annotated[str | None, Header()] = None,
+    x_validator_transcript_sha256: Annotated[str | None, Header()] = None,
+    x_validator_transcript_nonce: Annotated[str | None, Header()] = None,
+    x_validator_transcript_requested_at: Annotated[str | None, Header()] = None,
+    x_validator_transcript_signature: Annotated[str | None, Header()] = None,
 ) -> SubmitTranscriptResponse:
     """Publish the transcript artifact behind a signed score (finding 3).
 
-    The body is the scoring engine's canonical transcript for ``run_id`` — the
-    graded per-case inputs whose digest the validator declared under
-    ``details["transcript_sha256"]`` and bound into its score signature. The
-    platform accepts the bytes only when their SHA-256 equals that declared
-    digest, then stores them content-addressed in authoritative storage.
-    The anonymous public mirror is a separate audited setting and, when
-    enabled, runs at quorum or on a later upload after quorum. Because the
-    binding is *content* equality against an already-signed digest, a
-    caller spoofing another validator's hotkey can only ever upload the exact
-    bytes that validator attested — so the header + permit check is sufficient
-    auth here. A retry does not rewrite the primary object and can complete a
-    missing public mirror once quorum and the operator setting allow it.
+    The caller must prove fresh possession of a permitted validator hotkey
+    before any request body bytes are read: ``X-Validator-Hotkey`` plus the
+    ``X-Validator-Transcript-{Sha256,Nonce,Requested-At,Signature}`` headers
+    bound to ``(validator_hotkey, agent_id, run_id, transcript_sha256, nonce,
+    requested_at)``, verified against the sr25519 key, bounded by
+    ``_JOB_REQUEST_MAX_AGE``, and guarded by a one-time nonce in
+    ``validator_request_nonces``. ``DITTO_TRANSCRIPT_AUTH_MODE=compat`` is an
+    emergency rollback toggle that permits completely unsigned legacy uploads
+    while still strictly verifying any request carrying proof headers.
+
+    Once authorized, the body is streamed under ``TRANSCRIPT_MAX_BYTES``, its
+    SHA-256 must match both the signed header digest and the recorded score's
+    ``details["transcript_sha256"]``, and the bytes are stored
+    content-addressed in authoritative storage. The anonymous public mirror is
+    a separate audited setting and, when enabled, runs at quorum or on a later
+    upload after quorum. A retry (with a fresh nonce) does not rewrite the
+    primary object and can complete a missing public mirror once quorum and the
+    operator setting allow it.
     """
     response.headers["Cache-Control"] = "no-store"
-    body = await request.body()
-    if len(body) > TRANSCRIPT_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="transcript exceeds size cap")
-    if not body:
-        raise HTTPException(status_code=400, detail="empty transcript body")
+
+    if x_validator_hotkey is None or not re.fullmatch(
+        _SS58_PATTERN, x_validator_hotkey
+    ):
+        raise ValidatorAuthError("missing or malformed X-Validator-Hotkey header")
+
+    proof_headers = (
+        x_validator_transcript_sha256,
+        x_validator_transcript_nonce,
+        x_validator_transcript_requested_at,
+        x_validator_transcript_signature,
+    )
+    has_any_proof = any(value is not None for value in proof_headers)
+    auth_mode = request.app.state.config.transcript_auth_mode
+    require_proof = auth_mode != "compat" or has_any_proof
+
+    declared_header_sha256: str | None = None
+    nonce: UUID | None = None
+    requested_at: datetime | None = None
+    now: datetime | None = None
+
+    if require_proof:
+        if (
+            x_validator_transcript_sha256 is None
+            or _SHA256_HEX.fullmatch(x_validator_transcript_sha256) is None
+            or x_validator_transcript_nonce is None
+            or x_validator_transcript_requested_at is None
+            or x_validator_transcript_signature is None
+        ):
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_signature").inc()
+            raise ValidatorAuthError("transcript request proof is missing or malformed")
+        try:
+            nonce = UUID(x_validator_transcript_nonce)
+            requested_at = datetime.fromisoformat(x_validator_transcript_requested_at)
+        except ValueError as error:
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_signature").inc()
+            raise ValidatorAuthError(
+                "transcript request proof is missing or malformed"
+            ) from error
+        if requested_at.tzinfo is None:
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_signature").inc()
+            raise ValidatorAuthError(
+                "transcript request timestamp must include a timezone"
+            )
+        declared_header_sha256 = x_validator_transcript_sha256
+        signed = _transcript_signing_message(
+            validator_hotkey=x_validator_hotkey,
+            agent_id=agent_id,
+            run_id=run_id,
+            transcript_sha256=declared_header_sha256,
+            nonce=nonce,
+            requested_at=requested_at,
+        )
+        if not _verify_signature(
+            x_validator_hotkey, signed, x_validator_transcript_signature
+        ):
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_signature").inc()
+            raise ValidatorAuthError("transcript request signature did not verify")
+        now = datetime.now(UTC)
+        if abs(now - requested_at.astimezone(UTC)) > _JOB_REQUEST_MAX_AGE:
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="stale_signature").inc()
+            raise HTTPException(
+                status_code=409, detail="transcript request timestamp is stale"
+            )
+
+    await _assert_validator_permitted(
+        chain,
+        request.app.state.config.chain.netuid,
+        x_validator_hotkey,
+        network=request.app.state.config.chain.subtensor_network,
+    )
+
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared_bytes = int(content_length)
+        except ValueError as error:
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
+            raise HTTPException(
+                status_code=400, detail="invalid Content-Length"
+            ) from error
+        if declared_bytes < 0:
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_payload").inc()
+            raise HTTPException(status_code=400, detail="invalid Content-Length")
+        if declared_bytes > TRANSCRIPT_MAX_BYTES:
+            VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="payload_too_large").inc()
+            raise HTTPException(status_code=413, detail="transcript exceeds size cap")
+
+    if require_proof:
+        assert nonce is not None and requested_at is not None and now is not None
+        async with session.begin():
+            try:
+                await consume_validator_nonce(
+                    session,
+                    nonce=nonce,
+                    validator_hotkey=x_validator_hotkey,
+                    now=now,
+                    expires_at=nonce_expires_at(
+                        now=now,
+                        requested_at=requested_at,
+                        max_age=_JOB_REQUEST_MAX_AGE,
+                    ),
+                )
+            except ValidatorRequestReplayError as exc:
+                VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="replay_nonce").inc()
+                raise HTTPException(
+                    status_code=409,
+                    detail="transcript request nonce has already been used",
+                ) from exc
+
+    body = await _read_bounded_transcript_body(request)
     digest = hashlib.sha256(body).hexdigest()
+    if declared_header_sha256 is not None and digest != declared_header_sha256:
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="invalid_signature").inc()
+        raise ValidatorAuthError("transcript body does not match the signed digest")
 
     score = await get_score_for_validator(
-        session, agent_id=agent_id, validator_hotkey=validator
+        session,
+        agent_id=agent_id,
+        validator_hotkey=x_validator_hotkey,
+        run_id=run_id,
     )
     if score is None or score.run_id != run_id:
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="missing_score").inc()
         raise HTTPException(
             status_code=409,
             detail=(
@@ -8661,11 +10280,13 @@ async def submit_transcript(
         else None
     )
     if not isinstance(declared, str) or not _SHA256_HEX.fullmatch(declared):
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="undeclared_digest").inc()
         raise HTTPException(
             status_code=409,
             detail="the recorded score declares no transcript_sha256",
         )
     if digest != declared:
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="hash_mismatch").inc()
         raise HTTPException(
             status_code=409,
             detail=(
@@ -8673,6 +10294,8 @@ async def submit_transcript(
                 f"declared {declared}"
             ),
         )
+
+    _validate_transcript_payload(body, score=score)
 
     key = transcript_object_key(digest)
     # The primary bucket is authoritative so transcript-backed dashboard
@@ -8683,6 +10306,7 @@ async def submit_transcript(
             body=body,
             content_type="application/json",
         )
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="stored").inc()
         logger.info(
             "transcript published agent_id=%s run_id=%s sha256=%s bytes=%d",
             agent_id,
@@ -8690,6 +10314,8 @@ async def submit_transcript(
             digest,
             len(body),
         )
+    else:
+        VALIDATOR_TRANSCRIPT_UPLOADS.labels(outcome="already_stored").inc()
     await _mirror_late_transcript(storage, session, score, digest, body)
     return SubmitTranscriptResponse(
         agent_id=agent_id, run_id=run_id, transcript_sha256=digest, stored=True

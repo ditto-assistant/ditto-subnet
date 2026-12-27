@@ -1,0 +1,65 @@
+{
+  "backend": "torch",
+  "model": "t08",
+  "device": "cpu",
+  "dtype": "fp32",
+  "k": 16,
+  "load_s": 3.02,
+  "loaded_footprint_gb": 3.24,
+  "peak_footprint_gb": 4.876,
+  "catalog": {
+    "42": {
+      "tools": 64,
+      "catalog_s": 279.4,
+      "tools_per_s": 0.2
+    }
+  },
+  "query_s": {
+    "n": 50,
+    "p50": 4.8729,
+    "p95": 5.2478,
+    "mean": 4.8958
+  },
+  "groups": {
+    "all": {
+      "n": 47,
+      "gold_in@16": 0.128,
+      "recall@8": 0.128,
+      "recall@16": 0.128,
+      "recall@32": 0.128,
+      "recall@64": 0.128
+    },
+    "core": {
+      "n": 29,
+      "gold_in@16": 0.172,
+      "recall@8": 0.172,
+      "recall@16": 0.172,
+      "recall@32": 0.172,
+      "recall@64": 0.172
+    },
+    "heldout": {
+      "n": 8,
+      "gold_in@16": 0.0,
+      "recall@8": 0.0,
+      "recall@16": 0.0,
+      "recall@32": 0.0,
+      "recall@64": 0.0
+    },
+    "novel": {
+      "n": 2,
+      "gold_in@16": 0.0,
+      "recall@8": 0.0,
+      "recall@16": 0.0,
+      "recall@32": 0.0,
+      "recall@64": 0.0
+    },
+    "seen": {
+      "n": 8,
+      "gold_in@16": 0.125,
+      "recall@8": 0.125,
+      "recall@16": 0.125,
+      "recall@32": 0.125,
+      "recall@64": 0.125
+    }
+  }
+}

@@ -140,6 +140,22 @@ export interface HostSpecs {
   architecture: string;
 }
 
+export type ValidatorRunHealthReason =
+  | "slow_runs"
+  | "peer_scored_expiries"
+  | "seed_deadline_expiries";
+
+export interface ValidatorRunHealth {
+  scored_runs: number;
+  shared_agent_runs: number;
+  median_run_seconds: number | null;
+  median_peer_run_ratio: number | null;
+  dropped_leases: number;
+  drop_rate: number | null;
+  seed_deadline_expiries: number;
+  reasons: ValidatorRunHealthReason[];
+}
+
 export interface ScreeningProgress {
   /** "preparing" | "downloading" | … | "source_review_<n>". */
   stage?: string;
@@ -156,7 +172,7 @@ export interface ConfirmationSubject {
 export interface ConfirmationProgress {
   bundle_id: string;
   slot_id: string;
-  bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18;
+  bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20;
   mode: "shadow" | "enforce";
   profile_revision: string;
   attempt: number;
@@ -186,8 +202,11 @@ export interface FleetEntry {
   state?: string | null;
   /** "available" | "stale" | "offline" | "paused". */
   availability?: string | null;
-  /** "healthy" | "warning". */
+  /** "healthy" | "warning" | "critical" | "unknown". */
   health?: string | null;
+  health_reasons?: string[];
+  /** Aggregate 48h run time and dropped-lease telemetry against peers. */
+  run_health?: ValidatorRunHealth | null;
   /** "assignment_mismatch" | "assigning" | "heartbeat_stale". */
   assignment_state?: string | null;
   assigned_agent_id?: string | null;
@@ -212,6 +231,12 @@ export interface FleetEntry {
   claimed_slots?: Array<{ slot_id: string; agent_id: string }>;
   healthy_slots?: string[];
   configured_slots?: number | null;
+  /** Slots this host's memory admits at the live harness cap; null when unannounced. */
+  memory_admitted_slots?: number | null;
+  /** Least host memory (MiB) that admits every configured slot at the live cap. */
+  memory_required_mib?: number | null;
+  /** Why memory admits fewer slots than configured, with the fix path. */
+  memory_note?: string | null;
   /** Backroom refuses new work for this exact validator; live leases may drain. */
   issuance_paused?: boolean;
   /** Ordinary slots currently funded by Platform policy. Confirmation slots are separate. */
@@ -232,6 +257,7 @@ export interface FleetReport {
   validators?: FleetEntry[];
   screeners?: FleetEntry[];
   reported_count?: number;
+  run_health_window_hours?: number;
   generated_at?: string;
 }
 

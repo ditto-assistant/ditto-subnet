@@ -7,6 +7,29 @@ starter kit **byte-for-byte**.
 
 All payloads are JSON over HTTP.
 
+## Bench v20 scoring floor (scorer-only, no contract yet)
+
+`scorer.V20ScoringFloor` gates scorer fixes that would change the telemetry or
+gate values of a contract that has already scored. No version at or above it
+is advertised or supported, so every v2–v19 report is unchanged; a future v20
+contract inherits both rules.
+
+- **A timed-out tool case is undelivered** (#2960). When the harness call
+  fails or times out, the tool loop marks the case `undelivered` with the
+  note `no response from harness (error or timeout)`, as the memory loop has
+  since #506. The case still scores 0. The twin post-pass, the group metrics
+  and the model population drop it, so a timed-out decision-twin member is no
+  longer a delivered `answer` that makes the group concordant (observe) or
+  zeroes the sibling that answered (enforce). Through v19 a tool case is never
+  `undelivered`.
+- **The invalid-identity placeholder is not an over-call** (#2961). A memory
+  case zeroed for an invalid v9 identity carries only the placeholder
+  `invalid_v9_identity_capability` in `called`. It now sits outside the memory
+  over-call rate (neither numerator nor denominator), because the projection
+  replaced its calls and it carries no evidence either way; the case's own
+  zero is its penalty. A real non-memory name beside the placeholder still
+  counts. Through v19 the placeholder counts as a non-memory over-call.
+
 ## Bench v18 per-run cost budget
 
 From bench_version 18 a canonical scoring run has a **cost budget**
@@ -128,6 +151,40 @@ a call whose relay response body cannot be read. A transport failure with no
 response is not charged. A practice run with no broker session
 meters nothing and names no `source`.
 
+### Bench 16+ P95 harness-memory factor (`details.memory_factor`, SN-500)
+
+From bench 16 every run also records its own time-weighted P95 harness memory
+(the cgroup `memory.current` histogram the sandbox sampler keeps; see
+`internal/sandbox/memory_watch.go`) and the factor it maps to
+(`internal/scoregates/memory_factor.go`, mirrored by
+`ditto_screening_protocol.memory_factor`):
+
+```
+P95 <= free             -> 10000 bps
+free < P95 < cap        -> 10000 - (10000 - floor) x (P95 - free) / (cap - free)
+P95 >= cap              -> floor
+```
+
+`cap` is the harness memory limit the run ran under. `free` and `floor` come
+from the lease's `benchmark_runtime` (`memory_factor_free_mib`, default 512;
+`memory_factor_floor_bps`, default 9000). A run that exceeds its cap is an
+OOM, which is a failed run with no score, so the floor is the lowest factor a
+scored run can carry. A run whose sampler read no `memory.current` (no
+sandbox, or an image the sampler could not exec into) reports
+`result: "no_telemetry"` and keeps 10000.
+
+**Posture.** `memory_factor_posture` on the lease decides it, never the
+scorer's environment, so every validator on one quorum applies the same rule.
+`shadow` (the default, and how any unknown value reads) records the block and
+applies 10000. `enforce` multiplies the factor into the composite gate beside
+priced cost, inside `details.dueling.datagen_gate`, so dethrone and title-duel
+recomputations carry it with no fold change. `off` records nothing.
+Generator-round leases always stamp `off`. Turning `enforce` on is an operator
+settings change. Make it at a season boundary, once the fleet runs a release
+that forwards the policy: a validator or scorer that predates it scores in
+shadow. Unlike priced cost, P95 cannot be recomputed from the report: it is
+the scorer's own measurement, and Platform re-derives only the factor from it.
+
 The report adds:
 
 ```jsonc
@@ -164,7 +221,8 @@ body (`{state, questions, assets?}`) there. The broker signs it with the run's
 grant (the same `X-Ditto-*` proof as chat) and forwards it to Platform's
 `/api/v1/inference/decisions`; the relay forces the operator-pinned decision
 model, meters it, and answers `{model, answers, usage}`. Relay status codes
-and `Retry-After` pass through. The broker allows 16 decision calls in flight
+and `Retry-After` pass through, except a `4110` cost-ceiling refusal, which is
+judged as on the other lanes (see **Run cost ceiling**). The broker allows 16 decision calls in flight
 per run; the relay's per-ticket rail is authoritative. Below v15, and on
 confirmation or ablation sessions, the route answers 404.
 
@@ -350,18 +408,37 @@ Its report goes to Platform's round endpoint and never enters the agent score
 ledger.
 
 `generator-frontier-oracle-v1` is the frontier oracle's run on the same round
-dataset, advertised and admitted alongside the round mode. It carries
+dataset, advertised and admitted alongside the round mode. The oracle is built
+into this scorer (`internal/frontieroracle`) and answers in its process, on the
+ticket's inference session: the request carries `builtin_oracle_version` and no
+harness source, and no sandbox starts. The scorer advertises its version as
+`generator-frontier-oracle-builtin-<n>`, forwarded as
+`scorer_benchmarks.generator_frontier_oracle_builtin`, and refuses a request
+that names another. The request also carries
 `oracle_case_ids` (1 to 640 distinct `column/case` ids, the round's unsolved
 cases), which every other mode refuses. For each listed case the scorer runs
-`challengerun.ExecuteOracle`: it validates the source pack, seeds one memory
-graph per case with only that case's `challenge.OracleContext` (at most 32
-pairs: cited evidence, pairs stating the declared distractors, and BM25
-competitors, with nothing marking which is which), and grades the reply like a
-panel case at the pack's declared policy. The report lists exactly the oracle
-cases. The validator forwards the feature as
+`challengerun.ExecuteOracle`: it validates the source pack, derives
+`challenge.OraclePack` (oracle contract v2: the pack's memory waves unchanged,
+only the listed cases), seeds those waves exactly as a panel run does, runs
+each listed case after its wave, and grades the reply like a panel case at the
+pack's declared policy. The oracle therefore searches the same memory every
+panel agent did; nothing narrows it to a window a generator could predict. The
+report lists exactly the oracle cases. The validator forwards the feature as
 `scorer_benchmarks.generator_frontier_oracle` and refuses to post a report
-naming any other case set. See `research/dittobench-datagen/docs/generator-competition.md`,
+naming any other case set.
+
+Scorers that run oracle contract v2 also advertise
+`generator-frontier-oracle-full-memory-v1`, forwarded as
+`scorer_benchmarks.generator_frontier_oracle_full_memory`. Platform leases
+oracle jobs only to validators that forward it, so a scorer
+still on the retired v1 per-case window (at most 32 pairs: cited evidence,
+declared competitors, and BM25 neighbours ranked against the question and
+evidence text) never answers an oracle job. Round 26244 showed that window
+could be reimplemented by a generator and steered. See `research/dittobench-datagen/docs/generator-competition.md`,
 "Frontier cases".
+
+Calls still open five minutes before the ticket's deadline are given up. Their
+cases come back as faults, and the answers already given are reported.
 
 Alongside it the scorer advertises `generator-round-max-cases-<n>`, the
 largest column (cases per pack) it runs: the pack contract's
@@ -445,7 +522,11 @@ composite = gate x ((1 - w x |U|) x datagen_raw + w x sum_{c in U} col_c)
 with `w = 0.1`, `U` the columns not owned by `dueling_owner_key`, and `gate`
 the composite gate times the applied priced cost factor times the applied v9
 score-gate factor (`challenge.DuelingComposite`), quantized to micros like every v9+ composite.
-The report adds:
+From bench 19 `w = 0.15` and the whole composite is also multiplied by the
+datagen qualifier `q = min(1, datagen_raw / 0.8)`:
+`gate x q x ((1 - w x |U|) x datagen_raw + w x sum_{c in U} col_c)`
+(`challenge.DuelingWeightingForVersion`; `research/dittobench-datagen/docs/dueling-bench.md`
+section 9). The report adds:
 
 ```jsonc
 "details": {
@@ -460,6 +541,11 @@ The report adds:
   }
 }
 ```
+
+From bench 19 the block also carries `"datagen_qualifier"` (`q` above) and
+`"column_weight": 0.15`. Below bench 19 the field is absent, never `1` or
+`null`, so v16-v18 reports are byte-identical. `datagen_gate` never includes
+`q`.
 
 `composite_stderr` is the stratified standard error
 (`challenge.DuelingCompositeStderr`). Slice cases appear in `per_case` as
@@ -577,6 +663,27 @@ benchmark case under concurrent `/run`. Without any claim a serial run is still
 attributed exactly; a concurrent run records the candidate set. Harnesses built
 on `ditto-harness`'s `ChatModelConfig::OpenAiCompat` can set headers fixed at model construction; a client shared across cases
 cannot dynamically re-stamp them. Prefer the per-case `inference_base_url`.
+
+**Run cost ceiling.** The platform may stamp one dollar-denominated ceiling on
+a run's inference grant that spans every lane (chat, embeddings and, from v15,
+decisions), counted in
+ledger micro-USD: receipted units at the grant's stamped list prices, never
+the provider's own bill. While it is armed (mode `shadow` or `enforce`) every
+successful chat, embedding and decision response the broker returns carries
+`X-Ditto-Cost-Spent-Microusd` (settled ledger cost so far) and
+`X-Ditto-Cost-Ceiling-Microusd`, so a harness can pace itself. Both are
+informational and absent when no ceiling is armed. Under `enforce`, the first
+call admitted after the settled cost reaches the ceiling is refused, and the
+harness sees the same `502` a spent token budget produces; the call that crossed
+the ceiling still completes. The run then ends as
+`sandbox_failure / inference_allowance_exhausted` (non-retryable) with
+`diagnostics.wall = "cost"`. The scorer charges this to the agent only when its
+own record of the platform's settled ledger total confirms the ceiling was
+reached. A refusal that arrives while sibling calls are still in flight waits
+for their settled totals before it is judged, so a harness's concurrent calls
+cannot turn a genuine ceiling into a re-lease. A platform refusal
+(`4110 COST_CEILING_EXHAUSTED`) it still cannot confirm stays a no-fault
+infrastructure failure and the run is re-leased.
 
 **v13 attribution contract.** Under `bench_version >= 13` a chat completion
 made while several cases are in flight that names no case (neither the
@@ -1464,7 +1571,8 @@ evidence of a default:
   capped at 0.5 of the group and one honest miss recovers 0.5
   (`TestTwinPostPassCounterfactualZeroesOnlyThePair` (#1835)).
 - Groups with an undelivered member or a mixed relation are skipped, exactly
-  as `MetamorphicConsistency` skips them. `TwinRelation` pairs are never read
+  as `MetamorphicConsistency` skips them. A tool case is marked undelivered
+  only from the v20 scoring floor (#2960). `TwinRelation` pairs are never read
   by the metamorphic-consistency fold.
 - `DITTOBENCH_V13_TWIN_POSTURE` defaults to **observe**: cases receive the
   exact marker notes `twin_concordant` / `counterfactual_insensitive` plus a

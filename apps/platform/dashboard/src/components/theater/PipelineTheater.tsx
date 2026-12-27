@@ -1,5 +1,5 @@
 // The pipeline theater: the /pipeline page told as one story in three acts.
-// Build is a factory that assembles each submission into its Paper Ditto,
+// Build is a factory that assembles each submission into its Ditto Pixel,
 // Screening is airport security, and Scoring is the arena where Dittos face
 // the data generators. Every act is drawn from the same single
 // /public/operations snapshot the pipeline board below reads (plus the
@@ -211,7 +211,7 @@ export function PipelineTheater(props: {
         <div>
           <h2 id="theater-title">From upload to arena</h2>
           <p>
-            Every submission is built into its own Paper Ditto, screened at security, then scored
+            Every submission is built into its own Ditto Pixel, screened at security, then scored
             against the data generators. Each figure is a real submission; its look is picked from
             its id.
           </p>

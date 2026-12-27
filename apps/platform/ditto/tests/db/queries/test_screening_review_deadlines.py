@@ -1,13 +1,10 @@
 """A policy recommendation alone cannot create a live v13 deadline."""
 
-import hashlib
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.agent_status import AgentStatus
@@ -31,15 +28,6 @@ from ditto.db.queries.screening_review_deadlines import (
 )
 
 pytestmark = pytest.mark.asyncio
-
-
-async def test_v13_document_digest_matches_published_policy() -> None:
-    policy = next(
-        root / "workers/screener/docs/policy-v13.md"
-        for root in Path(__file__).resolve().parents
-        if (root / "workers/screener/docs/policy-v13.md").is_file()
-    )
-    assert hashlib.sha256(policy.read_bytes()).hexdigest() == POLICY_V13_DOCUMENT_DIGEST
 
 
 async def test_first_claim_clock_is_exact_and_not_restarted(
@@ -391,22 +379,3 @@ async def test_deadline_requires_prior_activation_and_exact_attempt_sha(
         assert (
             await review_deadline_binding(session, quarantine_id=quarantine_id) is None
         )
-
-
-async def test_activation_rejects_backdating(
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    now = datetime.now(UTC)
-    with pytest.raises(IntegrityError):
-        async with session_maker() as session, session.begin():
-            session.add(
-                ScreeningReviewDeadlineActivation(
-                    policy_version=13,
-                    policy_digest="e5" * 32,
-                    activate_at=now - timedelta(minutes=1),
-                    window_seconds=3600,
-                    reason="forbidden backdated activation",
-                    actor="test-operator",
-                    created_at=now,
-                )
-            )

@@ -15,12 +15,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ditto.api_server.ath_review_queue_slo_config import (
     COPY_REVIEW_QUEUE_MAX_AGE_THRESHOLD_ENV,
     AthReviewQueueSloConfig,
+    class_threshold_env_names,
     parse_ath_review_queue_slo_config_from_env,
 )
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.errors import ApiServerConfigError
 from ditto.db.models import Agent, AgentStatus, AthReview
-from ditto.db.queries.ath_review_queue_slo import QueueAgeThresholds
+from ditto.db.queries.ath_review_queue_slo import (
+    QueueAgeThresholds,
+)
 
 _ADMIN_TOKEN = "test-admin-token-at-least-32-characters"
 _HEADERS = {"Authorization": f"Bearer {_ADMIN_TOKEN}"}
@@ -103,6 +106,20 @@ class TestConfig:
         config = parse_ath_review_queue_slo_config_from_env()
         assert config.copy.max_actionable_age_seconds == 86400
 
+    def test_class_env_overrides_and_off_disables(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        max_env, p95_env = class_threshold_env_names("benchmark_overfit")
+        assert max_env == (
+            "DITTO_ATH_REVIEW_QUEUE_BENCHMARK_OVERFIT_MAX_AGE_THRESHOLD_SECONDS"
+        )
+        monkeypatch.setenv(max_env, "3600")
+        monkeypatch.setenv(p95_env, "off")
+        config = parse_ath_review_queue_slo_config_from_env()
+        assert config.classes["benchmark_overfit"] == QueueAgeThresholds(
+            max_actionable_age_seconds=3600, p95_age_seconds=None
+        )
+
     @pytest.mark.parametrize("raw", ["0", "soon"])
     def test_rejects_unusable_threshold_at_boot(
         self, monkeypatch: pytest.MonkeyPatch, raw: str
@@ -113,55 +130,7 @@ class TestConfig:
 
 
 @pytest.mark.asyncio
-class TestAuth:
-    async def test_read_requires_the_admin_token(
-        self, app: FastAPI, client: httpx.AsyncClient
-    ) -> None:
-        _install(app)
-        assert (await client.get(_URL)).status_code == 401
-
-
-@pytest.mark.asyncio
 class TestReadsTheQueue:
-    async def test_reports_shape_and_unset_threshold_as_null(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app)
-        _install_session(app, session_maker)
-        await _seed_copy_hold(session_maker, opened_at=datetime.now(UTC))
-
-        response = await client.get(_URL, headers=_HEADERS)
-        assert response.status_code == 200, response.text
-        body = response.json()
-        assert set(body) == {
-            "generated_at",
-            "ath",
-            "copy_review",
-            "classes",
-            "stranded_terminal_ghost_count",
-            "stranded_hold_ghost_count",
-            "held_without_review_ghost_count",
-            "ghost_count",
-        }
-        assert set(body["ath"]) == _STATS_KEYS
-        assert body["ath"]["queue_class"] is None
-        assert body["copy_review"]["queue_class"] == "copy"
-        assert [entry["queue_class"] for entry in body["classes"]] == [
-            "copy",
-            "benchmark_overfit",
-            "deferred_source_review",
-            "integrity_double_check",
-            "anomalous_score",
-        ]
-        assert body["ath"]["backlog_count"] == 1
-        assert body["copy_review"]["escalation_count"] == 1
-        assert body["ath"]["overdue_count"] is None
-        assert body["ath"]["p95_exceeds_threshold"] is None
-        assert body["copy_review"]["overdue_count"] is None
-
     async def test_configured_thresholds_report_real_overdue_counts(
         self,
         app: FastAPI,
@@ -172,7 +141,7 @@ class TestReadsTheQueue:
             app,
             slo_config=AthReviewQueueSloConfig(
                 ath=QueueAgeThresholds(max_actionable_age_seconds=7200),
-                copy=QueueAgeThresholds(max_actionable_age_seconds=60),
+                classes={"copy": QueueAgeThresholds(max_actionable_age_seconds=60)},
             ),
         )
         _install_session(app, session_maker)

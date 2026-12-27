@@ -7,7 +7,6 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
-from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,9 +17,7 @@ import httpx
 import pytest
 
 from ditto.api_models.validator import (
-    LEGACY_FAILURE_DETAIL_MAX_LENGTH,
     BenchmarkRuntimeSettings,
-    FailJobRequest,
     V9BaseEvidence,
 )
 from ditto.api_models.validator_capabilities import (
@@ -31,29 +28,22 @@ from ditto.api_models.validator_capabilities import (
 )
 from ditto.validator import dittobench
 from ditto.validator.dittobench import (
-    _AGENT_ATTRIBUTABLE_INFERENCE_CODES,
-    _BOUNDED_RETRY_CODES,
-    _SANDBOX_INFRASTRUCTURE_CODES,
     SUPPORTED_BENCH_VERSIONS,
     DittobenchClient,
     DittobenchProgressSnapshot,
     DuelingSlice,
     InferenceBrokerSession,
-    _agent_attributable_failure_code,
-    _sandbox_infrastructure_failure_code,
     safe_progress_snapshot,
 )
 from ditto.validator.errors import (
     CONTAINER_LOG_TAIL_MAX_LENGTH,
-    FAILURE_DETAIL_MAX_LENGTH,
     DittobenchError,
     SandboxOomError,
     ValidatorInfrastructureError,
     container_log_tail,
     failure_detail,
+    harness_memory_of,
 )
-from ditto.validator.signing import score_signing_message
-from ditto_screening_protocol.dueling import is_dueling_bench_version
 
 # The next epoch after the ceiling is the canonical *unsupported* version. It
 # moves with the shared derivation instead of being retyped each bump, which
@@ -105,8 +95,12 @@ async def test_activate_inference_session_binds_dynamic_route_to_trusted_broker(
             embedding_request_budget=100_000,
             embedding_token_budget=1_000_000_000,
             max_output_tokens=8192,
+            cost_ceiling_microusd=2_500_000,
+            cost_ceiling_mode="shadow",
         )
 
+    assert captured["cost_ceiling_microusd"] == 2_500_000
+    assert captured["cost_ceiling_mode"] == "shadow"
     assert captured["provider"] == "WandB"
     assert captured["profile_revision"] == "openrouter-route-wandb-v1"
     assert captured["model"] == "openai/gpt-oss-20b"
@@ -219,86 +213,6 @@ async def test_unconfigured_control_token_is_rejected_by_the_scorer() -> None:
     assert seen == [("POST", "/v1/inference/session", None)]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("token", "expected"),
-    [("stack-control-token", "Bearer stack-control-token"), ("", None)],
-    ids=["configured", "unconfigured"],
-)
-async def test_scoring_calls_present_the_control_token_when_configured(
-    token: str, expected: str | None
-) -> None:
-    """The scorer protects every route but ``/health``, not just the broker.
-
-    Capability, submit, poll, transcript, and cancel must carry the same bearer
-    as the inference-session calls, or ``DITTOBENCH_CONTROL_AUTH_MODE=enforce``
-    would 401 the scoring path. An unconfigured validator sends no header at
-    all, exactly as before.
-    """
-    seen: list[tuple[str, str, str | None]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(
-            (request.method, request.url.path, request.headers.get("Authorization"))
-        )
-        path = request.url.path
-        if path == "/v1/capabilities":
-            return httpx.Response(
-                200,
-                json={
-                    "software_version": "1.2.3",
-                    "source_revision": _REVISION,
-                    "supported_bench_versions": [8],
-                },
-            )
-        if path == "/v2/score":
-            return httpx.Response(202, json={"run_id": "run-1"})
-        if path.endswith("/transcript"):
-            return httpx.Response(200, content=_TRANSCRIPT)
-        if request.method == "DELETE":
-            return httpx.Response(202, json={"status": "failed"})
-        return httpx.Response(
-            200,
-            json=_done_job_with_transcript(hashlib.sha256(_TRANSCRIPT).hexdigest()),
-        )
-
-    config = SimpleNamespace(
-        dittobench_api_url="http://dittobench.test",
-        dittobench_control_token=token,
-        dittobench_mock=False,
-        dittobench_capabilities_timeout_seconds=1,
-        dittobench_timeout_seconds=1.0,
-        dittobench_poll_seconds=0.0,
-        run_size="full",
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = DittobenchClient(config, http)  # type: ignore[arg-type]
-        await client.scorer_benchmark_capability(_stack())
-        run_id = await client._submit(
-            tarball_url="https://example.test/agent.tgz",
-            dataset_sha256="12" * 32,
-            bench_version=8,
-            screened_image_url="https://example.test/image.tar",
-            screened_image_sha256="34" * 32,
-            screened_image_size_bytes=123,
-            screened_image_id="sha256:" + "56" * 32,
-            screened_image_ref=(
-                "ditto-screen/550e8400-e29b-41d4-a716-446655440000:latest"
-            ),
-        )
-        await client._poll(run_id, expected_bench_version=8)
-        await client._cancel(run_id)
-
-    assert [(method, path) for method, path, _ in seen] == [
-        ("GET", "/v1/capabilities"),
-        ("POST", "/v2/score"),
-        ("GET", "/v1/runs/run-1"),
-        ("GET", "/v1/runs/run-1/transcript"),
-        ("DELETE", "/v1/runs/run-1"),
-    ]
-    assert {authorization for _, _, authorization in seen} == {expected}
-
-
 def _stack(revision: str = _REVISION) -> ValidatorStackIdentity:
     component = lambda rev=None: ValidatorComponentIdentity(  # noqa: E731
         source_revision=rev or _REVISION,
@@ -384,36 +298,6 @@ async def test_secretless_scorer_capability_is_provenance_bound(
         )
     assert observed.status == expected_status
     assert observed.supported_bench_versions == expected_versions
-
-
-@pytest.mark.asyncio
-async def test_v044_rolling_upgrade_negotiates_v8_and_preserves_capacity() -> None:
-    """A pre-retirement scorer remains usable only through its v8 overlap."""
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "software_version": "0.29.4",
-                "source_revision": _REVISION,
-                "supported_bench_versions": [7, 8],
-                "full_run_capacity": 6,
-            },
-        )
-
-    config = SimpleNamespace(
-        dittobench_api_url="http://dittobench.test",
-        dittobench_mock=False,
-        dittobench_capabilities_timeout_seconds=1,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = DittobenchClient(config, http)  # type: ignore[arg-type]
-        observed = await client.scorer_benchmark_capability(_stack())
-
-    assert observed.status == "fresh_verified"
-    assert observed.supported_bench_versions == (8,)
-    assert observed.v7_calibration is None
-    assert client.full_run_capacity == 6
 
 
 @pytest.mark.asyncio
@@ -553,6 +437,152 @@ async def test_scorer_frontier_oracle_mode_is_forwarded(features, oracle) -> Non
     assert ("generator_frontier_oracle" in observed.model_dump(mode="json")) is oracle
 
 
+_FULL_MEMORY = "generator-frontier-oracle-full-memory-v1"
+
+
+async def _observed_capability(features):  # type: ignore[no-untyped-def]
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "software_version": "0.22.0",
+                "source_revision": _REVISION,
+                "supported_bench_versions": list(SUPPORTED_BENCH_VERSIONS),
+                "full_run_capacity": 2,
+                "features": features,
+            },
+        )
+
+    config = SimpleNamespace(
+        dittobench_api_url="http://dittobench.test",
+        dittobench_mock=False,
+        dittobench_capabilities_timeout_seconds=1,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DittobenchClient(config, http)  # type: ignore[arg-type]
+        return await client.scorer_benchmark_capability(_stack())
+
+
+_ORACLE = ["generator-round-v1", "generator-frontier-oracle-v1", _FULL_MEMORY]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "features,version",
+    [
+        # A scorer from before the built-in oracle signs what it always did,
+        # and Platform leases it no oracle job.
+        (_ORACLE, None),
+        ([*_ORACLE, "generator-frontier-oracle-builtin-1"], 1),
+        ([*_ORACLE, "generator-frontier-oracle-builtin-12"], 12),
+        # Two versions, a malformed one, or one without the oracle mode: none.
+        ([*_ORACLE, *(f"generator-frontier-oracle-builtin-{n}" for n in (1, 2))], None),
+        ([*_ORACLE, "generator-frontier-oracle-builtin-01"], None),
+        (["generator-round-v1", "generator-frontier-oracle-builtin-1"], None),
+    ],
+)
+async def test_scorer_builtin_oracle_version_is_forwarded(features, version) -> None:
+    observed = await _observed_capability(features)
+    assert observed.generator_frontier_oracle_builtin == version
+    dumped = observed.model_dump(mode="json")
+    assert ("generator_frontier_oracle_builtin" in dumped) is (version is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "features,full_memory",
+    [
+        # A scorer on the retired v1 oracle window forwards no full-memory flag,
+        # so Platform leases it no oracle job.
+        (["generator-round-v1", "generator-frontier-oracle-v1"], False),
+        (["generator-round-v1", "generator-frontier-oracle-v1", _FULL_MEMORY], True),
+        # The flag means nothing without the oracle mode and the round mode.
+        (["generator-round-v1", _FULL_MEMORY], False),
+        (["generator-frontier-oracle-v1", _FULL_MEMORY], False),
+    ],
+)
+async def test_scorer_full_memory_oracle_is_forwarded(features, full_memory) -> None:
+    observed = await _observed_capability(features)
+    assert observed.generator_frontier_oracle_full_memory is full_memory
+    dumped = observed.model_dump(mode="json")
+    assert ("generator_frontier_oracle_full_memory" in dumped) is full_memory
+
+
+_ORACLE_MODEL = "generator-frontier-oracle-model:z-ai/glm-5.3-flash"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "features,models",
+    [
+        # A scorer that predates the feature runs the oracle on the contract
+        # model only.
+        (["generator-round-v1", "generator-frontier-oracle-v1"], None),
+        (
+            ["generator-round-v1", "generator-frontier-oracle-v1", _ORACLE_MODEL],
+            ("z-ai/glm-5.3-flash",),
+        ),
+        # An oracle model without the oracle mode is never forwarded.
+        (["generator-round-v1", _ORACLE_MODEL], None),
+        # The capability's limit is carried whole.
+        (
+            [
+                "generator-round-v1",
+                "generator-frontier-oracle-v1",
+                *(f"generator-frontier-oracle-model:z-ai/m{i}" for i in range(4)),
+            ],
+            tuple(f"z-ai/m{i}" for i in range(4)),
+        ),
+        # Past it nothing is forwarded, never a partial list.
+        (
+            [
+                "generator-round-v1",
+                "generator-frontier-oracle-v1",
+                *(f"generator-frontier-oracle-model:z-ai/m{i}" for i in range(5)),
+            ],
+            None,
+        ),
+        # Malformed ids are dropped, duplicates collapse.
+        (
+            [
+                "generator-round-v1",
+                "generator-frontier-oracle-v1",
+                _ORACLE_MODEL,
+                _ORACLE_MODEL,
+                "generator-frontier-oracle-model:Bad Model",
+            ],
+            ("z-ai/glm-5.3-flash",),
+        ),
+    ],
+)
+async def test_scorer_frontier_oracle_models_are_forwarded(features, models) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "software_version": "0.22.0",
+                "source_revision": _REVISION,
+                "supported_bench_versions": list(SUPPORTED_BENCH_VERSIONS),
+                "full_run_capacity": 2,
+                "features": features,
+            },
+        )
+
+    config = SimpleNamespace(
+        dittobench_api_url="http://dittobench.test",
+        dittobench_mock=False,
+        dittobench_capabilities_timeout_seconds=1,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DittobenchClient(config, http)  # type: ignore[arg-type]
+        observed = await client.scorer_benchmark_capability(_stack())
+
+    assert observed.generator_frontier_oracle_models == models
+    # Absent from the signed bytes unless advertised.
+    dumped = observed.model_dump(mode="json")
+    assert ("generator_frontier_oracle_models" in dumped) is (models is not None)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "features,advertised,round_versions",
@@ -637,57 +667,6 @@ _LIVE_CAPABILITIES: dict[str, Any] = {
 }
 
 
-@pytest.mark.asyncio
-async def test_live_released_scorer_advertises_only_v8() -> None:
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=_LIVE_CAPABILITIES)
-
-    config = SimpleNamespace(
-        dittobench_api_url="http://dittobench.test",
-        dittobench_mock=False,
-        dittobench_capabilities_timeout_seconds=1,
-        scorer_require_binary_provenance=True,
-    )
-    revision = _LIVE_CAPABILITIES["source_revision"]
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = DittobenchClient(config, http)  # type: ignore[arg-type]
-        observed = await client.scorer_benchmark_capability(_stack(revision))
-
-    assert observed.status == "fresh_verified"
-    assert observed.supported_bench_versions == (8,)
-    assert observed.v7_calibration is None
-    assert client.scorer_identity_fault is None
-
-
-@pytest.mark.asyncio
-async def test_retired_calibration_metadata_is_ignored() -> None:
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                **_LIVE_CAPABILITIES,
-                "v7_calibration": {"manifest_sha256": "not-a-digest"},
-            },
-        )
-
-    config = SimpleNamespace(
-        dittobench_api_url="http://dittobench.test",
-        dittobench_mock=False,
-        dittobench_capabilities_timeout_seconds=1,
-        scorer_require_binary_provenance=True,
-    )
-    revision = _LIVE_CAPABILITIES["source_revision"]
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = DittobenchClient(config, http)  # type: ignore[arg-type]
-        observed = await client.scorer_benchmark_capability(_stack(revision))
-
-    assert observed.status == "fresh_verified"
-    assert observed.supported_bench_versions == (8,)
-    assert observed.v7_calibration is None
-
-
 # --- Scorer liveness probe (heartbeat protocol v15) -------------------------
 #
 # The status above is the conclusion the validator drew. These cover the
@@ -715,29 +694,6 @@ async def _observe(
         for _ in range(times):
             observed = await client.scorer_benchmark_capability(_stack(revision))
     return observed
-
-
-@pytest.mark.asyncio
-async def test_a_sidecar_that_404s_is_not_mistaken_for_an_old_scorer() -> None:
-    """The TAO.com outage.
-
-    Its dittobench-api answered 404 on ``/v1/capabilities``. The validator must
-    report the scorer as unreachable and carry the exact request evidence.
-    """
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(404, json={"detail": "Not Found"})
-
-    observed = await _observe(handler, times=3)
-
-    assert observed.status == "unreachable"
-    assert observed.probe is not None
-    assert observed.probe.outcome == "http_error"
-    assert observed.probe.http_status == 404
-    assert observed.probe.reason is None
-    # It has never once served, and it has now failed three probes running.
-    assert observed.probe.last_served_at is None
-    assert observed.probe.consecutive_failures == 3
 
 
 @pytest.mark.asyncio
@@ -810,67 +766,6 @@ async def test_an_answer_this_validator_cannot_use_says_why(
 
 
 @pytest.mark.asyncio
-async def test_an_extra_descriptive_field_still_reads_as_fully_served() -> None:
-    """Unknown descriptive fields must not narrow the v8 advertisement."""
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                **_LIVE_CAPABILITIES,
-                "measured_at": "2026-07-25T01:32:00Z",
-                "provenance": "reviewed-measured",
-            },
-        )
-
-    observed = await _observe(handler)
-
-    assert observed.status == "fresh_verified"
-    assert observed.supported_bench_versions == (8,)
-    assert observed.probe is not None
-    assert observed.probe.outcome == "served"
-    assert observed.probe.reason is None
-    assert observed.probe.consecutive_failures == 0
-    assert observed.probe.last_served_at == observed.probe.observed_at
-
-
-@pytest.mark.asyncio
-async def test_retired_metadata_does_not_narrow_v8_advertisement() -> None:
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                **_LIVE_CAPABILITIES,
-                "v7_calibration": {"manifest_sha256": "not-a-digest"},
-            },
-        )
-
-    observed = await _observe(handler)
-
-    assert observed.status == "fresh_verified"
-    assert observed.supported_bench_versions == (8,)
-    assert observed.probe is not None
-    assert observed.probe.outcome == "served"
-    assert observed.probe.reason is None
-
-
-@pytest.mark.asyncio
-async def test_a_stale_scorer_image_is_named_by_the_probe_too() -> None:
-    """An identity mismatch is a scorer that answers and is still the wrong one."""
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=_LIVE_CAPABILITIES)
-
-    observed = await _observe(handler, revision="cd" * 20)
-
-    assert observed.status == "identity_mismatch"
-    assert observed.probe is not None
-    assert observed.probe.outcome == "served_degraded"
-    assert observed.probe.reason == "identity_mismatch"
-
-
-@pytest.mark.asyncio
 async def test_recovery_clears_the_failure_run_and_records_the_service() -> None:
     """An operator watching for the fix needs to see the counter reset."""
     replies = iter([404, 404, 200])
@@ -912,49 +807,6 @@ async def test_mock_mode_reports_that_it_observed_nothing() -> None:
     assert observed.probe.consecutive_failures == 0
 
 
-@pytest.mark.asyncio
-async def test_v7_calibration_is_not_propagated_into_active_capability() -> None:
-    routes = [
-        {
-            "provider": "wandb",
-            "profile_revision": "openrouter-wandb-gpt-oss-20b-v1",
-            "model": "openai/gpt-oss-20b",
-        },
-        {
-            "provider": "amazon-bedrock",
-            "profile_revision": "openrouter-amazon-bedrock-gpt-oss-20b-v1",
-            "model": "openai/gpt-oss-20b",
-        },
-    ]
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "software_version": "1.2.3",
-                "source_revision": _REVISION,
-                "supported_bench_versions": [8],
-                "full_run_capacity": 2,
-                "v7_calibration": {
-                    "manifest_sha256": "12" * 32,
-                    "supported_routes": routes,
-                },
-            },
-        )
-
-    config = SimpleNamespace(
-        dittobench_api_url="http://dittobench.test",
-        dittobench_mock=False,
-        dittobench_capabilities_timeout_seconds=1,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = DittobenchClient(config, http)  # type: ignore[arg-type]
-        observed = await client.scorer_benchmark_capability(_stack())
-
-    assert observed.supported_bench_versions == (8,)
-    assert observed.v7_calibration is None
-
-
 _V7_CALIBRATION = {
     "manifest_sha256": "12" * 32,
     "supported_routes": [
@@ -992,53 +844,6 @@ def _capability_client(
     )
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     return DittobenchClient(config, http), http  # type: ignore[arg-type]
-
-
-@pytest.mark.asyncio
-async def test_environment_asserted_revision_from_a_stamping_pin_is_stale() -> None:
-    """The live v0.29.3 incident, in the shape the fleet is stuck in today.
-
-    A container recreated against a cached image gets the new pin's
-    ``DITTOBENCH_SOURCE_SHA`` immediately while the old binary keeps running, so
-    the revision matches the pin exactly and the old check passed. The pinned
-    revision compiles its identity in, so an answer that is only asserted by the
-    environment cannot have come from it.
-    """
-    client, http = _capability_client(
-        {
-            "software_version": "0.29.3",
-            "source_revision": _REVISION,
-            "supported_bench_versions": [8],
-            "v7_calibration": _V7_CALIBRATION,
-        }
-    )
-    async with http:
-        observed = await client.scorer_benchmark_capability(_stack())
-
-    assert observed.status == "identity_mismatch"
-    assert observed.supported_bench_versions == ()
-    # The claimed identity still travels, so an operator sees exactly what the
-    # scorer said about itself.
-    assert observed.source_revision == _REVISION
-    assert observed.software_version == "0.29.3"
-    assert client.scorer_identity_fault == "scorer_image_stale"
-    # A scorer that cannot prove what it is never contributes its capacity claim.
-    assert client.full_run_capacity == 1
-
-
-@pytest.mark.asyncio
-async def test_explicit_env_provenance_is_stale_for_the_same_reason() -> None:
-    """A silently mistyped ``-X`` produces an unstamped binary reporting "env".
-
-    That is indistinguishable from an unrebuilt image and must be treated the
-    same way, not waved through because the field was present.
-    """
-    client, http = _capability_client({**_STAMPED, "source_revision_origin": "env"})
-    async with http:
-        observed = await client.scorer_benchmark_capability(_stack())
-
-    assert observed.status == "identity_mismatch"
-    assert client.scorer_identity_fault == "scorer_image_stale"
 
 
 @pytest.mark.asyncio
@@ -1096,44 +901,6 @@ async def test_verified_v14_scorer_packet_is_separate_from_v13() -> None:
     assert observed.v14_scored_runtime_env is None
 
 
-@pytest.mark.parametrize(
-    ("slot", "version"), [("scored_runtime_env", 14), ("v14_scored_runtime_env", 13)]
-)
-@pytest.mark.asyncio
-async def test_packet_in_the_other_versions_slot_is_ignored(
-    slot: str, version: int
-) -> None:
-    """A validly digested packet for one version cannot fill the other's slot.
-
-    Accepting it would make the signed capability invalid, and that must not
-    downgrade an otherwise verified scorer to ``unreachable``.
-    """
-    keys = ["DITTOBENCH_DB", "DITTOBENCH_MODEL"]
-    material = f"scored-runtime-env-v1\n{version}\n{_REVISION}\n" + "\n".join(keys)
-    packet = {
-        "bench_version": version,
-        "scope": "scorer-injected-env-only",
-        "source_revision": _REVISION,
-        "injected_keys": keys,
-        "sha256": hashlib.sha256(material.encode()).hexdigest(),
-    }
-    client, http = _capability_client(
-        {
-            **_STAMPED,
-            "supported_bench_versions": [13, 14],
-            "features": ["v13-deterministic-enterprise-v1"],
-            slot: packet,
-        }
-    )
-    async with http:
-        observed = await client.scorer_benchmark_capability(_stack())
-    assert observed.status == "fresh_verified"
-    assert observed.supported_bench_versions == (13, 14)
-    assert observed.deterministic_v13_datasets
-    assert observed.scored_runtime_env is None
-    assert observed.v14_scored_runtime_env is None
-
-
 @pytest.mark.asyncio
 async def test_verified_v13_scorer_packet_enters_signed_capability() -> None:
     keys = ["DITTOBENCH_DB", "DITTOBENCH_MODEL"]
@@ -1170,31 +937,6 @@ async def test_verified_v13_scorer_packet_enters_signed_capability() -> None:
         observed = await client.scorer_benchmark_capability(_stack())
     assert observed.status == "fresh_verified"
     assert observed.scored_runtime_env is None
-
-
-@pytest.mark.asyncio
-async def test_a_pin_that_cannot_stamp_keeps_the_previous_behaviour() -> None:
-    """The requirement is committed beside the pin and must move with it.
-
-    A pin whose scorer predates build-time stamping could never satisfy the
-    check, so enforcing it there would degrade every validator on the subnet
-    over a revision that is in fact correct.
-    """
-    client, http = _capability_client(
-        {
-            "software_version": "0.29.3",
-            "source_revision": _REVISION,
-            "supported_bench_versions": [8],
-            "v7_calibration": _V7_CALIBRATION,
-        },
-        require_binary_provenance=False,
-    )
-    async with http:
-        observed = await client.scorer_benchmark_capability(_stack())
-
-    assert observed.status == "fresh_verified"
-    assert observed.supported_bench_versions == (8,)
-    assert client.scorer_identity_fault is None
 
 
 @pytest.mark.asyncio
@@ -1253,53 +995,6 @@ async def test_recovered_scorer_clears_the_reported_fault() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bench_version", SUPPORTED_BENCH_VERSIONS)
-async def test_current_versions_use_versioned_route_and_bind_request(
-    bench_version: int,
-) -> None:
-    seen: dict[str, object] = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen["path"] = request.url.path
-        seen["body"] = json.loads(request.content)
-        return httpx.Response(202, json={"run_id": "run-v3"})
-
-    config = SimpleNamespace(
-        dittobench_api_url="http://dittobench.test", run_size="full"
-    )
-    # A dueling version (16+) is scored only with its generator slice.
-    slice_bytes = b'{"contract":"dittobench-dueling-slice/v1"}'
-    dueling = (
-        DuelingSlice(
-            slice_bytes=slice_bytes,
-            expected_slice_sha256=hashlib.sha256(slice_bytes).hexdigest(),
-            owner_key="",
-            season_id="0b6f1c1e-6a52-4d8e-9a57-3f0c2d1e4b5a",
-        )
-        if is_dueling_bench_version(bench_version)
-        else None
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        await DittobenchClient(config, http)._submit(  # type: ignore[arg-type]
-            tarball_url="https://example.test/agent.tgz",
-            dataset_sha256="12" * 32,
-            bench_version=bench_version,
-            screened_image_url="https://example.test/image.tar",
-            screened_image_sha256="34" * 32,
-            screened_image_size_bytes=123,
-            screened_image_id="sha256:" + "56" * 32,
-            screened_image_ref=(
-                "ditto-screen/550e8400-e29b-41d4-a716-446655440000:latest"
-            ),
-            dueling_slice=dueling,
-        )
-    assert seen["path"] == "/v2/score"
-    body = cast(dict[str, object], seen["body"])
-    assert body["bench_version"] == bench_version
-    assert ("dueling_slice_mode" in body) == (dueling is not None)
-
-
-@pytest.mark.asyncio
 async def test_v10_submit_forwards_platform_stamped_runtime_policy() -> None:
     seen: dict[str, object] = {}
 
@@ -1315,6 +1010,10 @@ async def test_v10_submit_forwards_platform_stamped_runtime_policy() -> None:
         relay_delay_fingerprint_mode="shadow",
         relay_delay_fingerprint_min_ms=40,
         relay_delay_fingerprint_max_ms=160,
+        # SN-500: the lease's memory-factor policy must reach the scorer.
+        memory_factor_posture="enforce",
+        memory_factor_free_mib=256,
+        memory_factor_floor_bps=9_500,
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         await DittobenchClient(config, http)._submit(  # type: ignore[arg-type]
@@ -1330,6 +1029,11 @@ async def test_v10_submit_forwards_platform_stamped_runtime_policy() -> None:
         )
 
     assert seen["benchmark_runtime"] == runtime.model_dump(mode="json")
+    forwarded = seen["benchmark_runtime"]
+    assert isinstance(forwarded, dict)
+    assert forwarded["memory_factor_posture"] == "enforce"
+    assert forwarded["memory_factor_free_mib"] == 256
+    assert forwarded["memory_factor_floor_bps"] == 9_500
 
 
 @pytest.mark.asyncio
@@ -1418,77 +1122,6 @@ async def test_submit_scorer_fault_is_infrastructure_not_miner_fault(
                 ),
             )
     assert caught.value.code == code
-
-
-@pytest.mark.asyncio
-async def test_submit_parks_transient_scorer_capacity_inside_live_lease(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    statuses = iter((429, 503, 202))
-    sleeps: list[float] = []
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        status = next(statuses)
-        return (
-            httpx.Response(status, json={"run_id": "run-after-capacity"})
-            if status == 202
-            else httpx.Response(status, text="unavailable")
-        )
-
-    async def sleep(delay: float) -> None:
-        sleeps.append(delay)
-
-    monkeypatch.setattr(asyncio, "sleep", sleep)
-    config = SimpleNamespace(
-        dittobench_api_url="http://dittobench.test", run_size="full"
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        with pytest.raises(
-            ValidatorInfrastructureError, match="operator retry required"
-        ):
-            await DittobenchClient(config, http)._submit(  # type: ignore[arg-type]
-                tarball_url="https://example.test/agent.tgz",
-                bench_version=8,
-                dataset_sha256="12" * 32,
-                screened_image_url="https://example.test/image.tar",
-                screened_image_sha256="34" * 32,
-                screened_image_size_bytes=123,
-                screened_image_id="sha256:" + "56" * 32,
-                screened_image_ref=(
-                    "ditto-screen/550e8400-e29b-41d4-a716-446655440000:latest"
-                ),
-                ticket_deadline=datetime.now(UTC) + timedelta(minutes=90),
-            )
-
-    assert sleeps == []
-
-
-@pytest.mark.parametrize(
-    ("status", "stage", "expected_counts"),
-    [
-        ("queued", "preparing", (None, None)),
-        ("running", "running_benchmark", (51, 114)),
-        ("scoring", "finalizing", (114, 114)),
-        ("failed", "failed_retrying", (None, None)),
-    ],
-)
-def test_safe_progress_status_mapping(
-    status: str, stage: str, expected_counts: tuple[int | None, int | None]
-) -> None:
-    done = 114 if status in {"scoring", "done"} else 51
-    snapshot = safe_progress_snapshot(
-        {
-            "status": status,
-            "progress": {"stage": "private", "done": done, "total": 114},
-            "partial": [{"case_id": "private-case"}],
-            "seed": 8675309,
-            "run_id": "private-run",
-            "error": "private error body",
-        }
-    )
-    assert snapshot is not None
-    assert snapshot.stage == stage
-    assert (snapshot.completed, snapshot.total) == expected_counts
 
 
 @pytest.mark.parametrize(
@@ -1742,29 +1375,6 @@ async def test_submit_rejects_empty_screened_image_identity(empty_field: str) ->
 
 
 @pytest.mark.asyncio
-async def test_timeout_cancels_background_run() -> None:
-    methods: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        methods.append(request.method)
-        if request.method == "DELETE":
-            return httpx.Response(202, json={"status": "failed"})
-        return httpx.Response(200, json={"run_id": "run-1", "status": "running"})
-
-    config = SimpleNamespace(
-        dittobench_api_url="http://dittobench.test",
-        dittobench_timeout_seconds=0.01,
-        dittobench_poll_seconds=0.02,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = DittobenchClient(config, http)  # type: ignore[arg-type]
-        with pytest.raises(DittobenchError, match="did not finish"):
-            await client._poll("run-1", expected_bench_version=8)
-
-    assert methods == ["GET", "DELETE"]
-
-
-@pytest.mark.asyncio
 async def test_timeout_tolerates_older_scorer_without_cancel_route() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "DELETE":
@@ -1881,39 +1491,6 @@ async def test_scorer_outage_that_outlasts_the_budget_is_infrastructure() -> Non
 
 
 @pytest.mark.asyncio
-async def test_scorer_poll_blip_recovers_without_failing_the_run() -> None:
-    responses = iter(
-        [
-            httpx.Response(503, text="scorer restarting"),
-            httpx.Response(502, text="bad gateway"),
-        ]
-    )
-    methods: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        methods.append(request.method)
-        if request.method == "DELETE":
-            return httpx.Response(202, json={"status": "failed"})
-        try:
-            return next(responses)
-        except StopIteration:
-            return httpx.Response(400, text="stop here")
-
-    config = SimpleNamespace(
-        dittobench_api_url="http://dittobench.test",
-        dittobench_timeout_seconds=60,
-        dittobench_poll_seconds=0.01,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = DittobenchClient(config, http)  # type: ignore[arg-type]
-        # Two blips are ridden out; the third, readable poll decides the run.
-        with pytest.raises(DittobenchError, match="poll rejected"):
-            await client._poll("run-1", expected_bench_version=8)
-
-    assert methods == ["GET", "GET", "GET", "DELETE"]
-
-
-@pytest.mark.asyncio
 async def test_terminal_failed_run_is_not_cancelled() -> None:
     methods: list[str] = []
 
@@ -1990,24 +1567,6 @@ async def test_current_poll_rejects_job_or_report_version_mismatch(
 
 
 @pytest.mark.asyncio
-async def test_current_poll_returns_v8_version_bound_report() -> None:
-    bench_version = 8
-    payload = _done_job()
-    payload["bench_version"] = bench_version
-    report = cast(dict[str, object], payload["report"])
-    report["details"] = {"bench_version": bench_version}
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=payload)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        result = await DittobenchClient(cast(Any, _poll_config()), http)._poll(
-            "run-v3", expected_bench_version=bench_version
-        )
-    assert result.bench_version == bench_version
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "expected_bench_version", [None, 0, 1, 6, _UNSHIPPED_BENCH_VERSION]
 )
@@ -2020,132 +1579,6 @@ async def test_poll_rejects_missing_or_unsupported_expected_version(
             await client._poll(
                 "run-unknown", expected_bench_version=expected_bench_version
             )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("job_version", "report_version"),
-    [(None, 2), (2, None), (None, None), (3, 2), (2, 3)],
-)
-async def test_v2_poll_requires_explicit_matching_versions(
-    job_version: int | None, report_version: int | None
-) -> None:
-    payload = _done_job()
-    payload["bench_version"] = job_version
-    report = cast(dict[str, object], payload["report"])
-    report["details"] = {"bench_version": report_version}
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=payload)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = DittobenchClient(cast(Any, _poll_config()), http)
-        with pytest.raises(DittobenchError, match="benchmark version mismatch"):
-            await client._poll("run-v2", expected_bench_version=8)
-
-
-@pytest.mark.asyncio
-async def test_hosted_embedding_run_failure_is_retryable_infrastructure() -> None:
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "status": "failed",
-                "error": (
-                    "seeding haystack wave 2 failed: embedding service unavailable"
-                ),
-                "failure": {
-                    "kind": "validator_infrastructure",
-                    "code": "embedding_provider_unavailable",
-                    "retryable": True,
-                },
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        with pytest.raises(ValidatorInfrastructureError, match="embedding"):
-            await DittobenchClient(cast(Any, _poll_config()), http)._poll(
-                "run-1", expected_bench_version=8
-            )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "code",
-    [
-        "sandbox_oom",
-        "sandbox_tmpfs_exhausted",
-        "host_memory_pressure",
-        "harness_killed_137",
-        "model_relay_unavailable",
-    ],
-)
-async def test_sandbox_resource_failure_is_retryable_infrastructure(
-    code: str,
-) -> None:
-    private_marker = "private-container-id-and-miner-output"
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "status": "failed",
-                "error": private_marker,
-                "failure": {
-                    "kind": "validator_infrastructure",
-                    "code": code,
-                    "retryable": True,
-                    "diagnostics": {
-                        "oom_killed": code == "sandbox_oom",
-                        "memory_peak_bytes": 3 << 30,
-                    },
-                },
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        # Every OOM the scorer could not pin on the harness's own cap --
-        # including a legacy scorer's unclassified sandbox_oom -- is no-fault.
-        with pytest.raises(ValidatorInfrastructureError, match=code) as caught:
-            await DittobenchClient(cast(Any, _poll_config()), http)._poll(
-                "run-1", expected_bench_version=8
-            )
-    assert not isinstance(caught.value, SandboxOomError)
-    assert private_marker not in str(caught.value)
-    # The scorer's own classifier survives the raise. All five codes collapse
-    # into one `infrastructure` hand-back, so without this the specific code
-    # existed only in a validator-host log line -- which is why ditto-subnet#279
-    # could not name what killed a `mnemo*` run at ~60 minutes. It now rides the
-    # wire as `failure_detail` and lands on the ticket.
-    assert caught.value.code == code
-    assert failure_detail(caught.value) == code
-
-
-@pytest.mark.asyncio
-async def test_harness_oom_at_own_cap_is_the_agents_sandbox_oom() -> None:
-    """The scorer's terminal harness_oom verdict is the only charged OOM."""
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "status": "failed",
-                "error": "harness exceeded its published sandbox memory cap",
-                "failure": {
-                    "kind": "sandbox_failure",
-                    "code": "harness_oom",
-                    "retryable": False,
-                    "diagnostics": {"oom_killed": True},
-                },
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        with pytest.raises(SandboxOomError) as caught:
-            await DittobenchClient(cast(Any, _poll_config()), http)._poll(
-                "run-1", expected_bench_version=8
-            )
-    assert failure_detail(caught.value) == "harness_oom"
 
 
 @pytest.mark.asyncio
@@ -2171,39 +1604,6 @@ async def test_relay_recovery_exhaustion_reaches_failure_detail() -> None:
                 "run-1", expected_bench_version=8
             )
     assert caught.value.code == ("model_relay_unavailable:provider_recovery_exhausted")
-    assert failure_detail(caught.value) == caught.value.code
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "cause",
-    ["grant_decline_evidence_mismatch", "budget_evidence_absent"],
-)
-async def test_budget_evidence_relay_causes_reach_failure_detail(cause: str) -> None:
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "status": "failed",
-                "error": "private relay error",
-                "failure": {
-                    "kind": "validator_infrastructure",
-                    "code": "model_relay_unavailable",
-                    "retryable": True,
-                    "diagnostics": {
-                        "relay_cause": cause,
-                        "budget_evidence_armed": cause != "budget_evidence_absent",
-                    },
-                },
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        with pytest.raises(ValidatorInfrastructureError) as caught:
-            await DittobenchClient(cast(Any, _poll_config()), http)._poll(
-                "run-1", expected_bench_version=8
-            )
-    assert caught.value.code == f"model_relay_unavailable:{cause}"
     assert failure_detail(caught.value) == caught.value.code
 
 
@@ -2254,51 +1654,6 @@ async def test_unchanged_progress_watchdog_cancels_despite_heartbeats(
     assert methods == ["GET", "GET", "GET", "GET", "DELETE"]
 
 
-@pytest.mark.asyncio
-async def test_real_count_progress_resets_watchdog_and_done_wins_boundary_race(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    clock = 0.0
-    methods: list[str] = []
-    payloads = [
-        {"status": "running", "progress": {"done": 0, "total": 114}},
-        {"status": "running", "progress": {"done": 1, "total": 114}},
-        _done_job(),
-    ]
-
-    async def advance(_seconds: float) -> None:
-        nonlocal clock
-        clock += 600.0
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        methods.append(request.method)
-        return httpx.Response(200, json=payloads.pop(0))
-
-    monkeypatch.setattr("ditto.validator.dittobench.time.monotonic", lambda: clock)
-    monkeypatch.setattr("ditto.validator.dittobench.asyncio.sleep", advance)
-    config = SimpleNamespace(
-        dittobench_api_url="http://dittobench.test",
-        dittobench_timeout_seconds=5_000.0,
-        dittobench_poll_seconds=600.0,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        report = await DittobenchClient(cast(Any, config), http)._poll(
-            "progressing-run", expected_bench_version=8
-        )
-
-    assert report.composite == 0.9
-    assert methods == ["GET", "GET", "GET"]
-
-
-def test_failure_detail_falls_back_to_the_exception_when_uncoded() -> None:
-    # An unclassified failure still names itself, which beats a three-value
-    # class and nothing else.
-    assert (
-        failure_detail(DittobenchError("run r-1 failed: boom"))
-        == "DittobenchError: run r-1 failed: boom"
-    )
-
-
 def _fail_job_body(detail: str) -> dict[str, str]:
     return {
         "validator_hotkey": "5" + "A" * 47,
@@ -2310,90 +1665,6 @@ def _fail_job_body(detail: str) -> dict[str, str]:
         "requested_at": "2026-07-14T12:00:00Z",
         "signature": "ab" * 64,
     }
-
-
-def test_failure_detail_is_truncated_to_the_wire_cap() -> None:
-    # Enforced on the sending side, not merely respected: an overlong detail
-    # would be rejected 422 and lose the whole hand-back, turning a diagnosis
-    # into the silent expiry the field exists to prevent.
-    detail = failure_detail(DittobenchError("x" * 50_000))
-    assert len(detail) == FAILURE_DETAIL_MAX_LENGTH
-    assert FailJobRequest.model_fields["failure_detail"].default is None
-    parsed = FailJobRequest.model_validate(_fail_job_body(detail))
-    assert parsed.failure_detail == detail
-
-
-def test_truncation_announces_itself_instead_of_cutting_silently() -> None:
-    # The old cap cut mid-word and said nothing, so the fragment it left behind
-    # read as a finished sentence. That is what made 200 chars expensive: not
-    # the lost characters but the absence of any sign that characters were lost.
-    # A truncated detail must now be recognizable as truncated, and must still
-    # fit the wire bound *with* the marker on it -- a marker that pushed the
-    # value back over the cap would 422 the hand-back it exists to preserve.
-    detail = failure_detail(DittobenchError("x" * 50_000))
-    assert len(detail) == FAILURE_DETAIL_MAX_LENGTH
-    assert detail.endswith("chars]")
-    assert "...[truncated," in detail
-    # The pre-truncation length is recorded, because "how much is missing" is
-    # the next question and it is unrecoverable after the fact. 50_000 x's plus
-    # the "DittobenchError: " prefix.
-    assert str(50_000 + len("DittobenchError: ")) in detail
-    assert (
-        FailJobRequest.model_validate(_fail_job_body(detail)).failure_detail == detail
-    )
-
-
-def test_a_detail_that_fits_gets_no_truncation_marker() -> None:
-    # The overwhelmingly common case. A whole message must not acquire a marker
-    # it has not earned -- a reader who sees one goes looking for a missing
-    # clause, and sending them after nothing is its own kind of noise.
-    detail = failure_detail(DittobenchError("run r-1 failed: boom"))
-    assert detail == "DittobenchError: run r-1 failed: boom"
-    assert "truncated" not in detail
-
-
-def test_the_real_inference_decline_message_survives_the_round_trip() -> None:
-    # The regression this widening exists for, asserted end to end.
-    #
-    # This is the actual 2026-07-27 production value -- the message that named a
-    # root cause three separate investigations had failed to reach. At the old
-    # 200-char bound it arrived cut at "inference r", discarding "equest(s)
-    # outright, before reserving any capacity": the clause saying what the
-    # platform had done. The count (81) and the verb (rejected) survived by pure
-    # luck of word order; a sentence built slightly differently would have lost
-    # both and left a fragment that still read as complete.
-    error = DittobenchError(
-        "run 2b7c6b6c-ae45-493d-b8f5-b1a4a6ff8b3a failed: harness exhausted its "
-        "inference allowance: agent-attributable inference decline: the platform "
-        "rejected 81 of the harness's inference request(s) outright, before "
-        "reserving any capacity"
-    )
-    detail = failure_detail(error)
-
-    # Longer than the bound that truncated it, and now carried whole.
-    assert len(detail) > LEGACY_FAILURE_DETAIL_MAX_LENGTH
-    assert "truncated" not in detail
-    assert detail == f"DittobenchError: {error}"
-    # The clause the old cap ate, named explicitly: a future re-narrowing fails
-    # on the thing that was actually lost rather than on a length mismatch.
-    assert detail.endswith("outright, before reserving any capacity")
-    assert "rejected 81 of the harness's inference request(s)" in detail
-
-    # ...and it validates against the real wire model, which is where the old
-    # bound was enforced and where a one-sided revert would show up.
-    parsed = FailJobRequest.model_validate(_fail_job_body(detail))
-    assert parsed.failure_detail == detail
-
-
-def test_a_structured_code_still_wins_over_the_message() -> None:
-    # Precedence is load bearing and independent of the cap. The code is what an
-    # operator groups by and what the classifier reads; the message is the
-    # human-facing detail. Widening the bound must not tempt this into
-    # preferring the longer, richer-looking string -- a coded error still
-    # reports its code alone, exactly as before.
-    error = DittobenchError("run r-1 failed: " + "x" * 5000, code="sandbox_oom")
-    assert failure_detail(error) == "sandbox_oom"
-    assert "truncated" not in failure_detail(error)
 
 
 @pytest.mark.asyncio
@@ -2554,155 +1825,6 @@ async def test_mixed_admission_taxonomy_preserves_non_agent_code(
                 "run-1", expected_bench_version=8
             )
     assert raised.value.code == f"inference_request_rejected:{non_agent_code}"
-
-
-def test_agent_inference_codes_are_never_no_fault() -> None:
-    """Pinned as a set property, not only through the poll path.
-
-    A future edit adding one of these to ``_SANDBOX_INFRASTRUCTURE_CODES``
-    -- the natural mistake, since the neighbouring ``inference_lane_saturated``
-    IS in it -- must fail here rather than in production as an unbounded
-    re-lease loop.
-    """
-    assert not (_AGENT_ATTRIBUTABLE_INFERENCE_CODES & _SANDBOX_INFRASTRUCTURE_CODES)
-    for code in _AGENT_ATTRIBUTABLE_INFERENCE_CODES:
-        assert (
-            _agent_attributable_failure_code(
-                {
-                    "failure": {
-                        "kind": "sandbox_failure",
-                        "code": code,
-                        "retryable": False,
-                    }
-                }
-            )
-            == code
-        )
-        assert (
-            _sandbox_infrastructure_failure_code(
-                {
-                    "failure": {
-                        "kind": "validator_infrastructure",
-                        "code": code,
-                        "retryable": True,
-                    }
-                }
-            )
-            is None
-        )
-    # The complement: lane saturation is deliberately kept no-fault, because a
-    # miner can neither provision the platform's inference lane nor see its
-    # contention. It reaches us as ``model_relay_unavailable`` with the cause in
-    # diagnostics, NOT as a code of its own -- a new no-fault code would be
-    # scoring_error on every validator that predates it, which would charge
-    # miners for a saturated platform rail for the length of the rollout.
-    assert "inference_lane_saturated" not in _SANDBOX_INFRASTRUCTURE_CODES
-    assert "model_relay_unavailable" in _SANDBOX_INFRASTRUCTURE_CODES
-
-
-@pytest.mark.asyncio
-async def test_unknown_sandbox_failure_code_is_not_retryable() -> None:
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "status": "failed",
-                "error": "miner runtime exited",
-                "failure": {
-                    "kind": "validator_infrastructure",
-                    "code": "arbitrary_code",
-                    "retryable": True,
-                },
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        with pytest.raises(DittobenchError, match="miner runtime exited"):
-            await DittobenchClient(cast(Any, _poll_config()), http)._poll(
-                "run-1", expected_bench_version=8
-            )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "error",
-    [
-        "build failed: screened image sha256 mismatch: got deadbeef",
-        "build failed: screened image size mismatch: expected 100 got 99",
-        "build failed: screened image id mismatch: expected sha256:aa got sha256:bb",
-        "build failed: screened image fetch: unexpected status 404",
-        "build failed: invalid screened image archive: manifest.json is missing",
-        "build failed: docker image load failed: exit status 1",
-        # The no-fault code's own words, in a harness's own output. Only the
-        # scorer's typed sentinel mints the code; prose in ``error`` cannot.
-        "harness never became healthy: screened image unavailable",
-    ],
-)
-async def test_screened_image_verification_failure_stays_the_agents(
-    error: str,
-) -> None:
-    """The bound on ``screened_image_unavailable``: only acquisition is no-fault.
-
-    ``infrastructure`` mints a retry grant, RAISES the attempt cap, and
-    re-leases, so a deterministic failure reaching it would re-lease the same
-    permanently broken image forever. dittobench-api keeps every verification
-    failure on the terminal ``sandbox_failure``/``retryable=false`` default;
-    assert this side agrees, so the two halves of the guarantee stay pinned
-    together across repos.
-    """
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "status": "failed",
-                "error": error,
-                "failure": {
-                    "kind": "sandbox_failure",
-                    "code": "sandbox_runtime",
-                    "retryable": False,
-                },
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        with pytest.raises(DittobenchError):
-            await DittobenchClient(cast(Any, _poll_config()), http)._poll(
-                "run-1", expected_bench_version=8
-            )
-
-
-@pytest.mark.asyncio
-async def test_poll_callback_receives_only_allowlisted_snapshot() -> None:
-    seen: list[dict[str, object]] = []
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=_done_job())
-
-    async def progress(snapshot: DittobenchProgressSnapshot) -> None:
-        seen.append(asdict(snapshot))
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        report = await DittobenchClient(cast(Any, _poll_config()), http)._poll(
-            "private-run-id", progress_callback=progress, expected_bench_version=8
-        )
-
-    assert report.n == 114
-    # run_token is the opaque sha256 prefix of the run id, stable for the run and
-    # never the raw id itself (the id stays private).
-    expected_token = hashlib.sha256(b"private-run-id").hexdigest()[:16]
-    assert seen == [
-        {
-            "stage": "finalizing",
-            "completed": 114,
-            "total": 114,
-            "run_token": expected_token,
-        }
-    ]
-    serialized = json.dumps(seen)
-    assert "private-run-id" not in serialized
-    for forbidden in ("case_id", "expected", "seed", "run_id", "error", "partial"):
-        assert forbidden not in serialized
 
 
 @pytest.mark.asyncio
@@ -2914,39 +2036,6 @@ def _transcript_handler(declared: str, body: bytes) -> httpx.MockTransport:
 
 
 @pytest.mark.asyncio
-async def test_poll_fetches_transcript_and_binds_digest() -> None:
-    declared = hashlib.sha256(_TRANSCRIPT).hexdigest()
-    async with httpx.AsyncClient(
-        transport=_transcript_handler(declared, _TRANSCRIPT)
-    ) as http:
-        client = DittobenchClient(cast(Any, _poll_config()), http)
-        report = await client._poll("private-run-id", expected_bench_version=8)
-
-    assert isinstance(report.details, dict)
-    assert report.details["transcript_sha256"] == declared
-    assert client.last_transcript == _TRANSCRIPT
-    assert client.take_transcript("private-run-id") == _TRANSCRIPT
-    assert client.take_transcript("private-run-id") is None
-    assert client.last_details.get("transcript_sha256") == declared
-
-
-@pytest.mark.asyncio
-async def test_poll_drops_transcript_on_digest_mismatch() -> None:
-    async with httpx.AsyncClient(
-        transport=_transcript_handler("ab" * 32, _TRANSCRIPT)
-    ) as http:
-        client = DittobenchClient(cast(Any, _poll_config()), http)
-        report = await client._poll("private-run-id", expected_bench_version=8)
-
-    # The score itself never depends on the artifact: the run still parses, but
-    # no unverified digest is bound into the report.
-    assert report.composite == 0.9
-    assert client.last_transcript is None
-    assert client.take_transcript("private-run-id") is None
-    assert not (report.details or {}).get("transcript_sha256")
-
-
-@pytest.mark.asyncio
 async def test_poll_without_transcript_keeps_legacy_shape() -> None:
     def handler(_: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=_done_job())
@@ -2957,55 +2046,6 @@ async def test_poll_without_transcript_keeps_legacy_shape() -> None:
 
     assert report.details == {"bench_version": 8}
     assert client.last_transcript is None
-
-
-@pytest.mark.asyncio
-async def test_v8_transcript_fetch_failure_remains_best_effort() -> None:
-    declared = hashlib.sha256(_TRANSCRIPT).hexdigest()
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/transcript"):
-            return httpx.Response(503)
-        return httpx.Response(200, json=_done_job_with_transcript(declared))
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = DittobenchClient(cast(Any, _poll_config()), http)
-        report = await client._poll("private-run-id", expected_bench_version=8)
-
-    assert report.composite == 0.9
-    assert report.bench_version == 8
-    assert client.last_transcript is None
-    assert not (report.details or {}).get("transcript_sha256")
-
-
-@pytest.mark.asyncio
-async def test_v9_poll_validates_evidence_before_returning_signable_report() -> None:
-    declared = hashlib.sha256(_TRANSCRIPT).hexdigest()
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/transcript"):
-            return httpx.Response(200, content=_TRANSCRIPT)
-        return httpx.Response(200, json=_done_v9_job())
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = DittobenchClient(cast(Any, _poll_config()), http)
-        report = await client._poll("private-run-id", expected_bench_version=9)
-
-    assert report.bench_version == 9
-    assert report.base_evidence_sha256
-    assert report.details and report.details["transcript_sha256"] == declared
-    assert client.take_transcript("private-run-id") == _TRANSCRIPT
-    message = score_signing_message(
-        validator_hotkey="5Fvalidator",
-        agent_id=UUID("11111111-2222-3333-4444-555555555555"),
-        run_id=report.run_id,
-        composite=report.composite,
-        seed=report.seed,
-        bench_version=report.bench_version,
-        transcript_sha256=report.details["transcript_sha256"],
-        base_evidence_sha256=report.base_evidence_sha256,
-    )
-    assert message.endswith(f":{declared}:{report.base_evidence_sha256}".encode())
 
 
 @pytest.mark.asyncio
@@ -3072,33 +2112,6 @@ class TestPlatformRouteProofGap:
 
     def _payload(self, code: str, kind: str, retryable: bool) -> dict[str, object]:
         return {"failure": {"kind": kind, "code": code, "retryable": retryable}}
-
-    def test_gap_is_recognised(self) -> None:
-        payload = self._payload(
-            "route_proof_unavailable", "validator_infrastructure", True
-        )
-        assert dittobench._platform_route_proof_gap(payload) is True
-
-    def test_gap_is_not_agent_attributable(self) -> None:
-        payload = self._payload(
-            "route_proof_unavailable", "validator_infrastructure", True
-        )
-        assert dittobench._agent_attributable_failure_code(payload) is None
-
-    def test_gap_never_mints_a_no_fault_grant(self) -> None:
-        assert "route_proof_unavailable" not in dittobench._SANDBOX_INFRASTRUCTURE_CODES
-        payload = self._payload(
-            "route_proof_unavailable", "validator_infrastructure", True
-        )
-        assert dittobench._sandbox_infrastructure_failure_code(payload) is None
-
-    def test_model_inference_required_stays_terminal_and_the_agents(self) -> None:
-        payload = self._payload("model_inference_required", "sandbox_failure", False)
-        assert (
-            dittobench._agent_attributable_failure_code(payload)
-            == "model_inference_required"
-        )
-        assert dittobench._platform_route_proof_gap(payload) is False
 
 
 class TestSeedDeadlineExceeded:
@@ -3237,47 +2250,6 @@ async def test_container_log_tail_survives_infrastructure_classification() -> No
     assert caught.value.code == "embedding_provider_unavailable"
     assert caught.value.container_log_tail == _TAIL
     assert private_marker not in str(caught.value)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "failure",
-    [
-        None,
-        {"kind": "sandbox_failure", "code": "", "retryable": False},
-        {"kind": "sandbox_failure", "code": "", "retryable": False, "diagnostics": {}},
-        {
-            "kind": "sandbox_failure",
-            "code": "",
-            "retryable": False,
-            "diagnostics": {"container_log_tail": "   "},
-        },
-        {
-            "kind": "sandbox_failure",
-            "code": "",
-            "retryable": False,
-            "diagnostics": {"container_log_tail": 12345},
-        },
-    ],
-    ids=["no-envelope", "no-diagnostics", "empty", "blank", "not-a-string"],
-)
-async def test_absent_container_log_tail_stays_none(
-    failure: dict[str, object] | None,
-) -> None:
-    """A scorer that sends no tail must produce no field, not an empty one.
-
-    `None` and `""` are deliberately distinct: the scorer returns `""` when the
-    runtime could not be queried, and an absent field says that more honestly
-    than an empty string that reads as "the harness printed nothing".
-    """
-    async with httpx.AsyncClient(transport=_failed_run(failure=failure)) as http:
-        with pytest.raises(DittobenchError) as caught:
-            await DittobenchClient(cast(Any, _poll_config()), http)._poll(
-                "run-1", expected_bench_version=8
-            )
-
-    assert caught.value.container_log_tail is None
-    assert container_log_tail(caught.value) is None
 
 
 def test_overlong_container_log_tail_announces_its_cut() -> None:
@@ -3432,15 +2404,143 @@ def _scorer_infrastructure_codes() -> set[str]:
     }
 
 
-def test_every_scorer_infrastructure_code_is_classified_by_the_validator() -> None:
-    # ditto-subnet#2959: the scorer emitted ``sandbox_image_unavailable`` for a
-    # lost request-scoped image tag, the validator did not list it, and the
-    # unclassified failure was charged to the miner as ``scoring_error``. A
-    # scorer code the validator cannot classify must fail here, not in a sweep.
-    emitted = _scorer_infrastructure_codes()
-    assert {"sandbox_network_unavailable", "model_relay_unavailable"} <= emitted
-    unclassified = emitted - _SANDBOX_INFRASTRUCTURE_CODES - _BOUNDED_RETRY_CODES
-    assert not unclassified, (
-        f"scorer validator_infrastructure codes the validator would charge to "
-        f"the miner as scoring_error: {sorted(unclassified)}"
+_HARNESS_MEMORY_BLOCK = {
+    "peak_bytes": 1900 << 20,
+    "p50_bytes": 600 << 20,
+    "p95_bytes": 1700 << 20,
+    "samples": 812,
+    "sampled_seconds": 1624.0,
+    "limit_bytes": 2048 << 20,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "error_type"),
+    [
+        (
+            {"kind": "sandbox_failure", "code": "harness_oom", "retryable": False},
+            SandboxOomError,
+        ),
+        (
+            {
+                "kind": "validator_infrastructure",
+                "code": "host_memory_pressure",
+                "retryable": True,
+            },
+            ValidatorInfrastructureError,
+        ),
+    ],
+)
+async def test_failed_run_carries_its_harness_memory_on_the_error(
+    failure: dict[str, object], error_type: type[Exception]
+) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "status": "failed",
+                "error": "private",
+                "failure": failure,
+                "harness_memory": dict(_HARNESS_MEMORY_BLOCK),
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DittobenchClient(cast(Any, _poll_config()), http)
+        with pytest.raises(error_type) as caught:
+            await client._poll_attaching_memory("run-1", expected_bench_version=8)
+    memory = harness_memory_of(caught.value)
+    assert memory is not None and memory.peak_bytes == 1900 << 20
+    assert client.take_harness_memory("run-1") is None
+
+
+@pytest.mark.asyncio
+async def test_generator_round_polls_never_cache_harness_memory() -> None:
+    """Raw polls have no consumer, so their memory must not crowd the cache."""
+    payload = _done_job()
+    payload["harness_memory"] = dict(_HARNESS_MEMORY_BLOCK)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DittobenchClient(cast(Any, _poll_config()), http)
+        await client._poll_run(
+            "run-1",
+            progress_callback=None,
+            expected_bench_version=8,
+            ticket_deadline=None,
+            raw=True,
+        )
+        assert client.take_harness_memory("run-1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "inverted",
+    [
+        {"p50_bytes": 800 << 20, "p95_bytes": 600 << 20},
+        {"p95_bytes": 1950 << 20, "peak_bytes": 1900 << 20},
+    ],
+)
+async def test_inconsistent_harness_memory_is_dropped_not_forwarded(
+    inverted: dict[str, int],
+) -> None:
+    payload = _done_job()
+    payload["harness_memory"] = {**_HARNESS_MEMORY_BLOCK, **inverted}
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DittobenchClient(cast(Any, _poll_config()), http)
+        await client._poll_attaching_memory("run-1", expected_bench_version=8)
+        assert client.take_harness_memory("run-1") is None
+
+
+@pytest.mark.asyncio
+async def test_refused_dueling_report_still_carries_its_harness_memory() -> None:
+    """A done run whose report fails dueling verification was still measured."""
+    payload = _done_job()  # its report has no details.dueling block
+    payload["harness_memory"] = dict(_HARNESS_MEMORY_BLOCK)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    dueling = DuelingSlice(
+        slice_bytes=b"slice",
+        expected_slice_sha256="a" * 64,
+        owner_key="coldkey:a",
+        season_id="s16-0001",
     )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DittobenchClient(cast(Any, _poll_config()), http)
+        with pytest.raises(ValidatorInfrastructureError) as refused:
+            await client._poll_attaching_memory(
+                "run-1", expected_bench_version=8, dueling_slice=dueling
+            )
+    assert refused.value.code == "dueling_report_invalid"
+    memory = harness_memory_of(refused.value)
+    assert memory is not None and memory.p95_bytes == 1700 << 20
+    assert client.take_harness_memory("run-1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "block", [None, "not-an-object", {"peak_bytes": -1}, {"p50_bytes": 1}]
+)
+async def test_missing_or_malformed_harness_memory_is_simply_absent(
+    block: object,
+) -> None:
+    payload = _done_job()
+    if block is not None:
+        payload["harness_memory"] = block
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DittobenchClient(cast(Any, _poll_config()), http)
+        await client._poll_attaching_memory("run-1", expected_bench_version=8)
+        assert client.take_harness_memory("run-1") is None

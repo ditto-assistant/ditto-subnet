@@ -110,7 +110,10 @@ render as a failure in the public submission drawer.
 
 `failure_code` is the allowlisted machine cause. Agent-attributable codes
 (`inference_allowance_exhausted`, `inference_request_rejected`,
-`model_inference_required`) are terminal. Infrastructure relay causes
+`model_inference_required`) are terminal. A request whose input exceeds the
+model's context window is one of them: providers refuse it with 400 on every
+attempt, and the relay answers the broker with 413, which validators store as
+`inference_request_rejected:request_too_large`. Infrastructure relay causes
 (`inference_lane_saturated`, `provider_recovery_exhausted`,
 `grant_decline_evidence_mismatch`, `budget_evidence_absent`) stay no-fault —
 the pipeline still marks them deferred — but they must be published so the
@@ -144,7 +147,7 @@ the per-agent detail:
 | `recommended_action` | Meaning | Operator move |
 | --- | --- | --- |
 | `retry` | Remaining slots died of infrastructure, timeout, silent expiry, or an unclassified failure. A fresh lease can still produce a score. | Grant a retry after verifying the infra fix. |
-| `withdraw` | Every remaining slot died of a **named agent-attributable** code (`inference_request_rejected`, `inference_allowance_exhausted`, `model_inference_required`). Re-leasing the same image cannot repair those. | Usually nothing: the platform closes these out itself, and a periodic sweep catches any it missed (see below). `POST .../withdraw` still works for an operator who wants to act first. It does **not** mint a score of 0; it removes the row from the validator queue (public `scoring_failed` when the slots agree on one code, else `not_queued`) while preserving scores, artifact, payment, and ticket history. |
+| `withdraw` | Every remaining slot died of a **named agent-attributable** code (`inference_request_rejected`, `inference_allowance_exhausted`, `model_inference_required`). Re-leasing the same image cannot repair those. | Usually nothing: the platform closes these out itself, and a periodic sweep catches any it missed (see below). `POST .../withdraw` still works for an operator who wants to act first. It does **not** mint a score of 0; it removes the row from the validator queue (public `scoring_failed` when the slots agree on one code, else `not_queued` with `queue_withdrawn: true`) while preserving scores, artifact, payment, and ticket history. |
 
 The classifier is fail-closed: a mixed remaining set, a 6600s/lease-deadline
 timeout, a Kaniko identity error, a silent expiry, or a missing
@@ -481,12 +484,24 @@ different questions:
 | what happened | the submission burned its slots and cannot reach quorum | the benchmark generation closed underneath it |
 | scope | `(agent, bench_version)` | `(agent, bench_version)`, plus `superseded_by_version` |
 | gate | requires enough exhausted tickets that quorum is unreachable | requires the era to be older than the active one and unadmitted to it |
-| public status | `scoring_failed` with a `terminal_failure_code`, else `not_queued` | `retired` |
+| public status | `scoring_failed` with a `terminal_failure_code`, else `not_queued` with `queue_withdrawn: true` | `retired` |
 
 Retirement does **not** change scoring semantics. The `agents` row is not
 touched at all, no score is created or removed, and `AgentStatus` gains no
 member. The agent stays `evaluating`; the retirement row is what the queue
 predicates and the public projection read.
+
+Before an operator decides (admit, carry over or retire), an unadmitted
+closed-era row is already terminal on public surfaces. It reads `era_changed`
+with `era_change.next_step: "resubmit"`. So does a `scored` row that
+finalized on the previous version and is outside the active era (the
+`list_stranded_previous_era_submissions` population; its previous-era scores
+stay visible). The status is computed from the admission predicate when it
+is read, so it writes nothing, and retirement, admission or a carryover
+adoption replaces it on the next read (SN-485). The operator stuck list and
+`agent_scoring_readiness` quote the same label. A stuck row whose retry era
+is older than the active bench says `bench vN is no longer served` instead of
+"retry is queued".
 
 ### Eligibility
 

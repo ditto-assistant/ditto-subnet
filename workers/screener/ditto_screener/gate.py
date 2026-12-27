@@ -18,7 +18,10 @@ Flow for one agent:
    with one bounded ``POST /seed`` wave (``SCREENER_SEED_PROBE_MODE``:
    ``shadow`` records the signal, ``enforce`` makes it a contract failure,
    ``off`` skips it). The probe is served by the same isolated fake gateway, so
-   it costs no provider call.
+   it costs no provider call. From bench v18 one ``POST /run`` then offers a
+   full-size tool catalog and the gateway measures what the harness forwards
+   (``SCREENER_TOOL_CATALOG_PROBE_MODE``, same three modes): a model request
+   that cannot fit the scoring model's context window fails in ``enforce``.
 5. **Private policy.** The default v8 manifest performs bounded Luna source
    review after health. A rotating
    private manifest may use timing, random-control, fingerprint, and behavioral
@@ -54,6 +57,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import secrets
 import shutil
@@ -72,7 +76,20 @@ from uuid import UUID
 
 import httpx
 
+from ditto_screener import tool_catalog_probe
 from ditto_screener.adjudicator import build_adjudicator
+from ditto_screener.cathedral_build import (
+    INFRASTRUCTURE_DETAIL_PREFIX as CATHEDRAL_INFRA_PREFIX,
+)
+from ditto_screener.cathedral_build import (
+    CathedralBuilder,
+    CathedralBuildRejected,
+    CathedralBuildSettings,
+    CathedralBuildTimedOut,
+    CathedralImageTooLarge,
+    CathedralInfrastructureError,
+    CathedralLeaseExpired,
+)
 from ditto_screener.errors import ScreenedImageUploadUnavailable
 from ditto_screener.fake_gateway import LOCKED_HARNESS_MODEL, tool_capability
 from ditto_screener.heartbeat import (
@@ -127,7 +144,9 @@ from ditto_screening_protocol import (
     ScoredRuntimeEvidenceLease,
 )
 from ditto_screening_protocol.reason_codes import (
+    CATHEDRAL_BUILD_INFRASTRUCTURE,
     DOCKER_BUILD_INFRASTRUCTURE,
+    EXECUTOR_ISOLATION_UNAVAILABLE,
     IMAGE_UPLOAD_PLATFORM_UNAVAILABLE,
 )
 from ditto_screening_protocol.reason_codes import (
@@ -199,6 +218,8 @@ _MAX_ARCHIVE_MEMBERS = 20_000
 _MAX_SCREENED_IMAGE_BYTES = runtime_envelope().screened_image_bytes
 _IMAGE_EXPORT_DISK_RESERVE_BYTES = 256 * 1024**2
 _IMAGE_HASH_CHUNK_BYTES = 8 * 1024**2
+# Hard cap on one ``docker image save``; the renewable lease bounds it too.
+_IMAGE_EXPORT_TIMEOUT_SECONDS = 600.0
 _MAX_CANARY_RESPONSE_BYTES = 64 * 1024
 # Sidecar exit codes. The probe script maps each failure shape to its own code
 # so a caller can tell a harness HTTP status from a transport failure without
@@ -493,8 +514,99 @@ class _ScreenedImageExportError(RuntimeError):
     """The host could not export an otherwise passing screened image."""
 
 
+_VOLUMES_DETAIL_PREFIX = "image declares writable volumes"
+_NONROOT_USER_DETAIL_PREFIX = "image does not declare a non-root USER"
+_IMAGE_TOO_LARGE_PREFIX = "[image too large] "
+
+
+def _is_zero_id(part: str) -> bool:
+    """Return True when ``part`` is an integer representation of UID/GID 0."""
+    try:
+        return int(part, 10) == 0
+    except ValueError:
+        return False
+
+
+def _validate_image_user_config(raw_user: str) -> str | None:
+    """Validate Docker image ``Config.User`` is an explicit non-root user.
+
+    Accepts non-zero numeric IDs (``65532:65532``, ``10001``) and named
+    non-root users (``dittobench:dittobench``, ``nonroot``) so existing starter-kit
+    forks remain compatible, while rejecting empty, root, or zero UID/GID configs.
+    Returns ``None`` when valid, or an actionable rejection detail otherwise.
+    """
+    spec = raw_user.strip()
+    if not spec or any(ch.isspace() for ch in spec):
+        return (
+            f"{_NONROOT_USER_DETAIL_PREFIX} (found {raw_user.strip()!r}); "
+            "add a non-root USER (for example 'USER 65532:65532') to the "
+            "runtime stage of your Dockerfile"
+        )
+    parts = spec.split(":")
+    if len(parts) > 2 or any(not part for part in parts):
+        return (
+            f"{_NONROOT_USER_DETAIL_PREFIX} (invalid USER {spec!r}); "
+            "add a non-root USER (for example 'USER 65532:65532') to the "
+            "runtime stage of your Dockerfile"
+        )
+    user_part = parts[0]
+    group_part = parts[1] if len(parts) == 2 else None
+    if user_part.lower() == "root" or _is_zero_id(user_part):
+        return (
+            f"{_NONROOT_USER_DETAIL_PREFIX} (found {spec!r}); "
+            "add a non-root USER (for example 'USER 65532:65532') to the "
+            "runtime stage of your Dockerfile"
+        )
+    if group_part is not None and (
+        group_part.lower() == "root" or _is_zero_id(group_part)
+    ):
+        return (
+            f"{_NONROOT_USER_DETAIL_PREFIX} (found {spec!r}); "
+            "add a non-root USER (for example 'USER 65532:65532') to the "
+            "runtime stage of your Dockerfile"
+        )
+    return None
+
+
 class _LeaseDeadlineError(TimeoutError):
     """An image export/publication operation exhausted the screening lease."""
+
+
+async def _await_within_lease[T](
+    start: Callable[[], Awaitable[T]], deadline: Deadline, stage: str
+) -> T:
+    """Await ``start()`` until it finishes or the lease expires.
+
+    The expiry is re-read while waiting, so heartbeat renewals of a
+    :class:`LeaseDeadline` extend the stage instead of a budget snapshot taken
+    when it began. Expiry cancels the operation and raises
+    :class:`_LeaseDeadlineError`; an already expired lease never starts it.
+    """
+    if deadline is None:
+        return await start()
+    loop = asyncio.get_running_loop()
+
+    def lease_remaining() -> float:
+        expires_at = (
+            deadline.expires_at if isinstance(deadline, LeaseDeadline) else deadline
+        )
+        return expires_at - loop.time()
+
+    if lease_remaining() <= 0:
+        raise _LeaseDeadlineError(f"lease expired before {stage}")
+    operation = asyncio.ensure_future(start())
+    try:
+        while True:
+            remaining = lease_remaining()
+            if remaining <= 0:
+                raise _LeaseDeadlineError(f"lease expired during {stage}")
+            done, _ = await asyncio.wait({operation}, timeout=min(15.0, remaining))
+            if done:
+                return operation.result()
+    finally:
+        if not operation.done():
+            operation.cancel()
+        await asyncio.gather(operation, return_exceptions=True)
 
 
 @dataclass(frozen=True)
@@ -508,6 +620,8 @@ class _AuditRuntime:
     provider: Literal["platform", "chutes"] = _PRIMARY_HARNESS_PROVIDER
     seed_probe: _SeedProbe | None = None
     """Shadow-mode ``/seed`` observation; ``None`` when the probe is off."""
+    tool_catalog_probe: tool_catalog_probe.ProbeVerdict | None = None
+    """Shadow-mode tool-catalog observation; ``None`` when it did not run."""
     tool_route: str = ""
     tool_key: bytes = b""
 
@@ -771,20 +885,18 @@ def _mib(value: int) -> str:
     return f"{value / (1024 * 1024):.0f} MiB"
 
 
-def _with_seed_probe_evidence(
-    decision: ScreeningDecision, probe: _SeedProbe | None
-) -> ScreeningDecision:
-    """Record the ``/seed`` observation without changing the outcome.
+def _seed_probe_records(probe: _SeedProbe | None) -> list[PolicyEvidence]:
+    """The ``/seed`` observation as additive evidence records.
 
-    Two additive records. The failure class is what shadow mode exists for:
-    operators can see how many images would fail the seeding contract, and on
-    which class, before any deployment promotes the probe to ``enforce``. The
+    Two records. The failure class is what shadow mode exists for: operators
+    can see how many images would fail the seeding contract, and on which
+    class, before any deployment promotes the probe to ``enforce``. The
     envelope sample is recorded for passing images too, because the question a
     cap raises -- whether the fleet's images are anywhere near it -- cannot be
     answered from rejections alone.
     """
     if probe is None:
-        return decision
+        return []
     records = []
     if not probe.passed:
         records.append(PolicyEvidence("stable-core", probe.code, probe.detail[:240]))
@@ -795,14 +907,54 @@ def _with_seed_probe_evidence(
         records.append(
             PolicyEvidence("stable-core", "seed-envelope-usage", summary[:240])
         )
+    return records
+
+
+def _tool_catalog_probe_records(
+    probe: tool_catalog_probe.ProbeVerdict | None,
+) -> list[PolicyEvidence]:
+    """The tool-catalog measurement as additive evidence records.
+
+    The measurement is recorded for passing images too: how far the fleet's
+    harnesses sit from the context window is what decides when ``enforce``
+    is safe, and rejections alone cannot show it.
+    """
+    if probe is None:
+        return []
+    records = []
+    if not probe.passed:
+        records.append(PolicyEvidence("stable-core", probe.code, probe.detail[:240]))
+    records.append(
+        PolicyEvidence(
+            "stable-core", tool_catalog_probe.OBSERVATION_CODE, probe.observation
+        )
+    )
+    return records
+
+
+def _with_probe_evidence(
+    decision: ScreeningDecision, records: Sequence[PolicyEvidence]
+) -> ScreeningDecision:
+    """Append probe records without changing the outcome, capping once.
+
+    ScreeningDecision rejects more than _MAX_EVIDENCE records, so reserve the
+    room every probe's records take in a single cut instead of assuming one
+    free slot: a saturated decision plus failure classes plus measurements
+    would otherwise raise before the worker could submit any verdict at all,
+    and capping per probe would let a later probe evict an earlier one's.
+    """
     if not records:
         return decision
-    # ScreeningDecision rejects more than _MAX_EVIDENCE records, so reserve the
-    # room these take instead of assuming one free slot: a saturated decision
-    # plus a failure class plus an envelope sample would otherwise raise before
-    # the worker could submit any verdict at all.
-    keep = max(0, _MAX_EVIDENCE - len(records))
-    return replace(decision, evidence=(*decision.evidence[:keep], *records))
+    tail = tuple(records)[-_MAX_EVIDENCE:]
+    keep = max(0, _MAX_EVIDENCE - len(tail))
+    return replace(decision, evidence=(*decision.evidence[:keep], *tail))
+
+
+def _with_seed_probe_evidence(
+    decision: ScreeningDecision, probe: _SeedProbe | None
+) -> ScreeningDecision:
+    """Record the ``/seed`` observation without changing the outcome."""
+    return _with_probe_evidence(decision, _seed_probe_records(probe))
 
 
 def _gateway_call_count(path: str) -> int:
@@ -844,14 +996,22 @@ def _prepare_gateway_state() -> tuple[str, str]:
         fd = os.open(state_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(fd)
         os.chmod(state_file, 0o622)
-        events_file = Path(state_dir) / "semantic-events"
-        fd = os.open(events_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-        os.chmod(events_file, 0o622)
+        for name in ("semantic-events", _GATEWAY_REQUEST_LOG):
+            appendable = Path(state_dir) / name
+            fd = os.open(appendable, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+            os.chmod(appendable, 0o622)
     except Exception:
         shutil.rmtree(state_dir, ignore_errors=True)
         raise
     return state_dir, state_file
+
+
+# The gateway appends one measurement per forwarded model request here; the
+# worker reads the lines the tool-catalog probe added.
+_GATEWAY_REQUEST_LOG = "model-requests"
+_TOOL_CATALOG_RUN_FILE = "tool-catalog-run.json"
+_MAX_REQUEST_LOG_BYTES = 64 * 1024
 
 
 def _set_semantic_probe(state_file: str, probe: Mapping[str, object]) -> bool:
@@ -1175,6 +1335,12 @@ class BuildGate:
     ) -> None:
         self._config = config
         self._client = client
+        # Optional client for the Cathedral API (tests inject a mock transport);
+        # None makes each sealed build open its own.
+        self._cathedral_client: httpx.AsyncClient | None = None
+        # Idempotency key -> room id, so one attempt never starts two paid rooms
+        # in this process.
+        self._cathedral_rooms: dict[str, str] = {}
         self._policy = policy
         self._journal = journal
         self._static_preflight_audit = StaticPreflightAuditJournal(
@@ -1193,6 +1359,7 @@ class BuildGate:
         self._probe_battery_reports: dict[UUID, dict[str, Any]] = {}
         self._executor_verified = False
         self._capture_enforce_result = capture_enforce_result
+        self._sidecar_auth_tokens: dict[str, str] = {}
         self._configure_source_reviewer(config)
 
     def _configure_source_reviewer(self, config: ScreenerConfig) -> None:
@@ -1584,6 +1751,20 @@ class BuildGate:
 
             preflight_clearance: SourceReviewObservation | None = None
 
+            # Verify required rootless Docker isolation before any paid
+            # pre-execution source review or build runs (policy-only rescreens
+            # reuse a retained image and never invoke local Docker).
+            if (
+                not policy_only
+                and (
+                    executor_decision := await self._ensure_executor_ready(
+                        deadline=deadline, policy_version=policy_version
+                    )
+                )
+                is not None
+            ):
+                return executor_decision
+
             # The mechanical lane deliberately skips source / pre-execution
             # review (the static lead and agentic reviewer): no lead is
             # resolved, no reviewer is launched, and the policy receives no
@@ -1811,19 +1992,19 @@ class BuildGate:
             remaining = self._lease_remaining(deadline)
             if remaining is not None:
                 build_timeout = min(build_timeout, remaining)
+            # The Cathedral build is bounded by its own limit and the live
+            # lease (polled each round), never by the lease left right now.
             started = asyncio.get_running_loop().time()
             built = False
             build_detail = ""
             built_image_id: str | None = None
             if preverified_image is not None:
-                executor_error = await self._verify_executor()
-                if executor_error is not None:
-                    return core_decision(
-                        ScreeningOutcome.RETRYABLE_INFRA,
-                        code="executor-isolation-unavailable",
-                        summary="screener executor isolation is unavailable",
-                        detail=f"screener error: {executor_error}",
+                if (
+                    executor_decision := await self._ensure_executor_ready(
+                        deadline=deadline, policy_version=policy_version
                     )
+                ) is not None:
+                    return executor_decision
                 used_local_docker = True
                 image_path, expected_image_id = preverified_image
                 if not self._replay_image_config_matches(image_path, expected_image_id):
@@ -1845,21 +2026,29 @@ class BuildGate:
                     assert record_preverified_image is not None
                     await record_preverified_image()
             if not built and preverified_image is None:
-                executor_error = await self._verify_executor()
-                if executor_error is not None:
-                    return core_decision(
-                        ScreeningOutcome.RETRYABLE_INFRA,
-                        code="executor-isolation-unavailable",
-                        summary="screener executor isolation is unavailable",
-                        detail=f"screener error: {executor_error}",
+                if (
+                    executor_decision := await self._ensure_executor_ready(
+                        deadline=deadline, policy_version=policy_version
                     )
+                ) is not None:
+                    return executor_decision
                 used_local_docker = True
-                built, build_detail, built_image_id = await self._build(
-                    tmp_path,
-                    build_tag,
-                    timeout=self._config.build_timeout_seconds,
-                    deadline=deadline,
-                )
+                if self._config.build_backend == "cathedral":
+                    built, build_detail, built_image_id = await self._build_cathedral(
+                        tmp_path,
+                        agent_id=agent_id,
+                        attempt_id=attempt_id,
+                        build_tag=build_tag,
+                        timeout=self._config.build_timeout_seconds,
+                        deadline=deadline,
+                    )
+                else:
+                    built, build_detail, built_image_id = await self._build(
+                        tmp_path,
+                        build_tag,
+                        timeout=self._config.build_timeout_seconds,
+                        deadline=deadline,
+                    )
             build_elapsed_ms = round(
                 (asyncio.get_running_loop().time() - started) * 1000
             )
@@ -1870,6 +2059,24 @@ class BuildGate:
                         code="replay-image-load-failed",
                         summary="verified replay image could not be loaded",
                         detail=f"screener error: {build_detail}",
+                    )
+                if self._config.build_backend == "cathedral" and (
+                    build_detail.startswith(CATHEDRAL_INFRA_PREFIX)
+                ):
+                    # Cathedral's failures, including its time-outs, are never
+                    # the miner's: not docker-build and not docker-build-timeout.
+                    return core_decision(
+                        ScreeningOutcome.RETRYABLE_INFRA,
+                        code=CATHEDRAL_BUILD_INFRASTRUCTURE,
+                        summary="Cathedral sealed build infrastructure failed",
+                        detail=f"screener error: {build_detail}",
+                    )
+                if build_detail.startswith(_IMAGE_TOO_LARGE_PREFIX):
+                    return core_decision(
+                        ScreeningOutcome.DETERMINISTIC_REJECT,
+                        code="screened-image-too-large",
+                        summary="screened Docker image exceeded the archive size limit",
+                        detail=build_detail.removeprefix(_IMAGE_TOO_LARGE_PREFIX),
                     )
                 if build_detail.startswith("[timeout after"):
                     return core_decision(
@@ -1965,6 +2172,7 @@ class BuildGate:
                 gateway_container=gateway_container,
                 network=network,
                 gateway_state_dir=gateway_state_dir,
+                bench_version=bench_version,
                 progress=report,
             )
             health_elapsed_ms = round(
@@ -1990,7 +2198,10 @@ class BuildGate:
                     summary="screening runtime infrastructure failed"
                     if serve_result.retryable
                     else (
-                        "container did not satisfy the seeding contract"
+                        "harness model request does not fit the scoring "
+                        "model's context window"
+                        if serve_result.code == tool_catalog_probe.CONTEXT_OVERFLOW_CODE
+                        else "container did not satisfy the seeding contract"
                         if serve_result.code
                         else "container did not satisfy the health contract"
                     ),
@@ -2137,8 +2348,14 @@ class BuildGate:
                 )
             # Shadow mode observes only: the seeding signal is recorded as
             # evidence beside the outcome the policy already reached.
-            decision = _with_seed_probe_evidence(
-                decision, active_audit_runtime.seed_probe
+            decision = _with_probe_evidence(
+                decision,
+                [
+                    *_tool_catalog_probe_records(
+                        active_audit_runtime.tool_catalog_probe
+                    ),
+                    *_seed_probe_records(active_audit_runtime.seed_probe),
+                ],
             )
             self._journal.record(context=context, decision=decision)
             held_source_review = is_held_source_review(decision)
@@ -2206,14 +2423,10 @@ class BuildGate:
                         detail=f"screener error: image export failed: {error}",
                     )
                 try:
-                    remaining = self._lease_remaining(image_deadline)
-                    if remaining is None:
-                        await image_publisher(image)
-                    elif remaining <= 0:
-                        raise _LeaseDeadlineError
-                    else:
-                        async with asyncio.timeout(remaining):
-                            await image_publisher(image)
+                    publisher = image_publisher
+                    await _await_within_lease(
+                        lambda: publisher(image), image_deadline, "image upload"
+                    )
                 except (TimeoutError, _LeaseDeadlineError):
                     if held_source_review:
                         return decision
@@ -2929,11 +3142,20 @@ class BuildGate:
                     "insufficient temporary disk for screened image export "
                     f"(need {required_bytes} bytes, have {free_bytes})"
                 )
-            export_timeout = self._lease_timeout(deadline, 600.0, "image export")
+            # The 600s cap is fixed. The lease is re-read while ``docker save``
+            # runs, so heartbeat renewals extend it past the stage-start budget.
+            self._lease_timeout(deadline, _IMAGE_EXPORT_TIMEOUT_SECONDS, "image export")
             code, output = await self._run(
                 ["image", "save", "--output", path, image_id],
-                timeout=export_timeout,
+                timeout=_IMAGE_EXPORT_TIMEOUT_SECONDS,
+                deadline=deadline,
             )
+            lease_remaining = self._lease_remaining(deadline)
+            if code == 124 and (
+                output.startswith("[lease expired after")
+                or (lease_remaining is not None and lease_remaining <= 0)
+            ):
+                raise _LeaseDeadlineError(f"lease expired during image export {output}")
             if code != 0:
                 raise _ScreenedImageExportError(
                     f"docker image export failed: {_log_tail(output)}"
@@ -3183,26 +3405,124 @@ class BuildGate:
                     paths.append(name)
         return digest.hexdigest(), tuple(paths)
 
-    async def _verify_executor(self) -> str | None:
-        """Fail closed when deployment policy requires a rootless daemon."""
+    # Bounded readiness retry when rootless Docker is waking up or restarting
+    # after a claim is already held. A reachable daemon returning valid JSON
+    # without ``rootless`` is a misconfigured socket and fails closed at once.
+    _EXECUTOR_VERIFY_MAX_ATTEMPTS = 5
+    _EXECUTOR_VERIFY_BASE_BACKOFF_SECONDS = 1.0
+    _EXECUTOR_VERIFY_MAX_BACKOFF_SECONDS = 8.0
+    _EXECUTOR_VERIFY_PROBE_TIMEOUT_SECONDS = 15.0
+    _EXECUTOR_VERIFY_LEASE_EXHAUSTED = object()
+
+    async def _ensure_executor_ready(
+        self,
+        *,
+        deadline: Deadline = None,
+        policy_version: int = SCREENING_POLICY_VERSION,
+    ) -> ScreeningDecision | None:
+        """Verify rootless isolation, routing lease exhaustion to operator retry.
+
+        Only genuine Docker isolation failures emit
+        ``EXECUTOR_ISOLATION_UNAVAILABLE`` (``FLEET_INFRA``). Running out of
+        lease budget before or during readiness retries routes through
+        ``lease-budget-exhausted`` (``OPERATOR_RETRY``) so an exhausted lease
+        never enters automatic fleet retries or marks a healthy worker unready.
+        """
+        result = await self._verify_executor(deadline=deadline)
+        if result is None:
+            return None
+        if result is self._EXECUTOR_VERIFY_LEASE_EXHAUSTED:
+            exhausted = self._lease_exhausted(
+                deadline, "executor verification", policy_version=policy_version
+            )
+            if exhausted is not None:
+                return exhausted
+            return make_core_decision(
+                ScreeningOutcome.RETRYABLE_INFRA,
+                code="lease-budget-exhausted",
+                summary="screening lease budget exhausted before completion",
+                detail=(
+                    "screener error: lease budget exhausted during "
+                    "executor verification"
+                ),
+                policy_version=policy_version,
+            )
+        assert isinstance(result, str)
+        return make_core_decision(
+            ScreeningOutcome.RETRYABLE_INFRA,
+            code=EXECUTOR_ISOLATION_UNAVAILABLE,
+            summary="screener executor isolation is unavailable",
+            detail=f"screener error: {result}",
+            policy_version=policy_version,
+        )
+
+    async def _verify_executor(
+        self, *, deadline: Deadline = None
+    ) -> str | object | None:
+        """Wait with bounded backoff for a waking rootless daemon; fail closed."""
         if not self._config.require_rootless_docker or self._executor_verified:
             return None
-        code, output = await self._run(
-            ["info", "--format", "{{json .SecurityOptions}}"], timeout=15.0
+        last_error = "rootless Docker readiness probe did not run"
+        attempts = 0
+        for attempt in range(1, self._EXECUTOR_VERIFY_MAX_ATTEMPTS + 1):
+            remaining = self._lease_remaining(deadline)
+            if remaining is not None and remaining <= _LEASE_MIN_STAGE_SECONDS:
+                return self._EXECUTOR_VERIFY_LEASE_EXHAUSTED
+            probe_timeout = self._EXECUTOR_VERIFY_PROBE_TIMEOUT_SECONDS
+            if remaining is not None:
+                probe_timeout = min(probe_timeout, max(1.0, remaining))
+            attempts = attempt
+            code, output = await self._run(
+                ["info", "--format", "{{json .SecurityOptions}}"],
+                timeout=probe_timeout,
+                deadline=deadline,
+            )
+            if code == 124 and output.startswith("[lease expired after"):
+                return self._EXECUTOR_VERIFY_LEASE_EXHAUSTED
+            if code != 0:
+                last_error = (
+                    f"could not inspect Docker security options: {_log_tail(output)}"
+                )
+            else:
+                try:
+                    options = json.loads(output)
+                except json.JSONDecodeError:
+                    last_error = "Docker returned invalid security options"
+                else:
+                    if not isinstance(options, list):
+                        last_error = "Docker returned invalid security options"
+                    elif any(
+                        isinstance(option, str) and "rootless" in option.casefold()
+                        for option in options
+                    ):
+                        self._executor_verified = True
+                        return None
+                    else:
+                        return "Docker endpoint is not rootless"
+            if attempt < self._EXECUTOR_VERIFY_MAX_ATTEMPTS:
+                delay = min(
+                    self._EXECUTOR_VERIFY_MAX_BACKOFF_SECONDS,
+                    self._EXECUTOR_VERIFY_BASE_BACKOFF_SECONDS * (2 ** (attempt - 1)),
+                )
+                remaining_after = self._lease_remaining(deadline)
+                if remaining_after is not None:
+                    usable = remaining_after - _LEASE_MIN_STAGE_SECONDS
+                    if usable <= 0:
+                        return self._EXECUTOR_VERIFY_LEASE_EXHAUSTED
+                    delay = min(delay, usable)
+                logger.warning(
+                    "rootless Docker isolation unavailable (attempt %d/%d); "
+                    "retrying in %.1fs: %s",
+                    attempt,
+                    self._EXECUTOR_VERIFY_MAX_ATTEMPTS,
+                    delay,
+                    last_error,
+                )
+                await asyncio.sleep(delay)
+        return (
+            f"rootless Docker isolation remained unavailable after "
+            f"{attempts} attempts: {last_error}"
         )
-        if code != 0:
-            return f"could not inspect Docker security options: {_log_tail(output)}"
-        try:
-            options = json.loads(output)
-        except json.JSONDecodeError:
-            return "Docker returned invalid security options"
-        if not isinstance(options, list) or not any(
-            isinstance(option, str) and "rootless" in option.casefold()
-            for option in options
-        ):
-            return "Docker endpoint is not rootless"
-        self._executor_verified = True
-        return None
 
     async def _build(
         self,
@@ -3221,6 +3541,10 @@ class BuildGate:
         os.close(fd)
         os.unlink(iid_path)
         args = [
+            # Debian 12's Docker CLI does not delegate `docker build` to
+            # Buildx, even when the plugin is installed. Select it explicitly
+            # so --load and the other BuildKit options work on both hosts.
+            "buildx",
             "build",
             # The screener immediately inspects, runs, and exports this image
             # through the local daemon. Buildx can otherwise leave a successful
@@ -3298,31 +3622,11 @@ class BuildGate:
                     )
                 if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
                     return False, "docker image inspect returned invalid image id", None
-                inspect_code, volumes = await self._run(
-                    [
-                        "image",
-                        "inspect",
-                        "--format",
-                        "{{if .Config.Volumes}}declared{{end}}",
-                        image_id,
-                    ],
-                    timeout=min(timeout, 30.0),
+                policy_ok, policy_detail = await self._inspect_image_policy(
+                    image_id, timeout=min(timeout, 30.0)
                 )
-                if inspect_code != 0:
-                    return (
-                        False,
-                        f"docker image inspect failed: {_log_tail(volumes)}",
-                        None,
-                    )
-                if volumes.strip() == "declared":
-                    return (
-                        False,
-                        "image declares writable volumes; harness images must use "
-                        "only the validator-owned bounded /tmp tmpfs",
-                        None,
-                    )
-                if volumes.strip():
-                    return False, "docker image inspect returned invalid output", None
+                if not policy_ok:
+                    return False, policy_detail, None
                 return True, "", image_id
         finally:
             with contextlib.suppress(OSError):
@@ -3344,14 +3648,139 @@ class BuildGate:
             )
         return False, f"Docker build failed: {_log_tail(out)}", None
 
+    async def _build_cathedral(
+        self,
+        tar_path: str,
+        *,
+        agent_id: object,
+        attempt_id: object,
+        build_tag: str,
+        timeout: float,
+        deadline: Deadline,
+    ) -> tuple[bool, str, str | None]:
+        """Build in a Cathedral sealed room; same triple as :meth:`_build`.
+
+        ``timeout`` is Ditto's own build limit. Failures map like a local
+        build's: a Dockerfile failure, Ditto's time limit (when the room could
+        honour it in full) and declared volumes are the miner's; every
+        Cathedral-side failure is infrastructure.
+        """
+        config = self._config
+        assert config.cathedral_api_key_file is not None
+        builder = CathedralBuilder(
+            CathedralBuildSettings(
+                api_url=config.cathedral_api_url,
+                api_key_file=config.cathedral_api_key_file,
+                team_id=config.cathedral_team_id,
+                template=config.cathedral_template,
+                builder_image=config.cathedral_builder_image,
+                builder_digest=config.cathedral_builder_digest,
+                memory=config.cathedral_build_memory,
+                max_spend_usd=config.cathedral_max_spend_usd,
+                receipt_dir=config.cathedral_receipt_dir,
+                tenancy=config.cathedral_tenancy,
+                dedicated_hotel=config.cathedral_dedicated_hotel,
+            ),
+            client=self._cathedral_client,
+            rooms=self._cathedral_rooms,
+        )
+
+        def infra(detail: str) -> tuple[bool, str, str | None]:
+            return False, CATHEDRAL_INFRA_PREFIX + detail, None
+
+        archive_path: str | None = None
+        portable_path: str | None = None
+        try:
+            built = await builder.build(
+                tar_path,
+                agent_id=agent_id,
+                attempt_id=attempt_id,
+                timeout=timeout,
+                max_archive_bytes=_MAX_SCREENED_IMAGE_BYTES,
+                disk_reserve_bytes=_IMAGE_EXPORT_DISK_RESERVE_BYTES,
+                lease_remaining=lambda: self._lease_remaining(deadline),
+            )
+            archive_path = built.archive_path
+            # Docker 25+ saves an OCI layout; normalize to the portable
+            # contract the config check and the loader expect.
+            fd, portable_path = tempfile.mkstemp(
+                prefix="ditto-portable-image-", suffix=".tar"
+            )
+            os.close(fd)
+            try:
+                portable = await asyncio.to_thread(
+                    self._portable_image_archive,
+                    archive_path,
+                    portable_path,
+                    deadline=deadline,
+                )
+            except _LeaseDeadlineError as error:
+                return False, f"[lease expired after build: {error}]", None
+            except _ScreenedImageTooLargeError as error:
+                return False, _IMAGE_TOO_LARGE_PREFIX + str(error), None
+            except _ScreenedImageExportError as error:
+                return infra(f"image archive is not usable: {error}")
+            if portable.image_id != built.image_id or not await asyncio.to_thread(
+                self._replay_image_config_matches, portable.path, built.image_id
+            ):
+                return infra("image archive config differs from the reported image ID")
+            loaded, detail, image_id = await self._load_remote_image(
+                portable.path,
+                built.image_id,
+                timeout=min(timeout, 120.0),
+                tag_as=build_tag,
+            )
+            if not loaded:
+                if detail.startswith(
+                    (_VOLUMES_DETAIL_PREFIX, _NONROOT_USER_DETAIL_PREFIX)
+                ):
+                    # The miner's image, same reject as a local build.
+                    return False, detail, None
+                return infra(detail)
+            if image_id != built.image_id:
+                return infra("loaded image ID differs from the reported image ID")
+            return True, "", image_id
+        except CathedralBuildRejected as rejected:
+            return False, f"Docker build failed: {_log_tail(rejected.stdout)}", None
+        except CathedralImageTooLarge as too_large:
+            return False, _IMAGE_TOO_LARGE_PREFIX + str(too_large), None
+        except CathedralBuildTimedOut as timed_out:
+            return (
+                False,
+                f"[timeout after {timed_out.limit}s] sealed build exceeded the "
+                "build time limit",
+                None,
+            )
+        except CathedralLeaseExpired as lapsed:
+            return (
+                False,
+                f"[lease expired after {lapsed.elapsed:g}s] sealed build did not "
+                "finish before the lease ended",
+                None,
+            )
+        except CathedralInfrastructureError as error:
+            return infra(str(error))
+        except OSError as error:
+            return infra(f"local filesystem error ({type(error).__name__})")
+        finally:
+            for leftover in (archive_path, portable_path):
+                if leftover is not None:
+                    with contextlib.suppress(OSError):
+                        os.unlink(leftover)
+
     async def _load_remote_image(
         self,
         path: str,
         tag: str,
         *,
         timeout: float,
+        tag_as: str | None = None,
     ) -> tuple[bool, str, str | None]:
-        """Import a Platform-verified Kaniko archive into the local daemon."""
+        """Import a Platform-verified Kaniko archive into the local daemon.
+
+        ``tag_as`` tags the loaded image right away, so teardown's ``rmi`` of
+        that tag removes it on every later path (including the VOLUME reject).
+        """
         code, output = await self._run(
             ["image", "load", "--input", path], timeout=timeout
         )
@@ -3364,6 +3793,29 @@ class BuildGate:
         image_id = image_id.strip()
         if inspect_code != 0 or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
             return False, "docker image inspect failed after remote load", None
+        if tag_as is not None:
+            tag_code, tag_output = await self._run(
+                ["image", "tag", image_id, tag_as], timeout=30.0
+            )
+            if tag_code != 0:
+                return False, f"docker image tag failed: {_log_tail(tag_output)}", None
+        policy_ok, policy_detail = await self._inspect_image_policy(
+            image_id,
+            timeout=min(timeout, 30.0),
+            error_suffix=" after remote load",
+        )
+        if not policy_ok:
+            return False, policy_detail, None
+        return True, "", image_id
+
+    async def _inspect_image_policy(
+        self,
+        image_id: str,
+        *,
+        timeout: float,
+        error_suffix: str = "",
+    ) -> tuple[bool, str]:
+        """Verify built/loaded image metadata satisfies admission policy."""
         inspect_code, volumes = await self._run(
             [
                 "image",
@@ -3372,20 +3824,39 @@ class BuildGate:
                 "{{if .Config.Volumes}}declared{{end}}",
                 image_id,
             ],
-            timeout=min(timeout, 30.0),
+            timeout=timeout,
         )
         if inspect_code != 0:
-            return False, "docker image inspect failed after remote load", None
+            if error_suffix:
+                return False, f"docker image inspect failed{error_suffix}"
+            return False, f"docker image inspect failed: {_log_tail(volumes)}"
         if volumes.strip() == "declared":
             return (
                 False,
-                "image declares writable volumes; harness images must use only "
+                _VOLUMES_DETAIL_PREFIX + "; harness images must use only "
                 "the validator-owned bounded /tmp tmpfs",
-                None,
             )
         if volumes.strip():
-            return False, "docker image inspect returned invalid output", None
-        return True, "", image_id
+            return False, "docker image inspect returned invalid output"
+
+        user_code, user_out = await self._run(
+            [
+                "image",
+                "inspect",
+                "--format",
+                "{{.Config.User}}",
+                image_id,
+            ],
+            timeout=timeout,
+        )
+        if user_code != 0:
+            if error_suffix:
+                return False, f"docker image inspect failed{error_suffix}"
+            return False, f"docker image inspect failed: {_log_tail(user_out)}"
+        user_error = _validate_image_user_config(user_out)
+        if user_error is not None:
+            return False, user_error
+        return True, ""
 
     @staticmethod
     def _replay_image_config_matches(path: str, expected_image_id: str) -> bool:
@@ -3430,6 +3901,7 @@ class BuildGate:
         gateway_container: str,
         network: str,
         gateway_state_dir: str,
+        bench_version: int,
         progress: Callable[[ScreenerProgressStage], None] | None = None,
     ) -> tuple[_StageResult, _AuditRuntime | None]:
         """Run the image and await health against the isolated fake gateway."""
@@ -3453,6 +3925,7 @@ class BuildGate:
         if not started:
             return _StageResult(False, detail, retryable=True), None
 
+        self._sidecar_auth_tokens[gateway_container] = secrets.token_hex(32)
         serve_result = await self._start_harness(
             tag,
             container,
@@ -3497,8 +3970,35 @@ class BuildGate:
                     ),
                     None,
                 )
-        # Production v6 intentionally stops here. No synthetic POST /run is
-        # issued unless a private policy selector explicitly chooses an audit.
+        # A v18+ scored case offers up to the contract's maximum catalog. One
+        # discarded /run at that size shows whether the harness's model request
+        # still fits the scoring model's context window (DITTO-2564).
+        catalog_probe: tool_catalog_probe.ProbeVerdict | None = None
+        if self._config.tool_catalog_probe_mode != "off" and (
+            tool_catalog_probe.applies_to(bench_version)
+        ):
+            catalog_probe = await self._probe_tool_catalog(
+                harness_base,
+                probe_container=gateway_container,
+                gateway_state_dir=gateway_state_dir,
+                bench_version=bench_version,
+                tool_route=tool_route,
+                tool_key=tool_key,
+                timeout=min(
+                    self._config.tool_catalog_probe_timeout_seconds,
+                    self._config.run_timeout_seconds,
+                ),
+            )
+            if (
+                not catalog_probe.passed
+                and self._config.tool_catalog_probe_mode == "enforce"
+            ):
+                return (
+                    _StageResult(False, catalog_probe.detail, code=catalog_probe.code),
+                    None,
+                )
+        # Production v6 intentionally stops here. No other synthetic POST /run
+        # is issued unless a private policy selector explicitly chooses an audit.
         return (
             _StageResult(True, ""),
             _AuditRuntime(
@@ -3507,6 +4007,7 @@ class BuildGate:
                 oracle_answer=oracle_answer,
                 gateway_state_file=str(Path(gateway_state_dir) / "model-called"),
                 seed_probe=seed_probe,
+                tool_catalog_probe=catalog_probe,
                 tool_route=tool_route,
                 tool_key=tool_key,
             ),
@@ -3581,8 +4082,11 @@ class BuildGate:
             "--log-opt",
             "compress=false",
         ]
+        auth_token = getattr(self, "_sidecar_auth_tokens", {}).get(gateway_container)
         for key, value in self._config.smoke_env:
-            if key in gateway_env:
+            if key in gateway_env or (
+                auth_token and key == "DITTOBENCH_ORACLE_AUTH_TOKEN"
+            ):
                 continue
             run_args += ["-e", f"{key}={value}"]
         # Apply the lock last so operator smoke settings cannot route around
@@ -3596,6 +4100,8 @@ class BuildGate:
         ]
         for key, value in gateway_env.items():
             run_args += ["-e", f"{key}={value}"]
+        if auth_token:
+            run_args += ["-e", f"DITTOBENCH_ORACLE_AUTH_TOKEN={auth_token}"]
         run_args.append(tag)
         code, out = await self._run(run_args, timeout=stage_timeout)
         if code != 0:
@@ -3701,6 +4207,8 @@ class BuildGate:
                 "DITTO_FAKE_GATEWAY_SEMANTIC_CONFIG=/state/semantic-probe.json",
                 "-e",
                 "DITTO_FAKE_GATEWAY_SEMANTIC_EVENTS=/state/semantic-events",
+                "-e",
+                f"DITTO_FAKE_GATEWAY_REQUEST_LOG=/state/{_GATEWAY_REQUEST_LOG}",
                 "-e",
                 "DITTO_FAKE_GATEWAY_TLS_CERT=/state/leaf.crt",
                 "-e",
@@ -3840,6 +4348,68 @@ with socket.create_connection(('127.0.0.1', 443), 2) as raw:
             f"{seed_path} returned no response within {timeout:.0f}s ({tail}).",
         )
 
+    async def _probe_tool_catalog(
+        self,
+        harness_base: str,
+        *,
+        probe_container: str,
+        gateway_state_dir: str,
+        bench_version: int,
+        tool_route: str,
+        tool_key: bytes,
+        timeout: float,
+    ) -> tool_catalog_probe.ProbeVerdict:
+        """Offer a full-size catalog once and measure what reaches the model.
+
+        The request is a scored tool case's envelope with a freshly drawn
+        catalog, so nothing in it marks the screen. Its body is about 1 MiB,
+        past what one ``docker exec`` argument may carry, so it is staged in
+        the gateway's state directory and read there. The verdict comes from
+        the gateway's measurements alone; a failed ``/run`` proves nothing
+        about the request size and passes.
+        """
+        rng = random.SystemRandom()
+        request = _with_tool_endpoint(
+            tool_catalog_probe.run_request(
+                rng,
+                tool_catalog_probe.full_size_catalog(rng),
+                bench_version=bench_version,
+            ),
+            tool_route=tool_route,
+            tool_key=tool_key,
+        )
+        state = Path(gateway_state_dir)
+        log_path = state / _GATEWAY_REQUEST_LOG
+        run_file = state / _TOOL_CATALOG_RUN_FILE
+        try:
+            offset = log_path.stat().st_size
+            run_file.write_bytes(json.dumps(request).encode())
+            os.chmod(run_file, 0o644)
+        except OSError as error:
+            return tool_catalog_probe.ProbeVerdict(
+                True, "tool-catalog-ok", "", f"probe not staged: {error}"[:240]
+            )
+        try:
+            code, out = await self._request_from_sidecar(
+                probe_container,
+                f"{harness_base}/run",
+                payload_file=f"/state/{_TOOL_CATALOG_RUN_FILE}",
+                timeout=timeout,
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                run_file.unlink()
+        run_note = "" if code == 0 else f"/run failed: {_log_tail(out)[:80]}"
+        try:
+            with log_path.open("rb") as log:
+                log.seek(offset)
+                raw = log.read(_MAX_REQUEST_LOG_BYTES)
+        except OSError:
+            raw = b""
+        return tool_catalog_probe.judge(
+            tool_catalog_probe.parse_request_log(raw), run_note=run_note
+        )
+
     def _seed_detail_with_usage(self, probe: _SeedProbe) -> str:
         """The miner-facing reason, with what the container was using."""
         summary = probe.usage.summary(
@@ -3903,47 +4473,68 @@ with socket.create_connection(('127.0.0.1', 443), 2) as raw:
         harness_container: str | None = None,
         timeout: float | None = None,
     ) -> tuple[bool, str]:
-        """Poll the submitted container's health endpoint until the deadline."""
+        """Poll the submitted container's health endpoint until the deadline.
+
+        The deadline is wall-clock time on the monotonic loop clock, so probe
+        and inspect time count against it, and each call is capped at what is
+        left. A hung ``/health`` frees the slot after ``timeout`` seconds.
+        """
         url = f"{harness_base}{self._config.health_path}"
         deadline = self._config.run_timeout_seconds if timeout is None else timeout
-        waited = 0.0
+        loop = asyncio.get_running_loop()
+        give_up_at = loop.time() + deadline
         last = "no response"
-        while waited < deadline:
-            if probe_container is not None:
-                code, out = await self._request_from_sidecar(
-                    probe_container, url, timeout=5.0
-                )
-                if code == 0:
-                    return True, ""
-                last = _log_tail(out) or "unreachable"
-                if harness_container is not None:
-                    inspect_code, lifecycle = await self._run(
-                        [
-                            "container",
-                            "inspect",
-                            "--format",
-                            "{{.State.Status}}",
-                            harness_container,
-                        ],
-                        timeout=5.0,
-                    )
-                    lifecycle = lifecycle.strip().lower()
-                    if inspect_code == 0 and lifecycle in {"dead", "exited"}:
-                        return (
-                            False,
-                            "harness exited before its health endpoint became ready "
-                            f"({last})",
+
+        def call_timeout() -> float | None:
+            remaining = give_up_at - loop.time()
+            return min(5.0, remaining) if remaining > 0 else None
+
+        try:
+            async with asyncio.timeout_at(give_up_at) as wall_timeout:
+                while (probe_timeout := call_timeout()) is not None:
+                    if probe_container is not None:
+                        code, out = await self._request_from_sidecar(
+                            probe_container, url, timeout=probe_timeout
                         )
-            else:
-                try:
-                    resp = await self._client.get(url, timeout=5.0)
-                    if 200 <= resp.status_code < 300:
-                        return True, ""
-                    last = f"HTTP {resp.status_code}"
-                except httpx.HTTPError as e:
-                    last = type(e).__name__
-            await asyncio.sleep(_PROBE_INTERVAL_SECONDS)
-            waited += _PROBE_INTERVAL_SECONDS
+                        if code == 0:
+                            return True, ""
+                        last = _log_tail(out) or "unreachable"
+                        inspect_timeout = call_timeout()
+                        if harness_container is not None and inspect_timeout:
+                            inspect_code, lifecycle = await self._run(
+                                [
+                                    "container",
+                                    "inspect",
+                                    "--format",
+                                    "{{.State.Status}}",
+                                    harness_container,
+                                ],
+                                timeout=inspect_timeout,
+                            )
+                            lifecycle = lifecycle.strip().lower()
+                            if inspect_code == 0 and lifecycle in {"dead", "exited"}:
+                                return (
+                                    False,
+                                    "harness exited before its health endpoint "
+                                    f"became ready ({last})",
+                                )
+                    else:
+                        try:
+                            resp = await self._client.get(url, timeout=probe_timeout)
+                            if 200 <= resp.status_code < 300:
+                                return True, ""
+                            last = f"HTTP {resp.status_code}"
+                        except httpx.HTTPError as e:
+                            last = type(e).__name__
+                    sleep = min(_PROBE_INTERVAL_SECONDS, give_up_at - loop.time())
+                    if sleep > 0:
+                        await asyncio.sleep(sleep)
+        except TimeoutError:
+            if not wall_timeout.expired():
+                raise
+            # The wall-clock bound cut a probe short (httpx timeouts are per
+            # phase, so one request can outlive its own timeout).
+            pass
         return False, f"/health never healthy within {deadline:g}s ({last})"
 
     async def _run_v13_runtime_observations(
@@ -4594,24 +5185,42 @@ with socket.create_connection(('127.0.0.1', 443), 2) as raw:
         url: str,
         *,
         payload: Mapping[str, object] | None = None,
+        payload_file: str | None = None,
         timeout: float,
     ) -> tuple[int, str]:
-        """Make an HTTP request from inside the isolated Docker network."""
+        """Make an HTTP request from inside the isolated Docker network.
+
+        ``payload_file`` names a JSON body already staged in the sidecar's
+        filesystem, for a body too large to pass as a process argument.
+        """
         encoded = ""
         method = "GET"
         if payload is not None:
             encoded = base64.b64encode(json.dumps(payload).encode()).decode()
             method = "POST"
+        elif payload_file is not None:
+            # ``@`` is outside the base64 alphabet, so it cannot be misread.
+            encoded = f"@{payload_file}"
+            method = "POST"
         script = f"""\
 import base64
+import os
 import sys
 import urllib.error
 import urllib.request
 
 url, method, data, timeout_raw = sys.argv[1:5]
-body = base64.b64decode(data) if data else None
+if data.startswith("@"):
+    with open(data[1:], "rb") as staged:
+        body = staged.read()
+else:
+    body = base64.b64decode(data) if data else None
+headers = {{"Content-Type": "application/json"}}
+auth_token = os.environ.get("HARNESS_AUTH_TOKEN", "")
+if auth_token:
+    headers["Authorization"] = f"Bearer {{auth_token}}"
 request = urllib.request.Request(
-    url, data=body, method=method, headers={{"Content-Type": "application/json"}}
+    url, data=body, method=method, headers=headers
 )
 try:
     response = urllib.request.urlopen(request, timeout=float(timeout_raw))
@@ -4632,9 +5241,13 @@ if not 200 <= response.status < 300:
     raise SystemExit({_SIDECAR_HTTP_STATUS_EXIT})
 sys.stdout.buffer.write(output)
 """
-        return await self._run(
+        auth_token = getattr(self, "_sidecar_auth_tokens", {}).get(container)
+        exec_args = ["exec"]
+        if auth_token:
+            exec_args += ["-e", f"HARNESS_AUTH_TOKEN={auth_token}"]
+        code, out = await self._run(
             [
-                "exec",
+                *exec_args,
                 container,
                 "python",
                 "-c",
@@ -4646,6 +5259,9 @@ sys.stdout.buffer.write(output)
             ],
             timeout=timeout,
         )
+        if auth_token and auth_token in out:
+            out = out.replace(auth_token, "<redacted>")
+        return code, out
 
     async def _with_container_logs(
         self,
@@ -4663,9 +5279,14 @@ sys.stdout.buffer.write(output)
             _code, output = await self._run(["logs", container], timeout=15.0)
             if output.strip():
                 sections.append(f"{label} logs:\n{_log_tail(output)}")
+        auth_token = getattr(self, "_sidecar_auth_tokens", {}).get(gateway_container)
+        if auth_token:
+            detail = detail.replace(auth_token, "<redacted>")
         if not sections:
             return detail
         diagnostics = _log_tail("\n".join(sections))
+        if auth_token:
+            diagnostics = diagnostics.replace(auth_token, "<redacted>")
         logger.warning("screener container diagnostics: %s", diagnostics)
         return _detail_tail(f"{detail}\n{diagnostics}")
 
@@ -4692,6 +5313,8 @@ sys.stdout.buffer.write(output)
             )
         except Exception:  # noqa: BLE001 - teardown must never mask a result
             logger.warning("teardown issue for %s / %s", container, tag, exc_info=True)
+        finally:
+            getattr(self, "_sidecar_auth_tokens", {}).pop(gateway_container, None)
 
     # --- subprocess -------------------------------------------------------
 

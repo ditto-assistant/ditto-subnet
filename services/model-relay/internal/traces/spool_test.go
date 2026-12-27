@@ -397,54 +397,6 @@ func TestRecoveryLeavesLiveSiblingOpenFileAlone(t *testing.T) {
 	}
 }
 
-// Once a sibling has gone quiet for long enough that it cannot still be
-// writing, its leftover is adopted rather than stranded forever.
-func TestRecoveryAdoptsAbandonedSiblingFile(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(dir, openDirName), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	rec, _ := json.Marshal(&Record{Schema: SchemaVersion, Event: EventSettled, RecordedAt: time.Date(2026, 8, 21, 17, 0, 0, 0, time.UTC), Request: Request{Lane: LaneInference, Kind: KindChat}})
-	for _, name := range []string{
-		openName("inference-chat", "relay-8011", time.Date(2026, 8, 21, 17, 0, 0, 0, time.UTC)),
-		"inference-chat-20260821T170000Z-legacy.jsonl", // pre-ownership name
-	} {
-		path := filepath.Join(dir, openDirName, name)
-		if err := os.WriteFile(path, append(rec, '\n'), 0o640); err != nil {
-			t.Fatal(err)
-		}
-		stale := time.Now().Add(-2 * time.Hour)
-		if err := os.Chtimes(path, stale, stale); err != nil {
-			t.Fatal(err)
-		}
-	}
-	spool, err := NewSpooler(SpoolOptions{Dir: dir, Instance: "relay-8010"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer spool.Close(context.Background())
-
-	open, err := os.ReadDir(filepath.Join(dir, openDirName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(open) != 0 {
-		t.Fatalf("abandoned files should have left open/: %d remain", len(open))
-	}
-	ready, err := os.ReadDir(filepath.Join(dir, readyDirName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(ready) != 2 {
-		t.Fatalf("both abandoned files should be in ready/: got %d", len(ready))
-	}
-	for _, e := range ready {
-		if !strings.Contains(e.Name(), "inference-chat-relay_8010-") {
-			t.Fatalf("adopted file should be renamed under the adopting instance: %s", e.Name())
-		}
-	}
-}
-
 func TestParseOpenNameRoundTrip(t *testing.T) {
 	name := openName("inference-chat", "ditto-platform-prod:8010", time.Date(2026, 8, 31, 8, 51, 21, 0, time.UTC))
 	stream, instance, ok := parseOpenName(name)

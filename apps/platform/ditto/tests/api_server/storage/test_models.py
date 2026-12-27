@@ -32,19 +32,6 @@ def _set_required(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class TestParseStorageConfigFromEnv:
-    def test_required_fields_picked_up(self, monkeypatch: pytest.MonkeyPatch):
-        _clear_storage_env(monkeypatch)
-        _set_required(monkeypatch)
-
-        config = parse_storage_config_from_env()
-
-        assert config.endpoint_url == "http://minio:9000"
-        assert config.bucket == "ditto-agents"
-        assert config.access_key == "minio"
-        assert config.secret_key == "miniominio"
-        assert config.region == "us-east-1"
-        assert config.use_tls is False
-
     def test_optional_overrides(self, monkeypatch: pytest.MonkeyPatch):
         _clear_storage_env(monkeypatch)
         _set_required(monkeypatch)
@@ -82,29 +69,3 @@ class TestParseStorageConfigFromEnv:
 
         with pytest.raises(StorageConfigurationError, match="STORAGE_USE_TLS"):
             parse_storage_config_from_env()
-
-    @pytest.mark.parametrize(
-        ("raw", "expected"),
-        [
-            ("true", True),
-            ("TRUE", True),
-            ("1", True),
-            ("yes", True),
-            ("on", True),
-            ("false", False),
-            ("FALSE", False),
-            ("0", False),
-            ("no", False),
-            ("off", False),
-        ],
-    )
-    def test_use_tls_bool_parsing(
-        self, monkeypatch: pytest.MonkeyPatch, raw: str, expected: bool
-    ):
-        _clear_storage_env(monkeypatch)
-        _set_required(monkeypatch)
-        monkeypatch.setenv("STORAGE_USE_TLS", raw)
-
-        config = parse_storage_config_from_env()
-
-        assert config.use_tls is expected

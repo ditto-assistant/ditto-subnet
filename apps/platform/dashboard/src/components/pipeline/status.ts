@@ -12,6 +12,7 @@ import { agentLabel, fx } from "../../lib/format";
 import type {
   ActivityEntry,
   DeferredReviewTrigger,
+  EraChange,
   ReviewConclusion,
   ScoringWait,
   ValidationAttempt,
@@ -30,6 +31,7 @@ export const ACTIVITY_STATUSES: readonly string[] = [
   "evaluating",
   "below_score_floor",
   "not_queued",
+  "era_changed",
   "retired",
   "scoring_failed",
   "under_review",
@@ -122,6 +124,77 @@ export interface TerminalFailureFields {
   } | null;
 }
 
+/** The stage label for a submission an operator withdrew from the queue. */
+export const QUEUE_WITHDRAWN_LABEL = "Withdrawn · not queued";
+
+/** The field that names an operator withdrawal, from either payload. */
+export interface QueueWithdrawalFields {
+  queue_withdrawn?: boolean | null;
+}
+
+/** Whether an operator withdrawal, not the era boundary, keeps a `not_queued`
+ * row out of the active benchmark queue. */
+export function isQueueWithdrawn(
+  status: string | null | undefined,
+  entry?: QueueWithdrawalFields | null,
+): boolean {
+  return status === "not_queued" && entry?.queue_withdrawn === true;
+}
+
+// ── Era change (SN-485) ─────────────────────────────────────────────────────
+
+/** The field that names an era change, from any payload. */
+export interface EraChangeFields {
+  era_change?: EraChange | null;
+}
+
+/** The chip an `era_changed` row reads. Backroom quotes the same text in its
+ * blocking reason, so operator and miner see one label. */
+export function eraChangedLabel(entry?: EraChangeFields | null): string {
+  const bench = entry?.era_change?.bench_version;
+  return bench != null ? "Era changed · resubmit for v" + bench : "Era changed · resubmit";
+}
+
+/** The short Validation-column line for an `era_changed` row. */
+export function eraChangedProgress(entry?: EraChangeFields | null): string {
+  const scoredOn = entry?.era_change?.scored_bench_version;
+  return scoredOn != null
+    ? "Scored on v" + scoredOn + " · era changed"
+    : "Era changed · not scored";
+}
+
+/**
+ * The long-form sentence for an `era_changed` row: why it does not compete
+ * on the active bench, that nothing was rejected, and the next step. It never
+ * promises a free resubmission.
+ */
+export function eraChangedDetail(entry?: EraChangeFields | null): string {
+  const change = entry?.era_change;
+  const bench = change?.bench_version;
+  const active = bench != null ? "bench v" + bench : "the active benchmark";
+  const scoredOn = change?.scored_bench_version;
+  const what =
+    scoredOn != null
+      ? "This submission finalized on bench v" +
+        scoredOn +
+        ". The subnet now scores " +
+        active +
+        ", and this submission is not admitted to it, so it does not compete there. Its bench v" +
+        scoredOn +
+        " scores and history stay on file."
+      : "This submission was still waiting for validator scores when the subnet moved to " +
+        active +
+        ", and it is not admitted to it, so no validator will score it. The submission and its record stay on file.";
+  return (
+    what +
+    " This is not a rejection. Resubmit to compete on " +
+    active +
+    ". If it is admitted to " +
+    active +
+    " later, this notice clears on its own."
+  );
+}
+
 // ── Dueling-season wait (bench v16+) ────────────────────────────────────────
 
 /** The chip a waiting row reads while no dueling season is open. */
@@ -204,20 +277,28 @@ export function seasonWaitSentence(
 /**
  * Stage pill per status (activityStage 6832–6850). Terminal states for a
  * closed benchmark generation (#462) read as history, not failure:
- * not_queued/retired are neutral, never "bad". #623 renamed the screening
- * stages to the mechanical-admission vocabulary: screening builds a verified
- * image. Source review runs in full before scoring; a held row reads "Under
+ * not_queued/retired are neutral, never "bad". A not_queued row an operator
+ * withdrew names the withdrawal, not "Historical" (SN-470). #623 renamed the
+ * screening stages to the mechanical-admission vocabulary: screening builds a
+ * verified image. Source review runs in full before scoring; a held row reads "Under
  * review", and only a row Platform actually deferred until a score qualified
  * (it carries deferred_review_triggers) reads "Deferred source review".
  */
 export function activityStage(
   status: string | null | undefined,
-  entry?: DeferredReviewFields & TerminalFailureFields & ScoringWaitFields,
+  entry?: DeferredReviewFields &
+    TerminalFailureFields &
+    ScoringWaitFields &
+    QueueWithdrawalFields &
+    EraChangeFields,
 ): ChipState {
   if (isTerminalScoringFailure(status, entry)) return [SCORING_FAILED_LABEL, "bad"];
+  // History, not failure: neutral like not_queued and retired.
+  if (status === "era_changed") return [eraChangedLabel(entry), ""];
   // Validators turn the work away until a season opens, so "waiting for
   // validators" would name the wrong thing.
   if (seasonWait(status, entry)) return [SEASON_WAIT_LABEL, "progress"];
+  if (isQueueWithdrawn(status, entry)) return [QUEUE_WITHDRAWN_LABEL, ""];
   const stages: Record<string, ChipState> = {
     uploaded: ["Waiting for admission", "progress"],
     waiting_screening: ["Waiting for admission", "progress"],
@@ -449,7 +530,9 @@ export function validationProgress(e: ActivityStatusEntry): string {
   // verdict is not queued for anything.
   if (isTerminalScoringFailure(e.status, e)) return count + " of " + quorum + " · cannot finish";
   if (e.status === "below_score_floor") return count + " of " + quorum + " · queued last";
+  if (isQueueWithdrawn(e.status, e)) return count + " of " + quorum + " · withdrawn";
   if (e.status === "not_queued") return "Not in active benchmark queue";
+  if (e.status === "era_changed") return eraChangedProgress(e);
   if (e.status === "retired") return count + " of " + quorum + " · benchmark closed";
   const hasStarted =
     count > 0 ||
@@ -572,6 +655,18 @@ export function validationDetail(e: ActivityStatusEntry, now: Date = new Date())
       " The third score is still queued at low priority so this benchmark record reaches 3 of 3."
     );
   }
+  if (isQueueWithdrawn(e.status, e)) {
+    const kept =
+      count > 0
+        ? "the submission and its " + count + " accepted score" + (count === 1 ? "" : "s")
+        : "the submission and its screening record";
+    return (
+      "An operator withdrew this submission from the active benchmark queue, so validators will not score it while the withdrawal stands. This is not a rejection: " +
+      kept +
+      " stay on file."
+    );
+  }
+  if (e.status === "era_changed") return eraChangedDetail(e);
   if (e.status === "not_queued") {
     return "This historical submission is retained for audit history but is not admitted to the active benchmark queue. It cannot consume validator capacity unless an explicit audited recovery admits it.";
   }

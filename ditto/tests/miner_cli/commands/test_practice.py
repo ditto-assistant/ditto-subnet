@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import subprocess
-import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -30,18 +29,6 @@ def _args(**overrides: object) -> argparse.Namespace:
     }
     values.update(overrides)
     return argparse.Namespace(**values)
-
-
-def test_rehearsal_argv_defaults_leave_live_bench_version_to_the_runner() -> None:
-    command = practice.rehearsal_argv(_args())
-    assert command[:2] == [sys.executable, str(practice.REHEARSAL_SCRIPT)]
-    assert command[command.index("--run-size") + 1] == "small"
-    assert command[command.index("--timeout") + 1] == "7200"
-    assert "--seed" not in command
-    assert "--bench-version" not in command
-    assert "--longmem-eval" not in command
-    assert "--gates" not in command
-    assert "--keep-artifacts" not in command
 
 
 def test_rehearsal_argv_forwards_the_v13_gate_replay(tmp_path: Path) -> None:
@@ -80,13 +67,6 @@ def test_keep_artifacts_without_gates_fails_fast(tmp_path: Path) -> None:
     command = practice.rehearsal_argv(_args(keep_artifacts=tmp_path / "kept"))
     _assert_runner_rejects_before_work(command, "--keep-artifacts requires --gates")
     assert not (tmp_path / "kept").exists()
-
-
-def test_longmem_limit_without_longmem_eval_fails_fast() -> None:
-    command = practice.rehearsal_argv(_args(longmem_limit=50))
-    _assert_runner_rejects_before_work(
-        command, "--longmem-limit requires --longmem-eval"
-    )
 
 
 def test_rehearsal_argv_forwards_every_reproducibility_option(tmp_path: Path) -> None:
@@ -137,61 +117,3 @@ def test_run_fails_actionably_without_source_assets() -> None:
         pytest.raises(MinerCliError, match="ditto-subnet source checkout"),
     ):
         practice.run(_args())
-
-
-@pytest.mark.parametrize(
-    ("argv", "expected"),
-    [
-        (
-            ["practice"],
-            {"run_size": "small", "bench_version": None, "longmem_eval": False},
-        ),
-        (
-            ["practice", "--bench-version", "11", "--run-size", "full"],
-            {"bench_version": 11, "run_size": "full"},
-        ),
-        (
-            ["practice", "--longmem-eval", "--longmem-limit", "25"],
-            {"longmem_eval": True, "longmem_limit": 25},
-        ),
-        (
-            ["practice", "--run-size", "medium", "--longmem-shards", "7"],
-            {"run_size": "medium", "longmem_shards": 7},
-        ),
-        (
-            [
-                "practice",
-                "--bench-version",
-                "13",
-                "--gates",
-                "--keep-artifacts",
-                "/tmp/kept",
-            ],
-            {
-                "bench_version": 13,
-                "gates": True,
-                "keep_artifacts": Path("/tmp/kept"),
-            },
-        ),
-    ],
-)
-def test_parser_exposes_practice_options(
-    argv: list[str], expected: dict[str, object]
-) -> None:
-    from ditto.miner_cli.__main__ import _build_parser
-
-    args = _build_parser().parse_args(argv)
-    for name, value in expected.items():
-        assert getattr(args, name) == value
-
-
-def test_help_states_longmem_is_separate(capsys: pytest.CaptureFixture[str]) -> None:
-    from ditto.miner_cli.__main__ import main
-
-    with pytest.raises(SystemExit) as error:
-        main(["practice", "--help"])
-    assert error.value.code == 0
-    output = " ".join(capsys.readouterr().out.split())
-    assert "live SN118 scoring contract" in output
-    assert "separate score" in output
-    assert "Nothing must be exposed to the public internet" in output

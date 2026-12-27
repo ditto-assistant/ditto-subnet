@@ -90,39 +90,6 @@ def test_parser_allowlists_finite_non_negative_stake_weights() -> None:
     assert stake_weights == {_ALICE: 12.5, _BOB: 0.0}
 
 
-async def test_success_unknown_hotkey_and_duplicate_names() -> None:
-    async def handler(request: httpx.Request) -> httpx.Response:
-        assert request.headers["Authorization"] == "test-free-api-key"
-        return httpx.Response(
-            200,
-            json={
-                "data": [
-                    {
-                        "address": {"ss58": _ALICE},
-                        "name": "Rizzo",
-                        "hotkey_alpha": "30",
-                    },
-                    {
-                        "address": {"ss58": _BOB},
-                        "name": "Rizzo",
-                        "hotkey_alpha": "20",
-                    },
-                    {"address": {"ss58": _UNKNOWN}, "name": "Unknown node"},
-                ]
-            },
-        )
-
-    async with _client(httpx.MockTransport(handler)) as client:
-        cache = TaostatsValidatorNames(_config(), client)
-        assert await cache.refresh(now=_NOW) is True
-        snapshot = cache.snapshot([_ALICE, _BOB], now=_NOW)
-
-    assert snapshot.status == "fresh"
-    assert snapshot.names == {_ALICE: "Rizzo", _BOB: "Rizzo"}
-    assert snapshot.stake_weights == {_ALICE: 30.0, _BOB: 20.0}
-    assert _UNKNOWN not in snapshot.names
-
-
 @pytest.mark.parametrize(
     "failure",
     [

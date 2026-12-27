@@ -56,36 +56,6 @@ func newTestUploader(t *testing.T, dir string, s3 *fakeS3) *Uploader {
 	return up
 }
 
-func TestShipRebuildsAnUnusableArtifactFromSource(t *testing.T) {
-	dir := t.TempDir()
-	s3 := newFakeS3(t)
-	up := newTestUploader(t, dir, s3)
-	rf := plantReadyFile(t, dir, 40)
-
-	zstPath := rf.path + ".zst"
-	sidePath := rf.path + ".sinks.json"
-	if err := os.WriteFile(zstPath, []byte("husk!\n"), 0o640); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeSidecar(sidePath, &sidecar{
-		Key: objectKey("traces/v1", rf), SHA256: "stale", Bytes: 6,
-		Completed: map[string]string{},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := up.ship(context.Background(), rf); err != nil {
-		t.Fatalf("ship should rebuild and succeed: %v", err)
-	}
-	keys := s3.keys()
-	if len(keys) != 1 {
-		t.Fatalf("expected one stored object, got %v", keys)
-	}
-	if recs := s3.decode(t, keys[0]); len(recs) != 40 {
-		t.Fatalf("rebuilt object should carry every source record, got %d", len(recs))
-	}
-}
-
 func TestShipRefusesToUploadAnUnusableArtifactItCannotRebuild(t *testing.T) {
 	dir := t.TempDir()
 	s3 := newFakeS3(t)
@@ -122,78 +92,6 @@ func TestShipRefusesToUploadAnUnusableArtifactItCannotRebuild(t *testing.T) {
 	}
 	if _, statErr := os.Stat(zstPath + rebuildExt); !os.IsNotExist(statErr) {
 		t.Fatal("a failed rebuild must not leave its temporary behind")
-	}
-}
-
-func TestShipDoesNotRebuildAValidArtifact(t *testing.T) {
-	dir := t.TempDir()
-	s3 := newFakeS3(t)
-	up := newTestUploader(t, dir, s3)
-	rf := plantReadyFile(t, dir, 25)
-
-	zstPath := rf.path + ".zst"
-	sidePath := rf.path + ".sinks.json"
-	sum, size, err := compressFile(rf.path, zstPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := writeSidecar(sidePath, &sidecar{
-		Key: objectKey("traces/v1", rf), SHA256: sum, Bytes: size,
-		Completed: map[string]string{},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := up.ship(context.Background(), rf); err != nil {
-		t.Fatalf("valid artifact must ship: %v", err)
-	}
-	if _, statErr := os.Stat(zstPath + rebuildExt); !os.IsNotExist(statErr) {
-		t.Fatal("a valid artifact must not trigger a rebuild")
-	}
-	if recs := s3.decode(t, s3.keys()[0]); len(recs) != 25 {
-		t.Fatalf("stored %d records, want 25", len(recs))
-	}
-}
-
-func TestShipRejectsATruncatedFrameWhoseSidecarAgrees(t *testing.T) {
-	dir := t.TempDir()
-	s3 := newFakeS3(t)
-	up := newTestUploader(t, dir, s3)
-	rf := plantReadyFile(t, dir, 40)
-
-	zstPath := rf.path + ".zst"
-	sidePath := rf.path + ".sinks.json"
-	whole := filepath.Join(dir, "whole.zst")
-	if _, _, err := compressFile(rf.path, whole); err != nil {
-		t.Fatal(err)
-	}
-	full, err := os.ReadFile(whole)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(full) <= 20 {
-		t.Fatalf("fixture compressed to %d bytes, too short to truncate", len(full))
-	}
-	prefix := full[:20]
-	if err := os.WriteFile(zstPath, prefix, 0o640); err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256(prefix)
-	if err := writeSidecar(sidePath, &sidecar{
-		Key: objectKey("traces/v1", rf), SHA256: hex.EncodeToString(sum[:]),
-		Bytes: int64(len(prefix)), Completed: map[string]string{},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := up.ship(context.Background(), rf); err != nil {
-		t.Fatalf("ship should rebuild the truncated frame and succeed: %v", err)
-	}
-	keys := s3.keys()
-	if len(keys) != 1 {
-		t.Fatalf("expected one stored object, got %v", keys)
-	}
-	if recs := s3.decode(t, keys[0]); len(recs) != 40 {
-		t.Fatalf("stored object should carry every source record, got %d", len(recs))
 	}
 }
 

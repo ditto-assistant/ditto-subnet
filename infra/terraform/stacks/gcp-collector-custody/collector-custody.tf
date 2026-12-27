@@ -109,6 +109,12 @@ resource "google_compute_subnetwork" "collector_custody" {
   network                  = google_compute_network.collector_custody[0].id
   ip_cidr_range            = "10.81.118.0/24"
   private_ip_google_access = true
+
+  log_config {
+    aggregation_interval = "INTERVAL_5_MIN"
+    flow_sampling        = 0.1
+    metadata             = "EXCLUDE_ALL_METADATA"
+  }
 }
 
 resource "google_compute_router" "collector_custody" {
@@ -251,13 +257,21 @@ resource "google_project_iam_custom_role" "collector_generator" {
 }
 
 resource "google_compute_instance" "collector_delegate" {
-  for_each            = local.collector_roles
-  project             = var.project
-  zone                = var.zone
-  name                = "sn118-collector-${each.key}-signer"
-  machine_type        = "e2-standard-2"
-  tags                = ["collector-custody", "collector-${each.key}-${each.value}"]
-  labels              = { role = "collector-${each.key}", managed = "terraform" }
+  for_each     = local.collector_roles
+  project      = var.project
+  zone         = var.zone
+  name         = "sn118-collector-${each.key}-signer"
+  machine_type = "e2-standard-2"
+  tags         = ["collector-custody", "collector-${each.key}-${each.value}"]
+  labels = {
+    role               = "collector-${each.key}"
+    managed            = "terraform"
+    environment        = "prod"
+    owner              = "peyton"
+    project            = var.project == "sn118-gamma-custody" ? "sn118-gamma-custody" : "ditto-subnet"
+    dataclassification = "restricted"
+    application        = "sn118-collector-custody"
+  }
   deletion_protection = true
   boot_disk {
     auto_delete = false

@@ -2,6 +2,2665 @@
 
 <!-- version list -->
 
+## v0.578.1 (2026-12-26)
+
+### Bug Fixes
+
+- **platform**: Retry a payment block our providers have not reached yet
+  ([#3986](https://github.com/ditto-assistant/ditto-subnet/pull/3986),
+  [`ae1189b`](https://github.com/ditto-assistant/ditto-subnet/commit/ae1189b298ef076334b2054c570dae2beb068cc0))
+
+### Documentation
+
+- **miner**: Align copy rules with the released-source ruling
+  ([#3988](https://github.com/ditto-assistant/ditto-subnet/pull/3988),
+  [`1477ab4`](https://github.com/ditto-assistant/ditto-subnet/commit/1477ab4850bccb4e592cac90fd4d3fbc2dc0517f))
+
+
+## v0.578.0 (2026-12-25)
+
+### Features
+
+- Add one-time nonce replay protection to validator and screener heartbeats
+  ([#3887](https://github.com/ditto-assistant/ditto-subnet/pull/3887),
+  [`4fa3c85`](https://github.com/ditto-assistant/ditto-subnet/commit/4fa3c852956529810ff42d18c11eafed88851154))
+
+
+## v0.577.1 (2026-12-25)
+
+### Bug Fixes
+
+- **platform**: Enforce signed nonce auth on transcript PUT
+  ([#3979](https://github.com/ditto-assistant/ditto-subnet/pull/3979),
+  [`ca08955`](https://github.com/ditto-assistant/ditto-subnet/commit/ca0895587823ccb51a72bf2aad4b267d0ca84566))
+
+- **validator**: Keep idle slots polling through a platform restart
+  ([#3987](https://github.com/ditto-assistant/ditto-subnet/pull/3987),
+  [`cf6d8ca`](https://github.com/ditto-assistant/ditto-subnet/commit/cf6d8ca2ca423b0546ef1f2f8d6b8fbebbec966e))
+
+
+## v0.577.0 (2026-12-25)
+
+### Bug Fixes
+
+- **platform**: Exclude mac_runner_security from PoPI gate slice
+  ([#3981](https://github.com/ditto-assistant/ditto-subnet/pull/3981),
+  [`edc63fa`](https://github.com/ditto-assistant/ditto-subnet/commit/edc63fa3451ff6f02c4004090446295acfda7d99))
+
+- **platform**: Harden payment block-hash binding and missing-block handling
+  ([#3894](https://github.com/ditto-assistant/ditto-subnet/pull/3894),
+  [`8b1033a`](https://github.com/ditto-assistant/ditto-subnet/commit/8b1033af13a72788fc39cc8fce4c9c57b0404767))
+
+- **screener**: Require non-root USER in screened miner images
+  ([#3898](https://github.com/ditto-assistant/ditto-subnet/pull/3898),
+  [`8502b16`](https://github.com/ditto-assistant/ditto-subnet/commit/8502b1653087235a49ad9fe7069e7668dc0e1137))
+
+### Features
+
+- **infra,platform**: Alert the owner when database backups, drills or keys fail
+  ([#3965](https://github.com/ditto-assistant/ditto-subnet/pull/3965),
+  [`239fad9`](https://github.com/ditto-assistant/ditto-subnet/commit/239fad982b54fb2c8f4080a05f8cfbf0d61cf6f5))
+
+
+## v0.576.0 (2026-12-25)
+
+### Features
+
+- **platform**: Expose validator 48h run health and multi-slot stalls
+  ([#3984](https://github.com/ditto-assistant/ditto-subnet/pull/3984),
+  [`66d4832`](https://github.com/ditto-assistant/ditto-subnet/commit/66d4832ce693f499054507e6c4b5f41fa98c5ffa))
+
+
+## v0.575.4 (2026-12-25)
+
+### Bug Fixes
+
+- **platform**: Rebind stranded replacement tickets off reserved slots
+  ([#3982](https://github.com/ditto-assistant/ditto-subnet/pull/3982),
+  [`3d2096d`](https://github.com/ditto-assistant/ditto-subnet/commit/3d2096dbf614734c245e79dbe6ea950e1221c5e8))
+
+### Documentation
+
+- Clarify public transcript telemetry publication
+  ([#3980](https://github.com/ditto-assistant/ditto-subnet/pull/3980),
+  [`ab59670`](https://github.com/ditto-assistant/ditto-subnet/commit/ab596707fd9e03bd61c06bff87702a497673ce3e))
+
+
+## v0.575.3 (2026-12-25)
+
+### Bug Fixes
+
+- **infra**: Restrict Gamma Terraform Apply to existing signer identities
+  ([#3964](https://github.com/ditto-assistant/ditto-subnet/pull/3964),
+  [`faf41fd`](https://github.com/ditto-assistant/ditto-subnet/commit/faf41fdcd9923b757bb1a21952c62e42c5ddd540))
+
+- **platform**: Reopen agents finalized below a raised score quorum
+  ([#3978](https://github.com/ditto-assistant/ditto-subnet/pull/3978),
+  [`9846551`](https://github.com/ditto-assistant/ditto-subnet/commit/98465511de64b304d26f3bb018ce9e8be1a79213))
+
+
+## v0.575.2 (2026-12-25)
+
+### Bug Fixes
+
+- **platform**: Honor PoPI weight envelope in validator pin matching
+  ([#3969](https://github.com/ditto-assistant/ditto-subnet/pull/3969),
+  [`64f0217`](https://github.com/ditto-assistant/ditto-subnet/commit/64f021724c46e02bcd285322bf7e8b0445ba9182))
+
+
+## v0.575.1 (2026-12-24)
+
+### Bug Fixes
+
+- **dashboard**: Collapse mobile shell header into compact bar and drawer
+  ([#3963](https://github.com/ditto-assistant/ditto-subnet/pull/3963),
+  [`437f795`](https://github.com/ditto-assistant/ditto-subnet/commit/437f7957501c246af6f65d66c894bc4f37a00f4c))
+
+### Chores
+
+- **deps**: Bump alpine 3.25 digest in services/dittobench-api
+  ([#3947](https://github.com/ditto-assistant/ditto-subnet/pull/3947),
+  [`242330d`](https://github.com/ditto-assistant/ditto-subnet/commit/242330df689ef0c9ce20081e02cb87c86408deee))
+
+- **deps**: Bump docker cli to 29.10.2 in services/dittobench-api
+  ([#3941](https://github.com/ditto-assistant/ditto-subnet/pull/3941),
+  [`69633da`](https://github.com/ditto-assistant/ditto-subnet/commit/69633da640e5f166422a221a60838edeb1867b1f))
+
+- **deps**: Bump github actions group with 2 updates
+  ([#3952](https://github.com/ditto-assistant/ditto-subnet/pull/3952),
+  [`5daaaee`](https://github.com/ditto-assistant/ditto-subnet/commit/5daaaee38d5ec1030b65073f9efff9daf7460b8f))
+
+- **deps**: Bump golang.org/x/crypto to 0.62.0 in services/dittobench-api
+  ([#3940](https://github.com/ditto-assistant/ditto-subnet/pull/3940),
+  [`0480d3f`](https://github.com/ditto-assistant/ditto-subnet/commit/0480d3feddb5ac397788b478d5009c1049c4ac4d))
+
+- **deps**: Bump mypy to 2.5.0 in research/dittobench-coding-datagen
+  ([#3944](https://github.com/ditto-assistant/ditto-subnet/pull/3944),
+  [`2694d22`](https://github.com/ditto-assistant/ditto-subnet/commit/2694d2239e49248e504d300b0bb76bd726325bb1))
+
+- **deps**: Bump mypy to 2.5.0 in services/screener-orchestrator
+  ([#3945](https://github.com/ditto-assistant/ditto-subnet/pull/3945),
+  [`8cd314e`](https://github.com/ditto-assistant/ditto-subnet/commit/8cd314e6105ae4d0217a5045f01f4fc4c5495bb2))
+
+- **deps**: Bump python minor/patch group in services/cpm-scorer
+  ([#3849](https://github.com/ditto-assistant/ditto-subnet/pull/3849),
+  [`216f583`](https://github.com/ditto-assistant/ditto-subnet/commit/216f583166f0bb718daa43482fbac334b65ecd1e))
+
+- **deps**: Bump python minor/patch group in workers/screener
+  ([#3948](https://github.com/ditto-assistant/ditto-subnet/pull/3948),
+  [`5f8de5f`](https://github.com/ditto-assistant/ditto-subnet/commit/5f8de5f0717ed2654113b81a41413527200534b9))
+
+- **deps**: Bump tokio to 1.54.2 in miners/dittobench-coding-starter-kit
+  ([#3943](https://github.com/ditto-assistant/ditto-subnet/pull/3943),
+  [`6ed5672`](https://github.com/ditto-assistant/ditto-subnet/commit/6ed56727c6f4b60e509af2fb38847d4404466a2b))
+
+- **deps**: Bump tokio to 1.54.2 in miners/dittobench-router-starter-kit
+  ([#3938](https://github.com/ditto-assistant/ditto-subnet/pull/3938),
+  [`3050881`](https://github.com/ditto-assistant/ditto-subnet/commit/3050881480cbead3b4f1182061dfac4c7a83fbbd))
+
+- **deps**: Bump tokio to 1.54.2 in miners/dittobench-unified-starter-kit
+  ([#3939](https://github.com/ditto-assistant/ditto-subnet/pull/3939),
+  [`0e25802`](https://github.com/ditto-assistant/ditto-subnet/commit/0e25802d15fa4467a1f7d324a5e0636f83bed03d))
+
+
+## v0.575.0 (2026-12-24)
+
+### Bug Fixes
+
+- **release**: Map the removed oracle harness and plan releases on every PR
+  ([#3967](https://github.com/ditto-assistant/ditto-subnet/pull/3967),
+  [`9ab9933`](https://github.com/ditto-assistant/ditto-subnet/commit/9ab99339f1b606b6436b6bf495a6681a21f607f7))
+
+### Features
+
+- **generator**: Build the frontier oracle into the scorer
+  ([#3966](https://github.com/ditto-assistant/ditto-subnet/pull/3966),
+  [`8b4161c`](https://github.com/ditto-assistant/ditto-subnet/commit/8b4161c48fd553a882208f8bb7e6d00a64273efd))
+
+
+## v0.574.0 (2026-12-24)
+
+### Features
+
+- **datagen**: Stage bench v21, the everyday-use contract
+  ([#3934](https://github.com/ditto-assistant/ditto-subnet/pull/3934),
+  [`e85187e`](https://github.com/ditto-assistant/ditto-subnet/commit/e85187ee0a8f749a54f7e1a3d00ceb06e11706e5))
+
+
+## v0.573.0 (2026-12-24)
+
+### Bug Fixes
+
+- **infra**: Raise docpointer GPU memory cap to 3.5 GiB on L4
+  ([#3917](https://github.com/ditto-assistant/ditto-subnet/pull/3917),
+  [`24abe8e`](https://github.com/ditto-assistant/ditto-subnet/commit/24abe8e5780bb8a82ec5756aaa9aad22602a4fd5))
+
+- **infra**: Separate privileged IAM changes from routine Terraform applies
+  ([#3962](https://github.com/ditto-assistant/ditto-subnet/pull/3962),
+  [`8fe70ff`](https://github.com/ditto-assistant/ditto-subnet/commit/8fe70ffa3a5f477e248cb7718a78093a471e6c60))
+
+### Chores
+
+- **infra**: Pin the Platform database disk at 200 GB
+  ([#3959](https://github.com/ditto-assistant/ditto-subnet/pull/3959),
+  [`b89f29e`](https://github.com/ditto-assistant/ditto-subnet/commit/b89f29ec961fd3570ab8c03f79ec527cc88ac7b8))
+
+### Features
+
+- **infra**: Serve Executor v6.3-9B-FP8 on aws-fast-executor L4
+  ([#3960](https://github.com/ditto-assistant/ditto-subnet/pull/3960),
+  [`17b3edb`](https://github.com/ditto-assistant/ditto-subnet/commit/17b3edb61468969d5215573383ccee440d89bdcc))
+
+- **platform,backroom**: Check single-pass generator scores before they are final
+  ([#3961](https://github.com/ditto-assistant/ditto-subnet/pull/3961),
+  [`25643aa`](https://github.com/ditto-assistant/ditto-subnet/commit/25643aaa9596f7725a5e9a0b677970f5317d50e0))
+
+
+## v0.572.0 (2026-12-24)
+
+### Bug Fixes
+
+- **platform**: Count only active-bench work in PoPI deferred liability
+  ([#3956](https://github.com/ditto-assistant/ditto-subnet/pull/3956),
+  [`462cd8c`](https://github.com/ditto-assistant/ditto-subnet/commit/462cd8c39d162e05771d0fc8d5f4ec2e948890b3))
+
+### Features
+
+- **platform**: Add the public SN118 documentation hub at /docs
+  ([#3957](https://github.com/ditto-assistant/ditto-subnet/pull/3957),
+  [`4683c46`](https://github.com/ditto-assistant/ditto-subnet/commit/4683c4618d01b737ef2bbb337b075a0475fb91fb))
+
+
+## v0.571.1 (2026-12-24)
+
+### Bug Fixes
+
+- **infra**: Isolate the hosted DittoBench runtime from default Compute
+  ([#3958](https://github.com/ditto-assistant/ditto-subnet/pull/3958),
+  [`bed29ca`](https://github.com/ditto-assistant/ditto-subnet/commit/bed29ca564de9aa5cdec76e141cb2df3a3eec5d6))
+
+
+## v0.571.0 (2026-12-24)
+
+### Features
+
+- **platform,backroom,infra**: Archive old dueling slice bytes and watch the database disk
+  ([#3955](https://github.com/ditto-assistant/ditto-subnet/pull/3955),
+  [`a08d8ff`](https://github.com/ditto-assistant/ditto-subnet/commit/a08d8ff4f6a167e0d420c88522962ce9fc850e98))
+
+
+## v0.570.0 (2026-12-24)
+
+### Features
+
+- **platform,backroom**: Require measured impact before minting agent PoPI receipts
+  ([#3933](https://github.com/ditto-assistant/ditto-subnet/pull/3933),
+  [`84e7ad0`](https://github.com/ditto-assistant/ditto-subnet/commit/84e7ad0f1c89244885c9d04a5e95e16dc409e0f7))
+
+
+## v0.569.0 (2026-12-23)
+
+### Bug Fixes
+
+- **backroom**: Patch Hono and postcss-selector-parser
+  ([#3954](https://github.com/ditto-assistant/ditto-subnet/pull/3954),
+  [`8e7febf`](https://github.com/ditto-assistant/ditto-subnet/commit/8e7febfc0395b315e4021ab9abeca3c7e280aabd))
+
+### Features
+
+- **platform,backroom**: Add PoPI unit economics, council cost metering, and desktop council feed
+  ([#3953](https://github.com/ditto-assistant/ditto-subnet/pull/3953),
+  [`69fa868`](https://github.com/ditto-assistant/ditto-subnet/commit/69fa8686769895b8f273c4ca745acb2f6688a2b7))
+
+- **platform,backroom**: Pause generator uploads without stopping dueling seasons
+  ([#3942](https://github.com/ditto-assistant/ditto-subnet/pull/3942),
+  [`d6fc8bf`](https://github.com/ditto-assistant/ditto-subnet/commit/d6fc8bf7c2b893b352abecfcfb48d698212199f4))
+
+
+## v0.568.0 (2026-12-23)
+
+### Features
+
+- **platform,backroom**: Score new generators with a single-pass scorer
+  ([#3935](https://github.com/ditto-assistant/ditto-subnet/pull/3935),
+  [`614e0e7`](https://github.com/ditto-assistant/ditto-subnet/commit/614e0e7ba44a2e923e21538850120e2d1be53755))
+
+
+## v0.567.6 (2026-12-23)
+
+### Bug Fixes
+
+- **platform,backroom**: Keep released source public to copy checks and run seasons under disclosure
+  never ([#3937](https://github.com/ditto-assistant/ditto-subnet/pull/3937),
+  [`598b518`](https://github.com/ditto-assistant/ditto-subnet/commit/598b518d403ac6a48e114188421213a541e638e4))
+
+
+## v0.567.5 (2026-12-23)
+
+### Bug Fixes
+
+- **dittobench**: Retire the standalone OpenClaw benchmark adapter
+  ([#3936](https://github.com/ditto-assistant/ditto-subnet/pull/3936),
+  [`4ad1f35`](https://github.com/ditto-assistant/ditto-subnet/commit/4ad1f35c91f1d3aa45fa28251faf114cc1c3ff5a))
+
+
+## v0.567.4 (2026-12-23)
+
+### Bug Fixes
+
+- **infra**: Keep the retired Gamma guard off on the production validator
+  ([#3932](https://github.com/ditto-assistant/ditto-subnet/pull/3932),
+  [`6b588a8`](https://github.com/ditto-assistant/ditto-subnet/commit/6b588a82060cadd1c101676e70b758ae0f49498d))
+
+- **platform**: Stop counting silent Mac Compute nodes as active
+  ([#3931](https://github.com/ditto-assistant/ditto-subnet/pull/3931),
+  [`125b23c`](https://github.com/ditto-assistant/ditto-subnet/commit/125b23cd8871e752c323a3aa6ade0c0595a3e2ff))
+
+- **platform**: Stop quoting generator queue waits while rounds are paused
+  ([#3925](https://github.com/ditto-assistant/ditto-subnet/pull/3925),
+  [`816db27`](https://github.com/ditto-assistant/ditto-subnet/commit/816db27425a445e2b051e3194dd356be0a82cd60))
+
+### Performance Improvements
+
+- **platform**: Read queue preview owner gates once for the fleet
+  ([#3928](https://github.com/ditto-assistant/ditto-subnet/pull/3928),
+  [`b360713`](https://github.com/ditto-assistant/ditto-subnet/commit/b360713aa49461d518d84fa26bfd7c88b1d3075a))
+
+- **platform**: Serve the activity page while its cache refreshes
+  ([#3930](https://github.com/ditto-assistant/ditto-subnet/pull/3930),
+  [`a93886e`](https://github.com/ditto-assistant/ditto-subnet/commit/a93886e8e660ba8cd7c9a2194dda565b3c774394))
+
+- **platform**: Stop loading anti-copy sketches for the efficiency cohort
+  ([#3929](https://github.com/ditto-assistant/ditto-subnet/pull/3929),
+  [`edca3a3`](https://github.com/ditto-assistant/ditto-subnet/commit/edca3a3bfcea34b2ac2ecf07b5e686261589cc37))
+
+- **platform**: Stop the score ledger rescanning its pool per row
+  ([#3927](https://github.com/ditto-assistant/ditto-subnet/pull/3927),
+  [`9da551c`](https://github.com/ditto-assistant/ditto-subnet/commit/9da551cc1133b75b314df106f4fc359bea585328))
+
+
+## v0.567.3 (2026-12-23)
+
+### Bug Fixes
+
+- **platform**: Pay the PoPI gate slice once per owner and only for novel work
+  ([#3923](https://github.com/ditto-assistant/ditto-subnet/pull/3923),
+  [`da80085`](https://github.com/ditto-assistant/ditto-subnet/commit/da800850b8ef37edc01f106e53533d37d5f3019a))
+
+
+## v0.567.2 (2026-12-23)
+
+### Bug Fixes
+
+- **dittobench**: Patch OpenClaw comparison adapter and domutils
+  ([#3924](https://github.com/ditto-assistant/ditto-subnet/pull/3924),
+  [`e0440c1`](https://github.com/ditto-assistant/ditto-subnet/commit/e0440c1350120b7b90da980c7ccf4fb52a9b376a))
+
+
+## v0.567.1 (2026-12-23)
+
+### Bug Fixes
+
+- **platform,backroom**: Pause legacy generator rounds under single_pass_generator_gate
+  ([#3922](https://github.com/ditto-assistant/ditto-subnet/pull/3922),
+  [`ad61b69`](https://github.com/ditto-assistant/ditto-subnet/commit/ad61b693a9bf9268c9fd498526b03df9375ce9c4))
+
+
+## v0.567.0 (2026-12-23)
+
+### Features
+
+- **platform**: Add PoPI track guides, SKILL.md, and security repo list
+  ([#3921](https://github.com/ditto-assistant/ditto-subnet/pull/3921),
+  [`cbdb9d3`](https://github.com/ditto-assistant/ditto-subnet/commit/cbdb9d3e90d1956692e4ba10ba6f77ee659e82d9))
+
+### Performance Improvements
+
+- **datagen**: Halve the datagen release gate's test time
+  ([#3920](https://github.com/ditto-assistant/ditto-subnet/pull/3920),
+  [`7efd656`](https://github.com/ditto-assistant/ditto-subnet/commit/7efd6568649c85f368e565f2f97286b6da0f37c0))
+
+
+## v0.566.1 (2026-12-23)
+
+### Bug Fixes
+
+- **platform**: Unblock epoch ledger pinning for paused or zero-bps legacy treasury collector
+  ([#3919](https://github.com/ditto-assistant/ditto-subnet/pull/3919),
+  [`7df3988`](https://github.com/ditto-assistant/ditto-subnet/commit/7df3988f9a99cf35118afb4f59cc8e56b79bd3f2))
+
+
+## v0.566.0 (2026-12-23)
+
+### Features
+
+- **platform**: Finish Cathedral eval cutover and speed up PoPI Stage-1 queue
+  ([#3918](https://github.com/ditto-assistant/ditto-subnet/pull/3918),
+  [`67769ba`](https://github.com/ditto-assistant/ditto-subnet/commit/67769ba21d87889a01de33e1763916205cb940d5))
+
+
+## v0.565.1 (2026-12-23)
+
+### Bug Fixes
+
+- **cpm**: Patch transformers while preserving torch-only scoring
+  ([#3916](https://github.com/ditto-assistant/ditto-subnet/pull/3916),
+  [`219e20a`](https://github.com/ditto-assistant/ditto-subnet/commit/219e20a8c10caff6d3af90e273b75b59bd18ef0c))
+
+
+## v0.565.0 (2026-12-23)
+
+### Features
+
+- **datagen**: Port Terry v8 temporalpack as Generator PoBI v20.1.0 MINOR
+  ([#3915](https://github.com/ditto-assistant/ditto-subnet/pull/3915),
+  [`e893423`](https://github.com/ditto-assistant/ditto-subnet/commit/e893423cea22e95bcb061f035f0d53c979d0ffe2))
+
+
+## v0.564.0 (2026-12-23)
+
+### Features
+
+- **popi**: Add evaluation retry MCP tools and generator_semver tracking
+  ([#3914](https://github.com/ditto-assistant/ditto-subnet/pull/3914),
+  [`eac36ee`](https://github.com/ditto-assistant/ditto-subnet/commit/eac36eeb0772c3c6f37c48c29feced26795c4379))
+
+
+## v0.563.3 (2026-12-23)
+
+### Bug Fixes
+
+- **platform,validator,scorer**: Eliminate dueling slice HOL blocking and slot self-isolation
+  ([#3908](https://github.com/ditto-assistant/ditto-subnet/pull/3908),
+  [`1385bd6`](https://github.com/ditto-assistant/ditto-subnet/commit/1385bd6dc4c51c8728151f4d4e35971d88b26df5))
+
+
+## v0.563.2 (2026-12-23)
+
+### Bug Fixes
+
+- **popi**: Raise council max_tokens to 8192 and timeout to 120s for thinking models
+  ([#3913](https://github.com/ditto-assistant/ditto-subnet/pull/3913),
+  [`e8511fa`](https://github.com/ditto-assistant/ditto-subnet/commit/e8511fa7aa2f95a2f56eeee73acc30680f1b346a))
+
+
+## v0.563.1 (2026-12-23)
+
+### Bug Fixes
+
+- **platform**: Keep expired-season below_score_floor rows demoted and unpinned
+  ([#3912](https://github.com/ditto-assistant/ditto-subnet/pull/3912),
+  [`9464d26`](https://github.com/ditto-assistant/ditto-subnet/commit/9464d26082147758eef458ce50706e0db5bedded))
+
+
+## v0.563.0 (2026-12-23)
+
+### Features
+
+- **infra**: Serve Executor v6.2-9B-FP8 and DocPointer v2 0.6B on L4
+  ([#3909](https://github.com/ditto-assistant/ditto-subnet/pull/3909),
+  [`80655c8`](https://github.com/ditto-assistant/ditto-subnet/commit/80655c83201287f7aa8a0d314de0fbd36577e886))
+
+- **popi**: Split security_popi bucket, council fallback, seed catalog
+  ([#3911](https://github.com/ditto-assistant/ditto-subnet/pull/3911),
+  [`bb57dc2`](https://github.com/ditto-assistant/ditto-subnet/commit/bb57dc234d395209bbaec6f4975c6e30b40755f3))
+
+
+## v0.562.1 (2026-12-23)
+
+### Bug Fixes
+
+- **platform**: Unpin below_score_floor rows from owner queue slot
+  ([#3910](https://github.com/ditto-assistant/ditto-subnet/pull/3910),
+  [`1160410`](https://github.com/ditto-assistant/ditto-subnet/commit/11604108e0c15bb0bcd37d0e8af018719069041c))
+
+
+## v0.562.0 (2026-12-23)
+
+### Features
+
+- **platform,backroom**: Automate PoPI council and capability upsert
+  ([#3907](https://github.com/ditto-assistant/ditto-subnet/pull/3907),
+  [`fa94599`](https://github.com/ditto-assistant/ditto-subnet/commit/fa94599ba92dbef8803ffaecf3a5eaba5e0ce640))
+
+
+## v0.561.1 (2026-12-22)
+
+### Bug Fixes
+
+- **platform**: Prevent challenger queue starvation and expose queue ETA
+  ([#3906](https://github.com/ditto-assistant/ditto-subnet/pull/3906),
+  [`8128845`](https://github.com/ditto-assistant/ditto-subnet/commit/812884564e52db7576933a89970d0401c1ec7f4c))
+
+
+## v0.561.0 (2026-12-22)
+
+### Bug Fixes
+
+- **platform,backroom**: Harden transcript verification and add quorum-integrity collusion telemetry
+  ([#3903](https://github.com/ditto-assistant/ditto-subnet/pull/3903),
+  [`35e6900`](https://github.com/ditto-assistant/ditto-subnet/commit/35e69007eebe4b1db81855bd358d8a6f9895787a))
+
+- **validator**: Support per-validator W&B credentials and secret files
+  ([#3889](https://github.com/ditto-assistant/ditto-subnet/pull/3889),
+  [`24e6c82`](https://github.com/ditto-assistant/ditto-subnet/commit/24e6c823d8f3f7231bb8604dd9fbf4ac5460a3cb))
+
+- **validator,platform,backroom**: Align transform-audit rate, expose audit telemetry, and wire
+  advisory code-embedding signal
+  ([#3902](https://github.com/ditto-assistant/ditto-subnet/pull/3902),
+  [`cb3d39f`](https://github.com/ditto-assistant/ditto-subnet/commit/cb3d39ff2b23a699c6b54582722c1b13900dec7f))
+
+### Chores
+
+- **security**: Digest-pin remaining Dockerfile bases and enforce no-latest policy
+  ([#3896](https://github.com/ditto-assistant/ditto-subnet/pull/3896),
+  [`960f5c2`](https://github.com/ditto-assistant/ditto-subnet/commit/960f5c2fe70462b6d20086150cd4b8d1640ca65f))
+
+### Features
+
+- **validator**: Add compatibility-gated rootless host executor boundary
+  ([#3905](https://github.com/ditto-assistant/ditto-subnet/pull/3905),
+  [`57c2989`](https://github.com/ditto-assistant/ditto-subnet/commit/57c2989dae267974948994d98d88613d7103d334))
+
+
+## v0.560.0 (2026-12-22)
+
+### Bug Fixes
+
+- **dittobench**: Add deterministic LongMemEval judge injection pre-flagging and align judge docs
+  ([#3895](https://github.com/ditto-assistant/ditto-subnet/pull/3895),
+  [`187015e`](https://github.com/ditto-assistant/ditto-subnet/commit/187015ea565f5fe76d790a9848d77ead43e6710e))
+
+- **docker**: Bake numeric non-root USER and pin remaining base images by digest
+  ([#3888](https://github.com/ditto-assistant/ditto-subnet/pull/3888),
+  [`da9e279`](https://github.com/ditto-assistant/ditto-subnet/commit/da9e279593dcbc43cfb08888b94320c836228725))
+
+- **platform**: Add tiered app-level rate limiting on expensive paths
+  ([#3899](https://github.com/ditto-assistant/ditto-subnet/pull/3899),
+  [`7a844c9`](https://github.com/ditto-assistant/ditto-subnet/commit/7a844c9f7a8affaa32f20e8714e91875d60db0a0))
+
+- **platform**: Pin compose images, embedder revision, and enforce non-local Pylon tokens
+  ([#3886](https://github.com/ditto-assistant/ditto-subnet/pull/3886),
+  [`6cd8c6c`](https://github.com/ditto-assistant/ditto-subnet/commit/6cd8c6c1e25f258b80f859891bf54679c2afbe7f))
+
+- **sandbox**: Ship default seccomp profile and AppArmor auto-detection
+  ([#3904](https://github.com/ditto-assistant/ditto-subnet/pull/3904),
+  [`931ef96`](https://github.com/ditto-assistant/ditto-subnet/commit/931ef96b4ede819c751e14bec95f2708791a25a2))
+
+- **scorer**: Enforce high-entropy control auth, bind address, and no loopback bypass
+  ([#3892](https://github.com/ditto-assistant/ditto-subnet/pull/3892),
+  [`78c0f8e`](https://github.com/ditto-assistant/ditto-subnet/commit/78c0f8eb01446c52e72d8a9b87090c123f738835))
+
+- **screener**: Remove rootful host Docker dependencies from screener unit and deploy scripts
+  ([#3900](https://github.com/ditto-assistant/ditto-subnet/pull/3900),
+  [`7a762e8`](https://github.com/ditto-assistant/ditto-subnet/commit/7a762e8e738a45217651c701ec1368ba865bb0c6))
+
+- **screener**: Use capability-scoped tokens and file-backed signing key
+  ([#3890](https://github.com/ditto-assistant/ditto-subnet/pull/3890),
+  [`eb9186a`](https://github.com/ditto-assistant/ditto-subnet/commit/eb9186a2ca0ee57ee7e746264931c8eba6ff5e14))
+
+### Chores
+
+- **infra**: Add Vanta-required labels to GCP Compute Engine VMs (DITTO-3429)
+  ([#3885](https://github.com/ditto-assistant/ditto-subnet/pull/3885),
+  [`52a2683`](https://github.com/ditto-assistant/ditto-subnet/commit/52a2683877cf23fb8b906ddb974e4984858a6823))
+
+- **platform**: Add hardened mac-runner v1.26.1 binary SHA-256 to Mac Compute allowlist
+  ([#3882](https://github.com/ditto-assistant/ditto-subnet/pull/3882),
+  [`a259c77`](https://github.com/ditto-assistant/ditto-subnet/commit/a259c77941c33cff104e7c2a09769f7ac894a9be))
+
+### Features
+
+- **platform**: Add capability-scoped screener tokens and node revocation
+  ([#3901](https://github.com/ditto-assistant/ditto-subnet/pull/3901),
+  [`c416a6d`](https://github.com/ditto-assistant/ditto-subnet/commit/c416a6d7ea69f2fbe9b036561326f0b17ccbf3fe))
+
+- **platform**: Add signed actor-bound admin tokens and IP allowlist
+  ([#3891](https://github.com/ditto-assistant/ditto-subnet/pull/3891),
+  [`a472fb0`](https://github.com/ditto-assistant/ditto-subnet/commit/a472fb0314517b4a1a66f0e2b267084cae4dae1d))
+
+- **platform**: Implement shadow-mode Mac Compute Incentive Mechanism v2
+  ([#3884](https://github.com/ditto-assistant/ditto-subnet/pull/3884),
+  [`64064dd`](https://github.com/ditto-assistant/ditto-subnet/commit/64064dd065696441f08a0590a48d656b59231c0f))
+
+
+## v0.559.0 (2026-12-21)
+
+### Chores
+
+- **deps**: Bump actions/create-github-app-token to 3.4.0
+  ([#3853](https://github.com/ditto-assistant/ditto-subnet/pull/3853),
+  [`c4289e6`](https://github.com/ditto-assistant/ditto-subnet/commit/c4289e698def80d61d38f0e56205824d82d68104))
+
+- **deps**: Bump docker to 29.10.1-cli in /services/dittobench-api
+  ([#3835](https://github.com/ditto-assistant/ditto-subnet/pull/3835),
+  [`074e00a`](https://github.com/ditto-assistant/ditto-subnet/commit/074e00aaa788dd985c5b2846d04212c95f7723c2))
+
+- **deps**: Bump golang to 1.27.5-bookworm in /services/dittobench-api
+  ([#3836](https://github.com/ditto-assistant/ditto-subnet/pull/3836),
+  [`0a93a49`](https://github.com/ditto-assistant/ditto-subnet/commit/0a93a495aa0b26aa6b11fc70d00bee783be2e054))
+
+- **deps**: Bump golang.org/x/crypto and golang.org/x/text in /services/dittobench-api
+  ([#3838](https://github.com/ditto-assistant/ditto-subnet/pull/3838),
+  [`1166848`](https://github.com/ditto-assistant/ditto-subnet/commit/11668481b782be200023d3dee824f23fbcb64915))
+
+- **deps**: Bump node to 24.24.0-bookworm-slim in /services/dittobench-api
+  ([#3834](https://github.com/ditto-assistant/ditto-subnet/pull/3834),
+  [`8abda71`](https://github.com/ditto-assistant/ditto-subnet/commit/8abda715fe001c79be78707926d0fe4d530aeafd))
+
+- **deps**: Bump python to 3.13.17-slim in /services/dittobench-api
+  ([#3839](https://github.com/ditto-assistant/ditto-subnet/pull/3839),
+  [`247dfbc`](https://github.com/ditto-assistant/ditto-subnet/commit/247dfbcd976e080364107e979acf1d258db2858d))
+
+- **deps**: Bump python-minor-and-patch group in /workers/screener
+  ([#3847](https://github.com/ditto-assistant/ditto-subnet/pull/3847),
+  [`6991b57`](https://github.com/ditto-assistant/ditto-subnet/commit/6991b57f90dc2ac453a4518bb88ebdb84cca0d21))
+
+- **deps**: Bump ruff to 0.17.7 in /research/dittobench-coding-datagen
+  ([#3843](https://github.com/ditto-assistant/ditto-subnet/pull/3843),
+  [`f72a4d1`](https://github.com/ditto-assistant/ditto-subnet/commit/f72a4d1172c8897008cfe7324552b8bb99ed143f))
+
+- **deps**: Bump ruff to 0.17.7 in /services/screener-orchestrator
+  ([#3842](https://github.com/ditto-assistant/ditto-subnet/pull/3842),
+  [`dfd2047`](https://github.com/ditto-assistant/ditto-subnet/commit/dfd2047bdd9efe3c4d2d5263c4922f2b41156c84))
+
+- **deps**: Bump rust to 1.98.1-bookworm in /services/dittobench-api
+  ([#3837](https://github.com/ditto-assistant/ditto-subnet/pull/3837),
+  [`3334564`](https://github.com/ditto-assistant/ditto-subnet/commit/33345643b91de5d491cf4bf88b07e99cc9589fff))
+
+- **deps**: Bump serde and serde_json in /miners/dittobench-coding-starter-kit
+  ([#3840](https://github.com/ditto-assistant/ditto-subnet/pull/3840),
+  [`a3c81d9`](https://github.com/ditto-assistant/ditto-subnet/commit/a3c81d962acaedf2ee26bbc16e0d2e2d678ffc45))
+
+- **deps**: Bump serde and serde_json in /miners/dittobench-router-starter-kit
+  ([#3844](https://github.com/ditto-assistant/ditto-subnet/pull/3844),
+  [`b71b680`](https://github.com/ditto-assistant/ditto-subnet/commit/b71b680b0adbfdf2ec38502224f982996bdfbb25))
+
+- **deps**: Bump serde_json to 1.0.157 in /miners/dittobench-unified-starter-kit
+  ([#3846](https://github.com/ditto-assistant/ditto-subnet/pull/3846),
+  [`42daa29`](https://github.com/ditto-assistant/ditto-subnet/commit/42daa2906b58af2e0ac3210371c600ddfa349fe7))
+
+- **deps**: Bump vitest to 5.1.2 in /apps/backroom
+  ([#3856](https://github.com/ditto-assistant/ditto-subnet/pull/3856),
+  [`cd60d82`](https://github.com/ditto-assistant/ditto-subnet/commit/cd60d8248dc3b224f9ba235126bad826e318cf0f))
+
+### Features
+
+- Add shadow-mode mac compute sub-im and popi security track
+  ([#3881](https://github.com/ditto-assistant/ditto-subnet/pull/3881),
+  [`7bfbd7e`](https://github.com/ditto-assistant/ditto-subnet/commit/7bfbd7e3a024b32c89f04925361b10afa02c1fd4))
+
+
+## v0.558.0 (2026-12-20)
+
+### Features
+
+- **dashboard,cli**: Add SN118 PoPI public dashboard page and ditto popi CLI commands
+  ([#3879](https://github.com/ditto-assistant/ditto-subnet/pull/3879),
+  [`730126b`](https://github.com/ditto-assistant/ditto-subnet/commit/730126bc651d87077b48d04173676aac51d894fb))
+
+
+## v0.557.0 (2026-12-20)
+
+### Features
+
+- **platform,docs**: Add PoPI multi-model council evaluator and migration runbook
+  ([#3878](https://github.com/ditto-assistant/ditto-subnet/pull/3878),
+  [`1798abd`](https://github.com/ditto-assistant/ditto-subnet/commit/1798abd69b802022520d694333b4a15400067b87))
+
+### Refactoring
+
+- **backroom**: Retire 31 more obsolete screening, v13-cohort, and legacy MCP tools
+  ([#3877](https://github.com/ditto-assistant/ditto-subnet/pull/3877),
+  [`66345e6`](https://github.com/ditto-assistant/ditto-subnet/commit/66345e6ede7962809bc5c27de9a60b8129aa3585))
+
+
+## v0.556.0 (2026-12-20)
+
+### Features
+
+- **platform,backroom,validator**: Add dynamic innovation-scaled emission burn to PoPI
+  ([#3876](https://github.com/ditto-assistant/ditto-subnet/pull/3876),
+  [`78e8e64`](https://github.com/ditto-assistant/ditto-subnet/commit/78e8e64b3e44f438e17eb4da1e03f96b85f61e63))
+
+
+## v0.555.1 (2026-12-20)
+
+### Bug Fixes
+
+- **datagen,scorer,platform**: Harden bench v20 realization entity rename, evidence scoping, and
+  glm-5.3-flash batching ([#3873](https://github.com/ditto-assistant/ditto-subnet/pull/3873),
+  [`60fb119`](https://github.com/ditto-assistant/ditto-subnet/commit/60fb11955a5e17d90ce6fd2ef9bb1f9a35912fe2))
+
+- **platform,backroom,validator**: Address PoPI review polish findings from #3872
+  ([#3874](https://github.com/ditto-assistant/ditto-subnet/pull/3874),
+  [`166b263`](https://github.com/ditto-assistant/ditto-subnet/commit/166b2634adf259af40c408ac9367e85f7010bbc0))
+
+### Refactoring
+
+- **backroom**: Retire 16 obsolete MCP tools and cut description tokens by 42.5%
+  ([#3875](https://github.com/ditto-assistant/ditto-subnet/pull/3875),
+  [`6543f8a`](https://github.com/ditto-assistant/ditto-subnet/commit/6543f8a222131c16f872ac1607635292fd1f3675))
+
+
+## v0.555.0 (2026-12-20)
+
+### Features
+
+- **platform,backroom,validator**: Implement SN118 Proof of Product Improvement (PoPI) with Backroom
+  MCP migration ([#3872](https://github.com/ditto-assistant/ditto-subnet/pull/3872),
+  [`0162905`](https://github.com/ditto-assistant/ditto-subnet/commit/0162905980535af74eea8552860a3092c0367ca1))
+
+### Refactoring
+
+- **cli,platform**: Clean up miner CLI shared helpers, subparser flags, and queue edge cases
+  ([#3871](https://github.com/ditto-assistant/ditto-subnet/pull/3871),
+  [`6361258`](https://github.com/ditto-assistant/ditto-subnet/commit/63612589cb24967267775396b09308b71ed1a95b))
+
+
+## v0.554.0 (2026-12-20)
+
+### Features
+
+- **platform,cli**: Add public generator challenger queue endpoint and CLI observability commands
+  ([#3870](https://github.com/ditto-assistant/ditto-subnet/pull/3870),
+  [`7057594`](https://github.com/ditto-assistant/ditto-subnet/commit/7057594fa9f790659cb9e3fa1266049c36f227dc))
+
+
+## v0.553.0 (2026-12-20)
+
+### Bug Fixes
+
+- **platform,backroom**: Make submission-fee buyback-and-burn accrual forward-only
+  ([#3868](https://github.com/ditto-assistant/ditto-subnet/pull/3868),
+  [`ce330f6`](https://github.com/ditto-assistant/ditto-subnet/commit/ce330f684684a3f1c463fe331ee52e3574f64e16))
+
+### Features
+
+- **infra**: Add VPC flow log for fast-executor VPC in aws-bootstrap (Vanta SOC 2)
+  ([#3867](https://github.com/ditto-assistant/ditto-subnet/pull/3867),
+  [`19788e5`](https://github.com/ditto-assistant/ditto-subnet/commit/19788e552c61778d86b5dbb44d92795f67b6ef77))
+
+- **infra**: Fit latest-only fast-executor models on existing g6.xlarge L4
+  ([#3869](https://github.com/ditto-assistant/ditto-subnet/pull/3869),
+  [`51eb775`](https://github.com/ditto-assistant/ditto-subnet/commit/51eb77550c5f99826196c6630d02963885316357))
+
+
+## v0.552.0 (2026-12-20)
+
+### Documentation
+
+- **starter-kit**: Point the live bench and rehearsal fallback at v20
+  ([#3865](https://github.com/ditto-assistant/ditto-subnet/pull/3865),
+  [`b5ff58e`](https://github.com/ditto-assistant/ditto-subnet/commit/b5ff58ebe10f7d8da4fb395eccc53bbfb51dcd2d))
+
+### Features
+
+- **platform,scorer**: Wire bench v20 realization bank, semantic decoys, and rx fallback weighting
+  ([#3866](https://github.com/ditto-assistant/ditto-subnet/pull/3866),
+  [`53165be`](https://github.com/ditto-assistant/ditto-subnet/commit/53165be786db4a74a2b6b4f5cf2b302b0b21e242))
+
+
+## v0.551.0 (2026-12-19)
+
+### Chores
+
+- **gcp-platform**: Rightsize ditto-validator-prod, retire stopped dev VMs, and prune public AR
+  repos ([#3863](https://github.com/ditto-assistant/ditto-subnet/pull/3863),
+  [`69c2e32`](https://github.com/ditto-assistant/ditto-subnet/commit/69c2e32c819db6f4b3486f7c41c90dd8d106030d))
+
+### Features
+
+- **cathedral**: Add optional X-Cathedral-Team header support to eval and screener clients
+  ([#3864](https://github.com/ditto-assistant/ditto-subnet/pull/3864),
+  [`7b9f19d`](https://github.com/ditto-assistant/ditto-subnet/commit/7b9f19df1332c5728294f8857d6deabe7225ccb1))
+
+
+## v0.550.0 (2026-12-19)
+
+### Features
+
+- **bench**: Support and advertise bench v20 across every layer
+  ([#3861](https://github.com/ditto-assistant/ditto-subnet/pull/3861),
+  [`846a06b`](https://github.com/ditto-assistant/ditto-subnet/commit/846a06b209be4060ed0df3815d98bde4841a3ae9))
+
+
+## v0.549.1 (2026-12-19)
+
+### Bug Fixes
+
+- **platform,pylon**: Support Subtensor spec_version 600 metadata and Proxy.proxy
+  ([#3862](https://github.com/ditto-assistant/ditto-subnet/pull/3862),
+  [`3d659bb`](https://github.com/ditto-assistant/ditto-subnet/commit/3d659bb912f6b46536a1aa6d33693258874b9e60))
+
+
+## v0.549.0 (2026-12-18)
+
+### Documentation
+
+- **datagen**: Verify sakura v5/v9 and live v19 top-5 audit in v20 design
+  ([#3859](https://github.com/ditto-assistant/ditto-subnet/pull/3859),
+  [`b165d54`](https://github.com/ditto-assistant/ditto-subnet/commit/b165d54550034960ff6cf5c4920928a443e1d410))
+
+### Features
+
+- **datagen**: Stage bench v20 realizer, semantic decoys, rx weights, and breakers
+  ([#3860](https://github.com/ditto-assistant/ditto-subnet/pull/3860),
+  [`a30c522`](https://github.com/ditto-assistant/ditto-subnet/commit/a30c52204c70ac048e381ea4339df9d30f33bd9e))
+
+
+## v0.548.3 (2026-12-18)
+
+### Bug Fixes
+
+- **platform**: Replay superseded generator pay with the #3747 grace
+  ([#3815](https://github.com/ditto-assistant/ditto-subnet/pull/3815),
+  [`cc1b24a`](https://github.com/ditto-assistant/ditto-subnet/commit/cc1b24a6eb7c4fc7d0aa6425f9a67a55d277570e))
+
+
+## v0.548.2 (2026-12-17)
+
+### Bug Fixes
+
+- **platform**: Prevent challenger queue starvation for follow-up builds
+  ([#3833](https://github.com/ditto-assistant/ditto-subnet/pull/3833),
+  [`ab2af38`](https://github.com/ditto-assistant/ditto-subnet/commit/ab2af3800a503435c71f2006692aba28cc4becc8))
+
+### Chores
+
+- **deps**: Remediate Backroom vite and semver security alerts
+  ([#3832](https://github.com/ditto-assistant/ditto-subnet/pull/3832),
+  [`f7899d4`](https://github.com/ditto-assistant/ditto-subnet/commit/f7899d41b218c6391b37edcab8c46d007cd6350d))
+
+
+## v0.548.1 (2026-12-17)
+
+### Bug Fixes
+
+- **platform**: Re-seat incumbent upgrades after voided or insufficient_panel rounds
+  ([#3831](https://github.com/ditto-assistant/ditto-subnet/pull/3831),
+  [`f5adeb5`](https://github.com/ditto-assistant/ditto-subnet/commit/f5adeb559ab597eb1ee7d03e4fa914a0e5c68c2b))
+
+
+## v0.548.0 (2026-12-16)
+
+### Bug Fixes
+
+- **platform**: Gate same-owner champion self-upgrades under crown_gate
+  ([#3830](https://github.com/ditto-assistant/ditto-subnet/pull/3830),
+  [`e568055`](https://github.com/ditto-assistant/ditto-subnet/commit/e56805541c29673181b588cb3318596b7ee587e1))
+
+- **platform,dittobench**: Void insufficient_panel generator rounds and emit per-case round progress
+  ([#3829](https://github.com/ditto-assistant/ditto-subnet/pull/3829),
+  [`bbee4ac`](https://github.com/ditto-assistant/ditto-subnet/commit/bbee4acd1cf9e4fc7ca9a413d92d76aa6933ffbb))
+
+### Features
+
+- **infra**: Add Cathedral eval Secret Manager bindings and managed validator verifier mode
+  ([#3828](https://github.com/ditto-assistant/ditto-subnet/pull/3828),
+  [`8c48f6b`](https://github.com/ditto-assistant/ditto-subnet/commit/8c48f6ba97a04efd54ef4b63234f74b621bf0b20))
+
+
+## v0.547.0 (2026-12-16)
+
+### Features
+
+- **cathedral-eval**: Cathedral eval worker and in-room scoring driver
+  ([#3821](https://github.com/ditto-assistant/ditto-subnet/pull/3821),
+  [`3c853e2`](https://github.com/ditto-assistant/ditto-subnet/commit/3c853e206b00753f99259d5cfd5c8ee316a4ff5c))
+
+- **platform,backroom,dashboard**: Cathedral eval leases, attestation ingest, shadow diffs and
+  cutover knob ([#3826](https://github.com/ditto-assistant/ditto-subnet/pull/3826),
+  [`3fa72b7`](https://github.com/ditto-assistant/ditto-subnet/commit/3fa72b72b1d3bcccdf29f47e2cd4c127c4f77cab))
+
+
+## v0.546.0 (2026-12-16)
+
+### Features
+
+- **platform**: Record approved SN118 alpha payouts and reconcile finalized receipts
+  ([#3827](https://github.com/ditto-assistant/ditto-subnet/pull/3827),
+  [`ff5044f`](https://github.com/ditto-assistant/ditto-subnet/commit/ff5044f827e1b7eaf38d1ed69a59923cfaf46efc))
+
+
+## v0.545.0 (2026-12-16)
+
+### Features
+
+- **validator**: Verify Cathedral eval attestations and fold only verified results (protocol 38)
+  ([#3820](https://github.com/ditto-assistant/ditto-subnet/pull/3820),
+  [`f5c2877`](https://github.com/ditto-assistant/ditto-subnet/commit/f5c28779dc4f481eb86dbfbe3cd0caf7219b92a1))
+
+
+## v0.544.0 (2026-12-16)
+
+### Features
+
+- **dashboard**: Browse previous benchmark scores on the leaderboard
+  ([#3825](https://github.com/ditto-assistant/ditto-subnet/pull/3825),
+  [`b03388b`](https://github.com/ditto-assistant/ditto-subnet/commit/b03388b285d790823d2579f1e835dbec41428935))
+
+
+## v0.543.1 (2026-12-16)
+
+### Bug Fixes
+
+- **infra**: Refuse plain-HTTP requests to the fast executor files bucket
+  ([#3823](https://github.com/ditto-assistant/ditto-subnet/pull/3823),
+  [`68ea9f6`](https://github.com/ditto-assistant/ditto-subnet/commit/68ea9f66dd856bed5d6e9597e685a19d57b83f0b))
+
+### Continuous Integration
+
+- **release**: Push release commits with a dedicated App token [DITTO-1745]
+  ([#3822](https://github.com/ditto-assistant/ditto-subnet/pull/3822),
+  [`e27b816`](https://github.com/ditto-assistant/ditto-subnet/commit/e27b816aec61ceb8d9980b2014e67845d2d5150e))
+
+
+## v0.543.0 (2026-12-15)
+
+### Bug Fixes
+
+- **platform**: Bootstrap the season duel anchor from the canonical job poll
+  ([#3819](https://github.com/ditto-assistant/ditto-subnet/pull/3819),
+  [`0a44bdf`](https://github.com/ditto-assistant/ditto-subnet/commit/0a44bdfe082c77421fe8f698d71076e7568ce078))
+
+### Documentation
+
+- **datagen**: Bench v20 un-regexable cases design and offline prototype
+  ([#3818](https://github.com/ditto-assistant/ditto-subnet/pull/3818),
+  [`24d9ffc`](https://github.com/ditto-assistant/ditto-subnet/commit/24d9ffc38bced4a70752d5f08645c5f76226fa42))
+
+### Features
+
+- **screener**: Harden Cathedral sealed builds and add Dedicated Hotel egress probe
+  ([#3708](https://github.com/ditto-assistant/ditto-subnet/pull/3708),
+  [`0560756`](https://github.com/ditto-assistant/ditto-subnet/commit/05607566749e1891b96e7f831ac09c8c322097fc))
+
+
+## v0.542.0 (2026-12-15)
+
+### Bug Fixes
+
+- **hippius-probe**: Bump multidict to 6.9.1 for security alert
+  ([#3763](https://github.com/ditto-assistant/ditto-subnet/pull/3763),
+  [`cd75f90`](https://github.com/ditto-assistant/ditto-subnet/commit/cd75f90d3fdec65fa7a36300a4fe700747377198))
+
+### Documentation
+
+- **design**: Cathedral eval offload with SEV-SNP attestation and validator verification
+  ([#3816](https://github.com/ditto-assistant/ditto-subnet/pull/3816),
+  [`d5d85c6`](https://github.com/ditto-assistant/ditto-subnet/commit/d5d85c64956d1ef67f23a2f5a2b1f0f817e11a91))
+
+### Features
+
+- **cathedral-attestation**: Add the shared Cathedral eval statement and offline verifier
+  ([#3817](https://github.com/ditto-assistant/ditto-subnet/pull/3817),
+  [`6c97bad`](https://github.com/ditto-assistant/ditto-subnet/commit/6c97badc584f4f9968fe052a3029d7c482a9fc7c))
+
+
+## v0.541.0 (2026-12-14)
+
+### Chores
+
+- **deps**: Bump 12 pinned GitHub Actions across workflows
+  ([#3693](https://github.com/ditto-assistant/ditto-subnet/pull/3693),
+  [`4858c05`](https://github.com/ditto-assistant/ditto-subnet/commit/4858c05609257e63b624a624e3932e778f9d4da9))
+
+### Features
+
+- **treasury**: Drain manual transfer admissions for operator standby (SN-534)
+  ([#3814](https://github.com/ditto-assistant/ditto-subnet/pull/3814),
+  [`96bbed2`](https://github.com/ditto-assistant/ditto-subnet/commit/96bbed28917cdd9151d75ff27aa48d8dbac24e2d))
+
+
+## v0.540.1 (2026-12-13)
+
+### Bug Fixes
+
+- **platform,treasury**: Verify buyback burn events against Finney rounding and add non-deposit
+  opt-in ([#3813](https://github.com/ditto-assistant/ditto-subnet/pull/3813),
+  [`4bda589`](https://github.com/ditto-assistant/ditto-subnet/commit/4bda589f2faeb02dfe75066114f8b65a17ecc39c))
+
+
+## v0.540.0 (2026-12-13)
+
+### Features
+
+- **infra**: Bootstrap a sealed on-demand SN118 owner delegate
+  ([#3812](https://github.com/ditto-assistant/ditto-subnet/pull/3812),
+  [`f4c9afe`](https://github.com/ditto-assistant/ditto-subnet/commit/f4c9afe78d6b8a10e4830db775c3b74effea29d2))
+
+- **treasury,platform,dashboard**: Finish SN118 submission-fee buyback-and-burn runner, receipt
+  verifier, and public transparency
+  ([#3811](https://github.com/ditto-assistant/ditto-subnet/pull/3811),
+  [`4e92cee`](https://github.com/ditto-assistant/ditto-subnet/commit/4e92cee03961e4f33c0f689e366e93a6bddf6956))
+
+
+## v0.539.1 (2026-12-13)
+
+### Bug Fixes
+
+- **platform**: Read dueling rotation cohort before opening advances the score window (SN-467)
+  ([#3810](https://github.com/ditto-assistant/ditto-subnet/pull/3810),
+  [`d192a5a`](https://github.com/ditto-assistant/ditto-subnet/commit/d192a5a011c3826dd0f91b965dff4370f950c0c5))
+
+### Documentation
+
+- **research**: Add bench v19, memory cases, and vLLM/Ditto Router support to cmsim and cm_run
+  ([#3809](https://github.com/ditto-assistant/ditto-subnet/pull/3809),
+  [`3779034`](https://github.com/ditto-assistant/ditto-subnet/commit/377903444415f1a23598d93e96bdf4b811007b75))
+
+
+## v0.539.0 (2026-12-13)
+
+### Features
+
+- **platform,backroom**: Add model_training verification lanes [DITTO-3938]
+  ([#3808](https://github.com/ditto-assistant/ditto-subnet/pull/3808),
+  [`94e67f5`](https://github.com/ditto-assistant/ditto-subnet/commit/94e67f5ae63bf70c7204ca9821d59ed6911b6898))
+
+
+## v0.538.0 (2026-12-13)
+
+### Documentation
+
+- **design**: Verifiable DittoBench execution with proofs [DITTO-2543]
+  ([#3431](https://github.com/ditto-assistant/ditto-subnet/pull/3431),
+  [`712dafb`](https://github.com/ditto-assistant/ditto-subnet/commit/712dafb09a6e364905510c11c90506a5b33ea01e))
+
+### Features
+
+- **platform,backroom**: Read the run cost ceiling and its ledger spend
+  ([#3658](https://github.com/ditto-assistant/ditto-subnet/pull/3658),
+  [`e7669ef`](https://github.com/ditto-assistant/ditto-subnet/commit/e7669ef017a42624a9396cc649dd3f967e800028))
+
+- **validator,platform**: Sign and verify score payout receipts
+  ([#3659](https://github.com/ditto-assistant/ditto-subnet/pull/3659),
+  [`73398be`](https://github.com/ditto-assistant/ditto-subnet/commit/73398bed347b01d662ccfea4c40a9d8d45e65a79))
+
+
+## v0.537.0 (2026-12-13)
+
+### Bug Fixes
+
+- **platform**: Protect pinned oracle screened images from cleanup and fail closed
+  ([#3807](https://github.com/ditto-assistant/ditto-subnet/pull/3807),
+  [`4d5e594`](https://github.com/ditto-assistant/ditto-subnet/commit/4d5e594b6ab5837b02395341ccb85b96b090e9b6))
+
+### Features
+
+- **infra**: Upgrade fast-executor to gpu-l40s (g6e.xlarge) and deploy Executor v5.1
+  ([#3806](https://github.com/ditto-assistant/ditto-subnet/pull/3806),
+  [`c680753`](https://github.com/ditto-assistant/ditto-subnet/commit/c680753f9161a53825fb44b74439ed742558e6e0))
+
+
+## v0.536.1 (2026-12-13)
+
+### Bug Fixes
+
+- **backroom**: Remediate 36 Dependabot npm security alerts
+  ([#3758](https://github.com/ditto-assistant/ditto-subnet/pull/3758),
+  [`e7c5968`](https://github.com/ditto-assistant/ditto-subnet/commit/e7c5968aa8a190e184989abe9a076e7fe3e5339b))
+
+- **dashboard**: Remediate 6 vitest security alerts and sync lockfiles
+  ([#3761](https://github.com/ditto-assistant/ditto-subnet/pull/3761),
+  [`9252ebb`](https://github.com/ditto-assistant/ditto-subnet/commit/9252ebbfd4a5327ce2177572a84ac053bb4685b4))
+
+- **deps**: Remediate 155 Python Dependabot security alerts
+  ([#3760](https://github.com/ditto-assistant/ditto-subnet/pull/3760),
+  [`dbae762`](https://github.com/ditto-assistant/ditto-subnet/commit/dbae76263a0d85c580410cc89a742aac583c5276))
+
+- **miners**: Bump rustls to 0.23.46 across starter kits
+  ([#3762](https://github.com/ditto-assistant/ditto-subnet/pull/3762),
+  [`1a7b8ab`](https://github.com/ditto-assistant/ditto-subnet/commit/1a7b8ab4d55682e3837739d52ed1375c0ee4af38))
+
+- **model-relay**: Bump klauspost/compress and cel-go for security advisories
+  ([#3757](https://github.com/ditto-assistant/ditto-subnet/pull/3757),
+  [`11ac3dc`](https://github.com/ditto-assistant/ditto-subnet/commit/11ac3dcee4fbff06f3100d33b417f74126544ad5))
+
+- **openclaw**: Bump minimatch 11.0.8 → 11.0.10 (GHSA-3924-r96c-gp9w)
+  ([#3764](https://github.com/ditto-assistant/ditto-subnet/pull/3764),
+  [`fa04e36`](https://github.com/ditto-assistant/ditto-subnet/commit/fa04e36bec08c910d62265fb7a4cb6b57af8723d))
+
+- **openclaw**: Remediate 70 Dependabot npm security alerts
+  ([#3759](https://github.com/ditto-assistant/ditto-subnet/pull/3759),
+  [`a76fb28`](https://github.com/ditto-assistant/ditto-subnet/commit/a76fb28e611e53c337eed5730b279717b00dc47d))
+
+### Chores
+
+- **dashboard**: Upgrade oxlint, solid-js, vite, jsdom and sync lockfiles
+  ([#3805](https://github.com/ditto-assistant/ditto-subnet/pull/3805),
+  [`3fb3729`](https://github.com/ditto-assistant/ditto-subnet/commit/3fb37298f9382c6ea18a4aae8b9273335f7f576e))
+
+- **deps**: Add 7-day cooldown, grouping, uv, and missing ecosystems to dependabot.yml
+  ([#3765](https://github.com/ditto-assistant/ditto-subnet/pull/3765),
+  [`aa0a162`](https://github.com/ditto-assistant/ditto-subnet/commit/aa0a162b90ab1d7c05d100ec6bb029e5376becc0))
+
+- **deps**: Bump alpine from 3.22 to 3.25 in /services/dittobench-api
+  ([#3770](https://github.com/ditto-assistant/ditto-subnet/pull/3770),
+  [`edeaa84`](https://github.com/ditto-assistant/ditto-subnet/commit/edeaa84bd9980cc2c2b0c27634e5684382c38f2e))
+
+- **deps**: Bump cryptography from 50.0.1 to 51.0.1 in /workers/screener
+  ([#3792](https://github.com/ditto-assistant/ditto-subnet/pull/3792),
+  [`1fc76a8`](https://github.com/ditto-assistant/ditto-subnet/commit/1fc76a8dee0aa622fb70e187ee7b6ef931c91e65))
+
+- **deps**: Bump cryptography from 50.0.2 to 51.0.1 in /apps/platform
+  ([#3798](https://github.com/ditto-assistant/ditto-subnet/pull/3798),
+  [`ff4f756`](https://github.com/ditto-assistant/ditto-subnet/commit/ff4f7567c23e62cc821df3579175cfb3d22823b5))
+
+- **deps**: Bump distroless/static digest in /services/dittobench-api
+  ([#3771](https://github.com/ditto-assistant/ditto-subnet/pull/3771),
+  [`3982962`](https://github.com/ditto-assistant/ditto-subnet/commit/398296268dbe5c87ad17bf062849b86858bd2428))
+
+- **deps**: Bump docker digest for 29.9.3-cli in /services/dittobench-api
+  ([#3766](https://github.com/ditto-assistant/ditto-subnet/pull/3766),
+  [`f7f97d7`](https://github.com/ditto-assistant/ditto-subnet/commit/f7f97d76d672d72a2c4a3e7acfe8560b31f09792))
+
+- **deps**: Bump github.com/mr-tron/base58 from 1.3.0 to 1.3.1 in /services/dittobench-api
+  ([#3686](https://github.com/ditto-assistant/ditto-subnet/pull/3686),
+  [`41ad47b`](https://github.com/ditto-assistant/ditto-subnet/commit/41ad47b774112310eb4d785e627205e62318a984))
+
+- **deps**: Bump golang from 1.27.3-alpine to 1.27.4-alpine in /services/dittobench-api
+  ([#3769](https://github.com/ditto-assistant/ditto-subnet/pull/3769),
+  [`cbfb624`](https://github.com/ditto-assistant/ditto-subnet/commit/cbfb624edf8777deb15fe62d2840522d59b54936))
+
+- **deps**: Bump golang.org/x/crypto from 0.59.0 to 0.60.0 in /services/dittobench-api
+  ([#3738](https://github.com/ditto-assistant/ditto-subnet/pull/3738),
+  [`d0fe95e`](https://github.com/ditto-assistant/ditto-subnet/commit/d0fe95e7ace26b3847686aa04463557d169a03fb))
+
+- **deps**: Bump golang.org/x/sys from 0.50.0 to 0.51.0 in /services/dittobench-api
+  ([#3739](https://github.com/ditto-assistant/ditto-subnet/pull/3739),
+  [`3346cce`](https://github.com/ditto-assistant/ditto-subnet/commit/3346ccea773a13b53c1db9fceeaab43d150f4d1e))
+
+- **deps**: Bump huggingface/text-embeddings-inference from cpu-1.10.0 to cpu-1.10.1 in
+  /apps/platform/docker/embedder
+  ([#3691](https://github.com/ditto-assistant/ditto-subnet/pull/3691),
+  [`91fc894`](https://github.com/ditto-assistant/ditto-subnet/commit/91fc894eae2d93b3f7aa96c10b3ba4a28d8b2cbc))
+
+- **deps**: Bump lucide-react from 0.545.0 to 1.88.0 in /apps/backroom
+  ([#3803](https://github.com/ditto-assistant/ditto-subnet/pull/3803),
+  [`aa972cb`](https://github.com/ditto-assistant/ditto-subnet/commit/aa972cb34c7efcc7296b622c32fab43a5b3e6170))
+
+- **deps**: Bump pydantic from 2.13.4 to 2.14.4 in /packages/ditto-screening-protocol
+  ([#3772](https://github.com/ditto-assistant/ditto-subnet/pull/3772),
+  [`01fc171`](https://github.com/ditto-assistant/ditto-subnet/commit/01fc1712f33ea016235e45c16b1e0424b2508dca))
+
+- **deps**: Bump python:3.11-slim digest in /apps/platform/docker/embedder
+  ([#3767](https://github.com/ditto-assistant/ditto-subnet/pull/3767),
+  [`32b6cb1`](https://github.com/ditto-assistant/ditto-subnet/commit/32b6cb1445480903ffecd517be2fcf49e47c7e00))
+
+- **deps**: Bump python:3.12-slim digest in /workers/screener
+  ([#3768](https://github.com/ditto-assistant/ditto-subnet/pull/3768),
+  [`36c4df4`](https://github.com/ditto-assistant/ditto-subnet/commit/36c4df4325bd0e4442a67cb7929d8cda873321bd))
+
+- **deps**: Bump the cargo-minor-and-patch group in /miners/dittobench-coding-starter-kit with 5
+  updates ([#3777](https://github.com/ditto-assistant/ditto-subnet/pull/3777),
+  [`1d98a15`](https://github.com/ditto-assistant/ditto-subnet/commit/1d98a15dad912fbe13ea53ab0ff0d61f340ddd87))
+
+- **deps**: Bump the cargo-minor-and-patch group in /miners/dittobench-router-starter-kit with 5
+  updates ([#3773](https://github.com/ditto-assistant/ditto-subnet/pull/3773),
+  [`0ebfa80`](https://github.com/ditto-assistant/ditto-subnet/commit/0ebfa80c77105b40f707c9eb1c701f4dfc0ede6c))
+
+- **deps**: Bump the cargo-minor-and-patch group in /miners/dittobench-unified-starter-kit with 4
+  updates ([#3774](https://github.com/ditto-assistant/ditto-subnet/pull/3774),
+  [`ee35092`](https://github.com/ditto-assistant/ditto-subnet/commit/ee350920f628ee6e8f807f99e10632f1c6745dea))
+
+- **deps**: Bump the go-minor-and-patch group in /services/model-relay with 6 updates
+  ([#3778](https://github.com/ditto-assistant/ditto-subnet/pull/3778),
+  [`879b966`](https://github.com/ditto-assistant/ditto-subnet/commit/879b9668a2a1fb7a07fa2d30aeda3d1db4222d61))
+
+- **deps**: Bump the python-minor-and-patch group in /workers/screener with 12 updates
+  ([#3790](https://github.com/ditto-assistant/ditto-subnet/pull/3790),
+  [`0f8eedb`](https://github.com/ditto-assistant/ditto-subnet/commit/0f8eedb0654e246d8a03692b0ae64ac9a7e068fb))
+
+- **deps-dev**: Bump @faircopy/astro from 1.27.3 to 1.28.0 in /apps/platform
+  ([#3741](https://github.com/ditto-assistant/ditto-subnet/pull/3741),
+  [`f05db49`](https://github.com/ditto-assistant/ditto-subnet/commit/f05db492aa0eb3ba059503628da11bc1d7b9e0f1))
+
+- **deps-dev**: Bump @types/node from 22.20.1 to 26.6.11 in /apps/backroom
+  ([#3801](https://github.com/ditto-assistant/ditto-subnet/pull/3801),
+  [`ae8aba3`](https://github.com/ditto-assistant/ditto-subnet/commit/ae8aba3c1ac370aa6da7ee2663635d649ddda979))
+
+- **deps-dev**: Bump faircopy from 1.27.3 to 1.28.0 in /apps/platform
+  ([#3740](https://github.com/ditto-assistant/ditto-subnet/pull/3740),
+  [`d36ffa8`](https://github.com/ditto-assistant/ditto-subnet/commit/d36ffa835a23c13acff559e38034d83325787e21))
+
+- **deps-dev**: Bump jsdom from 28.1.0 to 31.0.1 in /apps/backroom
+  ([#3804](https://github.com/ditto-assistant/ditto-subnet/pull/3804),
+  [`6d69b67`](https://github.com/ditto-assistant/ditto-subnet/commit/6d69b67d4729720035e4a3ba2ef0f5fa0aac0683))
+
+- **deps-dev**: Bump the python-minor-and-patch group in /research/dittobench-coding-datagen with 3
+  updates ([#3784](https://github.com/ditto-assistant/ditto-subnet/pull/3784),
+  [`fedeaf1`](https://github.com/ditto-assistant/ditto-subnet/commit/fedeaf1c055f20920321bb9534e025d9d6f9c060))
+
+- **deps-dev**: Bump the python-minor-and-patch group in /services/screener-orchestrator with 4
+  updates ([#3781](https://github.com/ditto-assistant/ditto-subnet/pull/3781),
+  [`1f1e516`](https://github.com/ditto-assistant/ditto-subnet/commit/1f1e5169e809a7ab4a01db7bab1f0bcfe93d3c7e))
+
+
+## v0.536.0 (2026-12-13)
+
+### Features
+
+- **platform,backroom**: Add Backroom-controllable submission-fee buyback-and-burn policy and ledger
+  ([#3756](https://github.com/ditto-assistant/ditto-subnet/pull/3756),
+  [`83b8ec4`](https://github.com/ditto-assistant/ditto-subnet/commit/83b8ec4f0bbdbe34537fc556884455f2ecd83bef))
+
+- **platform,validator,backroom**: Add shadow model_training competition (data + declarative recipes
+  + verified weights) ([#3753](https://github.com/ditto-assistant/ditto-subnet/pull/3753),
+  [`aac5c5f`](https://github.com/ditto-assistant/ditto-subnet/commit/aac5c5f13f3b7daa8bccb20d3fb165ea56680391))
+
+### Performance Improvements
+
+- **platform**: Skip priority floor ledger fold in issue_ticket when queue is empty
+  ([#3755](https://github.com/ditto-assistant/ditto-subnet/pull/3755),
+  [`3efd615`](https://github.com/ditto-assistant/ditto-subnet/commit/3efd615c47e2eb4ce1489b881e521d195943cece))
+
+
+## v0.535.0 (2026-12-13)
+
+### Features
+
+- **platform**: Monitor inference demand and simulate Gamma routes with SN91
+  ([#3754](https://github.com/ditto-assistant/ditto-subnet/pull/3754),
+  [`cdb0f0c`](https://github.com/ditto-assistant/ditto-subnet/commit/cdb0f0cdd2b2e36d60ce9f1cbababc440a14ec66))
+
+
+## v0.534.4 (2026-12-13)
+
+### Bug Fixes
+
+- **platform**: Withdraw lexical copy holds covered by public-release overlap
+  ([#3751](https://github.com/ditto-assistant/ditto-subnet/pull/3751),
+  [`168a74c`](https://github.com/ditto-assistant/ditto-subnet/commit/168a74c2f9facaa063a60625fbfc581e256a1057))
+
+### Performance Improvements
+
+- **platform**: Index retest audit probes and skip terminal retests in allocator
+  ([#3752](https://github.com/ditto-assistant/ditto-subnet/pull/3752),
+  [`d362a42`](https://github.com/ditto-assistant/ditto-subnet/commit/d362a42fe42b795f31d10196dacdb8dba48eb8c6))
+
+
+## v0.534.3 (2026-12-12)
+
+### Bug Fixes
+
+- **validator**: Keep round and confirmation lanes running during job 503 deferral
+  ([#3749](https://github.com/ditto-assistant/ditto-subnet/pull/3749),
+  [`5165984`](https://github.com/ditto-assistant/ditto-subnet/commit/516598400ee92bff21717bea18d8e7395d3a13c7))
+
+
+## v0.534.2 (2026-12-12)
+
+### Bug Fixes
+
+- **platform,backroom**: Prioritize season duel slices and fix allocator lock storm
+  ([#3750](https://github.com/ditto-assistant/ditto-subnet/pull/3750),
+  [`b8be629`](https://github.com/ditto-assistant/ditto-subnet/commit/b8be629e02add91e069e812fa60f542eab5a68b8))
+
+
+## v0.534.1 (2026-12-12)
+
+### Bug Fixes
+
+- **platform,backroom**: Support seed_chat request_kind in inference observability and failure
+  taxonomy ([#3748](https://github.com/ditto-assistant/ditto-subnet/pull/3748),
+  [`7dac1ed`](https://github.com/ditto-assistant/ditto-subnet/commit/7dac1edcf3403b59bc224f6b5d9b6312457c1328))
+
+
+## v0.534.0 (2026-12-11)
+
+### Bug Fixes
+
+- **generator**: Bound superseded generator ledger grace to direct single-round upgrades
+  ([#3747](https://github.com/ditto-assistant/ditto-subnet/pull/3747),
+  [`97ae432`](https://github.com/ditto-assistant/ditto-subnet/commit/97ae43285ff7e2361a995500dbd943d8ef931912))
+
+### Features
+
+- **backroom**: Add subnet watcher helpers and event log
+  ([#3737](https://github.com/ditto-assistant/ditto-subnet/pull/3737),
+  [`f1447d6`](https://github.com/ditto-assistant/ditto-subnet/commit/f1447d697e93e909f455eb83522c2de5a4bf3996))
+
+
+## v0.533.2 (2026-12-11)
+
+### Bug Fixes
+
+- **platform**: Bound anonymous public reads so they cannot exhaust the DB pool
+  ([#3744](https://github.com/ditto-assistant/ditto-subnet/pull/3744),
+  [`9e80e6f`](https://github.com/ditto-assistant/ditto-subnet/commit/9e80e6fdacbc14898a02a3e101303712d6ff916b))
+
+
+## v0.533.1 (2026-12-11)
+
+### Performance Improvements
+
+- **platform**: Replay generator payments from a durable watermark
+  ([#3746](https://github.com/ditto-assistant/ditto-subnet/pull/3746),
+  [`b6944b2`](https://github.com/ditto-assistant/ditto-subnet/commit/b6944b2d6fdcf23287ac0814af2ff735bc96da74))
+
+
+## v0.533.0 (2026-12-11)
+
+### Bug Fixes
+
+- **backroom**: Page get_generator_round_dataset by byte offset
+  ([#3735](https://github.com/ditto-assistant/ditto-subnet/pull/3735),
+  [`7fa05e9`](https://github.com/ditto-assistant/ditto-subnet/commit/7fa05e9a7fdf62a6b40e4a9836961b6519b534d7))
+
+- **generator-frontier**: Give the frontier oracle the panel's full memory
+  ([#3736](https://github.com/ditto-assistant/ditto-subnet/pull/3736),
+  [`534344f`](https://github.com/ditto-assistant/ditto-subnet/commit/534344fc7b0e3ae3786f79882bc38263d9c3a0d5))
+
+### Features
+
+- **platform**: Release paid generators' source after the embargo, not only pinned ones
+  ([#3745](https://github.com/ditto-assistant/ditto-subnet/pull/3745),
+  [`a1eebb6`](https://github.com/ditto-assistant/ditto-subnet/commit/a1eebb695d933e27403525ba8c8ae88a6999c45a))
+
+
+## v0.532.0 (2026-12-10)
+
+### Bug Fixes
+
+- **platform**: Redirect legacy public dashboard pages
+  ([#3734](https://github.com/ditto-assistant/ditto-subnet/pull/3734),
+  [`e8c6b86`](https://github.com/ditto-assistant/ditto-subnet/commit/e8c6b861637f64519013a80489579796f0f19ea0))
+
+### Features
+
+- **bounty**: Support Ditto credits payouts via linked Ditto accounts
+  ([#3733](https://github.com/ditto-assistant/ditto-subnet/pull/3733),
+  [`35e8fe5`](https://github.com/ditto-assistant/ditto-subnet/commit/35e8fe5f785b10f32c52bf23e239dcfc914c1876))
+
+
+## v0.531.0 (2026-12-09)
+
+### Features
+
+- **dashboard**: Link Ditto coldkeys and show live bounty funding
+  ([#3680](https://github.com/ditto-assistant/ditto-subnet/pull/3680),
+  [`a82a757`](https://github.com/ditto-assistant/ditto-subnet/commit/a82a757e02cb9427fe9816a5c6fd56abd80aa2b7))
+
+- **platform,backroom**: Add Ditto link admin read and swap hardening
+  ([#3732](https://github.com/ditto-assistant/ditto-subnet/pull/3732),
+  [`31ebd1c`](https://github.com/ditto-assistant/ditto-subnet/commit/31ebd1ce23b884d83d32befa8032b30d2db5e6fc))
+
+
+## v0.530.0 (2026-12-09)
+
+### Bug Fixes
+
+- **platform**: Fix source release quorum and pending receipt timeout
+  ([#3731](https://github.com/ditto-assistant/ditto-subnet/pull/3731),
+  [`a4c79c9`](https://github.com/ditto-assistant/ditto-subnet/commit/a4c79c908cbe7d9948f24120aeb32ef61954db4e))
+
+### Features
+
+- **platform,dashboard**: Flag a paused source-release pipeline
+  ([#3697](https://github.com/ditto-assistant/ditto-subnet/pull/3697),
+  [`5add5b3`](https://github.com/ditto-assistant/ditto-subnet/commit/5add5b33ee7723fb7382bbbb67988631642d04b8))
+
+
+## v0.529.0 (2026-12-08)
+
+### Bug Fixes
+
+- **dueling**: Release generator sources on first-season embargo
+  ([#3729](https://github.com/ditto-assistant/ditto-subnet/pull/3729),
+  [`fad81aa`](https://github.com/ditto-assistant/ditto-subnet/commit/fad81aa5c59df86b9e1bb0c8d6e3cad89df7cb10))
+
+- **scorer**: Drop timed-out tool cases and identity placeholder at v20
+  ([#3695](https://github.com/ditto-assistant/ditto-subnet/pull/3695),
+  [`2abf770`](https://github.com/ditto-assistant/ditto-subnet/commit/2abf77004fc0f9cf4e3a5ba6643cbddd043346dd))
+
+- **starter-kit**: Match the validator's claim-span normaliser in local gate replay
+  ([#2837](https://github.com/ditto-assistant/ditto-subnet/pull/2837),
+  [`a5d0477`](https://github.com/ditto-assistant/ditto-subnet/commit/a5d04774ecd30847aa804d3c82e313946f40afa2))
+
+### Features
+
+- **platform,backroom**: Flag slow and lease-dropping validators
+  ([#3696](https://github.com/ditto-assistant/ditto-subnet/pull/3696),
+  [`b76fc4c`](https://github.com/ditto-assistant/ditto-subnet/commit/b76fc4ce0451081d4338a010e684d8faf9e6adc4))
+
+
+## v0.528.5 (2026-12-08)
+
+### Bug Fixes
+
+- **dueling**: Refresh expired-season scores when an agent finalizes across a 3-season gap
+  ([#3728](https://github.com/ditto-assistant/ditto-subnet/pull/3728),
+  [`861e7d8`](https://github.com/ditto-assistant/ditto-subnet/commit/861e7d8be738dec7bf2eb6b64e1991fe4f987ef2))
+
+
+## v0.528.4 (2026-12-08)
+
+### Performance Improvements
+
+- **dueling**: Pre-skip promoted pending rotation slices and make priority promotion atomic
+  ([#3727](https://github.com/ditto-assistant/ditto-subnet/pull/3727),
+  [`0487540`](https://github.com/ditto-assistant/ditto-subnet/commit/0487540d72585e2ad0ba272b65e08420da238135))
+
+
+## v0.528.3 (2026-12-08)
+
+### Bug Fixes
+
+- **dueling**: Prioritize live slice leases, eliminate rotation head-of-line blocking, and prewarm
+  rotation retests ([#3726](https://github.com/ditto-assistant/ditto-subnet/pull/3726),
+  [`74b30a2`](https://github.com/ditto-assistant/ditto-subnet/commit/74b30a2f8796da035f691b0de3e167c7baf7daaf))
+
+### Performance Improvements
+
+- **aws-fast-executor**: Enable vLLM Triton GatedDeltaNet kernel in CPM server
+  ([#3725](https://github.com/ditto-assistant/ditto-subnet/pull/3725),
+  [`227b79c`](https://github.com/ditto-assistant/ditto-subnet/commit/227b79c815b32d16fb52c2964e8a20dadb34e695))
+
+
+## v0.528.2 (2026-12-08)
+
+### Bug Fixes
+
+- **dueling**: Eliminate 26x pack-validation bottleneck, closed-season slice deadlock, and
+  empty-board rotation ([#3724](https://github.com/ditto-assistant/ditto-subnet/pull/3724),
+  [`e9ffbdc`](https://github.com/ditto-assistant/ditto-subnet/commit/e9ffbdc6943402588e5c0e0b7918e0091deb46e1))
+
+
+## v0.528.1 (2026-12-07)
+
+### Performance Improvements
+
+- **scoring**: Parallelize challenge-scorer and pre-warm dueling slices
+  ([#3720](https://github.com/ditto-assistant/ditto-subnet/pull/3720),
+  [`6729517`](https://github.com/ditto-assistant/ditto-subnet/commit/672951724613a596d74bbecd2d67fb7c611c0513))
+
+
+## v0.528.0 (2026-12-07)
+
+### Bug Fixes
+
+- **challenge**: Disable HTML escaping in dataset encoding and restore v13 contract vector tests
+  ([#3719](https://github.com/ditto-assistant/ditto-subnet/pull/3719),
+  [`145075b`](https://github.com/ditto-assistant/ditto-subnet/commit/145075bd3a72fa30b15f0b95f6ce6a5b30c76168))
+
+### Chores
+
+- **tests**: Prune redundant and dead tests across subnet suites
+  ([#3718](https://github.com/ditto-assistant/ditto-subnet/pull/3718),
+  [`7be875d`](https://github.com/ditto-assistant/ditto-subnet/commit/7be875d5b1389ceb7bd43d216b1b91959a776d5c))
+
+### Features
+
+- **aws-fast-executor**: Upgrade CPM span packer to v2-r16-warm
+  ([#3717](https://github.com/ditto-assistant/ditto-subnet/pull/3717),
+  [`b7a94ba`](https://github.com/ditto-assistant/ditto-subnet/commit/b7a94baa0294b6a68756791214fa1d595dba26a5))
+
+
+## v0.527.0 (2026-12-05)
+
+### Bug Fixes
+
+- **screener**: Retry transient Platform faults on post-claim artifact, lineage, revision, and
+  receipt calls ([#3707](https://github.com/ditto-assistant/ditto-subnet/pull/3707),
+  [`7228644`](https://github.com/ditto-assistant/ditto-subnet/commit/7228644116915775beb4829bed4d8cfc5fe9cbf5))
+
+### Features
+
+- **infra**: Serve DocPointer v2 (4B) and Tools Head v2 (0.6B) on aws-fast-executor
+  ([#3706](https://github.com/ditto-assistant/ditto-subnet/pull/3706),
+  [`7b84ab1`](https://github.com/ditto-assistant/ditto-subnet/commit/7b84ab1e78788b8649f25c2856770e5b07280f6e))
+
+
+## v0.526.2 (2026-12-05)
+
+### Bug Fixes
+
+- **platform**: Prefer ready dueling slices in active and fresh queue dispatch
+  ([#3704](https://github.com/ditto-assistant/ditto-subnet/pull/3704),
+  [`30de652`](https://github.com/ditto-assistant/ditto-subnet/commit/30de65230c139a79f8c195f4bff016ff8f52b373))
+
+### Documentation
+
+- Add SN118 product-harvest Wave 3 addendum (2026-12-05)
+  ([#3705](https://github.com/ditto-assistant/ditto-subnet/pull/3705),
+  [`895cc31`](https://github.com/ditto-assistant/ditto-subnet/commit/895cc31b5402963842c1398b8cdb7b455ef22132))
+
+
+## v0.526.1 (2026-12-05)
+
+### Bug Fixes
+
+- **platform**: Coalesce efficiency watermark checks, fix multi-era transcript 500, and prefer ready
+  dueling slices ([#3703](https://github.com/ditto-assistant/ditto-subnet/pull/3703),
+  [`5a6c7e7`](https://github.com/ditto-assistant/ditto-subnet/commit/5a6c7e7f0e4172de23cf09aa1eb97d310be6a7e7))
+
+
+## v0.526.0 (2026-12-05)
+
+### Documentation
+
+- **research**: Add SN118 local-model product bridge contract [DITTO-3569]
+  ([#3701](https://github.com/ditto-assistant/ditto-subnet/pull/3701),
+  [`8dbfd79`](https://github.com/ditto-assistant/ditto-subnet/commit/8dbfd799c773007d9eefeee55cec53ee56b52985))
+
+### Features
+
+- **inference**: Add miner-billed POST /seed via linked Ditto credits (SN-508)
+  ([#3702](https://github.com/ditto-assistant/ditto-subnet/pull/3702),
+  [`51f13e7`](https://github.com/ditto-assistant/ditto-subnet/commit/51f13e78c522d503faa74f243164f3e3a58a569d))
+
+
+## v0.525.3 (2026-12-05)
+
+### Bug Fixes
+
+- **platform**: Preview validator queue against open rollout desired version instead of active
+  version ([#3700](https://github.com/ditto-assistant/ditto-subnet/pull/3700),
+  [`7c964aa`](https://github.com/ditto-assistant/ditto-subnet/commit/7c964aadec45aac59d88c5b3817cf5c6b21486e2))
+
+
+## v0.525.2 (2026-12-05)
+
+### Bug Fixes
+
+- **backroom,platform**: Preserve dueling_season in rollout control schema and prioritize public
+  default generator qualification
+  ([#3699](https://github.com/ditto-assistant/ditto-subnet/pull/3699),
+  [`d65911e`](https://github.com/ditto-assistant/ditto-subnet/commit/d65911e1a94a3543a36989fc518b1ef566f7420a))
+
+
+## v0.525.1 (2026-12-05)
+
+### Bug Fixes
+
+- **platform,backroom**: Fail fast on dueling leases before dataset generation and accept v14
+  verification receipts ([#3698](https://github.com/ditto-assistant/ditto-subnet/pull/3698),
+  [`510456c`](https://github.com/ditto-assistant/ditto-subnet/commit/510456c9eb8cc5cb8730024a084ab85f2e596e5a))
+
+
+## v0.525.0 (2026-12-04)
+
+### Bug Fixes
+
+- **infra**: Doc pointer review follow-ups
+  ([#3682](https://github.com/ditto-assistant/ditto-subnet/pull/3682),
+  [`9224683`](https://github.com/ditto-assistant/ditto-subnet/commit/9224683fc2b2b69cfc991d6538ebb162d1dc8cd8))
+
+### Chores
+
+- **infra**: Clear fast executor termination protection for its replacement
+  ([#3683](https://github.com/ditto-assistant/ditto-subnet/pull/3683),
+  [`e56eb85`](https://github.com/ditto-assistant/ditto-subnet/commit/e56eb8561224253d27aadbaf0c6cc2cf07fd1f5b))
+
+- **infra**: Take the fast executor down for its doc pointer replacement
+  ([#3684](https://github.com/ditto-assistant/ditto-subnet/pull/3684),
+  [`801eeae`](https://github.com/ditto-assistant/ditto-subnet/commit/801eeaeee51abe8366a8a96a7c45da43833b3058))
+
+### Features
+
+- **infra**: Bring the fast executor back with the doc pointer server
+  ([#3685](https://github.com/ditto-assistant/ditto-subnet/pull/3685),
+  [`08e3fae`](https://github.com/ditto-assistant/ditto-subnet/commit/08e3faea6e5644cd909f2f612aedfe7dda91277b))
+
+- **infra**: Serve the doc pointer encoders on the fast executor and pull models anonymously
+  ([#3681](https://github.com/ditto-assistant/ditto-subnet/pull/3681),
+  [`f350fc5`](https://github.com/ditto-assistant/ditto-subnet/commit/f350fc5b798a6a7e110e34045f48b030f3f925b3))
+
+- **platform,backroom**: Dry-run SN117 gamma-route reserve controller
+  ([#3694](https://github.com/ditto-assistant/ditto-subnet/pull/3694),
+  [`67610c8`](https://github.com/ditto-assistant/ditto-subnet/commit/67610c8ab0c942ebbb87055e5683e0ddb415e2a7))
+
+
+## v0.524.0 (2026-12-03)
+
+### Features
+
+- **platform,backroom**: Bounded re-selection for broken-oracle datasets
+  ([#3679](https://github.com/ditto-assistant/ditto-subnet/pull/3679),
+  [`89116dd`](https://github.com/ditto-assistant/ditto-subnet/commit/89116ddd741ea3b2074949a79097737ecc151fab))
+
+
+## v0.523.2 (2026-12-03)
+
+### Bug Fixes
+
+- **screener,platform,backroom**: Auto-retry executor isolation failures
+  ([#3677](https://github.com/ditto-assistant/ditto-subnet/pull/3677),
+  [`ae861ef`](https://github.com/ditto-assistant/ditto-subnet/commit/ae861ef0bd377ab4b134bf541dd45fda33172550))
+
+
+## v0.523.1 (2026-12-02)
+
+### Bug Fixes
+
+- **platform**: Exempt continuous same-lineage submissions in copy gate
+  ([#3678](https://github.com/ditto-assistant/ditto-subnet/pull/3678),
+  [`2360da4`](https://github.com/ditto-assistant/ditto-subnet/commit/2360da4ec29d8a91c21b3d203e98c731dad87dce))
+
+
+## v0.523.0 (2026-12-02)
+
+### Features
+
+- **platform,backroom**: Add generator copy hold and fetch audit
+  ([#3676](https://github.com/ditto-assistant/ditto-subnet/pull/3676),
+  [`bf18505`](https://github.com/ditto-assistant/ditto-subnet/commit/bf18505469c75ef8a076f8daf7f4d2c3ce368da1))
+
+- **platform,backroom,relay,cli**: Finish live bounty funding and coldkey Ditto OAuth linking
+  ([#3673](https://github.com/ditto-assistant/ditto-subnet/pull/3673),
+  [`9d1bd94`](https://github.com/ditto-assistant/ditto-subnet/commit/9d1bd94bc5890fdabf6334b8d7a3200f54c1b0c4))
+
+
+## v0.522.0 (2026-12-02)
+
+### Features
+
+- **platform,backroom**: Add signed first-seen commitment log (SN-521)
+  ([#3675](https://github.com/ditto-assistant/ditto-subnet/pull/3675),
+  [`6b56599`](https://github.com/ditto-assistant/ditto-subnet/commit/6b56599c553d4b78fcf765b5743ad7b854ece4e3))
+
+
+## v0.521.0 (2026-12-02)
+
+### Features
+
+- **platform,backroom**: Gate validator source tarballs behind flag
+  ([#3674](https://github.com/ditto-assistant/ditto-subnet/pull/3674),
+  [`b15d797`](https://github.com/ditto-assistant/ditto-subnet/commit/b15d79790a82839f45ee19ea69e1f7f18f00717b))
+
+
+## v0.520.1 (2026-12-02)
+
+### Bug Fixes
+
+- **scorer**: Clean up isolated networks on Docker 29 CLI and classify pool exhaustion as infra
+  ([#3671](https://github.com/ditto-assistant/ditto-subnet/pull/3671),
+  [`e8a3f99`](https://github.com/ditto-assistant/ditto-subnet/commit/e8a3f992a863fdd24c0697e2b93ec04a2ab00316))
+
+
+## v0.520.0 (2026-12-02)
+
+### Bug Fixes
+
+- **infra**: Let the CI role launch the fast executor into its network
+  ([#3664](https://github.com/ditto-assistant/ditto-subnet/pull/3664),
+  [`df1451d`](https://github.com/ditto-assistant/ditto-subnet/commit/df1451dbd74944d3ab4b20f8f9ade3b602589204))
+
+- **infra**: Move the fast executor's ci grants into a managed policy
+  ([#3662](https://github.com/ditto-assistant/ditto-subnet/pull/3662),
+  [`6534727`](https://github.com/ditto-assistant/ditto-subnet/commit/6534727ee9c242d6d532aedd1ef51dea18bb9c7f))
+
+- **screener,platform**: Gate rootless wake and copy-gate direction
+  ([#3670](https://github.com/ditto-assistant/ditto-subnet/pull/3670),
+  [`ffd698e`](https://github.com/ditto-assistant/ditto-subnet/commit/ffd698e5083395174277291011de9dded8e25916))
+
+### Chores
+
+- **infra**: Take the fast executor down for its replacement
+  ([#3667](https://github.com/ditto-assistant/ditto-subnet/pull/3667),
+  [`8a78467`](https://github.com/ditto-assistant/ditto-subnet/commit/8a78467230ccfc332ba41cd08afecac68b5e5c44))
+
+### Documentation
+
+- **research**: CPM scorer on Bittensor compute, and open questions for ML review
+  ([#3583](https://github.com/ditto-assistant/ditto-subnet/pull/3583),
+  [`89c4aaf`](https://github.com/ditto-assistant/ditto-subnet/commit/89c4aaf75f53ce73be35c6d0b7edf0947f07f4ae))
+
+- **research**: Draft CPM v2 span extraction with Mac mini PoCs
+  ([#3607](https://github.com/ditto-assistant/ditto-subnet/pull/3607),
+  [`752fa94`](https://github.com/ditto-assistant/ditto-subnet/commit/752fa94b2ea0def4cbafa8f30834d169f34684f9))
+
+- **research**: Recall decoding for the CPM span model (span-v2.md §14)
+  ([#3657](https://github.com/ditto-assistant/ditto-subnet/pull/3657),
+  [`ba3ce3e`](https://github.com/ditto-assistant/ditto-subnet/commit/ba3ce3e436a79259c3dac23afedddc1a90c83f47))
+
+- **research**: Run the executor, tools head and CPM locally on a Mac
+  ([#3656](https://github.com/ditto-assistant/ditto-subnet/pull/3656),
+  [`763c0d4`](https://github.com/ditto-assistant/ditto-subnet/commit/763c0d44c7c401977768acd0be548b7e4a5a9879))
+
+### Features
+
+- **infra**: Add an inert aws gpu stack that serves the fast executor, tools head and shadow cpm
+  packer over https ([#3647](https://github.com/ditto-assistant/ditto-subnet/pull/3647),
+  [`301b329`](https://github.com/ditto-assistant/ditto-subnet/commit/301b329eb2e1655ff66baaac76a5ef8f2c85aafb))
+
+- **infra**: Bring the fast executor back with prompt-cache reporting
+  ([#3668](https://github.com/ditto-assistant/ditto-subnet/pull/3668),
+  [`36d4388`](https://github.com/ditto-assistant/ditto-subnet/commit/36d4388370db4eb843b8c0384f1de0d04b2490ab))
+
+- **infra**: Create the fast executor's secret containers (phase 1)
+  ([#3661](https://github.com/ditto-assistant/ditto-subnet/pull/3661),
+  [`6c13418`](https://github.com/ditto-assistant/ditto-subnet/commit/6c134181426e0f25c63fbe28596b8e822eb72139))
+
+- **infra**: Give the fast executor a stable Elastic IP
+  ([#3669](https://github.com/ditto-assistant/ditto-subnet/pull/3669),
+  [`374d422`](https://github.com/ditto-assistant/ditto-subnet/commit/374d422ed85602885d9b8b09bfa772136fbcc4f5))
+
+- **infra**: Point fast-executor.heyditto.ai at the executor host
+  ([#3665](https://github.com/ditto-assistant/ditto-subnet/pull/3665),
+  [`7767070`](https://github.com/ditto-assistant/ditto-subnet/commit/7767070c942d2d750e6c67f5f3d42ec4786e2405))
+
+- **infra**: Report prompt-cache hits from the fast executor
+  ([#3666](https://github.com/ditto-assistant/ditto-subnet/pull/3666),
+  [`649fe30`](https://github.com/ditto-assistant/ditto-subnet/commit/649fe3079bc80f1cc91efa6ee9dfb8a8aa2243e0))
+
+- **infra**: Turn on the fast executor host (phase 2)
+  ([#3663](https://github.com/ditto-assistant/ditto-subnet/pull/3663),
+  [`f96f330`](https://github.com/ditto-assistant/ditto-subnet/commit/f96f330569260b78feea933aa192dad3f010b759))
+
+
+## v0.519.0 (2026-12-01)
+
+### Features
+
+- **bench**: Support bench v19 with glm-5.3-flash price-ZDR routing and priced-cost-v3
+  ([#3655](https://github.com/ditto-assistant/ditto-subnet/pull/3655),
+  [`42349a9`](https://github.com/ditto-assistant/ditto-subnet/commit/42349a92508ef8eabfedc5fa58064af4cf136ab7))
+
+
+## v0.518.0 (2026-12-01)
+
+### Features
+
+- **datagen**: Add bench v19 multi-hop indirection, computed-key, and constraint-elimination
+  families ([#3654](https://github.com/ditto-assistant/ditto-subnet/pull/3654),
+  [`1b893c3`](https://github.com/ditto-assistant/ditto-subnet/commit/1b893c3c7eb797799e36fa1127af1e390af09394))
+
+
+## v0.517.0 (2026-11-30)
+
+### Features
+
+- **scorer,validator**: Wire wave-scoped POST /seed lane, 30m/45m budgets, and activate default
+  (SN-508) ([#3653](https://github.com/ditto-assistant/ditto-subnet/pull/3653),
+  [`635d300`](https://github.com/ditto-assistant/ditto-subnet/commit/635d300a0f3654aba081b2fb82291400b6654587))
+
+
+## v0.516.0 (2026-11-30)
+
+### Features
+
+- **platform,model-relay**: Add dedicated POST /seed inference lane (SN-508)
+  ([#3652](https://github.com/ditto-assistant/ditto-subnet/pull/3652),
+  [`65b3b34`](https://github.com/ditto-assistant/ditto-subnet/commit/65b3b34100c333f9fb3ba943ad219922a09a43f0))
+
+
+## v0.515.0 (2026-11-30)
+
+### Features
+
+- **oracle,scorer**: Add lean memory-only frontier oracle harness and opt-in no-tool oracle path
+  ([#3651](https://github.com/ditto-assistant/ditto-subnet/pull/3651),
+  [`a081599`](https://github.com/ditto-assistant/ditto-subnet/commit/a081599842bf673e71b7ce1626908c305ca68c4d))
+
+
+## v0.514.0 (2026-11-30)
+
+### Features
+
+- **platform,backroom**: Serve the clean-board unpaid fraction (default off)
+  ([#3641](https://github.com/ditto-assistant/ditto-subnet/pull/3641),
+  [`747d7b9`](https://github.com/ditto-assistant/ditto-subnet/commit/747d7b988c74904b0191f461dce0ef4fbe243be4))
+
+
+## v0.513.0 (2026-11-30)
+
+### Bug Fixes
+
+- Refresh validator Docker CLI images
+  ([#3416](https://github.com/ditto-assistant/ditto-subnet/pull/3416),
+  [`37c3125`](https://github.com/ditto-assistant/ditto-subnet/commit/37c31250d37c476c4e9eeca7d80785ac410687e9))
+
+### Chores
+
+- **deps**: Bump tokio from 1.53.1 to 1.53.2 in /miners/dittobench-coding-starter-kit
+  ([#2814](https://github.com/ditto-assistant/ditto-subnet/pull/2814),
+  [`038b452`](https://github.com/ditto-assistant/ditto-subnet/commit/038b452c7673a9fa54a89fe8d4d501b93bc4e16a))
+
+- **deps-dev**: Bump @faircopy/astro from 1.21.1 to 1.27.3 in /apps/platform
+  ([#3527](https://github.com/ditto-assistant/ditto-subnet/pull/3527),
+  [`1a5da46`](https://github.com/ditto-assistant/ditto-subnet/commit/1a5da4609bfb81f3dbbdc11268fb33143dbb7b4c))
+
+- **deps-dev**: Bump faircopy from 1.15.0 to 1.27.3 in /apps/platform
+  ([#3526](https://github.com/ditto-assistant/ditto-subnet/pull/3526),
+  [`9da9237`](https://github.com/ditto-assistant/ditto-subnet/commit/9da9237370df16c56216e48a3d0e1cc12c41ce09))
+
+- **deps-dev**: Bump prettier from 3.8.0 to 3.8.5 in /apps/platform/dashboard
+  ([#1021](https://github.com/ditto-assistant/ditto-subnet/pull/1021),
+  [`36a5bf5`](https://github.com/ditto-assistant/ditto-subnet/commit/36a5bf59879501b2e5202193b9c36c696e7956f0))
+
+### Documentation
+
+- Update README for developers and agents
+  ([#3650](https://github.com/ditto-assistant/ditto-subnet/pull/3650),
+  [`d747702`](https://github.com/ditto-assistant/ditto-subnet/commit/d74770234e174b976357d14e31724f4857150e80))
+
+### Features
+
+- **screener,platform,backroom**: Allow gpt-6.1-sol review models
+  ([#3368](https://github.com/ditto-assistant/ditto-subnet/pull/3368),
+  [`fa5da40`](https://github.com/ditto-assistant/ditto-subnet/commit/fa5da4029ea52c37d9a7d2300a7737ce00dd8033))
+
+
+## v0.512.0 (2026-11-30)
+
+### Bug Fixes
+
+- **validator**: Keep an accepted score from being revoked or handed back
+  ([#3608](https://github.com/ditto-assistant/ditto-subnet/pull/3608),
+  [`bc01d61`](https://github.com/ditto-assistant/ditto-subnet/commit/bc01d616f7c99f50436e8f5789f7a92ac3907831))
+
+### Chores
+
+- **deps**: Bump golang.org/x/crypto from 0.58.0 to 0.59.0 in /services/dittobench-api
+  ([#3591](https://github.com/ditto-assistant/ditto-subnet/pull/3591),
+  [`0016dd7`](https://github.com/ditto-assistant/ditto-subnet/commit/0016dd710181f5687e8639e6e5ffe5e843e2e691))
+
+- **deps**: Bump huggingface/text-embeddings-inference from cpu-1.9.3 to cpu-1.10.0 in
+  /apps/platform/docker/embedder
+  ([#3639](https://github.com/ditto-assistant/ditto-subnet/pull/3639),
+  [`cfd2677`](https://github.com/ditto-assistant/ditto-subnet/commit/cfd26777b4a44ee4d1569199ed0c609ed7a3a714))
+
+### Features
+
+- **platform,model-relay**: Per-run ledger cost ceiling with 4110 (default off)
+  ([#3636](https://github.com/ditto-assistant/ditto-subnet/pull/3636),
+  [`909628b`](https://github.com/ditto-assistant/ditto-subnet/commit/909628bc77a16c5e2887abdfa63c1867ec827ec6))
+
+- **scorer**: Confirm 4110 cost-ceiling declines from settled ledger evidence
+  ([#3272](https://github.com/ditto-assistant/ditto-subnet/pull/3272),
+  [`93af257`](https://github.com/ditto-assistant/ditto-subnet/commit/93af2571443c3b25907ab4289f4a908488e7a3f3))
+
+- **validator**: Burn the unpaid fraction of an unattested paid slot
+  ([#3640](https://github.com/ditto-assistant/ditto-subnet/pull/3640),
+  [`ea51cce`](https://github.com/ditto-assistant/ditto-subnet/commit/ea51cced0941917dbe53e4d52db239111a4f997a))
+
+
+## v0.511.0 (2026-11-30)
+
+### Features
+
+- **platform,backroom**: Audited whole-archive downloads for agent and generator source
+  ([#3649](https://github.com/ditto-assistant/ditto-subnet/pull/3649),
+  [`e2222cd`](https://github.com/ditto-assistant/ditto-subnet/commit/e2222cddd1a36c94acd6bf62def560e4aab26069))
+
+
+## v0.510.0 (2026-11-30)
+
+### Features
+
+- **dashboard**: Draw pipeline theater agents as Ditto Pixels
+  ([#3648](https://github.com/ditto-assistant/ditto-subnet/pull/3648),
+  [`90c3b5f`](https://github.com/ditto-assistant/ditto-subnet/commit/90c3b5fef3d6b890f42b123646e6f51057f532af))
+
+
+## v0.509.0 (2026-11-29)
+
+### Bug Fixes
+
+- **infra**: Accept Gamma mailbox canonical resource IDs
+  ([#3645](https://github.com/ditto-assistant/ditto-subnet/pull/3645),
+  [`98207ab`](https://github.com/ditto-assistant/ditto-subnet/commit/98207ab54f81e627d246ee59b6643f21060f85fb))
+
+- **infra**: Enable flow logs on existing SN118 subnets
+  ([#3644](https://github.com/ditto-assistant/ditto-subnet/pull/3644),
+  [`213d973`](https://github.com/ditto-assistant/ditto-subnet/commit/213d9732413909753b1b07525d3ad167db1fe8c1))
+
+### Features
+
+- **platform,backroom**: Support replace_settled on frontier oracle rerun (SN-508)
+  ([#3646](https://github.com/ditto-assistant/ditto-subnet/pull/3646),
+  [`72343e2`](https://github.com/ditto-assistant/ditto-subnet/commit/72343e221ea2d53e55af4894aed2f0fc720876a7))
+
+
+## v0.508.3 (2026-11-29)
+
+### Bug Fixes
+
+- **release**: Build DittoBench scorer children on standard runners
+  ([#3643](https://github.com/ditto-assistant/ditto-subnet/pull/3643),
+  [`5ef0bd5`](https://github.com/ditto-assistant/ditto-subnet/commit/5ef0bd53aca20dabaa5a53c045236912fdb3ae09))
+
+
+## v0.508.2 (2026-11-29)
+
+### Bug Fixes
+
+- **scorer**: Add single-date reply directive for frontier oracle date cases (SN-508)
+  ([`2a37483`](https://github.com/ditto-assistant/ditto-subnet/commit/2a374836969ae170c479f7db5c8f9d3b5974b7cd))
+
+
+## v0.508.1 (2026-11-25)
+
+### Bug Fixes
+
+- **platform**: Scale frontier oracle grant token_budget with candidate count
+  ([#3635](https://github.com/ditto-assistant/ditto-subnet/pull/3635),
+  [`ae7a845`](https://github.com/ditto-assistant/ditto-subnet/commit/ae7a845446cda68f622974e1dbf81b28fef2a858))
+
+
+## v0.508.0 (2026-11-25)
+
+### Features
+
+- **platform,backroom**: Add audited frontier oracle rerun endpoint for held and zero-credit rounds
+  ([#3634](https://github.com/ditto-assistant/ditto-subnet/pull/3634),
+  [`785b107`](https://github.com/ditto-assistant/ditto-subnet/commit/785b107eda9193072a8da289428213c78c9de3da))
+
+
+## v0.507.0 (2026-11-25)
+
+### Documentation
+
+- Audit SN118 miner agents for direct Ditto product improvements
+  ([#3626](https://github.com/ditto-assistant/ditto-subnet/pull/3626),
+  [`c5deccc`](https://github.com/ditto-assistant/ditto-subnet/commit/c5deccc93e26ef8eeb962386a90f585354eb0e52))
+
+### Features
+
+- **platform,relay,infra**: Include z-ai/glm-5.3-flash in inference allowed_models
+  ([#3633](https://github.com/ditto-assistant/ditto-subnet/pull/3633),
+  [`38951e3`](https://github.com/ditto-assistant/ditto-subnet/commit/38951e3dcdf5b66510d83da2048e820dbd54745b))
+
+
+## v0.506.0 (2026-11-25)
+
+### Bug Fixes
+
+- **backroom**: Reconcile a quarantine batch whose answer was lost
+  ([#3628](https://github.com/ditto-assistant/ditto-subnet/pull/3628),
+  [`6ec9c8e`](https://github.com/ditto-assistant/ditto-subnet/commit/6ec9c8ee6014560cee0cec2e663234bd2fd55917))
+
+- **backroom**: Stop settings writes filling omitted fields with read defaults
+  ([#3627](https://github.com/ditto-assistant/ditto-subnet/pull/3627),
+  [`6845068`](https://github.com/ditto-assistant/ditto-subnet/commit/6845068a6ccb178051452cd4e319a826c269187f))
+
+- **platform,backroom**: Hold zero-credit and skipped-audit frontier rounds instead of auto-settling
+  ([#3631](https://github.com/ditto-assistant/ditto-subnet/pull/3631),
+  [`bceef4e`](https://github.com/ditto-assistant/ditto-subnet/commit/bceef4ead13da23d6b594339dee624973a1f387f))
+
+### Features
+
+- **platform**: Reserve stalest-owner exploration slot in generator round selection
+  ([#3632](https://github.com/ditto-assistant/ditto-subnet/pull/3632),
+  [`4737696`](https://github.com/ditto-assistant/ditto-subnet/commit/47376965345bb41ddbed7307142f949d362e84ce))
+
+- **platform,backroom**: Flag a stalled source-emission collector cursor
+  ([#3629](https://github.com/ditto-assistant/ditto-subnet/pull/3629),
+  [`86a3031`](https://github.com/ditto-assistant/ditto-subnet/commit/86a3031553b317a4b89bdccae889a4855aa8afb7))
+
+
+## v0.505.1 (2026-11-24)
+
+### Bug Fixes
+
+- **platform**: Keep the crown when the champion family is renamed
+  ([#3625](https://github.com/ditto-assistant/ditto-subnet/pull/3625),
+  [`db0e44c`](https://github.com/ditto-assistant/ditto-subnet/commit/db0e44ca00267de545d379dca99d96df71115a69))
+
+
+## v0.505.0 (2026-11-24)
+
+### Bug Fixes
+
+- **model-relay**: Keep Ditto Router calls off the OpenRouter route
+  ([#3618](https://github.com/ditto-assistant/ditto-subnet/pull/3618),
+  [`fd280a6`](https://github.com/ditto-assistant/ditto-subnet/commit/fd280a6abd87ce887b3a178fe22443b0628d4084))
+
+- **model-relay,platform**: Book confirmation calls that overshoot budget
+  ([#3613](https://github.com/ditto-assistant/ditto-subnet/pull/3613),
+  [`9ec611f`](https://github.com/ditto-assistant/ditto-subnet/commit/9ec611f203295f2bef9023f7ad56ac867afd771f))
+
+- **model-relay,platform**: Bound the provider recovery ladder by one timeout
+  ([#3624](https://github.com/ditto-assistant/ditto-subnet/pull/3624),
+  [`c25b74d`](https://github.com/ditto-assistant/ditto-subnet/commit/c25b74d92a139f96681120bb6d4db79dd4b3a1e4))
+
+- **platform**: Fold legacy confirmation arrays as the validator does
+  ([#3610](https://github.com/ditto-assistant/ditto-subnet/pull/3610),
+  [`a465bf4`](https://github.com/ditto-assistant/ditto-subnet/commit/a465bf4d4ad386ec6c8b7ea5a7f65ec0a17f04ca))
+
+- **platform**: Resolve a cross-version ticket lookup by its signed lease
+  ([#3623](https://github.com/ditto-assistant/ditto-subnet/pull/3623),
+  [`e21b7df`](https://github.com/ditto-assistant/ditto-subnet/commit/e21b7dfa8cd6585f75871aabdbcc48e28a00fffb))
+
+- **screener**: Follow lease renewals through export, upload and health
+  ([#3622](https://github.com/ditto-assistant/ditto-subnet/pull/3622),
+  [`4a52173`](https://github.com/ditto-assistant/ditto-subnet/commit/4a521730df91ff22ec62f78257b089c13bcb4a10))
+
+- **starter-kit**: Stop advertising sessionId on search_memories
+  ([#3620](https://github.com/ditto-assistant/ditto-subnet/pull/3620),
+  [`119673a`](https://github.com/ditto-assistant/ditto-subnet/commit/119673aedd651d3e1585b956fcdd6acfc40ebfed))
+
+### Chores
+
+- Refresh starter-kit anti-copy reference
+  ([#3486](https://github.com/ditto-assistant/ditto-subnet/pull/3486),
+  [`a989352`](https://github.com/ditto-assistant/ditto-subnet/commit/a989352e9337575060c05bbbf551f4e61a1526de))
+
+### Documentation
+
+- **backroom-review**: Record ditto v7 currency restore and router-weights ruling
+  ([#3092](https://github.com/ditto-assistant/ditto-subnet/pull/3092),
+  [`6db541b`](https://github.com/ditto-assistant/ditto-subnet/commit/6db541b5bc18cd672c95fe651cf5b86c6f33281a))
+
+### Features
+
+- **platform,backroom**: Bound copy and ATH review latency with per-class SLOs (SN-499)
+  ([#3598](https://github.com/ditto-assistant/ditto-subnet/pull/3598),
+  [`0a7e9d9`](https://github.com/ditto-assistant/ditto-subnet/commit/0a7e9d9fd28ade5e4ec5ce3273b509fce96d6646))
+
+
+## v0.504.0 (2026-11-23)
+
+### Features
+
+- **scorer,validator,platform,backroom**: P95 harness-memory factor in shadow, with a proposed curve
+  and backtest (SN-500) ([#3617](https://github.com/ditto-assistant/ditto-subnet/pull/3617),
+  [`bb9f3c8`](https://github.com/ditto-assistant/ditto-subnet/commit/bb9f3c8b53385563ea1cd252c552c310a24aba74))
+
+- **validator,platform,backroom**: Show miners their harness memory; record the worst seed (SN-500)
+  ([#3616](https://github.com/ditto-assistant/ditto-subnet/pull/3616),
+  [`8b8f16b`](https://github.com/ditto-assistant/ditto-subnet/commit/8b8f16b6cb97b11ee661b5c2eb730c89dc352ce2))
+
+
+## v0.503.0 (2026-11-22)
+
+### Features
+
+- **platform,backroom**: Show each round's frontier oracle model (SN-496)
+  ([#3601](https://github.com/ditto-assistant/ditto-subnet/pull/3601),
+  [`5ca75aa`](https://github.com/ditto-assistant/ditto-subnet/commit/5ca75aa89d8a5ecb39ffdf038095e94d865abf28))
+
+- **scorer,validator,platform**: Run the frontier oracle on GLM-5.3-Flash (SN-496)
+  ([#3600](https://github.com/ditto-assistant/ditto-subnet/pull/3600),
+  [`ac307e5`](https://github.com/ditto-assistant/ditto-subnet/commit/ac307e55a1a1434f503c90665f0f3c9a120ae8d6))
+
+
+## v0.502.2 (2026-11-22)
+
+### Bug Fixes
+
+- **platform**: Refuse frontier oracle runs whose model calls failed upstream (SN-496)
+  ([#3597](https://github.com/ditto-assistant/ditto-subnet/pull/3597),
+  [`59151bd`](https://github.com/ditto-assistant/ditto-subnet/commit/59151bd7eef810d8b89ff3ccc63c105fe36e9ed4))
+
+
+## v0.502.1 (2026-11-22)
+
+### Bug Fixes
+
+- **platform**: Keep season re-tests on lapsed shared rows; label split quorums (SN-497)
+  ([#3606](https://github.com/ditto-assistant/ditto-subnet/pull/3606),
+  [`fd97ba0`](https://github.com/ditto-assistant/ditto-subnet/commit/fd97ba0e01d71103aae6328b05858ae58848f7b7))
+
+
+## v0.502.0 (2026-11-22)
+
+### Features
+
+- **scorer,validator,platform,backroom**: Record per-run harness memory peak/P50/P95 for operators
+  (SN-500) ([#3605](https://github.com/ditto-assistant/ditto-subnet/pull/3605),
+  [`9e04aa5`](https://github.com/ditto-assistant/ditto-subnet/commit/9e04aa54fadb869b3c87fe7cb042af1dec8ebc6b))
+
+
+## v0.501.0 (2026-11-22)
+
+### Documentation
+
+- Say the 863 MiB cap is published, and slots are per validator (SN-488)
+  ([#3599](https://github.com/ditto-assistant/ditto-subnet/pull/3599),
+  [`56c9758`](https://github.com/ditto-assistant/ditto-subnet/commit/56c975825118eabe4d37849044f679a5538da1bd))
+
+### Features
+
+- **platform**: Publish the live 2048 MiB cap; charge harness OOMs only from Nov 25 noon ET (SN-488)
+  ([#3603](https://github.com/ditto-assistant/ditto-subnet/pull/3603),
+  [`e5481d5`](https://github.com/ditto-assistant/ditto-subnet/commit/e5481d528085452dcd2fa16845b02de781dab170))
+
+
+## v0.500.0 (2026-11-22)
+
+### Features
+
+- **scorer,validator,platform**: 863 MiB harness cap; a proven harness OOM is a failed agent run
+  (SN-488) ([#3596](https://github.com/ditto-assistant/ditto-subnet/pull/3596),
+  [`e9db222`](https://github.com/ditto-assistant/ditto-subnet/commit/e9db222def6e7235579f6220fb360ff1464bb7cc))
+
+
+## v0.499.0 (2026-11-22)
+
+### Bug Fixes
+
+- **validator**: Log the host memory each slot needs, and size to the live cap (SN-488)
+  ([#3587](https://github.com/ditto-assistant/ditto-subnet/pull/3587),
+  [`9f75790`](https://github.com/ditto-assistant/ditto-subnet/commit/9f757900e7232804ad07a295954771e332d3336f))
+
+### Chores
+
+- **screener**: Stage starter-kit provenance v53 (SN-488)
+  ([#3595](https://github.com/ditto-assistant/ditto-subnet/pull/3595),
+  [`86d917b`](https://github.com/ditto-assistant/ditto-subnet/commit/86d917b3601009dc9470adfd48378b29ac363471))
+
+### Features
+
+- **platform,backroom**: Show validators what host memory each slot needs (SN-488)
+  ([#3586](https://github.com/ditto-assistant/ditto-subnet/pull/3586),
+  [`8d07adc`](https://github.com/ditto-assistant/ditto-subnet/commit/8d07adc550b5ed9fa55094ac8c825081d3aff345))
+
+
+## v0.498.1 (2026-11-20)
+
+### Bug Fixes
+
+- **platform,backroom**: Keep closed rows off the provisional board (SN-483)
+  ([#3585](https://github.com/ditto-assistant/ditto-subnet/pull/3585),
+  [`6ef2ce0`](https://github.com/ditto-assistant/ditto-subnet/commit/6ef2ce03784dce93a1a22ce9afdc0045d5ea673a))
+
+### Documentation
+
+- Scope tool cases in generator packs (SN-474)
+  ([#3589](https://github.com/ditto-assistant/ditto-subnet/pull/3589),
+  [`e0c40c3`](https://github.com/ditto-assistant/ditto-subnet/commit/e0c40c319b3d4b2d838cd0d3891077398f6bb766))
+
+
+## v0.498.0 (2026-11-18)
+
+### Features
+
+- **infra,release**: Cpm-scorer GPU deploy path, release channel and token federation
+  ([#3579](https://github.com/ditto-assistant/ditto-subnet/pull/3579),
+  [`78cde07`](https://github.com/ditto-assistant/ditto-subnet/commit/78cde0795b19ad0ae35cf16439629edf2be35322))
+
+
+## v0.497.1 (2026-11-18)
+
+### Bug Fixes
+
+- **platform**: Reject deeply nested model_context JSON instead of retrying it
+  ([#3578](https://github.com/ditto-assistant/ditto-subnet/pull/3578),
+  [`8be6795`](https://github.com/ditto-assistant/ditto-subnet/commit/8be6795827cd198ab38ac6aed795c892a3407f2c))
+
+
+## v0.497.0 (2026-11-18)
+
+### Features
+
+- **backroom,dashboard**: Model_context operator tools and Context models page
+  ([#3577](https://github.com/ditto-assistant/ditto-subnet/pull/3577),
+  [`2b14564`](https://github.com/ditto-assistant/ditto-subnet/commit/2b14564d36bbe8f52f0872f6d364e7c0f9fcd60c))
+
+- **cpm**: Scorer and starter kit for the model_context track
+  ([#3574](https://github.com/ditto-assistant/ditto-subnet/pull/3574),
+  [`e3e84c6`](https://github.com/ditto-assistant/ditto-subnet/commit/e3e84c6fecec45f2a82e654b72ac16f671b4dff0))
+
+
+## v0.496.0 (2026-11-18)
+
+### Features
+
+- **validator,miner-cli**: Model_context shadow track and model-context commands
+  ([#3576](https://github.com/ditto-assistant/ditto-subnet/pull/3576),
+  [`7f91a2a`](https://github.com/ditto-assistant/ditto-subnet/commit/7f91a2a7d63502a630b074d385169404b8af010c))
+
+
+## v0.495.0 (2026-11-18)
+
+### Documentation
+
+- **research**: Cpm competition v1 contract
+  ([#3572](https://github.com/ditto-assistant/ditto-subnet/pull/3572),
+  [`04fcd23`](https://github.com/ditto-assistant/ditto-subnet/commit/04fcd2399d48cde9fa9dfa89c32fcb0d5265d794))
+
+- **research**: Cpm p0 step 1, export dittobench cases as training data
+  ([#3571](https://github.com/ditto-assistant/ditto-subnet/pull/3571),
+  [`d851ed9`](https://github.com/ditto-assistant/ditto-subnet/commit/d851ed92cf131b783b50ce0e0234e4aed856567e))
+
+### Features
+
+- **platform**: Model_context competition submissions, scorer API and ledger
+  ([#3575](https://github.com/ditto-assistant/ditto-subnet/pull/3575),
+  [`6978b37`](https://github.com/ditto-assistant/ditto-subnet/commit/6978b37282b0bc231869aa5ecfb403c3349fa808))
+
+
+## v0.494.0 (2026-11-18)
+
+### Documentation
+
+- **research**: Record peyton's sn118 model decisions and the private trace track
+  ([#3570](https://github.com/ditto-assistant/ditto-subnet/pull/3570),
+  [`a7c0697`](https://github.com/ditto-assistant/ditto-subnet/commit/a7c0697e96fe0db050c8b1e23fb629a63afb8b24))
+
+### Features
+
+- **cli**: Add ditto readmit and the readmission rules (SN-485)
+  ([#3563](https://github.com/ditto-assistant/ditto-subnet/pull/3563),
+  [`cd65c64`](https://github.com/ditto-assistant/ditto-subnet/commit/cd65c646c834ba8eafb917a10dc8300ba78cf269))
+
+
+## v0.493.0 (2026-11-17)
+
+### Features
+
+- **platform,backroom**: Add readmission visibility and cost basis (SN-485)
+  ([#3561](https://github.com/ditto-assistant/ditto-subnet/pull/3561),
+  [`5862763`](https://github.com/ditto-assistant/ditto-subnet/commit/5862763c36366fa2706d61fcff467dbf399f28e6))
+
+
+## v0.492.0 (2026-11-17)
+
+### Features
+
+- **platform**: Classify readmission uploads and cap free re-leases (SN-485)
+  ([#3560](https://github.com/ditto-assistant/ditto-subnet/pull/3560),
+  [`a0128bc`](https://github.com/ditto-assistant/ditto-subnet/commit/a0128bc69ca65f029cdaf7200b19e8ab6364ddbe))
+
+
+## v0.491.0 (2026-11-17)
+
+### Features
+
+- **platform**: Add signed readmission check and commit (SN-485)
+  ([#3559](https://github.com/ditto-assistant/ditto-subnet/pull/3559),
+  [`c5a85d5`](https://github.com/ditto-assistant/ditto-subnet/commit/c5a85d5171edde29062922a3cf1918f395602989))
+
+
+## v0.490.0 (2026-11-17)
+
+### Bug Fixes
+
+- **platform,dashboard,backroom**: Show era_changed for previous-era rows
+  ([#3562](https://github.com/ditto-assistant/ditto-subnet/pull/3562),
+  [`a638667`](https://github.com/ditto-assistant/ditto-subnet/commit/a638667ca3e3ee95dd71550d13bee8384aabbf81))
+
+### Features
+
+- **platform**: Add the readmission payment lane (SN-485)
+  ([#3556](https://github.com/ditto-assistant/ditto-subnet/pull/3556),
+  [`fba1196`](https://github.com/ditto-assistant/ditto-subnet/commit/fba1196d8f6ca478356002a7c3860b5f552c9d75))
+
+
+## v0.489.0 (2026-11-17)
+
+### Features
+
+- **platform,backroom**: Add the readmission announcement gate (SN-485)
+  ([#3555](https://github.com/ditto-assistant/ditto-subnet/pull/3555),
+  [`f0b762c`](https://github.com/ditto-assistant/ditto-subnet/commit/f0b762c586a9595098d2dcee99a26e9c2b1fc298))
+
+
+## v0.488.0 (2026-11-17)
+
+### Documentation
+
+- **research**: Center the sn118 memo on a ditto context-packet model
+  ([#3568](https://github.com/ditto-assistant/ditto-subnet/pull/3568),
+  [`1147388`](https://github.com/ditto-assistant/ditto-subnet/commit/11473886986d082940f4be05a3df9f88adac16ca))
+
+- **research**: Design memo for an sn118 model competition
+  ([#3567](https://github.com/ditto-assistant/ditto-subnet/pull/3567),
+  [`7fd76f4`](https://github.com/ditto-assistant/ditto-subnet/commit/7fd76f42c678785fa570f600396ad07bcc0a3f21))
+
+### Features
+
+- **platform**: Add backroom airdrop runs with rehearsal-only settlement
+  ([#3569](https://github.com/ditto-assistant/ditto-subnet/pull/3569),
+  [`a1fa422`](https://github.com/ditto-assistant/ditto-subnet/commit/a1fa422c0529eaa8a66cf8dd02c61cdc92f128df))
+
+
+## v0.487.2 (2026-11-17)
+
+### Bug Fixes
+
+- **platform**: Serialize canonical outage void gate with the audit append
+  ([`03bd489`](https://github.com/ditto-assistant/ditto-subnet/commit/03bd48956fbf46051cef69226f8e07a550ddf24d))
+
+- **platform**: Void outage-tainted canonical scores with a same-validator re-test
+  ([`acc088b`](https://github.com/ditto-assistant/ditto-subnet/commit/acc088b4da111820a257d138e364fc925363b9d0))
+
+
+## v0.487.1 (2026-11-16)
+
+### Bug Fixes
+
+- **platform**: Count live and banned released kings as copy-gate alibis
+  ([`db578eb`](https://github.com/ditto-assistant/ditto-subnet/commit/db578eb9408457c117e4c9fbe806b0ab64dce77f))
+
+- **platform**: Find released kings from earlier bench eras for copy-gate alibis
+  ([`4625acc`](https://github.com/ditto-assistant/ditto-subnet/commit/4625acce242596918bf3d5332cf69989184b97b4))
+
+- **platform**: See released sibling generations before opening a copy hold (SN-344)
+  ([`10b19e1`](https://github.com/ditto-assistant/ditto-subnet/commit/10b19e10a134182e4142278a6273a0d6d49f467c))
+
+### Performance Improvements
+
+- **platform**: Restrict the kings-only alibi window to crowned agents
+  ([`a41dc25`](https://github.com/ditto-assistant/ditto-subnet/commit/a41dc25482d7bd040b424a04b76516bf3b2f505b))
+
+### Testing
+
+- **platform**: Use plain owner fixtures so gitleaks generic-api-key does not fire
+  ([`013253b`](https://github.com/ditto-assistant/ditto-subnet/commit/013253babf737b73a396da91e7729f547e8455c1))
+
+
+## v0.487.0 (2026-11-16)
+
+### Features
+
+- **platform,backroom**: Add frontier escalation tier for oracle-failed cases
+  ([#3565](https://github.com/ditto-assistant/ditto-subnet/pull/3565),
+  [`fc9851e`](https://github.com/ditto-assistant/ditto-subnet/commit/fc9851e4d52305c112316fb104e051c8533a69f0))
+
+
+## v0.486.0 (2026-11-15)
+
+### Bug Fixes
+
+- **platform**: Pay generator ledger per owner; stop superseded score freezes (SN-487)
+  ([#3554](https://github.com/ditto-assistant/ditto-subnet/pull/3554),
+  [`9a2d35e`](https://github.com/ditto-assistant/ditto-subnet/commit/9a2d35e4ee4f571b4422ca1e6fdb79481b83af47))
+
+- **validator**: Stop idle slots from storming the job allocator
+  ([#3552](https://github.com/ditto-assistant/ditto-subnet/pull/3552),
+  [`fd7248f`](https://github.com/ditto-assistant/ditto-subnet/commit/fd7248fe15e1bc988a815a3bc936a3c1d4570ea5))
+
+### Features
+
+- **platform**: Re-test season-expiring agents past the board cap and on ATH clear
+  ([#3558](https://github.com/ditto-assistant/ditto-subnet/pull/3558),
+  [`6240262`](https://github.com/ditto-assistant/ditto-subnet/commit/6240262159beaf23e26751b104a4859dd7892f07))
+
+- **platform,backroom**: Show why validator slots are unusable
+  ([#3551](https://github.com/ditto-assistant/ditto-subnet/pull/3551),
+  [`29d7b55`](https://github.com/ditto-assistant/ditto-subnet/commit/29d7b55ed0e4a51c1f13c71385cc1dabc5f0c00d))
+
+
+## v0.485.1 (2026-11-14)
+
+### Bug Fixes
+
+- **platform**: Rank identical-content reruns by latest run, not max
+  ([#3550](https://github.com/ditto-assistant/ditto-subnet/pull/3550),
+  [`3742c6d`](https://github.com/ditto-assistant/ditto-subnet/commit/3742c6d7dc408b1cfdedad7c7a885d63d5dc0466))
+
+
+## v0.485.0 (2026-11-14)
+
+### Chores
+
+- **infra**: Pin the AWS screener Buildx repair
+  ([#3545](https://github.com/ditto-assistant/ditto-subnet/pull/3545),
+  [`e9fb205`](https://github.com/ditto-assistant/ditto-subnet/commit/e9fb2057db2f638495309622b61768f1b6b89387))
+
+### Documentation
+
+- Correct the live submission fee to 0.075 TAO
+  ([#3549](https://github.com/ditto-assistant/ditto-subnet/pull/3549),
+  [`74b03f3`](https://github.com/ditto-assistant/ditto-subnet/commit/74b03f380876d07f1c6e14a6e2be77239a329d15))
+
+### Features
+
+- **infra**: Add account-wide CloudTrail trail to aws-bootstrap
+  ([#3548](https://github.com/ditto-assistant/ditto-subnet/pull/3548),
+  [`f7ac949`](https://github.com/ditto-assistant/ditto-subnet/commit/f7ac949a404886894b789d81df04c37a33e9f211))
+
+
+## v0.484.2 (2026-11-13)
+
+### Bug Fixes
+
+- **infra**: Pin the AWS bootstrap to the repaired release
+  ([#3542](https://github.com/ditto-assistant/ditto-subnet/pull/3542),
+  [`9b2b4fe`](https://github.com/ditto-assistant/ditto-subnet/commit/9b2b4fecb4e0b39794754c539c377ddca97afed8))
+
+- **infra**: Preserve stopped AWS instances during reconciliation
+  ([#3543](https://github.com/ditto-assistant/ditto-subnet/pull/3543),
+  [`38a0153`](https://github.com/ditto-assistant/ditto-subnet/commit/38a015318e6ebd91db31928d8648adc630024abc))
+
+- **screener**: Use Buildx on Debian 12
+  ([#3544](https://github.com/ditto-assistant/ditto-subnet/pull/3544),
+  [`5e3386b`](https://github.com/ditto-assistant/ditto-subnet/commit/5e3386b4399836ee8d74fd9af9b4172eba278a19))
+
+
+## v0.484.1 (2026-11-13)
+
+### Bug Fixes
+
+- **infra**: Match AMI publisher accounts in EC2 launch policy
+  ([#3539](https://github.com/ditto-assistant/ditto-subnet/pull/3539),
+  [`b8c7b6a`](https://github.com/ditto-assistant/ditto-subnet/commit/b8c7b6a3f71f145a6317e7400d155965de0437a7))
+
+- **infra**: Unblock AWS screener bootstrap and configure wake target
+  ([#3540](https://github.com/ditto-assistant/ditto-subnet/pull/3540),
+  [`3187eca`](https://github.com/ditto-assistant/ditto-subnet/commit/3187ecad0cc0e884c185d101ec130530a1eb12a5))
+
+- **screener**: Restore rootless Docker after host wake
+  ([#3541](https://github.com/ditto-assistant/ditto-subnet/pull/3541),
+  [`2eea657`](https://github.com/ditto-assistant/ditto-subnet/commit/2eea657cd74243f3e4a2902589474f31a6ba85d6))
+
+
+## v0.484.0 (2026-11-13)
+
+### Features
+
+- **infra**: Enable the on-demand AWS screener deployment
+  ([#3538](https://github.com/ditto-assistant/ditto-subnet/pull/3538),
+  [`1619555`](https://github.com/ditto-assistant/ditto-subnet/commit/1619555319f10b1c00c0d1699d35e3b69616383e))
+
+- **platform,backroom**: Seat every waiting generator family next round (SN-480)
+  ([#3536](https://github.com/ditto-assistant/ditto-subnet/pull/3536),
+  [`1675bb3`](https://github.com/ditto-assistant/ditto-subnet/commit/1675bb320a9315f89e7bf351e85bd8548cea66b3))
+
+
+## v0.483.1 (2026-11-13)
+
+### Bug Fixes
+
+- **platform**: Never close a dueling season into no open season (SN-476)
+  ([#3537](https://github.com/ditto-assistant/ditto-subnet/pull/3537),
+  [`8dadc19`](https://github.com/ditto-assistant/ditto-subnet/commit/8dadc1998c22b90c377d7928e45023a169c65a5f))
+
+
+## v0.483.0 (2026-11-13)
+
+### Continuous Integration
+
+- **infra**: Plan and apply the AWS roots through the protected infra workflow
+  ([#3471](https://github.com/ditto-assistant/ditto-subnet/pull/3471),
+  [`c663745`](https://github.com/ditto-assistant/ditto-subnet/commit/c663745436291f635f400e68b3ee60529716b60a))
+
+### Features
+
+- **backroom**: Add Ditto Edge shadow lane read tools (SN-481)
+  ([#3522](https://github.com/ditto-assistant/ditto-subnet/pull/3522),
+  [`b5ffd88`](https://github.com/ditto-assistant/ditto-subnet/commit/b5ffd88732bc72419942e1863d8d7887ff2d6682))
+
+- **edge-protocol**: Add the reference Mac node, coordinator and dry run (SN-481)
+  ([#3518](https://github.com/ditto-assistant/ditto-subnet/pull/3518),
+  [`42f4692`](https://github.com/ditto-assistant/ditto-subnet/commit/42f4692f4064d3e1b143dfbed915da97a2987530))
+
+- **platform**: Add the Ditto Edge shadow lane schema and settings (SN-481)
+  ([#3520](https://github.com/ditto-assistant/ditto-subnet/pull/3520),
+  [`8f12a3d`](https://github.com/ditto-assistant/ditto-subnet/commit/8f12a3da39df6d266d2a3501572efc321aab8c0f))
+
+- **platform**: Serve the Ditto Edge node protocol and shadow ledger (SN-481)
+  ([#3521](https://github.com/ditto-assistant/ditto-subnet/pull/3521),
+  [`0612502`](https://github.com/ditto-assistant/ditto-subnet/commit/061250250c0d680c700d2ac62ecf7fbb8bfffa37))
+
+
+## v0.482.0 (2026-11-13)
+
+### Documentation
+
+- **design**: Rank miner-hostable workloads and pick Ditto Edge (SN-481)
+  ([#3516](https://github.com/ditto-assistant/ditto-subnet/pull/3516),
+  [`26d46cf`](https://github.com/ditto-assistant/ditto-subnet/commit/26d46cff8e6df289962eca27a2fbb12aa61cee42))
+
+### Features
+
+- **edge-protocol**: Add the Ditto Edge edge/v1 contract (SN-481)
+  ([#3517](https://github.com/ditto-assistant/ditto-subnet/pull/3517),
+  [`ee760c3`](https://github.com/ditto-assistant/ditto-subnet/commit/ee760c3294bb45b5bf285dce85e2df7a3d1e4f0a))
+
+
+## v0.481.1 (2026-11-13)
+
+### Bug Fixes
+
+- **datagen**: Read numbers by the pack policy in grounding checks
+  ([#3515](https://github.com/ditto-assistant/ditto-subnet/pull/3515),
+  [`c685de5`](https://github.com/ditto-assistant/ditto-subnet/commit/c685de518588332818978f9b8ce21aa774549408))
+
+
+## v0.481.0 (2026-11-12)
+
+### Features
+
+- **platform**: Run pre-screen panels on validators (SN-474)
+  ([#3513](https://github.com/ditto-assistant/ditto-subnet/pull/3513),
+  [`4d9b8d8`](https://github.com/ditto-assistant/ditto-subnet/commit/4d9b8d821abf7b481f0a040751f46054c52757ab))
+
+- **platform,backroom**: Promote pre-screened generators (SN-474)
+  ([#3514](https://github.com/ditto-assistant/ditto-subnet/pull/3514),
+  [`3c98759`](https://github.com/ditto-assistant/ditto-subnet/commit/3c9875976b52296a76320058d0947fbc98d855e2))
+
+
+## v0.480.0 (2026-11-12)
+
+### Features
+
+- **platform**: Generate and score pre-screen batches (SN-474)
+  ([#3511](https://github.com/ditto-assistant/ditto-subnet/pull/3511),
+  [`1d918f3`](https://github.com/ditto-assistant/ditto-subnet/commit/1d918f3a3d5c3b9734b56e50ed7b193f7151dd12))
+
+- **platform,backroom**: Add generator pre-screen batches (SN-474)
+  ([#3510](https://github.com/ditto-assistant/ditto-subnet/pull/3510),
+  [`d93cd89`](https://github.com/ditto-assistant/ditto-subnet/commit/d93cd89c1ef7d35be3e9fbff98524c29330bf0dd))
+
+
+## v0.479.0 (2026-11-12)
+
+### Features
+
+- **platform,backroom**: Let challenger_columns exceed 2 (SN-474)
+  ([#3505](https://github.com/ditto-assistant/ditto-subnet/pull/3505),
+  [`b5e3d7b`](https://github.com/ditto-assistant/ditto-subnet/commit/b5e3d7bb6742a3ca328c9d4051420a29b059d5a5))
+
+- **platform,backroom**: Order challengers by probe-case novelty (SN-474)
+  ([#3509](https://github.com/ditto-assistant/ditto-subnet/pull/3509),
+  [`46e8691`](https://github.com/ditto-assistant/ditto-subnet/commit/46e8691dd4ed2993dfb058eab043248ab924daf1))
+
+
+## v0.478.0 (2026-11-12)
+
+### Features
+
+- **platform,backroom**: Queue challengers by template family (SN-474)
+  ([#3507](https://github.com/ditto-assistant/ditto-subnet/pull/3507),
+  [`e6622a0`](https://github.com/ditto-assistant/ditto-subnet/commit/e6622a0a163152aebf77f9025a505af4e031d119))
+
+
+## v0.477.1 (2026-11-12)
+
+### Bug Fixes
+
+- **platform**: Don't re-pick an in-flight challenger (SN-474)
+  ([#3506](https://github.com/ditto-assistant/ditto-subnet/pull/3506),
+  [`fedaa76`](https://github.com/ditto-assistant/ditto-subnet/commit/fedaa764afa674226d0daae5f0a58b43ca710441))
+
+
+## v0.477.0 (2026-11-12)
+
+### Features
+
+- **platform,backroom**: Read generator source in Backroom (SN-474)
+  ([#3504](https://github.com/ditto-assistant/ditto-subnet/pull/3504),
+  [`f3540ac`](https://github.com/ditto-assistant/ditto-subnet/commit/f3540acd25b882602fef99d2c080c48c6d763829))
+
+
+## v0.476.0 (2026-11-12)
+
+### Features
+
+- **bench**: Bench v19 held-out composite weight and datagen qualifier (DITTO-2739)
+  ([#3501](https://github.com/ditto-assistant/ditto-subnet/pull/3501),
+  [`1af7576`](https://github.com/ditto-assistant/ditto-subnet/commit/1af7576847986cbce3fffa72c3e3dbf78d672fd1))
+
+- **datagen**: Bench v19 seeded question phrase grammar (DITTO-2738)
+  ([#3502](https://github.com/ditto-assistant/ditto-subnet/pull/3502),
+  [`7355ee5`](https://github.com/ditto-assistant/ditto-subnet/commit/7355ee53919a058e6ea5931e5681e11479cfb653))
+
+- **datagen**: Bench v19 shortcut-breaker families (DITTO-2737)
+  ([#3500](https://github.com/ditto-assistant/ditto-subnet/pull/3500),
+  [`5bf69aa`](https://github.com/ditto-assistant/ditto-subnet/commit/5bf69aa366d59927bea47c385cbe72b61c442208))
+
+
+## v0.475.0 (2026-11-12)
+
+### Bug Fixes
+
+- **screener**: Bind four v13 charges to the evidence the policy requires
+  ([#3080](https://github.com/ditto-assistant/ditto-subnet/pull/3080),
+  [`deed7cc`](https://github.com/ditto-assistant/ditto-subnet/commit/deed7ccacf015c4760e3331bfa771d70b10d3697))
+
+### Features
+
+- **datagen**: Stage bench v19, the generalization contract
+  ([#3499](https://github.com/ditto-assistant/ditto-subnet/pull/3499),
+  [`e3ae98e`](https://github.com/ditto-assistant/ditto-subnet/commit/e3ae98e89024f826756d6eabc3d14a1d2efff088))
+
+
+## v0.474.0 (2026-11-11)
+
+### Bug Fixes
+
+- **platform**: Count only in-season scores in a rollout member's retry gate
+  ([#3495](https://github.com/ditto-assistant/ditto-subnet/pull/3495),
+  [`63b0551`](https://github.com/ditto-assistant/ditto-subnet/commit/63b05515c7486017c6fe698a3b324bb3a89228df))
+
+- **platform**: Run the season-boundary catch-up for a rollout's shadow season
+  ([#3497](https://github.com/ditto-assistant/ditto-subnet/pull/3497),
+  [`1a792ce`](https://github.com/ditto-assistant/ditto-subnet/commit/1a792ce07cc8b639638e64292a86af6c3aad55e5))
+
+### Features
+
+- **platform,backroom**: Look up what an upload payment proof funded
+  ([#3496](https://github.com/ditto-assistant/ditto-subnet/pull/3496),
+  [`a9c3eb4`](https://github.com/ditto-assistant/ditto-subnet/commit/a9c3eb43ccb5171bade22f7ded9dcb66ab9aa5f6))
+
+- **screener**: Probe whether a full tool catalog fits the model context
+  ([#3491](https://github.com/ditto-assistant/ditto-subnet/pull/3491),
+  [`4ce2557`](https://github.com/ditto-assistant/ditto-subnet/commit/4ce255792d12ed6a5887ed55d508d68823ef4936))
+
+
+## v0.473.4 (2026-11-11)
+
+### Bug Fixes
+
+- **platform**: Name operator queue withdrawals instead of historical
+  ([#3493](https://github.com/ditto-assistant/ditto-subnet/pull/3493),
+  [`e333bae`](https://github.com/ditto-assistant/ditto-subnet/commit/e333baead3511cba466f6f427fed075b84ea592a))
+
+- **rollout**: Read only plain columns in the attributable-exhaustion barrier check
+  ([#3494](https://github.com/ditto-assistant/ditto-subnet/pull/3494),
+  [`40099ab`](https://github.com/ditto-assistant/ditto-subnet/commit/40099ab3de0acf921ea80c79abed9cf17a539aea))
+
+
+## v0.473.3 (2026-11-11)
+
+### Bug Fixes
+
+- **platform**: Confirm metagraph-cache misses on chain before 1101
+  ([#3492](https://github.com/ditto-assistant/ditto-subnet/pull/3492),
+  [`df9644c`](https://github.com/ditto-assistant/ditto-subnet/commit/df9644ccbde8dff3c289214c7b6d7c62cb961909))
+
+- **rollout**: Skip a priority member whose own failure exhausted its quorum
+  ([#3490](https://github.com/ditto-assistant/ditto-subnet/pull/3490),
+  [`1bd8879`](https://github.com/ditto-assistant/ditto-subnet/commit/1bd88795190ae5a5bff902040d1026eb6465e39f))
+
+
+## v0.473.2 (2026-11-11)
+
+### Bug Fixes
+
+- Expose canary run budget evidence
+  ([#3482](https://github.com/ditto-assistant/ditto-subnet/pull/3482),
+  [`d627fe4`](https://github.com/ditto-assistant/ditto-subnet/commit/d627fe492e06582b7f0571796e76a54703eb5f65))
+
+- **inference**: Charge a context-window overflow to the harness
+  ([#3487](https://github.com/ditto-assistant/ditto-subnet/pull/3487),
+  [`d1fa352`](https://github.com/ditto-assistant/ditto-subnet/commit/d1fa352b5cad056618655568e3881c4f732ad718))
+
+
+## v0.473.1 (2026-11-11)
+
+### Bug Fixes
+
+- Avoid double compression of relay metrics
+  ([#3481](https://github.com/ditto-assistant/ditto-subnet/pull/3481),
+  [`2cffe2b`](https://github.com/ditto-assistant/ditto-subnet/commit/2cffe2bbf128d07be2d5ec90e40a241c6bc53ac6))
+
+
+## v0.473.0 (2026-11-11)
+
+### Chores
+
+- Refresh starter-kit anti-copy reference
+  ([#3476](https://github.com/ditto-assistant/ditto-subnet/pull/3476),
+  [`9a3c27a`](https://github.com/ditto-assistant/ditto-subnet/commit/9a3c27a3a0cfb0c8ee99ff6c55dfdcd7d831ce4a))
+
+- Remove user auth requirement for merge
+  ([#3480](https://github.com/ditto-assistant/ditto-subnet/pull/3480),
+  [`0189689`](https://github.com/ditto-assistant/ditto-subnet/commit/01896890273474eeca3601790a7b34ca0ed867d6))
+
+### Features
+
+- **inference**: Expose DaniLabs relay binding state
+  ([#3477](https://github.com/ditto-assistant/ditto-subnet/pull/3477),
+  [`9a69275`](https://github.com/ditto-assistant/ditto-subnet/commit/9a69275c7b7924b0104ec3e6c8c78a6b288c3463))
+
+
 ## v0.472.0 (2026-11-10)
 
 ### Documentation

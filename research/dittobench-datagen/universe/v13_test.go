@@ -9,36 +9,6 @@ import (
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
 
-// TestGenerateForVersionKeepsFrozenWorldsByteIdentical is the byte half of the
-// v13 world contract: below v13 the versioned constructor is exactly Generate,
-// and at v13 probes are appended after the versioned story/surface world.
-func TestGenerateForVersionKeepsFrozenWorldsByteIdentical(t *testing.T) {
-	t.Parallel()
-	for _, scale := range []int{1, 2, 3} {
-		for seed := int64(1); seed <= 10; seed++ {
-			base := Generate(seed, scale)
-			for version := protocol.BenchVersionV8; version <= protocol.BenchVersionV12; version++ {
-				got := GenerateForVersion(seed, scale, version)
-				got.BenchVersion = 0 // constructor metadata is not serialized world content
-				if !reflect.DeepEqual(got, base) {
-					t.Fatalf("seed %d scale %d v%d world differs from the frozen Generate output", seed, scale, version)
-				}
-			}
-			v13 := GenerateForVersion(seed, scale, protocol.BenchVersionV13)
-			if v13.Probes == nil || len(v13.Probes.Pairs) > len(v13.Pairs) || (len(v13.Probes.Pairs) > 0 && !reflect.DeepEqual(v13.Pairs[len(v13.Pairs)-len(v13.Probes.Pairs):], v13.Probes.Pairs)) {
-				t.Fatalf("seed %d scale %d: v13 probes are not exactly the appended pairs", seed, scale)
-			}
-			ids := map[string]bool{}
-			for _, pair := range v13.Pairs {
-				if ids[pair.PairID] {
-					t.Fatalf("seed %d scale %d: duplicate pair id %s", seed, scale, pair.PairID)
-				}
-				ids[pair.PairID] = true
-			}
-		}
-	}
-}
-
 // TestV13AsOfPairsValidateAcrossSeeds proves every as-of pair passes the v8
 // plan proof on both halves, the before-half answer is the superseded value,
 // and the anchors render as dates the harness can compare against timestamps.

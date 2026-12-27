@@ -10,7 +10,8 @@ from uuid import uuid4
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
-from ditto.db.models import FeedbackTrackContribution, MinerDittoLink
+from ditto.db.models import FeedbackTrackContribution
+from ditto.db.queries.miner_ditto_links import resolve_ditto_account_for_hotkey
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -74,24 +75,30 @@ async def list_contributions_for_user(
     return list((await session.execute(stmt)).scalars().all())
 
 
+async def summarize_contributions_for_user(
+    session: AsyncSession, *, ditto_user_id: str
+) -> dict[str, int]:
+    """Counts by kind for one Ditto account."""
+    stmt = (
+        select(FeedbackTrackContribution.kind, func.count())
+        .where(FeedbackTrackContribution.ditto_user_id == ditto_user_id)
+        .group_by(FeedbackTrackContribution.kind)
+    )
+    return {kind: int(count) for kind, count in (await session.execute(stmt)).all()}
+
+
 async def summarize_contributions_for_hotkey(
     session: AsyncSession, *, hotkey: str
 ) -> dict[str, int]:
     """Counts by kind for the Ditto account currently linked to ``hotkey``.
 
-    Resolved through the active link at read time: an unlinked or revoked
-    hotkey has no contributions, whatever was recorded for the account.
+    Resolved through canonical hotkey/coldkey link resolution at read time:
+    an unlinked, revoked, or coldkey-swapped stale hotkey has no contributions
+    from a previous owner's account, whatever was recorded for that account.
     """
-    stmt = (
-        select(FeedbackTrackContribution.kind, func.count())
-        .select_from(FeedbackTrackContribution)
-        .join(
-            MinerDittoLink,
-            MinerDittoLink.ditto_user_id == FeedbackTrackContribution.ditto_user_id,
-        )
-        .where(
-            MinerDittoLink.miner_hotkey == hotkey, MinerDittoLink.revoked_at.is_(None)
-        )
-        .group_by(FeedbackTrackContribution.kind)
+    resolved = await resolve_ditto_account_for_hotkey(session, hotkey)
+    if resolved is None:
+        return {}
+    return await summarize_contributions_for_user(
+        session, ditto_user_id=resolved.ditto_user_id
     )
-    return {kind: int(count) for kind, count in (await session.execute(stmt)).all()}

@@ -46,19 +46,31 @@ import (
 // priced-cost-v2 contract (steeper curve, $0.50 reference, 0.3 floor).
 const PricedCostV2MinBenchVersion = BenchVersionV17
 
+// PricedCostV3MinBenchVersion is the first bench version that uses the
+// priced-cost-v3 contract (z-ai/glm-5.3-flash locked rates, $0.20 reference,
+// 0.20 floor, full-credit threshold at $0.10, $0.50 derived run-budget cap).
+const PricedCostV3MinBenchVersion = BenchVersionV19
+
 const (
 	PricedCostContractID   = "priced-cost-v1"
 	PricedCostV2ContractID = "priced-cost-v2"
+	PricedCostV3ContractID = "priced-cost-v3"
 
 	// Locked public per-token rates, nano-USD per token (1 nano-USD per token
 	// = $1 per 1B tokens = $0.001 per 1M tokens).
 	//
-	// Chat: openai/gpt-oss-20b on Amazon Bedrock, $0.07 / 1M input and
-	// $0.15 / 1M output. completion_tokens includes reasoning tokens (the
+	// Chat (v16-v18): openai/gpt-oss-20b on Amazon Bedrock, $0.07 / 1M input
+	// and $0.15 / 1M output. completion_tokens includes reasoning tokens (the
 	// provider bills them as output), so the full count is priced.
 	PricedCostChatModel                 = "openai/gpt-oss-20b"
 	PricedCostNanoUSDPerPromptToken     = uint64(70)
 	PricedCostNanoUSDPerCompletionToken = uint64(150)
+
+	// Chat (v19+): z-ai/glm-5.3-flash on OpenRouter price-ordered ZDR,
+	// $0.040 / 1M input and $0.120 / 1M output (completion includes reasoning).
+	PricedCostV3ChatModel                 = "z-ai/glm-5.3-flash"
+	PricedCostV3NanoUSDPerPromptToken     = uint64(40)
+	PricedCostV3NanoUSDPerCompletionToken = uint64(120)
 	// Embeddings: perplexity/pplx-embed-v1-0.6b, $0.004 / 1M input tokens
 	// (the Platform's catalog charge).
 	PricedCostEmbeddingModel           = "perplexity/pplx-embed-v1-0.6b"
@@ -84,10 +96,17 @@ const (
 	// of the curve: an agent that costs $0.50 per run scores full factor, while
 	// the same $1.00 cost that was full-factor under v1 is now 2x the reference.
 	PricedCostV2ReferenceNanoUSD = uint64(500_000_000)
-	// PricedCostV2FloorBPS is the deepest the v17+ factor falls (0.3), down
+	// PricedCostV2FloorBPS is the deepest the v17-v18 factor falls (0.3), down
 	// from 0.6 in v1. Combined with the lower reference this creates a much
 	// steeper penalty for high-cost harnesses.
 	PricedCostV2FloorBPS = 3000
+
+	// PricedCostV3ReferenceNanoUSD is the v19+ reference ($0.20 per 350-case
+	// run equivalent on z-ai/glm-5.3-flash). Full factor (1.0) rewards ultra-
+	// lean harnesses <= 0.5x ($0.10/run); 1.0x ($0.20/run) is 0.95; and 2.5x
+	// ($0.50/run) hits the 0.20 floor and the derived run-budget cutoff.
+	PricedCostV3ReferenceNanoUSD = uint64(200_000_000)
+	PricedCostV3FloorBPS         = 2000
 
 	// PricedCostMaxRatioBPS caps the reported ratio (10x the reference); the
 	// factor is already at the floor long before it.
@@ -121,8 +140,25 @@ func PricedCostV2Curve() []protocol.PricedCostCurvePoint {
 	}
 }
 
+// PricedCostV3Curve is the published v3 curve (bench_version >= 19), ratio
+// ascending. Rewards ultra-lean harnesses <= 0.5x ($0.10/run) with full 1.0,
+// applies a continuous cost gradient from $0.10 to $0.50, and floors at 0.20
+// at 2.5x ($0.50/run), which also sets the derived run-budget cutoff.
+func PricedCostV3Curve() []protocol.PricedCostCurvePoint {
+	return []protocol.PricedCostCurvePoint{
+		{RatioBPS: 5_000, FactorBPS: 10_000},
+		{RatioBPS: 10_000, FactorBPS: 9_500},
+		{RatioBPS: 15_000, FactorBPS: 7_500},
+		{RatioBPS: 20_000, FactorBPS: 5_000},
+		{RatioBPS: 25_000, FactorBPS: PricedCostV3FloorBPS},
+	}
+}
+
 // pricedCostCurveForVersion returns the curve for the given bench version.
 func pricedCostCurveForVersion(benchVersion int) []protocol.PricedCostCurvePoint {
+	if benchVersion >= PricedCostV3MinBenchVersion {
+		return PricedCostV3Curve()
+	}
 	if benchVersion >= PricedCostV2MinBenchVersion {
 		return PricedCostV2Curve()
 	}
@@ -131,6 +167,9 @@ func pricedCostCurveForVersion(benchVersion int) []protocol.PricedCostCurvePoint
 
 // pricedCostContractIDForVersion returns the contract id for the given bench version.
 func pricedCostContractIDForVersion(benchVersion int) string {
+	if benchVersion >= PricedCostV3MinBenchVersion {
+		return PricedCostV3ContractID
+	}
 	if benchVersion >= PricedCostV2MinBenchVersion {
 		return PricedCostV2ContractID
 	}
@@ -139,6 +178,9 @@ func pricedCostContractIDForVersion(benchVersion int) string {
 
 // pricedCostReferenceForVersion returns the reference nano-USD for the given bench version.
 func pricedCostReferenceForVersion(benchVersion int) uint64 {
+	if benchVersion >= PricedCostV3MinBenchVersion {
+		return PricedCostV3ReferenceNanoUSD
+	}
 	if benchVersion >= PricedCostV2MinBenchVersion {
 		return PricedCostV2ReferenceNanoUSD
 	}
@@ -147,10 +189,24 @@ func pricedCostReferenceForVersion(benchVersion int) uint64 {
 
 // pricedCostFloorForVersion returns the floor BPS for the given bench version.
 func pricedCostFloorForVersion(benchVersion int) int {
+	if benchVersion >= PricedCostV3MinBenchVersion {
+		return PricedCostV3FloorBPS
+	}
 	if benchVersion >= PricedCostV2MinBenchVersion {
 		return PricedCostV2FloorBPS
 	}
 	return PricedCostFloorBPS
+}
+
+// PricedCostPricesForVersion returns the locked rates for benchVersion.
+func PricedCostPricesForVersion(benchVersion int) protocol.PricedCostPrices {
+	p := PricedCostPrices()
+	if benchVersion >= PricedCostV3MinBenchVersion {
+		p.ChatModel = PricedCostV3ChatModel
+		p.PromptToken = PricedCostV3NanoUSDPerPromptToken
+		p.CompletionToken = PricedCostV3NanoUSDPerCompletionToken
+	}
+	return p
 }
 
 // PricedCostPrices returns the locked rates as published in the report.
@@ -265,7 +321,7 @@ func BuildPricedCost(benchVersion int, posture PricedCostPosture, cases int, usa
 	if posture != PricedCostShadow {
 		posture = PricedCostEnforce
 	}
-	prices := PricedCostPrices()
+	prices := PricedCostPricesForVersion(benchVersion)
 	contractID := pricedCostContractIDForVersion(benchVersion)
 	referenceNanoUSD := pricedCostReferenceForVersion(benchVersion)
 	floorBPS := pricedCostFloorForVersion(benchVersion)

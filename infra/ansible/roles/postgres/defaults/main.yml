@@ -65,6 +65,13 @@ postgres_log_gc_randomized_delay: 5min
 # true logs the policy and the full deletion plan but deletes nothing (rehearsal).
 postgres_log_gc_dry_run: false
 
+# --- Host disk probe ------------------------------------------------------------
+# Every 30 minutes, record the real filesystem usage in this database's
+# database_disk_samples table. Empty (default): not installed.
+postgres_disk_probe_database: ""
+postgres_disk_probe_bin: /usr/local/sbin/ditto-postgres-disk-probe
+postgres_disk_probe_warn_percent: 80
+
 # --- Attached persistent data disk (DEFAULT OFF, issue #1745) ------------------
 # Terraform attaches ditto-pg-platform-data but nothing formatted or mounted it,
 # so PGDATA, WAL, and the collector logs all share the boot disk. Enabling this

@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule the Ditto PostgreSQL host disk probe
+
+[Timer]
+OnCalendar=*:0/30
+RandomizedDelaySec=2min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

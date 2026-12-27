@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"encoding/json"
 	"reflect"
 	"sort"
 	"strings"
@@ -54,93 +53,6 @@ func slices(values []string, want string) bool {
 		}
 	}
 	return false
-}
-
-// TestV13ProductionSurface: set_main_model retired, every other v12 tool kept,
-// enums on set_theme/set_reasoning_effort only, runtime-described setters.
-func TestV13ProductionSurface(t *testing.T) {
-	v12 := toolNames(CatalogForVersion(protocol.BenchVersionV12))
-	v13 := CatalogForVersion(protocol.BenchVersionV13)
-	names := toolNames(v13)
-	if slices(names, "set_main_model") {
-		t.Fatal("v13 still advertises set_main_model (#1580)")
-	}
-	for _, name := range v12 {
-		if name != "set_main_model" && !slices(names, name) {
-			t.Errorf("v13 dropped production tool %q", name)
-		}
-	}
-	if len(v13) != 30 {
-		t.Fatalf("v13 production surface has %d tools, want 30", len(v13))
-	}
-	enums := map[string][]string{}
-	for _, tool := range v13 {
-		var params struct {
-			Properties map[string]struct {
-				Enum        []string `json:"enum"`
-				Description string   `json:"description"`
-			} `json:"properties"`
-		}
-		if err := json.Unmarshal(tool.Parameters, &params); err != nil {
-			t.Fatalf("%s: %v", tool.Name, err)
-		}
-		for key, p := range params.Properties {
-			if len(p.Enum) > 0 {
-				enums[tool.Name+"."+key] = p.Enum
-			}
-		}
-	}
-	if !reflect.DeepEqual(enums["set_theme.theme"], ThemeEnum()) {
-		t.Errorf("set_theme enum = %v", enums["set_theme.theme"])
-	}
-	if !reflect.DeepEqual(enums["set_reasoning_effort.effort"], EffortEnum()) {
-		t.Errorf("set_reasoning_effort enum = %v", enums["set_reasoning_effort.effort"])
-	}
-	if len(enums) != 2 {
-		t.Errorf("unexpected enum set: %v", enums)
-	}
-	for _, name := range []string{"set_accent_color", "set_chat_font"} {
-		for _, tool := range v13 {
-			if tool.Name == name && !strings.Contains(string(tool.Parameters), "discover_capabilities") {
-				t.Errorf("%s schema does not describe its runtime option list", name)
-			}
-		}
-	}
-}
-
-// TestV13DescriptionBanks: every production tool has >= 6 distinct paraphrases,
-// entry 0 is what CatalogForVersion(13) advertises, and no bank names a retired
-// tool.
-func TestV13DescriptionBanks(t *testing.T) {
-	production := CatalogForVersion(protocol.BenchVersionV13)
-	for _, tool := range production {
-		bank, ok := v13DescriptionBanks[tool.Name]
-		if !ok {
-			t.Errorf("%s has no description bank", tool.Name)
-			continue
-		}
-		if len(bank) < MinDescriptionParaphrases {
-			t.Errorf("%s bank has %d paraphrases, want >= %d", tool.Name, len(bank), MinDescriptionParaphrases)
-		}
-		seen := map[string]bool{}
-		for _, d := range bank {
-			if seen[d] {
-				t.Errorf("%s bank repeats %q", tool.Name, d)
-			}
-			seen[d] = true
-			if strings.Contains(d, "set_main_model") {
-				t.Errorf("%s bank names retired set_main_model", tool.Name)
-			}
-		}
-		if tool.Description != bank[0] {
-			t.Errorf("%s canonical description is not bank[0]", tool.Name)
-		}
-	}
-	for name := range v13DescriptionBanks {
-		if !slices(toolNames(production), name) {
-			t.Errorf("bank for %q has no production tool", name)
-		}
-	}
 }
 
 // TestV13SeededCatalogVariesDescriptionsAndKeepsNames: names never change per

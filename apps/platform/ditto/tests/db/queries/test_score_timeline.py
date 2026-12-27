@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.agent_status import AgentStatus
@@ -123,43 +122,6 @@ async def test_memory_timeline_keeps_only_finalized_running_highs(
     ]
     assert [point.memory_mean for point in points] == [0.4, 0.7, 0.5]
     assert all(point.score_count == 3 for point in points)
-
-
-async def test_memory_timeline_places_replaced_scores_at_acceptance_time(
-    session: AsyncSession,
-) -> None:
-    base = datetime(2026, 7, 8, tzinfo=UTC)
-    await _add_scored_agent(
-        session,
-        bench_version=_BENCH_VERSION,
-        memory_scores=[0.3, 0.4, 0.5],
-        at=base,
-        name="alpha",
-    )
-    await _add_scored_agent(
-        session,
-        bench_version=_BENCH_VERSION,
-        memory_scores=[0.5, 0.6, 0.7],
-        at=base + timedelta(days=1),
-        name="bravo",
-    )
-    await session.flush()
-    alpha_scores = list(
-        await session.scalars(select(Score).join(Agent).where(Agent.name == "alpha"))
-    )
-    for score, memory_mean in zip(alpha_scores, [0.8, 0.9, 1.0], strict=True):
-        score.memory_mean = memory_mean
-        score.composite = memory_mean - 0.05
-        score.updated_at = base + timedelta(days=2)
-    await session.commit()
-
-    points = await list_memory_leader_timeline(session, bench_versions=[_BENCH_VERSION])
-
-    assert [point.agent_name for point in points] == ["bravo", "alpha"]
-    assert [point.recorded_at for point in points] == [
-        base + timedelta(days=1, minutes=2),
-        base + timedelta(days=2),
-    ]
 
 
 async def test_memory_timeline_reduces_running_highs_after_release_cutoff(

@@ -49,13 +49,6 @@ def test_router_launch_round_trips_and_hides_image_url() -> None:
     assert "screen.internal" not in repr(launch)
 
 
-def test_weight_eligible_true_is_rejected_in_shadow() -> None:
-    with pytest.raises(ValidationError):
-        RouterHarnessLaunchResponse.model_validate(
-            _launch_payload(weight_eligible=True)
-        )
-
-
 def test_image_ref_must_bind_to_agent_id() -> None:
     with pytest.raises(ValidationError):
         RouterHarnessLaunchResponse.model_validate(

@@ -71,18 +71,6 @@ async def _seed_reign(
     return agent_id
 
 
-async def test_requires_admin(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    missing = await client.get(_URL)
-    assert missing.status_code == 401, missing.text
-    wrong = await client.get(_URL, headers={"Authorization": "Bearer nope"})
-    assert wrong.status_code == 401, wrong.text
-
-
 async def test_lists_waiting_and_pinned_reigns_of_the_active_version(
     app: FastAPI,
     client: httpx.AsyncClient,

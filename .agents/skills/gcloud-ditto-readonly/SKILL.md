@@ -46,7 +46,12 @@ read-only host diagnostic (no SQL or credentials):
 .agents/skills/gcloud-ditto-readonly/scripts/inspect_platform_postgres.sh
 ```
 
-The manual `Diagnose Platform PostgreSQL` workflow runs this same bounded
+Add `--disk-only` for sizes alone: free space, the data directory, WAL, the
+PostgreSQL text logs and whether the housekeeping timers are installed. The
+Platform app VM (`inspect_platform_disk.sh`) is a different disk.
+
+The manual `Diagnose Platform PostgreSQL` workflow (which also runs
+`--disk-only` daily and fails at 80% used) runs this same bounded
 script from main under the protected prod environment and the existing
 Platform deployment identity. It accepts no remote commands or target inputs,
 changes no IAM, and never restarts PostgreSQL or modifies WAL/data files.
@@ -67,7 +72,22 @@ unrotated — never cat it; use the bounded script.
 .agents/skills/gcloud-ditto-readonly/scripts/read_platform_logs.sh grep 'submission-source-reviews/.*complete' 3 120
 .agents/skills/gcloud-ditto-readonly/scripts/read_platform_logs.sh grep 'unhandled exception' 10 200
 .agents/skills/gcloud-ditto-readonly/scripts/read_platform_logs.sh --file relay-1 tail 100
+.agents/skills/gcloud-ditto-readonly/scripts/read_platform_logs.sh --file caddy tail 2000
 ```
+
+`--file caddy` (tail only, at most 2000 lines) reads Caddy's JSON access log,
+which is the only place that records the client IP (`Cf-Connecting-Ip` behind
+Cloudflare), user agent, host and duration of each request. It runs one fixed
+`tail` as the `caddy` user. The managed `%ditto` sudoers policy does not grant
+that, so the mode needs an OS Login admin account and otherwise exits with a
+clear error. Use it to
+attribute load: SN-531's outage was a crawler identified only from this file.
+Aggregate locally; never paste raw lines, which carry client IPs.
+
+A `QueuePool limit of size N overflow M reached` traceback means the API's
+database pool was exhausted, and every route (admin, validator, `/health`)
+waits the 30-second checkout timeout. Backroom `get_platform_api_saturation`
+shows the live pool and the public-read gate without a DB session.
 
 A request line ending `-> ERR in Nms` is immediately followed by the
 traceback. VM app logs do NOT ship to Cloud Logging; `gcloud logging read`

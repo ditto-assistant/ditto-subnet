@@ -40,6 +40,14 @@ const (
 	PinnedEmbeddingDimensions = 768
 )
 
+// MaxInferenceTimeoutSeconds caps DITTO_INFERENCE_TIMEOUT_SECONDS below the
+// scorer broker's fixed 100 s client timeout
+// (services/dittobench-api/cmd/dittobench-api/inference_broker.go). The relay
+// bounds a request's whole provider ladder by this one budget; the 5 s margin
+// covers admission, settlement and the broker-to-relay hop, so a reply the
+// relay charges for is still inside the window the broker waits for it.
+const MaxInferenceTimeoutSeconds = 95
+
 // Routing modes accepted by DITTO_INFERENCE_ROUTING_MODE.
 const (
 	RoutingModeAggregateThroughput = "aggregate_throughput"
@@ -113,9 +121,15 @@ type Config struct {
 type DittoRouterConfig struct {
 	Enabled          bool     // DITTO_ROUTER_UPSTREAM_ENABLED, default false
 	URL              string   // DITTO_ROUTER_UPSTREAM_URL, default https://inference.heyditto.ai/v1/chat/completions
-	APIKey           string   // DITTO_ROUTER_API_KEY; REQUIRED when Enabled (an owner-minted app endpoint key)
+	APIKey           string   // DITTO_ROUTER_API_KEY; REQUIRED when Enabled (unless seed-only with SeedAPIKey)
+	SeedURL          string   // DITTO_ROUTER_SEED_UPSTREAM_URL; optional override for the "seed" lane (defaults to URL)
+	SeedAPIKey       string   // DITTO_ROUTER_SEED_API_KEY; optional override for the "seed" lane (defaults to APIKey)
 	OnBehalfOfHeader string   // DITTO_ROUTER_ON_BEHALF_OF_HEADER, default X-Ditto-On-Behalf-Of
-	Lanes            []string // DITTO_ROUTER_LANES csv of {screener, competition}; default empty (nothing routed)
+	Lanes            []string // DITTO_ROUTER_LANES csv of {screener, competition, seed}; default empty (nothing routed)
+	// RequireSpendConsent gates Ditto Router routing on a link row whose OAuth
+	// grant includes credits:spend (user-billed endpoints). Default false keeps
+	// sponsor-billed attribution working for identity-only links.
+	RequireSpendConsent bool // DITTO_ROUTER_REQUIRE_SPEND_CONSENT, default false
 	// CompetitionAck is DITTO_ROUTER_COMPETITION_ACK and must equal
 	// CompetitionAckValue before "competition" may appear in Lanes.
 	CompetitionAck string
@@ -128,11 +142,32 @@ const CompetitionAckValue = "memories-off-locked-model"
 const (
 	DittoRouterLaneScreener    = "screener"
 	DittoRouterLaneCompetition = "competition"
+	DittoRouterLaneSeed        = "seed"
 )
+
+// SeedConfig returns the DittoRouterConfig to use for the dedicated POST /seed
+// lane, applying optional seed-specific URL and API key overrides.
+func (c DittoRouterConfig) SeedConfig() DittoRouterConfig {
+	out := c
+	if out.SeedURL != "" {
+		out.URL = out.SeedURL
+	}
+	if out.SeedAPIKey != "" {
+		out.APIKey = out.SeedAPIKey
+	}
+	return out
+}
 
 // RoutesLane reports whether the Ditto Router upstream is on for lane.
 func (c DittoRouterConfig) RoutesLane(lane string) bool {
-	if !c.Enabled || c.APIKey == "" {
+	if !c.Enabled {
+		return false
+	}
+	if lane == DittoRouterLaneSeed {
+		if c.SeedAPIKey == "" && c.APIKey == "" {
+			return false
+		}
+	} else if c.APIKey == "" {
 		return false
 	}
 	for _, l := range c.Lanes {
@@ -280,7 +315,7 @@ type InferenceProxyConfig struct {
 
 	RequestBodyBytes  int64 // DITTO_INFERENCE_REQUEST_BODY_BYTES, default 4 MiB, max 8 MiB
 	ResponseBodyBytes int64 // DITTO_INFERENCE_RESPONSE_BODY_BYTES, default 2 MiB, max 8 MiB
-	TimeoutSeconds    int   // DITTO_INFERENCE_TIMEOUT_SECONDS, default 90, range [1,120]
+	TimeoutSeconds    int   // DITTO_INFERENCE_TIMEOUT_SECONDS, default 90, range [1,MaxInferenceTimeoutSeconds]
 	MaxOutputTokens   int   // DITTO_INFERENCE_MAX_OUTPUT_TOKENS, default 32768, max 65536
 
 	// ConfirmationBackpressureRetry lets a confirmation lane re-dispatch a
@@ -335,6 +370,16 @@ type InferenceProxyConfig struct {
 	DecisionTicketRPM            int    // DB-policy fallback default 600
 	DecisionValidatorRPM         int    // DB-policy fallback default 2400
 	DecisionGlobalRPM            int    // DB-policy fallback default 6000
+
+	// Dedicated POST /seed chat lane (SN-508). Live rails overlaid from the
+	// operator's seed_lane board (applySettings); defaults match SeedLaneSettings.
+	SeedEnabled              bool // DB-policy only, default true (SN-508 Part 2)
+	SeedTicketConcurrency    int  // DB-policy fallback default 16
+	SeedValidatorConcurrency int  // DB-policy fallback default 64
+	SeedGlobalConcurrency    int  // DB-policy fallback default 256
+	SeedTicketRPM            int  // DB-policy fallback default 960
+	SeedValidatorRPM         int  // DB-policy fallback default 3840
+	SeedGlobalRPM            int  // DB-policy fallback default 15360
 
 	// ScoredProviderRouting is the board's scored_provider_routing value
 	// (applySettings). The chat handler resolves the canary mode against the
@@ -536,17 +581,27 @@ func loadDittoRouter(r *envReader) DittoRouterConfig {
 		}
 	}
 	cfg := DittoRouterConfig{
-		Enabled:          r.boolval("DITTO_ROUTER_UPSTREAM_ENABLED", false),
-		URL:              r.str("DITTO_ROUTER_UPSTREAM_URL", "https://inference.heyditto.ai/v1/chat/completions"),
-		APIKey:           r.str("DITTO_ROUTER_API_KEY", ""),
-		OnBehalfOfHeader: r.str("DITTO_ROUTER_ON_BEHALF_OF_HEADER", "X-Ditto-On-Behalf-Of"),
-		Lanes:            lanes,
-		CompetitionAck:   r.str("DITTO_ROUTER_COMPETITION_ACK", ""),
+		Enabled:             r.boolval("DITTO_ROUTER_UPSTREAM_ENABLED", false),
+		URL:                 r.str("DITTO_ROUTER_UPSTREAM_URL", "https://inference.heyditto.ai/v1/chat/completions"),
+		APIKey:              r.str("DITTO_ROUTER_API_KEY", ""),
+		SeedURL:             r.str("DITTO_ROUTER_SEED_UPSTREAM_URL", ""),
+		SeedAPIKey:          r.str("DITTO_ROUTER_SEED_API_KEY", ""),
+		OnBehalfOfHeader:    r.str("DITTO_ROUTER_ON_BEHALF_OF_HEADER", "X-Ditto-On-Behalf-Of"),
+		Lanes:               lanes,
+		RequireSpendConsent: r.boolval("DITTO_ROUTER_REQUIRE_SPEND_CONSENT", false),
+		CompetitionAck:      r.str("DITTO_ROUTER_COMPETITION_ACK", ""),
 	}
 	if !cfg.Enabled {
 		return cfg
 	}
-	if cfg.APIKey == "" {
+	seedOnly := len(cfg.Lanes) > 0
+	for _, lane := range cfg.Lanes {
+		if lane != DittoRouterLaneSeed {
+			seedOnly = false
+			break
+		}
+	}
+	if cfg.APIKey == "" && !(seedOnly && cfg.SeedAPIKey != "") {
 		r.fail("DITTO_ROUTER_API_KEY is required when DITTO_ROUTER_UPSTREAM_ENABLED is true")
 	}
 	// The same credential-boundary pin as the OpenRouter URLs: the relay
@@ -556,15 +611,21 @@ func loadDittoRouter(r *envReader) DittoRouterConfig {
 		u.Path != "/v1/chat/completions" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		r.fail("DITTO_ROUTER_UPSTREAM_URL must be Ditto's https .../v1/chat/completions, got %q", cfg.URL)
 	}
+	if cfg.SeedURL != "" {
+		if u, err := url.Parse(cfg.SeedURL); err != nil || u.Scheme != "https" || !dittoInferenceHost(u.Hostname()) ||
+			u.Path != "/v1/chat/completions" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			r.fail("DITTO_ROUTER_SEED_UPSTREAM_URL must be Ditto's https .../v1/chat/completions, got %q", cfg.SeedURL)
+		}
+	}
 	for _, lane := range cfg.Lanes {
 		switch lane {
-		case DittoRouterLaneScreener:
+		case DittoRouterLaneScreener, DittoRouterLaneSeed:
 		case DittoRouterLaneCompetition:
 			if cfg.CompetitionAck != CompetitionAckValue {
 				r.fail("DITTO_ROUTER_LANES includes competition; set DITTO_ROUTER_COMPETITION_ACK=%s to confirm the Router endpoint has memories off and a locked model", CompetitionAckValue)
 			}
 		default:
-			r.fail("DITTO_ROUTER_LANES has unknown lane %q (screener, competition)", lane)
+			r.fail("DITTO_ROUTER_LANES has unknown lane %q (screener, competition, seed)", lane)
 		}
 	}
 	if strings.TrimSpace(cfg.OnBehalfOfHeader) == "" {
@@ -651,9 +712,17 @@ func loadInferenceProxy(r *envReader) InferenceProxyConfig {
 		DecisionTicketRPM:            600,
 		DecisionValidatorRPM:         2400,
 		DecisionGlobalRPM:            6000,
+
+		SeedEnabled:              true,
+		SeedTicketConcurrency:    16,
+		SeedValidatorConcurrency: 64,
+		SeedGlobalConcurrency:    256,
+		SeedTicketRPM:            960,
+		SeedValidatorRPM:         3840,
+		SeedGlobalRPM:            15360,
 	}
 
-	models := strings.Split(r.str("DITTO_INFERENCE_ALLOWED_MODELS", "qwen/qwen3-32b,openai/gpt-oss-20b"), ",")
+	models := strings.Split(r.str("DITTO_INFERENCE_ALLOWED_MODELS", "qwen/qwen3-32b,openai/gpt-oss-20b,z-ai/glm-5.3-flash"), ",")
 	for _, m := range models {
 		if m = strings.TrimSpace(m); m != "" {
 			ip.AllowedModels = append(ip.AllowedModels, m)
@@ -728,8 +797,9 @@ func validateInferenceProxy(r *envReader, ip *InferenceProxyConfig) {
 	pos("DITTO_INFERENCE_REQUEST_BODY_BYTES", ip.RequestBodyBytes, 8*1024*1024)
 	pos("DITTO_INFERENCE_RESPONSE_BODY_BYTES", ip.ResponseBodyBytes, 8*1024*1024)
 	pos("DITTO_INFERENCE_MAX_OUTPUT_TOKENS", int64(ip.MaxOutputTokens), 65536)
-	if ip.TimeoutSeconds < 1 || ip.TimeoutSeconds > 120 {
-		r.fail("DITTO_INFERENCE_TIMEOUT_SECONDS out of range: %d (must be 1..120)", ip.TimeoutSeconds)
+	if ip.TimeoutSeconds < 1 || ip.TimeoutSeconds > MaxInferenceTimeoutSeconds {
+		r.fail("DITTO_INFERENCE_TIMEOUT_SECONDS out of range: %d (must be 1..%d)",
+			ip.TimeoutSeconds, MaxInferenceTimeoutSeconds)
 	}
 
 	hierarchy := func(names [3]string, a, b, c, cap int) {

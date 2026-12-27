@@ -362,8 +362,11 @@ import {
   screeningQuarantineContextSchema,
   screeningQuarantineListSchema,
   screeningReviewEventListSchema,
+  screeningArtifactDownloadInputSchema,
   screeningArtifactInputSchema,
   screeningArtifactSchema,
+  archiveChunkSchema,
+  ARCHIVE_CHUNK_TIMEOUT_MS,
   screeningFailureDiagnosticInputSchema,
   v13GenerationGroupInputSchema,
   v13GenerationGroupSchema,
@@ -460,6 +463,12 @@ import {
   agentEmissionEligibilityInputSchema,
   agentEmissionEligibilitySchema,
   burnSettingsControlSchema,
+  gammaRouteControlSchema,
+  gammaRouteSettingsRevisionSchema,
+  setGammaRouteSettingsInputSchema,
+  cleanBoardSettingsControlSchema,
+  cleanBoardSettingsRevisionSchema,
+  setCleanBoardSettingsInputSchema,
   trackShareSettingsControlSchema,
   trackShareSettingsRevisionSchema,
   setTrackShareSettingsInputSchema,
@@ -478,14 +487,23 @@ import {
   inferenceFailureTaxonomySchema,
   inferenceRuntimeMetricsSchema,
   inferenceGrantCostsSchema,
+  inferenceLedgerCostDistributionSchema,
   sourceReviewQueueSloSchema,
   athReviewQueueSloSchema,
   validatorCapacitySummarySchema,
   validatorRequestOutcomeSummarySchema,
+  apiSaturationSchema,
+  harnessMemoryListSchema,
+  agentHarnessMemorySchema,
   outlierEscalationDryRunInputSchema,
   outlierEscalationDryRunSchema,
   outlierEscalationInputSchema,
   outlierEscalationSchema,
+  transformAuditInputSchema,
+  transformAuditSchema,
+  quorumIntegrityInputSchema,
+  quorumIntegritySchema,
+  transcriptMirrorSettingsSchema,
   claimProvenanceCasesInputSchema,
   claimProvenanceCasesSchema,
   queuePolicySettingsControlSchema,
@@ -605,6 +623,7 @@ import {
 } from './confirmation-lane-diagnosis'
 import {
   PlatformAdminError,
+  hasPlatformAdminAuth,
   isPlatformPublicNotFound,
   operatorProofConfigured,
   platformAdminBinaryRequest,
@@ -616,6 +635,7 @@ import {
   submissionTermsReadSchema,
   submissionTermsSchema,
 } from '../lib/submission-terms.schemas'
+import { adminReadmissionsSchema, listReadmissionsInputSchema } from '../lib/readmission.schemas'
 import {
   competitionImprovementMetricsInputSchema,
   competitionImprovementMetricsSchema,
@@ -666,7 +686,7 @@ export function benchmarkRolloutStatusError(error: unknown) {
   if (error.failure === 'auth') {
     return new Error(
       `The platform API rejected Backroom's admin token (${error.status}): ` +
-        `${error.message} Check DITTO_ADMIN_API_TOKEN in the Worker secrets.`,
+        `${error.message} Check DITTO_ADMIN_SIGNING_KEY or DITTO_ADMIN_API_TOKEN in the Worker secrets.`,
     )
   }
   if (error.failure === 'server') {
@@ -1185,6 +1205,38 @@ export async function fetchDatabaseBackupStatus() {
   )
 }
 
+// Pylon ages its recent-neurons cache by write time, so only the snapshot's
+// block shows a refresh that read a lagging node (SN-463).
+export const registrationFreshnessSchema = z.object({
+  netuid: z.number().int(),
+  generated_at: z.string(),
+  snapshot_block: z.number().int().nonnegative(),
+  snapshot_observed_at: z.string(),
+  finalized_block: z.number().int().nullable(),
+  finalized_block_error: z.string().nullable(),
+  snapshot_lag_blocks: z.number().int().nullable(),
+  lag_reconcile_threshold_blocks: z.number().int(),
+  lag_check_interval_seconds: z.number().nullable(),
+  chain_registrations: z.object({
+    block: z.number().int().nonnegative(),
+    block_timestamp: z.string().nullable(),
+    provider: z.string(),
+    observed_at: z.string(),
+  }).nullable(),
+  serving_registrations_block: z.number().int(),
+  changes: z.array(z.object({
+    uid: z.number().int().nonnegative(),
+    pylon_hotkey: z.string().nullable(),
+    chain_hotkey: z.string().nullable(),
+  })),
+})
+
+export async function fetchRegistrationFreshness() {
+  return registrationFreshnessSchema.parse(
+    await platformAdminRequest('/api/v1/admin/registration-freshness'),
+  )
+}
+
 export async function fetchScreeningInfraRetries() {
   const payload = await platformAdminRequest('/api/v1/admin/screening-infra-retries')
   return screeningInfraRetryViewSchema.parse(payload)
@@ -1391,6 +1443,24 @@ export async function fetchCompetitionSubmissionTerms() {
 }
 
 const SUBMISSION_SETTINGS_PATH = '/api/v1/admin/submission-settings'
+
+/**
+ * Every SN-485 readmission: the paid lane (admitted, or credited when refused
+ * after payment) and uploads classified as readmissions, with totals, the
+ * active era's free admissions by category, activation and the cost basis.
+ */
+export async function fetchReadmissions(rawInput: unknown) {
+  const input = listReadmissionsInputSchema.parse(rawInput ?? {})
+  const params = new URLSearchParams()
+  if (input.benchVersion !== undefined) params.set('bench_version', String(input.benchVersion))
+  if (input.minerColdkey !== undefined) params.set('miner_coldkey', input.minerColdkey)
+  params.set('limit', String(input.limit))
+  params.set('offset', String(input.offset))
+  const payload = await platformAdminRequest(
+    `/api/v1/admin/readmissions?${params.toString()}`,
+  )
+  return adminReadmissionsSchema.parse(payload)
+}
 
 export async function fetchSubmissionSettingsControl() {
   const payload = await platformAdminRequest(SUBMISSION_SETTINGS_PATH)
@@ -1636,6 +1706,81 @@ export async function fetchAgentEmissionEligibility(rawInput: unknown) {
     `/api/v1/admin/agents/${encodeURIComponent(agentId)}/emission-eligibility`,
   )
   return agentEmissionEligibilitySchema.parse(payload)
+}
+
+const CLEAN_BOARD_SETTINGS_PATH = '/api/v1/admin/clean-board-settings'
+
+export async function fetchCleanBoardSettings() {
+  const payload = await platformAdminRequest(CLEAN_BOARD_SETTINGS_PATH)
+  return cleanBoardSettingsControlSchema.parse(payload)
+}
+
+export async function setCleanBoardSettings(rawInput: unknown, actor: string) {
+  const input = setCleanBoardSettingsInputSchema.parse(rawInput)
+  try {
+    const payload = await platformAdminRequest(CLEAN_BOARD_SETTINGS_PATH, {
+      method: 'POST',
+      actor,
+      body: {
+        scope: input.scope,
+        expected_revision: input.expectedRevision,
+        settings: input.settings,
+        reason: input.reason,
+        actor,
+        confirmation: input.confirmation,
+      },
+    })
+    cleanBoardSettingsRevisionSchema.parse(payload)
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause)
+    if (/clean board settings changed/i.test(message)) {
+      throw new Error(
+        `${message}. Nothing was applied: re-read get_clean_board_policy and resubmit with the revision it reports.`,
+      )
+    }
+    throw cause
+  }
+  return fetchCleanBoardSettings()
+}
+
+const GAMMA_ROUTE_PATH = '/api/v1/admin/gamma-route'
+
+export async function fetchGammaRoute(decisionLimit = 5) {
+  const payload = await platformAdminRequest(
+    `${GAMMA_ROUTE_PATH}?decision_limit=${encodeURIComponent(String(decisionLimit))}`,
+  )
+  return gammaRouteControlSchema.parse(payload)
+}
+
+// The platform stores the whole policy per revision. The MCP write takes a
+// partial settings object and fills the rest from the effective policy, so an
+// operator flipping mode or emergency_stop cannot silently reset watermarks.
+export async function setGammaRouteSettings(rawInput: unknown, actor: string) {
+  const input = setGammaRouteSettingsInputSchema.parse(rawInput)
+  const current = await fetchGammaRoute(0)
+  try {
+    const payload = await platformAdminRequest(GAMMA_ROUTE_PATH, {
+      method: 'POST',
+      actor,
+      body: {
+        expected_revision: input.expectedRevision,
+        settings: { ...current.effective, ...input.settings },
+        reason: input.reason,
+        actor,
+        confirmation: input.confirmation,
+      },
+    })
+    gammaRouteSettingsRevisionSchema.parse(payload)
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause)
+    if (/gamma route settings changed/i.test(message)) {
+      throw new Error(
+        `${message}. Nothing was applied: re-read get_gamma_route and resubmit with the revision it reports.`,
+      )
+    }
+    throw cause
+  }
+  return fetchGammaRoute()
 }
 
 const BURN_SETTINGS_PATH = '/api/v1/admin/burn-settings'
@@ -1982,21 +2127,73 @@ function queuePolicyRefusal(cause: unknown) {
   return new Error(`${cause.message}. ${recovery}`)
 }
 
+// A platform released before the deferred_source_review retirement still
+// requires that block on every write and still returns it on read, while this
+// Backroom no longer models it. Release deploys Platform and Backroom in
+// parallel, so for that window carry the live block over unchanged instead of
+// failing every write. Delete once every platform runs the retirement.
+//
+// Only Platform's request-validation refusal qualifies. That platform answers
+// a body missing the block with the generic validation envelope (422,
+// error_code 3001, "request validation failed"): field names stay in its logs,
+// so the detail cannot name the block. Validation depends on the body alone,
+// never on live state, so the retry, whose body differs only by the block,
+// can succeed only when the block was what failed; a route refusal such as a
+// wrong scope carries its own code and is never retried. The platform's own
+// GET then decides: a retired platform no longer returns the block, so this
+// returns null and the original refusal stands.
+const PLATFORM_REQUEST_VALIDATION_ERROR_CODE = 3001
+const legacyDeferredSourceReviewSchema = z.object({
+  effective: z.object({
+    settings: z.object({
+      deferred_source_review: z.record(z.string(), z.unknown()),
+    }),
+  }),
+})
+
+async function legacyDeferredSourceReviewBlock(cause: unknown) {
+  if (
+    !(cause instanceof PlatformAdminError) ||
+    cause.status !== 422 ||
+    cause.errorCode !== PLATFORM_REQUEST_VALIDATION_ERROR_CODE
+  ) {
+    return null
+  }
+  let payload: unknown
+  try {
+    payload = await platformAdminRequest(QUEUE_POLICY_SETTINGS_PATH)
+  } catch {
+    return null
+  }
+  const legacy = legacyDeferredSourceReviewSchema.safeParse(payload)
+  return legacy.success ? legacy.data.effective.settings.deferred_source_review : null
+}
+
 export async function setQueuePolicySettings(rawInput: unknown, actor: string) {
   const input = setQueuePolicySettingsInputSchema.parse(rawInput)
-  try {
-    await platformAdminRequest(QUEUE_POLICY_SETTINGS_PATH, {
+  const post = (settings: Record<string, unknown>) =>
+    platformAdminRequest(QUEUE_POLICY_SETTINGS_PATH, {
       method: 'POST',
       actor,
       body: {
         scope: input.scope,
         expected_revision: input.expectedRevision,
-        settings: input.settings,
+        settings,
         reason: input.reason,
         actor,
         confirmation: input.confirmation,
       },
     })
+  try {
+    try {
+      await post(input.settings)
+    } catch (cause) {
+      const legacyBlock = await legacyDeferredSourceReviewBlock(cause)
+      if (legacyBlock === null) throw cause
+      // Nothing was stored by the 422, and expected_revision still guards
+      // the retry against a concurrent write.
+      await post({ ...input.settings, deferred_source_review: legacyBlock })
+    }
   } catch (cause) {
     throw queuePolicyRefusal(cause) ?? cause
   }
@@ -2064,6 +2261,14 @@ export async function fetchInferenceGrantCosts(hours: number) {
   ))
 }
 
+export async function fetchInferenceLedgerCostDistribution(hours: number) {
+  const window = z.number().int().min(1).max(744).parse(hours)
+  return inferenceLedgerCostDistributionSchema.parse(await platformAdminRequest(
+    `/api/v1/admin/inference-ledger-cost-distribution?hours=${window}`,
+    { timeoutMs: 30_000 },
+  ))
+}
+
 const SOURCE_REVIEW_QUEUE_SLO_PATH = '/api/v1/admin/source-review-queue-slo'
 
 export async function fetchSourceReviewQueueSlo() {
@@ -2089,6 +2294,22 @@ export async function fetchOutlierEscalation(rawInput: unknown = {}) {
     { retries: 1 },
   )
   return outlierEscalationSchema.parse(payload)
+}
+
+export async function getTransformAudit(rawInput: unknown = {}) {
+  const input = transformAuditInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    limit: String(input.limit),
+    failed_only: String(input.failedOnly),
+  })
+  if (input.benchVersion !== undefined) {
+    params.set('bench_version', String(input.benchVersion))
+  }
+  const payload = await platformAdminRequest(
+    `/api/v1/admin/transform-audit?${params.toString()}`,
+    { retries: 1 },
+  )
+  return transformAuditSchema.parse(payload)
 }
 
 export async function fetchClaimProvenanceCases(rawInput: unknown) {
@@ -2131,6 +2352,32 @@ export async function fetchOutlierEscalationDryRun(rawInput: unknown = {}) {
     { retries: 1 },
   )
   return outlierEscalationDryRunSchema.parse(payload)
+}
+
+export async function fetchQuorumIntegrity(rawInput: unknown = {}) {
+  const input = quorumIntegrityInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    min_spread: String(input.minSpread),
+    tight_pair_gap: String(input.tightPairGap),
+    min_shared_quorums: String(input.minSharedQuorums),
+    limit: String(input.limit),
+  })
+  if (input.benchVersion !== undefined) {
+    params.set('bench_version', String(input.benchVersion))
+  }
+  const payload = await platformAdminRequest(
+    `/api/v1/admin/quorum-integrity?${params.toString()}`,
+    { retries: 1 },
+  )
+  return quorumIntegritySchema.parse(payload)
+}
+
+export async function fetchTranscriptMirrorSettings() {
+  const payload = await platformAdminRequest(
+    '/api/v1/admin/transcript-mirror-settings',
+    { retries: 1 },
+  )
+  return transcriptMirrorSettingsSchema.parse(payload)
 }
 
 export async function fetchInferenceFailureTaxonomy() {
@@ -2578,6 +2825,43 @@ export async function fetchValidatorRequestOutcomes(validatorHotkey?: string) {
   return validatorRequestOutcomeSummarySchema.parse(payload)
 }
 
+const API_SATURATION_PATH = '/api/v1/admin/api-saturation'
+
+// Session-free on Platform, so a short timeout is honest: if this read stalls,
+// the API's event loop itself is stalled, not just its database pool.
+export async function fetchApiSaturation() {
+  const payload = await platformAdminRequest(API_SATURATION_PATH, {
+    timeoutMs: 8_000,
+    retries: 1,
+  })
+  return apiSaturationSchema.parse(payload)
+}
+
+const HARNESS_MEMORY_PATH = '/api/v1/admin/harness-memory'
+
+function harnessMemoryLimit(limit: number) {
+  return Math.min(200, Math.max(1, Math.trunc(limit)))
+}
+
+// SN-500 step 1: operator-only harness memory per agent version. Never
+// miner-facing; agents with no row were not measured, not light.
+export async function fetchHarnessMemoryList(limit = 50, offset = 0) {
+  const start = Math.min(100_000, Math.max(0, Math.trunc(offset)))
+  const payload = await platformAdminRequest(
+    `${HARNESS_MEMORY_PATH}?limit=${harnessMemoryLimit(limit)}&offset=${start}`,
+    { timeoutMs: 15_000, retries: 1 },
+  )
+  return harnessMemoryListSchema.parse(payload)
+}
+
+export async function fetchAgentHarnessMemory(agentId: string, limit = 50) {
+  const payload = await platformAdminRequest(
+    `/api/v1/admin/agents/${encodeURIComponent(agentId)}/harness-memory?limit=${harnessMemoryLimit(limit)}`,
+    { timeoutMs: 15_000, retries: 1 },
+  )
+  return agentHarnessMemorySchema.parse(payload)
+}
+
 export async function fetchLedgerEpochSnapshots(limit = 24) {
   const bounded = Math.min(100, Math.max(1, Math.trunc(limit)))
   const payload = await platformAdminRequest(`/api/v1/public/ledger-epochs?limit=${bounded}`, {
@@ -2705,21 +2989,129 @@ export async function previewScreeningQuarantineBatch(rawInput: unknown, actor: 
   return screeningQuarantineBatchPreviewResponseSchema.parse(payload)
 }
 
+// Platform applies a batch one decision at a time and prepares a release
+// dataset for each release, so a batch of up to 50 can outlast the generic
+// 20 s deadline while it keeps committing (#3042).
+const QUARANTINE_BATCH_TIMEOUT_MS = 60_000
+// A proxy can answer these after the batch reached Platform, while Platform is
+// still committing (502 bad gateway, 504 and Cloudflare 524 timeouts).
+const GATEWAY_LOST_ANSWER = new Set([502, 504, 524])
+
 export async function executeScreeningQuarantineBatch(rawInput: unknown, actor: string) {
   const input = screeningQuarantineBatchExecuteInputSchema.parse(rawInput)
-  const payload = await platformAdminRequest(
-    '/api/v1/admin/screening-quarantines/batch-resolve',
-    {
-      method: 'POST',
-      actor,
-      body: {
-        decisions: input.decisions.map(toPlatformBatchDecision),
-        preview_token: input.previewToken,
-        confirmed: input.confirmed,
+  const decisions = input.decisions.map(toPlatformBatchDecision)
+  let payload: unknown
+  try {
+    payload = await platformAdminRequest(
+      '/api/v1/admin/screening-quarantines/batch-resolve',
+      {
+        method: 'POST',
+        actor,
+        body: {
+          decisions,
+          preview_token: input.previewToken,
+          confirmed: input.confirmed,
+        },
+        timeoutMs: QUARANTINE_BATCH_TIMEOUT_MS,
       },
-    },
-  )
+    )
+  } catch (error) {
+    // Only a lost answer is uncertain: the batch may have reached Platform and
+    // committed some or all of its decisions. A read-back is read-only, so a
+    // gateway answer that came before Platform saw the batch costs nothing.
+    if (
+      !(error instanceof PlatformAdminError) ||
+      !(
+        error.failure === 'timeout' ||
+        error.failure === 'transport' ||
+        (error.status !== null && GATEWAY_LOST_ANSWER.has(error.status))
+      )
+    ) {
+      throw error
+    }
+    return reconcileScreeningQuarantineBatch(decisions, actor, error)
+  }
   return screeningQuarantineBatchExecuteResponseSchema.parse(payload)
+}
+
+/**
+ * Report what a batch whose answer was lost actually recorded (#3042).
+ *
+ * The read-back is the read-only batch preview of the same decisions: an item
+ * Platform recorded reads `already_applied`. A `not_found` item is `failed`:
+ * applying a decision never removes its quarantine, so the batch cannot have
+ * applied it. Nothing else can be confirmed: Platform may still be working
+ * through the batch, and a released agent that has moved past `evaluating`
+ * previews as a conflict. So every other item is `unconfirmed` with Platform's
+ * current message, and the operator previews again before executing it.
+ */
+async function reconcileScreeningQuarantineBatch(
+  decisions: ReturnType<typeof toPlatformBatchDecision>[],
+  actor: string,
+  uncertain: PlatformAdminError,
+) {
+  let preview: z.infer<typeof screeningQuarantineBatchPreviewResponseSchema>
+  try {
+    preview = screeningQuarantineBatchPreviewResponseSchema.parse(
+      await platformAdminRequest('/api/v1/admin/screening-quarantines/batch-preview', {
+        method: 'POST',
+        actor,
+        body: { decisions },
+      }),
+    )
+  } catch (cause) {
+    throw new PlatformAdminError(
+      uncertain.failure,
+      `${uncertain.message} Some decisions may have been applied, and reading them back failed too (${
+        cause instanceof Error ? cause.message : String(cause)
+      }). Preview the batch again before executing anything.`,
+      uncertain.status,
+      uncertain.errorCode,
+    )
+  }
+  const lost =
+    uncertain.failure === 'timeout' || uncertain.status === 504 || uncertain.status === 524
+      ? 'timed out'
+      : 'lost its answer'
+  const items = preview.items.map((item) =>
+    item.disposition === 'already_applied'
+      ? {
+          quarantine_id: item.quarantine_id,
+          status: 'already_applied' as const,
+          agent_status: item.resulting_agent_status,
+          terminal_reconciliation: item.terminal_reconciliation,
+          terminal_ruling: item.terminal_ruling,
+          message: `Recorded on Platform (read back after the batch request ${lost}): ${item.message}`,
+        }
+      : item.disposition === 'not_found'
+        ? {
+            quarantine_id: item.quarantine_id,
+            status: 'failed' as const,
+            agent_status: null,
+            terminal_reconciliation: false,
+            terminal_ruling: null,
+            message: `Not applied: ${item.message}`,
+          }
+        : {
+            quarantine_id: item.quarantine_id,
+            status: 'unconfirmed' as const,
+            agent_status: null,
+            // The preview's ruling is the proposed decision's, not an outcome.
+            terminal_reconciliation: false,
+            terminal_ruling: null,
+            message: `Not confirmed after the batch request ${lost}; Platform may still be applying it. Preview again before executing it. Platform reports: ${item.message}`,
+          },
+  )
+  const count = (status: (typeof items)[number]['status']) =>
+    items.filter((item) => item.status === status).length
+  return screeningQuarantineBatchExecuteResponseSchema.parse({
+    items,
+    applied_count: 0,
+    already_applied_count: count('already_applied'),
+    failed_count: count('failed'),
+    unconfirmed_count: count('unconfirmed'),
+    reconciled_after: uncertain.failure === 'server' ? 'gateway' : uncertain.failure,
+  })
 }
 
 export async function fetchScreeningDisputes(
@@ -2860,6 +3252,9 @@ export async function fetchAthReviewQueue(
     // queue must not be filterable by review status or scoring generation.
     status: 'pending',
     generation: 'all',
+    // SN-499: holds whose reference was public before the held upload come
+    // first (forks of a public release), each tier oldest first.
+    order: 'public_reference_first',
     limit: String(limit),
     offset: String(offset),
   })
@@ -3275,6 +3670,22 @@ export async function fetchScreeningArtifact(rawInput: unknown, actor: string) {
   return screeningArtifactSchema.parse(payload)
 }
 
+// The exact stored agent tarball (any status), as one digest-verified base64
+// chunk. Platform audits every chunk under the operator actor.
+export async function downloadScreeningArtifact(rawInput: unknown, actor: string) {
+  const input = screeningArtifactDownloadInputSchema.parse(rawInput)
+  const query = new URLSearchParams({
+    offset: String(input.offset),
+    max_bytes: String(input.maxBytes),
+  })
+  return archiveChunkSchema.parse(
+    await platformAdminRequest(
+      `/api/v1/admin/screening-submissions/${encodeURIComponent(input.agentId)}/artifact-bytes?${query}`,
+      { actor, timeoutMs: ARCHIVE_CHUNK_TIMEOUT_MS },
+    ),
+  )
+}
+
 export async function fetchValidatorAssignments(rawInput: unknown = {}) {
   const input = validatorAssignmentListInputSchema.parse(rawInput)
   const payload = await platformAdminRequest(
@@ -3650,6 +4061,9 @@ export async function admitStrandedSubmission(actor: string, rawInput: unknown) 
         expected_active_version: input.expectedActiveVersion,
         expected_sha256: input.expectedSha256.toLowerCase(),
         expected_previous_score_count: input.expectedPreviousScoreCount,
+        // Omitted (not null) when unset, so an older Platform sees the body
+        // it always did.
+        ...(input.category == null ? {} : { category: input.category }),
       } satisfies AdmitRequest,
     },
   )
@@ -3889,9 +4303,7 @@ export async function fetchLineageSourceDiffFile(rawInput: unknown, actor: strin
 
 async function fetchLeaderboardSnapshot(benchVersion?: number) {
   const suffix = benchVersion === undefined ? '' : `?bench_version=${benchVersion}`
-  const hasAdminToken = Boolean(
-    process.env.DITTO_ADMIN_API_TOKEN ?? process.env.DITTO_PLATFORM_ADMIN_TOKEN,
-  )
+  const hasAdminToken = hasPlatformAdminAuth()
   const payload = hasAdminToken
     ? await platformAdminRequest(`/api/v1/admin/leaderboard${suffix}`)
     : await platformPublicRequest(`/api/v1/public/leaderboard${suffix}`)
@@ -4624,4 +5036,52 @@ async function readPublishedClaVersion(version: number) {
     if (error instanceof PlatformAdminError && error.status === 404) return null
     throw error
   }
+}
+
+import {
+  airdropExecuteInputSchema, airdropExecuteResultSchema, airdropPreviewInputSchema, airdropPreviewSchema,
+  airdropRunListInputSchema, airdropRunListSchema, airdropRunReportSchema,
+} from '../lib/airdrop-runs.schemas'
+
+/**
+ * SN118 airdrop runs (SN-490). Preview never writes or moves anything; the
+ * signed-in operator is the Platform audit actor on every call.
+ */
+export async function previewAirdrop(rawInput: unknown, actor: string) {
+  const body = airdropPreviewInputSchema.parse(rawInput)
+  return airdropPreviewSchema.parse(await platformAdminRequest('/api/v1/admin/airdrops/preview', {
+    method: 'POST', body, actor,
+  }))
+}
+
+/**
+ * Execute is a dry run unless `dry_run: false` is passed with the preview's
+ * digest and exact phrase. Platform re-derives the preview before recording
+ * anything and resumes, never repeats, a run named by the same key. Settling
+ * a full run can take a while, so the deadline is longer than a read's; a
+ * timeout is resolved by retrying with the same key, never a new one.
+ */
+export async function executeAirdrop(rawInput: unknown, actor: string) {
+  const body = airdropExecuteInputSchema.parse(rawInput)
+  return airdropExecuteResultSchema.parse(await platformAdminRequest('/api/v1/admin/airdrops/execute', {
+    method: 'POST', body, actor, timeoutMs: body.dry_run ? undefined : 120_000,
+  }))
+}
+
+export async function fetchAirdropRuns(rawInput: unknown = {}) {
+  const input = airdropRunListInputSchema.parse(rawInput)
+  const params = new URLSearchParams({ limit: String(input.limit), offset: String(input.offset) })
+  if (input.idempotency_key) params.set('idempotency_key', input.idempotency_key)
+  if (input.asset) params.set('asset', input.asset)
+  if (input.mode) params.set('mode', input.mode)
+  return airdropRunListSchema.parse(await platformAdminRequest(`/api/v1/admin/airdrops?${params}`, {
+    retries: 1,
+  }))
+}
+
+export async function fetchAirdropRun(runId: string) {
+  const id = z.string().uuid().parse(runId)
+  return airdropRunReportSchema.parse(await platformAdminRequest(`/api/v1/admin/airdrops/${id}`, {
+    retries: 1,
+  }))
 }

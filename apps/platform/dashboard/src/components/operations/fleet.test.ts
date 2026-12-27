@@ -8,15 +8,19 @@ import {
   benchGateLabel,
   preserveTransientValidatorTelemetry,
   cappedSlotIds,
+  memoryLimitedSlotIds,
   fleetLedgerCounts,
   fleetStatusFor,
   fleetWindowLabel,
   fleetWork,
+  formatRunSeconds,
   fundedSlotCount,
   groupScreenerHosts,
   isInoperativeFleetEntry,
   offlineAwareFleetStatusFor,
   orphanedSlotView,
+  runHealthTooltip,
+  runHealthWarningParts,
   slotCapacityTitle,
   sortFleetEntries,
   screenerHostId,
@@ -52,6 +56,53 @@ describe("screener worker host grouping", () => {
     expect(screenerHostId(workers[1]!)).toBe("subnet-screener-1");
     expect(screenerWorkerLabel(workers[1]!, "subnet-screener-1")).toBe("Worker 1");
     expect(screenerWorkerLabel(workers[3]!, "legacy-node")).toBe("legacy-node");
+  });
+});
+
+describe("slots host memory cannot back (SN-488)", () => {
+  const note =
+    "host memory admits 1 of 8 slots at the 8,192 MiB harness cap (15,987 MiB host); needs at least 66,560 MiB for all 8";
+  const entry: FleetEntryExt = {
+    validator_hotkey: "5V",
+    configured_slots: 8,
+    healthy_slots: ["slot-0"],
+    allowed_slots: 4,
+    memory_admitted_slots: 1,
+    memory_required_mib: 66560,
+    memory_note: note,
+  };
+
+  it("marks every slot from the admitted count up, not the operator cap", () => {
+    expect(Object.keys(memoryLimitedSlotIds(entry)).sort()).toEqual([
+      "slot-1",
+      "slot-2",
+      "slot-3",
+      "slot-4",
+      "slot-5",
+      "slot-6",
+      "slot-7",
+    ]);
+    expect(Object.keys(cappedSlotIds(entry))).toEqual([]);
+  });
+
+  it("never marks a slot the validator offers, whatever the estimate says", () => {
+    const offering = { ...entry, healthy_slots: ["slot-0", "slot-1", "slot-2"] };
+    expect(memoryLimitedSlotIds(offering)["slot-1"]).toBeUndefined();
+    expect(memoryLimitedSlotIds(offering)["slot-2"]).toBeUndefined();
+    expect(memoryLimitedSlotIds(offering)["slot-3"]).toBe(true);
+  });
+
+  it("marks all of a host that fits no harness, and none when unannounced", () => {
+    const none = { ...entry, memory_admitted_slots: 0, healthy_slots: [] };
+    expect(Object.keys(memoryLimitedSlotIds(none))).toHaveLength(8);
+    expect(memoryLimitedSlotIds({ ...entry, memory_admitted_slots: null })).toEqual({});
+    expect(memoryLimitedSlotIds({ ...entry, memory_admitted_slots: undefined })).toEqual({});
+  });
+
+  it("spells the fix path in the capacity tooltip", () => {
+    expect(slotCapacityTitle(entry, null)).toBe(
+      "8 advertised · 1 healthy · 4 funded by the operator cap · " + note,
+    );
   });
 });
 
@@ -393,5 +444,53 @@ describe("transient validator telemetry uses a bounded grace", () => {
       cache,
     );
     expect(cache["hk-1"]).toBeUndefined();
+  });
+});
+
+describe("validator 48h run health helpers", () => {
+  it("formats run durations cleanly", () => {
+    expect(formatRunSeconds(null)).toBe("–");
+    expect(formatRunSeconds(42)).toBe("42s");
+    expect(formatRunSeconds(600)).toBe("10m");
+    expect(formatRunSeconds(635)).toBe("10m 35s");
+    expect(formatRunSeconds(4200)).toBe("1h 10m");
+  });
+
+  it("stays empty for healthy or absent run_health", () => {
+    expect(runHealthWarningParts(null)).toEqual([]);
+    expect(
+      runHealthWarningParts({
+        scored_runs: 15,
+        shared_agent_runs: 12,
+        median_run_seconds: 500,
+        median_peer_run_ratio: 1.02,
+        dropped_leases: 0,
+        drop_rate: 0,
+        seed_deadline_expiries: 0,
+        reasons: [],
+      }),
+    ).toEqual([]);
+  });
+
+  it("builds compact warning parts and tooltip detail for flagged validators", () => {
+    const flagged = {
+      scored_runs: 15,
+      shared_agent_runs: 10,
+      median_run_seconds: 1200,
+      median_peer_run_ratio: 2.04,
+      dropped_leases: 8,
+      drop_rate: 0.3478,
+      seed_deadline_expiries: 2,
+      reasons: ["peer_scored_expiries", "slow_runs", "seed_deadline_expiries"] as const,
+    };
+    expect(runHealthWarningParts({ ...flagged, reasons: [...flagged.reasons] }, 48)).toEqual([
+      "35% drops (8/23 · 48h)",
+      "2.0x slower",
+      "2 seed stalls",
+    ]);
+    const tip = runHealthTooltip({ ...flagged, reasons: [...flagged.reasons] }, 48);
+    expect(tip).toContain("Run health (48h): 15 scored, 8 dropped (34.8% of 23)");
+    expect(tip).toContain("Median run: 20m (2.04x peer median over 10 shared)");
+    expect(tip).toContain("/seed deadline expiries: 2");
   });
 });

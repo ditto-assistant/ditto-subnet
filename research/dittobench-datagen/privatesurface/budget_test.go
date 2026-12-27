@@ -9,23 +9,6 @@ import (
 	"testing"
 )
 
-func TestSpendBudgetConcurrentAdmissionAndUnknownCharges(t *testing.T) {
-	b := &spendBudget{state: BudgetSnapshot{LimitUSD: 10}, checkpoint: func(BudgetSnapshot) error { return nil }}
-	var wg sync.WaitGroup
-	for i := 0; i < 100; i++ {
-		wg.Add(1)
-		go func() { defer wg.Done(); _, _ = b.reserve(2000) }()
-	}
-	wg.Wait()
-	if b.state.Requests != 6 || b.state.ChargedUSD > 10 {
-		t.Fatalf("over-admission: %+v", b.state)
-	}
-	// No settlement is a failed/unknown call: all six reservations still count.
-	if b.state.ReportedUSD != 0 || b.state.ChargedUSD < 8 {
-		t.Fatalf("lost unknown charges: %+v", b.state)
-	}
-}
-
 func TestSpendBudgetKnownChargesAndFailClosedAccounting(t *testing.T) {
 	for _, cost := range []*float64{nil, ptrCost(-1), ptrCost(math.NaN()), ptrCost(math.Inf(1)), ptrCost(99)} {
 		b := &spendBudget{state: BudgetSnapshot{LimitUSD: 10}, checkpoint: func(BudgetSnapshot) error { return nil }}

@@ -1,0 +1,39 @@
+{
+  "backend": "mlx",
+  "device": "metal",
+  "dtype": "cpm-r24-q4",
+  "data": "wide-long.jsonl",
+  "rows": 218,
+  "stride": 3,
+  "load_s": 0.72,
+  "loaded_footprint_gb": 1.436,
+  "peak_footprint_gb": 2.917,
+  "tokens": {
+    "p50": 6342,
+    "max": 8211
+  },
+  "forward_s": {
+    "p50": 1.345,
+    "p95": 1.742
+  },
+  "decode_s": {
+    "p50": 0.039,
+    "p95": 0.082
+  },
+  "pack_s": {
+    "p50": 1.394,
+    "p95": 1.791
+  },
+  "ms_per_1k_tokens": 210.6,
+  "needle_gold_contained": 0.7337,
+  "null_correct": 0.98,
+  "packet_tokens": 65.8,
+  "n_pos": 168,
+  "n_null": 50,
+  "ref": {
+    "same_spans": 0.6927,
+    "needle_gold_contained": 0.7877,
+    "null_correct": 0.94,
+    "packet_tokens": 65.7
+  }
+}

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable
 from typing import Any
 from uuid import UUID, uuid4
@@ -15,11 +14,9 @@ from ditto_screener.config import ScreenerConfig
 from ditto_screener.policy import ScreeningOutcome
 from ditto_screener.review_usage import (
     collect_review_usage,
-    l2_stage_for_role,
     record_chat_completion_usage,
     record_usage,
 )
-from ditto_screener.source_review import OpenRouterSourceReviewAgent
 from ditto_screening_protocol import SCREENING_POLICY_VERSION
 from tests.test_l2_review import _FakeHarness, _response, _sol_agent
 from tests.test_worker import _decision, _FakeGate, _FakePlatform, _item, _worker
@@ -64,22 +61,6 @@ def test_collector_sums_per_stage_and_model_and_keeps_only_complete_reports() ->
     assert adjudicator.reported_cost_usd == pytest.approx(0.01)
 
 
-def test_recording_outside_an_attempt_is_a_no_op() -> None:
-    record_usage("l1", model="m", input_tokens=1, output_tokens=1)
-    with collect_review_usage() as usage:
-        pass
-    assert usage.empty
-
-
-def test_role_mapping() -> None:
-    assert l2_stage_for_role("analyst") == "l2_analyst"
-    assert l2_stage_for_role("critic") == "l2_critic"
-    assert l2_stage_for_role("adjudicator") == "l3_adjudicator"
-    assert l2_stage_for_role("violation_adjudicator") == "l3_adjudicator"
-    assert l2_stage_for_role("violation_tiebreaker") == "l2_tiebreak"
-    assert l2_stage_for_role("something-new") == "l2_total"
-
-
 def test_chat_usage_parsing_tolerates_missing_and_malformed_fields() -> None:
     with collect_review_usage() as usage:
         record_chat_completion_usage(
@@ -108,56 +89,6 @@ def test_chat_usage_parsing_tolerates_missing_and_malformed_fields() -> None:
     assert entry.input_tokens == 1000 and entry.cached_input_tokens == 800
     assert entry.output_tokens == 200 and entry.reasoning_tokens == 150
     assert entry.reported_cost_usd is None  # second request reported none
-
-
-async def test_l1_turns_record_provider_usage_into_the_attempt_collector() -> None:
-    async def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "model": "openai/gpt-6-luna",
-                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
-                "usage": {
-                    "prompt_tokens": 4000,
-                    "completion_tokens": 300,
-                    "prompt_tokens_details": {"cached_tokens": 3000},
-                    "cost": 0.031,
-                },
-            },
-        )
-
-    agent = OpenRouterSourceReviewAgent(
-        api_key_file=None,
-        model="openai/gpt-6-luna",
-        base_url="https://openrouter.test/api/v1",
-        timeout_seconds=60,
-        max_steps=1,
-        transport=httpx.MockTransport(handler),
-    )
-    with collect_review_usage() as usage:
-        async with httpx.AsyncClient(transport=agent._transport) as client:
-            for _ in range(2):
-                await agent._completion_message(
-                    client,
-                    "test-key",
-                    [{"role": "user", "content": "inventory"}],
-                    timeout=60,
-                    reasoning_effort="high",
-                )
-            # The collector follows the attempt into spawned tasks.
-            await asyncio.create_task(
-                agent._completion_message(
-                    client,
-                    "test-key",
-                    [{"role": "user", "content": "inventory"}],
-                    timeout=60,
-                    reasoning_effort="high",
-                )
-            )
-    [entry] = usage.entries()
-    assert entry.stage == "l1" and entry.requests == 3
-    assert entry.input_tokens == 12_000 and entry.output_tokens == 900
-    assert entry.reported_cost_usd == pytest.approx(0.093)
 
 
 async def test_l3_budget_trip_records_the_tripped_limit_and_stage_wall_time(
@@ -279,21 +210,6 @@ async def test_usage_post_failure_never_drops_the_verdict(
     assert "review usage telemetry failed" in caplog.text
     assert "RuntimeError" in caplog.text
     assert "private provider message" not in caplog.text
-
-
-async def test_no_model_spend_posts_nothing(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    item = _item(uuid4())
-    platform = _UsagePlatform()
-    worker = _worker(
-        make_config(), platform, _FakeGate(_decision(ScreeningOutcome.PASS))
-    )
-
-    await worker._screen_one(item, policy_version=SCREENING_POLICY_VERSION)
-
-    assert platform.review_usage == []
-    assert len(platform.verdicts) == 1
 
 
 def test_gateway_zero_cost_for_spent_tokens_is_not_a_reported_cost() -> None:

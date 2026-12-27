@@ -3,8 +3,6 @@ package challenge
 import (
 	"encoding/json"
 	"os"
-	"reflect"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -260,53 +258,6 @@ func repack(t *testing.T, col *SliceDatasetColumn, mutate func(*Pack)) {
 	col.Pack, col.PackSHA256 = compact, sum
 }
 
-// TestSliceAcceptsEveryPolicyInItsWindow decodes a slice at the dueling floor
-// whose columns declare each policy the floor's window accepts (15 and 16 at
-// v16), and refuses one that declares a policy outside it.
-func TestSliceAcceptsEveryPolicyInItsWindow(t *testing.T) {
-	t.Parallel()
-	accepted := GradingBenchVersionsThrough(testSliceBenchVersion)
-	if want := []int{GradingBenchVersionV15, GradingBenchVersionV16}; !reflect.DeepEqual(accepted, want) {
-		t.Fatalf("a v%d slice accepts %v, want %v", testSliceBenchVersion, accepted, want)
-	}
-	seasonSeed := testSliceSeasonSeed(t)
-	newest := accepted[len(accepted)-1]
-	ds := testSlice(t, seasonSeed, 7)
-	for i := range ds.Columns {
-		ds.Columns[i].GradingBenchVersion = newest
-		ds.Columns[i].Pack = slicePack(t, int64(200+i), ds.Columns[i].SliceSeed, newest)
-	}
-	raw, sum, err := EncodeSliceDataset(ds)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, cols, err := DecodeSliceDataset(raw, sum); err != nil || len(cols) != protocol.DuelingSliceColumns {
-		t.Fatalf("a slice at policy %d must decode: %v", newest, err)
-	}
-	old := GradingBenchVersionV14
-	ds.Columns[0].GradingBenchVersion = old
-	ds.Columns[0].Pack = slicePack(t, 300, ds.Columns[0].SliceSeed, old)
-	if _, _, err := EncodeSliceDataset(ds); err == nil {
-		t.Fatalf("the encoder accepted a v%d slice column at policy %d", testSliceBenchVersion, old)
-	}
-	// The decoder must refuse it too, on bytes the validating encoder never saw.
-	sort.Slice(ds.Columns, func(i, j int) bool { return ds.Columns[i].ColumnID < ds.Columns[j].ColumnID })
-	for i := range ds.Columns {
-		compact, packSum, err := CompactPack(ds.Columns[i].Pack)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ds.Columns[i].Pack, ds.Columns[i].PackSHA256 = compact, packSum
-	}
-	forged, err := json.Marshal(ds)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := DecodeSliceDataset(forged, Digest(forged)); err == nil || !strings.Contains(err.Error(), "grading_bench_version") {
-		t.Fatalf("a v%d slice must refuse a column at policy %d, got %v", testSliceBenchVersion, old, err)
-	}
-}
-
 func TestDecodeSliceDatasetRefusesBrokenBindings(t *testing.T) {
 	t.Parallel()
 	raw, _ := encodedTestSlice(t, 123)
@@ -491,5 +442,44 @@ func TestSliceColumnPackFailuresAreDistinct(t *testing.T) {
 	bad := []byte(strings.Replace(string(raw), needle, `"pack":{ `, 1))
 	if _, _, err := DecodeSliceDataset(bad, Digest(bad)); err == nil || !strings.Contains(err.Error(), "compact form") {
 		t.Fatalf("decoder must report a non-compact pack, got %v", err)
+	}
+}
+
+func TestSliceDatasetRoundTripsHTMLCharactersInPack(t *testing.T) {
+	t.Parallel()
+	ds := testSlice(t, testSliceSeasonSeed(t), 124)
+	p, err := Decode(ds.Columns[0].Pack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.MemoryWaves[0].Pairs[0].Prompt += " (R&D <alpha> > beta)"
+	rawPack, err := marshalDatasetNoEscapeHTML(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawPack), "R&D <alpha> > beta") {
+		t.Fatalf("test setup failed: pack did not retain literal HTML characters")
+	}
+	ds.Columns[0].Pack = rawPack
+	raw, sum, err := EncodeSliceDataset(ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "R&D <alpha> > beta") {
+		t.Fatalf("encoded slice dataset must not HTML-escape pack bytes")
+	}
+	_, cols, err := DecodeSliceDataset(raw, sum)
+	if err != nil {
+		t.Fatalf("DecodeSliceDataset failed on pack with literal HTML chars: %v", err)
+	}
+	targetCol := ds.Columns[0].ColumnID
+	var matched bool
+	for _, col := range cols {
+		if col.Column.ColumnID == targetCol {
+			matched = strings.Contains(col.Pack.MemoryWaves[0].Pairs[0].Prompt, "R&D <alpha> > beta")
+		}
+	}
+	if !matched {
+		t.Fatalf("decoded slice column %s lost literal HTML characters", targetCol)
 	}
 }

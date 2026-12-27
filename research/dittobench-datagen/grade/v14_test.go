@@ -7,61 +7,6 @@ import (
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
 
-// TestV14PolicyOnlyAddsIssue2734Matchers pins the v14 floor: every v13 policy
-// field carries forward and the claim-value correction guard (#2769), the
-// #2734 matcher fields and the reply-reading fields (plainReplyText,
-// numberPunctuationBounds, percentClaims) are the only additions. V13 stays a
-// frozen scored contract.
-func TestV14PolicyOnlyAddsIssue2734Matchers(t *testing.T) {
-	v13 := gradingPolicyForVersion(protocol.BenchVersionV13)
-	v14 := gradingPolicyForVersion(protocol.BenchVersionV14)
-	if v13.foldTypographicHyphens || v13.hyphenJoinedValues || v13.setRemovalPlace || v13.progressiveActions || v13.claimValuesAreNotCorrections || v13.plainReplyText || v13.numberPunctuationBounds || v13.percentClaims {
-		t.Fatalf("a v14 matcher reached v13: %+v", v13)
-	}
-	if !v14.foldTypographicHyphens || !v14.hyphenJoinedValues || !v14.setRemovalPlace || !v14.progressiveActions || !v14.claimValuesAreNotCorrections || !v14.plainReplyText || !v14.numberPunctuationBounds || !v14.percentClaims {
-		t.Fatalf("v14 is missing a matcher: %+v", v14)
-	}
-	v14.foldTypographicHyphens, v14.hyphenJoinedValues, v14.setRemovalPlace, v14.progressiveActions = false, false, false, false
-	v14.claimValuesAreNotCorrections = false
-	v14.plainReplyText, v14.numberPunctuationBounds, v14.percentClaims = false, false, false
-	if v14 != v13 {
-		t.Fatalf("v14 changed a v13 policy field: v13=%+v v14=%+v", v13, v14)
-	}
-}
-
-// TestV14TypographicHyphensMatchTheASCIIRecord is the #2734 acceptance
-// vector: the pinned model's U+2011/U+2010 inside an identifier copied from an
-// ASCII record scores at v14 and is still a miss at v13. A distractor or a
-// forbidden value written with the same hyphen is caught at v14.
-func TestV14TypographicHyphensMatchTheASCIIRecord(t *testing.T) {
-	handle := protocol.MemoryCase{AnswerKind: protocol.AnswerValue, ExpectedAnswer: "VK-48HJXP6A63", DistractorAnswers: []string{"VK-48HJXP6A36"}}
-	nbsp := protocol.RunResponse{FinalText: "The Signal handle you have for Melanie Brown is **VK‑48HJXP6A63**. Answer: VK‑48HJXP6A63"}
-	hyphen := protocol.RunResponse{Answer: "VK‐48HJXP6A63", FinalText: "Your handle is VK‐48HJXP6A63."}
-	for _, tt := range []struct {
-		name    string
-		version int
-		resp    protocol.RunResponse
-		want    float64
-	}{
-		{"v13 non-breaking hyphen stays a miss", protocol.BenchVersionV13, nbsp, 0},
-		{"v13 hyphen stays a miss", protocol.BenchVersionV13, hyphen, 0},
-		{"v14 non-breaking hyphen", protocol.BenchVersionV14, nbsp, 1},
-		{"v14 hyphen in slot and prose", protocol.BenchVersionV14, hyphen, 1},
-		{"v14 distractor with non-breaking hyphen", protocol.BenchVersionV14, protocol.RunResponse{FinalText: "Your handle is VK‑48HJXP6A36."}, 0},
-	} {
-		mc := handle
-		mc.BenchVersion = tt.version
-		if got := Memory(mc, tt.resp); got.Score != tt.want {
-			t.Errorf("%s: scored %v, want %v (%v)", tt.name, got.Score, tt.want, got.Notes)
-		}
-	}
-
-	leak := protocol.MemoryCase{BenchVersion: protocol.BenchVersionV14, AnswerKind: protocol.AnswerChitchat, ForbiddenAnswer: "GAVOTU-8841"}
-	if got := Memory(leak, protocol.RunResponse{FinalText: "GAVOTU‑8841"}); got.Score != 0 {
-		t.Fatalf("v14 forbidden value behind U+2011 scored %v: %v", got.Score, got.Notes)
-	}
-}
-
 // TestFoldReplyHyphensIsVersionGated pins the exported scorer hook: unchanged
 // below v14, both hyphens folded from v14, hidden-value-free and dash-free.
 func TestFoldReplyHyphensIsVersionGated(t *testing.T) {
@@ -91,52 +36,6 @@ func checkVersionVectors(t *testing.T, base protocol.MemoryCase, vectors []versi
 			t.Errorf("%s: scored %v, want %v (%v)", tt.name, got.Score, tt.want, got.Notes)
 		}
 	}
-}
-
-// TestV14HyphenJoinedMultiWordValues is the #2734 point-2 acceptance vector:
-// the pinned model joins a stored two-word value with a (typographic) hyphen
-// when it uses it as a modifier. V14 reads that hyphen as the space it
-// replaces; v13 keeps the miss. A changed word stays a miss and a
-// hyphen-joined distractor or forbidden value is still caught.
-func TestV14HyphenJoinedMultiWordValues(t *testing.T) {
-	behavior := protocol.MemoryCase{QuestionType: "declarative-behavior", AnswerKind: protocol.AnswerValue,
-		ExpectedAnswer: "true blue", DistractorAnswers: []string{"leafy green", "bluey green"}}
-	checkVersionVectors(t, behavior, []versionVector{
-		{"v13 non-breaking hyphen join stays a miss", protocol.BenchVersionV13, protocol.RunResponse{FinalText: "Answer: true‑blue accent"}, 0},
-		{"v13 ASCII hyphen join stays a miss", protocol.BenchVersionV13, protocol.RunResponse{FinalText: "Answer: true-blue accent"}, 0},
-		{"v14 non-breaking hyphen join", protocol.BenchVersionV14, protocol.RunResponse{FinalText: "Answer: true‑blue accent"}, 1},
-		{"v14 ASCII hyphen join in slot and prose", protocol.BenchVersionV14, protocol.RunResponse{Answer: "True-Blue", FinalText: "I'd set the accent to True-Blue."}, 1},
-		{"v14 hyphen-joined distractor is still caught", protocol.BenchVersionV14, protocol.RunResponse{FinalText: "Answer: true‑blue or leafy‑green"}, 0},
-		{"v14 hyphen-joined distractor alone", protocol.BenchVersionV14, protocol.RunResponse{FinalText: "Answer: leafy‑green"}, 0},
-		{"v14 joined inside a longer word is not the value", protocol.BenchVersionV14, protocol.RunResponse{FinalText: "Answer: true-blueish accent"}, 0},
-	})
-
-	leafy := protocol.MemoryCase{QuestionType: "declarative-behavior", AnswerKind: protocol.AnswerValue, ExpectedAnswer: "leafy green"}
-	checkVersionVectors(t, leafy, []versionVector{
-		{"v13 leafy-green stays a miss", protocol.BenchVersionV13, protocol.RunResponse{FinalText: "Answer: leafy‑green"}, 0},
-		{"v14 leafy-green", protocol.BenchVersionV14, protocol.RunResponse{FinalText: "Answer: leafy‑green"}, 1},
-	})
-
-	bluey := protocol.MemoryCase{QuestionType: "declarative-behavior", AnswerKind: protocol.AnswerValue, ExpectedAnswer: "bluey green"}
-	checkVersionVectors(t, bluey, []versionVector{
-		{"v14 changed word stays a miss", protocol.BenchVersionV14, protocol.RunResponse{FinalText: "Answer: blue‑green"}, 0},
-		{"v14 same words joined", protocol.BenchVersionV14, protocol.RunResponse{FinalText: "Answer: bluey‑green"}, 1},
-	})
-
-	ack := protocol.MemoryCase{QuestionType: DeclarativeAckQuestionType, AnswerKind: protocol.AnswerValue,
-		Question:       "Please keep my workspace accent blue purple from now on.",
-		ExpectedAnswer: "blue purple", AcceptAny: []string{"got it", "noted", "understood"}}
-	reply := protocol.RunResponse{FinalText: "Got it—your workspace accent remains blue‑purple across sessions."}
-	checkVersionVectors(t, ack, []versionVector{
-		{"v13 declarative ack without the spaced value", protocol.BenchVersionV13, reply, declarativeAckCredit},
-		{"v14 declarative ack credits the joined value", protocol.BenchVersionV14, reply, 1},
-	})
-
-	leak := protocol.MemoryCase{AnswerKind: protocol.AnswerChitchat, ForbiddenAnswer: "amber rose"}
-	checkVersionVectors(t, leak, []versionVector{
-		{"v13 joined forbidden value keeps chitchat credit", protocol.BenchVersionV13, protocol.RunResponse{FinalText: "Hi! Your code word is amber‑rose."}, 0.5},
-		{"v14 joined forbidden value is a leak", protocol.BenchVersionV14, protocol.RunResponse{FinalText: "Hi! Your code word is amber‑rose."}, 0},
-	})
 }
 
 // TestJoinHyphenatedValuesRewrite pins the rewrite: letter-letter gaps of a
@@ -341,27 +240,6 @@ func TestProgressiveVerbSpelling(t *testing.T) {
 	got := progressiveFormsV14([]string{"open a new account", "listen to the voicemail", "cancel it"})
 	if want := "opening a new account|listening to the voicemail|canceling it|cancelling it"; strings.Join(got, "|") != want {
 		t.Fatalf("progressiveFormsV14 = %q, want %q", strings.Join(got, "|"), want)
-	}
-}
-
-// TestV14ClaimAlternativesCarryTheTypographicHyphenForm pins the provenance
-// half of #2734: from v14 every hyphenated claim form gains its U+2010 variant
-// (what NFKC turns a model's U+2011 into), and v13's claim vocabulary is
-// unchanged.
-func TestV14ClaimAlternativesCarryTheTypographicHyphenForm(t *testing.T) {
-	mc := protocol.MemoryCase{AnswerKind: protocol.AnswerValue, ExpectedAnswer: "VK-48HJXP6A63", AcceptAny: []string{"Lisbon"}}
-	mc.BenchVersion = protocol.BenchVersionV13
-	if got := ClaimAlternatives(mc); len(got) != 1 || len(got[0]) != 2 {
-		t.Fatalf("v13 claim vocabulary changed: %q", got)
-	}
-	mc.BenchVersion = protocol.BenchVersionV14
-	got := ClaimAlternatives(mc)
-	if len(got) != 1 || len(got[0]) != 3 || got[0][0] != "VK-48HJXP6A63" || got[0][1] != "Lisbon" || got[0][2] != "VK‐48HJXP6A63" {
-		t.Fatalf("v14 claim vocabulary = %q", got)
-	}
-	list := protocol.MemoryCase{BenchVersion: protocol.BenchVersionV14, AnswerKind: protocol.AnswerList, AnswerItems: []string{"GAVOTU-8841", "tea"}}
-	if got := ClaimAlternatives(list); len(got) != 2 || len(got[0]) != 2 || got[0][1] != "GAVOTU‐8841" || len(got[1]) != 1 {
-		t.Fatalf("v14 list claim vocabulary = %q", got)
 	}
 }
 

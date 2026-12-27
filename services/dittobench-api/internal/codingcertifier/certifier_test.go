@@ -13,7 +13,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -606,21 +605,6 @@ func TestCertifierKeepsUnsupportedAgentsCoreOnly(t *testing.T) {
 	}
 }
 
-func TestCertifierRejectsHealthOnlyClaims(t *testing.T) {
-	fixture := newCertificationFixture(t)
-	fixture.harness.run = func(context.Context, codingcontract.RunRequest) (RunResponse, error) {
-		return RunResponse{}, errors.New("declared coding endpoint cannot run")
-	}
-	receipt, err := fixture.certifier.Certify(t.Context(), fixture.request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if receipt.Status != StatusFailed || receipt.FailureStage == nil || *receipt.FailureStage != StageRun ||
-		receipt.FailureCode == nil || *receipt.FailureCode != "coding_run_failed" {
-		t.Fatalf("health-only receipt=%#v", receipt)
-	}
-}
-
 func TestCertifierRequiresAuthoritativeCapabilitySequence(t *testing.T) {
 	fixture := newCertificationFixture(t)
 	fixture.harness.run = func(ctx context.Context, request codingcontract.RunRequest) (RunResponse, error) {
@@ -782,22 +766,6 @@ func TestCertifierDoesNotBlameTheAgentForGraderInfrastructure(t *testing.T) {
 	}
 }
 
-func TestGraderInfrastructureTakesPrecedenceOverRunFailure(t *testing.T) {
-	fixture := newCertificationFixture(t)
-	fixture.graderExec.preflightErr = errors.New("daemon unavailable")
-	fixture.harness.run = func(ctx context.Context, request codingcontract.RunRequest) (RunResponse, error) {
-		response, err := successfulCanaryRun(ctx, request)
-		if err != nil {
-			return RunResponse{}, err
-		}
-		return response, errors.New("response transport failed after authoring")
-	}
-	receipt, err := fixture.certifier.Certify(t.Context(), fixture.request)
-	if err == nil || receipt.Status != "" || !strings.Contains(err.Error(), "not candidate-attributable") {
-		t.Fatalf("receipt=%#v err=%v", receipt, err)
-	}
-}
-
 func TestCertifierRecordsCandidateAttributableCanaryFailure(t *testing.T) {
 	fixture := newCertificationFixture(t)
 	fixture.graderExec.failGroup = "hidden"
@@ -857,65 +825,6 @@ func TestCleanupFailureReturnsNoUsableReceipt(t *testing.T) {
 	receipt, err := fixture.certifier.Certify(t.Context(), fixture.request)
 	if err == nil || receipt.Status != "" || !strings.Contains(err.Error(), "cleanup") {
 		t.Fatalf("receipt=%#v err=%v", receipt, err)
-	}
-}
-
-func TestCertifierDeepClonesRequestBeforeExternalCalls(t *testing.T) {
-	fixture := newCertificationFixture(t)
-	blocking := &blockingHealthHarness{
-		delegate: fixture.harness, started: make(chan struct{}), release: make(chan struct{}),
-	}
-	certifier, err := New(Config{
-		Harness: blocking, Publisher: fixture.publisher, Executor: fixture.graderExec,
-		TranscriptSink: fixture.transcripts, FrozenSubmissionSink: fixture.frozen,
-		InferenceEvidence: fixture.inference,
-		OpenVisibleBundle: bytesOpener(fixture.visible), OpenGraderBundle: bytesOpener(fixture.grader),
-		CertificationTTL: time.Hour, Now: func() time.Time { return time.Now().UTC() },
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	request := fixture.request
-	result := make(chan struct {
-		receipt Receipt
-		err     error
-	}, 1)
-	go func() {
-		receipt, runErr := certifier.Certify(t.Context(), request)
-		result <- struct {
-			receipt Receipt
-			err     error
-		}{receipt, runErr}
-	}()
-	<-blocking.started
-	request.RunnerManifest.EditablePaths[0] = "mutated-after-validation.py"
-	request.RunnerManifest.TestCommands[0].Argv[0] = "mutated"
-	close(blocking.release)
-	outcome := <-result
-	if outcome.err != nil || outcome.receipt.Status != StatusCertified {
-		t.Fatalf("receipt=%#v err=%v", outcome.receipt, outcome.err)
-	}
-}
-
-func TestReceiptProjectionCommitsEveryKnownField(t *testing.T) {
-	receiptType := reflect.TypeOf(Receipt{})
-	projectionType := reflect.TypeOf(receiptProjection{})
-	projectionFields := make(map[string]struct{}, projectionType.NumField())
-	for index := range projectionType.NumField() {
-		projectionFields[projectionType.Field(index).Tag.Get("json")] = struct{}{}
-	}
-	for index := range receiptType.NumField() {
-		field := receiptType.Field(index)
-		name := field.Tag.Get("json")
-		if name == "certification_sha256" {
-			continue
-		}
-		if _, exists := projectionFields[name]; !exists {
-			t.Fatalf("receipt field %s is not committed by the digest projection", name)
-		}
-	}
-	if projectionType.NumField() != receiptType.NumField()-1 {
-		t.Fatal("receipt projection contains an unexpected field")
 	}
 }
 

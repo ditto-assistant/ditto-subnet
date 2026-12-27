@@ -82,11 +82,10 @@ async def artifact_release_policy_as_of(
 
     The revision table is append-only, so "what did the subnet publish under,
     back then" is answerable rather than guessable. Every read that serves a
-    live decision wants :func:`artifact_release_policy`; this exists for the one
-    caller that must judge a *past* event — the anti-copy gate, deciding whether
-    an artifact was already public when some other submission was uploaded.
-    Answering that with today's window would retroactively rewrite what miners
-    could see, in whichever direction the operator last moved the number.
+    live decision wants :func:`artifact_release_policy`. This one labels a
+    *past* event with the policy of its time. It does not say whether some
+    source was already public then: an earlier revision may have released it,
+    which :func:`artifact_release_policy_periods` answers.
 
     Before the first revision the subnet ran on
     :data:`DEFAULT_ARTIFACT_RELEASE_POLICY`, which is what a timestamp older
@@ -104,3 +103,54 @@ async def artifact_release_policy_as_of(
         disclosure=SourceDisclosure(revision.disclosure),
         embargo_hours=revision.embargo_hours,
     )
+
+
+@dataclass(frozen=True)
+class ArtifactReleasePolicyPeriod:
+    """One policy and the half-open window ``[start, end)`` it was in force."""
+
+    policy: ArtifactReleasePolicy
+    start: datetime | None
+    """None for the built-in default, in force before the first revision."""
+    end: datetime | None
+    """None for the revision in force now."""
+
+
+async def artifact_release_policy_periods(
+    session: AsyncSession,
+) -> list[ArtifactReleasePolicyPeriod]:
+    """The whole release-policy history, oldest first.
+
+    Uses the rule of :func:`artifact_release_policy_as_of` (the highest
+    revision created by a given time), so a revision ends when any later one is
+    created. The table is append-only and holds a handful of rows.
+    """
+    revisions = list(
+        await session.scalars(
+            select(ArtifactReleaseSettingsRevision).order_by(
+                ArtifactReleaseSettingsRevision.revision.desc()
+            )
+        )
+    )
+    periods: list[ArtifactReleasePolicyPeriod] = []
+    end: datetime | None = None
+    for row in revisions:
+        start = row.created_at
+        if end is None or start < end:
+            periods.append(
+                ArtifactReleasePolicyPeriod(
+                    policy=ArtifactReleasePolicy(
+                        disclosure=SourceDisclosure(row.disclosure),
+                        embargo_hours=row.embargo_hours,
+                    ),
+                    start=start,
+                    end=end,
+                )
+            )
+            end = start
+    periods.append(
+        ArtifactReleasePolicyPeriod(
+            policy=DEFAULT_ARTIFACT_RELEASE_POLICY, start=None, end=end
+        )
+    )
+    return periods[::-1]

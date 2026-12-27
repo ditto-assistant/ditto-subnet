@@ -33,14 +33,21 @@ PRICED_COST_MIN_BENCH_VERSION = 16
 """First bench version whose composite carries the priced cost factor."""
 
 PRICED_COST_V2_MIN_BENCH_VERSION = 17
-"""First bench version that uses the priced-cost-v2 contract ($0.50 reference, 0.3 floor)."""
+"""First bench version using priced-cost-v2 ($0.50 reference, 0.3 floor)."""
+
+PRICED_COST_V3_MIN_BENCH_VERSION = 19
+"""First bench version using priced-cost-v3 (z-ai/glm-5.3-flash, $0.20 ref, 0.2)."""
 
 PRICED_COST_CONTRACT_ID = "priced-cost-v1"
 PRICED_COST_V2_CONTRACT_ID = "priced-cost-v2"
+PRICED_COST_V3_CONTRACT_ID = "priced-cost-v3"
 
 PRICED_COST_CHAT_MODEL = "openai/gpt-oss-20b"
 PRICED_COST_NANO_USD_PER_PROMPT_TOKEN = 70
 PRICED_COST_NANO_USD_PER_COMPLETION_TOKEN = 150
+PRICED_COST_V3_CHAT_MODEL = "z-ai/glm-5.3-flash"
+PRICED_COST_V3_NANO_USD_PER_PROMPT_TOKEN = 40
+PRICED_COST_V3_NANO_USD_PER_COMPLETION_TOKEN = 120
 PRICED_COST_EMBEDDING_MODEL = "perplexity/pplx-embed-v1-0.6b"
 PRICED_COST_NANO_USD_PER_EMBEDDING_TOKEN = 4
 PRICED_COST_DECISION_MODEL = "typesafe/jev-1.14"
@@ -53,6 +60,9 @@ PRICED_COST_FLOOR_BPS = 6000
 # v2 contract constants (bench_version >= PRICED_COST_V2_MIN_BENCH_VERSION)
 PRICED_COST_V2_REFERENCE_NANO_USD = 500_000_000
 PRICED_COST_V2_FLOOR_BPS = 3000
+# v3 contract constants (bench_version >= PRICED_COST_V3_MIN_BENCH_VERSION)
+PRICED_COST_V3_REFERENCE_NANO_USD = 200_000_000
+PRICED_COST_V3_FLOOR_BPS = 2000
 PRICED_COST_MAX_RATIO_BPS = 100_000
 BASIS_POINT_SCALE = 10_000
 
@@ -69,6 +79,15 @@ PRICED_COST_V2_CURVE: tuple[tuple[int, int], ...] = (
     (20_000, PRICED_COST_V2_FLOOR_BPS),
 )
 """``(ratio_bps, factor_bps)`` breakpoints for priced-cost-v2, ratio ascending."""
+
+PRICED_COST_V3_CURVE: tuple[tuple[int, int], ...] = (
+    (5_000, 10_000),
+    (10_000, 9_500),
+    (15_000, 7_500),
+    (20_000, 5_000),
+    (25_000, PRICED_COST_V3_FLOOR_BPS),
+)
+"""``(ratio_bps, factor_bps)`` breakpoints for priced-cost-v3, ratio ascending."""
 
 _UINT64_MAX = (1 << 64) - 1
 _MAX_USAGE_COUNT = 9_007_199_254_740_991
@@ -111,18 +130,24 @@ def priced_cost_factor_bps(ratio_bps: int) -> int:
 
 
 def _priced_cost_contract_id_for_version(bench_version: int) -> str:
+    if bench_version >= PRICED_COST_V3_MIN_BENCH_VERSION:
+        return PRICED_COST_V3_CONTRACT_ID
     if bench_version >= PRICED_COST_V2_MIN_BENCH_VERSION:
         return PRICED_COST_V2_CONTRACT_ID
     return PRICED_COST_CONTRACT_ID
 
 
 def _priced_cost_reference_for_version(bench_version: int) -> int:
+    if bench_version >= PRICED_COST_V3_MIN_BENCH_VERSION:
+        return PRICED_COST_V3_REFERENCE_NANO_USD
     if bench_version >= PRICED_COST_V2_MIN_BENCH_VERSION:
         return PRICED_COST_V2_REFERENCE_NANO_USD
     return PRICED_COST_REFERENCE_NANO_USD
 
 
 def _priced_cost_floor_for_version(bench_version: int) -> int:
+    if bench_version >= PRICED_COST_V3_MIN_BENCH_VERSION:
+        return PRICED_COST_V3_FLOOR_BPS
     if bench_version >= PRICED_COST_V2_MIN_BENCH_VERSION:
         return PRICED_COST_V2_FLOOR_BPS
     return PRICED_COST_FLOOR_BPS
@@ -131,9 +156,21 @@ def _priced_cost_floor_for_version(bench_version: int) -> int:
 def _priced_cost_curve_for_version(
     bench_version: int,
 ) -> tuple[tuple[int, int], ...]:
+    if bench_version >= PRICED_COST_V3_MIN_BENCH_VERSION:
+        return PRICED_COST_V3_CURVE
     if bench_version >= PRICED_COST_V2_MIN_BENCH_VERSION:
         return PRICED_COST_V2_CURVE
     return PRICED_COST_CURVE
+
+
+def priced_cost_prices_for_version(bench_version: int) -> dict[str, Any]:
+    """The locked rates for ``bench_version`` (nano-USD per token)."""
+    prices = priced_cost_prices()
+    if bench_version >= PRICED_COST_V3_MIN_BENCH_VERSION:
+        prices["chat_model"] = PRICED_COST_V3_CHAT_MODEL
+        prices["prompt_token"] = PRICED_COST_V3_NANO_USD_PER_PROMPT_TOKEN
+        prices["completion_token"] = PRICED_COST_V3_NANO_USD_PER_COMPLETION_TOKEN
+    return prices
 
 
 def build_priced_cost(
@@ -165,17 +202,18 @@ def build_priced_cost(
     reference = _priced_cost_reference_for_version(bench_version)
     floor_bps = _priced_cost_floor_for_version(bench_version)
     curve = _priced_cost_curve_for_version(bench_version)
+    prices = priced_cost_prices_for_version(bench_version)
     prompt = _clamp(prompt_tokens)
     completion = _clamp(completion_tokens)
     embedding = _clamp(embedding_tokens)
     decision_in = _clamp(decision_input_tokens)
     decision_out = _clamp(decision_output_tokens)
-    prompt_cost = _sat(prompt * PRICED_COST_NANO_USD_PER_PROMPT_TOKEN)
-    completion_cost = _sat(completion * PRICED_COST_NANO_USD_PER_COMPLETION_TOKEN)
-    embedding_cost = _sat(embedding * PRICED_COST_NANO_USD_PER_EMBEDDING_TOKEN)
+    prompt_cost = _sat(prompt * prices["prompt_token"])
+    completion_cost = _sat(completion * prices["completion_token"])
+    embedding_cost = _sat(embedding * prices["embedding_token"])
     decision_cost = _sat(
-        _sat(decision_in * PRICED_COST_NANO_USD_PER_DECISION_INPUT_TOKEN)
-        + _sat(decision_out * PRICED_COST_NANO_USD_PER_DECISION_OUTPUT_TOKEN)
+        _sat(decision_in * prices["decision_input_token"])
+        + _sat(decision_out * prices["decision_output_token"])
     )
     cost = _sat(
         _sat(prompt_cost + completion_cost) + _sat(embedding_cost + decision_cost)
@@ -194,7 +232,7 @@ def build_priced_cost(
         "decision_calls": decision_calls,
         "decision_input_tokens": decision_in,
         "decision_output_tokens": decision_out,
-        "prices": priced_cost_prices(),
+        "prices": prices,
         "prompt_cost_nano_usd": prompt_cost,
         "completion_cost_nano_usd": completion_cost,
         "embedding_cost_nano_usd": embedding_cost,

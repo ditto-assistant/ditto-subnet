@@ -2,10 +2,13 @@ package main
 
 import (
 	"crypto/subtle"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ditto-assistant/dittobench-api/internal/routerscore"
 )
@@ -162,6 +165,11 @@ var publicControlRoutes = map[string]struct{}{
 // one, not a control plane that appears authenticated and is not.
 const insecureDefaultControlToken = "ditto-sn118-stack-broker-control"
 
+// minControlTokenLen is the minimum byte length for a valid control-plane
+// bearer secret. Rejecting short tokens keeps operators from flipping on
+// enforcement with a trivial password like "x".
+const minControlTokenLen = 32
+
 // controlAuth authorizes callers of the control plane.
 //
 // The credential is the bearer token the validator already presents on the
@@ -170,6 +178,12 @@ const insecureDefaultControlToken = "ditto-sn118-stack-broker-control"
 // anchor). Reusing it rather than minting a second scheme is what makes stage 2
 // a configuration change instead of a protocol migration.
 //
+// For zero-downtime secret rotation, DITTOBENCH_CONTROL_TOKEN_PREVIOUS (falling
+// back to DITTOBENCH_BROKER_CONTROL_TOKEN_PREVIOUS) may hold the retiring
+// secret while validators roll to the new primary token. Both primary and
+// previous tokens must satisfy the same >= 32-byte, non-default, no-whitespace
+// policy and are compared in constant time.
+//
 // Note what this does and does not assert. It proves the caller holds the
 // per-stack secret. It does not prove *which* validator hotkey is calling, does
 // not consult the chain for a validator permit, and carries no timestamp, so it
@@ -177,14 +191,26 @@ const insecureDefaultControlToken = "ditto-sn118-stack-broker-control"
 // boundary by verifying an sr25519 signature over a canonical string; see
 // verifyControlCredential for why that is not what runs here yet.
 type controlAuth struct {
-	mode  controlAuthMode
-	token string
+	mode             controlAuthMode
+	token            string
+	previousToken    string
+	tokenIssue       string
+	prevTokenIssue   string
+	prevTokenPresent bool
 }
 
 func newControlAuth() *controlAuth {
+	rawPrimary := rawEnvToken("DITTOBENCH_CONTROL_TOKEN", "DITTOBENCH_BROKER_CONTROL_TOKEN")
+	primary, primaryIssue := validateControlToken(rawPrimary)
+	rawPrevious := rawEnvToken("DITTOBENCH_CONTROL_TOKEN_PREVIOUS", "DITTOBENCH_BROKER_CONTROL_TOKEN_PREVIOUS")
+	previous, prevIssue := validateControlToken(rawPrevious)
 	return &controlAuth{
-		mode:  controlAuthModeFromEnv(os.Getenv("DITTOBENCH_CONTROL_AUTH_MODE")),
-		token: controlTokenFromEnv(),
+		mode:             controlAuthModeFromEnv(os.Getenv("DITTOBENCH_CONTROL_AUTH_MODE")),
+		token:            primary,
+		previousToken:    previous,
+		tokenIssue:       primaryIssue,
+		prevTokenIssue:   prevIssue,
+		prevTokenPresent: rawPrevious != "",
 	}
 }
 
@@ -198,19 +224,97 @@ func controlAuthModeFromEnv(value string) controlAuthMode {
 	return controlAuthShadow
 }
 
-// controlTokenFromEnv reads the control credential. DITTOBENCH_CONTROL_TOKEN
-// wins when set so a deployment can separate the control-plane secret from the
-// inference-broker one later; otherwise it falls back to the broker token that
-// is already wired to the validator.
-func controlTokenFromEnv() string {
-	token := strings.TrimSpace(os.Getenv("DITTOBENCH_CONTROL_TOKEN"))
+// rawEnvToken returns the first non-empty value among primaryEnv and
+// fallbackEnv without trimming whitespace, so callers can detect and reject
+// credentials containing leading/trailing whitespace or control characters.
+func rawEnvToken(primaryEnv, fallbackEnv string) string {
+	if value := os.Getenv(primaryEnv); value != "" {
+		return value
+	}
+	return os.Getenv(fallbackEnv)
+}
+
+// validateControlToken validates a configured control-plane bearer token.
+// A valid token is at least minControlTokenLen bytes, is not the published
+// Compose default, is valid UTF-8, and contains no whitespace or control
+// characters. When invalid, the second return value is a log-safe reason that
+// never includes the token itself.
+func validateControlToken(token string) (string, string) {
 	if token == "" {
-		token = strings.TrimSpace(os.Getenv("DITTOBENCH_BROKER_CONTROL_TOKEN"))
+		return "", "no control credential configured"
 	}
 	if token == insecureDefaultControlToken {
-		return ""
+		return "", "the published Compose default token is not a credential"
 	}
+	if !utf8.ValidString(token) {
+		return "", "control credential is not valid UTF-8"
+	}
+	for _, r := range token {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return "", "control credential must not contain whitespace or control characters"
+		}
+	}
+	if len(token) < minControlTokenLen {
+		return "", fmt.Sprintf("control credential is too short (%d bytes; minimum %d)", len(token), minControlTokenLen)
+	}
+	return token, ""
+}
+
+// controlTokenFromEnv reads the validated primary control credential.
+// DITTOBENCH_CONTROL_TOKEN wins when set so a deployment can separate the
+// control-plane secret from the inference-broker one later; otherwise it falls
+// back to the broker token that is already wired to the validator. Weak,
+// malformed, or default values return "".
+func controlTokenFromEnv() string {
+	token, _ := validateControlToken(rawEnvToken("DITTOBENCH_CONTROL_TOKEN", "DITTOBENCH_BROKER_CONTROL_TOKEN"))
 	return token
+}
+
+// previousControlTokenFromEnv reads the optional validated rotation credential
+// from DITTOBENCH_CONTROL_TOKEN_PREVIOUS (falling back to
+// DITTOBENCH_BROKER_CONTROL_TOKEN_PREVIOUS). Invalid or weak values return "".
+func previousControlTokenFromEnv() string {
+	token, _ := validateControlToken(rawEnvToken("DITTOBENCH_CONTROL_TOKEN_PREVIOUS", "DITTOBENCH_BROKER_CONTROL_TOKEN_PREVIOUS"))
+	return token
+}
+
+// constantTimeTokenMatch checks whether provided matches primary or (when
+// non-empty) previous without short-circuiting on a primary match.
+func constantTimeTokenMatch(provided, primary, previous string) bool {
+	matchedPrimary := subtle.ConstantTimeCompare([]byte(provided), []byte(primary))
+	if previous == "" {
+		return matchedPrimary == 1
+	}
+	matchedPrevious := subtle.ConstantTimeCompare([]byte(provided), []byte(previous))
+	return (matchedPrimary | matchedPrevious) == 1
+}
+
+// parseBearerToken extracts the non-empty bearer token from Authorization.
+func parseBearerToken(r *http.Request) (string, bool) {
+	header := strings.TrimSpace(r.Header.Get("Authorization"))
+	if header == "" {
+		return "", false
+	}
+	provided, ok := strings.CutPrefix(header, "Bearer ")
+	if !ok {
+		return "", false
+	}
+	provided = strings.TrimSpace(provided)
+	if provided == "" {
+		return "", false
+	}
+	return provided, true
+}
+
+func (a *controlAuth) primaryTokenAndReason() (string, string) {
+	primary, reason := validateControlToken(a.token)
+	if primary != "" {
+		return primary, ""
+	}
+	if a.tokenIssue != "" {
+		return "", a.tokenIssue
+	}
+	return "", reason
 }
 
 // controlAuthVerdict is the outcome of a credential check. reason is for the
@@ -223,12 +327,10 @@ type controlAuthVerdict struct {
 
 // verifyControlCredential checks the presented credential.
 //
-// Every failure path returns not-ok: absent, malformed, unrecognized, and
+// Every failure path returns not-ok: absent, malformed, unrecognized, weak, and
 // unconfigured-server all reject. There is no branch that admits a caller
 // because of where the request came from — no loopback exemption and no source
-// IP check. That is deliberate. The v7 inference broker's own controlAuthorized
-// still admits loopback, and source-IP trust is the pattern this change moves
-// away from, so it is not carried onto the control plane.
+// IP check.
 //
 // A timestamped, per-hotkey credential (sr25519 over a canonical string, chain
 // permit lookup, nonce store — what the platform verifies at its own validator
@@ -237,9 +339,11 @@ type controlAuthVerdict struct {
 // does not do today, so it is a follow-up rather than something shipped here as
 // dead code. This function is the single seam where that verifier lands.
 func (a *controlAuth) verifyControlCredential(r *http.Request) controlAuthVerdict {
-	if a.token == "" {
-		return controlAuthVerdict{reason: "server has no control credential configured"}
+	primary, reason := a.primaryTokenAndReason()
+	if primary == "" {
+		return controlAuthVerdict{reason: "server " + reason}
 	}
+	previous, _ := validateControlToken(a.previousToken)
 	header := strings.TrimSpace(r.Header.Get("Authorization"))
 	if header == "" {
 		return controlAuthVerdict{reason: "absent credential"}
@@ -251,7 +355,7 @@ func (a *controlAuth) verifyControlCredential(r *http.Request) controlAuthVerdic
 	if provided = strings.TrimSpace(provided); provided == "" {
 		return controlAuthVerdict{reason: "malformed credential: empty bearer value"}
 	}
-	if subtle.ConstantTimeCompare([]byte(provided), []byte(a.token)) != 1 {
+	if !constantTimeTokenMatch(provided, primary, previous) {
 		return controlAuthVerdict{reason: "unrecognized credential"}
 	}
 	return controlAuthVerdict{ok: true}
@@ -306,26 +410,51 @@ func (a *controlAuth) wrap(mux *http.ServeMux) http.Handler {
 	})
 }
 
+// validateStartup checks whether the configured posture is safe to boot.
+// Under enforce, a missing, default, weak, or malformed primary credential
+// fails closed rather than starting a server that 401s every validator call.
+func (a *controlAuth) validateStartup() error {
+	primary, reason := a.primaryTokenAndReason()
+	if a.mode == controlAuthEnforce && primary == "" {
+		return fmt.Errorf(
+			"DITTOBENCH_CONTROL_AUTH_MODE=enforce requires a valid control credential "+
+				"(%s): set DITTOBENCH_BROKER_CONTROL_TOKEN (or DITTOBENCH_CONTROL_TOKEN) "+
+				"to a per-host secret of at least %d bytes with no whitespace or control characters",
+			reason, minControlTokenLen,
+		)
+	}
+	return nil
+}
+
 // logStartup records the posture once at boot, and refuses to start in the one
-// configuration that would silently brick the plane: enforcing with no
+// configuration that would silently brick the plane: enforcing with no valid
 // credential to enforce against, which would 401 every validator call. Failing
 // to start is the closed outcome and is unreachable by default, since the
 // default mode is shadow.
 func (a *controlAuth) logStartup() {
-	if a.mode == controlAuthEnforce && a.token == "" {
-		log.Fatalf(
-			"DITTOBENCH_CONTROL_AUTH_MODE=enforce requires a control credential: " +
-				"set DITTOBENCH_BROKER_CONTROL_TOKEN (or DITTOBENCH_CONTROL_TOKEN) " +
-				"to a per-host secret, not the published Compose default",
-		)
+	if err := a.validateStartup(); err != nil {
+		log.Fatalf("%v", err)
 	}
-	if a.token == "" {
+	primary, reason := a.primaryTokenAndReason()
+	if primary == "" {
 		log.Printf(
-			"control-plane auth: mode=shadow, NO CREDENTIAL CONFIGURED — every " +
-				"protected route would be rejected under enforcement. Set " +
-				"DITTOBENCH_BROKER_CONTROL_TOKEN to a per-host secret.",
+			"control-plane auth: mode=shadow, NO VALID CREDENTIAL CONFIGURED (%s) — every "+
+				"protected route would be rejected under enforcement. Set "+
+				"DITTOBENCH_BROKER_CONTROL_TOKEN to a per-host secret of at least %d bytes "+
+				"with no whitespace or control characters.",
+			reason, minControlTokenLen,
 		)
 		return
+	}
+	if prev, prevReason := validateControlToken(a.previousToken); prev != "" {
+		log.Printf("control-plane auth: mode=%s, primary and previous rotation credentials configured", a.mode)
+		return
+	} else if a.prevTokenPresent || a.previousToken != "" {
+		issue := a.prevTokenIssue
+		if issue == "" {
+			issue = prevReason
+		}
+		log.Printf("control-plane auth: ignoring invalid previous rotation credential (%s)", issue)
 	}
 	log.Printf("control-plane auth: mode=%s, credential configured", a.mode)
 }

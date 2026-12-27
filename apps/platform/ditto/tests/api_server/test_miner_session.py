@@ -30,19 +30,6 @@ def test_user_code_round_trip() -> None:
         normalize_user_code("short")
 
 
-def test_login_command_uses_uvx_from_git() -> None:
-    from ditto.api_server.miner_session import login_clone_command, login_command
-
-    one = login_command(user_code="abcd efgh", network="finney")
-    assert one.startswith(
-        "uvx --from git+https://github.com/ditto-assistant/ditto-subnet.git "
-    )
-    assert one.endswith("ditto --network finney login --code ABCD-EFGH")
-    clone = login_clone_command(user_code="ABCD-EFGH", network="finney")
-    assert "git clone https://github.com/ditto-assistant/ditto-subnet.git" in clone
-    assert "uv run ditto --network finney login --code ABCD-EFGH" in clone
-
-
 def test_social_normalization() -> None:
     assert normalize_x_url("x.com/jupiter") == "https://x.com/jupiter"
     assert normalize_github_url("github.com/ditto-assistant") == (
@@ -53,29 +40,6 @@ def test_social_normalization() -> None:
         normalize_x_url("https://example.com/x")
     with pytest.raises(MinerSessionRejected):
         normalize_x_url("x.com/" + ("a" * 200))
-
-
-def test_login_message_binds_oauth_client() -> None:
-    nonce = uuid4()
-    issued = datetime(2026, 8, 17, 12, 0, 0, tzinfo=UTC)
-    grant_id = uuid4()
-    payload = login_message(
-        netuid=118,
-        miner_hotkey="5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
-        user_code="ABCD-EFGH",
-        grant_id=grant_id,
-        ttl_seconds=86400,
-        scopes="profile,read,upload",
-        nonce=nonce,
-        issued_at=issued,
-        key_kind="hotkey",
-        signer="5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
-        oauth_client_id="mcp_client",
-        redirect_uri="http://127.0.0.1:8757/cb",
-    )
-    assert payload.startswith(b"ditto-miner-login:v1:118:")
-    assert b":mcp_client:http://127.0.0.1:8757/cb" in payload
-    assert b":read,profile,upload:" in payload
 
 
 def test_expire_stale_grant_covers_approved() -> None:

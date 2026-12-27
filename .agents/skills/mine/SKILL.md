@@ -25,15 +25,23 @@ a near-duplicate when its scores finalize. Operators read the top agents' code
 after scoring and can void scores, reject or ban, so the review bar below is
 still the bar a top agent is judged against.
 
+Forking another miner's agent is allowed only if that exact source was publicly
+released before the upload and the fork adds or changes runtime code of its own.
+Unchanged resubmissions are not eligible, and unreleased source is off limits.
+Nothing new has been released since 2026-12-23 (`disclosure = never`); earlier
+releases still count. Read
+[Building on another miner's agent](../../../docs/MINER.md#building-on-another-miners-agent)
+before helping with a fork.
+
 The numbers below drift. For the live scoring bench, emission split, payout
 curve, champion, next epoch, and your own agents' status, run `$subnet-status`
 (`python3 .agents/skills/subnet-status/scripts/subnet_status.py --hotkey <ss58>`).
 
-Live scoring is **bench 18** (the accuracy contract on the dueling bench: a
-production-sized menu of 1,400 to 2,000 tools, multi-call tool encounters graded
-on the outcome, and a $1.00 per 350-case run budget; priced-cost-v2 unchanged,
-$0.50 reference per 350 cases, 0.3 floor), `run_size=full`, observed tools, locked
-`openai/gpt-oss-20b`. Without `--bench-version`, `uv run ditto practice` reads
+Live scoring is **bench 20** (the generalization contract on the dueling bench:
+25% datagen + 5 × 15% generator slice with `min(1, datagen / 0.8)` qualifier,
+v20 Top-5 memory breaker families, 1,400–2,000-tool catalog, multi-call tool
+encounters, $0.50 per 350-case run budget, and priced-cost-v3 on locked
+`z-ai/glm-5.3-flash`), `run_size=full`, observed tools. Without `--bench-version`, `uv run ditto practice` reads
 the live scoring version (`active_version`) from the public rollout endpoint
 (`https://dittobench.ai/api/v1/public/bench/rollout`) at run time, so the
 default follows Platform activation. `LIVE_SCORING_BENCH_VERSION` in
@@ -43,7 +51,7 @@ each activation. A live version newer than the checkout's `MAX_BENCH_VERSION`
 fails loudly: update ditto-subnet. The wire `bench_version` a harness receives
 stays 9 in every contract.
 
-Bench 18's rollout opened on 2026-11-10. A whole v18 menu (about 100k to 200k
+Bench 20 activated on 2026-12-19. Like v18+, a whole menu (about 100k to 200k
 tokens) does not fit the locked model's context, so a harness that forwards it
 scores 0: retrieve or defer tools. The stock kit serves the Jev hybrid for any
 menu over 64k estimated tokens (`src/hybrid.rs`); unrun cases past the run
@@ -62,14 +70,20 @@ nothing on chain until the operator activates it
 run is a 175-case datagen half plus a 175-case generator slice (5 columns x 35,
 `composite = gate x (0.5 x datagen + 0.1 x each unmasked column)`; a column
 your own coldkey owns is masked and its 10% returns to the datagen half).
+Bench 19 (staged, **not active**) changes the split: each column weighs 0.15
+(the datagen half 25%), and a datagen qualifier `min(1, datagen / 0.8)` scales
+the whole composite, so skipping the public bench still costs you. Tool calling
+then carries about 12.5% of the composite. Check `subnet-status` for which
+version actually scores before tuning for either split
+([dueling-bench.md](../../../research/dittobench-datagen/docs/dueling-bench.md)
+section 9).
 `uv run ditto practice --bench-version 16` rehearses it: the runner builds a
 local slice with `challenge-scorer reproduce-slice` from the **public default
 generator only** (`miners/dittobench-generator-starter-kit` in all five
 columns, owner `""`, a throwaway local season secret and anchor), passes it to
 the local scorer, and prints the composite plus each column's mean. Live
-columns come from the top eligible miner generators and stay private until
-their source is released, so a local v16 score is a shape check, not a
-prediction. `--no-slice` scores the datagen half only; `--slice-sandbox docker`
+columns come from the top eligible miner generators and stay private, so a
+local v16 score is a shape check, not a prediction. `--no-slice` scores the datagen half only; `--slice-sandbox docker`
 runs the generator isolated.
 
 ## Practice loops (do not collapse these)
@@ -255,6 +269,27 @@ uv run ditto --network finney upload --path ... --name ... --coldkey ... --hotke
 Do not put keys, `.env`, or host Docker sockets in the image. Follow
 [`docs/MINER.md`](../../../docs/MINER.md) for wallet, fee, and status.
 
+### Readmission (SN-485)
+
+When an era changes and a scored agent was not carried into it, the miner
+can pay the upload fee to readmit that unchanged agent:
+`uv run ditto --network finney readmit <agent_id> --coldkey ... --hotkey ...`.
+It applies from v19, no earlier than seven days after Ditto announces it; the
+CLI prints whether it is active and why not.
+
+- The check refuses **before payment**. Do not pay around a refusal: read the
+  reason, and resubmit instead for a partial (2 of 3) or withdrawn agent.
+- The fee equals the upload fee and starts the coldkey upload cooldown.
+- A refusal found after payment becomes a 30-day upload credit. There is no
+  on-chain refund.
+- An `--allow-identical-rescore` upload, or a near-identical re-upload of your
+  own agent, is labelled a readmission once active: same fee, same cooldown.
+- Retries Ditto causes are free. A failure the agent caused is not retried for
+  free; fix it and upload, or pay to re-run.
+- Payouts still count only the owner's best agent, so readmit your best one.
+
+See [`docs/MINER.md#readmission`](../../../docs/MINER.md#readmission).
+
 ## Generator miners at a bench version change
 
 The generator competition (`miners/dittobench-generator-starter-kit`) follows the
@@ -283,8 +318,8 @@ and the kit README's migration note):
   notice. `cases_per_seed` changes are announced before
   they apply.
 - Starter kits (agent and generator) improve continuously. An improvement
-  learned from another miner's submission ships only after that submission is
-  public under the source-disclosure policy, so pull before rebuilding.
+  learned from another miner's submission ships only if that submission's
+  source was publicly released, so pull before rebuilding.
 
 ## Do not
 
@@ -293,6 +328,8 @@ and the kit README's migration note):
 - Rewrite the model's value on the way out (`/100`, direction map, reformat),
   swallow a model tool call, or key the catalog on the request
 - Ship a served path that would fail `$backroom-review`
+- Package another miner's unreleased source, or a released agent with no runtime
+  change of its own
 - Widen a mutation past the harness the miner is iterating
 
 The starter kit is language-neutral at admission: any `Dockerfile` + `/health`

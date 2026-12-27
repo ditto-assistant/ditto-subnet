@@ -10,6 +10,9 @@ import yaml
 from ditto.validator.build_info import HEARTBEAT_PROTOCOL_VERSION
 
 RELEASE_WORKFLOW_PATH = Path(__file__).parents[2] / ".github/workflows/release.yml"
+RELEASE_PUSH_TOKEN = (
+    "${{ steps.release-app-token.outputs.token || secrets.RELEASE_TOKEN }}"
+)
 CI_WORKFLOW_PATH = Path(__file__).parents[2] / ".github/workflows/ci.yml"
 CODING_STARTER_CI_PATH = (
     Path(__file__).parents[2] / ".github/workflows/coding-starter-kit-ci.yml"
@@ -277,6 +280,7 @@ def test_post_release_fanout_evaluates_after_optional_verification_skips() -> No
         "build-dittobench",
         "publish-datagen",
         "publish-generator-scorer",
+        "publish-cpm-scorer",
         "deploy-dittobench",
         "assemble-stack",
         "smoke-stack-runtime-amd64",
@@ -518,6 +522,10 @@ def test_release_commits_the_refreshed_project_version_to_uv_lock() -> None:
             "Gate screener orchestrator release on exact merge source",
             "needs.plan.outputs.screener_orchestrator == 'true'",
         ),
+        "verify-cpm-scorer": (
+            "Gate CPM scorer release on exact merge source",
+            "needs.plan.outputs.cpm_scorer == 'true'",
+        ),
     }
     for job_name, (step_name, condition) in component_gates.items():
         assert condition in jobs[job_name]["if"]
@@ -536,6 +544,7 @@ def test_release_commits_the_refreshed_project_version_to_uv_lock() -> None:
         "verify-dittobench-api",
         "verify-dittobench-datagen",
         "verify-dittobench-coding-datagen",
+        "verify-cpm-scorer",
         "verify-screener",
         "verify-screener-orchestrator",
     } < set(aggregate["needs"])
@@ -571,6 +580,7 @@ def test_superseded_candidate_skips_expensive_source_verification_early() -> Non
         "verify-dittobench-api",
         "verify-dittobench-datagen",
         "verify-dittobench-coding-datagen",
+        "verify-cpm-scorer",
         "verify-screener",
         "verify-screener-orchestrator",
     ):
@@ -648,7 +658,7 @@ def test_release_uses_the_hash_locked_host_semantic_release_cli() -> None:
     }
     assert semantic_release["run"] == ("uv run --no-sync semantic-release -v version")
     assert semantic_release["env"] == {
-        "GH_TOKEN": "${{ secrets.RELEASE_TOKEN }}",
+        "GH_TOKEN": RELEASE_PUSH_TOKEN,
         "GIT_COMMIT_AUTHOR": ("github-actions <actions@users.noreply.github.com>"),
         "PSR_DOCKER_GITHUB_ACTION": "true",
     }
@@ -1000,7 +1010,10 @@ def test_public_screener_dependency_needs_no_private_authentication() -> None:
         "Root static and integration checks from the exact source",
     )
     assert "uv sync --locked --group dev" in static_gate["run"].splitlines()
-    assert release["env"]["GH_TOKEN"] == "${{ secrets.RELEASE_TOKEN }}"
+    assert (
+        release["env"]["GH_TOKEN"]
+        == "${{ steps.release-app-token.outputs.token || secrets.RELEASE_TOKEN }}"
+    )
     for workflow_path in (CI_WORKFLOW_PATH, RELEASE_WORKFLOW_PATH, ROOT_VERIFY_PATH):
         text = workflow_path.read_text()
         assert "DITTO_SCREENER_PROTOCOL_READ_KEY" not in text
@@ -1370,6 +1383,14 @@ def test_release_scopes_each_github_actions_cache_to_one_image() -> None:
             if "docker/build-push-action@" not in (step.get("uses") or ""):
                 continue
             values = step.get("with") or {}
+            if job_name == "publish-cpm-scorer":
+                # Its multi-GB torch CUDA layer stays out of the shared GHA
+                # cache: it reuses the last published image's inline cache.
+                assert values["cache-from"] == (
+                    "type=registry,ref=${{ env.STACK_REPOSITORY }}:cpm-scorer-stable-1"
+                )
+                assert values["cache-to"] == "type=inline"
+                continue
             cache_from = values.get("cache-from")
             cache_to = values.get("cache-to")
             assert cache_from
@@ -1417,3 +1438,94 @@ def test_release_scopes_each_github_actions_cache_to_one_image() -> None:
         len({scope for job_scopes in writer_scopes.values() for scope in job_scopes})
         == 11
     )
+
+
+def test_cpm_scorer_image_is_gated_signed_and_channelled() -> None:
+    """The CPM GPU image releases with its component, from the release commit,
+    behind its exact-source gate, and reaches the host only signed."""
+    workflow = yaml.safe_load(RELEASE_WORKFLOW_PATH.read_text())
+    jobs = workflow["jobs"]
+    plan = jobs["plan"]
+    assert plan["outputs"]["cpm_scorer"] == (
+        "${{ steps.components.outputs.cpm_scorer }}"
+    )
+    for job_name in ("admit-current", "release"):
+        assert "needs.plan.outputs.cpm_scorer == 'true'" in jobs[job_name]["if"]
+
+    gate = jobs["verify-cpm-scorer"]
+    assert gate["needs"] == ["plan", "admit-current"]
+    assert gate["defaults"]["run"]["working-directory"] == "services/cpm-scorer"
+    assert gate["steps"][0]["with"]["ref"] == "${{ github.sha }}"
+    gate_run = _step(gate["steps"], "Gate CPM scorer release on exact merge source")
+    assert "uv sync --locked --extra cpu" in gate_run["run"]
+    assert "pytest -q" in gate_run["run"]
+    verify_source = _step(
+        jobs["verify-source"]["steps"], "Require every selected exact-source gate"
+    )
+    assert (
+        'require_selected "$CPM_SCORER_REQUIRED" "$CPM_SCORER_RESULT" cpm-scorer'
+        in verify_source["run"]
+    )
+
+    publish = jobs["publish-cpm-scorer"]
+    assert publish["needs"] == ["plan", "release"]
+    assert "needs.plan.outputs.cpm_scorer == 'true'" in publish["if"]
+    assert publish["environment"] == "prod"
+    assert publish["permissions"] == {
+        "contents": "read",
+        "packages": "write",
+        "id-token": "write",
+    }
+    assert publish["steps"][0]["with"]["ref"] == (
+        "${{ needs.release.outputs.commit_sha }}"
+    )
+    build = _step(publish["steps"], "Publish the immutable scorer image")
+    assert build["with"]["file"] == "Dockerfile.cpm-scorer-release"
+    assert build["with"]["platforms"] == "linux/amd64"
+    assert build["with"]["build-args"] == (
+        "DITTO_REVISION=${{ needs.release.outputs.commit_sha }}"
+    )
+    assert build["with"]["tags"] == (
+        "${{ env.STACK_REPOSITORY }}:cpm-scorer-sha-"
+        "${{ needs.release.outputs.commit_sha }}"
+    )
+    promote = _step(publish["steps"], "Sign, verify and promote the pull channel")
+    run = promote["run"]
+    assert run.index("cosign sign --yes") < run.index("cosign verify")
+    assert run.index("cosign verify") < run.index("cpm-scorer-stable-1")
+    assert "release.yml@refs/heads/main" in run
+    assert "token.actions.githubusercontent.com" in run
+
+    # The host updater trusts exactly what this job signs and promotes.
+    repo = RELEASE_WORKFLOW_PATH.parents[2]
+    updater = (repo / "scripts/cpm-scorer-auto-update.sh").read_text()
+    assert 'CHANNEL="$REPOSITORY:cpm-scorer-stable-1"' in updater
+    assert "release.yml@refs/heads/main" in updater
+    assert 'test "$(label io.heyditto.cpm-scorer.update-protocol)" = 1' in updater
+    dockerfile = (repo / "Dockerfile.cpm-scorer-release").read_text()
+    assert 'io.heyditto.cpm-scorer.update-protocol="1"' in dockerfile
+    for line in dockerfile.splitlines():
+        if line.startswith(("FROM ", "COPY --from=ghcr")):
+            assert "@sha256:" in line, line
+
+
+def test_release_pushes_with_the_dedicated_app_token() -> None:
+    """main has no admin bypass (DITTO-1745); only the release App may push."""
+    workflow = yaml.safe_load(RELEASE_WORKFLOW_PATH.read_text())
+    steps = workflow["jobs"]["release"]["steps"]
+    mint = _step(steps, "Mint the release App token")
+    checkout = _step(steps, "Check out the merged commit")
+    release = _step(steps, "Version, tag, and create the GitHub release")
+    token = RELEASE_PUSH_TOKEN
+
+    assert steps.index(mint) < steps.index(checkout)
+    assert mint["id"] == "release-app-token"
+    assert mint["if"] == "vars.RELEASE_APP_ID != ''"
+    assert str(mint["uses"]).startswith("actions/create-github-app-token@")
+    assert mint["with"] == {
+        "app-id": "${{ vars.RELEASE_APP_ID }}",
+        "private-key": "${{ secrets.RELEASE_APP_PRIVATE_KEY }}",
+        "permission-contents": "write",
+    }
+    assert checkout["with"]["token"] == token
+    assert release["env"]["GH_TOKEN"] == token

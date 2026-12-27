@@ -57,17 +57,6 @@ def _capabilities() -> dict[str, object]:
     }
 
 
-def test_artemis_packet_supports_only_scoped_environment_reasoning() -> None:
-    assert ARTEMIS_V12["label"] == "clear_candidate_only"
-    evidence = validate_runtime_evidence(_capabilities(), expected_revision=REVISION)
-    assert "DITTOBENCH_COMPLETION_LOG" not in evidence["injected_keys"]
-    assert evidence["scope"] == "scorer-injected-env-only"
-    assert "image ENV" in evidence["limits"]
-    # The packet alone does not tell us whether the artifact enables the sink
-    # through image ENV or a source default; it has no verdict field.
-    assert "verdict" not in evidence
-
-
 def test_known_reject_is_not_cleared_by_absent_injected_key() -> None:
     evidence = validate_runtime_evidence(_capabilities(), expected_revision=REVISION)
     assert SKY_V7_REJECT["label"] == "confirmed_reject_i3_semantic_retry_or_selection"

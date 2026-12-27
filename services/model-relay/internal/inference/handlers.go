@@ -90,6 +90,7 @@ func NewHandlers(deps *Deps) *server.InferenceHandlers {
 	return &server.InferenceHandlers{
 		Exchange:                    http.HandlerFunc(deps.handleExchange),
 		ChatCompletions:             http.HandlerFunc(deps.handleChatCompletions),
+		SeedChatCompletions:         http.HandlerFunc(deps.handleSeedChatCompletions),
 		Embeddings:                  http.HandlerFunc(deps.handleEmbeddings),
 		Decisions:                   http.HandlerFunc(deps.handleDecisions),
 		ConfirmationChatCompletions: http.HandlerFunc(deps.handleConfirmationChatCompletions),

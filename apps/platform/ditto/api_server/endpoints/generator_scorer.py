@@ -39,7 +39,7 @@ import base64
 import logging
 import secrets
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -47,6 +47,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ditto.api_models.dueling import (
     DuelingBatteryAck,
     DuelingBatteryResult,
+    DuelingRealizationBankFillRequest,
+    DuelingRealizationBankFillResponse,
     DuelingSliceAck,
     DuelingSliceResult,
     DuelingWorkResponse,
@@ -65,6 +67,7 @@ from ditto.api_models.generator_rounds import (
     GeneratorRoundScoreResult,
     GeneratorRoundWorkResponse,
 )
+from ditto.api_server.artifact_audit import client_ip, request_detail
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.dueling_seasons import (
     DUELING_WORK_KINDS,
@@ -80,6 +83,14 @@ from ditto.api_server.generator_competition import (
     load_settings,
     record_result,
     record_scorer_fault,
+    settings_at,
+)
+from ditto.api_server.generator_prescreens import (
+    is_prescreen_index,
+    lease_prescreen_work,
+    record_prescreen_fault,
+    record_prescreen_generation,
+    record_prescreen_score,
 )
 from ditto.api_server.generator_rounds import (
     RoundResultRejected,
@@ -95,8 +106,22 @@ from ditto.api_server.generator_scorer_capability import (
     record_heartbeat,
     refusal,
 )
-from ditto.db.models import GeneratorProbeEpoch
+from ditto.db.models import (
+    GeneratorPrescreen,
+    GeneratorProbeEpoch,
+    GeneratorRound,
+    GeneratorRun,
+)
+from ditto.db.queries.artifact_fetch_audit import (
+    ENDPOINT_GENERATOR_SCORER_DUELING_BATTERY,
+    ENDPOINT_GENERATOR_SCORER_DUELING_SLICE,
+    ENDPOINT_GENERATOR_SCORER_PRESCREEN_WORK,
+    ENDPOINT_GENERATOR_SCORER_ROUND_WORK,
+    ENDPOINT_GENERATOR_SCORER_WORK,
+    record_artifact_fetch,
+)
 from ditto.db.queries.generator import get_run, get_submission
+from ditto.db.queries.generator_unreleased_copy import ensure_generator_items_indexed
 
 logger = logging.getLogger(__name__)
 
@@ -191,9 +216,18 @@ async def _heartbeat(
         await record_heartbeat(session, capability, poll=poll, now=now)
 
 
+def _scorer_identity(capability: ScorerCapability | None) -> tuple[str, str | None]:
+    if capability is None:
+        return "generator_scorer", None
+    return (
+        capability.scorer_id or "generator_scorer",
+        capability.build_revision or capability.scorer_version,
+    )
+
+
 @router.get("/work", response_model=GeneratorWorkResponse)
 async def lease_work(
-    _scorer: ScorerDep, session: SessionDep, capability: CapabilityDep
+    request: Request, _scorer: ScorerDep, session: SessionDep, capability: CapabilityDep
 ) -> GeneratorWorkResponse:
     """Lease the most overdue qualification run, or return ``{"work": null}``.
 
@@ -231,6 +265,25 @@ async def lease_work(
         bench_version=await qualification_bench_version(session, capability),
     )
     await session.commit()
+    requester_id, instance_id = _scorer_identity(capability)
+    await record_artifact_fetch(
+        session,
+        agent_id=work.submission_id,
+        endpoint=ENDPOINT_GENERATOR_SCORER_WORK,
+        requester_kind="generator_scorer",
+        requester_id=requester_id,
+        requester_instance_id=instance_id,
+        lease_id=work.lease_id,
+        bench_version=work.bench_version,
+        artifact_sha256=work.source_sha256,
+        source_ip=client_ip(request),
+        detail=request_detail(
+            request,
+            served_source=True,
+            work_kind="qualification",
+            run_id=str(work.run_id),
+        ),
+    )
     logger.info(
         "generator qualification leased submission_id=%s run_id=%s attempt=%d",
         row.submission_id,
@@ -245,6 +298,17 @@ async def post_results(
     payload: GeneratorResultRequest, _scorer: ScorerDep, session: SessionDep
 ) -> GeneratorResultResponse:
     """Record one scorer evaluation for the current lease."""
+    # Pre-index any unindexed historical archives outside row and advisory locks
+    # whenever the run's leased settings revision runs the copy check (even if
+    # current settings later switched off), so cold backfills commit per archive
+    # and never stall concurrent scorers.
+    pre_run = await session.get(GeneratorRun, payload.run_id)
+    if pre_run is not None:
+        leased_settings = await settings_at(session, pre_run.settings_revision)
+        if leased_settings.unreleased_copy_mode != "off":
+            await ensure_generator_items_indexed(session, commit_each=True)
+        else:
+            await session.rollback()
     row = await get_submission(session, payload.submission_id, for_update=True)
     if row is None:
         raise HTTPException(status_code=404, detail="unknown submission")
@@ -313,22 +377,29 @@ async def post_fault(
         )
     if payload.work == "round":
         try:
-            row = await record_round_fault(session, payload, now=now)
+            if payload.round_index is not None and is_prescreen_index(
+                payload.round_index
+            ):
+                prescreen = await record_prescreen_fault(session, payload, now=now)
+                index, status = prescreen.prescreen_index, prescreen.status
+            else:
+                row = await record_round_fault(session, payload, now=now)
+                index, status = row.round_index, row.status
         except RoundResultRejected as exc:
             await session.rollback()
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         await session.commit()
         logger.warning(
             "generator scorer fault round=%s kind=%s status=%s scorer=%s",
-            row.round_index,
+            index,
             payload.error_kind,
-            row.status,
+            status,
             payload.scorer_version,
         )
         return GeneratorScorerFaultAck(
             work="round",
-            action="voided" if row.status == "void" else "released",
-            round_status=row.status,
+            action="voided" if status == "void" else "released",
+            round_status=status,
         )
     if payload.submission_id is None or payload.run_id is None:
         raise HTTPException(
@@ -362,9 +433,10 @@ async def post_fault(
 
 @router.get("/round-work", response_model=GeneratorRoundWorkResponse)
 async def lease_round(
-    _scorer: ScorerDep, session: SessionDep, capability: CapabilityDep
+    request: Request, _scorer: ScorerDep, session: SessionDep, capability: CapabilityDep
 ) -> GeneratorRoundWorkResponse:
-    """Lease the oldest round needing generation or scoring, if any.
+    """Lease the oldest round needing generation or scoring, if any, else the
+    oldest pre-screen batch (its index rides in ``round_index``).
 
     A generating round whose ``cases_per_column`` the polling scorer refuses
     is voided with an ``infra:`` reason instead of leased.
@@ -376,61 +448,140 @@ async def lease_round(
         lease = await lease_round_work(
             session, resolved=resolved, now=now, capability=capability
         )
+        prescreen = (
+            await lease_prescreen_work(
+                session, resolved=resolved, now=now, capability=capability
+            )
+            if lease is None
+            else None
+        )
     except RoundResultRejected as exc:
         await session.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await session.commit()
-    if lease is None:
-        return GeneratorRoundWorkResponse()
-    logger.info(
-        "generator round leased round=%s kind=%s attempt=%d",
-        lease.row.round_index,
-        lease.work.kind,
-        lease.row.lease_attempts,
-    )
-    return GeneratorRoundWorkResponse(work=lease.work)
+    requester_id, instance_id = _scorer_identity(capability)
+    if lease is not None:
+        if lease.work.kind == "generate":
+            for col in lease.work.columns or ():
+                await record_artifact_fetch(
+                    session,
+                    agent_id=col.submission_id,
+                    endpoint=ENDPOINT_GENERATOR_SCORER_ROUND_WORK,
+                    requester_kind="generator_scorer",
+                    requester_id=requester_id,
+                    requester_instance_id=instance_id,
+                    lease_id=lease.work.lease_id,
+                    bench_version=lease.work.bench_version,
+                    artifact_sha256=col.source_sha256,
+                    source_ip=client_ip(request),
+                    detail=request_detail(
+                        request,
+                        served_source=True,
+                        work_kind="round_generate",
+                        round_index=lease.work.round_index,
+                        column_id=col.column_id,
+                    ),
+                )
+        logger.info(
+            "generator round leased round=%s kind=%s attempt=%d",
+            lease.row.round_index,
+            lease.work.kind,
+            lease.row.lease_attempts,
+        )
+        return GeneratorRoundWorkResponse(work=lease.work)
+    if prescreen is not None:
+        if prescreen.work.kind == "generate":
+            for col in prescreen.work.columns or ():
+                await record_artifact_fetch(
+                    session,
+                    agent_id=col.submission_id,
+                    endpoint=ENDPOINT_GENERATOR_SCORER_PRESCREEN_WORK,
+                    requester_kind="generator_scorer",
+                    requester_id=requester_id,
+                    requester_instance_id=instance_id,
+                    lease_id=prescreen.work.lease_id,
+                    bench_version=prescreen.work.bench_version,
+                    artifact_sha256=col.source_sha256,
+                    source_ip=client_ip(request),
+                    detail=request_detail(
+                        request,
+                        served_source=True,
+                        work_kind="prescreen_generate",
+                        round_index=prescreen.work.round_index,
+                        column_id=col.column_id,
+                    ),
+                )
+        logger.info(
+            "generator pre-screen leased prescreen=%s kind=%s attempt=%d",
+            prescreen.row.prescreen_index,
+            prescreen.work.kind,
+            prescreen.row.lease_attempts,
+        )
+        return GeneratorRoundWorkResponse(work=prescreen.work)
+    return GeneratorRoundWorkResponse()
 
 
 @router.post("/round-results", response_model=GeneratorRoundAck)
 async def post_round_results(
     payload: GeneratorRoundGenerateResult, _scorer: ScorerDep, session: SessionDep
 ) -> GeneratorRoundAck:
-    """Store a round's generated dataset for the current generation lease."""
+    """Store a round's (or a pre-screen batch's) generated dataset for the
+    current generation lease."""
+    now = datetime.now(UTC)
     try:
-        row = await record_generation(session, payload, now=datetime.now(UTC))
+        row: GeneratorRound | GeneratorPrescreen
+        if is_prescreen_index(payload.round_index):
+            row = await record_prescreen_generation(session, payload, now=now)
+        else:
+            row = await record_generation(session, payload, now=now)
     except RoundResultRejected as exc:
         await session.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await session.commit()
     logger.info(
         "generator round generated round=%s status=%s dataset=%s",
-        row.round_index,
+        payload.round_index,
         row.status,
         row.dataset_sha256,
     )
-    return GeneratorRoundAck(round_index=row.round_index, status=row.status)  # type: ignore[arg-type]
+    return GeneratorRoundAck(round_index=payload.round_index, status=row.status)  # type: ignore[arg-type]
 
 
 @router.post("/round-score", response_model=GeneratorRoundAck)
 async def post_round_score(
     payload: GeneratorRoundScoreResult, _scorer: ScorerDep, session: SessionDep
 ) -> GeneratorRoundAck:
-    """Store a round's scored matrix for the current scoring lease."""
+    """Store a round's (or a pre-screen batch's) scored matrix for the current
+    scoring lease."""
+    now = datetime.now(UTC)
     try:
-        row = await record_round_score(session, payload, now=datetime.now(UTC))
+        row: GeneratorRound | GeneratorPrescreen
+        if is_prescreen_index(payload.round_index):
+            row = await record_prescreen_score(session, payload, now=now)
+        else:
+            row = await record_round_score(session, payload, now=now)
     except RoundResultRejected as exc:
         await session.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await session.commit()
-    logger.info("generator round scored round=%s", row.round_index)
-    return GeneratorRoundAck(round_index=row.round_index, status=row.status)  # type: ignore[arg-type]
+    logger.info("generator round scored round=%s", payload.round_index)
+    return GeneratorRoundAck(round_index=payload.round_index, status=row.status)  # type: ignore[arg-type]
 
 
 @router.get("/dueling-work", response_model=DuelingWorkResponse)
 async def lease_dueling(
-    _scorer: ScorerDep, session: SessionDep, capability: CapabilityDep
+    request: Request,
+    _scorer: ScorerDep,
+    session: SessionDep,
+    capability: CapabilityDep,
+    work_kind: Annotated[Literal["slice", "battery"] | None, Query()] = None,
 ) -> DuelingWorkResponse:
-    """Lease a dueling slice preparation (first) or season battery, if any."""
+    """Lease a dueling slice preparation (first) or season battery, if any.
+
+    When ``work_kind`` is passed, only that kind is leased while the scorer's
+    full ``dueling_work_kinds`` capability is still recorded on the heartbeat,
+    letting dedicated slice workers run concurrently with long batteries.
+    """
     now = datetime.now(UTC)
     await _heartbeat(session, capability, poll="dueling", now=now)
     kinds = frozenset(
@@ -438,6 +589,8 @@ async def lease_dueling(
         for kind in (capability.dueling_work_kinds if capability else None) or ()
         if kind in DUELING_WORK_KINDS
     )
+    if work_kind is not None:
+        kinds = kinds & frozenset({work_kind})
     resolved = await load_settings(session)
     try:
         work = await lease_dueling_work(
@@ -449,6 +602,67 @@ async def lease_dueling(
     await session.commit()
     if work is None:
         return DuelingWorkResponse()
+    requester_id, instance_id = _scorer_identity(capability)
+    if work.kind == "slice":
+        for slice_col in work.columns or ():
+            await record_artifact_fetch(
+                session,
+                agent_id=slice_col.submission_id,
+                endpoint=ENDPOINT_GENERATOR_SCORER_DUELING_SLICE,
+                requester_kind="generator_scorer",
+                requester_id=requester_id,
+                requester_instance_id=instance_id,
+                lease_id=work.lease_id,
+                bench_version=work.bench_version,
+                artifact_sha256=slice_col.source_sha256,
+                source_ip=client_ip(request),
+                detail=request_detail(
+                    request,
+                    served_source=True,
+                    work_kind="dueling_slice",
+                    season_id=str(work.season_id),
+                    column_id=slice_col.column_id,
+                ),
+            )
+        if work.fallback is not None:
+            await record_artifact_fetch(
+                session,
+                agent_id=work.fallback.submission_id,
+                endpoint=ENDPOINT_GENERATOR_SCORER_DUELING_SLICE,
+                requester_kind="generator_scorer",
+                requester_id=requester_id,
+                requester_instance_id=instance_id,
+                lease_id=work.lease_id,
+                bench_version=work.bench_version,
+                artifact_sha256=work.fallback.source_sha256,
+                source_ip=client_ip(request),
+                detail=request_detail(
+                    request,
+                    served_source=True,
+                    work_kind="dueling_slice_fallback",
+                    season_id=str(work.season_id),
+                ),
+            )
+    elif work.kind == "battery":
+        for cand in work.candidates or ():
+            await record_artifact_fetch(
+                session,
+                agent_id=cand.submission_id,
+                endpoint=ENDPOINT_GENERATOR_SCORER_DUELING_BATTERY,
+                requester_kind="generator_scorer",
+                requester_id=requester_id,
+                requester_instance_id=instance_id,
+                lease_id=work.lease_id,
+                bench_version=work.bench_version,
+                artifact_sha256=cand.source_sha256,
+                source_ip=client_ip(request),
+                detail=request_detail(
+                    request,
+                    served_source=True,
+                    work_kind="dueling_battery",
+                    season_id=str(work.season_id),
+                ),
+            )
     logger.info(
         "generator dueling leased kind=%s season=%s lease=%s",
         work.kind,
@@ -501,3 +715,36 @@ async def post_dueling_slice(
         status=row.status,  # type: ignore[arg-type]
         slice_sha256=row.slice_sha256,
     )
+
+
+@router.post("/realization-bank", response_model=DuelingRealizationBankFillResponse)
+async def post_realization_bank_fill(
+    request: Request,
+    payload: DuelingRealizationBankFillRequest,
+    _scorer: ScorerDep,
+    session: SessionDep,
+) -> DuelingRealizationBankFillResponse:
+    """Populate missing bench v20+ realization bank entries for an active lease."""
+    from ditto.api_server.dueling_realization import (
+        RealizationBankError,
+        fill_season_realization_bank,
+    )
+
+    resolved = await load_settings(session)
+    inference_config = getattr(request.app.state.config, "inference_proxy", None)
+    try:
+        return await fill_season_realization_bank(
+            session,
+            payload=payload,
+            settings=resolved.settings,
+            inference_config=inference_config,
+        )
+    except RealizationBankError as exc:
+        await session.rollback()
+        logger.warning(
+            "dueling realization bank fill failed season=%s status=%d detail=%s",
+            payload.season_id,
+            exc.status_code,
+            exc.detail,
+        )
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc

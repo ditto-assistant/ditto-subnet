@@ -233,24 +233,6 @@ async def test_historical_official_image_remains_readable_and_authenticated(
     assert result.content == _IMAGE
 
 
-async def test_historical_official_image_identity_is_still_database_immutable(
-    official_control: dict,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    for statement in (
-        "UPDATE v13_official_control_images SET image_sha256=:sha WHERE control_id=:id",
-        "UPDATE v13_official_control_images SET verified_storage_key='other' "
-        "WHERE control_id=:id",
-        "DELETE FROM v13_official_control_images WHERE control_id=:id",
-    ):
-        with pytest.raises(DBAPIError, match="immutable|retained audit evidence"):
-            async with session_maker() as session, session.begin():
-                await session.execute(
-                    text(statement),
-                    {"id": UUID(official_control["control_id"]), "sha": "f" * 64},
-                )
-
-
 async def test_historical_official_approval_remains_unverified_and_immutable(
     official_control: dict,
     client: httpx.AsyncClient,

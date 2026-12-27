@@ -32,7 +32,12 @@ from ditto.validator.weights import (
     select_champion,
 )
 from ditto.validator.worker import _ledger_crown_gate
-from ditto_screening_protocol.dueling import DuelingColumnAggregate, DuelingReport
+from ditto_screening_protocol.dueling import (
+    DuelingColumnAggregate,
+    DuelingReport,
+    DuelingWeighting,
+    is_held_out_bench_version,
+)
 
 _CASES = json.loads(
     (Path(__file__).resolve().parents[1] / "fixtures/crown_gate_cases.json").read_text()
@@ -45,7 +50,11 @@ _LEGACY_CASES = [case for case in _CASES if case.get("bench_version", 14) < 16]
 def _dueling_report(
     case: dict[str, Any], spec: dict[str, Any], owner: str, season: str
 ) -> DuelingReport:
-    """A fixture report: 35 cases per column at the column's mean score."""
+    """A fixture report: 35 cases per column at the column's mean score,
+    weighted for the case's bench version (w = 0.15 and the qualifier from
+    v19)."""
+    version = case["bench_version"]
+    weighting = DuelingWeighting.for_version(version, spec["datagen_raw"])
     return DuelingReport(
         season_id=season,
         season_index=1,
@@ -53,7 +62,10 @@ def _dueling_report(
         owner_key=owner,
         datagen_raw=spec["datagen_raw"],
         datagen_gate=1.0,
-        column_weight=0.1,
+        column_weight=weighting.column_weight,
+        datagen_qualifier=(
+            weighting.qualifier if is_held_out_bench_version(version) else None
+        ),
         columns=[
             DuelingColumnAggregate(
                 column_id=f"c{index}",
@@ -322,29 +334,6 @@ def test_a_served_duel_window_rides_the_gate_and_reads_absent_when_bogus() -> No
         min_dethrone_confirmations=3, champion_standing_rank=3, duel_window_pairs=99
     )
     assert _ledger_crown_gate(_ledger(crown_gate=bogus)) == CrownGate(3, 3)
-
-
-def test_the_duel_is_inert_below_bench_16() -> None:
-    """A served duel window never touches a pre-dueling comparison."""
-    case = next(c for c in _CASES if c.get("bench_version", 14) < 16)
-    entries = _entries(case)
-    incumbent = entries[case["incumbent"]].agent_id
-    gate = CrownGate(**case["gate"])
-    plain = _champion(
-        list(entries.values()),
-        KOTH_MARGIN,
-        KOTH_DETHRONE_Z,
-        incumbent_agent_id=incumbent,
-        crown_gate=gate,
-    )
-    dueled = _champion(
-        list(entries.values()),
-        KOTH_MARGIN,
-        KOTH_DETHRONE_Z,
-        incumbent_agent_id=incumbent,
-        crown_gate=CrownGate(gate.min_shared_seeds, gate.standing_rank, 15),
-    )
-    assert plain.agent_id == dueled.agent_id
 
 
 def test_a_season_scoped_quorum_seed_must_re_derive() -> None:

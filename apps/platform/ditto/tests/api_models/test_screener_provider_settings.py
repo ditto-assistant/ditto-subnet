@@ -44,7 +44,3 @@ def test_overflow_rejects_lanes_that_disagree_on_the_primary() -> None:
 def test_overflow_still_requires_a_primary_first_lane() -> None:
     with pytest.raises(ValidationError, match="primary-first"):
         _overflow(build_provider_priority=("gcp", "aws"))
-
-
-def test_gcp_only_routing_has_no_primary() -> None:
-    assert ScreenerProviderSettings().primary_provider() is None

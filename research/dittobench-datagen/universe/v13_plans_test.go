@@ -1,7 +1,6 @@
 package universe
 
 import (
-	"reflect"
 	"testing"
 )
 
@@ -71,42 +70,6 @@ func TestV13SelectionFillsPublishedSlots(t *testing.T) {
 		if monetary != kinds[oracleProjectOutstanding] || monetary > 4 {
 			t.Fatalf("seed %d ordinary+interim monetary plans=%d, want <= 4 (all inside the ordinary slot)", seed, monetary)
 		}
-	}
-}
-
-// TestV13SelectionIsDeterministicAndIndependentOfV8: the same seed yields the
-// same selection twice, and the v8 QuestionPlans selection on the same world
-// is unchanged by the existence of the v13 selector (separate shuffle stream).
-func TestV13SelectionIsDeterministicAndIndependentOfV8(t *testing.T) {
-	w := Generate(918273, 3)
-	a, _, err := w.SelectQuestionPlans(v13Selection(61))
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, _, err := w.SelectQuestionPlans(v13Selection(61))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(a, b) {
-		t.Fatal("v13 selection is not deterministic")
-	}
-	v8Before, err := w.QuestionPlans(229)
-	if err != nil {
-		t.Fatal(err)
-	}
-	v8After, err := w.QuestionPlans(229)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(v8Before, v8After) {
-		t.Fatal("v8 selection moved")
-	}
-	ids := map[string]bool{}
-	for _, plan := range a {
-		if ids[plan.Case.ID] {
-			t.Fatalf("duplicate case id %s in v13 selection", plan.Case.ID)
-		}
-		ids[plan.Case.ID] = true
 	}
 }
 

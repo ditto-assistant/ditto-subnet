@@ -9,6 +9,7 @@ import {
   duplicateLabel,
   elapsedDuration,
   esc,
+  fmtBpsPct,
   fmtMs,
   fx,
   marginText,
@@ -26,6 +27,20 @@ import {
   telemetryDuration,
   timelineDate,
 } from "./format";
+
+describe("fmtBpsPct", () => {
+  it("shows decimals only when they carry something, and never hides a nonzero share", () => {
+    expect([0, 4, 9, 10, 1229, 6400, 10000].map(fmtBpsPct)).toEqual([
+      "0%",
+      "0.04%",
+      "0.09%",
+      "0.1%",
+      "12.3%",
+      "64%",
+      "100%",
+    ]);
+  });
+});
 
 describe("pct / fx / num", () => {
   it("formats a fraction as a one-decimal percent", () => {

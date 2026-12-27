@@ -31,17 +31,6 @@ def _lease(**extra: object) -> dict[str, object]:
     }
 
 
-def test_a_whole_slice_on_a_dueling_lease_is_served() -> None:
-    lease = JobResponse.model_validate(_lease(bench_version=16, **_DUELING))
-    assert lease.dueling_season_id == "s16-0001"
-    assert (
-        JobResponse.model_validate(_lease(bench_version=16)).dueling_slice_mode is None
-    )
-    assert (
-        JobResponse.model_validate(_lease(bench_version=15)).dueling_slice_mode is None
-    )
-
-
 @pytest.mark.parametrize("missing", sorted(_DUELING))
 def test_a_partial_slice_is_refused(missing: str) -> None:
     fields = {key: value for key, value in _DUELING.items() if key != missing}

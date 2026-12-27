@@ -21,8 +21,10 @@ from ditto.api_server.ledger_pin import (
     pin_expected_burn,
     pin_expected_shares,
     pin_generator_fraction,
+    served_popi_weight_envelope,
     treasury_vector_matches_pin,
 )
+from ditto.chain.errors import ChainConnectionError
 from ditto.chain.models import (
     ChainMinerEarning,
     ChainMinerEmissionReceipt,
@@ -99,6 +101,8 @@ _SPARSE_READ_CONCURRENCY = 4
 
 
 def _receipt_from_json(data: dict) -> ChainMinerEmissionReceipt:
+    raw_registered = data.get("registered_hotkeys")
+    registered_hotkeys = tuple(raw_registered) if raw_registered is not None else None
     return ChainMinerEmissionReceipt(
         **{
             key: data[key]
@@ -127,6 +131,7 @@ def _receipt_from_json(data: dict) -> ChainMinerEmissionReceipt:
         validator_last_update_timestamps=tuple(
             tuple(item) for item in data["validator_last_update_timestamps"]
         ),
+        registered_hotkeys=registered_hotkeys,
     )
 
 
@@ -952,6 +957,48 @@ class SourceEmissionCollector:
             cursor.runtime_code_hash = observed.runtime_code_hash
             cursor.last_blocked_reason = observed.reset_reason
 
+    async def _registered_hotkeys_for_payout(
+        self,
+        substrate: Any,
+        payout: ChainMinerEmissionReceipt,
+        *,
+        served: Any,
+    ) -> frozenset[str] | None:
+        if payout.registered_hotkeys is not None:
+            return frozenset(payout.registered_hotkeys)
+        if not isinstance(served, dict):
+            return None
+        envelope = served_popi_weight_envelope(served)
+        if envelope is None or envelope.mode not in ("enforce", "hybrid"):
+            return None
+        get_block_hash = getattr(substrate, "get_block_hash", None)
+        query_map = getattr(substrate, "query_map", None)
+        if not callable(get_block_hash) or not callable(query_map):
+            raise ChainConnectionError(
+                "substrate cannot read payout registered hotkeys"
+            )
+        parent_block = payout.block - 1
+        if parent_block < 0:
+            return None
+        parent_hash = await get_block_hash(parent_block)
+        if not parent_hash:
+            raise ChainConnectionError("missing payout parent block hash")
+        rows = await query_map(
+            module="SubtensorModule",
+            storage_function="Keys",
+            params=[self.netuid],
+            block_hash=parent_hash,
+            fully_exhaust=True,
+        )
+        hotkeys: set[str] = set()
+        async for _, raw_hotkey in rows:
+            hotkey = getattr(raw_hotkey, "value", raw_hotkey)
+            if isinstance(hotkey, str) and hotkey:
+                hotkeys.add(hotkey)
+        if not hotkeys:
+            raise ChainConnectionError("missing payout registered hotkeys")
+        return frozenset(hotkeys)
+
     async def _resolve_backing(
         self, substrate: Any, binding: dict, payout: ChainMinerEmissionReceipt
     ) -> tuple[WinnerBacking, FinalizedWeightReceipt] | None:
@@ -978,7 +1025,6 @@ class SourceEmissionCollector:
             if pin_row is None:
                 return None
             pin = LedgerPin.from_row(pin_row)
-            expected = pin_expected_shares(pin_row)
         attempt = receipt.attempt
         if (
             attempt.commit_block != evidence.get("commit_block")
@@ -1026,6 +1072,14 @@ class SourceEmissionCollector:
             item.hotkey: item.value for item in consumed.weights
         }
         served = pin.context.get("served", {})
+        registered_hotkeys = await self._registered_hotkeys_for_payout(
+            substrate, payout, served=served
+        )
+        expected = pin_expected_shares(
+            pin,
+            registered_hotkeys=registered_hotkeys,
+            burn_hotkey=payout.owner_hotkey,
+        )
         burn = served.get("burn_share")
         # A served generator share pays generators the pin did not freeze; the
         # memory part still has to match, and the burn is either the
@@ -1037,6 +1091,7 @@ class SourceEmissionCollector:
                 pin,
                 burn_hotkey=payout.owner_hotkey,
                 generator_fraction=generator,
+                registered_hotkeys=registered_hotkeys,
             )
             for weights in (receipt.weights, actual)
         ):

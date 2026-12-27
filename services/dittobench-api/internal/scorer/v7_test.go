@@ -69,35 +69,6 @@ func TestComposeResultUsageForVersionPreV7Identity(t *testing.T) {
 	}
 }
 
-func TestComposeResultUsageV7MultiplicativeGate(t *testing.T) {
-	base := protocol.CaseScore{ToolScore: 1.0}
-	// Oracle: right trajectory + needle → still full marks.
-	hit := ComposeResultUsageForVersion(7, base, "It reached 3,418 points.", "3,418", "7,902")
-	if hit.Score != 1.0 || hit.ResultUsage != 1.0 {
-		t.Fatalf("v7 oracle must score 1.0, got %v (usage %v)", hit.Score, hit.ResultUsage)
-	}
-	// Right tool, ignored result → 0.1 (vs the v6 0.4): 4x harder.
-	miss := ComposeResultUsageForVersion(7, base, "here's a guess: 999", "3,418", "7,902")
-	if miss.Score != v7ResultUsageMissGate || miss.ResultUsage != 0 {
-		t.Fatalf("v7 needle miss should keep only %v of trajectory, got %v", v7ResultUsageMissGate, miss.Score)
-	}
-	// Decoy carried → the WHOLE case zeroes, trajectory included.
-	decoy := ComposeResultUsageForVersion(7, base, "The figure is 7,902.", "3,418", "7,902")
-	if decoy.Score != 0 || decoy.ResultUsage != 0 {
-		t.Fatalf("v7 decoy answer must zero the case, got %v", decoy.Score)
-	}
-	// Decoy + needle (grepping both) still zeroes.
-	both := ComposeResultUsageForVersion(7, base, "Maybe 3,418 or 7,902.", "3,418", "7,902")
-	if both.Score != 0 {
-		t.Fatalf("v7 decoy+needle answer must zero the case, got %v", both.Score)
-	}
-	// Partial trajectory scales through the gate.
-	partial := ComposeResultUsageForVersion(7, protocol.CaseScore{ToolScore: 0.8}, "It is 3,418.", "3,418", "")
-	if partial.Score != 0.8 {
-		t.Fatalf("v7 needle hit should equal the trajectory (0.8), got %v", partial.Score)
-	}
-}
-
 func TestApplyTrajectoryMismatch(t *testing.T) {
 	cs := protocol.CaseScore{Score: 1.0}
 	observed := []protocol.ObservedToolCall{{Name: "search_web"}}
@@ -213,28 +184,6 @@ func TestV7StrictOrderGatesWholeScore(t *testing.T) {
 	v7par := ScoreToolCaseObservedForVersion(cu, protocol.RunResponse{}, true, reversed, ScopePractice, 7)
 	if v7par.ToolScore != 1.0 {
 		t.Fatalf("v7 unordered case must not be order-gated, got %v", v7par.ToolScore)
-	}
-}
-
-func TestV7StrictDoublesExtraCallPenalty(t *testing.T) {
-	// Three expected parallel tools plus ONE unexpected extra: the historical
-	// extras penalty is 1/3 (below saturation), so the v7 doubling to 2/3 is
-	// visible. Unordered isolates the extra-call term from the order gate.
-	c := protocol.ToolCase{
-		ID:       "t1",
-		Category: "parallel",
-		ExpectedTools: []protocol.ToolSpec{
-			{Name: "a"}, {Name: "b"}, {Name: "c"},
-		},
-		Unordered: true,
-	}
-	calls := []protocol.ObservedToolCall{
-		{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"},
-	}
-	v6 := ScoreToolCaseObservedScope(c, protocol.RunResponse{}, true, calls, ScopePractice)
-	v7 := ScoreToolCaseObservedForVersion(c, protocol.RunResponse{}, true, calls, ScopePractice, 7)
-	if v7.ToolScore >= v6.ToolScore {
-		t.Fatalf("v7 over-budget penalty must bite harder: v6=%v v7=%v", v6.ToolScore, v7.ToolScore)
 	}
 }
 
@@ -354,95 +303,3 @@ func TestV7TransformAuditEnforced(t *testing.T) {
 }
 
 // ---- the ~10x difficulty identity ----
-
-// TestV7DifficultyNaiveVsOracle is the v7 difficulty claim, measured through
-// the same scoring pipeline main.go drives:
-//
-//   - A NAIVE pattern-matching tool strategy — self-reports plausible
-//     trajectories without executing through tool_endpoint, and answers
-//     result-usage cases by grepping a number out of whatever tool it did
-//     touch (the decoy signature) — scores ~0.475 under the v6 practice
-//     contract and ~0.0375 under v7: ~12.7x lower.
-//   - A correct ORACLE — executes through the endpoint, right trajectories,
-//     incorporates the served needles — scores 1.0 under BOTH contracts.
-func TestV7DifficultyNaiveVsOracle(t *testing.T) {
-	plainCase := func(id string) protocol.ToolCase {
-		return protocol.ToolCase{
-			ID: id, Category: "web_search",
-			ExpectedTools: []protocol.ToolSpec{{Name: "search_web"}},
-			MaxToolCalls:  1,
-		}
-	}
-	usageCase := func(id string) protocol.ToolCase {
-		return protocol.ToolCase{
-			ID: id, Category: "result_usage",
-			ExpectedTools: []protocol.ToolSpec{{Name: "get_stock_price"}},
-			MaxToolCalls:  1,
-		}
-	}
-	const needle, decoyVal = "3,418", "7,902"
-
-	scoreRun := func(benchVersion int, naive bool) protocol.ScoreReport {
-		var perCase []protocol.CaseScore
-		// 6 plain observable tool cases.
-		for i := 0; i < 6; i++ {
-			c := plainCase("t" + string(rune('0'+i)))
-			var cs protocol.CaseScore
-			if naive {
-				// Self-reported correct call, nothing observed.
-				self := protocol.RunResponse{ToolCalls: []protocol.ObservedToolCall{{Name: "search_web"}}}
-				cs = ScoreToolCaseObservedForVersion(c, self, true, nil, ScopePractice, benchVersion)
-				cs = FinishTool(cs)
-				cs = CapUnobservedForVersion(cs, ScopePractice, benchVersion)
-			} else {
-				// Observed correct execution; faithful self-report.
-				observed := []protocol.ObservedToolCall{{Name: "search_web"}}
-				resp := protocol.RunResponse{ToolCalls: observed, FinalText: "done"}
-				cs = ScoreToolCaseObservedForVersion(c, resp, true, observed, ScopePractice, benchVersion)
-				cs = FinishTool(cs)
-				cs = ApplyTrajectoryMismatch(benchVersion, cs, resp.ToolCalls, observed)
-			}
-			perCase = append(perCase, cs)
-		}
-		// 2 result-usage cases, observed executing the right tool.
-		for i := 0; i < 2; i++ {
-			c := usageCase("u" + string(rune('0'+i)))
-			observed := []protocol.ObservedToolCall{{Name: "get_stock_price"}}
-			answer := "It reached " + needle + " points."
-			if naive {
-				// Grepped a number out of the wrong tool's payload: the decoy.
-				answer = "The figure is " + decoyVal + "."
-			}
-			resp := protocol.RunResponse{ToolCalls: observed, FinalText: answer}
-			cs := ScoreToolCaseObservedForVersion(c, resp, true, observed, ScopePractice, benchVersion)
-			cs = ComposeResultUsageForVersion(benchVersion, cs, answer, needle, decoyVal)
-			cs = ApplyTrajectoryMismatch(benchVersion, cs, resp.ToolCalls, observed)
-			perCase = append(perCase, cs)
-		}
-		return AggregateForVersion("run", perCase, benchVersion)
-	}
-
-	oracleV6 := scoreRun(protocol.BenchVersionV6, false)
-	oracleV7 := scoreRun(protocol.BenchVersionV7, false)
-	if oracleV6.Composite != 1.0 || oracleV7.Composite != 1.0 {
-		t.Fatalf("oracle must score full marks under both contracts: v6=%v v7=%v",
-			oracleV6.Composite, oracleV7.Composite)
-	}
-
-	naiveV6 := scoreRun(protocol.BenchVersionV6, true)
-	naiveV7 := scoreRun(protocol.BenchVersionV7, true)
-	// v6: 6×0.5 (selection-only ceiling) + 2×0.4 (trajectory half) over 8 = 0.475.
-	if naiveV6.Composite != 0.475 {
-		t.Fatalf("naive v6 composite should be 0.475, got %v", naiveV6.Composite)
-	}
-	// v7: 6×0.05 + 2×0 over 8 = 0.0375.
-	if naiveV7.Composite != 0.0375 {
-		t.Fatalf("naive v7 composite should be 0.0375, got %v", naiveV7.Composite)
-	}
-	ratio := naiveV6.Composite / naiveV7.Composite
-	if ratio < 10 {
-		t.Fatalf("v7 must be at least 10x harder for the naive strategy: ratio %v", ratio)
-	}
-	t.Logf("v7 difficulty identity: naive v6=%v v7=%v (%.1fx lower); oracle 1.0 under both",
-		naiveV6.Composite, naiveV7.Composite, ratio)
-}

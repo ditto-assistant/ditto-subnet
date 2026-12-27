@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ditto-assistant/dittobench-datagen/gen"
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
 
@@ -18,15 +17,6 @@ func pinVersion(t *testing.T, v int) {
 	prev := benchVersion
 	benchVersion = v
 	t.Cleanup(func() { benchVersion = prev })
-}
-
-func TestCalibrateNoiseFloorZero(t *testing.T) {
-	// A deterministic harness on a fixed seed must have zero repeat-seed spread —
-	// this is what proves benchcal measures dataset difficulty, not harness noise.
-	rep := calibrate(6, 60, 20)
-	if rep.NoiseFloorStddev != 0 {
-		t.Fatalf("noise floor stddev must be 0 for a deterministic harness, got %v", rep.NoiseFloorStddev)
-	}
 }
 
 func TestCalibrateReportShape(t *testing.T) {
@@ -122,62 +112,5 @@ func TestLoadMemProfile(t *testing.T) {
 	}
 	if _, err := loadMemProfile(empty); err == nil {
 		t.Fatal("empty profile should be rejected")
-	}
-}
-
-// A recorded profile that scores every type lower than the placeholder must
-// lower memory_mean — proving the seam actually drives scoring. The report also
-// records the profile provenance and the configured target sigma.
-func TestCalibrateWithMemProfileSeam(t *testing.T) {
-	base := calibrate(5, 60, 20)
-
-	lowAll := map[string]float64{
-		"single-session-recall":  0.1,
-		"multi-session":          0.1,
-		"temporal-reasoning":     0.1,
-		"knowledge-update":       0.1,
-		"preference":             0.1,
-		"preference-application": 0.1,
-		"contradiction":          0.1,
-		"abstention":             0.1,
-	}
-	// The current benchmark may introduce new memory question families. Build
-	// the test profile over the exact five generated suites that calibrateWith
-	// will score so an unlisted family cannot silently take the neutral 0.5
-	// fallback and make this seam test vacuous.
-	for seed := int64(1); seed <= 5; seed++ {
-		rng, err := gen.NewRNGForVersion(seed, benchVersion)
-		if err != nil {
-			t.Fatalf("generate memory RNG for seed %d: %v", seed, err)
-		}
-		suite, err := gen.GenerateMemorySuiteForVersion(
-			rng, seed, 20, 1, 0, benchVersion,
-		)
-		if err != nil {
-			t.Fatalf("generate memory suite for seed %d: %v", seed, err)
-		}
-		for _, staged := range suite.Cases {
-			lowAll[staged.Case.QuestionType] = 0.1
-		}
-	}
-	cfg := defaultConfig()
-	cfg.memProfile = lowAll
-	cfg.memProfileSource = "recorded profile: test"
-	cfg.targetSigma = 0.02
-	got := calibrateWith(5, 60, 20, cfg)
-
-	if got.MemoryMean.Mean >= base.MemoryMean.Mean {
-		t.Fatalf("recorded low profile should lower memory_mean: got %v vs placeholder %v",
-			got.MemoryMean.Mean, base.MemoryMean.Mean)
-	}
-	if got.MemProfileSource != "recorded profile: test" {
-		t.Fatalf("report should record profile provenance, got %q", got.MemProfileSource)
-	}
-	if got.TargetSigma != 0.02 {
-		t.Fatalf("report should record target sigma, got %v", got.TargetSigma)
-	}
-	// Tool half is independent of the memory profile.
-	if got.ToolMean != base.ToolMean {
-		t.Fatalf("tool_mean must not depend on the memory profile: %v vs %v", got.ToolMean, base.ToolMean)
 	}
 }

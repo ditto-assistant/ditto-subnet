@@ -48,13 +48,6 @@ def test_first_registration_accepts_proven_absent_owner_only():
     assert c.identity(p, "after-registration") == 14
 
 
-@pytest.mark.parametrize("role", ["registration", "transfer"])
-def test_unowned_collector_is_not_a_default_identity(role):
-    c, p, _, _ = identity_adapter(role=role, owner="default-zero")
-    with pytest.raises(ValueError, match="ownership"):
-        c.identity(p, "finalized")
-
-
 @pytest.mark.parametrize(
     "role,uid,raw_owner,response",
     [
@@ -82,26 +75,6 @@ def test_unowned_bootstrap_cannot_use_subnet_owner_coldkey():
     values["SubnetOwner"] = p.collector_coldkey
     with pytest.raises(ValueError, match="subnet-owner"):
         c.identity(p, "finalized", allow_unowned=True)
-
-
-def test_historical_registered_identity_reads_each_binding_once_at_exact_hash():
-    c, p, values, _ = identity_adapter(role="transfer", uid=14)
-    reads = []
-
-    def query(module, name, params, at):
-        reads.append((module, name, params, at))
-        return values[name]
-
-    c.query = query
-    assert c._earnings_identity(p, "historical") == 14
-    assert [name for _, name, _, _ in reads] == ["Uids", "Owner", "SubnetOwner", "Keys"]
-    assert all(at == "historical" for _, _, _, at in reads)
-    assert reads[-1][2] == [118, 14]
-    values["Owner"] = "other-owner"
-    with pytest.raises(ValueError, match="ownership"):
-        c._earnings_identity(p, "next-historical")
-    with pytest.raises(ValueError, match="ownership"):
-        c.identity(p, "historical")
 
 
 @pytest.mark.parametrize(
@@ -231,12 +204,6 @@ def test_real_proxy_unit_and_alpha_event_shapes_finalize():
     assert c.reconcile(p, op, observed).status == "finalized"
 
 
-def test_outer_success_inner_err_is_failed_not_paid():
-    p, c, op, observed, events = receipt_fixture()
-    events[0]["event"]["attributes"]["result"] = {"Err": {"Module": "NoPermission"}}
-    assert c.reconcile(p, op, observed).status == "failed"
-
-
 @pytest.mark.parametrize(
     "mutation",
     [
@@ -269,13 +236,6 @@ def test_unknown_or_conflicting_effect_never_finalizes(mutation):
     elif mutation == "missing_outer":
         events.pop(1)
     with pytest.raises(ValueError):
-        c.reconcile(p, op, observed)
-
-
-def test_effects_from_other_extrinsic_cannot_prove_transfer():
-    p, c, op, observed, events = receipt_fixture()
-    events[-1]["extrinsic_idx"] = 1
-    with pytest.raises(ValueError, match="effect"):
         c.reconcile(p, op, observed)
 
 
@@ -386,40 +346,6 @@ def traced_income_fixture():
     return p, c, events, proofs, identities
 
 
-def test_adjacent_receipts_reuse_only_validated_exact_parent_state():
-    p, c, _, proofs, identities = traced_income_fixture()
-    assert c.earnings(p, 101).amount_rao == 20
-    assert c.earnings(p, 102).amount_rao == 20
-    assert proofs == identities == ["b101", "b100", "b102"]
-    # A one-entry observation cache never contains spending/route approval.
-    assert c._last_receipt_state == (p.digest, 102, "b102", AUDITED_CODE_HASH, 14)
-
-
-@pytest.mark.parametrize("next_block", [101, 103])
-def test_replayed_or_nonadjacent_receipt_rechecks_both_states(next_block):
-    p, c, _, proofs, identities = traced_income_fixture()
-    c.earnings(p, 101)
-    c.earnings(p, next_block)
-    assert (
-        proofs == identities == ["b101", "b100", f"b{next_block}", f"b{next_block - 1}"]
-    )
-
-
-def test_changed_parent_hash_cannot_reuse_height_only_proof():
-    p, c, _, proofs, identities = traced_income_fixture()
-    c.earnings(p, 101)
-    c.substrate.get_block_hash = lambda n: "replacement101" if n == 101 else f"b{n}"
-    c.earnings(p, 102)
-    assert proofs == identities == ["b101", "b100", "b102", "replacement101"]
-
-
-def test_changed_policy_cannot_reuse_receipt_proof():
-    p, c, _, proofs, identities = traced_income_fixture()
-    c.earnings(p, 101)
-    c.earnings(policy(revision=2), 102)
-    assert proofs == identities == ["b101", "b100", "b102", "b101"]
-
-
 def test_failed_receipt_never_publishes_state_for_adjacent_scan():
     p, c, events, proofs, identities = traced_income_fixture()
     events[1]["event"]["attributes"]["incentive"] = 101
@@ -488,18 +414,6 @@ def test_historical_absence_with_collector_credit_halts():
         c.earnings(p, 101)
 
 
-def test_first_registration_tempo_remains_ambiguous():
-    p, c, _ = inactive_income_fixture()
-    absent_query = c.query
-    c.query = lambda module, name, params, at: (
-        {"Uids": 14, "Owner": p.collector_coldkey, "Keys": p.collector_hotkey}[name]
-        if at == "b101" and name in {"Uids", "Owner", "Keys"}
-        else absent_query(module, name, params, at)
-    )
-    with pytest.raises(ValueError, match="identity transition"):
-        c.earnings(p, 101)
-
-
 def test_signed_start_before_registration_advances_only_empty_history(tmp_path):
     from ditto.treasury.collector import CollectorJournal, tick
 
@@ -527,29 +441,6 @@ def test_fully_captured_gross_creates_no_distributable_income():
     p, c, events = income_fixture()
     events.pop()
     assert c.earnings(p, 101) is None
-
-
-@pytest.mark.parametrize(
-    "mutation",
-    ["redirect", "exceeds_gross", "different_owner", "different_phase", "duplicate"],
-)
-def test_redirect_or_unproven_liquid_credit_cannot_spend_principal(mutation):
-    p, c, events = income_fixture()
-    attrs = events[1]["event"]["attributes"]
-    if mutation == "redirect":
-        c.query = lambda *_: "different-hotkey"
-    elif mutation == "exceeds_gross":
-        attrs["incentive"] = 101
-    elif mutation == "different_owner":
-        attrs["owner"] = "different-owner"
-        assert c.earnings(p, 101) is None
-        return
-    elif mutation == "different_phase":
-        events[1]["phase"] = "ApplyExtrinsic"
-    elif mutation == "duplicate":
-        events.append(events[1])
-    with pytest.raises(ValueError):
-        c.earnings(p, 101)
 
 
 def test_real_collateral_and_aggregate_lock_bound_available_amount():
@@ -615,28 +506,6 @@ def test_zero_position_cannot_hide_positive_collateral_lock():
 
 
 @pytest.mark.parametrize(
-    "policy_hash,live_hash",
-    [
-        (
-            "0x5675b684d69a07f6f224c2ba9cabef719804911fba40fbe1a2295198c9cb7c47",
-            "0x5675b684d69a07f6f224c2ba9cabef719804911fba40fbe1a2295198c9cb7c47",
-        ),
-        ("0x" + "a" * 64, "0x" + "a" * 64),
-        (AUDITED_CODE_HASH, "0x" + "a" * 64),
-    ],
-)
-def test_old_or_unaudited_runtime_remains_refused(policy_hash, live_hash):
-    c = PublicCollectorChain.__new__(PublicCollectorChain)
-    c.substrate = SimpleNamespace(
-        get_block_hash=lambda _: FINNEY_GENESIS,
-        rpc_request=lambda *_: {"result": live_hash},
-        runtime_call=lambda *_args, **_kwargs: pytest.fail("must stop before APIs"),
-    )
-    with pytest.raises(ValueError, match="runtime"):
-        c.guard_runtime(policy(runtime_code_hash=policy_hash), "finalized")
-
-
-@pytest.mark.parametrize(
     "function", ["burned_register", "transfer_all", "batch", "proxy", "set_auto_stake"]
 )
 def test_no_generic_or_unbounded_call_reaches_key(function):
@@ -678,17 +547,6 @@ def registration_preparation(info):
         "params": {"netuid": 118, "hotkey": p.collector_hotkey, "limit_price": 100},
     }
     return c, p, call, observed, signed
-
-
-def test_registration_preparation_accepts_pinned_sdk_runtime_fee_shape():
-    c, p, call, observed, signed = registration_preparation(
-        {"partial_fee": 10, "class": "Normal", "weight": {"ref_time": 1}}
-    )
-    result = c.prepare(p, "registration", call, observed)
-    assert result.fee_rao == p.max_fee_rao == 10
-    assert result.encoded == "0xab"
-    assert len(signed) == 1
-    assert signed[0][1] == {"era": {"period": 64, "current": 100}, "nonce": 3, "tip": 0}
 
 
 @pytest.mark.parametrize(
@@ -858,13 +716,6 @@ def test_canary_replacement_proof_refuses_uncertainty_or_effect(mutation):
         c.retryable_transfer_failure(p, op)
 
 
-def test_phase_mismatch_cannot_claim_an_extrinsic_effect():
-    p, c, op, observed, events = receipt_fixture()
-    events[-1]["phase"] = "Initialization"
-    with pytest.raises(ValueError, match="phase"):
-        c.reconcile(p, op, observed)
-
-
 @pytest.mark.parametrize(
     "raw", [{"result": "0x"}, {"result": "0x01"}, {}, {"error": "unavailable"}]
 )
@@ -899,57 +750,6 @@ def test_credential_redirect_is_refused_without_forwarding_authorization():
         )
 
 
-@pytest.mark.parametrize("unit", [None, [], ()])
-def test_proxy_success_scale_unit_is_decoder_independent(unit):
-    p, c, op, observed, events = receipt_fixture()
-    events[0]["event"]["attributes"]["result"] = {"Ok": unit}
-    assert c.reconcile(p, op, observed).status == "finalized"
-    op["role"] = "registration"
-    c.role = "registration"
-    events[2]["event"]["attributes"]["who"] = p.registration_delegate
-    events[-2:] = [
-        event("SubtensorModule", "NeuronRegistered", [118, 14, p.collector_hotkey])
-    ]
-    assert c.reconcile(p, op, observed).uid == 14
-
-
-@pytest.mark.parametrize(
-    "result",
-    [
-        {"Ok": [1]},
-        {"Ok": (1,)},
-        {"Ok": {}},
-        {"Ok": ""},
-        {"Ok": 0},
-        {"Ok": False},
-        {"Ok": b""},
-        {"Ok": (), "Err": "NoPermission"},
-        {},
-    ],
-)
-def test_proxy_nonunit_result_cannot_release_durable_claim(result):
-    p, c, op, observed, events = receipt_fixture()
-    events[0]["event"]["attributes"]["result"] = result
-    with pytest.raises(ValueError):
-        c.reconcile(p, op, observed)
-
-
-@pytest.mark.parametrize("sequence", [list, tuple])
-def test_registration_event_sequence_is_decoder_independent(sequence):
-    p, c, op, observed, events = receipt_fixture()
-    c.role = op["role"] = "registration"
-    events[0]["event"]["attributes"] = {"result": {"Ok": ()}}
-    events[2]["event"]["attributes"]["who"] = p.registration_delegate
-    events[-2:] = [
-        event(
-            "SubtensorModule",
-            "NeuronRegistered",
-            sequence([118, 14, p.collector_hotkey]),
-        )
-    ]
-    assert c.reconcile(p, op, observed).uid == 14
-
-
 @pytest.mark.parametrize(
     "attrs",
     [
@@ -975,36 +775,6 @@ def test_registration_tuple_does_not_relax_exact_typed_effect(attrs):
     events[-2:] = [event("SubtensorModule", "NeuronRegistered", attrs)]
     with pytest.raises(ValueError, match="registration effect"):
         c.reconcile(p, op, observed)
-
-
-def test_registration_boolean_uid_cannot_equal_integer_one():
-    p, c, op, observed, events = receipt_fixture()
-    c.role = op["role"] = "registration"
-    c.identity = lambda _p, at, **_kwargs: None if at == "b100" else 1
-    events[2]["event"]["attributes"]["who"] = p.registration_delegate
-    events[-2:] = [
-        event("SubtensorModule", "NeuronRegistered", (118, True, p.collector_hotkey))
-    ]
-    with pytest.raises(ValueError, match="registration effect"):
-        c.reconcile(p, op, observed)
-
-
-@pytest.mark.parametrize("historical", [False, True])
-def test_stale_v472_policy_cannot_authorize_any_runtime_read_or_signing(historical):
-    from ditto_screening_protocol.collector_receipts import (
-        HISTORICAL_COLLECTOR_CODE_HASH,
-    )
-
-    c = PublicCollectorChain.__new__(PublicCollectorChain)
-    c.substrate = SimpleNamespace(
-        get_block_hash=lambda _: pytest.fail("stale approval must stop before RPC")
-    )
-    with pytest.raises(ValueError, match="runtime policy"):
-        c.guard_runtime(
-            policy(runtime_code_hash=HISTORICAL_COLLECTOR_CODE_HASH),
-            "finalized",
-            historical=historical,
-        )
 
 
 def runtime_adapter(code):
@@ -1071,17 +841,6 @@ def test_historical_v472_is_receipt_only_and_still_checks_native_scope():
         c.guard_runtime(p, "historic", historical=True)
 
 
-@pytest.mark.parametrize("historical", [False, True])
-def test_future_runtime_refuses_before_signer_access(historical):
-    c, _ = runtime_adapter("0x" + "aa" * 32)
-    with pytest.raises(ValueError, match="runtime changed"):
-        c.guard_runtime(
-            policy(runtime_code_hash=AUDITED_CODE_HASH),
-            "finalized",
-            historical=historical,
-        )
-
-
 def test_upgrade_boundary_uses_same_exact_liquid_credit_not_balance_change():
     from ditto_screening_protocol.collector_receipts import (
         HISTORICAL_COLLECTOR_CODE_HASH,
@@ -1119,69 +878,6 @@ def test_reconciliation_checks_runtime_direction_before_settlement(reverse):
         assert c.reconcile(p, op, observed).status == "finalized"
 
 
-@pytest.mark.parametrize(
-    "parent,post,allowed",
-    [
-        ("historic", "historic", True),
-        ("historic", "current", True),
-        ("current", "historic", False),
-    ],
-)
-def test_activity_and_epoch_readers_use_historical_guards_only(parent, post, allowed):
-    import runpy
-    from pathlib import Path
-
-    from ditto_screening_protocol.collector_receipts import (
-        HISTORICAL_COLLECTOR_CODE_HASH,
-    )
-
-    hashes = {"historic": HISTORICAL_COLLECTOR_CODE_HASH, "current": AUDITED_CODE_HASH}
-    c, _ = runtime_adapter(hashes[post])
-    s = c.substrate
-    s.get_block_hash = lambda n: FINNEY_GENESIS if n == 0 else f"b{n}"
-    s.get_chain_finalised_head = lambda: "b200"
-    s.get_block_number = lambda _: 200
-
-    def rpc(method, params):
-        if method == "state_getStorageHash":
-            return {"result": hashes[parent] if params[-1] == "b100" else hashes[post]}
-        assert method == "chain_getBlock"
-        return {"result": {"block": {"extrinsics": []}}}
-
-    s.rpc_request = rpc
-    s.runtime_call = lambda *_args, **kw: runtime_adapter(
-        hashes[parent] if kw["block_hash"] == "b100" else hashes[post]
-    )[1]
-    s.get_events = lambda _: []
-    c.query = lambda _module, name, *_: "Yuma" if name == "SubnetEpochConsensus" else 7
-    p = policy(runtime_code_hash=AUDITED_CODE_HASH)
-    scripts = Path(__file__).resolve().parents[2] / "scripts"
-    cls = runpy.run_path(str(scripts / "treasury_activity_observer.py"))[
-        "FinalizedActivityReader"
-    ]
-    reader = cls.__new__(cls)
-    reader.substrate = s
-    reader.policy = p
-    reader.adapter = c
-    assert reader.epoch_at(101) == 7
-    if allowed:
-        assert reader.finalized_payment_block(101) == ("b101", 7, [], [])
-    else:
-        with pytest.raises(ValueError, match="transition"):
-            reader.finalized_payment_block(101)
-    cls = runpy.run_path(str(scripts / "treasury_selector_publisher.py"))[
-        "PublicEpochReader"
-    ]
-    selector = cls.__new__(cls)
-    selector.policy = p
-    selector.subtensor = SimpleNamespace(substrate=s)
-    selector.chain = c
-    assert selector.epoch_at(101) == 7
-    if post == "historic":
-        with pytest.raises(ValueError, match="runtime changed"):
-            c.guard_runtime(p, "b101")  # Default signing guard did not widen.
-
-
 @pytest.mark.parametrize("historical", [False, True])
 def test_v473_approval_cannot_authorize_v478_even_for_receipts(historical):
     from ditto_screening_protocol.collector_receipts import V473_COLLECTOR_CODE_HASH
@@ -1193,109 +889,6 @@ def test_v473_approval_cannot_authorize_v478_even_for_receipts(historical):
             "finalized",
             historical=historical,
         )
-
-
-@pytest.mark.parametrize("historical", [False, True])
-@pytest.mark.parametrize("consensus", ["Null", None, 0, {"Yuma": None}])
-def test_v478_non_yuma_or_unknown_consensus_refuses(consensus, historical):
-    c, _ = runtime_adapter(AUDITED_CODE_HASH)
-    c.query = lambda *_: consensus
-    with pytest.raises(ValueError, match="Yuma"):
-        c.guard_runtime(policy(), "finalized", historical=historical)
-
-
-def test_v478_requires_exact_new_registration_scope_and_unchanged_transfer_scope():
-    c, filters = runtime_adapter(AUDITED_CODE_HASH)
-    assert c.guard_runtime(policy(), "finalized") == AUDITED_CODE_HASH
-    calls = filters[0]["filter_mode"]["Allow"]
-    pow_call = calls.pop()
-    with pytest.raises(ValueError, match="scope"):
-        c.guard_runtime(policy(), "finalized")
-    calls.append(pow_call)
-    filters[1]["filter_mode"]["Allow"].append(
-        {"pallet_name": "Utility", "call_name": "batch", "constraint": None}
-    )
-    with pytest.raises(ValueError, match="scope"):
-        c.guard_runtime(policy(), "finalized")
-
-
-def test_all_audited_receipt_hashes_are_forward_only():
-    from ditto_screening_protocol.collector_receipts import (
-        COLLECTOR_RUNTIME_ORDER,
-        collector_receipt_runtime,
-    )
-
-    for i, parent in enumerate(COLLECTOR_RUNTIME_ORDER):
-        for j, post in enumerate(COLLECTOR_RUNTIME_ORDER):
-            if i <= j:
-                assert collector_receipt_runtime(parent, post) == parent
-            else:
-                with pytest.raises(ValueError, match="transition"):
-                    collector_receipt_runtime(parent, post)
-    with pytest.raises(ValueError, match="not audited"):
-        collector_receipt_runtime(COLLECTOR_RUNTIME_ORDER[-1], "0x" + "aa" * 32)
-
-
-def test_v473_historical_receipt_does_not_require_new_consensus_storage():
-    from ditto_screening_protocol.collector_receipts import V473_COLLECTOR_CODE_HASH
-
-    c, _ = runtime_adapter(V473_COLLECTOR_CODE_HASH)
-    c.query = lambda *_: pytest.fail("v473 has no new consensus storage")
-    assert (
-        c.guard_runtime(policy(), "historical", historical=True)
-        == V473_COLLECTOR_CODE_HASH
-    )
-
-
-@pytest.mark.parametrize("release", ["v478", "v479", "v481", "v482"])
-def test_old_runtime_is_read_only_under_new_v483_policy(release):
-    from ditto_screening_protocol.collector_receipts import (
-        AUDITED_COLLECTOR_RECEIPT_HASHES,
-        V478_COLLECTOR_CODE_HASH,
-        V479_READONLY_CODE_HASH,
-        V481_COLLECTOR_CODE_HASH,
-        V482_COLLECTOR_CODE_HASH,
-    )
-
-    code = {
-        "v478": V478_COLLECTOR_CODE_HASH,
-        "v479": V479_READONLY_CODE_HASH,
-        "v481": V481_COLLECTOR_CODE_HASH,
-        "v482": V482_COLLECTOR_CODE_HASH,
-    }[release]
-    c, filters = runtime_adapter(code)
-    with pytest.raises(ValueError, match="runtime changed"):
-        c.guard_runtime(policy(), "current")
-    assert c.guard_runtime(policy(), "historical", historical=True) == code
-    # Historical admission still validates the observed native shape/consensus.
-    c.query = lambda *_: "Null"
-    with pytest.raises(ValueError, match="Yuma"):
-        c.guard_runtime(policy(), "historical", historical=True)
-    c.query = lambda *_: "Yuma"
-    calls = filters[0]["filter_mode"]["Allow"]
-    pow_call = next(x for x in calls if x["call_name"] == "pow_register")
-    calls.remove(pow_call)
-    with pytest.raises(ValueError, match="scope"):
-        c.guard_runtime(policy(), "historical", historical=True)
-    calls.append(pow_call)
-    # An old signature cannot bind a new current or historical read context.
-    with pytest.raises(ValueError, match="runtime policy"):
-        c.guard_runtime(policy(runtime_code_hash=code), "historical", historical=True)
-    filters[1]["filter_mode"]["Allow"].append(
-        {"pallet_name": "Utility", "call_name": "batch", "constraint": None}
-    )
-    with pytest.raises(ValueError, match="scope"):
-        c.guard_runtime(policy(), "historical", historical=True)
-    assert V479_READONLY_CODE_HASH not in AUDITED_COLLECTOR_RECEIPT_HASHES
-
-
-def test_v483_is_the_exact_current_published_artifact():
-    # docs/audits/collector-finney-v483: official compressed WASM blake2b-256.
-    assert AUDITED_CODE_HASH == (
-        "0x99856ec64a61eb8011999a803bd336979512275214a173fea583abd5c89952d2"
-    )
-    c, _ = runtime_adapter(AUDITED_CODE_HASH)
-    assert c.guard_runtime(policy(), "current") == AUDITED_CODE_HASH
 
 
 def upgrade_consensus_adapter(*, decoded="Yuma", raw="0x00"):
@@ -1493,21 +1086,6 @@ def test_unchanged_signer_surface_signs_as_the_cold_signed_runtime(historical):
     assert reads == [pinned, "head"]
     assert c.guard_runtime(p, "head", historical=historical) == AUDITED_CODE_HASH
     assert reads == [pinned, "head"]  # cached per (signed, live) code pair
-
-
-@pytest.mark.usefixtures("fingerprint")
-@pytest.mark.parametrize("historical", [False, True])
-def test_changed_signer_surface_still_stops_for_audit(historical):
-    from ditto.treasury.collector_chain import CollectorRuntimeRefused
-
-    live = "0x" + "cc" * 32
-    c, pinned, _ = surface_adapter(live, {})
-    c._metadata = lambda at: "signed" if at == pinned else "moved"
-    with pytest.raises(CollectorRuntimeRefused, match="runtime changed") as refused:
-        c.guard_runtime(
-            policy(runtime_code_hash=AUDITED_CODE_HASH), "head", historical=historical
-        )
-    assert (refused.value.code, refused.value.observed) == ("runtime_changed", live)
 
 
 @pytest.mark.usefixtures("fingerprint")

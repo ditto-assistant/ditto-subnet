@@ -35,6 +35,8 @@ class RuntimeEnvelope:
     container_start_seconds: int
     healthy_within_seconds: int
     seed_call_seconds: int
+    seed_cumulative_seconds: int
+    generator_round_seed_cumulative_seconds: int
     case_call_seconds: int
     run_wall_seconds: int
     lease_ttl_minutes: int
@@ -67,6 +69,17 @@ class RuntimeEnvelope:
             single_slot_headroom_mib=self.single_slot_headroom_mib,
         )
 
+    def host_memory_required_mib(
+        self, slots: int, sandbox_memory_limit_mib: int
+    ) -> int:
+        """Least host memory :meth:`memory_admitted_slots` admits ``slots`` on."""
+        return required_host_memory_mib(
+            slots,
+            sandbox_memory_limit_mib,
+            reserve_mib=self.host_memory_reserve_mib,
+            single_slot_headroom_mib=self.single_slot_headroom_mib,
+        )
+
 
 def admitted_slots(
     host_memory_mib: int,
@@ -91,6 +104,27 @@ def admitted_slots(
     return slots
 
 
+def required_host_memory_mib(
+    slots: int,
+    sandbox_memory_limit_mib: int,
+    *,
+    reserve_mib: int,
+    single_slot_headroom_mib: int,
+) -> int:
+    """The least host memory :func:`admitted_slots` admits ``slots`` slots on.
+
+    The exact inverse, so the fix path a validator operator is told ("this host
+    needs N MiB for M slots") can never disagree with what admission enforces.
+    """
+    if slots <= 0:
+        return 0
+    required = slots * sandbox_memory_limit_mib + reserve_mib
+    if slots == 1:
+        # The one-slot floor keeps a host in the quorum below the reserve.
+        required = min(required, sandbox_memory_limit_mib + single_slot_headroom_mib)
+    return required
+
+
 @cache
 def runtime_envelope() -> RuntimeEnvelope:
     raw = json.loads(ENVELOPE_PATH.read_text(encoding="utf-8"))
@@ -108,6 +142,10 @@ def runtime_envelope() -> RuntimeEnvelope:
         container_start_seconds=int(timing["container_start_seconds"]),
         healthy_within_seconds=int(timing["healthy_within_seconds"]),
         seed_call_seconds=int(timing["seed_call_seconds"]),
+        seed_cumulative_seconds=int(timing["seed_cumulative_seconds"]),
+        generator_round_seed_cumulative_seconds=int(
+            timing["generator_round_seed_cumulative_seconds"]
+        ),
         case_call_seconds=int(timing["case_call_seconds"]),
         run_wall_seconds=int(timing["run_wall_seconds"]),
         lease_ttl_minutes=int(timing["lease_ttl_minutes"]),

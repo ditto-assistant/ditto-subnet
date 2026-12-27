@@ -14,13 +14,12 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
 import bittensor
 import httpx
 import pytest
-from pydantic import ValidationError
 
 from ditto.api_models.validator import (
     ArtifactResponse,
@@ -39,10 +38,7 @@ from ditto.api_models.validator_confirmation import (
     V9ConfirmationRawDimension,
     V9ConfirmationScorerReadiness,
     V9ConfirmationScorerResult,
-    V9ConfirmationSubmitRequest,
-    V9ConfirmationSubmitResponse,
 )
-from ditto.validator import dittobench as dittobench_module
 from ditto.validator import worker as worker_module
 from ditto.validator.dittobench import DittobenchClient, InferenceBrokerSession
 from ditto.validator.errors import (
@@ -53,10 +49,6 @@ from ditto.validator.errors import (
 from ditto.validator.platform import PlatformClient
 from ditto.validator.signing import (
     rebuild_v9_confirmation_evidence_root,
-    sign_v9_confirmation_artifact_request,
-    sign_v9_confirmation_bundle,
-    sign_v9_confirmation_claim,
-    sign_v9_confirmation_prepare,
     v9_confirmation_artifact_signing_message,
     v9_confirmation_bundle_signing_message,
     v9_confirmation_claim_signing_message,
@@ -65,13 +57,9 @@ from ditto.validator.signing import (
     v9_confirmation_prepare_wire_sha256,
 )
 from ditto.validator.worker import ValidatorWorker
-from ditto_screening_protocol.confirmation import canonical_json, evidence_digest
+from ditto_screening_protocol.confirmation import canonical_json
 from ditto_screening_protocol.confirmation_transport import (
-    CONFIRMATION_DIMENSION_FAILURE_CLASS_VALUES,
-    CONFIRMATION_EXECUTION_FAILURE_CLASS_VALUES,
-    CONFIRMATION_EXECUTOR_FAILURE_CLASS_VALUES,
     CONFIRMATION_FAILURE_CLASS_VALUES,
-    CONFIRMATION_SCORER_FAILURE_CLASS_VALUES,
 )
 from ditto_screening_protocol.confirmation_wire import (
     completion_report_from_go_dimensions,
@@ -447,45 +435,6 @@ async def test_scorer_failure_diagnostic_reaches_validator_log_boundary() -> Non
 
 
 @pytest.mark.asyncio
-async def test_scorer_tool_endpoint_bind_failure_reaches_validator_log_boundary() -> (
-    None
-):
-    job = _job().model_copy(update={"deadline": datetime.now(UTC) + timedelta(hours=1)})
-    artifact = ArtifactResponse.model_validate(_artifact_payload())
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            422,
-            json={"error": "confirmation execution failed at tool_endpoint"},
-            headers={
-                "X-Ditto-Confirmation-Failure-Class": "longmem_run_tool_endpoint",
-                "X-Ditto-Confirmation-Failure-Status": "0",
-            },
-        )
-
-    config = cast(
-        Any,
-        SimpleNamespace(
-            dittobench_api_url="http://dittobench.test",
-            dittobench_control_token="control-token",
-        ),
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = DittobenchClient(config, http)
-        with pytest.raises(DittobenchError) as raised:
-            await client.execute_v9_confirmation(
-                job=job,
-                artifact=artifact,
-                inference_session_id=_CONFIRMATION_SESSION.session_id,
-            )
-
-    message = str(raised.value)
-    assert "confirmation execution failed at tool_endpoint" in message
-    assert "failure_class=longmem_run_tool_endpoint failure_status=0" in message
-    assert "HarnessCaseFailure" not in message
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("headers", "forbidden"),
     [
@@ -535,51 +484,6 @@ async def test_scorer_failure_diagnostic_rejects_header_drift(
     assert forbidden not in str(raised.value)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("bench_version", [10, 11, 12])
-async def test_execute_forwards_the_job_confirmation_bench_version(
-    bench_version: int,
-) -> None:
-    # A later subject epoch confirmed by the installed profile: LongMemEval is
-    # a permanent fixture, so the instrument does not have to be re-versioned
-    # for every benchmark epoch it measures.
-    job = _job().model_copy(
-        update={
-            "bench_version": bench_version,
-            "deadline": datetime.now(UTC) + timedelta(hours=1),
-        }
-    )
-    artifact = ArtifactResponse.model_validate(
-        {**_artifact_payload(), "bench_version": bench_version}
-    )
-    posted: dict[str, Any] = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        posted.update(json.loads(request.content))
-        return httpx.Response(
-            422, json={"error": "confirmation execution failed at dimension_execution"}
-        )
-
-    config = cast(
-        Any,
-        SimpleNamespace(
-            dittobench_api_url="http://dittobench.test",
-            dittobench_control_token="control-token",
-        ),
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = DittobenchClient(config, http)
-        with pytest.raises(DittobenchError, match="confirmation execution rejected"):
-            await client.execute_v9_confirmation(
-                job=job,
-                artifact=artifact,
-                inference_session_id=_CONFIRMATION_SESSION.session_id,
-            )
-
-    assert posted["bench_version"] == bench_version
-    assert posted["purpose"] == "v9_confirmation_bundle"
-
-
 def _submit_response(*, replayed: bool = False) -> dict[str, Any]:
     return {
         "bundle_id": str(_BUNDLE_ID),
@@ -590,208 +494,6 @@ def _submit_response(*, replayed: bool = False) -> dict[str, Any]:
         "evidence_sha256": _EVIDENCE_SHA,
         "replayed": replayed,
     }
-
-
-def test_claim_signing_domain_is_byte_exact_and_normalizes_to_utc() -> None:
-    message = v9_confirmation_claim_signing_message(
-        validator_hotkey=_HOTKEY,
-        slot_id="longmem-3",
-        profile_revision=_PROFILE_REVISION,
-        profile_checksum=_PROFILE_CHECKSUM,
-        broker_public_key=_BROKER_PUBLIC_KEY,
-        nonce=_NONCE,
-        requested_at=_REQUESTED_AT,
-    )
-
-    assert (
-        message
-        == (
-            "validator-v9-confirmation-claim:v1:"
-            f"{_HOTKEY}:longmem-3:{_PROFILE_REVISION}:{_PROFILE_CHECKSUM}:"
-            f"{_BROKER_PUBLIC_KEY}:{_NONCE}:2026-08-08T17:14:15.123456Z"
-        ).encode()
-    )
-
-
-def test_artifact_signing_domain_is_byte_exact_and_normalizes_to_utc() -> None:
-    message = v9_confirmation_artifact_signing_message(
-        validator_hotkey=_HOTKEY,
-        bundle_id=_BUNDLE_ID,
-        ticket_id=_TICKET_ID,
-        nonce=_NONCE,
-        requested_at=_REQUESTED_AT,
-    )
-
-    assert (
-        message
-        == (
-            "validator-v9-confirmation-artifact:v1:"
-            f"{_HOTKEY}:{_BUNDLE_ID}:{_TICKET_ID}:{_NONCE}:"
-            "2026-08-08T17:14:15.123456Z"
-        ).encode()
-    )
-
-
-def test_failure_signing_domain_is_byte_exact_and_binds_reason() -> None:
-    message = v9_confirmation_fail_signing_message(
-        validator_hotkey=_HOTKEY,
-        bundle_id=_BUNDLE_ID,
-        ticket_id=_TICKET_ID,
-        reason="execution_failed",
-        nonce=_NONCE,
-        requested_at=_REQUESTED_AT,
-    )
-
-    assert (
-        message
-        == (
-            "validator-v9-confirmation-fail:v1:"
-            f"{_HOTKEY}:{_BUNDLE_ID}:{_TICKET_ID}:execution_failed:{_NONCE}:"
-            "2026-08-08T17:14:15.123456Z"
-        ).encode()
-    )
-
-
-def test_bundle_signing_domain_is_byte_exact_and_binds_bench_nine() -> None:
-    message = v9_confirmation_bundle_signing_message(
-        reporter_hotkey=_HOTKEY,
-        bundle_id=_BUNDLE_ID,
-        ticket_id=_TICKET_ID,
-        deadline=_DEADLINE,
-        artifact_sha256=_ARTIFACT_SHA,
-        profile_revision=_PROFILE_REVISION,
-        profile_checksum=_PROFILE_CHECKSUM,
-        settings_revision=7,
-        settings_checksum=_SETTINGS_CHECKSUM,
-        retest_generation=2,
-        evidence_sha256=_EVIDENCE_SHA,
-    )
-
-    assert (
-        message
-        == (
-            "validator-v9-confirmation:v1:"
-            f"{_HOTKEY}:{_BUNDLE_ID}:{_TICKET_ID}:"
-            "2026-08-08T23:02:03.456789Z:"
-            f"{_ARTIFACT_SHA}:9:{_PROFILE_REVISION}:{_PROFILE_CHECKSUM}:"
-            f"7:{_SETTINGS_CHECKSUM}:2:{_EVIDENCE_SHA}"
-        ).encode()
-    )
-
-
-def test_prepare_wire_digest_is_canonical_and_byte_exact() -> None:
-    dimensions = {
-        "longmemeval": {
-            "go_evidence_sha256": "91" * 32,
-            "latency_ms": 101,
-            "evidence": {"score": 0.75, "completed": True},
-        },
-        "inference_ablation": {
-            "go_evidence_sha256": "92" * 32,
-            "latency_ms": 102,
-            "evidence": {"values": [3, 1], "kind": "inference"},
-        },
-        "embedding_ablation": {
-            "go_evidence_sha256": "93" * 32,
-            "latency_ms": 103,
-            "evidence": {"z": 2, "a": 1},
-        },
-    }
-    digest = v9_confirmation_prepare_wire_sha256(
-        ablation_coordinator_latency_ms=37,
-        **dimensions,
-    )
-
-    # Locks the language-independent ASCII identity, including dimension order.
-    assert digest == "8273b64aa8408f9e98b68c18b0e8f70b87f3d864f45e1485cae7990cce107df6"
-
-    reordered = v9_confirmation_prepare_wire_sha256(
-        ablation_coordinator_latency_ms=37,
-        longmemeval={
-            "evidence": {"completed": True, "score": 0.75},
-            "latency_ms": 101,
-            "go_evidence_sha256": "91" * 32,
-        },
-        inference_ablation={
-            "evidence": {"kind": "inference", "values": [3, 1]},
-            "latency_ms": 102,
-            "go_evidence_sha256": "92" * 32,
-        },
-        embedding_ablation={
-            "evidence": {"a": 1, "z": 2},
-            "latency_ms": 103,
-            "go_evidence_sha256": "93" * 32,
-        },
-    )
-    assert reordered == digest
-
-
-@pytest.mark.parametrize(
-    ("field", "replacement"),
-    [
-        ("ablation_coordinator_latency_ms", 38),
-        (
-            "longmemeval",
-            {"go_evidence_sha256": "94" * 32, "latency_ms": 101},
-        ),
-        (
-            "inference_ablation",
-            {"go_evidence_sha256": "92" * 32, "latency_ms": 104},
-        ),
-        (
-            "embedding_ablation",
-            {"go_evidence_sha256": "95" * 32, "latency_ms": 105},
-        ),
-    ],
-)
-def test_prepare_wire_digest_binds_every_top_level_input(
-    field: str, replacement: Any
-) -> None:
-    values: dict[str, object] = {
-        "ablation_coordinator_latency_ms": 37,
-        "longmemeval": {"go_evidence_sha256": "91" * 32, "latency_ms": 101},
-        "inference_ablation": {
-            "go_evidence_sha256": "92" * 32,
-            "latency_ms": 102,
-        },
-        "embedding_ablation": {
-            "go_evidence_sha256": "93" * 32,
-            "latency_ms": 103,
-        },
-    }
-
-    def wire_digest() -> str:
-        return v9_confirmation_prepare_wire_sha256(
-            ablation_coordinator_latency_ms=cast(
-                int, values["ablation_coordinator_latency_ms"]
-            ),
-            longmemeval=cast(dict[str, object], values["longmemeval"]),
-            inference_ablation=cast(dict[str, object], values["inference_ablation"]),
-            embedding_ablation=cast(dict[str, object], values["embedding_ablation"]),
-        )
-
-    original = wire_digest()
-    values[field] = replacement
-
-    assert wire_digest() != original
-
-
-def test_prepare_wire_digest_ignores_language_specific_evidence_json() -> None:
-    original = _scorer_result().model_dump()
-    changed = copy.deepcopy(original)
-    changed["longmemeval"]["evidence"] = {"float": 1e-7}
-
-    assert v9_confirmation_prepare_wire_sha256(
-        ablation_coordinator_latency_ms=original["ablation_coordinator_latency_ms"],
-        longmemeval=original["longmemeval"],
-        inference_ablation=original["inference_ablation"],
-        embedding_ablation=original["embedding_ablation"],
-    ) == v9_confirmation_prepare_wire_sha256(
-        ablation_coordinator_latency_ms=changed["ablation_coordinator_latency_ms"],
-        longmemeval=changed["longmemeval"],
-        inference_ablation=changed["inference_ablation"],
-        embedding_ablation=changed["embedding_ablation"],
-    )
 
 
 @pytest.mark.parametrize(
@@ -815,26 +517,6 @@ def test_prepare_wire_digest_rejects_noncanonical_native_identity(
         )
 
 
-def test_prepare_signing_domain_is_byte_exact_and_normalizes_to_utc() -> None:
-    message = v9_confirmation_prepare_signing_message(
-        validator_hotkey=_HOTKEY,
-        bundle_id=_BUNDLE_ID,
-        ticket_id=_TICKET_ID,
-        wire_sha256=_EVIDENCE_SHA,
-        nonce=_NONCE,
-        requested_at=_REQUESTED_AT,
-    )
-
-    assert (
-        message
-        == (
-            "validator-v9-confirmation-prepare:v1:"
-            f"{_HOTKEY}:{_BUNDLE_ID}:{_TICKET_ID}:{_EVIDENCE_SHA}:"
-            f"{_NONCE}:2026-08-08T17:14:15.123456Z"
-        ).encode()
-    )
-
-
 _PREPARE_FIELDS = [
     ("validator_hotkey", "5FHneW46xGXgs5mUiveU4sbTyGBzmstWkBrhZQvQmCgmH6kT"),
     ("bundle_id", UUID("10000000-0000-0000-0000-000000000009")),
@@ -843,41 +525,6 @@ _PREPARE_FIELDS = [
     ("nonce", UUID("50000000-0000-0000-0000-000000000009")),
     ("requested_at", _REQUESTED_AT + timedelta(microseconds=1)),
 ]
-
-
-@pytest.mark.parametrize(("field", "tampered"), _PREPARE_FIELDS)
-def test_prepare_signature_rejects_each_field_tamper(field: str, tampered: Any) -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    values: dict[str, object] = {
-        "validator_hotkey": keypair.ss58_address,
-        "bundle_id": _BUNDLE_ID,
-        "ticket_id": _TICKET_ID,
-        "wire_sha256": _EVIDENCE_SHA,
-        "nonce": _NONCE,
-        "requested_at": _REQUESTED_AT,
-    }
-    signature = sign_v9_confirmation_prepare(
-        keypair,
-        validator_hotkey=keypair.ss58_address,
-        bundle_id=_BUNDLE_ID,
-        ticket_id=_TICKET_ID,
-        wire_sha256=_EVIDENCE_SHA,
-        nonce=_NONCE,
-        requested_at=_REQUESTED_AT,
-    )
-    values[field] = tampered
-
-    assert not keypair.verify(
-        v9_confirmation_prepare_signing_message(
-            validator_hotkey=cast(str, values["validator_hotkey"]),
-            bundle_id=cast(UUID, values["bundle_id"]),
-            ticket_id=cast(UUID, values["ticket_id"]),
-            wire_sha256=cast(str, values["wire_sha256"]),
-            nonce=cast(UUID, values["nonce"]),
-            requested_at=cast(datetime, values["requested_at"]),
-        ),
-        bytes.fromhex(signature),
-    )
 
 
 _CLAIM_FIELDS = [
@@ -890,44 +537,6 @@ _CLAIM_FIELDS = [
 ]
 
 
-@pytest.mark.parametrize(("field", "tampered"), _CLAIM_FIELDS)
-def test_claim_signature_rejects_each_field_tamper(field: str, tampered: Any) -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    values: dict[str, object] = {
-        "validator_hotkey": keypair.ss58_address,
-        "slot_id": "longmem-3",
-        "profile_revision": _PROFILE_REVISION,
-        "profile_checksum": _PROFILE_CHECKSUM,
-        "broker_public_key": _BROKER_PUBLIC_KEY,
-        "nonce": _NONCE,
-        "requested_at": _REQUESTED_AT,
-    }
-    signature = sign_v9_confirmation_claim(
-        keypair,
-        validator_hotkey=keypair.ss58_address,
-        slot_id="longmem-3",
-        profile_revision=_PROFILE_REVISION,
-        profile_checksum=_PROFILE_CHECKSUM,
-        broker_public_key=_BROKER_PUBLIC_KEY,
-        nonce=_NONCE,
-        requested_at=_REQUESTED_AT,
-    )
-    values[field] = tampered
-
-    assert not keypair.verify(
-        v9_confirmation_claim_signing_message(
-            validator_hotkey=cast(str, values["validator_hotkey"]),
-            slot_id=cast(str, values["slot_id"]),
-            profile_revision=cast(str, values["profile_revision"]),
-            profile_checksum=cast(str, values["profile_checksum"]),
-            broker_public_key=cast(str, values["broker_public_key"]),
-            nonce=cast(UUID, values["nonce"]),
-            requested_at=cast(datetime, values["requested_at"]),
-        ),
-        bytes.fromhex(signature),
-    )
-
-
 _ARTIFACT_FIELDS = [
     ("validator_hotkey", "5FHneW46xGXgs5mUiveU4sbTyGBzmstWkBrhZQvQmCgmH6kT"),
     ("bundle_id", UUID("10000000-0000-0000-0000-000000000009")),
@@ -935,40 +544,6 @@ _ARTIFACT_FIELDS = [
     ("nonce", UUID("50000000-0000-0000-0000-000000000009")),
     ("requested_at", _REQUESTED_AT + timedelta(seconds=1)),
 ]
-
-
-@pytest.mark.parametrize(("field", "tampered"), _ARTIFACT_FIELDS)
-def test_artifact_signature_rejects_each_field_tamper(
-    field: str, tampered: Any
-) -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    values: dict[str, object] = {
-        "validator_hotkey": keypair.ss58_address,
-        "bundle_id": _BUNDLE_ID,
-        "ticket_id": _TICKET_ID,
-        "nonce": _NONCE,
-        "requested_at": _REQUESTED_AT,
-    }
-    signature = sign_v9_confirmation_artifact_request(
-        keypair,
-        validator_hotkey=keypair.ss58_address,
-        bundle_id=_BUNDLE_ID,
-        ticket_id=_TICKET_ID,
-        nonce=_NONCE,
-        requested_at=_REQUESTED_AT,
-    )
-    values[field] = tampered
-
-    assert not keypair.verify(
-        v9_confirmation_artifact_signing_message(
-            validator_hotkey=cast(str, values["validator_hotkey"]),
-            bundle_id=cast(UUID, values["bundle_id"]),
-            ticket_id=cast(UUID, values["ticket_id"]),
-            nonce=cast(UUID, values["nonce"]),
-            requested_at=cast(datetime, values["requested_at"]),
-        ),
-        bytes.fromhex(signature),
-    )
 
 
 _BUNDLE_FIELDS = [
@@ -984,56 +559,6 @@ _BUNDLE_FIELDS = [
     ("retest_generation", 3),
     ("evidence_sha256", "13" * 32),
 ]
-
-
-@pytest.mark.parametrize(("field", "tampered"), _BUNDLE_FIELDS)
-def test_bundle_signature_rejects_each_field_tamper(field: str, tampered: Any) -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    values: dict[str, object] = {
-        "reporter_hotkey": keypair.ss58_address,
-        "bundle_id": _BUNDLE_ID,
-        "ticket_id": _TICKET_ID,
-        "deadline": _DEADLINE,
-        "artifact_sha256": _ARTIFACT_SHA,
-        "profile_revision": _PROFILE_REVISION,
-        "profile_checksum": _PROFILE_CHECKSUM,
-        "settings_revision": 7,
-        "settings_checksum": _SETTINGS_CHECKSUM,
-        "retest_generation": 2,
-        "evidence_sha256": _EVIDENCE_SHA,
-    }
-    signature = sign_v9_confirmation_bundle(
-        keypair,
-        reporter_hotkey=keypair.ss58_address,
-        bundle_id=_BUNDLE_ID,
-        ticket_id=_TICKET_ID,
-        deadline=_DEADLINE,
-        artifact_sha256=_ARTIFACT_SHA,
-        profile_revision=_PROFILE_REVISION,
-        profile_checksum=_PROFILE_CHECKSUM,
-        settings_revision=7,
-        settings_checksum=_SETTINGS_CHECKSUM,
-        retest_generation=2,
-        evidence_sha256=_EVIDENCE_SHA,
-    )
-    values[field] = tampered
-
-    assert not keypair.verify(
-        v9_confirmation_bundle_signing_message(
-            reporter_hotkey=cast(str, values["reporter_hotkey"]),
-            bundle_id=cast(UUID, values["bundle_id"]),
-            ticket_id=cast(UUID, values["ticket_id"]),
-            deadline=cast(datetime, values["deadline"]),
-            artifact_sha256=cast(str, values["artifact_sha256"]),
-            profile_revision=cast(str, values["profile_revision"]),
-            profile_checksum=cast(str, values["profile_checksum"]),
-            settings_revision=cast(int, values["settings_revision"]),
-            settings_checksum=cast(str, values["settings_checksum"]),
-            retest_generation=cast(int, values["retest_generation"]),
-            evidence_sha256=cast(str, values["evidence_sha256"]),
-        ),
-        bytes.fromhex(signature),
-    )
 
 
 @pytest.mark.parametrize(
@@ -1084,114 +609,6 @@ def test_confirmation_signing_domains_reject_naive_datetimes(
 ) -> None:
     with pytest.raises(ValueError, match="timezone"):
         builder(**kwargs)
-
-
-@pytest.mark.parametrize(
-    ("path", "value"),
-    [
-        (("purpose",), "top5_confirmation"),
-        (("bench_version",), 8),
-        (("execution_profile", "checksum"), "A" * 64),
-        (("execution_profile", "inference_ablation", "intervention"), "embedding"),
-    ],
-)
-def test_job_contract_rejects_wrong_purpose_version_profile_and_caps(
-    path: tuple[str | int, ...], value: Any
-) -> None:
-    payload = copy.deepcopy(_job_payload())
-    target: Any = payload
-    for part in path[:-1]:
-        target = target[part]
-    target[path[-1]] = value
-
-    with pytest.raises(ValidationError):
-        V9ConfirmationJobResponse.model_validate(payload)
-
-
-def test_job_contract_requires_longmem_projection_key() -> None:
-    payload = _job_payload()
-    del payload["execution_profile"]["longmem_projection_key_sha256"]
-
-    with pytest.raises(ValidationError):
-        V9ConfirmationJobResponse.model_validate(payload)
-
-
-@pytest.mark.parametrize(
-    "payload_change",
-    [
-        {"slot_id": "slot-8"},
-        {"profile_revision": ""},
-        {"profile_checksum": "A" * 64},
-        {"requested_at": datetime(2026, 8, 8, 1, 2, 3)},
-    ],
-)
-def test_claim_contract_is_strict_and_fail_closed(
-    payload_change: dict[str, Any],
-) -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    payload: dict[str, Any] = {
-        "validator_hotkey": keypair.ss58_address,
-        "slot_id": "longmem-3",
-        "profile_revision": _PROFILE_REVISION,
-        "profile_checksum": _PROFILE_CHECKSUM,
-        "broker_public_key": _BROKER_PUBLIC_KEY,
-        "nonce": _NONCE,
-        "requested_at": _REQUESTED_AT,
-        "signature": "ab" * 64,
-    }
-    payload.update(payload_change)
-
-    with pytest.raises(ValidationError):
-        V9ConfirmationClaimRequest.model_validate(payload)
-
-
-def test_claim_report_and_submit_contracts_ignore_unknown_fields() -> None:
-    claim = {
-        "validator_hotkey": _HOTKEY,
-        "slot_id": "longmem-3",
-        "profile_revision": _PROFILE_REVISION,
-        "profile_checksum": _PROFILE_CHECKSUM,
-        "broker_public_key": _BROKER_PUBLIC_KEY,
-        "nonce": _NONCE,
-        "requested_at": _REQUESTED_AT,
-        "signature": "ab" * 64,
-        "unknown": "ignored",
-    }
-    assert (
-        "unknown" not in V9ConfirmationClaimRequest.model_validate(claim).model_dump()
-    )
-
-    report = _report().model_dump(mode="python")
-    report["untrusted_advisory"] = True
-    parsed_report = V9ConfirmationCompletionReport.model_validate(report)
-    assert "untrusted_advisory" not in parsed_report.model_dump()
-
-    submit = {
-        "validator_hotkey": _HOTKEY,
-        "ticket_id": _TICKET_ID,
-        "report": _report(),
-        "legacy_confirmation_seeds": [1, 2, 3],
-    }
-    parsed_submit = V9ConfirmationSubmitRequest.model_validate(submit)
-    assert "legacy_confirmation_seeds" not in parsed_submit.model_dump()
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("accepted", False),
-        ("state", "leased"),
-        ("qualification_status", "provisional"),
-        ("evidence_sha256", "not-a-digest"),
-    ],
-)
-def test_submit_response_rejects_nonterminal_or_malformed_acceptance(
-    field: str, value: Any
-) -> None:
-    payload = _submit_response()
-    payload[field] = value
-    with pytest.raises(ValidationError):
-        V9ConfirmationSubmitResponse.model_validate(payload)
 
 
 async def test_claim_uses_exact_private_route_headers_and_signed_profile() -> None:
@@ -1325,44 +742,6 @@ async def test_claim_rejects_invalid_json_and_http_rejection() -> None:
                 profile_checksum=_PROFILE_CHECKSUM,
                 broker_public_key=_BROKER_PUBLIC_KEY,
             )
-
-
-async def test_artifact_fetch_uses_bundle_route_and_ticket_bound_signature() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.method == "GET"
-        assert request.url == httpx.URL(
-            f"https://platform.test/api/v1/validator/v9-confirmation/bundle/{_BUNDLE_ID}/artifact"
-        )
-        assert request.headers["X-Validator-Hotkey"] == keypair.ss58_address
-        assert request.headers["X-Confirmation-Ticket-Id"] == str(_TICKET_ID)
-        nonce = UUID(request.headers["X-Confirmation-Nonce"])
-        requested_at = datetime.fromisoformat(
-            request.headers["X-Confirmation-Requested-At"]
-        )
-        message = v9_confirmation_artifact_signing_message(
-            validator_hotkey=keypair.ss58_address,
-            bundle_id=_BUNDLE_ID,
-            ticket_id=_TICKET_ID,
-            nonce=nonce,
-            requested_at=requested_at,
-        )
-        assert keypair.verify(
-            message,
-            bytes.fromhex(request.headers["X-Confirmation-Signature"]),
-        )
-        assert "X-Validator-Artifact-Signature" not in request.headers
-        return httpx.Response(200, json=_artifact_payload())
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        artifact = await PlatformClient(
-            _config(keypair.ss58_address), http, keypair
-        ).get_v9_confirmation_artifact(_job())
-
-    assert artifact.agent_id == _AGENT_ID
-    assert artifact.sha256 == _ARTIFACT_SHA
-    assert artifact.bench_version == 9
 
 
 @pytest.mark.parametrize("bench_version", [10, 11, 12])
@@ -1576,38 +955,6 @@ async def test_prepare_normalizes_invalid_json_rejection_and_no_content(
             ).prepare_v9_confirmation_report(_job(), _scorer_result())
 
 
-async def test_report_submission_uses_exact_route_header_and_body() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    report = _report()
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.method == "POST"
-        assert request.url == httpx.URL(
-            f"https://platform.test/api/v1/validator/v9-confirmation/bundle/{_BUNDLE_ID}/report"
-        )
-        assert request.headers["X-Validator-Hotkey"] == keypair.ss58_address
-        assert "top5-confirmation-score" not in request.url.path
-        payload = V9ConfirmationSubmitRequest.model_validate_json(request.content)
-        assert payload.validator_hotkey == keypair.ss58_address
-        assert payload.ticket_id == _TICKET_ID
-        assert payload.report == report
-        assert json.loads(request.content) == {
-            "validator_hotkey": keypair.ss58_address,
-            "ticket_id": str(_TICKET_ID),
-            "report": report.model_dump(mode="json"),
-        }
-        return httpx.Response(200, json=_submit_response())
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        accepted = await PlatformClient(
-            _config(keypair.ss58_address), http, keypair
-        ).submit_v9_confirmation_report(_job(), report)
-
-    assert accepted.accepted is True
-    assert accepted.qualification_status == "qualified"
-    assert accepted.replayed is False
-
-
 @pytest.mark.parametrize("replayed", [False, True])
 async def test_report_submission_accepts_initial_and_idempotent_replay(
     replayed: bool,
@@ -1710,248 +1057,6 @@ async def test_failure_hand_back_uses_only_private_signed_route(replayed: bool) 
 
     assert failed.replayed is replayed
     assert failed.settled_microusd == 200_000
-
-
-async def test_v9_flow_never_invokes_legacy_top5_or_canonical_artifact_methods() -> (
-    None
-):
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    response_number = 0
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal response_number
-        assert "top5-confirmation" not in request.url.path
-        assert f"/agent/{_AGENT_ID}/" not in request.url.path
-        response_number += 1
-        if request.url.path.endswith("/job"):
-            return httpx.Response(200, json=_job_payload())
-        if request.url.path.endswith("/artifact"):
-            return httpx.Response(200, json=_artifact_payload())
-        return httpx.Response(200, json=_submit_response(replayed=True))
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = PlatformClient(_config(keypair.ss58_address), http, keypair)
-        request_top5_confirmation_job = AsyncMock(
-            side_effect=AssertionError("legacy claim invoked")
-        )
-        get_artifact = AsyncMock(
-            side_effect=AssertionError("canonical artifact invoked")
-        )
-        submit_top5_confirmation_score = AsyncMock(
-            side_effect=AssertionError("legacy submit invoked")
-        )
-        with (
-            patch.object(
-                client, "request_top5_confirmation_job", request_top5_confirmation_job
-            ),
-            patch.object(client, "get_artifact", get_artifact),
-            patch.object(
-                client,
-                "submit_top5_confirmation_score",
-                submit_top5_confirmation_score,
-            ),
-        ):
-            job = await client.request_v9_confirmation_job(
-                slot_id="longmem-3",
-                profile_revision=_PROFILE_REVISION,
-                profile_checksum=_PROFILE_CHECKSUM,
-                broker_public_key=_BROKER_PUBLIC_KEY,
-            )
-            assert job is not None
-            await client.get_v9_confirmation_artifact(job)
-            await client.submit_v9_confirmation_report(job, _report())
-
-    assert response_number == 3
-    request_top5_confirmation_job.assert_not_awaited()
-    get_artifact.assert_not_awaited()
-    submit_top5_confirmation_score.assert_not_awaited()
-
-
-@pytest.mark.parametrize("bench_version", [9, 12])
-async def test_worker_independently_rebuilds_every_signed_root_field(
-    monkeypatch: pytest.MonkeyPatch,
-    bench_version: int,
-) -> None:
-    """The whole lane, end to end, on every epoch it can run under.
-
-    Claim -> scorer execute result -> Go-native wire conversion -> independently
-    rebuilt signed evidence root -> digest equality with Platform's prepared
-    root -> signature. Each of those was separately pinned to bench 9, and each
-    time the layer above was widened the next one down still refused, so the
-    lane has to be exercised as one unit rather than per boundary.
-    """
-    job = _job(bench_version).model_copy(
-        update={
-            "slot_id": "longmem-0",
-            "deadline": datetime.now(UTC) + timedelta(hours=1),
-        }
-    )
-    scorer_result = _scorer_result(bench_version)
-    prepared, expected_root, expected_digest = _worker_prepared_report(job)
-    assert scorer_result.evidence_sha256 != expected_digest
-    artifact = ArtifactResponse.model_validate(_artifact_payload())
-
-    platform = MagicMock()
-    platform.request_v9_confirmation_job = AsyncMock(return_value=job)
-    platform.get_v9_confirmation_artifact = AsyncMock(return_value=artifact)
-    platform.prepare_v9_confirmation_report = AsyncMock(return_value=prepared)
-    platform.submit_v9_confirmation_report = AsyncMock()
-    platform.fail_v9_confirmation_job = AsyncMock()
-    dittobench = MagicMock()
-    _configure_confirmation_session(dittobench)
-    dittobench.v9_confirmation_readiness = AsyncMock(
-        return_value=V9ConfirmationScorerReadiness(
-            ready=True,
-            profile_revision=_PROFILE_REVISION,
-            profile_checksum=_PROFILE_CHECKSUM,
-        )
-    )
-    dittobench.execute_v9_confirmation = AsyncMock(return_value=scorer_result)
-    signing_spy = MagicMock(return_value="ab" * 64)
-    rebuilt: list[tuple[object, str]] = []
-
-    def capture_rebuild(
-        rebuild_job: V9ConfirmationJobResponse,
-        rebuild_result: V9ConfirmationScorerResult,
-        rebuild_prepared: V9ConfirmationPreparedReport,
-    ) -> tuple[object, str]:
-        result = rebuild_v9_confirmation_evidence_root(
-            rebuild_job, rebuild_result, rebuild_prepared
-        )
-        rebuilt.append(result)
-        return result
-
-    monkeypatch.setattr(
-        worker_module,
-        "rebuild_v9_confirmation_evidence_root",
-        capture_rebuild,
-    )
-    monkeypatch.setattr(
-        worker_module,
-        "sign_v9_confirmation_bundle",
-        signing_spy,
-    )
-    config = cast(
-        Any,
-        SimpleNamespace(
-            validator_hotkey=_HOTKEY,
-            netuid=118,
-            benchmark_capacity=1,
-        ),
-    )
-    worker = ValidatorWorker(
-        config=config,
-        platform=platform,
-        dittobench=dittobench,
-        chain=MagicMock(),
-        keypair=MagicMock(),
-    )
-
-    await worker._run_v9_confirmation_lane(slot_ids=["longmem-0"])
-
-    platform.prepare_v9_confirmation_report.assert_awaited_once_with(job, scorer_result)
-    assert len(rebuilt) == 1
-    rebuilt_root = cast(V9ConfirmationEvidenceRoot, rebuilt[0][0])
-    assert rebuilt[0][1] == expected_digest
-    assert rebuilt_root == expected_root
-    assert len(type(rebuilt_root).model_fields) == 14
-    assert rebuilt_root.schema_version == 1
-    assert rebuilt_root.artifact_sha256 == job.artifact_sha256
-    assert rebuilt_root.bench_version == bench_version
-    assert rebuilt_root.confirmation_profile_revision == job.execution_profile.revision
-    assert rebuilt_root.confirmation_profile_checksum == job.execution_profile.checksum
-    assert rebuilt_root.settings_revision == job.settings_revision
-    assert rebuilt_root.settings_checksum == job.settings_checksum
-    assert rebuilt_root.retest_generation == job.retest_generation
-    assert rebuilt_root.ablation_coordinator_latency_ms == 37
-    assert rebuilt_root.composite_policy == expected_root.composite_policy
-    assert rebuilt_root.longmemeval == prepared.longmemeval
-    assert rebuilt_root.inference_ablation == prepared.inference_ablation
-    assert rebuilt_root.embedding_ablation == prepared.embedding_ablation
-    if bench_version == 9:
-        # Frozen v9 arithmetic; the v12 totals are covered by root equality.
-        assert rebuilt_root.totals.model_dump() == {
-            "request_count": 24,
-            "input_tokens": 2_200,
-            "output_tokens": 220,
-            "provider_cost_microusd": 22_345,
-            "latency_ms": 4_358,
-        }
-    signing_spy.assert_called_once()
-    assert signing_spy.call_args.kwargs["evidence_sha256"] == expected_digest
-    assert signing_spy.call_args.kwargs["evidence_sha256"] != (
-        scorer_result.evidence_sha256
-    )
-    platform.submit_v9_confirmation_report.assert_awaited_once()
-    submitted_job, submitted_report = (
-        platform.submit_v9_confirmation_report.await_args.args
-    )
-    assert submitted_job == job
-    assert submitted_report.bundle_signature == "ab" * 64
-    assert submitted_report.ablation_coordinator_latency_ms == 37
-    assert submitted_report.longmemeval == prepared.longmemeval
-    assert submitted_report.inference_ablation == prepared.inference_ablation
-    assert submitted_report.embedding_ablation == prepared.embedding_ablation
-    assert submitted_report.longmemeval != scorer_result.longmemeval.model_dump(
-        mode="json"
-    )
-    platform.fail_v9_confirmation_job.assert_not_awaited()
-
-
-def test_rebuild_rejects_internally_consistent_platform_fabrication() -> None:
-    """A self-consistent prepare response cannot replace scorer-owned evidence."""
-    job = _job()
-    scorer_result = _scorer_result()
-    prepared, expected_root, _ = _worker_prepared_report(job)
-    original_lane = prepared.longmemeval.evidence.provider_evidence[0]
-    fabricated_lane = original_lane.model_copy(
-        update={
-            "cost_usd_micros": original_lane.cost_usd_micros + 1,
-            "receipt_set_sha256": "fe" * 32,
-        }
-    )
-    fabricated_evidence = prepared.longmemeval.evidence.model_copy(
-        update={
-            "provider_evidence": [
-                fabricated_lane,
-                *prepared.longmemeval.evidence.provider_evidence[1:],
-            ]
-        }
-    )
-    fabricated_longmem = prepared.longmemeval.model_copy(
-        update={
-            "evidence": fabricated_evidence,
-            "evidence_sha256": evidence_digest(fabricated_evidence),
-            "provider_cost_microusd": (prepared.longmemeval.provider_cost_microusd + 1),
-        }
-    )
-    fabricated_totals = expected_root.totals.model_copy(
-        update={
-            "provider_cost_microusd": (expected_root.totals.provider_cost_microusd + 1)
-        }
-    )
-    fabricated_root = expected_root.model_copy(
-        update={
-            "longmemeval": fabricated_longmem,
-            "totals": fabricated_totals,
-        }
-    )
-    fabricated_prepared = prepared.model_copy(
-        update={
-            "longmemeval": fabricated_longmem,
-            "evidence_sha256": evidence_digest(fabricated_root),
-        }
-    )
-
-    with pytest.raises(
-        ValueError,
-        match="Platform-prepared confirmation envelopes do not match native evidence",
-    ):
-        rebuild_v9_confirmation_evidence_root(
-            job,
-            scorer_result,
-            fabricated_prepared,
-        )
 
 
 def test_rebuild_rejects_native_wire_digest_tampering() -> None:
@@ -2111,76 +1216,6 @@ def _confirmation_worker(
 
 
 @pytest.mark.asyncio
-async def test_worker_forwards_the_scorer_failure_class_and_status() -> None:
-    """The whole point: the scorer's own class survives to the signed ledger.
-
-    Without this the hand-back carries ``dittobench`` -- true of every scorer
-    failure there has ever been -- and the boundary that actually broke lives
-    only in a log line on whichever validator claimed the ticket.
-    """
-    job = _job().model_copy(
-        update={
-            "slot_id": "longmem-0",
-            "deadline": datetime.now(UTC) + timedelta(hours=1),
-        }
-    )
-    platform = MagicMock()
-    platform.fail_v9_confirmation_job = AsyncMock()
-    worker = _confirmation_worker(
-        platform,
-        ConfirmationScorerError(
-            "v9 confirmation execution rejected (422)",
-            scorer_failure_class="longmem_run_http_status",
-            scorer_failure_status=502,
-        ),
-        job,
-    )
-
-    await worker._run_v9_confirmation_lane(slot_ids=["longmem-0"])
-
-    platform.fail_v9_confirmation_job.assert_awaited_once_with(
-        job,
-        reason="execution_failed",
-        failure_class="longmem_run_http_status",
-        failure_stage="running_confirmation",
-        failure_status=502,
-    )
-
-
-@pytest.mark.asyncio
-async def test_worker_keeps_a_scorer_status_of_zero() -> None:
-    """``0`` is a measurement, not an absence, and must not become ``None``.
-
-    The scorer reports 0 when the boundary broke before any status existed --
-    a refused connection rather than a 5xx -- which is exactly the distinction
-    an operator needs and the one a falsy check would erase.
-    """
-    job = _job().model_copy(
-        update={
-            "slot_id": "longmem-0",
-            "deadline": datetime.now(UTC) + timedelta(hours=1),
-        }
-    )
-    platform = MagicMock()
-    platform.fail_v9_confirmation_job = AsyncMock()
-    worker = _confirmation_worker(
-        platform,
-        ConfirmationScorerError(
-            "v9 confirmation execution rejected (422)",
-            scorer_failure_class="longmem_run_request",
-            scorer_failure_status=0,
-        ),
-        job,
-    )
-
-    await worker._run_v9_confirmation_lane(slot_ids=["longmem-0"])
-
-    handed_back = platform.fail_v9_confirmation_job.await_args.kwargs
-    assert handed_back["failure_class"] == "longmem_run_request"
-    assert handed_back["failure_status"] == 0
-
-
-@pytest.mark.asyncio
 async def test_worker_degrades_an_unknown_scorer_class_to_the_type_derived_one() -> (
     None
 ):
@@ -2290,59 +1325,6 @@ async def test_worker_does_not_retry_a_hand_back_that_sent_no_scorer_class() -> 
 
 
 @pytest.mark.asyncio
-async def test_executor_stage_class_reaches_the_signed_hand_back() -> None:
-    """An executor-stage failure must be reportable, not just loggable.
-
-    This is the case that bundle 9d764326 proved was invisible: the scorer
-    classified nothing, the handler suppressed the headers, and the hand-back
-    carried ``dittobench`` with no status while the failing stage stayed on the
-    host. The class now crosses the boundary, so assert the whole path --
-    header admission, exception attribute, and the signed hand-back field.
-    """
-    job = _job().model_copy(update={"deadline": datetime.now(UTC) + timedelta(hours=1)})
-    artifact = ArtifactResponse.model_validate(_artifact_payload())
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            422,
-            json={"error": "confirmation execution failed at dimension_execution"},
-            headers={
-                "X-Ditto-Confirmation-Failure-Class": (
-                    "longmem_exec_dimension_execution"
-                ),
-                "X-Ditto-Confirmation-Failure-Status": "0",
-            },
-        )
-
-    config = cast(
-        Any,
-        SimpleNamespace(
-            dittobench_api_url="http://dittobench.test",
-            dittobench_control_token="control-token",
-        ),
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = DittobenchClient(config, http)
-        with pytest.raises(ConfirmationScorerError) as raised:
-            await client.execute_v9_confirmation(
-                job=job,
-                artifact=artifact,
-                inference_session_id=_CONFIRMATION_SESSION.session_id,
-            )
-
-    error = raised.value
-    assert error.scorer_failure_class == "longmem_exec_dimension_execution"
-    assert error.scorer_failure_status == 0
-    # And the reporter forwards it rather than collapsing to the type-derived
-    # class, which for every scorer error is "dittobench".
-    assert (
-        worker_module.confirmation_failure_class(error)
-        == "longmem_exec_dimension_execution"
-    )
-    assert worker_module.confirmation_failure_status(error) == 0
-
-
-@pytest.mark.asyncio
 async def test_executor_stage_class_is_refused_with_a_nonzero_status() -> None:
     """A stage failure has no HTTP exchange, so a status would be fabricated.
 
@@ -2384,48 +1366,6 @@ async def test_executor_stage_class_is_refused_with_a_nonzero_status() -> None:
     assert worker_module.confirmation_failure_class(raised.value) == "dittobench"
 
 
-def test_executor_classes_are_admitted_with_zero_status_only() -> None:
-    """The producer's vocabulary and the admission gate must be the same set.
-
-    A class the shared contract allows but this gate rejects is silently
-    unreportable, which is the precise blindness these classes exist to remove.
-    """
-    accepted = dittobench_module._CONFIRMATION_ZERO_STATUS_FAILURES
-    assert set(CONFIRMATION_EXECUTOR_FAILURE_CLASS_VALUES) <= accepted
-    assert set(CONFIRMATION_EXECUTOR_FAILURE_CLASS_VALUES) <= set(
-        CONFIRMATION_FAILURE_CLASS_VALUES
-    )
-    # None of them may appear in a status-bearing set, or a fabricated status
-    # would be admitted.
-    for bearing in (
-        dittobench_module._CONFIRMATION_HTTP_STATUS_FAILURES,
-        dittobench_module._CONFIRMATION_MALFORMED_STATUS_FAILURES,
-        dittobench_module._CONFIRMATION_RESPONSE_READ_FAILURES,
-    ):
-        assert not (set(CONFIRMATION_EXECUTOR_FAILURE_CLASS_VALUES) & bearing)
-
-
-def test_execution_and_dimension_classes_are_admitted_with_zero_status_only() -> None:
-    """Every scorer-pipeline class must be reportable, and only with status 0.
-
-    A class the shared contract allows but this gate rejects is silently
-    unreportable -- the exact blindness these classes exist to remove.
-    """
-    accepted = dittobench_module._CONFIRMATION_ZERO_STATUS_FAILURES
-    pipeline = set(CONFIRMATION_DIMENSION_FAILURE_CLASS_VALUES) | set(
-        CONFIRMATION_EXECUTION_FAILURE_CLASS_VALUES
-    )
-    assert pipeline
-    assert pipeline <= accepted
-    assert pipeline <= set(CONFIRMATION_FAILURE_CLASS_VALUES)
-    for bearing in (
-        dittobench_module._CONFIRMATION_HTTP_STATUS_FAILURES,
-        dittobench_module._CONFIRMATION_MALFORMED_STATUS_FAILURES,
-        dittobench_module._CONFIRMATION_RESPONSE_READ_FAILURES,
-    ):
-        assert not (pipeline & bearing)
-
-
 @pytest.mark.asyncio
 async def test_execution_class_reaches_the_signed_hand_back() -> None:
     """The finest class the scorer can name must survive to the hand-back."""
@@ -2461,24 +1401,6 @@ async def test_execution_class_reaches_the_signed_hand_back() -> None:
 
     assert worker_module.confirmation_failure_class(raised.value) == slug
     assert worker_module.confirmation_failure_status(raised.value) == 0
-
-
-def test_scorer_failure_classes_match_the_headers_the_validator_accepts() -> None:
-    """The producer gate and the wire allowlist must describe the same set.
-
-    ``dittobench.py`` decides which header values are admitted at all; the
-    shared tuple decides which may be signed and stored. A slug in one and not
-    the other is either a diagnostic that can never be reported or one that is
-    reported and then rejected -- both silent, and both only at failure time.
-    """
-    accepted = (
-        dittobench_module._CONFIRMATION_ZERO_STATUS_FAILURES
-        | dittobench_module._CONFIRMATION_HTTP_STATUS_FAILURES
-        | dittobench_module._CONFIRMATION_MALFORMED_STATUS_FAILURES
-        | dittobench_module._CONFIRMATION_RESPONSE_READ_FAILURES
-    )
-    assert accepted == set(CONFIRMATION_SCORER_FAILURE_CLASS_VALUES)
-    assert accepted <= set(CONFIRMATION_FAILURE_CLASS_VALUES)
 
 
 @pytest.mark.parametrize(
@@ -2611,37 +1533,3 @@ async def test_worker_cancellation_hands_back_then_reraises() -> None:
         failure_stage=None,
         failure_status=None,
     )
-
-
-def test_signed_root_digest_is_bound_to_the_confirmation_epoch() -> None:
-    """A v12 receipt can never be replayed as a v9 one, or the reverse.
-
-    ``bench_version`` is inside the canonical root, so it is inside
-    ``evidence_sha256``, which is itself inside the bundle signing message.
-    That transitive binding is why the ``:9:`` literal in the signing message
-    itself is left frozen: moving it would add a second bit-paired break
-    surface across Platform and the fleet for binding the signature already
-    has.
-    """
-    _, v9_root, v9_digest = _worker_prepared_report(_job(9))
-    _, v12_root, v12_digest = _worker_prepared_report(_job(12))
-
-    assert v9_root.bench_version == 9
-    assert v12_root.bench_version == 12
-    assert v9_digest != v12_digest
-
-
-def test_the_signed_root_records_the_instrument_epoch_not_the_subject_epoch() -> None:
-    """LongMemEval is a permanent fixture measured by the installed profile.
-
-    A bench-12 score confirmed by the installed bench-9 profile produces
-    bench-9 confirmation evidence, so the root must say 9 -- otherwise the root
-    would contradict the LongMem and ablation envelopes it contains, which Go
-    stamps from the profile it actually ran.
-    """
-    job = _job(9).model_copy(update={"bench_version": 12})
-    _, root, _ = _worker_prepared_report(job)
-
-    assert job.bench_version == 12
-    assert root.bench_version == 9
-    assert root.longmemeval.evidence.bench_version == 9

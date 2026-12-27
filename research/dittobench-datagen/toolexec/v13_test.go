@@ -45,32 +45,6 @@ func v13Post(t *testing.T, ts *httptest.Server, caseID, name, args string) proto
 	return out
 }
 
-// TestBuildFixtureForVersionIsFrozenBelowV13: the versioned constructor is
-// byte-for-byte BuildFixture for every earlier contract, including the served
-// bytes for a coined name the legacy default branch answers with "Done.".
-func TestBuildFixtureForVersionIsFrozenBelowV13(t *testing.T) {
-	c := webCase("web_search-42-0001")
-	for _, version := range []int{protocol.BenchVersionV2, protocol.BenchVersionV8, protocol.BenchVersionV12} {
-		legacy := BuildFixture(42, c)
-		versioned := BuildFixtureForVersion(42, c, version)
-		if legacy.NeedleText() != versioned.NeedleText() || legacy.Bearer() != versioned.Bearer() {
-			t.Fatalf("v%d fixture drifted from BuildFixture", version)
-		}
-		decoy := catalog.DecoysForSeed(42)[0]
-		got, ok := versioned.Result(decoy.Name, nil)
-		if !ok || got != "Done." {
-			t.Fatalf("v%d served %q for an unknown tool, want the frozen \"Done.\"", version, got)
-		}
-		if msg, refused := versioned.unavailable(decoy.Name, nil); refused {
-			t.Fatalf("v%d refused a call pre-v13: %q", version, msg)
-		}
-		got, _ = versioned.Result("list_workflows", nil)
-		if got != "Saved workflows: weekly standup digest; invoice review; launch checklist." {
-			t.Fatalf("v%d list_workflows changed: %q", version, got)
-		}
-	}
-}
-
 // TestV13DecoysNotConfiguredUnlessExpected: a decoy call on an ordinary case is
 // recorded and answered with a "not configured" error; on the decoy-correct
 // case the same decoy is the bearer and serves the needle.

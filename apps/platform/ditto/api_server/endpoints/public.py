@@ -40,7 +40,7 @@ import os
 import re
 import statistics
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, cast
@@ -98,6 +98,8 @@ from ditto.api_models import (
     PublicEfficiencySnapshotResponse,
     PublicEfficiencyStatus,
     PublicEmissionRecipient,
+    PublicHarnessMemory,
+    PublicHarnessMemoryRun,
     PublicHealthResponse,
     PublicHostSpecs,
     PublicInferenceRun,
@@ -133,6 +135,7 @@ from ditto.api_models import (
     PublicScreeningReviewFinding,
     PublicScreeningReviewLocation,
     PublicSeasonExpiry,
+    PublicSeasonRetest,
     PublicSubmissionFamily,
     PublicSubmissionFamilyMember,
     PublicSubmissionImageBuild,
@@ -165,6 +168,7 @@ from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.benchmark_capacity import BenchmarkCapacity
 from ditto.api_models.benchmark_progress import BenchmarkProgressStage
 from ditto.api_models.burn_settings import RANK_SHARES_PROTOCOL
+from ditto.api_models.clean_board import CLEAN_BOARD_PROTOCOL
 from ditto.api_models.confirmation_bundles import supports_confirmation
 from ditto.api_models.confirmation_progress import ConfirmationProgress
 from ditto.api_models.continual_retest_settings import (
@@ -198,6 +202,7 @@ from ditto.api_models.public import (
     PublicScreeningReviewNote,
     ScorerLiveness,
     ValidatorAssignmentState,
+    ValidatorRunHealth,
 )
 from ditto.api_models.screener import (
     ScreenerProgress,
@@ -236,6 +241,7 @@ from ditto.api_server.ath_review_state import (
 )
 from ditto.api_server.bench import CURRENT_BENCH_VERSION, is_bench_version_retired
 from ditto.api_server.benchmark_rollout import rolling_qualification_blockers
+from ditto.api_server.clean_board import unpaid_fractions as clean_board_fractions
 from ditto.api_server.continual_retest_settings import (
     aggregate_is_active,
     configured_crown_gate,
@@ -293,6 +299,7 @@ from ditto.api_server.generator_round_reservation import (
     round_reservation_active,
     validator_advertises_rounds,
 )
+from ditto.api_server.inference_concurrency_settings import settings_from_row
 from ditto.api_server.koth import (
     KOTH_BAND_DECAY_MIN_BENCH_VERSION,
     KOTH_BAND_DECAY_RATE,
@@ -315,18 +322,28 @@ from ditto.api_server.koth import (
     koth_entries_from_ledger,
     ledger_row_dueling_fields,
     project_koth,
+    should_retain_incumbent_champion,
 )
 from ditto.api_server.ledger_pin import (
     classify_vector_against_pins,
+    crown_family_root,
     pin_expected_shares,
     pin_generator_fraction,
     pin_provisional_incumbent,
+    pin_row_champion_hotkey,
     served_crown_gate,
     served_rank_shares,
 )
 from ditto.api_server.miner_avatar import public_avatar_path
 from ditto.api_server.model_use import model_use_factor, model_use_policy
 from ditto.api_server.storage import ObjectDownloadFailedError, ObjectNotFoundError
+from ditto.api_server.submission_status import (
+    PUBLIC_ACTIVITY_STATUSES,
+    closed_submission_statuses,
+    era_change,
+    public_agent_status,
+)
+from ditto.api_server.validator_memory_admission import host_memory_admission
 from ditto.api_server.validator_slot_settings import (
     HostResourceSample,
     allowed_slot_count,
@@ -337,6 +354,7 @@ from ditto.api_server.validator_slot_settings import (
 from ditto.chain import ChainError
 from ditto.chain.models import ChainWeightsSnapshot
 from ditto.db.models import (
+    BUILTIN_ORACLE_HOTKEY,
     Agent,
     AthReview,
     AthReviewAction,
@@ -384,7 +402,9 @@ from ditto.db.queries.ath_review_queue_slo import (
 )
 from ditto.db.queries.audit import GENESIS_HASH, list_audit_entries
 from ditto.db.queries.benchmark_admission import (
+    admission_rollout_for_active_version,
     agent_is_admitted,
+    previous_era_scored_agent_ids,
 )
 from ditto.db.queries.benchmark_rollout import (
     LEGACY_BENCH_VERSION,
@@ -394,6 +414,7 @@ from ditto.db.queries.benchmark_rollout import (
     rollout_state,
     verified_scorer_for_version,
 )
+from ditto.db.queries.clean_board import load_clean_board_facts
 from ditto.db.queries.confirmation_bundles import (
     ActiveConfirmationWork,
     list_active_confirmation_work,
@@ -413,12 +434,16 @@ from ditto.db.queries.confirmation_scores import (
 from ditto.db.queries.desired_era_backlog import prev_generation_agent_ids
 from ditto.db.queries.dueling_season_expiry import (
     SeasonCoverage,
+    SeasonRetestState,
     expired_season_ledger_rows,
+    season_coverage,
+    season_retest_states,
 )
 from ditto.db.queries.emission_eligibility import (
     AgentReviewPosture,
     load_review_postures,
 )
+from ditto.db.queries.harness_memory import agent_harness_memory
 from ditto.db.queries.heartbeats import (
     ActiveValidatorAssignment,
     ActiveValidatorWork,
@@ -430,6 +455,9 @@ from ditto.db.queries.heartbeats import (
     live_weight_setter_fleet_supports_protocol,
 )
 from ditto.db.queries.inference import USAGE_ACCOUNTING_VERSION
+from ditto.db.queries.inference_concurrency_settings import (
+    latest_inference_concurrency_settings_revision,
+)
 from ditto.db.queries.inference_observability import (
     LeaseInferenceActivity,
     LeaseSlotKey,
@@ -445,6 +473,7 @@ from ditto.db.queries.queue_order import (
     QueuePreviewEntry,
     preview_queue_order,
 )
+from ditto.db.queries.queue_removal import removed_agent_ids
 from ditto.db.queries.retirement import retired_agent_ids
 from ditto.db.queries.retry_state import (
     AgentRetryState,
@@ -458,6 +487,7 @@ from ditto.db.queries.score_ranking import (
     efficiency_tiebreak_composites,
     official_composites,
     resolve_ranking_scores,
+    retain_owner_member,
 )
 from ditto.db.queries.scores import (
     SCORING_QUORUM,
@@ -502,6 +532,9 @@ from ditto.db.queries.screening_infra_retry import (
 )
 from ditto.db.queries.screening_retry import failed_screening_retry_authorized
 from ditto.db.queries.screening_review_deadlines import POLICY_V13_DOCUMENT_DIGEST
+from ditto.db.queries.source_emission_collector import (
+    source_release_pipeline_paused_since,
+)
 from ditto.db.queries.source_review_queue_slo import (
     ORDINARY_REVIEW_ACTIONABLE_STATUSES,
     load_source_review_queue_slo_snapshot,
@@ -515,6 +548,11 @@ from ditto.db.queries.tickets import (
     score_priority_floor_rows_from_resolved_ledger,
 )
 from ditto.db.queries.transcript_mirror_settings import transcript_mirror_enabled
+from ditto.db.queries.validator_run_health import (
+    RUN_HEALTH_WINDOW,
+    ValidatorRunHealthRow,
+    load_validator_run_health,
+)
 from ditto.score_order import score_order_key
 from ditto.screener_policy_state import (
     lease_screening_policy_floor,
@@ -524,6 +562,9 @@ from ditto_screening_protocol.bench_v9 import V9EvidenceBenchVersion
 from ditto_screening_protocol.dueling import is_dueling_bench_version
 
 logger = logging.getLogger(__name__)
+
+# Recent harness memory runs published per agent on the pipeline (SN-500).
+_PUBLIC_HARNESS_MEMORY_RUNS = 20
 
 router = APIRouter(prefix="/public", tags=["public"])
 
@@ -536,6 +577,9 @@ router = APIRouter(prefix="/public", tags=["public"])
 # short here, so a stale board is never more than a couple of minutes old.
 _CACHE_CONTROL = "public, max-age=30, stale-while-revalidate=120"
 _OPERATIONS_CACHE_CONTROL = "public, max-age=5, stale-while-revalidate=30"
+# Rebuilding the activity page takes several hundred milliseconds in production.
+# Without a stale window the first viewer after every expiry waited for it.
+_ACTIVITY_CACHE_CONTROL = "public, max-age=10, stale-while-revalidate=30"
 _SUBMISSION_BUILD_WINDOW = timedelta(hours=24)
 _SUBMISSION_BUILD_LIMIT = 8
 _TIMELINE_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=3600"
@@ -660,23 +704,7 @@ _BENCHMARK_STALL_AFTER = timedelta(minutes=15)
 # past the validator's own 75-minute cap — the signal is a floor on wedged runs,
 # not a competing timeout.
 _BENCHMARK_STALL_PER_CHECK = timedelta(seconds=60)
-_PUBLIC_ACTIVITY_STATUSES = frozenset(
-    {
-        "waiting_screening",
-        "screening_failed",
-        "screening",
-        "waiting_validator",
-        "evaluating",
-        "below_score_floor",
-        "not_queued",
-        "retired",
-        "scoring_failed",
-        "under_review",
-        "rejected",
-        "scored",
-        "live",
-    }
-)
+_PUBLIC_ACTIVITY_STATUSES = PUBLIC_ACTIVITY_STATUSES
 
 
 def _error_detail(error: BaseException) -> str:
@@ -876,6 +904,7 @@ def _decorate_vectors_with_pins(
     pins: list[LedgerEpochSnapshot],
     folds: dict[str, PublicWeightsFold],
     burn_hotkey: str | None,
+    registered_hotkeys: Collection[str] | None = None,
     ignore_invalid_pins: bool = False,
 ) -> tuple[list[PublicValidatorWeightVector], PublicPinAgreement | None]:
     current = pins[0] if pins else None
@@ -887,7 +916,14 @@ def _decorate_vectors_with_pins(
         if pin is None:
             return None, False
         try:
-            return pin_expected_shares(pin), False
+            return (
+                pin_expected_shares(
+                    pin,
+                    registered_hotkeys=registered_hotkeys,
+                    burn_hotkey=burn_hotkey,
+                ),
+                False,
+            )
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             if not ignore_invalid_pins:
                 raise
@@ -982,6 +1018,7 @@ async def _refresh_chain_weights(request: Request) -> _ChainWeightsSnapshot | No
         pins=pins,
         folds=folds,
         burn_hotkey=snapshot.owner_hotkey,
+        registered_hotkeys=snapshot.registered_hotkeys,
     )
     refreshed = _ChainWeightsSnapshot(
         payload=PublicChainWeightsResponse(
@@ -1194,6 +1231,7 @@ def _public_artifact_release(
     policy: ArtifactReleasePolicy,
     king_reveal: KingReveal | None,
     now: datetime,
+    pipeline_paused_since: datetime | None = None,
 ) -> PublicArtifactRelease:
     """Project source visibility without mutating a public GET request.
 
@@ -1206,6 +1244,12 @@ def _public_artifact_release(
     does not depend on the submission: under ``never`` every submission is
     withheld identically, and checking it first means a future branch added
     above the ladder cannot accidentally publish one.
+
+    ``pipeline_paused_since`` is when the stalled emission collector last
+    advanced (None while it is current). It marks only a crowned submission
+    still awaiting confirmed winner emissions, the one stage the collector
+    gates, so that row reads as a paused pipeline rather than a broken promise
+    (#2704). It never changes the status or the unlock time.
     """
     if not policy.releases_publicly:
         return PublicArtifactRelease(status="withheld", disclosure="never")
@@ -1247,8 +1291,15 @@ def _public_artifact_release(
     else:
         release_status = "available" if now >= available_at else "embargoed"
 
+    paused = (
+        pipeline_paused_since is not None
+        and release_status == "embargoed"
+        and emission_confirmed_at is None
+    )
     return PublicArtifactRelease(
         status=release_status,
+        pipeline_paused=paused,
+        pipeline_paused_since=pipeline_paused_since if paused else None,
         bench_version=(
             score_quorum.bench_version if score_quorum is not None else None
         ),
@@ -1271,12 +1322,15 @@ async def _artifact_release_snapshot(
     statuses: dict[UUID, AgentStatus],
     now: datetime,
     policy: ArtifactReleasePolicy | None = None,
+    netuid: int | None = None,
 ) -> dict[UUID, PublicArtifactRelease]:
     """Batch-load release metadata for a public response.
 
     Takes ``agent_id -> status`` rather than ORM rows so hot public endpoints
     can keep their narrow column selects instead of hydrating full ``Agent``
-    entities (which carry embeddings and fingerprint sketches).
+    entities (which carry embeddings and fingerprint sketches). With
+    ``netuid`` it also reads, at most once, whether the emission collector has
+    stalled (``pipeline_paused``).
     """
     score_quorums = await list_first_score_quorums(
         session,
@@ -1286,17 +1340,38 @@ async def _artifact_release_snapshot(
     king_reveals = await get_king_reveal(session, agent_ids=list(statuses))
     # One policy read for the whole batch: the setting is subnet-wide, so there
     # is nothing per-agent to look up and no per-agent column to join.
-    policy = policy or await artifact_release_policy(session)
-    return {
-        agent_id: _public_artifact_release(
-            status=status,
+    effective_policy = policy or await artifact_release_policy(session)
+
+    def project(
+        agent_id: UUID, paused_since: datetime | None = None
+    ) -> PublicArtifactRelease:
+        return _public_artifact_release(
+            status=statuses[agent_id],
             score_quorum=score_quorums.get(agent_id),
-            policy=policy,
+            policy=effective_policy,
             king_reveal=king_reveals.get(agent_id),
             now=now,
+            pipeline_paused_since=paused_since,
         )
-        for agent_id, status in statuses.items()
-    }
+
+    releases = {agent_id: project(agent_id) for agent_id in statuses}
+    # Only a crowned row still awaiting winner emissions can read as paused, so
+    # the cursor is read only when one is in the batch. Under a `never` policy
+    # every row is withheld and none qualifies, which keeps hot public reads
+    # at their usual statement count.
+    awaiting = [
+        agent_id
+        for agent_id, release in releases.items()
+        if release.status == "embargoed" and release.emission_confirmed_at is None
+    ]
+    if netuid is not None and awaiting:
+        paused_since = await source_release_pipeline_paused_since(
+            session, netuid=netuid, now=now
+        )
+        if paused_since is not None:
+            for agent_id in awaiting:
+                releases[agent_id] = project(agent_id, paused_since)
+    return releases
 
 
 def _public_system_metrics(raw: dict | None) -> PublicSystemMetrics | None:
@@ -1694,6 +1769,61 @@ def _bench_serviceability_reason(
     return None
 
 
+_RUN_HEALTH_WINDOW_HOURS = int(RUN_HEALTH_WINDOW.total_seconds() // 3600)
+
+
+def _public_validator_run_health(
+    row: ValidatorRunHealthRow | None,
+) -> ValidatorRunHealth | None:
+    if row is None:
+        return None
+    return ValidatorRunHealth(
+        scored_runs=row.scored_runs,
+        shared_agent_runs=row.shared_agent_runs,
+        median_run_seconds=row.median_run_seconds,
+        median_peer_run_ratio=row.median_peer_run_ratio,
+        dropped_leases=row.dropped_leases,
+        drop_rate=row.drop_rate,
+        seed_deadline_expiries=row.seed_deadline_expiries,
+        reasons=list(row.reasons),
+    )
+
+
+def _run_health_reason_labels(
+    run_health: ValidatorRunHealth | None, *, window_hours: int
+) -> list[str]:
+    if run_health is None or not run_health.reasons:
+        return []
+    labels: list[str] = []
+    for reason in run_health.reasons:
+        if reason == "peer_scored_expiries":
+            attempts = run_health.scored_runs + run_health.dropped_leases
+            if run_health.drop_rate is not None and attempts > 0:
+                labels.append(
+                    f"{run_health.drop_rate * 100:.1f}% lease drops "
+                    f"({run_health.dropped_leases}/{attempts} in {window_hours}h)"
+                )
+            else:
+                labels.append(
+                    f"{run_health.dropped_leases} lease drops in {window_hours}h"
+                )
+        elif reason == "slow_runs":
+            if run_health.median_peer_run_ratio is not None:
+                labels.append(
+                    f"slow runs ({run_health.median_peer_run_ratio:.2f}x peer median "
+                    f"over {run_health.shared_agent_runs} shared in {window_hours}h)"
+                )
+            else:
+                labels.append(f"slow runs in {window_hours}h")
+        elif reason == "seed_deadline_expiries":
+            noun = "stall" if run_health.seed_deadline_expiries == 1 else "stalls"
+            labels.append(
+                f"{run_health.seed_deadline_expiries} /seed deadline {noun} "
+                f"in {window_hours}h"
+            )
+    return labels
+
+
 def _health_reasons(
     *,
     state: str,
@@ -1701,7 +1831,12 @@ def _health_reasons(
     active_benchmark: PublicBenchmarkProgress | None,
     stack_health: ValidatorStackHealth | None,
     scorer_reasons: list[str],
+    active_benchmarks: Sequence[PublicBenchmarkProgress] | None = None,
     bench_reason: str | None = None,
+    memory_reason: str | None = None,
+    source_free_reason: str | None = None,
+    run_health: ValidatorRunHealth | None = None,
+    run_health_window_hours: int = _RUN_HEALTH_WINDOW_HOURS,
 ) -> list[str]:
     """Human-readable labels explaining a non-healthy fleet badge.
 
@@ -1715,6 +1850,12 @@ def _health_reasons(
         # First, because it is the reason the validator earns nothing: every other
         # label describes a validator that is at least in the running.
         reasons.append(bench_reason)
+    if source_free_reason is not None:
+        # Same class: refused every new ticket while source-free is enforced.
+        reasons.append(source_free_reason)
+    if memory_reason is not None:
+        # Equally final: a host that fits no harness earns nothing either.
+        reasons.append(memory_reason)
     if state == "error":
         reasons.append("worker reported an error state")
     if metrics is None:
@@ -1728,10 +1869,22 @@ def _health_reasons(
             reasons.append("docker degraded")
         elif metrics.docker_status == "unavailable":
             reasons.append("docker unavailable")
-    if active_benchmark is not None and active_benchmark.stalled:
-        reasons.append("benchmark stalled")
+    stalled_slots = (
+        [benchmark.slot_id for benchmark in active_benchmarks if benchmark.stalled]
+        if active_benchmarks is not None
+        else (
+            [active_benchmark.slot_id]
+            if active_benchmark is not None and active_benchmark.stalled
+            else []
+        )
+    )
+    if stalled_slots:
+        reasons.append(f"benchmark stalled ({', '.join(stalled_slots)})")
     reasons.extend(_stack_component_issues(stack_health))
     reasons.extend(scorer_reasons)
+    reasons.extend(
+        _run_health_reason_labels(run_health, window_hours=run_health_window_hours)
+    )
     return reasons
 
 
@@ -2980,50 +3133,23 @@ def _public_challenger(
     )
 
 
-def _public_koth_emissions(
-    rows: list[LedgerRow],
+def _build_public_fold_entries(
+    rows: Sequence[LedgerRow],
     *,
-    stderrs: dict[UUID, float | None],
-    quorum_by_agent: dict[UUID, list[float]] | None = None,
-    confirmation_by_seed: dict[UUID, dict[int, float]] | None = None,
-    confirmation_depth: dict[UUID, int] | None = None,
+    stderrs: Mapping[UUID, float | None],
+    quorum_by_agent: Mapping[UUID, Sequence[float]] | None = None,
+    confirmation_by_seed: Mapping[UUID, Mapping[int, float]] | None = None,
+    confirmation_depth: Mapping[UUID, int] | None = None,
     dueling_history: Mapping[UUID, Sequence[Any]] | None = None,
-    include_continual_scores: bool = True,
+    include_continual_scores: bool = False,
     wave_membership: WaveMembership = DEFAULT_WAVE_MEMBERSHIP,
     anchor_version: int | None = None,
-    efficiency_bonuses: dict[UUID, float] | None = None,
-    efficiency_factors: dict[UUID, float] | None = None,
-    efficiency_curve_versions: dict[UUID, int] | None = None,
-    tie_weighting_active: bool = False,
-    ceiling_band_clamp: bool = False,
-    statistical_band_cap: bool = False,
-    ledger_pin: PublicLedgerPin | None = None,
-    crown_incumbent_active: bool = False,
-    reward_eligibility: dict | None = None,
-    incumbent_agent_id: UUID | None = None,
+    efficiency_bonuses: Mapping[UUID, float] | None = None,
+    efficiency_factors: Mapping[UUID, float] | None = None,
+    efficiency_curve_versions: Mapping[UUID, int] | None = None,
     provisional_incumbent: LedgerRow | None = None,
-    rank_shares: Sequence[float] | None = None,
-    crown_gate: CrownGate | None = None,
-    crown_rules: CrownGate | None = None,
     duel_history: Mapping[UUID, Sequence[Any]] | None = None,
-) -> PublicKothEmissions | None:
-    """Project the caller's finalized, registration-eligible score pool.
-
-    With incumbency active the live fold opens from the current pin's champion,
-    exactly as the next pin will, so ``champion_agent_id`` is also the crown the
-    fleet will fold at the next boundary and ``next_pin_projection`` says
-    whether that moves the 65% slot.
-
-    ``incumbent_agent_id`` replaces the pin's champion when an enforcing
-    eligibility gate withholds it, resolved through its owner family exactly as
-    the next pin will. ``provisional_incumbent`` is that incumbent when only a
-    withheld generation is left (protocol 28): it folds like any row and every
-    slot it takes is published unpaid, as validators burn it.
-
-    ``dueling_history`` (bench v16+) is each agent's raw confirmation records
-    with their signed ``details.dueling``; the seeds this projection admits
-    pair-mask exactly as the pinned fold does.
-    """
+) -> tuple[list[KothEntry], dict[UUID, dict[int, float]], dict[UUID, int]]:
     quorum_values = quorum_by_agent or {}
     bonus_values = efficiency_bonuses or {}
     factor_values = efficiency_factors or {}
@@ -3036,8 +3162,7 @@ def _public_koth_emissions(
         wave_membership=wave_membership,
         anchor_version=anchor_version,
     )
-
-    fold_entries = []
+    fold_entries: list[KothEntry] = []
     for raw_rank, row in enumerate(candidates, start=1):
         v9_confirmed = (
             supports_confirmation(row.bench_version) and row.v9_confirmation is not None
@@ -3116,6 +3241,77 @@ def _public_koth_emissions(
                 ),
             )
         )
+    return fold_entries, by_seed, depths
+
+
+def _public_koth_emissions(
+    rows: list[LedgerRow],
+    *,
+    stderrs: dict[UUID, float | None],
+    quorum_by_agent: dict[UUID, list[float]] | None = None,
+    confirmation_by_seed: dict[UUID, dict[int, float]] | None = None,
+    confirmation_depth: dict[UUID, int] | None = None,
+    dueling_history: Mapping[UUID, Sequence[Any]] | None = None,
+    include_continual_scores: bool = True,
+    wave_membership: WaveMembership = DEFAULT_WAVE_MEMBERSHIP,
+    anchor_version: int | None = None,
+    efficiency_bonuses: dict[UUID, float] | None = None,
+    efficiency_factors: dict[UUID, float] | None = None,
+    efficiency_curve_versions: dict[UUID, int] | None = None,
+    tie_weighting_active: bool = False,
+    ceiling_band_clamp: bool = False,
+    statistical_band_cap: bool = False,
+    ledger_pin: PublicLedgerPin | None = None,
+    crown_incumbent_active: bool = False,
+    reward_eligibility: dict | None = None,
+    incumbent_agent_id: UUID | None = None,
+    provisional_incumbent: LedgerRow | None = None,
+    rank_shares: Sequence[float] | None = None,
+    crown_gate: CrownGate | None = None,
+    crown_rules: CrownGate | None = None,
+    duel_history: Mapping[UUID, Sequence[Any]] | None = None,
+    clean_board_fractions: Mapping[UUID, float] | None = None,
+    clean_board_attested: Collection[UUID] | None = None,
+    clean_board_mode: Literal["enforce", "shadow"] | None = None,
+) -> PublicKothEmissions | None:
+    """Project the caller's finalized, registration-eligible score pool.
+
+    With incumbency active the live fold opens from the current pin's champion,
+    exactly as the next pin will, so ``champion_agent_id`` is also the crown the
+    fleet will fold at the next boundary and ``next_pin_projection`` says
+    whether that moves the 65% slot.
+
+    ``incumbent_agent_id`` replaces the pin's champion when an enforcing
+    eligibility gate withholds it, resolved through its owner family exactly as
+    the next pin will. ``provisional_incumbent`` is that incumbent when only a
+    withheld generation is left (protocol 28): it folds like any row and every
+    slot it takes is published unpaid, as validators burn it.
+
+    ``dueling_history`` (bench v16+) is each agent's raw confirmation records
+    with their signed ``details.dueling``; the seeds this projection admits
+    pair-mask exactly as the pinned fold does.
+
+    ``clean_board_fractions`` are the #2911 unpaid fractions the policy computes
+    for this pool, and ``clean_board_mode`` says whether validators apply them.
+    Ranks and shares are untouched; only ``paid_fraction`` and the burned total
+    move, exactly as the protocol-36 fold reports them.
+    """
+    fold_entries, by_seed, depths = _build_public_fold_entries(
+        rows,
+        stderrs=stderrs,
+        quorum_by_agent=quorum_by_agent,
+        confirmation_by_seed=confirmation_by_seed,
+        confirmation_depth=confirmation_depth,
+        dueling_history=dueling_history,
+        include_continual_scores=include_continual_scores,
+        wave_membership=wave_membership,
+        anchor_version=anchor_version,
+        efficiency_bonuses=efficiency_bonuses,
+        efficiency_factors=efficiency_factors,
+        efficiency_curve_versions=efficiency_curve_versions,
+        provisional_incumbent=provisional_incumbent,
+        duel_history=duel_history,
+    )
 
     incumbent_id = (
         (incumbent_agent_id or ledger_pin.champion_agent_id)
@@ -3143,27 +3339,46 @@ def _public_koth_emissions(
     curve = tuple(rank_shares) if rank_shares is not None else KOTH_RANK_SHARES
     share_total = sum(allocation.shares)
     normalized_shares = tuple(share / share_total for share in allocation.shares)
-    recipients = [
-        PublicEmissionRecipient(
-            role=(
-                "joint_champion"
-                if allocation.mode == "score_ceiling_pool"
-                else "champion"
-                if index == 0
-                else "tail"
-            ),
-            agent_id=entry.agent_id,
-            miner_hotkey=entry.miner_hotkey,
-            raw_rank=entry.raw_rank,
-            share_of_miner_pool=normalized_shares[index],
-            paid=(
-                provisional_incumbent is None
-                or entry.agent_id != provisional_incumbent.agent_id
-            ),
-            shared_seed_confirmations=depths.get(entry.agent_id, 0),
+    fractions = clean_board_fractions or {}
+    attested_ids = (
+        set(clean_board_attested) if clean_board_attested is not None else None
+    )
+    enforcing_clean_board = clean_board_mode == "enforce"
+    recipients = []
+    unattested_burn_share = 0.0
+    for index, entry in enumerate(allocation.members):
+        paid = (
+            provisional_incumbent is None
+            or entry.agent_id != provisional_incumbent.agent_id
         )
-        for index, entry in enumerate(allocation.members)
-    ]
+        # A provisional incumbent is unpaid whole; the clean-board fraction
+        # reads only the payable pool.
+        unpaid = fractions.get(entry.agent_id, 0.0) if paid else 0.0
+        unattested_burn_share += normalized_shares[index] * unpaid
+        recipients.append(
+            PublicEmissionRecipient(
+                role=(
+                    "joint_champion"
+                    if allocation.mode == "score_ceiling_pool"
+                    else "champion"
+                    if index == 0
+                    else "tail"
+                ),
+                agent_id=entry.agent_id,
+                miner_hotkey=entry.miner_hotkey,
+                raw_rank=entry.raw_rank,
+                share_of_miner_pool=normalized_shares[index],
+                paid=paid,
+                attested=(
+                    entry.agent_id in attested_ids if attested_ids is not None else None
+                ),
+                unpaid_fraction=unpaid,
+                paid_fraction=(
+                    0.0 if not paid else 1.0 - unpaid if enforcing_clean_board else 1.0
+                ),
+                shared_seed_confirmations=depths.get(entry.agent_id, 0),
+            )
+        )
     champion_record = (reward_eligibility or {}).get(projection.champion.agent_id)
     # Holding the crown and being paid are separate facts. An enforcing gate has
     # already removed withheld rows from ``rows``; the one withheld row that can
@@ -3269,6 +3484,9 @@ def _public_koth_emissions(
             else None
         ),
         recipients=recipients,
+        clean_board_mode=clean_board_mode,
+        clean_board_required_protocol=CLEAN_BOARD_PROTOCOL,
+        unattested_burn_share=min(1.0, max(0.0, unattested_burn_share)),
         crown_rules=PublicCrownRules(
             active=crown_gate is not None,
             required_protocol=CROWN_GATE_PROTOCOL,
@@ -3583,6 +3801,90 @@ class _SeasonExpiryRow:
     """``pinned_carry`` only: the official composite the current pin folds."""
 
 
+async def _agent_season_expiry(
+    session: AsyncSession, agent_id: UUID, *, bench_version: int
+) -> PublicSeasonExpiry | None:
+    """One scored agent's expiry label with its re-test state, or ``None``
+    while its quorum is still in the window (or below the dueling floor)."""
+    if not is_dueling_bench_version(bench_version):
+        return None
+    coverage = (
+        await season_coverage(
+            session, bench_version=bench_version, agent_ids=[agent_id]
+        )
+    ).get(agent_id)
+    if coverage is None or not coverage.expired:
+        return None
+    states = await season_retest_states(session, [coverage])
+    label = _season_expiry_label(coverage, state="expired")
+    state = states.get(agent_id)
+    if state is None:
+        return label
+    return label.model_copy(update={"retest": public_season_retest(state)})
+
+
+_SEASON_RETEST_NOTES: dict[str, str] = {
+    "rotation": "Queued: the season-opening rotation re-scores it on the open season.",
+    "board": "Queued: a free catch-up re-test on the open season (board agent).",
+    "board_overflow": (
+        "Queued: a free catch-up re-test on the open season, past the board cap "
+        "and within the season's catch-up budget."
+    ),
+    "off_board": (
+        "Queued: a free catch-up re-test on the open season, because its scores "
+        "expired while it was off the board."
+    ),
+    "ath_clear": (
+        "Queued: a free re-test on the open season, because its review hold was "
+        "cleared after its scores had left the window."
+    ),
+    "retested": (
+        "A free catch-up re-test was queued, but it did not restore a full quorum "
+        "inside the window."
+    ),
+    "over_budget": (
+        "Not re-tested yet: the season's catch-up budget ran out. The next season "
+        "boundary reconsiders it."
+    ),
+    "board_cap": (
+        "Not re-tested: it was past the board catch-up cap when its season "
+        "expired. The next season boundary reconsiders it."
+    ),
+    "below_board_floor": (
+        "Not re-tested: its last valid score is below the lowest score on the "
+        "board, so a re-test could not place it."
+    ),
+    "owner_has_better_agent": (
+        "Not re-tested: the same owner already has a better agent on the board."
+    ),
+    "superseded_rerun": (
+        "Not re-tested: a newer run of the same artifact stands for it, so that "
+        "run is the one that counts."
+    ),
+    "already_retested": (
+        "Not re-tested: it already had its one free off-board catch-up on this "
+        "bench version. Only new in-window scores count again."
+    ),
+    "unranked": "Not re-tested: its last quorum was not a full, positive run.",
+    "catchup_disabled": "Not re-tested: season catch-up is switched off.",
+    "not_considered": (
+        "No season boundary has recorded a re-test decision for it yet. Each "
+        "boundary reconsiders expired agents."
+    ),
+}
+
+
+def public_season_retest(state: SeasonRetestState) -> PublicSeasonRetest:
+    """The miner-facing re-test label for one :class:`SeasonRetestState`."""
+    reason = state.reason if state.reason in _SEASON_RETEST_NOTES else "not_considered"
+    return PublicSeasonRetest(
+        state="queued" if state.state == "queued" else "not_queued",
+        reason=cast(Any, reason),
+        dueling_season_id=state.dueling_season_id,
+        note=_SEASON_RETEST_NOTES[reason],
+    )
+
+
 def _season_expiry_label(
     coverage: SeasonCoverage,
     *,
@@ -3721,6 +4023,7 @@ async def _season_expiry_rows(
     pinned_ids = {item.row.agent_id for item in pinned}
     taken |= provisional_owners
     expired: list[_SeasonExpiryRow] = []
+    expired_coverage: list[SeasonCoverage] = []
     for owner, (row, coverage) in zip(
         roots[len(carry_candidates) :], expired_candidates, strict=True
     ):
@@ -3736,7 +4039,30 @@ async def _season_expiry_rows(
                 score_count=len(coverage.scores),
             )
         )
-    return pinned, expired
+        expired_coverage.append(coverage)
+    shown = [
+        *(item.row.agent_id for item in pinned),
+        *(c.agent_id for c in expired_coverage),
+    ]
+    by_id = {coverage.agent_id: coverage for _row, coverage in candidates}
+    states = await season_retest_states(
+        session, [by_id[agent_id] for agent_id in shown if agent_id in by_id]
+    )
+
+    def _with_retest(item: _SeasonExpiryRow) -> _SeasonExpiryRow:
+        state = states.get(item.row.agent_id)
+        if state is None:
+            return item
+        return replace(
+            item,
+            expiry=item.expiry.model_copy(
+                update={"retest": public_season_retest(state)}
+            ),
+        )
+
+    return [_with_retest(item) for item in pinned], [
+        _with_retest(item) for item in expired
+    ]
 
 
 async def build_public_leaderboard(
@@ -3952,6 +4278,28 @@ async def build_public_leaderboard(
         (await burn_resolver.resolve(session_maker)).rank_shares
         if burn_resolver is not None and bench_version is None
         else None
+    )
+    # The clean-board partial burn (#2911), projected exactly as the ledger
+    # serves it: enforced once enabled and the weight setters report v36,
+    # otherwise published as a shadow rehearsal.
+    clean_board_resolver = getattr(request.app.state, "clean_board_settings", None)
+    clean_board_policy = (
+        await clean_board_resolver.resolve(session_maker)
+        if clean_board_resolver is not None and bench_version is None
+        else None
+    )
+    board_clean_board_mode: Literal["enforce", "shadow"] | None = (
+        None
+        if clean_board_policy is None
+        else "enforce"
+        if clean_board_policy.enabled
+        and await live_weight_setter_fleet_supports_protocol(
+            session,
+            minimum_protocol=CLEAN_BOARD_PROTOCOL,
+            now=now,
+            freshness=_VALIDATOR_STALE_WINDOW,
+        )
+        else "shadow"
     )
     board_rank_shares = (
         operator_rank_shares
@@ -4249,7 +4597,11 @@ async def build_public_leaderboard(
             if score_counts.get(row.agent_id, 0) < SCORING_QUORUM
         ]
         + [(row, score_counts.get(row.agent_id, 0)) for row in v9_display_rows]
-        + list(await list_provisional_ledger(session, bench_version=bench_version))
+        + list(
+            await list_provisional_ledger(
+                session, bench_version=bench_version, active_version=active_version
+            )
+        )
     )
     # Pre-quorum rows have no continual mean, so the canonical comparator reads
     # their raw composite -- the same call ``list_provisional_ledger`` makes.
@@ -4561,6 +4913,127 @@ async def build_public_leaderboard(
                     if held_representatives:
                         heir = provisional_incumbent = held_representatives[0]
                 emission_incumbent_id = heir.agent_id if heir is not None else None
+    emission_duel_history: dict[UUID, list[Any]] = (
+        await duel_history_by_agent(
+            session,
+            agent_ids=[row.agent_id for row in finalized_generations],
+            bench_version=active_version,
+            seasons=CROWN_DUEL_SEASONS,
+        )
+        if crown_gate_active_rules is not None
+        and crown_gate_active_rules.duel_window is not None
+        and active_version is not None
+        else {}
+    )
+    if (
+        bench_version is None
+        and crown_incumbent_active
+        and crown_gate_active_rules is not None
+        and eligibility_pin is not None
+        and eligibility_pin.champion_agent_id is not None
+        and not any(
+            row.agent_id == eligibility_pin.champion_agent_id for row in emission_rows
+        )
+    ):
+        emission_pool = (
+            [
+                row
+                for row in finalized_generations
+                if not (
+                    (record := projected_reward_eligibility.get(row.agent_id))
+                    is not None
+                    and not record.posture_satisfied
+                )
+            ]
+            if enforcing_eligibility
+            else list(finalized_generations)
+        )
+        incumbent_row = next(
+            (
+                row
+                for row in emission_pool
+                if row.agent_id == eligibility_pin.champion_agent_id
+                and (registered_uids is None or row.miner_hotkey in registered_uids)
+            ),
+            None,
+        )
+        if incumbent_row is not None:
+            incumbent_owner = str(
+                getattr(incumbent_row, "emission_owner_root", None)
+                or f"agent:{incumbent_row.agent_id}"
+            )
+            candidate_row = next(
+                (
+                    row
+                    for row in emission_rows
+                    if str(
+                        getattr(row, "emission_owner_root", None)
+                        or f"agent:{row.agent_id}"
+                    )
+                    == incumbent_owner
+                ),
+                None,
+            )
+            if (
+                candidate_row is not None
+                and candidate_row.agent_id != incumbent_row.agent_id
+            ):
+                retained_rows = retain_owner_member(
+                    emission_rows,
+                    pool=emission_pool,
+                    retain_agent_id=incumbent_row.agent_id,
+                    scores=board_official_composites,
+                    secondary_scores=board_efficiency_tiebreaks,
+                )
+                retained_incumbent = next(
+                    row
+                    for row in retained_rows
+                    if row.agent_id == incumbent_row.agent_id
+                )
+                other_rows = [
+                    row
+                    for row in emission_rows
+                    if row.agent_id != candidate_row.agent_id
+                ]
+                check_entries, _, _ = _build_public_fold_entries(
+                    [retained_incumbent, candidate_row, *other_rows],
+                    stderrs=fold_stderrs,
+                    quorum_by_agent=quorum,
+                    confirmation_by_seed=(
+                        confirmation_by_seed if continual_mean_active else {}
+                    ),
+                    confirmation_depth=(
+                        confirmation_depth if continual_mean_active else {}
+                    ),
+                    dueling_history=dueling_history if continual_mean_active else {},
+                    include_continual_scores=continual_mean_active,
+                    wave_membership=continual_settings.wave_membership,
+                    anchor_version=active_version,
+                    efficiency_bonuses=efficiency_bonuses,
+                    efficiency_factors=efficiency_factors,
+                    efficiency_curve_versions=board_curve_versions,
+                    duel_history=emission_duel_history,
+                )
+                lifted = {entry.agent_id: entry for entry in check_entries}
+                incumbent_entry = lifted.get(retained_incumbent.agent_id)
+                candidate_entry = lifted.get(candidate_row.agent_id)
+                other_entries = [
+                    lifted[row.agent_id] for row in other_rows if row.agent_id in lifted
+                ]
+                if (
+                    incumbent_entry is not None
+                    and candidate_entry is not None
+                    and should_retain_incumbent_champion(
+                        incumbent=incumbent_entry,
+                        candidate=candidate_entry,
+                        candidate_first_seen=candidate_row.first_seen,
+                        other_entries=other_entries,
+                        crown_gate=crown_gate_active_rules,
+                        ceiling_band_clamp=ceiling_band_clamp_active,
+                        statistical_band_cap=statistical_band_cap_active,
+                    )
+                ):
+                    emission_rows = retained_rows
     if (
         crown_incumbent_active
         and emission_incumbent_id is None
@@ -4571,7 +5044,9 @@ async def build_public_leaderboard(
         # next pin still carries the crown through the owner family, so the
         # projection must too, or it opens a classic first-seen walk and names
         # a senior rival the fleet will never crown.
-        emission_incumbent_id = _pin_crown_heir(eligibility_pin, emission_rows)
+        emission_incumbent_id = _pin_crown_heir(
+            eligibility_pin, emission_rows, family_rows=finalized_generations
+        )
     entries = []
     for i, row in enumerate(finalized_rows, start=1):
         settled, rolling, rolling_count = rollout_states.get(
@@ -4817,6 +5292,20 @@ async def build_public_leaderboard(
         season_entry(item, len(entries) + 1).model_copy(update={"rank": None})
         for item in expired_rows
     )
+    clean_board_facts = (
+        await load_clean_board_facts(
+            session, [row.agent_id for row in emission_rows], quorum=SCORING_QUORUM
+        )
+        if board_clean_board_mode is not None and clean_board_policy is not None
+        else {}
+    )
+    board_clean_board_fractions = (
+        clean_board_fractions(
+            list(clean_board_facts), clean_board_facts, clean_board_policy, now=now
+        )
+        if clean_board_policy is not None
+        else {}
+    )
     return PublicLeaderboardResponse(
         generated_at=now,
         count=len(entries),
@@ -4870,18 +5359,18 @@ async def build_public_leaderboard(
                 rank_shares=board_rank_shares,
                 crown_gate=crown_gate_active_rules,
                 crown_rules=crown_rules,
-                duel_history=(
-                    await duel_history_by_agent(
-                        session,
-                        agent_ids=[row.agent_id for row in finalized_rows],
-                        bench_version=active_version,
-                        seasons=CROWN_DUEL_SEASONS,
-                    )
-                    if crown_gate_active_rules is not None
-                    and crown_gate_active_rules.duel_window is not None
-                    and active_version is not None
-                    else {}
+                clean_board_fractions=board_clean_board_fractions,
+                clean_board_attested=(
+                    {
+                        agent_id
+                        for agent_id, facts in clean_board_facts.items()
+                        if facts.attested
+                    }
+                    if board_clean_board_mode is not None
+                    else None
                 ),
+                clean_board_mode=board_clean_board_mode,
+                duel_history=emission_duel_history,
             )
         ),
         efficiency=_efficiency_status(efficiency_view),
@@ -4916,19 +5405,34 @@ def _ledger_pin_model(
     )
 
 
-def _pin_crown_heir(pin: LedgerEpochSnapshot, rows: Sequence[LedgerRow]) -> UUID | None:
+def _pin_crown_heir(
+    pin: LedgerEpochSnapshot,
+    rows: Sequence[LedgerRow],
+    *,
+    family_rows: Sequence[LedgerRow] | None = None,
+) -> UUID | None:
     """The row the next pin hands ``pin``'s crown to, as ``build_pin_draft`` does.
 
     The owner family's representative in ``rows`` inherits the crown; a legacy
-    pin without an owner root only carries it to the exact same agent.
+    pin without an owner root only carries it to the exact same agent. The
+    family is resolved through the champion's identity over ``family_rows``
+    (including withheld generations, matching ``build_pin_draft``) by the same
+    :func:`crown_family_root` the next pin uses, so a family renamed by an
+    owner link since ``pin`` was taken keeps its crown here too (#2991).
     """
     if pin.champion_owner_root is not None:
-        return next(
-            (
-                row.agent_id
-                for row in rows
-                if row.emission_owner_root == pin.champion_owner_root
+        member_rows = rows if family_rows is None else family_rows
+        family = crown_family_root(
+            stored_root=pin.champion_owner_root,
+            champion_agent_id=pin.champion_agent_id,
+            champion_hotkey=pin_row_champion_hotkey(pin),
+            members=(
+                (row.agent_id, row.miner_hotkey, row.emission_owner_root)
+                for row in member_rows
             ),
+        )
+        return next(
+            (row.agent_id for row in rows if row.emission_owner_root == family),
             None,
         )
     return next(
@@ -5476,6 +5980,10 @@ def _validator_heartbeats_response(
     round_reservation_active: bool = False,
     lease_inference_activity: Mapping[LeaseSlotKey, LeaseInferenceActivity]
     | None = None,
+    sandbox_memory_limit_mib: int | None = None,
+    require_source_free_screened_images: bool = False,
+    run_health: Mapping[str, ValidatorRunHealthRow] | None = None,
+    run_health_window_hours: int = _RUN_HEALTH_WINDOW_HOURS,
 ) -> PublicValidatorHeartbeatsResponse:
     """Reconcile platform leases and signed heartbeat claims without conflating them.
 
@@ -5699,6 +6207,48 @@ def _validator_heartbeats_response(
                 validator_hotkey=row.validator_hotkey,
             )
         )
+        host_specs = _public_validator_host_specs(row)
+        configured_slots = capacity.configured_slots if capacity else 1
+        # The memory guard the validator applies to itself, derived here so the
+        # fleet says why advertised slots never run and what the host needs.
+        memory = host_memory_admission(
+            memory_total_mib=(
+                host_specs.memory_total_mib if host_specs is not None else None
+            ),
+            configured_slots=configured_slots,
+            sandbox_memory_limit_mib=sandbox_memory_limit_mib,
+        )
+        memory_note = memory.note() if memory is not None else None
+        memory_admits_nothing = memory is not None and memory.admitted_slots == 0
+        scorer_benchmarks = (
+            capabilities.scorer_benchmarks if capabilities is not None else None
+        )
+        scorer_benchmarks_status = (
+            scorer_benchmarks.status if scorer_benchmarks is not None else None
+        )
+        source_free_screened_images = bool(
+            scorer_benchmarks is not None
+            and scorer_benchmarks.status == "fresh_verified"
+            and scorer_benchmarks.source_free_screened_images is True
+        )
+        source_free_blocked = (
+            require_source_free_screened_images and not source_free_screened_images
+        )
+        source_free_reason = (
+            "source-free screened images required "
+            "(scorer does not advertise fresh_verified source_free_screened_images)"
+            if source_free_blocked
+            else None
+        )
+        validator_run_health = _public_validator_run_health(
+            run_health.get(row.validator_hotkey) if run_health is not None else None
+        )
+        has_stalled_benchmark = any(
+            benchmark.stalled for benchmark in active_benchmarks
+        )
+        has_run_health_warning = bool(
+            validator_run_health is not None and validator_run_health.reasons
+        )
         entries.append(
             PublicValidatorHeartbeat(
                 validator_hotkey=row.validator_hotkey,
@@ -5720,7 +6270,14 @@ def _validator_heartbeats_response(
                     else None
                 ),
                 active_benchmark=active_benchmark,
-                configured_slots=(capacity.configured_slots if capacity else 1),
+                configured_slots=configured_slots,
+                memory_admitted_slots=(
+                    memory.admitted_slots if memory is not None else None
+                ),
+                memory_required_mib=(
+                    memory.required_mib if memory is not None else None
+                ),
+                memory_note=memory_note,
                 # Keep the operator brake separate from heartbeat availability:
                 # an offline paused validator remains honestly offline while
                 # the dashboard can still show why it receives no new work.
@@ -5773,14 +6330,19 @@ def _validator_heartbeats_response(
                 # problem regardless of how the host metrics look (or whether they
                 # were reported), so surface it as a warning in the fleet health
                 # roll-up rather than only in the nested per-component map.
+                # A host whose memory admits not one harness at the live cap is
+                # in the same class: it can heartbeat forever and never score.
                 health=(
                     "critical"
                     if scorer_liveness == "not_serving"
                     or bench_serviceability != "serving"
+                    or source_free_blocked
+                    or memory_admits_nothing
                     else (
                         "warning"
                         if scorer_reasons
-                        or (active_benchmark is not None and active_benchmark.stalled)
+                        or has_stalled_benchmark
+                        or has_run_health_warning
                         or _stack_component_issues(stack_health)
                         else health
                     )
@@ -5792,6 +6354,7 @@ def _validator_heartbeats_response(
                     state=row.state,
                     metrics=metrics,
                     active_benchmark=active_benchmark,
+                    active_benchmarks=active_benchmarks,
                     stack_health=stack_health,
                     scorer_reasons=scorer_reasons,
                     bench_reason=_bench_serviceability_reason(
@@ -5799,15 +6362,22 @@ def _validator_heartbeats_response(
                         version=active_bench_version,
                         protocol_version=row.protocol_version,
                     ),
+                    memory_reason=memory_note if memory_admits_nothing else None,
+                    source_free_reason=source_free_reason,
+                    run_health=validator_run_health,
+                    run_health_window_hours=run_health_window_hours,
                 ),
                 bench_serviceability=bench_serviceability,
+                source_free_screened_images=source_free_screened_images,
+                scorer_benchmarks_status=scorer_benchmarks_status,
                 system_metrics=metrics,
-                host_specs=_public_validator_host_specs(row),
+                host_specs=host_specs,
                 capabilities=capabilities,
                 stack=stack,
                 stack_health=stack_health,
                 updater_status=updater_status,
                 weights_fold=weights_fold,
+                run_health=validator_run_health,
             )
         )
     return PublicValidatorHeartbeatsResponse(
@@ -5821,8 +6391,23 @@ def _validator_heartbeats_response(
         ),
         reported_count=len(entries),
         online_count=sum(entry.online for entry in entries),
+        serving_count=sum(entry.bench_serviceability == "serving" for entry in entries),
+        source_free_serving_count=sum(
+            entry.bench_serviceability == "serving"
+            and entry.source_free_screened_images
+            for entry in entries
+        ),
+        require_source_free_screened_images=require_source_free_screened_images,
+        sandbox_memory_limit_mib=sandbox_memory_limit_mib,
+        run_health_window_hours=run_health_window_hours,
         validators=entries,
     )
+
+
+def _require_source_free_screened_images(app_state: Any) -> bool:
+    config = getattr(app_state, "config", None)
+    compatibility = getattr(config, "validator_compatibility", None)
+    return bool(getattr(compatibility, "require_source_free_screened_images", False))
 
 
 async def load_validator_fleet(
@@ -5832,25 +6417,42 @@ async def load_validator_fleet(
     now: datetime,
     lease_inference_activity: Mapping[LeaseSlotKey, LeaseInferenceActivity]
     | None = None,
+    run_health: Mapping[str, ValidatorRunHealthRow] | None = None,
 ) -> PublicValidatorHeartbeatsResponse:
     """Signed reports reconciled with the platform's current assignment truth.
 
-    ``lease_inference_activity`` lets a caller that already read the live
-    grants (the Backroom capacity view) share that read; otherwise it is loaded
-    here, so every fleet consumer judges ``stalled`` the same way.
+    ``lease_inference_activity`` and ``run_health`` let a caller that already
+    read those summaries share them without duplicate queries; otherwise they
+    are loaded here so every fleet consumer judges ``stalled`` and ``run_health``
+    the same way.
     """
-    if lease_inference_activity is None:
-        lease_inference_activity = await load_live_lease_inference_activity(
-            session, now=now
-        )
+    rows = await list_validator_heartbeats(session)
     assignments = await list_active_validator_assignments(session, now=now)
+    if lease_inference_activity is None:
+        lease_inference_activity = (
+            await load_live_lease_inference_activity(session, now=now)
+            if assignments
+            else {}
+        )
+    bench_version = await active_bench_version(session)
+    if run_health is None:
+        run_health = (
+            await load_validator_run_health(
+                session, bench_version=bench_version, now=now
+            )
+            if rows
+            else {}
+        )
+    require_source_free = _require_source_free_screened_images(app_state)
     return _validator_heartbeats_response(
-        rows=await list_validator_heartbeats(session),
+        rows=rows,
         assignments=assignments,
         active_work=await list_active_validator_work(
             session,
             now=now,
             cutoff=now - _VALIDATOR_ONLINE_WINDOW,
+            heartbeat_rows=rows,
+            assignments=assignments,
             lease_inference_activity=lease_inference_activity,
         ),
         confirmation_work=await list_active_confirmation_work(session, now=now),
@@ -5858,11 +6460,34 @@ async def load_validator_fleet(
             session, now=now, live_slots=_leased_slots(assignments)
         ),
         now=now,
-        active_bench_version=await active_bench_version(session),
+        active_bench_version=bench_version,
         slot_settings=await resolve_slot_settings(app_state),
         round_reservation_active=await round_reservation_active(app_state, session),
         lease_inference_activity=lease_inference_activity,
+        sandbox_memory_limit_mib=await _live_sandbox_memory_limit_mib(
+            app_state, session
+        ),
+        require_source_free_screened_images=require_source_free,
+        run_health=run_health,
+        run_health_window_hours=_RUN_HEALTH_WINDOW_HOURS,
     )
+
+
+async def _live_sandbox_memory_limit_mib(app_state: Any, session: AsyncSession) -> int:
+    """The live per-harness memory cap host memory admission is judged at.
+
+    Read through the app's short-TTL settings cache, the one ticket issue uses,
+    so the fleet views that poll it add no query per request; a direct read is
+    only the fallback for an app without the resolver.
+    """
+    resolver = getattr(app_state, "inference_concurrency_settings", None)
+    if resolver is not None:
+        settings = await resolver.resolve(getattr(app_state, "session_maker", None))
+    else:
+        settings = settings_from_row(
+            await latest_inference_concurrency_settings_revision(session)
+        )
+    return int(settings.benchmark_runtime.sandbox_memory_limit_mib)
 
 
 @router.get("/validators", response_model=PublicValidatorHeartbeatsResponse)
@@ -5924,23 +6549,6 @@ def _public_handle_status(raw: str) -> Literal["reserved", "disputed", "pending"
 
 
 _SS58_HOTKEY_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{47,48}$")
-_INTERNAL_TO_PUBLIC_STATUS = {
-    "uploaded": "waiting_screening",
-    "screening_failed": "screening_failed",
-    "screening": "screening",
-    "screening_passed": "waiting_validator",
-    "evaluating": "evaluating",
-    "ath_pending_review": "under_review",
-    "quarantined": "under_review",
-    "banned": "rejected",
-}
-
-
-def _public_agent_status(raw: str) -> str:
-    mapped = _INTERNAL_TO_PUBLIC_STATUS.get(raw, raw)
-    if mapped in _PUBLIC_ACTIVITY_STATUSES:
-        return mapped
-    return "under_review"
 
 
 def _profile_handle_for_hotkey(claims: dict[str, Any], hotkey: str) -> Any:
@@ -6014,33 +6622,32 @@ async def public_miner_profile(
         )
     )[0]
     avatar_url = public_avatar_path(hotkey) if avatar else None
-    terminal_codes = await terminal_failure_codes(
+    # The same closed-out labels activity projects, so a previous-era row the
+    # active bench never admits reads ``era_changed`` here too, not the stored
+    # "evaluating" or "scored" (SN-462, SN-485).
+    closed = await closed_submission_statuses(
         session,
-        agent_ids=[agent.agent_id for agent in agents],
-    )
-    retired_ids = await retired_agent_ids(
-        session, agent_ids={agent.agent_id for agent in agents}
+        agents=agents,
+        active_version=await active_bench_version(session),
     )
     submissions = []
     for agent in agents:
         display, name_handle = _public_named(
             agent.name, owner_root, claims, strike=True
         )
+        closed_status = closed.get(agent.agent_id)
         submissions.append(
             PublicMinerSubmission(
                 agent_id=agent.agent_id,
                 name=display,
                 version=agent.version,
                 status=(
-                    "retired"
-                    if agent.agent_id in retired_ids
-                    and agent.status
-                    in (AgentStatus.EVALUATING, AgentStatus.SCREENING_PASSED)
-                    else "scoring_failed"
-                    if agent.status
-                    in (AgentStatus.EVALUATING, AgentStatus.SCREENING_PASSED)
-                    and agent.agent_id in terminal_codes
-                    else _public_agent_status(str(agent.status))
+                    closed_status.status
+                    if closed_status is not None
+                    else public_agent_status(str(agent.status))
+                ),
+                era_change=(
+                    closed_status.era_change if closed_status is not None else None
                 ),
                 created_at=agent.created_at,
                 avatar_url=avatar_url,
@@ -6528,8 +7135,17 @@ def _public_activity_status(
     retired: bool = False,
     terminal_failure: bool = False,
     screening_retry_authorized: bool = False,
+    queue_withdrawn: bool = False,
+    previous_era_scored: bool = False,
 ) -> str:
-    """Collapse internal moderation detail into stable public lifecycle labels."""
+    """Collapse internal moderation detail into stable public lifecycle labels.
+
+    ``benchmark_admitted`` is both queue gates. When it is false,
+    ``queue_withdrawn`` says an in-force operator removal is why (``not_queued``);
+    otherwise the era boundary refused the row (``era_changed``).
+    ``previous_era_scored`` is :func:`previous_era_scored_predicate` for a
+    finalized row.
+    """
     needs_rescreen = (
         status == AgentStatus.EVALUATING
         and screening_policy_version < lease_screening_policy_floor()
@@ -6565,7 +7181,7 @@ def _public_activity_status(
             and not has_active_validation
             and not has_live_assignment
         ):
-            return "not_queued"
+            return "not_queued" if queue_withdrawn else "era_changed"
         if (
             status == AgentStatus.EVALUATING
             and not has_live_assignment
@@ -6576,6 +7192,8 @@ def _public_activity_status(
         ):
             return "below_score_floor"
         return "evaluating" if has_active_validation else "waiting_validator"
+    if previous_era_scored and status in (AgentStatus.SCORED, AgentStatus.LIVE):
+        return "era_changed"
     if status in (AgentStatus.ATH_PENDING_REVIEW, AgentStatus.QUARANTINED):
         return "under_review"
     if status == AgentStatus.BANNED:
@@ -6692,6 +7310,13 @@ async def queue_preview_for_rows(
     so a fix landed for one of them cannot miss the other -- which is exactly
     how the operations board kept ranking a stranded previous-generation
     backlog at the head of the queue after ``/activity`` had been corrected.
+
+    While a forward benchmark rollout is collecting ahead of ``bench_version``
+    (``open_rollout.desired_version > bench_version``), validators lease
+    desired-version submissions first and those submissions only hold a
+    ``desired_version`` dataset. Preview against the open rollout's target
+    version so fresh desired-era submissions are not falsely badged
+    ``not_leasable`` ("Not queued") behind pre-rollout source-backfill rows.
     """
     waiting = (
         waiting_agent_ids
@@ -6700,19 +7325,40 @@ async def queue_preview_for_rows(
     )
     if not waiting:
         return {}
+    collecting_rollout = await open_rollout(session)
+    if (
+        collecting_rollout is not None
+        and collecting_rollout.desired_version > bench_version
+    ):
+        preview_version = collecting_rollout.desired_version
+        preview_rollout: BenchmarkRollout | None = collecting_rollout
+        (
+            preview_continuation_floor,
+            preview_provisional_floor,
+        ) = await get_score_priority_floors(
+            session,
+            bench_version=preview_version,
+            now=now,
+            active_version=bench_version,
+        )
+    else:
+        preview_version = bench_version
+        preview_rollout = rollout
+        preview_continuation_floor = score_continuation_floor
+        preview_provisional_floor = provisional_contender_floor
     return await preview_queue_order(
         session,
-        bench_version=bench_version,
+        bench_version=preview_version,
         now=now,
         agent_ids=waiting,
-        score_continuation_floor=score_continuation_floor,
-        provisional_contender_floor=provisional_contender_floor,
-        rollout=rollout,
+        score_continuation_floor=preview_continuation_floor,
+        provisional_contender_floor=preview_provisional_floor,
+        rollout=preview_rollout,
         previous_generation_agent_ids=await prev_generation_agent_ids(
             session,
-            bench_version=bench_version,
+            bench_version=preview_version,
             agent_ids=waiting,
-            rollout=rollout,
+            rollout=preview_rollout,
         ),
     )
 
@@ -6853,13 +7499,21 @@ def _public_activity_response(
     avatar_urls: dict[str, str] | None = None,
     miner_uids: dict[str, int] | None = None,
     scoring_waits: dict[UUID, PublicScoringWait] | None = None,
+    queue_withdrawn_agent_ids: set[UUID] | None = None,
+    admission_rollout: BenchmarkRollout | None = None,
 ) -> PublicActivityResponse:
     """Project activity from the same validated work set used by fleet health.
 
     ``scoring_waits`` holds each waiting row's season hold, keyed by agent id;
-    it is attached to the waiting lanes only.
+    it is attached to the waiting lanes only. ``queue_withdrawn_agent_ids``
+    names the rows an in-force operator removal keeps out of the active queue;
+    it marks ``not_queued`` rows only. ``admission_rollout`` is the rollout
+    that bounds the active era (the one the status projection already read);
+    with ``active_bench_version`` it names each ``era_changed`` row's reason
+    without another query.
     """
     waits = scoring_waits or {}
+    withdrawn = queue_withdrawn_agent_ids or set()
     claims = handle_claims or {}
     roots = owner_roots or {}
     uids = miner_uids or {}
@@ -7119,6 +7773,21 @@ def _public_activity_response(
                 previous_generation=(
                     _queue_gate(queue_preview, row.agent.agent_id)
                     == "previous_generation"
+                ),
+                queue_withdrawn=(
+                    row_status == "not_queued" and row.agent.agent_id in withdrawn
+                ),
+                era_change=(
+                    era_change(
+                        bench_version=active_bench_version,
+                        rollout=admission_rollout,
+                        # The projection names a finalized row ``era_changed``
+                        # only through the previous-era scored predicate.
+                        previous_era_scored=row.agent.status
+                        in (AgentStatus.SCORED, AgentStatus.LIVE),
+                    )
+                    if row_status == "era_changed" and active_bench_version is not None
+                    else None
                 ),
                 quorum=SCORING_QUORUM,
                 retry_state=(
@@ -7634,7 +8303,7 @@ async def activity(
     summary. Artifact locations, hashes, payments, and raw build logs remain
     private.
     """
-    response.headers["Cache-Control"] = "public, max-age=10"
+    response.headers["Cache-Control"] = _ACTIVITY_CACHE_CONTROL
     efficiency_config = await request.app.state.efficiency_settings.resolve(
         getattr(request.app.state, "session_maker", None)
     )
@@ -7723,6 +8392,7 @@ async def activity(
         statuses={row.agent.agent_id: row.agent.status for row in rows},
         now=now,
         policy=release_policy,
+        netuid=request.app.state.config.chain.netuid,
     )
     ath_reviews, ath_composite = await _ath_review_public_snapshot(session, rows)
     review_inputs = await _public_review_inputs(session, rows, ath_reviews)
@@ -7770,6 +8440,16 @@ async def activity(
             ],
             bench_version=active_version,
         ),
+        queue_withdrawn_agent_ids=await removed_agent_ids(
+            session,
+            agent_ids=[
+                agent_id
+                for agent_id, row_status in statuses.items()
+                if row_status == "not_queued"
+            ],
+            bench_version=active_version,
+        ),
+        admission_rollout=activity_page.admission_rollout,
         duplicate_metadata=await _duplicate_submission_metadata(session, rows),
         ath_reviews=ath_reviews,
         ath_review_composite=ath_composite,
@@ -7931,12 +8611,23 @@ async def operations(
     benchmark_rollout = await rollout_state(session, now=now, heartbeats=heartbeat_rows)
     active_version = cast(int, benchmark_rollout["active_version"])
     assignments = await list_active_validator_assignments(session, now=now)
+    lease_inference_activity = (
+        await load_live_lease_inference_activity(session, now=now)
+        if assignments
+        else {}
+    )
     active_work = await list_active_validator_work(
         session,
         now=now,
         cutoff=now - _VALIDATOR_ONLINE_WINDOW,
         heartbeat_rows=heartbeat_rows,
         assignments=assignments,
+        lease_inference_activity=lease_inference_activity,
+    )
+    run_health = (
+        await load_validator_run_health(session, bench_version=active_version, now=now)
+        if heartbeat_rows
+        else {}
     )
     confirmation_work = await list_active_confirmation_work(session, now=now)
     (
@@ -7998,6 +8689,7 @@ async def operations(
         statuses={row.agent.agent_id: row.agent.status for row in activity_rows},
         now=now,
         policy=release_policy,
+        netuid=request.app.state.config.chain.netuid,
     )
     ath_reviews, ath_composite = await _ath_review_public_snapshot(
         session, activity_rows
@@ -8094,6 +8786,19 @@ async def operations(
         round_reservation_active=await round_reservation_active(
             request.app.state, session
         ),
+        lease_inference_activity=lease_inference_activity,
+        # The dashboard reads the fleet from this snapshot, not /validators, so
+        # it needs the same cap for its memory-limited slots and fix path, plus
+        # the live source-free enforcement flag so blocked validators never read
+        # healthy on the dashboard.
+        sandbox_memory_limit_mib=await _live_sandbox_memory_limit_mib(
+            request.app.state, session
+        ),
+        require_source_free_screened_images=_require_source_free_screened_images(
+            request.app.state
+        ),
+        run_health=run_health,
+        run_health_window_hours=_RUN_HEALTH_WINDOW_HOURS,
     )
     rows_by_agent = {row.agent.agent_id: row for row in activity_rows}
     desired_version = cast(int, benchmark_rollout["desired_version"])
@@ -8375,6 +9080,38 @@ async def agent_summary(
         and row.score_count == SCORING_QUORUM - 1
         else None
     )
+    # Which gate refused a waiting row: an operator removal (``not_queued``) or
+    # the era boundary (``era_changed``). A finalized row with no active-version
+    # score is checked against the stranded predicate. Both reads are skipped
+    # for every other row.
+    summary_withdrawn = (
+        needs_queue_state
+        and not admitted
+        and bool(
+            await removed_agent_ids(
+                session, agent_ids=[agent_id], bench_version=active_version
+            )
+        )
+    )
+    finalized_without_active_score = (
+        row.agent.status in {AgentStatus.SCORED, AgentStatus.LIVE}
+        and row.score_count == 0
+    )
+    summary_rollout = (
+        await admission_rollout_for_active_version(
+            session, bench_version=active_version
+        )
+        if (needs_queue_state and not admitted) or finalized_without_active_score
+        else None
+    )
+    summary_previous_era_scored = finalized_without_active_score and bool(
+        await previous_era_scored_agent_ids(
+            session,
+            agent_ids=[agent_id],
+            bench_version=active_version,
+            rollout=summary_rollout,
+        )
+    )
     status = _public_activity_status(
         row.agent.status,
         screening_policy_version=row.agent.screening_policy_version,
@@ -8399,6 +9136,8 @@ async def agent_summary(
         )
         if row.agent.status == AgentStatus.SCREENING_FAILED
         else False,
+        queue_withdrawn=summary_withdrawn,
+        previous_era_scored=summary_previous_era_scored,
     )
 
     ath_reviews: dict[UUID, _PublicAthReviewSnapshot] = {}
@@ -8437,9 +9176,15 @@ async def agent_summary(
     )
     display_name, name_handle = _public_named(row.agent.name, owner_root, handle_claims)
     avatar = await get_miner_avatar(session, hotkey=row.agent.miner_hotkey)
+    season_expiry = (
+        await _agent_season_expiry(session, agent_id, bench_version=active_version)
+        if row.agent.status == AgentStatus.SCORED
+        else None
+    )
     return PublicAgentSummary(
         generated_at=now,
         agent_id=agent_id,
+        season_expiry=season_expiry,
         miner_hotkey=row.agent.miner_hotkey,
         name=display_name,
         name_handle=name_handle,
@@ -8497,6 +9242,16 @@ async def agent_summary(
                 active_version=active_version,
             )
         ).get(row.agent.agent_id),
+        queue_withdrawn=status == "not_queued" and summary_withdrawn,
+        era_change=(
+            era_change(
+                bench_version=active_version,
+                rollout=summary_rollout,
+                previous_era_scored=summary_previous_era_scored,
+            )
+            if status == "era_changed"
+            else None
+        ),
     )
 
 
@@ -8573,7 +9328,7 @@ async def agent_pipeline(
             request.app.state, session, efficiency_config, now=now
         )
     agent = await session.get(Agent, agent_id)
-    if agent is None:
+    if agent is None or agent.miner_hotkey == BUILTIN_ORACLE_HOTKEY:
         raise HTTPException(status_code=404, detail="submission not found")
 
     attempts = await list_screening_attempts(session, agent_id=agent_id)
@@ -8763,6 +9518,11 @@ async def agent_pipeline(
                 ValidatorTicket.validator_hotkey,
             )
         )
+    )
+    # SN-500: miners see their own harness memory beside their inference
+    # spend. Bounded: one indexed rollup and at most 20 recent runs.
+    memory_rollup, memory_runs = await agent_harness_memory(
+        session, agent_id=agent_id, limit=_PUBLIC_HARNESS_MEMORY_RUNS
     )
     inference_grants = list(
         await session.scalars(
@@ -9035,6 +9795,73 @@ async def agent_pipeline(
     dispute = await session.scalar(
         select(ScreeningDispute).where(ScreeningDispute.agent_id == agent_id)
     )
+    pipeline_withdrawn = (
+        agent.status in (AgentStatus.SCREENING_PASSED, AgentStatus.EVALUATING)
+        and not benchmark_admitted
+        and bool(
+            await removed_agent_ids(
+                session, agent_ids=[agent_id], bench_version=canonical_version
+            )
+        )
+    )
+    pipeline_finalized_without_active_score = (
+        agent.status in (AgentStatus.SCORED, AgentStatus.LIVE) and not canonical_scores
+    )
+    pipeline_rollout = (
+        await admission_rollout_for_active_version(
+            session, bench_version=canonical_version
+        )
+        if not benchmark_admitted or pipeline_finalized_without_active_score
+        else None
+    )
+    pipeline_previous_era_scored = pipeline_finalized_without_active_score and bool(
+        await previous_era_scored_agent_ids(
+            session,
+            agent_ids=[agent_id],
+            bench_version=canonical_version,
+            rollout=pipeline_rollout,
+        )
+    )
+    pipeline_status = _public_activity_status(
+        agent.status,
+        screening_retry_authorized=(
+            admission_retry is not None and admission_retry.state == "retry_queued"
+        ),
+        screening_policy_version=agent.screening_policy_version,
+        has_active_attempt=running_attempt is not None,
+        has_active_validation=any(
+            work.ticket.bench_version == canonical_version for work in active_work
+        ),
+        has_live_assignment=any(
+            ticket.status == TicketStatus.ISSUED
+            and ticket.bench_version == canonical_version
+            and cast(datetime, _aware(ticket.deadline)) > now
+            for ticket in tickets
+        ),
+        # Deliberately the ACTIVE-era count, not ``era_scores``. The only
+        # label this feeds is ``below_score_floor``, which compares a score
+        # against the active version's continuation floor -- a previous
+        # generation's composites are not on that scale, so admitting them
+        # here would decide a live-queue question with incomparable numbers.
+        score_count=len(canonical_scores),
+        highest_composite=(
+            max(score.composite for score in canonical_scores)
+            if canonical_scores
+            else None
+        ),
+        score_continuation_floor=score_continuation_floor,
+        benchmark_admitted=benchmark_admitted,
+        retired=agent_retired,
+        terminal_failure=pipeline_terminal_code is not None,
+        queue_withdrawn=pipeline_withdrawn,
+        previous_era_scored=pipeline_previous_era_scored,
+    )
+    if pipeline_status in ("not_queued", "era_changed"):
+        # The retry classifier resolves a row's era from its newest ticket or
+        # score, so a row the active era never admits can still carry a v9
+        # "retry queued" no validator will serve. The status already says it
+        # will not be scored; the dead retry state would contradict it.
+        validator_retry = None
     return PublicSubmissionPipeline(
         generated_at=now,
         agent_id=agent_id,
@@ -9047,39 +9874,18 @@ async def agent_pipeline(
                 session,
                 statuses={agent_id: agent.status},
                 now=now,
+                netuid=request.app.state.config.chain.netuid,
             )
         )[agent_id],
-        status=_public_activity_status(
-            agent.status,
-            screening_retry_authorized=(
-                admission_retry is not None and admission_retry.state == "retry_queued"
-            ),
-            screening_policy_version=agent.screening_policy_version,
-            has_active_attempt=running_attempt is not None,
-            has_active_validation=any(
-                work.ticket.bench_version == canonical_version for work in active_work
-            ),
-            has_live_assignment=any(
-                ticket.status == TicketStatus.ISSUED
-                and ticket.bench_version == canonical_version
-                and cast(datetime, _aware(ticket.deadline)) > now
-                for ticket in tickets
-            ),
-            # Deliberately the ACTIVE-era count, not ``era_scores``. The only
-            # label this feeds is ``below_score_floor``, which compares a score
-            # against the active version's continuation floor -- a previous
-            # generation's composites are not on that scale, so admitting them
-            # here would decide a live-queue question with incomparable numbers.
-            score_count=len(canonical_scores),
-            highest_composite=(
-                max(score.composite for score in canonical_scores)
-                if canonical_scores
-                else None
-            ),
-            score_continuation_floor=score_continuation_floor,
-            benchmark_admitted=benchmark_admitted,
-            retired=agent_retired,
-            terminal_failure=pipeline_terminal_code is not None,
+        status=pipeline_status,
+        era_change=(
+            era_change(
+                bench_version=canonical_version,
+                rollout=pipeline_rollout,
+                previous_era_scored=pipeline_previous_era_scored,
+            )
+            if pipeline_status == "era_changed"
+            else None
         ),
         submission_family=submission_family,
         # Why this exact artifact is or is not earning, separate from ``status``
@@ -9295,12 +10101,41 @@ async def agent_pipeline(
             )
             for grant in inference_grants
         ],
+        harness_memory=(
+            PublicHarnessMemory(
+                runs=memory_rollup.runs,
+                peak_bytes_max=memory_rollup.peak_bytes_max,
+                p50_bytes_median=memory_rollup.p50_bytes_median,
+                p95_bytes_median=memory_rollup.p95_bytes_median,
+                p95_bytes_max=memory_rollup.p95_bytes_max,
+                limit_bytes_max=memory_rollup.limit_bytes_max,
+                last_recorded_at=memory_rollup.last_recorded_at,
+                recent_runs=[
+                    PublicHarnessMemoryRun(
+                        validator_hotkey=run.validator_hotkey,
+                        bench_version=run.bench_version,
+                        lease_issued_at=run.lease_issued_at,
+                        outcome="scored" if run.outcome == "scored" else "failed",
+                        peak_bytes=run.peak_bytes,
+                        p50_bytes=run.p50_bytes,
+                        p95_bytes=run.p95_bytes,
+                        samples=run.samples,
+                        sampled_seconds=run.sampled_seconds,
+                        limit_bytes=run.limit_bytes,
+                    )
+                    for run in memory_runs
+                ],
+            )
+            if memory_rollup is not None
+            else None
+        ),
         dispute=_public_dispute(dispute) if dispute is not None else None,
     )
 
 
 @router.get("/submissions", response_model=PublicSubmissionsResponse)
 async def submissions(
+    request: Request,
     response: Response,
     session: SessionDep,
     limit: int = Query(default=50, ge=1, le=200),
@@ -9321,6 +10156,7 @@ async def submissions(
         session,
         statuses={row.agent_id: row.status for row in rows},
         now=now,
+        netuid=request.app.state.config.chain.netuid,
     )
     return PublicSubmissionsResponse(
         generated_at=now,
@@ -9339,6 +10175,7 @@ async def submissions(
 
 @router.get("/agent/{agent_id}/scores", response_model=PublicSubmissionScores)
 async def agent_scores(
+    request: Request,
     response: Response,
     session: SessionDep,
     agent_id: UUID,
@@ -9358,7 +10195,10 @@ async def agent_scores(
         raise HTTPException(status_code=404, detail="no public scores for this agent")
     artifact_release = (
         await _artifact_release_snapshot(
-            session, statuses={agent_id: row.status}, now=datetime.now(UTC)
+            session,
+            statuses={agent_id: row.status},
+            now=datetime.now(UTC),
+            netuid=request.app.state.config.chain.netuid,
         )
     )[agent_id]
     v9_confirmation = (
@@ -9685,9 +10525,19 @@ async def bench_config(
     rollout = await open_rollout(session)
     desired_version = rollout.desired_version if rollout is not None else None
     v7_or_newer = active_version >= 7
-    default_model = "openai/gpt-oss-20b" if v7_or_newer else "qwen/qwen3-32b"
+    default_model = (
+        "z-ai/glm-5.3-flash"
+        if active_version >= 19
+        else "openai/gpt-oss-20b"
+        if v7_or_newer
+        else "qwen/qwen3-32b"
+    )
     default_serving = (
-        "OpenRouter dynamic provider route" if v7_or_newer else "Qwen/Qwen3-32B-TEE"
+        "OpenRouter price-ordered ZDR route"
+        if active_version >= 19
+        else "OpenRouter dynamic provider route"
+        if v7_or_newer
+        else "Qwen/Qwen3-32B-TEE"
     )
     public_bucket = os.environ.get("STORAGE_PUBLIC_BUCKET", "")
     mirror = (

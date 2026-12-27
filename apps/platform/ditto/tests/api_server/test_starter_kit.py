@@ -17,7 +17,6 @@ from ditto.api_server.starter_kit import (
     is_stock_kit_text,
     starter_kit_head_text,
     starter_kit_provenance,
-    strip_wrapping_root,
     wrapping_root,
 )
 
@@ -40,18 +39,6 @@ def test_packaged_baseline_loads_with_pinned_provenance() -> None:
 def test_head_files_are_recognized_as_stock() -> None:
     head = starter_kit_head_text()
     assert is_stock_kit_text(head["src/baseline.rs"]) is True
-
-
-def test_reformatted_kit_file_is_still_stock() -> None:
-    # A miner who only re-indents or re-comments kit code has authored nothing;
-    # the normalized channel must catch that or the delta fills with noise.
-    original = starter_kit_head_text()["src/baseline.rs"]
-    reformatted = "\n".join(f"    {line}" for line in original.splitlines())
-    assert is_stock_kit_text(reformatted) is True
-
-
-def test_miner_written_code_is_not_stock() -> None:
-    assert is_stock_kit_text("fn solve_as_of() -> u64 { 42 }\n") is False
 
 
 def test_custom_surface_excludes_stock_kit_files() -> None:
@@ -77,45 +64,12 @@ def test_custom_surface_excludes_stock_kit_files() -> None:
     assert manifest["custom_added_lines"] == 2
 
 
-def test_identical_files_are_stock_without_consulting_the_lineage() -> None:
-    manifest = build_baseline_diff_manifest(
-        {"kit.rs": "same\n"}, {"kit.rs": "same\n"}, lambda _text: False
-    )
-    entry = manifest["files"][0]
-    assert entry["status"] == "identical"
-    assert entry["stock_kit"] is True
-    assert manifest["custom_added_lines"] == 0
-
-
-def test_removed_files_never_count_as_custom_surface() -> None:
-    # A kit file the miner deleted is not code they wrote.
-    manifest = build_baseline_diff_manifest(
-        {}, {"kit.rs": "a\nb\n"}, lambda _text: False
-    )
-    assert manifest["files"][0]["status"] == "removed"
-    assert manifest["custom_file_count"] == 0
-    assert manifest["custom_added_lines"] == 0
-
-
 def test_path_alignment_strips_one_wrapping_directory() -> None:
     head = starter_kit_head_text()
     nested = {f"agent/{path}": text for path, text in head.items()}
     aligned = align_candidate_paths(nested)
     assert "Cargo.toml" in aligned
     assert aligned["Cargo.toml"] == head["Cargo.toml"]
-
-
-def test_path_alignment_leaves_already_aligned_archives_alone() -> None:
-    head = starter_kit_head_text()
-    candidate = dict(head)
-    assert align_candidate_paths(candidate) is candidate
-
-
-def test_path_alignment_leaves_genuinely_custom_layouts_alone() -> None:
-    # One shared root, but stripping it produces no kit overlap: this archive
-    # really is laid out its own way, so inventing a match would be wrong.
-    candidate = {"weird/one.rs": "x\n", "weird/two.rs": "y\n"}
-    assert align_candidate_paths(candidate) is candidate
 
 
 # Issue #480. A kit-derived submission whose authored src/baseline.rs is large:
@@ -158,44 +112,6 @@ def test_large_authored_baseline_behind_kit_fixtures_is_counted() -> None:
     assert entry["candidate_lines"] == AUTHORED_LINES
     assert entry["stock_kit"] is False
     assert manifest["custom_added_lines"] >= AUTHORED_LINES
-
-
-def test_budget_skipped_kit_files_are_omitted_never_removed() -> None:
-    inspector = TarSourceInspector(_kit_submission_tarball())
-    snapshot = inspector.read_text_snapshot()
-    # The kit alone exceeds the combined text budget, so its largest fixture is
-    # skipped; the authored source, being smaller, is not.
-    assert snapshot.omitted_paths == ["fixtures/seed-user/pairs.json"]
-    assert "src/baseline.rs" in snapshot.texts
-
-    manifest = build_baseline_diff_manifest(
-        snapshot.texts,
-        starter_kit_head_text(),
-        is_stock_kit_text,
-        omitted=snapshot.omitted_paths,
-    )
-    by_path = {row["path"]: row for row in manifest["files"]}
-    assert "fixtures/seed-user/pairs.json" not in by_path
-    assert all(row["status"] != "removed" for row in manifest["files"])
-    assert manifest["removed_count"] == 0
-    assert manifest["omitted_paths"] == ["fixtures/seed-user/pairs.json"]
-    assert manifest["omitted_file_count"] == 1
-    assert manifest["custom_added_lines_complete"] is False
-    assert manifest["custom_added_lines"] >= AUTHORED_LINES
-    assert manifest["file_count"] + manifest["omitted_file_count"] == len(
-        starter_kit_head_text()
-    )
-
-
-def test_wrapping_root_aligns_loaded_and_skipped_paths_together() -> None:
-    inspector = TarSourceInspector(_kit_submission_tarball(root="agent/"))
-    snapshot = inspector.read_text_snapshot()
-    root = wrapping_root([*snapshot.texts, *snapshot.omitted_paths])
-    assert root == "agent"
-    assert [strip_wrapping_root(path, root) for path in snapshot.omitted_paths] == [
-        "fixtures/seed-user/pairs.json"
-    ]
-    assert strip_wrapping_root("src/lib.rs", None) == "src/lib.rs"
 
 
 def test_wrapping_root_is_none_for_mixed_or_empty_layouts() -> None:

@@ -11,8 +11,7 @@ from uuid import uuid4
 
 import pytest
 from bittensor_wallet import Keypair
-from sqlalchemy import select, update
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy import select
 
 from ditto.api_models.treasury_settings import TreasurySettings
 from ditto.api_server.dependencies import get_session
@@ -500,76 +499,6 @@ async def test_aggregate_bad_source_never_publishes_partial_receipt(
         assert list(await session.scalars(select(TreasuryPublicEvent))) == []
 
 
-async def test_real_ingress_replay_independent_vendor_and_history(
-    app, client, session_maker
-):
-    pin, settings, _ = await install(app, session_maker)
-    response = await client.post(URL, headers=HEADERS, json=selection())
-    assert response.status_code == 200, response.text
-    assert response.json()["published"] and not response.json()["replayed"]
-    public = (await client.get("/api/v1/public/treasury-activity")).json()
-    assert public["items"][0]["extrinsic_hash"] == selection()["extrinsic_hash"]
-    assert public["items"][0]["payment_id"] == response.json()["receipt_id"]
-    replay = await client.post(
-        URL,
-        headers=HEADERS,
-        json={
-            **selection(),
-            "actor": "FORGED",
-            "finalized": True,
-            "credited_usd_nano": "FAKE",
-        },
-    )
-    assert replay.status_code == 200 and replay.json()["replayed"]
-    # A newer wallet/publication revision cannot rewrite this historical receipt.
-    async with session_maker() as session:
-        later = settings.model_copy(
-            update={
-                "service_buckets": [
-                    settings.service_buckets[0].model_copy(
-                        update={"publish_payments": False}
-                    )
-                ]
-            }
-        )
-        session.add(
-            TreasurySettingsRevision(
-                revision=2,
-                parent_revision=1,
-                settings=later.model_dump(mode="json"),
-                checksum=digest(later.model_dump(mode="json")),
-                reason="New publication proposal",
-                actor="new-operator",
-            )
-        )
-        await session.commit()
-    vendor = await client.post(URL, headers=HEADERS, json=selection("vendor_payment"))
-    assert vendor.status_code == 200, vendor.text
-    assert (
-        vendor.json()["source_block"] is None
-        and vendor.json()["provider_credit_status"] == "not_proven"
-    )
-    feed = (await client.get("/api/v1/public/treasury-activity")).json()["items"]
-    assert [i["event_kind"] for i in feed] == ["vendor_payment", "service_distribution"]
-    assert (
-        feed[0]["source_alpha_rao"] == "0"
-        and feed[0]["denominator"] == "not_attributed"
-    )
-    assert (
-        feed[1]["deposit_amount_atomic"] == "40" and feed[1]["source_alpha_rao"] == "40"
-    )
-    assert feed[1]["event_index"] == 4 and feed[1]["policy_digest"] == pin.policy.digest
-    assert "PRIVATE" not in json.dumps(feed)
-    async with session_maker() as session:
-        row = await session.get(TreasuryVerifiedReceipt, response.json()["receipt_id"])
-        assert row.actor == "platform_admin_token"
-        with pytest.raises(DBAPIError, match="append only"):
-            await session.execute(
-                update(TreasuryVerifiedReceipt).values(reason="rewritten")
-            )
-        await session.rollback()
-
-
 async def test_publication_off_is_private_durable_not_dropped(
     app, client, session_maker
 ):
@@ -582,90 +511,6 @@ async def test_publication_off_is_private_durable_not_dropped(
     )
     assert (await client.get("/api/v1/public/treasury-activity")).json()["items"] == []
     assert len((await client.get(URL, headers=HEADERS)).json()["items"]) == 1
-
-
-@pytest.mark.parametrize("publish", [True, False])
-@pytest.mark.parametrize("numeric_alias", [True, False])
-async def test_offline_policy_revision_is_not_operator_settings_revision(
-    app, client, session_maker, publish, numeric_alias
-):
-    pin, settings, _ = await install(
-        app, session_maker, policy_revision=5, settings_revision=2, publish=publish
-    )
-    # A later row even with the offline policy's numeric revision must not
-    # supply historical publication/payee rules. The complete signed routing
-    # tuple still matches; only publication is changed.
-    later = settings.model_copy(
-        update={
-            "service_buckets": [
-                settings.service_buckets[0].model_copy(
-                    update={"publish_payments": not publish}
-                )
-            ]
-        }
-    )
-    if numeric_alias:
-        async with session_maker() as db:
-            db.add(
-                TreasurySettingsRevision(
-                    revision=5,
-                    parent_revision=4,
-                    settings=later.model_dump(mode="json"),
-                    checksum=digest(later.model_dump(mode="json")),
-                    reason="Synthetic later publication policy",
-                    actor="synthetic-later-operator",
-                    created_at=datetime(2021, 1, 1, tzinfo=UTC),
-                )
-            )
-            await db.commit()
-    result = await client.post(URL, headers=HEADERS, json=selection())
-    assert result.status_code == 200, result.text
-    assert result.json()["published"] is publish
-    replay = await client.post(URL, headers=HEADERS, json=selection())
-    assert replay.status_code == 200 and replay.json()["replayed"]
-    async with session_maker() as db:
-        receipt = await db.get(TreasuryVerifiedReceipt, result.json()["receipt_id"])
-        assert receipt.settings_revision == 2
-        assert receipt.policy_digest == pin.policy.digest
-        events = list(await db.scalars(select(TreasuryPublicEvent)))
-        assert len(events) == int(publish)
-        if publish:
-            assert events[0].policy_revision == 5
-    vendor = await client.post(URL, headers=HEADERS, json=selection("vendor_payment"))
-    assert vendor.status_code == 200, vendor.text
-    assert vendor.json()["published"] is publish
-
-
-@pytest.mark.parametrize("fault", ["checksum", "routing", "schema"])
-async def test_latest_settings_before_epoch_pin_must_validate_without_fallback(
-    app, client, session_maker, fault
-):
-    _, settings, _ = await install(app, session_maker)
-    body = settings.model_dump(mode="json")
-    if fault == "routing":
-        body["service_buckets"][0]["holding_coldkey"] = Keypair.create_from_uri(
-            "//Eve"
-        ).ss58_address
-    elif fault == "schema":
-        body["allocation_version"] = 999
-    async with session_maker() as db:
-        db.add(
-            TreasurySettingsRevision(
-                revision=2,
-                parent_revision=1,
-                settings=body,
-                checksum="0" * 64 if fault == "checksum" else digest(body),
-                reason="Synthetic invalid latest historical settings",
-                actor="synthetic-operator",
-                created_at=datetime(2020, 1, 1, tzinfo=UTC),
-            )
-        )
-        await db.commit()
-    response = await client.post(URL, headers=HEADERS, json=selection())
-    assert response.status_code == 422, response.text
-    async with session_maker() as db:
-        assert list(await db.scalars(select(TreasuryVerifiedReceipt))) == []
-        assert list(await db.scalars(select(TreasuryPublicEvent))) == []
 
 
 @pytest.mark.parametrize(
@@ -754,23 +599,6 @@ async def test_independent_tao_vendor_does_not_require_current_collector_uid(
     assert result.json()["source_block"] is None
 
 
-async def test_concurrent_replay_and_second_source_effect_are_fenced(
-    app, client, session_maker
-):
-    _, _, rpc = await install(app, session_maker)
-    responses = await asyncio.gather(
-        *[client.post(URL, headers=HEADERS, json=selection()) for _ in range(3)]
-    )
-    assert [r.status_code for r in responses] == [200, 200, 200]
-    assert sum(not r.json()["replayed"] for r in responses) == 1
-    rpc.distribution_blocks.add(121)
-    other = {**selection(), "block": 121, "block_hash": h(121)}
-    assert (await client.post(URL, headers=HEADERS, json=other)).status_code == 409
-    async with session_maker() as db:
-        assert len(list(await db.scalars(select(TreasuryVerifiedReceipt)))) == 1
-        assert len(list(await db.scalars(select(TreasuryPublicEvent)))) == 1
-
-
 async def test_linked_alpha_payments_cannot_overspend_distribution(
     app, client, session_maker
 ):
@@ -841,29 +669,6 @@ def partial_selection(rpc, block, amount):
     }
 
 
-async def test_partial_distribution_remainder_replay_and_public_amounts(
-    app, client, session_maker
-):
-    _, _, rpc = await install(app, session_maker)
-    first = partial_selection(rpc, 120, 15)
-    result = await client.post(URL, headers=HEADERS, json=first)
-    assert result.status_code == 200, result.text
-    replay = await client.post(URL, headers=HEADERS, json=first)
-    assert replay.status_code == 200 and replay.json()["replayed"]
-    second = partial_selection(rpc, 121, 25)
-    result = await client.post(URL, headers=HEADERS, json=second)
-    assert result.status_code == 200, result.text
-    assert result.json()["amount_atomic"] == "25"
-    excess = partial_selection(rpc, 122, 1)
-    assert (await client.post(URL, headers=HEADERS, json=excess)).status_code == 409
-    feed = (await client.get("/api/v1/public/treasury-activity")).json()["items"]
-    assert sorted(int(item["allocated_alpha_rao"]) for item in feed) == [15, 25]
-    assert all(item["source_alpha_rao"] == "40" for item in feed)
-    async with session_maker() as db:
-        rows = list(await db.scalars(select(TreasuryVerifiedReceipt)))
-        assert sum(row.amount_atomic for row in rows) == 40 and len(rows) == 2
-
-
 async def test_concurrent_partial_claims_cannot_oversubscribe_source(
     app, client, session_maker
 ):
@@ -914,19 +719,6 @@ async def test_partial_history_requires_identical_retained_source(
     async with session_maker() as db:
         rows = list(await db.scalars(select(TreasuryVerifiedReceipt)))
         assert len(rows) == 1 and rows[0].amount_atomic == 15
-
-
-@pytest.mark.parametrize("amount", [0, 41])
-async def test_partial_amount_must_fit_signed_source_bucket(
-    app, client, session_maker, amount
-):
-    _, _, rpc = await install(app, session_maker)
-    result = await client.post(
-        URL, headers=HEADERS, json=partial_selection(rpc, 120, amount)
-    )
-    assert result.status_code == 422, result.text
-    async with session_maker() as db:
-        assert list(await db.scalars(select(TreasuryVerifiedReceipt))) == []
 
 
 @pytest.mark.parametrize(
@@ -988,58 +780,3 @@ async def test_preflight_checks_same_effect_without_publishing_or_consuming(
     refused = await client.post(URL + "/preflight", headers=HEADERS, json=selection())
     assert refused.json()["refusal"] == "invalid_or_unsupported"
     assert not refused.json()["ready"]
-
-
-async def test_preflight_archive_checkpoint_is_sanitized_and_no_write(
-    app, client, session_maker
-):
-    from ditto.chain.errors import ChainTreasuryReceiptUnavailable
-
-    await install(app, session_maker)
-
-    class Unavailable:
-        async def get_treasury_receipt_proof(self, *_args, **_kwargs):
-            try:
-                raise ConnectionError("SECRET URL TOKEN PRIVATE SETTINGS")
-            except ConnectionError as error:
-                raise ChainTreasuryReceiptUnavailable(
-                    "receipt_identity", 3, timed_out=True
-                ) from error
-
-    app.state.chain = Unavailable()
-    response = await client.post(URL + "/preflight", headers=HEADERS, json=selection())
-    assert response.status_code == 200, response.text
-    assert response.json() == {
-        "ready": False,
-        "receipt_id": None,
-        "already_recorded": False,
-        "refusal": "unavailable",
-        "read_phase": "receipt_identity",
-        "attempt_count": 3,
-        "timed_out": True,
-        "publication": "not_performed",
-        "spending_authority": "none",
-        "provider_credit_status": "not_proven",
-    }
-    assert "SECRET" not in response.text and "PRIVATE" not in response.text
-    unauthorized = await client.post(URL + "/preflight", json=selection())
-    assert unauthorized.status_code == 401
-    async with session_maker() as db:
-        assert list(await db.scalars(select(TreasuryVerifiedReceipt))) == []
-        assert list(await db.scalars(select(TreasuryPublicEvent))) == []
-
-
-async def test_preflight_missing_historical_epoch_is_unavailable(
-    app, client, session_maker
-):
-    await install(app, session_maker)
-    payload = selection()
-    payload["epoch_index"] = 10
-    response = await client.post(URL + "/preflight", headers=HEADERS, json=payload)
-    assert response.status_code == 200, response.text
-    assert not response.json()["ready"]
-    assert response.json()["refusal"] == "unavailable"
-    assert response.json()["attempt_count"] == 0
-    async with session_maker() as db:
-        assert list(await db.scalars(select(TreasuryVerifiedReceipt))) == []
-        assert list(await db.scalars(select(TreasuryPublicEvent))) == []

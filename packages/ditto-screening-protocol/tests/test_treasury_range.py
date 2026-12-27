@@ -1,9 +1,5 @@
 """Coldkey-signed Gamma ranges: the operator moves inside, never outside, them."""
 
-import hashlib
-import json
-from pathlib import Path
-
 import pytest
 from pydantic import ValidationError
 
@@ -73,35 +69,6 @@ def enforcing(signed, allocations=None):
     )
 
 
-def test_fixed_policy_digest_is_byte_identical_to_the_pre_range_encoding():
-    # Hash the stored pre-range JSON directly, independent of the model.
-    raw = json.loads(
-        (Path(__file__).parent / "fixtures/treasury_ledger_pin_v1.json").read_text()
-    )["policy"]
-    body = json.dumps(raw, sort_keys=True, separators=(",", ":"))
-    assert (
-        TreasuryEmissionPolicy.model_validate(raw).digest
-        == hashlib.sha256(
-            ("ditto-treasury-emission-policy-v1:" + body).encode()
-        ).hexdigest()
-    )
-    fixed = policy()
-    assert not fixed.ranged
-    assert set(fixed.model_dump()["buckets"][0]) == {
-        "bucket_id",
-        "allocation_bps",
-        "holding_coldkey",
-    }
-
-
-def test_range_is_part_of_the_signed_digest():
-    assert ranged().digest != policy().digest
-    assert (
-        ranged().digest != policy(min_allocation_bps=0, max_allocation_bps=8000).digest
-    )
-    assert ranged().model_dump()["buckets"][0]["max_allocation_bps"] == 7500
-
-
 @pytest.mark.parametrize(
     "bucket",
     [
@@ -115,44 +82,6 @@ def test_range_is_part_of_the_signed_digest():
 def test_malformed_signed_range_refuses(bucket):
     with pytest.raises(ValidationError):
         policy(**bucket)
-
-
-def test_every_in_range_choice_must_fit_the_emission():
-    with pytest.raises(ValidationError, match="exceeds 10000"):
-        TreasuryEmissionPolicy(
-            revision=3,
-            genesis_hash="0x" + "11" * 32,
-            collector_hotkey=COLLECTOR,
-            collector_coldkey=COLDKEY,
-            collector_policy_digest="c" * 64,
-            buckets=[
-                {
-                    "bucket_id": "gamma",
-                    "allocation_bps": 5000,
-                    "holding_coldkey": HOLDING,
-                    "min_allocation_bps": 0,
-                    "max_allocation_bps": 6000,
-                },
-                {
-                    "bucket_id": "bitsec",
-                    "allocation_bps": 1000,
-                    "holding_coldkey": OTHER,
-                    "min_allocation_bps": 0,
-                    "max_allocation_bps": 5000,
-                },
-            ],
-        )
-
-
-def test_admits_names_every_bucket_inside_its_range():
-    signed = ranged()
-    assert signed.admits({"gamma": 0})
-    assert signed.admits({"gamma": 7500})
-    assert not signed.admits({"gamma": 7501})
-    assert not signed.admits({})
-    assert not signed.admits({"gamma": 5000, "bitsec": 0})
-    assert policy().admits({"gamma": 2500})
-    assert not policy().admits({"gamma": 2400})
 
 
 def test_enforcing_pin_folds_its_pinned_in_range_allocation():

@@ -2,10 +2,11 @@
 
 import json
 from dataclasses import replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import bittensor
 import httpx
@@ -13,12 +14,19 @@ import pytest
 from fastapi import HTTPException, Request
 
 from ditto.api_models.contributor_identity import GithubLinkRequest
+from ditto.api_models.miner_ditto_link import coldkey_ditto_link_start_message
 from ditto.api_server.ditto_link import DittoLinkClient, DittoLinkRejected
 from ditto.api_server.endpoints.miner_github_link import (
     _attempt_owned_by_miner,
     confirm,
 )
 from ditto.chain.models import BlockInfo
+from ditto.db.models import MinerGithubLinkAttempt
+from ditto.tests.api_server.endpoints.test_coldkey_ditto_link import (
+    ScopedFakeProvider,
+    _accept_in_browser,
+    _sig_hex,
+)
 from ditto.tests.api_server.endpoints.test_miner_ditto_link import (
     FakeProvider,
     _accept_params,
@@ -30,6 +38,8 @@ from ditto.tests.api_server.endpoints.test_miner_ditto_link import (
 from ditto.tests.api_server.endpoints.test_miner_github_link import signed_link
 
 pytestmark = pytest.mark.asyncio
+
+GITHUB_SCOPES = "openid email connection:github:read"
 
 
 @pytest.mark.parametrize(
@@ -74,7 +84,9 @@ async def test_malformed_connections_are_rejected_as_a_link_failure(document):
             )
         return delegate.handle_request(request)
 
-    service = DittoLinkClient(_config(), transport=httpx.MockTransport(handle))
+    service = DittoLinkClient(
+        _config(scopes=GITHUB_SCOPES), transport=httpx.MockTransport(handle)
+    )
     try:
         with pytest.raises(DittoLinkRejected, match="Connect GitHub"):
             await service.exchange_code(
@@ -134,7 +146,9 @@ async def test_connection_provider_outage_suggests_retry(malformed_json):
             )
         return delegate.handle_request(request)
 
-    service = DittoLinkClient(_config(), transport=httpx.MockTransport(handle))
+    service = DittoLinkClient(
+        _config(scopes=GITHUB_SCOPES), transport=httpx.MockTransport(handle)
+    )
     try:
         with pytest.raises(DittoLinkRejected, match="Try again"):
             await service.exchange_code(
@@ -179,7 +193,9 @@ async def test_connect_ditto_then_sign_the_same_github_proof(
 ):
     _install(app, session_maker)
     provider = FakeProvider()
-    app.state.ditto_link = DittoLinkClient(_config(), transport=provider.transport())
+    app.state.ditto_link = DittoLinkClient(
+        _config(scopes=GITHUB_SCOPES), transport=provider.transport()
+    )
     # The direct OAuth app can be disabled for the Ditto path. The Ditto gate
     # remains authoritative if it is disabled after consent was approved.
     app.state.github_link.config = replace(
@@ -205,6 +221,12 @@ async def test_connect_ditto_then_sign_the_same_github_proof(
         "/api/v1/miner-auth/ditto/callback",
         params={"code": "connect-code", "state": query["state"][0]},
     )
+    # Accepting also approves this GitHub account, so the page has to name it.
+    page = await client.get(
+        "/api/v1/miner-auth/ditto/accept", params=_accept_params(callback)
+    )
+    assert "<strong>@miner</strong> (account ID 123)" in page.text
+    assert "claim GitHub bounty credit as <strong>@miner</strong>" in page.text
     body = signed_link(key, attempt, user_id=123, login="miner")
     early = await client.post("/api/v1/me/github-link/confirm", headers=auth, json=body)
     assert early.status_code == 409
@@ -255,7 +277,9 @@ async def test_missing_or_other_accounts_connection_never_becomes_a_proof(
     provider = FakeProvider()
     provider.connection_ready = wrong_subject
     provider.connection_subject = "another-account" if wrong_subject else None
-    app.state.ditto_link = DittoLinkClient(_config(), transport=provider.transport())
+    app.state.ditto_link = DittoLinkClient(
+        _config(scopes=GITHUB_SCOPES), transport=provider.transport()
+    )
     key = bittensor.Keypair.create_from_uri("//Alice")
     auth = {"authorization": f"Bearer {await _sign_in(client, key)}"}
     started = await client.post(
@@ -272,3 +296,74 @@ async def test_missing_or_other_accounts_connection_never_becomes_a_proof(
         f"/api/v1/me/github-link/attempts/{started.json()['attempt_id']}", headers=auth
     )
     assert proof.status_code == 404
+
+
+async def test_ditto_still_links_when_the_github_scope_is_not_granted(
+    app, client, session_maker
+):
+    """A Ditto deployment without the scope must not break account linking."""
+    _install(app, session_maker)
+    provider = ScopedFakeProvider(granted_scope="openid email")
+    app.state.ditto_link = DittoLinkClient(
+        _config(scopes=GITHUB_SCOPES), transport=provider.transport()
+    )
+    key = bittensor.Keypair.create_from_uri("//Alice")
+    auth = {"authorization": f"Bearer {await _sign_in(client, key)}"}
+    started = await client.post(
+        "/api/v1/me/ditto-link/start", headers=auth, json={"client": "cli"}
+    )
+    page, _ = await _accept_in_browser(
+        client, provider, started.json()["authorize_url"]
+    )
+    assert "GitHub" not in page
+    linked = await client.post(
+        f"/api/v1/me/ditto-link/attempts/{started.json()['attempt_id']}/confirm",
+        headers=auth,
+    )
+    assert linked.status_code == 200, linked.text
+    assert linked.json()["status"] == "linked"
+    assert linked.json()["github_proof_attempt_id"] is None
+
+
+@pytest.mark.parametrize("granted_scope", ["openid email", GITHUB_SCOPES])
+async def test_coldkey_links_never_request_or_record_a_github_proof(
+    app, client, session_maker, granted_scope
+):
+    """Coldkey attempts have no hotkey, which a GitHub proof attempt requires."""
+    _install(app, session_maker)
+    provider = FakeProvider()
+    provider.granted_scope = granted_scope
+    app.state.ditto_link = DittoLinkClient(
+        _config(scopes=GITHUB_SCOPES), transport=provider.transport()
+    )
+    coldkey = bittensor.Keypair.create_from_uri("//ColdkeyAlice")
+    nonce, issued_at = uuid4(), datetime.now(UTC)
+    started = await client.post(
+        "/api/v1/coldkey/ditto-link/start",
+        json={
+            "miner_coldkey": coldkey.ss58_address,
+            "client": "cli",
+            "nonce": str(nonce),
+            "issued_at": issued_at.isoformat(),
+            "signature": _sig_hex(
+                coldkey,
+                coldkey_ditto_link_start_message(
+                    netuid=118,
+                    miner_coldkey=coldkey.ss58_address,
+                    client="cli",
+                    enable_payments=False,
+                    nonce=nonce,
+                    issued_at=issued_at,
+                ),
+            ),
+        },
+    )
+    assert started.status_code == 200, started.text
+    assert started.json()["requested_scopes"] == ["openid", "email"]
+    page, _ = await _accept_in_browser(
+        client, provider, started.json()["authorize_url"]
+    )
+    assert coldkey.ss58_address in page and "GitHub" not in page
+    async with session_maker() as session:
+        attempt_id = UUID(started.json()["attempt_id"])
+        assert await session.get(MinerGithubLinkAttempt, attempt_id) is None

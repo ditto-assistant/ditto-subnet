@@ -70,32 +70,41 @@ func verifyProxyProof(grant *postgres.InferenceGrant, h *proxyHeaders, body []by
 // settleOutcome carries everything transaction B (finish + optional route
 // observation) needs.
 type settleOutcome struct {
-	status             string // "completed" | "failed"
-	promptTokens       int64
-	completionTokens   int64
-	costMicrousd       int64
-	usageAvailable     bool
-	upstreamProvider   pgtype.Text
-	timedOut           bool
-	elapsed            time.Duration
-	upstreamAttempts   int
-	openrouterAttempts int
-	fallbackPhase      int
-	terminalErrorCode  pgtype.Text
-	routeObservable    bool
-	recordObservation  bool // chat only; embeddings never observe routes
+	status                   string // "completed" | "failed"
+	promptTokens             int64
+	completionTokens         int64
+	costMicrousd             int64
+	usageAvailable           bool
+	upstreamProvider         pgtype.Text
+	timedOut                 bool
+	elapsed                  time.Duration
+	upstreamAttempts         int
+	openrouterAttempts       int
+	fallbackPhase            int
+	terminalErrorCode        pgtype.Text
+	routeObservable          bool
+	recordObservation        bool // chat only; embeddings never observe routes
+	markSeedBalanceExhausted bool // seed_chat only; stamps seed_balance_exhausted_at on Ditto Router 402
+	// Set by settleRequest once its transaction commits (#3271): the ledger
+	// cost this call booked and the grant's settled total after it. Nil when
+	// the call did not settle here; the trace then omits both.
+	ledgerCostMicrousd *int64
+	ledgerCostAfter    *int64
 }
 
 // settleRequest runs transaction B. It must run exactly once for every
 // admitted request, even when the client disconnected (the context is
 // detached from the request).
-func (d *Deps) settleRequest(parent context.Context, h *proxyHeaders, o *settleOutcome) (bool, error) {
+//
+// Besides deliverable it returns the grant as it stands after this
+// settlement (nil if gone) for the ledger evidence header (#3271).
+func (d *Deps) settleRequest(parent context.Context, h *proxyHeaders, o *settleOutcome) (bool, *postgres.InferenceGrant, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 30*time.Second)
 	defer cancel()
 	finishedAt := d.now()
 	tx, err := d.Pool.Begin(ctx)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := d.Queries.WithTx(tx)
@@ -103,31 +112,34 @@ func (d *Deps) settleRequest(parent context.Context, h *proxyHeaders, o *settleO
 	if latencyMs < 0 {
 		latencyMs = 0
 	}
-	deliverable, err := finishInferenceRequest(ctx, q, finishParams{
-		grantID:            h.grant,
-		nonce:              h.nonce,
-		generation:         h.generation,
-		status:             o.status,
-		promptTokens:       o.promptTokens,
-		completionTokens:   o.completionTokens,
-		costMicrousd:       o.costMicrousd,
-		usageAvailable:     o.usageAvailable,
-		now:                finishedAt,
-		upstreamProvider:   o.upstreamProvider,
-		timedOut:           o.timedOut,
-		latencyMs:          latencyMs,
-		upstreamAttempts:   int32(clampInt(o.upstreamAttempts, 0, 1<<30)),
-		openrouterAttempts: int32(clampInt(o.openrouterAttempts, 0, 1<<30)),
-		fallbackPhase:      int32(o.fallbackPhase),
-		terminalErrorCode:  o.terminalErrorCode,
+	booked := int64(-1)
+	deliverable, settledGrant, err := finishInferenceRequest(ctx, q, finishParams{
+		grantID:                  h.grant,
+		nonce:                    h.nonce,
+		generation:               h.generation,
+		status:                   o.status,
+		promptTokens:             o.promptTokens,
+		completionTokens:         o.completionTokens,
+		costMicrousd:             o.costMicrousd,
+		usageAvailable:           o.usageAvailable,
+		now:                      finishedAt,
+		upstreamProvider:         o.upstreamProvider,
+		timedOut:                 o.timedOut,
+		latencyMs:                latencyMs,
+		upstreamAttempts:         int32(clampInt(o.upstreamAttempts, 0, 1<<30)),
+		openrouterAttempts:       int32(clampInt(o.openrouterAttempts, 0, 1<<30)),
+		fallbackPhase:            int32(o.fallbackPhase),
+		terminalErrorCode:        o.terminalErrorCode,
+		markSeedBalanceExhausted: o.markSeedBalanceExhausted,
+		bookedLedger:             &booked,
 	})
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if o.recordObservation && o.routeObservable {
 		observed, gerr := q.GetInferenceGrant(ctx, pgUUID(h.grant))
 		if gerr != nil && !isNoRows(gerr) {
-			return false, gerr
+			return false, nil, gerr
 		}
 		if gerr == nil {
 			success := o.status == "completed" && o.usageAvailable
@@ -139,14 +151,18 @@ func (d *Deps) settleRequest(parent context.Context, h *proxyHeaders, o *settleO
 			}
 			if oerr := recordRouteObservation(ctx, q, &observed, success,
 				o.elapsed.Seconds()*1000, completion, cost, o.timedOut, finishedAt); oerr != nil {
-				return false, oerr
+				return false, nil, oerr
 			}
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return false, err
+		return false, nil, err
 	}
-	return deliverable, nil
+	if booked >= 0 && settledGrant != nil {
+		after := settledGrant.LedgerCostMicrousd
+		o.ledgerCostMicrousd, o.ledgerCostAfter = &booked, &after
+	}
+	return deliverable, settledGrant, nil
 }
 
 func clampInt(v, lo, hi int) int {
@@ -302,6 +318,9 @@ func (d *Deps) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		// rollback): stale reclamation and status writes are discarded.
 		d.traceDeclined(r, headers, traces.LaneInference, traces.KindChat, body, now,
 			traceInferenceGrant(&grantSnapshot, model), decline.String())
+		if result != nil {
+			setLedgerCostHeader(w, &result.grant)
+		}
 		relayhttp.WriteDecline(w, r, *decline, relayhttp.LaneInference)
 		return
 	}
@@ -310,6 +329,7 @@ func (d *Deps) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		relayhttp.WriteInternalError(w, r)
 		return
 	}
+	result.recordAdmissionCommitted()
 	admissionOpen = false
 
 	reservedGrant := result.grant
@@ -353,6 +373,7 @@ func (d *Deps) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	settled := false
 	var deliverable bool
+	var settledGrant *postgres.InferenceGrant
 	var settleErr error
 	settle := func() {
 		if settled {
@@ -360,7 +381,7 @@ func (d *Deps) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		settled = true
 		outcome.elapsed = time.Since(started)
-		deliverable, settleErr = d.settleRequest(ctx, headers, outcome)
+		deliverable, settledGrant, settleErr = d.settleRequest(ctx, headers, outcome)
 		if settleErr != nil {
 			d.Logger.Error("chat: settle", slog.String("error", settleErr.Error()),
 				slog.String("request_id", relayhttp.RequestID(r.Context())),
@@ -377,14 +398,28 @@ func (d *Deps) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// Ditto Router dogfood: only when the competition lane is explicitly on
 	// and this agent's miner linked a consenting Ditto account. Everyone else
 	// keeps the centralized OpenRouter path below, byte for byte.
+	// The DaniLabs trial bills nothing, so it is skipped for a grant whose
+	// live ceiling would book that missing bill (meterableWithoutBill).
 	daniSelected := !d.Cfg.DittoRouter.RoutesLane(config.DittoRouterLaneCompetition) &&
+		meterableWithoutBill(&reservedGrant) &&
 		selectDaniLabsForPayload(admissionCfg, model, result.ticketPurpose, upstreamPayload, maxTokens, d.now())
+	// offOpenRouter is true when this call went to an upstream other than
+	// OpenRouter. Its outcome says nothing about the grant's OpenRouter route
+	// or the fleet-wide openrouter circuit, so it must neither degrade/heal the
+	// route nor open/close the circuit.
+	offOpenRouter := daniSelected
 	if daniSelected {
 		// Do not attribute a direct gateway's health to the OpenRouter route.
 		outcome.recordObservation = false
 		recovered, exhausted = completeChatViaDaniLabs(ctx, d.Upstream, cfg, upstreamPayload, model, d.sleep())
-	} else if d.Cfg != nil && d.Cfg.DittoRouter.RoutesLane(config.DittoRouterLaneCompetition) {
+	} else if d.Cfg != nil && d.Cfg.DittoRouter.RoutesLane(config.DittoRouterLaneCompetition) &&
+		meterableWithoutBill(&reservedGrant) {
 		if onBehalfOf, linked := d.dittoRouterOnBehalfOf(ctx, reservedGrant.AgentID); linked {
+			// The Router is Ditto's own upstream: one user's 402 or a Router
+			// outage must not cool the shared route, and a Router success must
+			// not heal an open OpenRouter outage.
+			offOpenRouter = true
+			outcome.recordObservation = false
 			recovered, exhausted = completeChatViaDittoRouter(ctx, d.Upstream, cfg, d.Cfg.DittoRouter,
 				upstreamPayload, model, onBehalfOf, d.sleep())
 		} else {
@@ -395,13 +430,13 @@ func (d *Deps) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		recovered, exhausted = completeChatWithRecovery(ctx, d.Upstream, cfg, upstreamPayload, model,
 			reservedGrant.RouteProvider.String, quantization, promptPrice, completionPrice, d.sleep())
 	}
-	if !daniSelected && exhausted != nil {
+	if !offOpenRouter && exhausted != nil {
 		if status, overloaded := receiptFreeOverload(exhausted.phases, model); overloaded {
 			_ = d.openProviderCircuit(ctx, now, status, exhausted.terminalErrorCode)
 		} else if status, broke := gatewayCreditExhausted(exhausted.phases); broke {
 			_ = d.openProviderCircuit(ctx, now, status, exhausted.terminalErrorCode)
 		}
-	} else if !daniSelected {
+	} else if !offOpenRouter {
 		_ = d.closeProviderCircuit(ctx, now)
 	}
 	var raw []byte
@@ -441,6 +476,9 @@ func (d *Deps) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		relayhttp.WriteInternalError(w, r)
 		return
 	}
+	// Every authenticated proxied response carries the settled ledger total
+	// when the grant has a live cost ceiling (#3271); nothing otherwise.
+	setLedgerCostHeader(w, settledGrant)
 	if providerFailure != nil {
 		writeHTTPError(w, r, providerFailure)
 		return
@@ -458,6 +496,15 @@ func (d *Deps) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 func chatProviderFailure(exhausted *chatProviderExhausted) *httpError {
 	if exhausted.timedOut {
 		return httpErrorf(504, "inference provider timed out")
+	}
+	if exhausted.terminalErrorCode == providerContextLengthExceededCode {
+		// The harness sent more input than the model's context window holds.
+		// A 502 here made the scorer file it as provider infrastructure and
+		// re-lease the same oversized request indefinitely. Every deployed
+		// broker classifies a 413 from this route as the harness's own request
+		// (inference_request_rejected:request_too_large) and forwards the
+		// message, so the miner learns which limit it crossed.
+		return httpErrorf(413, "request exceeds the model's maximum context length")
 	}
 	failure := httpErrorf(502, "inference provider unavailable")
 	if exhausted.terminalErrorCode == providerGenerationInvalidCode {

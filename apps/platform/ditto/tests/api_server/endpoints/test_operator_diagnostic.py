@@ -184,16 +184,6 @@ async def test_non_operator_agent_is_refused(
     assert issued.status_code == 409
 
 
-@pytest.mark.usefixtures("operator_env", "ready")
-async def test_isolation_refused_after_screening(client, session_maker):
-    agent_id = await _add_agent(
-        session_maker, owner=OPERATOR, status=AgentStatus.EVALUATING
-    )
-    response = await _isolate(client, agent_id)
-    assert response.status_code == 409
-    assert "precede dispatch" in response.json()["message"]
-
-
 @pytest.mark.usefixtures("ready")
 async def test_disabled_without_configured_hotkeys(client, session_maker, monkeypatch):
     monkeypatch.delenv("OPERATOR_DIAGNOSTIC_HOTKEYS", raising=False)

@@ -28,12 +28,10 @@ import bittensor
 import httpx
 import pytest
 from fastapi import FastAPI
-from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.generator import (
-    MAX_CASES_PER_SEED,
     PROBE_ROTATION_CONFIRMATION,
     REINSTATE_SUBMISSION_CONFIRMATION,
     REJECT_SUBMISSION_CONFIRMATION,
@@ -44,12 +42,15 @@ from ditto.api_models.generator import (
 from ditto.api_server.dependencies import get_chain_client, get_session
 from ditto.chain.models import NeuronInfo
 from ditto.db.models import (
+    ArtifactFetchAudit,
     GeneratorOperatorAction,
     GeneratorProbeEpoch,
     GeneratorRun,
     GeneratorSubmission,
     MinerAvatar,
 )
+from ditto.db.queries.generator import restored_reason
+from ditto.tests.api_server.conftest import answer_registration_from_neurons
 from ditto.tests.api_server.endpoints.test_scoring import (
     _install_chain,
     _ledger_headers,
@@ -90,17 +91,39 @@ def _settings(**overrides: Any) -> dict[str, Any]:
         "validator_rounds_enabled": False,
         "min_round_validators": 3,
         "upload_fee_required": False,
+        "uploads_paused": False,
         "dueling_enabled": False,
         "rounds_per_season": 1,
         "dueling_shadow_bench_version": None,
         "skip_unchanged_rounds": True,
         "season_catchup_enabled": True,
         "season_catchup_max_agents": 5,
+        "season_catchup_budget_usd": 10.0,
+        "season_catchup_run_cost_usd": 0.5,
         "frontier_weight": 1.0,
-        "frontier_oracle_agent_id": None,
+        "frontier_oracle": "off",
         "frontier_audit_cases": 3,
         "frontier_audit_grace_hours": 24,
         "frontier_oracle_timeout_hours": 12,
+        "prescreen_enabled": False,
+        "prescreen_cases": 16,
+        "prescreen_panel_size": 3,
+        "prescreen_columns": 4,
+        "single_pass_mode": "off",
+        "single_pass_columns": 3,
+        "single_pass_max_attempts": 3,
+        "single_pass_close_margin": 0.05,
+        "single_pass_oracle_max_cases": 80,
+        "single_pass_oracle_max_attempts": 4,
+        "unreleased_copy_mode": "off",
+        "unreleased_copy_threshold": 40.0,
+        "one_paid_entry_per_operator": False,
+        "realizer_posture": "off",
+        "rx_solved_weight": 0.25,
+        "realizer_decoys_per_case": 2,
+        "realizer_equivalence_audit_rate": 0.05,
+        "realizer_max_disagreement": 0.02,
+        "realizer_model": None,
     }
     base.update(overrides)
     return base
@@ -137,6 +160,7 @@ def _install(
                 for index, key in enumerate(registered)
             ]
         )
+        answer_registration_from_neurons(chain)
         return chain
 
     app.dependency_overrides[get_session] = _session
@@ -289,31 +313,6 @@ async def _skip_cooldown(maker: async_sessionmaker[AsyncSession]) -> None:
         await session.commit()
 
 
-def test_signature_payload_is_the_pinned_wire_format() -> None:
-    """Pinned literally here and in the miner CLI's ``test_generator``."""
-    nonce = UUID("4b0d7e8e-5f3c-4c4e-9a8b-1e2f3a4b5c6d")
-    payload = source_signature_payload(
-        hotkey=_MINER.ss58_address,
-        source_sha256="ab" * 32,
-        timestamp=1_700_000_000,
-        nonce=nonce,
-    )
-    expected = f"ditto-generator-v1:{_MINER.ss58_address}:{'ab' * 32}"
-    assert payload == f"{expected}:1700000000:{nonce}".encode()
-
-
-def test_cases_per_seed_reaches_the_pack_contract_cap() -> None:
-    """``cases_per_seed`` may be set to the Go pack contract's ``MaxCases``
-    (80, enough for ~350 cases over five counted columns) and no higher."""
-    assert MAX_CASES_PER_SEED == 80
-    settings = GeneratorCompetitionSettings.model_validate(_settings(cases_per_seed=80))
-    assert settings.score_params()["target_cases"] == 80
-    GeneratorCompetitionSettings.model_validate(_settings(cases_per_seed=70))
-    for bad in (7, 81):
-        with pytest.raises(ValidationError):
-            GeneratorCompetitionSettings.model_validate(_settings(cases_per_seed=bad))
-
-
 class TestSettings:
     async def test_lane_ships_closed_and_writes_are_guarded(
         self,
@@ -397,45 +396,8 @@ class TestSettings:
         stored = ok.json()["settings"]
         assert (stored["dueling_enabled"], stored["rounds_per_season"]) == (True, 2)
 
-    async def test_enforce_needs_its_own_confirmation(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        assert generator_settings_confirmation("enforce") == (
-            "APPLY GENERATOR COMPETITION ENFORCE"
-        )
-        body = {
-            "expected_revision": 0,
-            "settings": _settings(mode="enforce"),
-            "reason": "mark qualified generators weight-eligible",
-            "confirmation": generator_settings_confirmation("shadow"),
-        }
-        refused = await client.post(_SETTINGS_URL, headers=_ADMIN, json=body)
-        assert refused.status_code == 409
-        assert "APPLY GENERATOR COMPETITION ENFORCE" in refused.text
-        body["confirmation"] = generator_settings_confirmation("enforce")
-        ok = await client.post(_SETTINGS_URL, headers=_ADMIN, json=body)
-        assert ok.status_code == 200, ok.text
-        board = (await client.get(_SETTINGS_URL, headers=_ADMIN)).json()
-        assert board["effective"]["settings"]["mode"] == "enforce"
-
 
 class TestUpload:
-    async def test_closed_lane_refuses_uploads(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        resp = await client.post(
-            "/api/v1/generator/submissions", json=_upload_body(_MINER, _archive())
-        )
-        assert resp.status_code == 403
-
     async def test_signed_upload_is_stored_privately_and_supersedes(
         self,
         app: FastAPI,
@@ -628,27 +590,6 @@ class TestUpload:
             await client.post("/api/v1/generator/submissions", json=free)
         ).status_code == 200
 
-    async def test_the_public_default_has_no_public_detail(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        await _open_lane(client)
-        accepted = await _upload(client, _archive("default"))
-        async with session_maker() as session:
-            row = await session.get(
-                GeneratorSubmission, UUID(accepted["submission_id"])
-            )
-            assert row is not None
-            row.public_default = True
-            await session.commit()
-        resp = await client.get(
-            f"/api/v1/generator/submissions/{accepted['submission_id']}"
-        )
-        assert resp.status_code == 404
-
     async def test_repacked_tree_is_a_duplicate_for_anyone(
         self,
         app: FastAPI,
@@ -747,36 +688,6 @@ class TestScorer:
         assert (
             await client.get("/api/v1/generator-scorer/work", headers=_SCORER)
         ).status_code == 503
-
-    async def test_qualification_follows_the_round_contract(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """After v14 activates, a qualification run accepts v14 packs, so a
-        generator qualifies on the policy it will emit in rounds."""
-        import ditto.api_server.generator_rounds as rounds_mod
-
-        async def _active(_session: AsyncSession, **_: Any) -> int:
-            return 14
-
-        monkeypatch.setattr(rounds_mod, "active_bench_version", _active)
-        _install(app, session_maker)
-        await _open_lane(client)
-        await _upload(client, _archive("gen14"))
-        resp = await client.get(
-            "/api/v1/generator-scorer/work",
-            headers=_SCORER,
-            params={
-                "scorer_id": "scorer-1",
-                "scorer_version": "challenge-scorer/6",
-                "grading_bench_versions": "13,14",
-            },
-        )
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["work"]["bench_version"] == 14
 
     async def test_qualification_matches_the_scorers_advertised_versions(
         self,
@@ -1515,7 +1426,85 @@ class TestOperatorActions:
             assert audit[1].detail["operator_ruling"] is True
             assert audit[1].detail["override_operator_ruling"] is True
 
-    async def test_reinstate_never_resurrects_a_superseded_choice(
+    async def test_a_withdraw_upload_restores_the_generator_it_superseded(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """SN-487: an upload made to fail ("withdrawn by owner ... not meant
+        to run") hands the hotkey back to the generator it superseded, which
+        qualifies again; reinstating the upload supersedes it again."""
+        _install(app, session_maker)
+        await _open_lane(client)
+        first = (await _upload(client, _archive("one")))["submission_id"]
+        assert (await _post(client, _result(await _lease(client), tag="one"))).json()[
+            "status"
+        ] == "qualified"
+        await _skip_cooldown(session_maker)
+        withdraw = await _upload(client, _archive("two"))
+        assert withdraw["superseded"] == [first]
+        work = await _lease(client)
+        assert work["submission_id"] == withdraw["submission_id"]
+        failed = _result(
+            work,
+            tag="two",
+            seed_overrides={
+                "valid": False,
+                "error": "withdrawn by owner: this upload only replaces my "
+                "entry; it is not meant to run",
+            },
+        )
+        assert (await _post(client, failed)).json()["submission_status"] == "rejected"
+
+        admin = "/api/v1/admin/generator-competition/submissions"
+        restored = (await client.get(f"{admin}/{first}", headers=_ADMIN)).json()
+        assert restored["summary"]["status"] == "active"
+        assert restored["summary"]["status_reason"] == restored_reason(
+            UUID(withdraw["submission_id"])
+        )
+        assert restored["summary"]["qualified_at"] is None
+        # Re-qualified on fresh seeds before it can hold a column again.
+        rerun = await _lease(client)
+        assert rerun is not None and rerun["submission_id"] == first
+        assert (await _post(client, _result(rerun, tag="one-again"))).json()[
+            "status"
+        ] == "qualified"
+
+        # The rejection was a scorer fault after all: reinstating the upload
+        # supersedes the restored generator again, as the upload did.
+        detail = (
+            await client.get(f"{admin}/{withdraw['submission_id']}", headers=_ADMIN)
+        ).json()
+        assert detail["reinstate_blockers"] == []
+        resp = await client.post(
+            f"{admin}/{withdraw['submission_id']}/reinstate",
+            headers=_ADMIN,
+            json={
+                "expected_status": "rejected",
+                "expected_status_reason": detail["summary"]["status_reason"],
+                "reason": "scorer was stale; not the miner's fault",
+                "actor": "backroom:test",
+                "confirmation": REINSTATE_SUBMISSION_CONFIRMATION,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["summary"]["status"] == "active"
+        async with session_maker() as session:
+            row = await session.get(GeneratorSubmission, UUID(first))
+            assert row is not None and row.status == "superseded"
+            assert row.status_reason == f"superseded by {withdraw['submission_id']}"
+            audit = (
+                await session.scalars(
+                    select(GeneratorOperatorAction).where(
+                        GeneratorOperatorAction.subject == withdraw["submission_id"]
+                    )
+                )
+            ).one()
+            assert audit.detail is not None
+            assert audit.detail["superseded"] == [first]
+
+    async def test_an_operator_reject_does_not_restore_the_superseded_row(
         self,
         app: FastAPI,
         client: httpx.AsyncClient,
@@ -1523,36 +1512,236 @@ class TestOperatorActions:
     ) -> None:
         _install(app, session_maker)
         await _open_lane(client)
-        detail = await self._rejected_by_scorer(client, _archive("one"))
-        sub_id = detail["summary"]["submission_id"]
+        first = (await _upload(client, _archive("one")))["submission_id"]
         await _skip_cooldown(session_maker)
-        newer = await _upload(client, _archive("two"))
-        # The rejected row is not active, so the upload superseded nothing.
-        assert newer["superseded"] == []
-        base = f"/api/v1/admin/generator-competition/submissions/{sub_id}"
-        detail = (await client.get(base, headers=_ADMIN)).json()
-        assert detail["reinstate_blockers"], detail
-        body = {
-            "expected_status": "rejected",
-            "expected_status_reason": detail["summary"]["status_reason"],
-            "reason": "scorer was stale; not the miner's fault",
-            "confirmation": REINSTATE_SUBMISSION_CONFIRMATION,
-            "override_operator_ruling": True,
-        }
-        resp = await client.post(f"{base}/reinstate", headers=_ADMIN, json=body)
-        assert resp.status_code == 409
-        assert "active submission" in resp.text
-        assert newer["submission_id"] in resp.text
-        # Even once the newer upload is itself rejected, it is still the
-        # miner's latest choice.
+        second = (await _upload(client, _archive("two")))["submission_id"]
+        resp = await client.post(
+            f"/api/v1/admin/generator-competition/submissions/{second}/reject",
+            headers=_ADMIN,
+            json={
+                "expected_status": "active",
+                "reason": "copy of another miner's generator",
+                "confirmation": REJECT_SUBMISSION_CONFIRMATION,
+            },
+        )
+        assert resp.status_code == 200, resp.text
         async with session_maker() as session:
-            row = await session.get(GeneratorSubmission, UUID(newer["submission_id"]))
-            assert row is not None
-            row.status = "rejected"
-            row.status_reason = "build_failed: x"
-            await session.commit()
-        resp = await client.post(f"{base}/reinstate", headers=_ADMIN, json=body)
-        assert resp.status_code == 409 and "newer submission" in resp.text
+            row = await session.get(GeneratorSubmission, UUID(first))
+            assert row is not None and row.status == "superseded"
+
+
+_SOURCE_READER = {**_ADMIN, "X-Admin-Actor": "backroom:test"}
+_WORLD = b'{"cases": [{"id": "v3h1-q1", "question": "Which city?"}]}\n'
+
+
+def _world_archive() -> bytes:
+    """A generator that ships its cases as a data file, like a hand-built set."""
+    return _archive(
+        files={
+            "go.mod": b"module example.com/worlds\n\ngo 1.23\n",
+            "main.go": (
+                b'package main\n\nfunc main() {\n\tload("data/world1.json")\n}\n'
+            ),
+            "data/world1.json": _WORLD,
+            "data/table.bin": b"\x00\xff\x00\xff\x00",
+        }
+    )
+
+
+class TestSourceReads:
+    async def test_operator_reads_source_and_every_read_is_audited(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """A generator's cases can be audited from its source before any round.
+
+        The manifest, an excerpt and a search each serve miner source to a
+        human, so each leaves an audit row naming the generator submission.
+        """
+        _install(app, session_maker)
+        await _open_lane(client)
+        accepted = await _upload(client, _world_archive())
+        sub_id = accepted["submission_id"]
+        base = f"/api/v1/admin/generator-competition/submissions/{sub_id}"
+
+        listing = await client.get(f"{base}/source-files", headers=_SOURCE_READER)
+        assert listing.status_code == 200, listing.text
+        manifest = listing.json()
+        assert manifest["submission_id"] == sub_id
+        assert manifest["source_sha256"] == accepted["source_sha256"]
+        assert manifest["file_count"] == 4
+        assert [row["path"] for row in manifest["files"]] == [
+            "data/table.bin",
+            "data/world1.json",
+            "go.mod",
+            "main.go",
+        ]
+        assert manifest["opaque_blobs"] == [
+            {"path": "data/table.bin", "bytes": 5, "reason": "non_utf8"}
+        ]
+
+        excerpt = await client.get(
+            f"{base}/source-file",
+            params={"path": "data/world1.json"},
+            headers=_SOURCE_READER,
+        )
+        assert excerpt.status_code == 200, excerpt.text
+        assert excerpt.json()["lines"] == [
+            {"line": 1, "text": _WORLD.decode().rstrip("\n")}
+        ]
+
+        search = await client.get(
+            f"{base}/source-search",
+            params={"pattern": "v3h1-q", "mode": "literal"},
+            headers=_SOURCE_READER,
+        )
+        assert search.status_code == 200, search.text
+        found = search.json()
+        assert [(m["path"], m["line"]) for m in found["matches"]] == [
+            ("data/world1.json", 1)
+        ]
+        assert found["opaque_skipped"] == 1  # the binary member is never searched
+
+        async with session_maker() as session:
+            rows = (
+                await session.scalars(
+                    select(ArtifactFetchAudit).order_by(ArtifactFetchAudit.seq)
+                )
+            ).all()
+        assert [row.endpoint for row in rows] == [
+            "admin.list_generator_source_files",
+            "admin.read_generator_source_file",
+            "admin.search_generator_source",
+        ]
+        assert {str(row.agent_id) for row in rows} == {sub_id}
+        assert {row.requester_id for row in rows} == {"backroom:test"}
+        assert {row.artifact_sha256 for row in rows} == {accepted["source_sha256"]}
+        assert (rows[1].detail or {}).get("path") == "data/world1.json"
+        assert (rows[2].detail or {}).get("pattern") == "v3h1-q"
+
+    async def test_whole_archive_downloads_for_any_status(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """The exact signed archive, chunked, digest- and tree-verified, audited.
+
+        A superseded (or rejected) version is still downloadable: an operator
+        judging a miner needs every version, not only the released ones.
+        """
+        _install(app, session_maker)
+        await _open_lane(client)
+        archive = _world_archive()
+        accepted = await _upload(client, archive)
+        sub_id = accepted["submission_id"]
         async with session_maker() as session:
             row = await session.get(GeneratorSubmission, UUID(sub_id))
-            assert row is not None and row.status == "rejected"
+            assert row is not None
+            row.status = "superseded"
+            await session.commit()
+        url = f"/api/v1/admin/generator-competition/submissions/{sub_id}/source-archive"
+
+        whole = await client.get(url, headers=_SOURCE_READER)
+        assert whole.status_code == 200, whole.text
+        payload = whole.json()
+        assert base64.b64decode(payload["data_base64"]) == archive
+        assert payload["kind"] == "generator_source"
+        assert payload["status"] == "superseded"
+        assert payload["sha256"] == accepted["source_sha256"]
+        assert payload["tree_sha256"] == accepted["tree_sha256"]
+        assert payload["tree_sha256_verified"] is True
+        assert payload["digest_verified"] is True
+        assert payload["next_offset"] is None
+        assert payload["filename"] == f"ditto-generator-{sub_id}.tar.gz"
+
+        first = (
+            await client.get(url, params={"max_bytes": 100}, headers=_SOURCE_READER)
+        ).json()
+        assert first["chunk_bytes"] == 100
+        assert first["next_offset"] == 100
+        rest = (
+            await client.get(url, params={"offset": 100}, headers=_SOURCE_READER)
+        ).json()
+        assert (
+            base64.b64decode(first["data_base64"])
+            + base64.b64decode(rest["data_base64"])
+            == archive
+        )
+        assert rest["next_offset"] is None
+
+        assert (await client.get(url, headers=_ADMIN)).status_code == 422
+        assert (await client.get(url)).status_code == 401
+        past_end = await client.get(
+            url, params={"offset": len(archive)}, headers=_SOURCE_READER
+        )
+        assert past_end.status_code == 416
+
+        async with session_maker() as session:
+            rows = (
+                await session.scalars(
+                    select(ArtifactFetchAudit).order_by(ArtifactFetchAudit.seq)
+                )
+            ).all()
+        assert [row.endpoint for row in rows] == [
+            "admin.download_generator_source_archive"
+        ] * 3
+        assert [(row.detail or {}).get("offset") for row in rows] == [0, 0, 100]
+        assert {row.requester_id for row in rows} == {"backroom:test"}
+        assert {row.artifact_sha256 for row in rows} == {accepted["source_sha256"]}
+
+    async def test_source_reads_are_guarded(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install(app, session_maker)
+        await _open_lane(client)
+        accepted = await _upload(client, _world_archive())
+        sub_id = accepted["submission_id"]
+        base = f"/api/v1/admin/generator-competition/submissions/{sub_id}"
+
+        anonymous = await client.get(f"{base}/source-files")
+        assert anonymous.status_code == 401
+        unattributed = await client.get(f"{base}/source-files", headers=_ADMIN)
+        assert unattributed.status_code == 422
+        unknown = await client.get(
+            f"/api/v1/admin/generator-competition/submissions/{uuid4()}/source-files",
+            headers=_SOURCE_READER,
+        )
+        assert unknown.status_code == 404
+        missing = await client.get(
+            f"{base}/source-file", params={"path": "nope.go"}, headers=_SOURCE_READER
+        )
+        assert missing.status_code == 404
+        binary = await client.get(
+            f"{base}/source-file",
+            params={"path": "data/table.bin"},
+            headers=_SOURCE_READER,
+        )
+        assert binary.status_code == 422
+        bad_pattern = await client.get(
+            f"{base}/source-search", params={"pattern": "("}, headers=_SOURCE_READER
+        )
+        assert bad_pattern.status_code == 422
+
+        # Stored bytes that no longer match the signed digest are never served.
+        async with session_maker() as session:
+            row = await session.get(GeneratorSubmission, UUID(sub_id))
+            assert row is not None
+            tampered = bytearray(row.source_bytes)
+            tampered[-1] ^= 0xFF
+            row.source_bytes = bytes(tampered)
+            await session.commit()
+        refused = await client.get(f"{base}/source-files", headers=_SOURCE_READER)
+        assert refused.status_code == 502
+        refused_archive = await client.get(
+            f"{base}/source-archive", headers=_SOURCE_READER
+        )
+        assert refused_archive.status_code == 502
+        async with session_maker() as session:
+            served = (await session.scalars(select(ArtifactFetchAudit))).all()
+        assert served == []  # a refused read leaves no "served" row

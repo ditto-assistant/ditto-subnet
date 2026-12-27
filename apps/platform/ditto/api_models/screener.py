@@ -71,7 +71,7 @@ class ScreeningVerificationReceiptRequest(BaseModel):
 
     attempt_id: UUID
     artifact_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-    policy_version: Literal[13]
+    policy_version: Annotated[int, Field(ge=13, le=SCREENING_POLICY_VERSION)]
     check_code: Literal[
         "archive_sha",
         "build_image_digest",
@@ -177,6 +177,7 @@ class ScreenerHeartbeatRequest(BaseModel):
     # Announced hardware; required from heartbeat protocol v6.
     host_specs: HostSpecs | None = None
     release: FleetRelease | None = None
+    nonce: UUID | None = None
     timestamp: Annotated[int, Field(ge=0)]
     signature: Annotated[str, Field(pattern=_SIGNATURE_HEX_PATTERN)]
 

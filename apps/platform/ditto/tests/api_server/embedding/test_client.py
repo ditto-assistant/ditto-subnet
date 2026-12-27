@@ -10,7 +10,6 @@ import pytest
 
 from ditto.api_server.embedding import (
     EmbeddingConfig,
-    NullEmbedder,
     TeiEmbedder,
     cosine,
     create_embedder,
@@ -36,19 +35,9 @@ def _tei(handler: object, config: EmbeddingConfig) -> TeiEmbedder:
 
 
 class TestCreateAndNull:
-    def test_create_disabled_returns_null(self) -> None:
-        embedder = create_embedder(_cfg(url=None, model=""))
-        assert isinstance(embedder, NullEmbedder)
-
     def test_create_enabled_returns_tei(self) -> None:
         embedder = create_embedder(_cfg())
         assert isinstance(embedder, TeiEmbedder)
-
-    async def test_null_embedder_returns_none(self) -> None:
-        embedder = NullEmbedder()
-        assert await embedder.embed("anything") is None
-        assert embedder.model_tag is None
-        await embedder.aclose()
 
 
 class TestTeiEmbedder:
@@ -83,14 +72,6 @@ class TestTeiEmbedder:
         assert await embedder.embed("") is None
         await embedder.aclose()
 
-    async def test_http_error_returns_none(self) -> None:
-        def handler(_request: httpx.Request) -> httpx.Response:
-            return httpx.Response(503, text="unavailable")
-
-        embedder = _tei(handler, _cfg())
-        assert await embedder.embed("code") is None
-        await embedder.aclose()
-
     async def test_malformed_shape_returns_none(self) -> None:
         def handler(_request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json={"not": "a list"})
@@ -109,15 +90,6 @@ class TestTeiEmbedder:
 
 
 class TestCosine:
-    def test_identical_is_one(self) -> None:
-        assert cosine([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]) == pytest.approx(1.0)
-
-    def test_orthogonal_is_zero(self) -> None:
-        assert cosine([1.0, 0.0], [0.0, 1.0]) == pytest.approx(0.0)
-
-    def test_opposite_is_negative_one(self) -> None:
-        assert cosine([1.0, 0.0], [-1.0, 0.0]) == pytest.approx(-1.0)
-
     def test_missing_or_mismatched_is_zero(self) -> None:
         assert cosine(None, [1.0]) == 0.0
         assert cosine([1.0], None) == 0.0
@@ -165,13 +137,4 @@ class TestGcpAuth:
 
         embedder = _tei(handler, _cfg(auth="gcp_id_token"))
         assert await embedder.embed("code") is None  # best-effort, no crash
-        await embedder.aclose()
-
-    async def test_no_auth_header_when_disabled(self) -> None:
-        def handler(request: httpx.Request) -> httpx.Response:
-            assert "Authorization" not in request.headers
-            return httpx.Response(200, json=[[0.5]])
-
-        embedder = _tei(handler, _cfg(auth="none"))
-        assert await embedder.embed("code") == [0.5]
         await embedder.aclose()

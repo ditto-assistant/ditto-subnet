@@ -172,6 +172,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/agents/{agent_id}/harness-memory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Agent Harness Memory
+         * @description One agent version's rollup and newest observed runs.
+         */
+        get: operations["get_agent_harness_memory_api_v1_admin_agents__agent_id__harness_memory_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/agents/{agent_id}/lineage-source-diff": {
         parameters: {
             query?: never;
@@ -256,6 +276,111 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/airdrops": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Airdrop Runs
+         * @description Recent runs, newest first, plus the caps and executors in force.
+         */
+        get: operations["list_airdrop_runs_api_v1_admin_airdrops_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/airdrops/execute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Execute Airdrop
+         * @description Run an airdrop. ``dry_run`` defaults to true and then only previews.
+         *
+         *     With ``dry_run=false`` the request must echo the preview's
+         *     ``confirmation_digest`` and exact ``confirmation`` phrase. A retry with
+         *     the same ``idempotency_key`` resumes the recorded run and never sends a
+         *     recipient that has already been claimed.
+         */
+        post: operations["execute_airdrop_api_v1_admin_airdrops_execute_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/airdrops/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview Airdrop
+         * @description Resolve, cap and price a run. Never writes the ledger or moves anything.
+         */
+        post: operations["preview_airdrop_api_v1_admin_airdrops_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/airdrops/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Airdrop Run
+         * @description One run with every recipient's settlement result.
+         */
+        get: operations["get_airdrop_run_api_v1_admin_airdrops__run_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/api-saturation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Api Saturation
+         * @description DB pool checkout state, pool timeouts, and the public-read gate.
+         */
+        get: operations["get_api_saturation_api_v1_admin_api_saturation_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/artifact-fetch-audit": {
         parameters: {
             query?: never;
@@ -273,6 +398,32 @@ export interface paths {
          *     is reduced to a presence flag.
          */
         get: operations["get_artifact_fetch_audit_api_v1_admin_artifact_fetch_audit_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/artifact-fetch-audit/validator-summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Validator Artifact Fetch Summary
+         * @description Fleet-wide validator artifact fetch counts over a bounded window.
+         *
+         *     Aggregates ``artifact_fetch_audit`` rows where ``requester_kind = 'validator'``
+         *     and ``fetched_at`` falls inside ``[before - window_days, before)``, grouped by
+         *     endpoint, ``served_source``, ``served_screened_image``, and truncated
+         *     validator hotkey prefix/hash. Uses the partial index
+         *     ``artifact_fetch_audit_validator_fetched_idx`` so the read stays bounded.
+         */
+        get: operations["get_validator_artifact_fetch_summary_api_v1_admin_artifact_fetch_audit_validator_summary_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1111,6 +1262,132 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/cathedral-eval/attestations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Attestations */
+        get: operations["list_attestations_api_v1_admin_cathedral_eval_attestations_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cathedral-eval/attestations/{bundle_sha256}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Attestation */
+        get: operations["get_attestation_api_v1_admin_cathedral_eval_attestations__bundle_sha256__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cathedral-eval/leases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Leases */
+        get: operations["list_leases_api_v1_admin_cathedral_eval_leases_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cathedral-eval/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Settings */
+        get: operations["get_settings_api_v1_admin_cathedral_eval_settings_get"];
+        /** Put Settings */
+        put: operations["put_settings_api_v1_admin_cathedral_eval_settings_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cathedral-eval/settings/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Settings Audit */
+        get: operations["settings_audit_api_v1_admin_cathedral_eval_settings_audit_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cathedral-eval/shadow-diffs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shadow Diffs
+         * @description Per-agent Cathedral vs validator-median composites, and the summary.
+         */
+        get: operations["shadow_diffs_api_v1_admin_cathedral_eval_shadow_diffs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cathedral-eval/verifier-fleet": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Verifier Fleet
+         * @description Per-validator verdict counts, last report and protocol-38 adoption.
+         */
+        get: operations["verifier_fleet_api_v1_admin_cathedral_eval_verifier_fleet_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/cla/settings": {
         parameters: {
             query?: never;
@@ -1140,6 +1417,24 @@ export interface paths {
         put?: never;
         /** Publish */
         post: operations["publish_api_v1_admin_cla_versions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/clean-board-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Settings */
+        get: operations["get_settings_api_v1_admin_clean_board_settings_get"];
+        put?: never;
+        /** Create Settings Revision */
+        post: operations["create_settings_revision_api_v1_admin_clean_board_settings_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1258,12 +1553,14 @@ export interface paths {
         put?: never;
         /**
          * Void Infra Confirmation Scores
-         * @description Void continual-retest samples whose own grant shows an inference outage.
+         * @description Void samples or canonical scores whose own grant shows an inference outage.
          *
          *     Each item is guarded on its exact run id and composite and gated on the
          *     serving grant's outage-class failures. ``dry_run`` (the default) writes
-         *     nothing. A voided sample counts toward nothing and its seed is re-leased;
-         *     the score row itself is never changed.
+         *     nothing. A voided retest sample counts toward nothing and its seed is
+         *     re-leased; the score row itself is never changed. A voided canonical score
+         *     queues a same-validator replacement re-test that swaps the score when it
+         *     lands (no miner retry budget is spent).
          */
         post: operations["void_infra_confirmation_scores_api_v1_admin_confirmation_score_voids_post"];
         delete?: never;
@@ -1721,6 +2018,134 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/ditto-account-links": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Admin Ditto Account Links
+         * @description Inspect live ``DITTO_LINK_*`` posture, aggregate counts, and active links.
+         *
+         *     Optional exact filters narrow returned active ``miner_ditto_links`` and
+         *     ``coldkey_ditto_links`` rows. Secrets, challenge tokens, and email addresses
+         *     are never returned.
+         */
+        get: operations["get_admin_ditto_account_links_api_v1_admin_ditto_account_links_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/edge-lane-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Settings */
+        get: operations["get_settings_api_v1_admin_edge_lane_settings_get"];
+        put?: never;
+        /** Create Settings Revision */
+        post: operations["create_settings_revision_api_v1_admin_edge_lane_settings_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/edge/ledger": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ledger */
+        get: operations["ledger_api_v1_admin_edge_ledger_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/edge/nodes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Nodes */
+        get: operations["nodes_api_v1_admin_edge_nodes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/edge/objects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Objects */
+        get: operations["objects_api_v1_admin_edge_objects_get"];
+        put?: never;
+        /** Ingest */
+        post: operations["ingest_api_v1_admin_edge_objects_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/edge/objects/{digest}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Revoke */
+        post: operations["revoke_api_v1_admin_edge_objects__digest__revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/edge/overview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Overview */
+        get: operations["overview_api_v1_admin_edge_overview_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/efficiency-bonus-settings": {
         parameters: {
             query?: never;
@@ -1777,6 +2202,48 @@ export interface paths {
         put?: never;
         /** Create Settings Revision */
         post: operations["create_settings_revision_api_v1_admin_emission_eligibility_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/first-seen/proof": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Admin First Seen Proof
+         * @description Return first-seen commitment(s) and Merkle inclusion proofs.
+         *
+         *     Supply exactly one of ``artifact_id``, ``source_sha256``, or
+         *     ``tree_sha256``. Pass ``checkpoint_id`` to anchor proofs for two artifacts
+         *     to one common signed checkpoint for offline ordering verification.
+         */
+        get: operations["get_admin_first_seen_proof_api_v1_admin_first_seen_proof_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/gamma-route": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Gamma Route */
+        get: operations["get_gamma_route_api_v1_admin_gamma_route_get"];
+        put?: never;
+        /** Create Gamma Route Settings Revision */
+        post: operations["create_gamma_route_settings_revision_api_v1_admin_gamma_route_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1914,6 +2381,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/generator-competition/dueling/slice-archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Slice Archive */
+        get: operations["get_slice_archive_api_v1_admin_generator_competition_dueling_slice_archive_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/dueling/slice-archive/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Set Slice Archive Settings */
+        post: operations["set_slice_archive_settings_api_v1_admin_generator_competition_dueling_slice_archive_settings_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/dueling/slice-archive/{preparation_id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Restore Slice */
+        post: operations["restore_slice_api_v1_admin_generator_competition_dueling_slice_archive__preparation_id__restore_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/generator-competition/dueling/slices": {
         parameters: {
             query?: never;
@@ -1965,9 +2483,32 @@ export interface paths {
         };
         /**
          * Admin Generator Source Releases
-         * @description Every pinned generator's source release: due time and status.
+         * @description Every paid or pinned generator's source release: why it exists, both
+         *     clocks, due time and status.
          */
         get: operations["admin_generator_source_releases_api_v1_admin_generator_competition_dueling_source_releases_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/frontier/affected-datasets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Frontier Affected Datasets
+         * @description Read-only dry-run report of non-top-N datasets whose latest scored round
+         *     had unsolved cases in a broken-oracle window (held or zero-credit settled).
+         *     Writes nothing.
+         */
+        get: operations["admin_frontier_affected_datasets_api_v1_admin_generator_competition_frontier_affected_datasets_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1990,6 +2531,57 @@ export interface paths {
          *     audits of rounds that have not settled yet.
          */
         get: operations["admin_frontier_audits_api_v1_admin_generator_competition_frontier_audits_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/frontier/reselect-affected": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Admin Reselect Frontier Affected Datasets
+         * @description Dry-run (default) or execute bounded re-selection of non-top-N datasets
+         *     penalized during a broken-oracle window.
+         *
+         *     When ``dry_run=True`` (the default), returns the candidate report without
+         *     modifying any rows. When ``dry_run=False``, requires exact confirmation
+         *     ``RESELECT FRONTIER AFFECTED DATASETS``, records an audited
+         *     ``broken_oracle_reselect`` operator action for at most ``max_datasets``
+         *     affected submissions so ``select_round_columns`` prioritizes them in
+         *     ``exploration_pool`` for fresh frontier evaluation without clearing
+         *     ``round_score``, overtaking never-scored miners, touching live ledger
+         *     verdicts, or displacing top-N counted columns. Pair
+         *     ``include_no_frontier_lane=True`` with an explicit round window.
+         */
+        post: operations["admin_reselect_frontier_affected_datasets_api_v1_admin_generator_competition_frontier_reselect_affected_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/prescreens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin List Prescreens
+         * @description Pre-screen batches, newest first, without their datasets.
+         */
+        get: operations["admin_list_prescreens_api_v1_admin_generator_competition_prescreens_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2198,8 +2790,33 @@ export interface paths {
         /**
          * Admin Round Dataset
          * @description The exact round dataset bytes, for reproducing a closed round.
+         *
+         *     Whole-dataset callers outside Backroom only: a round dataset can exceed
+         *     one MCP tool result, so Backroom reads ``/dataset/chunk`` instead.
          */
         get: operations["admin_round_dataset_api_v1_admin_generator_competition_rounds__round_index__dataset_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/rounds/{round_index}/dataset/chunk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Round Dataset Chunk
+         * @description One byte range of a closed round's exact dataset. Postgres slices the
+         *     bytes, so neither the whole dataset nor the round's other large columns
+         *     leave the database; read from offset 0 and follow ``next_offset``.
+         */
+        get: operations["admin_round_dataset_chunk_api_v1_admin_generator_competition_rounds__round_index__dataset_chunk_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2253,6 +2870,29 @@ export interface paths {
          *     credit for the round. The round settles once every audit is ruled.
          */
         post: operations["admin_rule_frontier_audit_api_v1_admin_generator_competition_rounds__round_index__frontier_audits__column_id__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/rounds/{round_index}/frontier/rerun": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Admin Rerun Frontier
+         * @description Re-run a held or zero-credit settled round's frontier oracle under the
+         *     current generator-competition oracle settings (or replace a settled
+         *     nonzero-credit round when ``replace_settled=True``), routing its results
+         *     through the normal oracle -> audit -> settle lifecycle.
+         */
+        post: operations["admin_rerun_frontier_api_v1_admin_generator_competition_rounds__round_index__frontier_rerun_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2412,6 +3052,68 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/generator-competition/single-pass": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Single Pass Status
+         * @description The lane's switches, blockers, queue in scoring order, and batches.
+         */
+        get: operations["admin_single_pass_status_api_v1_admin_generator_competition_single_pass_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/single-pass/{batch_index}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Single Pass Detail
+         * @description One batch: scores, the families each generator emitted, and its runs.
+         */
+        get: operations["admin_single_pass_detail_api_v1_admin_generator_competition_single_pass__batch_index__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/single-pass/{batch_index}/columns/{column_id}/oracle-ruling": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Admin Rule Single Pass Oracle
+         * @description Believe an oracle that solved none of many cases (``accept``), or drop
+         *     its answers and ask again (``rerun``). Neither writes a score: the next
+         *     tick judges the generator on what the oracle then says.
+         */
+        post: operations["admin_rule_single_pass_oracle_api_v1_admin_generator_competition_single_pass__batch_index__columns__column_id__oracle_ruling_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/generator-competition/submissions": {
         parameters: {
             query?: never;
@@ -2446,6 +3148,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/generator-competition/submissions/{submission_id}/clear-copy-hold": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Clear Submission Copy Hold
+         * @description Clear an active unreleased-copy hold on one generator submission.
+         *
+         *     Audited with ``CLEAR GENERATOR COPY HOLD``. If the submission's latest
+         *     qualification run passed in the current probe epoch, it becomes qualified
+         *     immediately; otherwise it is queued for a fresh qualification run.
+         */
+        post: operations["clear_submission_copy_hold_api_v1_admin_generator_competition_submissions__submission_id__clear_copy_hold_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/generator-competition/submissions/{submission_id}/reinstate": {
         parameters: {
             query?: never;
@@ -2463,8 +3189,10 @@ export interface paths {
          *     infrastructure failure read as a generator verdict). The submission
          *     qualifies again from scratch on fresh secret seeds and holds no round
          *     column until it passes. Guarded by the exact status and status_reason the
-         *     operator read. Refused while the hotkey has another active or a newer
-         *     submission, and for an operator ruling unless ``override_operator_ruling``.
+         *     operator read. Refused while the hotkey has a newer submission or another
+         *     active one uploaded after it, and for an operator ruling unless
+         *     ``override_operator_ruling``. An older active generator (the one this
+         *     submission superseded, restored when it was rejected) is superseded again.
          */
         post: operations["reinstate_submission_api_v1_admin_generator_competition_submissions__submission_id__reinstate_post"];
         delete?: never;
@@ -2520,6 +3248,144 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/generator-competition/submissions/{submission_id}/source-archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Generator Source Archive
+         * @description Audited, digest-verified bytes of one generator's stored archive.
+         *
+         *     Any status and any version: the exact upload the miner signed, so an
+         *     operator can audit the whole tree offline instead of through 400-line
+         *     windows or the public release endpoint (which serves only released
+         *     sources). Every chunk re-hashes the whole archive against
+         *     ``source_sha256`` and re-derives ``tree_sha256``, and leaves one audit row.
+         */
+        get: operations["admin_generator_source_archive_api_v1_admin_generator_competition_submissions__submission_id__source_archive_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/submissions/{submission_id}/source-file": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Generator Source File
+         * @description Audited, bounded line excerpt from one generator source file.
+         *
+         *     A generator that ships hand-built cases (a JSON world file, an answer
+         *     table) can be audited here before any round runs it.
+         */
+        get: operations["admin_generator_source_file_api_v1_admin_generator_competition_submissions__submission_id__source_file_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/submissions/{submission_id}/source-files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Generator Source Files
+         * @description Audited, bounded file inventory of one generator's source archive.
+         */
+        get: operations["admin_generator_source_files_api_v1_admin_generator_competition_submissions__submission_id__source_files_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/submissions/{submission_id}/source-search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Generator Source Search
+         * @description Audited grep across one generator's readable source, in one request.
+         *
+         *     Finds where a generator builds its cases or which data file holds a case
+         *     id, so the operator reads only the region a match names.
+         */
+        get: operations["admin_generator_source_search_api_v1_admin_generator_competition_submissions__submission_id__source_search_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/unreleased-copy/signals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Generator Unreleased Copy Signals
+         * @description Page recorded generator unreleased-copy signals, highest score first.
+         *
+         *     Names no source text or file lines; read
+         *     ``GET /unreleased-copy/submissions/{submission_id}`` for path:line evidence.
+         */
+        get: operations["list_generator_unreleased_copy_signals_api_v1_admin_generator_competition_unreleased_copy_signals_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/unreleased-copy/submissions/{submission_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Generator Unreleased Copy Signal
+         * @description One generator submission's unreleased-copy signal and path:line evidence.
+         *
+         *     ``live=true`` recomputes read-only against the current index without writing
+         *     a signal or placing a hold.
+         */
+        get: operations["get_generator_unreleased_copy_signal_api_v1_admin_generator_competition_unreleased_copy_submissions__submission_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/github-links/{link_id}": {
         parameters: {
             query?: never;
@@ -2548,6 +3414,26 @@ export interface paths {
         put?: never;
         /** Revoke Github Link */
         post: operations["revoke_github_link_api_v1_admin_github_links__link_id__revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/harness-memory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Harness Memory
+         * @description Agents with memory observations, heaviest P95 first.
+         */
+        get: operations["get_harness_memory_api_v1_admin_harness_memory_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2734,6 +3620,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/inference-ledger-cost-distribution": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Inference Ledger Cost Distribution
+         * @description Ledger cost per run, per bench version, for sizing the cost ceiling.
+         *
+         *     Reads leases that ended in the window, so a live run's partial spend never
+         *     drags a percentile down. Ledger cost is list price, never the provider
+         *     bill (#3271).
+         */
+        get: operations["get_inference_ledger_cost_distribution_api_v1_admin_inference_ledger_cost_distribution_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/inference-routes": {
         parameters: {
             query?: never;
@@ -2864,6 +3774,126 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/mac-compute/lease-outcome": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Admin Mac Compute Lease Outcome */
+        post: operations["post_admin_mac_compute_lease_outcome_api_v1_admin_mac_compute_lease_outcome_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/mac-compute/lease-outcomes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Admin Mac Compute Lease Outcomes */
+        get: operations["list_admin_mac_compute_lease_outcomes_api_v1_admin_mac_compute_lease_outcomes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/mac-compute/nodes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Admin Mac Compute Nodes */
+        get: operations["list_admin_mac_compute_nodes_api_v1_admin_mac_compute_nodes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/mac-compute/nodes/{node_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Admin Mac Compute Node */
+        get: operations["get_admin_mac_compute_node_api_v1_admin_mac_compute_nodes__node_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/mac-compute/probe-receipt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Admin Mac Compute Probe Receipt */
+        post: operations["post_admin_mac_compute_probe_receipt_api_v1_admin_mac_compute_probe_receipt_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/mac-compute/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Admin Mac Compute Settings */
+        get: operations["get_admin_mac_compute_settings_api_v1_admin_mac_compute_settings_get"];
+        put?: never;
+        /** Post Admin Mac Compute Settings */
+        post: operations["post_admin_mac_compute_settings_api_v1_admin_mac_compute_settings_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/mac-compute/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Admin Mac Compute Status */
+        get: operations["get_admin_mac_compute_status_api_v1_admin_mac_compute_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/miner-fees": {
         parameters: {
             query?: never;
@@ -2902,6 +3932,324 @@ export interface paths {
         get: operations["get_miner_owner_footprint_api_v1_admin_miner_owners__identifier__get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/model-context/runs/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Run Detail
+         * @description One run (submission or reference), its season and its base floor.
+         */
+        get: operations["admin_run_detail_api_v1_admin_model_context_runs__run_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/model-context/scorer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Scorer Status
+         * @description Scorer heartbeats, the run and screening backlog, and this process's
+         *     season and screening loop.
+         */
+        get: operations["scorer_status_api_v1_admin_model_context_scorer_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/model-context/seasons/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotate
+         * @description Close the open season now and open the next on the finalized head.
+         */
+        post: operations["rotate_api_v1_admin_model_context_seasons_rotate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/model-context/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Settings
+         * @description Current policy, append-only history, the default, and what is in force.
+         */
+        get: operations["get_settings_api_v1_admin_model_context_settings_get"];
+        put?: never;
+        /**
+         * Create Settings Revision
+         * @description Append one optimistic, confirmation-gated revision.
+         */
+        post: operations["create_settings_revision_api_v1_admin_model_context_settings_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/model-context/submissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin List Submissions
+         * @description Every submission newest first, any hotkey, with its latest run.
+         *
+         *     ``total`` counts what the filters match across all pages;
+         *     ``counts_by_status`` stays subnet-wide.
+         */
+        get: operations["admin_list_submissions_api_v1_admin_model_context_submissions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/model-context/submissions/{submission_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Submission Detail
+         * @description One submission: manifest, screening, every run and the operator audit.
+         */
+        get: operations["admin_submission_detail_api_v1_admin_model_context_submissions__submission_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/model-context/submissions/{submission_id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reject Submission By Operator
+         * @description Reject a submission by operator ruling (abuse, a copy screening missed).
+         *
+         *     It leaves the board and ledger at once and its queued or leased runs are
+         *     abandoned (a scorer's late result is refused). A ``screening`` submission
+         *     can be rejected too: the screen in flight finds it no longer screening and
+         *     changes nothing. The hotkey's earlier submission is not restored; the
+         *     miner can submit again after the cooldown.
+         */
+        post: operations["reject_submission_by_operator_api_v1_admin_model_context_submissions__submission_id__reject_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/model-context/submissions/{submission_id}/rescore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rescore Submission
+         * @description Queue one more run of an active submission in the open season.
+         *
+         *     For a run that failed for a reason that was not the model's (a
+         *     ``nondeterministic`` verdict traced to the host, an abandoned run). The
+         *     submission keeps its status, and a score it already has this season
+         *     stays on the board until the new run lands; the latest scored run of the
+         *     season then stands. Refused while the lane is off, no season is open, or
+         *     a run of it is already queued or leased.
+         */
+        post: operations["rescore_submission_api_v1_admin_model_context_submissions__submission_id__rescore_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/model-training/runs/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Admin Run */
+        get: operations["get_admin_run_api_v1_admin_model_training_runs__run_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/model-training/scorer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Scorer Status */
+        get: operations["get_scorer_status_api_v1_admin_model_training_scorer_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/model-training/seasons/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rotate Season */
+        post: operations["rotate_season_api_v1_admin_model_training_seasons_rotate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/model-training/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Settings */
+        get: operations["get_settings_api_v1_admin_model_training_settings_get"];
+        put?: never;
+        /** Write Settings */
+        post: operations["write_settings_api_v1_admin_model_training_settings_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/model-training/submissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Admin Submissions */
+        get: operations["list_admin_submissions_api_v1_admin_model_training_submissions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/model-training/submissions/{submission_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Admin Submission */
+        get: operations["get_admin_submission_api_v1_admin_model_training_submissions__submission_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/model-training/submissions/{submission_id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Admin Reject Submission */
+        post: operations["admin_reject_submission_api_v1_admin_model_training_submissions__submission_id__reject_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/model-training/submissions/{submission_id}/rescore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rescore Submission */
+        post: operations["rescore_submission_api_v1_admin_model_training_submissions__submission_id__rescore_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3067,6 +4415,231 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/popi/capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Popi Capabilities */
+        get: operations["list_popi_capabilities_api_v1_admin_popi_capabilities_get"];
+        put?: never;
+        /** Upsert Popi Capability */
+        post: operations["upsert_popi_capability_api_v1_admin_popi_capabilities_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/economics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Popi Economics
+         * @description Unified SN118 & PoPI unit economics, variable costs, and profit metrics.
+         */
+        get: operations["get_popi_economics_api_v1_admin_popi_economics_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/evaluations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Popi Evaluations */
+        get: operations["list_popi_evaluations_api_v1_admin_popi_evaluations_get"];
+        put?: never;
+        /** Record Popi Evaluation */
+        post: operations["record_popi_evaluation_api_v1_admin_popi_evaluations_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/evaluations/{evaluation_id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retry Popi Evaluation */
+        post: operations["retry_popi_evaluation_api_v1_admin_popi_evaluations__evaluation_id__retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/impact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Popi Impact Records
+         * @description Impact records newest first, including replaced ones by default.
+         */
+        get: operations["list_popi_impact_records_api_v1_admin_popi_impact_get"];
+        put?: never;
+        /** Record Popi Impact */
+        post: operations["record_popi_impact_api_v1_admin_popi_impact_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/infra-costs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Popi Infra Costs
+         * @description Read the CAS-versioned SN118 fixed infrastructure cost schedule.
+         */
+        get: operations["get_popi_infra_costs_api_v1_admin_popi_infra_costs_get"];
+        /**
+         * Put Popi Infra Costs
+         * @description Update the SN118 fixed infrastructure cost schedule (CAS + confirmation).
+         */
+        put: operations["put_popi_infra_costs_api_v1_admin_popi_infra_costs_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/pending-candidates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Popi Pending Candidates
+         * @description Read-only feed of Stage-1 gate-passing submissions awaiting council review.
+         */
+        get: operations["list_popi_pending_candidates_api_v1_admin_popi_pending_candidates_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/receipts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Popi Receipts */
+        get: operations["list_popi_receipts_api_v1_admin_popi_receipts_get"];
+        put?: never;
+        /** Mint Popi Receipt */
+        post: operations["mint_popi_receipt_api_v1_admin_popi_receipts_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/receipts/{receipt_id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Revoke Popi Receipt */
+        post: operations["revoke_popi_receipt_api_v1_admin_popi_receipts__receipt_id__revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Popi Settings */
+        get: operations["get_popi_settings_api_v1_admin_popi_settings_get"];
+        /** Put Popi Settings */
+        put: operations["put_popi_settings_api_v1_admin_popi_settings_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Popi Status */
+        get: operations["get_popi_status_api_v1_admin_popi_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/tracks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Popi Tracks */
+        get: operations["get_popi_tracks_api_v1_admin_popi_tracks_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/provider-outages": {
         parameters: {
             query?: never;
@@ -3114,6 +4687,72 @@ export interface paths {
          *     next read is never stale.
          */
         post: operations["create_settings_revision_api_v1_admin_queue_policy_settings_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/quorum-integrity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Quorum Integrity
+         * @description Inspect within-quorum spread, tight-pair agreement, and transcript coverage.
+         */
+        get: operations["get_quorum_integrity_api_v1_admin_quorum_integrity_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/readmissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Readmissions
+         * @description Every paid, credited and classified readmission, newest first.
+         *
+         *     ``bench_version`` and ``miner_coldkey`` filter the rows and the totals.
+         *     ``free_admissions_by_category`` always describes the whole active era.
+         */
+        get: operations["list_readmissions_api_v1_admin_readmissions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/registration-freshness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Registration Freshness
+         * @description Read Pylon's snapshot block, a fresh finalized head and any correction.
+         *
+         *     One finalized header read; never starts a chain-storage registration read
+         *     and changes nothing.
+         */
+        get: operations["get_registration_freshness_api_v1_admin_registration_freshness_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3585,6 +5224,26 @@ export interface paths {
         put?: never;
         /** Set Screener Node Channel Settings */
         post: operations["set_screener_node_channel_settings_api_v1_admin_screener_nodes__node_id__channel_settings_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/screener-nodes/{node_id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke Screener Node
+         * @description Permanently revoke an enrolled screener node and invalidate its tokens.
+         */
+        post: operations["revoke_screener_node_api_v1_admin_screener_nodes__node_id__revoke_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4221,6 +5880,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/screening-submissions/{agent_id}/artifact-bytes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download Screening Artifact
+         * @description Audited, digest-verified bytes of one agent's stored tarball.
+         *
+         *     Any status. Unlike the presigned URL, the bytes come back through the
+         *     operator connection itself, so a client without object-store egress can
+         *     still save and audit the exact artifact. Every chunk is cut from the whole
+         *     stored tarball after it matched ``Agent.sha256`` (verified on first read
+         *     and held briefly in a bounded cache keyed on that digest), and every chunk
+         *     leaves one audit row.
+         */
+        get: operations["download_screening_artifact_api_v1_admin_screening_submissions__agent_id__artifact_bytes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/screening-submissions/{agent_id}/attempts/{attempt_id}/failure-diagnostic": {
         parameters: {
             query?: never;
@@ -4780,6 +6466,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/submission-fee-buyback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Submission Fee Buyback */
+        get: operations["get_submission_fee_buyback_api_v1_admin_submission_fee_buyback_get"];
+        put?: never;
+        /** Set Submission Fee Buyback */
+        post: operations["set_submission_fee_buyback_api_v1_admin_submission_fee_buyback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/submission-fee-buyback/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Preview Submission Fee Buyback Sweep */
+        get: operations["preview_submission_fee_buyback_sweep_api_v1_admin_submission_fee_buyback_preview_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/submission-fee-buyback/receipts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record Submission Fee Buyback Receipt */
+        post: operations["record_submission_fee_buyback_receipt_api_v1_admin_submission_fee_buyback_receipts_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/submission-settings": {
         parameters: {
             query?: never;
@@ -4950,6 +6688,26 @@ export interface paths {
          * @description Append one audited revision. The mirror stays off until this says otherwise.
          */
         post: operations["create_settings_revision_api_v1_admin_transcript_mirror_settings_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/transform-audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Transform Audit
+         * @description Transform-audit posture, summary counts, and bounded recent events.
+         */
+        get: operations["get_transform_audit_api_v1_admin_transform_audit_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -5281,6 +7039,26 @@ export interface paths {
          * @description Recorded signals by score: the operator review list, never public.
          */
         get: operations["list_unreleased_copy_signals_api_v1_admin_unreleased_copy_signals_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/upload-payments/{block_hash}/{extrinsic_index}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Upload Payment Proof
+         * @description Return the upload a proof funded, the credit holding it, or neither.
+         */
+        get: operations["get_upload_payment_proof_api_v1_admin_upload_payments__block_hash___extrinsic_index__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -6027,6 +7805,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/watcher-events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Watcher Events
+         * @description Page watcher events newest first, filtered by exact subject or run.
+         */
+        get: operations["watcher_events_api_v1_admin_watcher_events_get"];
+        put?: never;
+        /**
+         * Record Watcher Event
+         * @description Append one watcher event; an identical replay of ``event_id`` returns it.
+         */
+        post: operations["record_watcher_event_api_v1_admin_watcher_events_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/attestations/owner-link": {
         parameters: {
             query?: never;
@@ -6175,6 +7977,103 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/cathedral-eval/lease": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Lease
+         * @description Issue one Cathedral eval lease, or 204.
+         *
+         *     The lease is ``LeasePublic.to_json()`` with a fresh single-use nonce
+         *     (``secrets.token_bytes(32)``). Its inference capability is minted exactly
+         *     as a validator lease mints one, on a ``cathedral_eval`` ticket held by the
+         *     lease's Platform-owned runner identity; the room binds it to its own
+         *     broker key through ``.../inference/exchange`` with the lease-scoped token
+         *     in ``room_input_b64``. A lease the relay cannot serve is never issued.
+         */
+        post: operations["lease_api_v1_cathedral_eval_lease_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cathedral-eval/leases/{lease_id}/failure": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Report Failure
+         * @description Record an infrastructure failure: never a miner fault, never retried.
+         */
+        post: operations["report_failure_api_v1_cathedral_eval_leases__lease_id__failure_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cathedral-eval/leases/{lease_id}/inference/exchange": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Room Inference Exchange
+         * @description Bind the lease's ticket-scoped grant to the room's broker key.
+         *
+         *     Authenticated by the lease-scoped bearer Platform put in the room input:
+         *     valid for this one lease, until its deadline, and revoked when the lease
+         *     takes a result or a failure. The grant activation is the validator
+         *     exchange's own (``activate_inference_grant``) under the lease's runner
+         *     identity, so the answer and every later relay admission are unchanged.
+         */
+        post: operations["room_inference_exchange_api_v1_cathedral_eval_leases__lease_id__inference_exchange_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cathedral-eval/leases/{lease_id}/result": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Submit Result
+         * @description Verify the bundle on ingest and store it, verified or rejected.
+         *
+         *     A lease takes exactly one result: a second one is 409. A rejected bundle
+         *     is stored with its code (the quarantine audit) and the lease is
+         *     ``rejected``; nothing retries it.
+         */
+        post: operations["submit_result_api_v1_cathedral_eval_leases__lease_id__result_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/cla/sign": {
         parameters: {
             query?: never;
@@ -6186,6 +8085,225 @@ export interface paths {
         put?: never;
         /** Sign Cla */
         post: operations["sign_cla_api_v1_cla_sign_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/coldkey/ditto-link/attempts/{attempt_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Coldkey Link Attempt
+         * @description Poll a coldkey link attempt using the poll_token returned by /start.
+         */
+        get: operations["coldkey_link_attempt_api_v1_coldkey_ditto_link_attempts__attempt_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/coldkey/ditto-link/attempts/{attempt_id}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm Coldkey Link
+         * @description Finalize a coldkey ↔ Ditto link with a fresh coldkey confirmation signature.
+         */
+        post: operations["confirm_coldkey_link_api_v1_coldkey_ditto_link_attempts__attempt_id__confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/coldkey/ditto-link/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start Coldkey Link
+         * @description Begin a two-sided OAuth link proving coldkey control via sr25519 signature.
+         */
+        post: operations["start_coldkey_link_api_v1_coldkey_ditto_link_start_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/coldkey/ditto-link/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Coldkey Link Status
+         * @description Return the active Ditto link for a coldkey after verifying its signature.
+         */
+        post: operations["coldkey_link_status_api_v1_coldkey_ditto_link_status_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/coldkey/ditto-link/unlink": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Unlink Coldkey
+         * @description Revoke a coldkey's Ditto account link with a coldkey signature.
+         */
+        post: operations["unlink_coldkey_api_v1_coldkey_ditto_link_unlink_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/edge/ack": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Acknowledge */
+        post: operations["acknowledge_api_v1_edge_ack_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/edge/challenges/{challenge_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Answer */
+        post: operations["answer_api_v1_edge_challenges__challenge_id__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/edge/nodes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Enroll */
+        post: operations["enroll_api_v1_edge_nodes_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/edge/nodes/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Node Status */
+        get: operations["node_status_api_v1_edge_nodes_me_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/edge/nodes/me/leave": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Leave */
+        post: operations["leave_api_v1_edge_nodes_me_leave_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/edge/objects/{digest}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fill */
+        get: operations["fill_api_v1_edge_objects__digest__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/edge/poll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Poll */
+        post: operations["poll_api_v1_edge_poll_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6262,6 +8380,10 @@ export interface paths {
         /**
          * Lease Dueling
          * @description Lease a dueling slice preparation (first) or season battery, if any.
+         *
+         *     When ``work_kind`` is passed, only that kind is leased while the scorer's
+         *     full ``dueling_work_kinds`` capability is still recorded on the heartbeat,
+         *     letting dedicated slice workers run concurrently with long batteries.
          */
         get: operations["lease_dueling_api_v1_generator_scorer_dueling_work_get"];
         put?: never;
@@ -6286,6 +8408,26 @@ export interface paths {
          * @description Record a scorer-side fault for the current lease; never blames a generator.
          */
         post: operations["post_fault_api_v1_generator_scorer_fault_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/generator-scorer/realization-bank": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Realization Bank Fill
+         * @description Populate missing bench v20+ realization bank entries for an active lease.
+         */
+        post: operations["post_realization_bank_fill_api_v1_generator_scorer_realization_bank_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6323,7 +8465,8 @@ export interface paths {
         put?: never;
         /**
          * Post Round Results
-         * @description Store a round's generated dataset for the current generation lease.
+         * @description Store a round's (or a pre-screen batch's) generated dataset for the
+         *     current generation lease.
          */
         post: operations["post_round_results_api_v1_generator_scorer_round_results_post"];
         delete?: never;
@@ -6343,7 +8486,8 @@ export interface paths {
         put?: never;
         /**
          * Post Round Score
-         * @description Store a round's scored matrix for the current scoring lease.
+         * @description Store a round's (or a pre-screen batch's) scored matrix for the current
+         *     scoring lease.
          */
         post: operations["post_round_score_api_v1_generator_scorer_round_score_post"];
         delete?: never;
@@ -6361,7 +8505,8 @@ export interface paths {
         };
         /**
          * Lease Round
-         * @description Lease the oldest round needing generation or scoring, if any.
+         * @description Lease the oldest round needing generation or scoring, if any, else the
+         *     oldest pre-screen batch (its index rides in ``round_index``).
          *
          *     A generating round whose ``cases_per_column`` the polling scorer refuses
          *     is voided with an ``infra:`` reason instead of leased.
@@ -6411,6 +8556,30 @@ export interface paths {
          *     identity (name, avatar, version) and recent round form.
          */
         get: operations["board_api_v1_generator_board_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/generator/queue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Public Challenger Queue
+         * @description Public challenger queue order for never-scored qualified generators.
+         *
+         *     Reflects the exact pick order the next round opener will use, without
+         *     exposing coldkey ownership, cross-owner template clustering, or secret
+         *     probe-overlap metrics.
+         */
+        get: operations["public_challenger_queue_api_v1_generator_queue_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -6629,6 +8798,108 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mac-compute/challenge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create Mac Compute Challenge */
+        post: operations["create_mac_compute_challenge_api_v1_mac_compute_challenge_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mac-compute/heartbeat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Heartbeat Mac Compute Node */
+        post: operations["heartbeat_mac_compute_node_api_v1_mac_compute_heartbeat_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mac-compute/leaderboard": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Mac Compute Leaderboard */
+        get: operations["get_mac_compute_leaderboard_api_v1_mac_compute_leaderboard_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mac-compute/nodes/{node_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Mac Compute Node */
+        get: operations["get_mac_compute_node_api_v1_mac_compute_nodes__node_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mac-compute/register": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Register Mac Compute Node */
+        post: operations["register_mac_compute_node_api_v1_mac_compute_register_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mac-compute/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Mac Compute Status */
+        get: operations["get_mac_compute_status_api_v1_mac_compute_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me": {
         parameters: {
             query?: never;
@@ -6815,13 +9086,7 @@ export interface paths {
         put?: never;
         /**
          * Confirm Link
-         * @description Write the link. Only the holder of the miner session that started the
-         *     attempt can do this, and only for an attempt Ditto has authenticated.
-         *
-         *     The callback is reachable by whoever holds the authorize URL, so it must
-         *     never pair an account with a hotkey on its own: an attacker could start an
-         *     attempt for their hotkey and trick a victim into signing in on it. The
-         *     pairing is confirmed here, by the hotkey side, after seeing who signed in.
+         * @description Write the hotkey link after Ditto-side acceptance and miner confirmation.
          */
         post: operations["confirm_link_api_v1_me_ditto_link_attempts__attempt_id__confirm_post"];
         delete?: never;
@@ -6966,6 +9231,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me/seed-billing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get My Seed Billing
+         * @description Return this miner's POST /seed billing posture, caps, and recent run costs.
+         */
+        get: operations["get_my_seed_billing_api_v1_me_seed_billing_get"];
+        /**
+         * Update My Seed Billing
+         * @description Update per-run and optional rolling 24h POST /seed caps for the Ditto link.
+         */
+        put: operations["update_my_seed_billing_api_v1_me_seed_billing_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me/submissions": {
         parameters: {
             query?: never;
@@ -7061,16 +9350,13 @@ export interface paths {
         };
         /**
          * Accept Link Page
-         * @description The Ditto-side half of the pairing: show WHICH hotkey wants this account.
+         * @description The Ditto-side half of the pairing: show WHICH key wants this account.
          */
         get: operations["accept_link_page_api_v1_miner_auth_ditto_accept_get"];
         put?: never;
         /**
          * Accept Link Decide
          * @description Consume the single-use accept token: accept → authenticated, else failed.
-         *
-         *     The token is read only from the form body, so the answering request's
-         *     URL (and the history entry it leaves) carries just ``attempt``.
          */
         post: operations["accept_link_decide_api_v1_miner_auth_ditto_accept_post"];
         delete?: never;
@@ -7141,6 +9427,368 @@ export interface paths {
         put?: never;
         /** Clear Miner Avatar */
         post: operations["clear_miner_avatar_api_v1_miner_avatars_clear_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-context-scorer/fault": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Fault
+         * @description Record a scorer fault for the run's current lease.
+         */
+        post: operations["post_fault_api_v1_model_context_scorer_fault_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-context-scorer/reference-work": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Reference Work
+         * @description The open season's base floors, and the bases still without one.
+         */
+        get: operations["reference_work_api_v1_model_context_scorer_reference_work_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-context-scorer/results": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Results
+         * @description Record one scored run for its current lease.
+         */
+        post: operations["post_results_api_v1_model_context_scorer_results_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-context-scorer/work": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lease Work
+         * @description Lease the next run of the open season, or 204.
+         */
+        get: operations["lease_work_api_v1_model_context_scorer_work_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-context/board": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Board
+         * @description The current season, ranked by score then commitment block.
+         */
+        get: operations["board_api_v1_model_context_board_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-context/seasons": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Seasons
+         * @description Recent seasons: open block, its hash, the seeds derived from it, and
+         *     each base's floor.
+         */
+        get: operations["seasons_api_v1_model_context_seasons_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-context/submissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Submissions
+         * @description A hotkey's submissions, newest first, with each one's latest run.
+         */
+        get: operations["list_submissions_api_v1_model_context_submissions_get"];
+        put?: never;
+        /**
+         * Submit
+         * @description Admit one signed, committed submission for screening.
+         */
+        post: operations["submit_api_v1_model_context_submissions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-context/submissions/{submission_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Submission
+         * @description One submission and its latest run.
+         */
+        get: operations["get_submission_api_v1_model_context_submissions__submission_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-context/upload-terms": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Upload Terms
+         * @description What a submission needs now; read it before writing the commitment.
+         */
+        get: operations["upload_terms_api_v1_model_context_upload_terms_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-training-scorer/fault": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Fault */
+        post: operations["post_fault_api_v1_model_training_scorer_fault_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-training-scorer/reference-work": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Reference Work */
+        get: operations["reference_work_api_v1_model_training_scorer_reference_work_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-training-scorer/results": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Results */
+        post: operations["post_results_api_v1_model_training_scorer_results_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-training-scorer/spot-check-results": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Spot Check Results
+         * @description Report Proof-of-Learning segment replays for a ``verify_spot_check`` run.
+         */
+        post: operations["post_spot_check_results_api_v1_model_training_scorer_spot_check_results_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-training-scorer/work": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lease Work */
+        get: operations["lease_work_api_v1_model_training_scorer_work_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-training/board": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Board */
+        get: operations["get_board_api_v1_model_training_board_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-training/releases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Crowned Releases
+         * @description Public library of crowned winners' training datasets & declarative recipes.
+         */
+        get: operations["get_crowned_releases_api_v1_model_training_releases_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-training/seasons": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Seasons */
+        get: operations["get_seasons_api_v1_model_training_seasons_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-training/submissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Submissions */
+        get: operations["list_submissions_api_v1_model_training_submissions_get"];
+        put?: never;
+        /** Submit Training Bundle */
+        post: operations["submit_training_bundle_api_v1_model_training_submissions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-training/upload-terms": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Upload Terms */
+        get: operations["upload_terms_api_v1_model_training_upload_terms_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -7643,6 +10291,49 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/public/cathedral-eval/agents/{agent_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Public Agent Status
+         * @description One agent's Cathedral attestations: counts and the latest verdict.
+         */
+        get: operations["public_agent_status_api_v1_public_cathedral_eval_agents__agent_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/cathedral-eval/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Public Status
+         * @description Mode, verified count, last verified run and shadow agreement.
+         *
+         *     Bounded: three aggregate reads plus the shadow pairing, which reads only
+         *     verified shadow attestations' columns. Cached 30 s at the edge.
+         */
+        get: operations["public_status_api_v1_public_cathedral_eval_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/public/cla": {
         parameters: {
             query?: never;
@@ -7703,6 +10394,34 @@ export interface paths {
         };
         /** Public Text */
         get: operations["public_text_api_v1_public_cla_versions__version__text_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/dueling/generator-sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Public Generator Sources
+         * @description Every paid or pinned generator with a public release status.
+         *
+         *     While the source release policy is public, a paid or pinned generator's
+         *     source goes public after the embargo, and each row says why
+         *     (``release_reason``), which clock set ``release_at`` and both clocks. Under
+         *     ``disclosure = never`` nothing is served: each row reads ``withheld`` with
+         *     no clocks. A generator that was neither paid nor pinned never appears.
+         *     Unreleased rows come first, soonest ``release_at`` first; released rows
+         *     follow, newest release first. Filter by ``miner_hotkey``.
+         */
+        get: operations["public_generator_sources_api_v1_public_dueling_generator_sources_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -7852,6 +10571,50 @@ export interface paths {
          * @description Counts by kind for one hotkey. Never names the account.
          */
         get: operations["public_contributions_api_v1_public_feedback_track__hotkey__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/first-seen/checkpoints": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Public First Seen Checkpoints
+         * @description List signed periodic Merkle root checkpoints, oldest first.
+         *
+         *     Any verifier can replay from ``since_checkpoint_id=0`` and validate each
+         *     checkpoint's hash chain and Ed25519 signature against
+         *     ``signer_public_keys``. No source, hotkeys, or coldkeys are published.
+         */
+        get: operations["get_public_first_seen_checkpoints_api_v1_public_first_seen_checkpoints_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/first-seen/checkpoints/{checkpoint_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Public First Seen Checkpoint
+         * @description Fetch one signed Merkle checkpoint by its monotonic ``checkpoint_id``.
+         */
+        get: operations["get_public_first_seen_checkpoint_api_v1_public_first_seen_checkpoints__checkpoint_id__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -8048,6 +10811,125 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/public/popi/capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Public Popi Capabilities */
+        get: operations["public_popi_capabilities_api_v1_public_popi_capabilities_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/popi/evaluations/{submission_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Public Popi Submission Evaluations */
+        get: operations["public_popi_submission_evaluations_api_v1_public_popi_evaluations__submission_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/popi/leaderboard": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Public Popi Leaderboard */
+        get: operations["public_popi_leaderboard_api_v1_public_popi_leaderboard_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/popi/receipts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Public Popi Receipts */
+        get: operations["public_popi_receipts_api_v1_public_popi_receipts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/popi/security-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Public Popi Security Policy */
+        get: operations["public_popi_security_policy_api_v1_public_popi_security_policy_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/popi/tracks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Public Popi Tracks */
+        get: operations["public_popi_tracks_api_v1_public_popi_tracks_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/popi/tracks/{track}/SKILL.md": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Public Popi Track Skill */
+        get: operations["public_popi_track_skill_api_v1_public_popi_tracks__track__SKILL_md_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/public/screener-capacity-watchdog": {
         parameters: {
             query?: never;
@@ -8084,6 +10966,26 @@ export interface paths {
          * @description Authenticated screener fleet reports with a strict public allowlist.
          */
         get: operations["screeners_api_v1_public_screeners_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/submission-fee-buyback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Public Submission Fee Buyback
+         * @description Public transparency summary of SN118 submission-fee buyback-and-burn.
+         */
+        get: operations["get_public_submission_fee_buyback_api_v1_public_submission_fee_buyback_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -8333,6 +11235,55 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/readmission/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check
+         * @description Pre-payment dry run: every reason this readmission would be refused.
+         *
+         *     With ``reserve_slot`` and no refusal, reserves the price (exactly the
+         *     upload fee) and the payment address for 24 hours. A miner should pay only
+         *     after ``ok`` with an ``admission_token``.
+         */
+        post: operations["check_api_v1_readmission_check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/readmission/commit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Commit
+         * @description Verify the finalized payment and readmit the agent, or bank a credit.
+         *
+         *     An exact retry (same proof, agent, era, hotkey) returns the original
+         *     outcome. A proof another lane holds is a 3207 replay. A verified payment
+         *     whose admission is refused is recorded ``credited`` and banked as a credit
+         *     for this hotkey, spendable on an upload or a readmission for 30 days.
+         */
+        post: operations["commit_api_v1_readmission_commit_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/retrieval/agent-by-hotkey": {
         parameters: {
             query?: never;
@@ -8391,6 +11342,53 @@ export interface paths {
          *     zero emission. ``mode=off`` serves an empty ledger.
          */
         get: operations["generator_ledger_api_v1_scoring_generator_ledger_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/scoring/model-context-ledger": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Model Context Ledger
+         * @description The model_context (CPM) ledger, behind the memory ledger's proof.
+         *
+         *     Platform is the competition's system of record, so this is a direct read
+         *     of the open season: each active submission's latest scored run, with
+         *     ``eligible`` when it clears its base's floor plus ``floor_margin``
+         *     (contract section 4.5), ranked by score then commitment block. The track
+         *     is not payable, so validators fold it in shadow; ``mode=off`` or no open
+         *     season serves an empty ledger.
+         */
+        get: operations["model_context_ledger_api_v1_scoring_model_context_ledger_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/scoring/model-training-ledger": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Model Training Ledger
+         * @description The model_training (Data + Methodology + Weights) shadow ledger.
+         */
+        get: operations["model_training_ledger_api_v1_scoring_model_training_ledger_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -9524,8 +12522,9 @@ export interface paths {
          *     1. Form fields auto-validated by FastAPI regex (already done by
          *        the time this body runs; malformed input returns 422).
          *     2. Fresh domain-separated upload signature (CPU only, no I/O; 400).
-         *     3. Hotkey registered on the configured netuid (1 Pylon call;
-         *        400 if absent, 503 if chain unreachable).
+         *     3. Hotkey registered on the configured netuid (the cached metagraph,
+         *        plus one chain-storage read when the cache lacks the hotkey; 400 if
+         *        absent, 503 if chain unreachable).
          *     4. Stream tar bytes: size cap (413) + sha256 re-verify (400).
          *     5. Resolve the proof as an idempotent retry or an available duplicate-upload
          *        credit. Reusing an assigned proof for different upload data remains a
@@ -9738,21 +12737,74 @@ export interface paths {
          * Submit Transcript
          * @description Publish the transcript artifact behind a signed score (finding 3).
          *
-         *     The body is the scoring engine's canonical transcript for ``run_id`` — the
-         *     graded per-case inputs whose digest the validator declared under
-         *     ``details["transcript_sha256"]`` and bound into its score signature. The
-         *     platform accepts the bytes only when their SHA-256 equals that declared
-         *     digest, then stores them content-addressed in authoritative storage.
-         *     The anonymous public mirror is a separate audited setting and, when
-         *     enabled, runs at quorum or on a later upload after quorum. Because the
-         *     binding is *content* equality against an already-signed digest, a
-         *     caller spoofing another validator's hotkey can only ever upload the exact
-         *     bytes that validator attested — so the header + permit check is sufficient
-         *     auth here. A retry does not rewrite the primary object and can complete a
-         *     missing public mirror once quorum and the operator setting allow it.
+         *     The caller must prove fresh possession of a permitted validator hotkey
+         *     before any request body bytes are read: ``X-Validator-Hotkey`` plus the
+         *     ``X-Validator-Transcript-{Sha256,Nonce,Requested-At,Signature}`` headers
+         *     bound to ``(validator_hotkey, agent_id, run_id, transcript_sha256, nonce,
+         *     requested_at)``, verified against the sr25519 key, bounded by
+         *     ``_JOB_REQUEST_MAX_AGE``, and guarded by a one-time nonce in
+         *     ``validator_request_nonces``. ``DITTO_TRANSCRIPT_AUTH_MODE=compat`` is an
+         *     emergency rollback toggle that permits completely unsigned legacy uploads
+         *     while still strictly verifying any request carrying proof headers.
+         *
+         *     Once authorized, the body is streamed under ``TRANSCRIPT_MAX_BYTES``, its
+         *     SHA-256 must match both the signed header digest and the recorded score's
+         *     ``details["transcript_sha256"]``, and the bytes are stored
+         *     content-addressed in authoritative storage. The anonymous public mirror is
+         *     a separate audited setting and, when enabled, runs at quorum or on a later
+         *     upload after quorum. A retry (with a fresh nonce) does not rewrite the
+         *     primary object and can complete a missing public mirror once quorum and the
+         *     operator setting allow it.
          */
         put: operations["submit_transcript_api_v1_validator_agent__agent_id__transcript__run_id__put"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/validator/cathedral-eval/attestations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Attestation Feed
+         * @description Every stored bundle after ``after``, oldest first, with its lease.
+         *
+         *     Validators verify each bundle against ``lease`` and ``runner_policy`` as
+         *     Platform recorded them, never against the statement's own copy. The
+         *     cursor is opaque; paging ends on a short page or a null ``next_cursor``.
+         */
+        get: operations["attestation_feed_api_v1_validator_cathedral_eval_attestations_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/validator/cathedral-eval/verdicts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Report Verdicts
+         * @description Store a validator's offline verdicts (upsert per bundle and hotkey).
+         *
+         *     Advisory: Platform compares them with its ingest verdict. The reporting
+         *     validator's heartbeat protocol is recorded beside each verdict.
+         */
+        post: operations["report_verdicts_api_v1_validator_cathedral_eval_verdicts_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -10266,7 +13318,7 @@ export interface components {
              * Bench Version
              * @enum {integer}
              */
-            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18;
+            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20;
             /** Case Set Sha256 */
             case_set_sha256: string;
             /** Contract Version */
@@ -10362,6 +13414,13 @@ export interface components {
              * @constant
              */
             upstream_requests: 0;
+        };
+        /** AckResponse */
+        AckResponse: {
+            /** Accepted */
+            accepted: number;
+            /** Ignored */
+            ignored: number;
         };
         /** ActivateV13ScorerCohortRequest */
         ActivateV13ScorerCohortRequest: {
@@ -10662,6 +13721,56 @@ export interface components {
             in_ledger: boolean;
             /** Shadow Records */
             shadow_records: components["schemas"]["AdminEmissionEligibilityShadowRecord"][];
+        };
+        /**
+         * AdminArchiveChunk
+         * @description One byte range of a stored submission archive.
+         *
+         *     Reassemble by decoding ``data_base64`` from ``offset`` 0 and following
+         *     ``next_offset`` until it is ``None``; the concatenation hashes to
+         *     ``sha256``.
+         */
+        AdminArchiveChunk: {
+            /** Chunk Bytes */
+            chunk_bytes: number;
+            /** Chunk Sha256 */
+            chunk_sha256: string;
+            /** Data Base64 */
+            data_base64: string;
+            /**
+             * Digest Verified
+             * @default true
+             * @constant
+             */
+            digest_verified: true;
+            /** Filename */
+            filename: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "agent_tarball" | "generator_source";
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Next Offset */
+            next_offset: number | null;
+            /** Offset */
+            offset: number;
+            /** Sha256 */
+            sha256: string;
+            /** Size Bytes */
+            size_bytes: number;
+            /** Status */
+            status: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /** Tree Sha256 */
+            tree_sha256?: string | null;
+            /** Tree Sha256 Verified */
+            tree_sha256_verified?: boolean | null;
         };
         /**
          * AdminArtifactDuplicate
@@ -11453,6 +14562,67 @@ export interface components {
             /** Validator Hotkey */
             validator_hotkey: string;
         };
+        /** AdminCleanBoardSettingsRequest */
+        AdminCleanBoardSettingsRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Reason */
+            reason: string;
+            /**
+             * Scope
+             * @default *
+             */
+            scope: string;
+            settings: components["schemas"]["CleanBoardSettings"];
+        };
+        /** AdminCleanBoardSettingsResponse */
+        AdminCleanBoardSettingsResponse: {
+            /** Current */
+            current: components["schemas"]["CleanBoardSettingsRevision"][];
+            default: components["schemas"]["CleanBoardSettings"];
+            effective: components["schemas"]["EffectiveCleanBoardSettings"];
+            /** History */
+            history: components["schemas"]["CleanBoardSettingsRevision"][];
+        };
+        /**
+         * AdminColdkeyDittoLinkRow
+         * @description One active coldkey ↔ Ditto account link row (no email PII).
+         */
+        AdminColdkeyDittoLinkRow: {
+            /**
+             * Credits Spend Enabled
+             * @default false
+             */
+            credits_spend_enabled: boolean;
+            /** Ditto User Id */
+            ditto_user_id: string;
+            /** Granted Scopes */
+            granted_scopes?: string[];
+            /**
+             * Linked At
+             * Format: date-time
+             */
+            linked_at: string;
+            /**
+             * Linked Via
+             * @enum {string}
+             */
+            linked_via: "dashboard" | "cli";
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
         /** AdminConfirmationBundleListResponse */
         AdminConfirmationBundleListResponse: {
             /** Active Bench Version */
@@ -11731,7 +14901,7 @@ export interface components {
              * @default none
              * @enum {string}
              */
-            representative_selection: "self" | "official_composite" | "efficiency_tiebreak" | "newest_generation" | "agent_id_tiebreak" | "none";
+            representative_selection: "self" | "official_composite" | "efficiency_tiebreak" | "newest_generation" | "agent_id_tiebreak" | "superseded_rerun" | "none";
             /**
              * Retest Samples
              * @default []
@@ -11742,6 +14912,7 @@ export interface components {
              * @default []
              */
             score_dueling_season_ids: string[];
+            season_retest?: components["schemas"]["PublicSeasonRetest"] | null;
             /** Seed Anchor Block */
             seed_anchor_block: number | null;
             /** Seed Anchor Champion Id */
@@ -11797,6 +14968,34 @@ export interface components {
             effective: components["schemas"]["EffectiveContinualRetestSettings"];
             /** History */
             history: components["schemas"]["ContinualRetestSettingsRevision"][];
+        };
+        /**
+         * AdminCopyCodeEmbeddingEvidence
+         * @description Advisory code-embedding cosine similarity for one pair.
+         *
+         *     Computed only when both sides carry non-empty vectors produced by the same
+         *     non-empty ``code_embed_model`` with matching dimensions. Advisory only;
+         *     never triggers a hold or changes ``bulk_eligible``.
+         */
+        AdminCopyCodeEmbeddingEvidence: {
+            /** Applicable */
+            applicable: boolean;
+            /** Candidate Model */
+            candidate_model?: string | null;
+            /** Cosine */
+            cosine?: number | null;
+            /**
+             * Decision Role
+             * @default advisory
+             */
+            decision_role: string;
+            /** Reference Model */
+            reference_model?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "available" | "missing" | "model_mismatch" | "dimension_mismatch";
         };
         /** AdminCopyCourtRecommendation */
         AdminCopyCourtRecommendation: {
@@ -12039,6 +15238,7 @@ export interface components {
             chronology_direction: string;
             /** Chronology Eligible */
             chronology_eligible: boolean;
+            code_embedding?: components["schemas"]["AdminCopyCodeEmbeddingEvidence"] | null;
             /** Current Decision */
             current_decision: string;
             /** Exact Byte Match */
@@ -12107,6 +15307,7 @@ export interface components {
             reason_source: "original_hold" | "reconsideration";
             /** Reference Provenance */
             reference_provenance: string;
+            reference_public_release?: components["schemas"]["AdminCopyReviewReferenceRelease"] | null;
             /**
              * Review Kind
              * @default copy
@@ -12188,6 +15389,12 @@ export interface components {
             limit: number;
             /** Offset */
             offset: number;
+            /**
+             * Order
+             * @default oldest
+             * @enum {string}
+             */
+            order: "oldest" | "public_reference_first";
             /** Review Kind */
             review_kind?: ("copy" | "benchmark_overfit" | "deferred_source_review" | "anomalous_score") | null;
             /** Rollout Bench Version */
@@ -12287,6 +15494,26 @@ export interface components {
              */
             status: "resolved" | "all";
         };
+        /**
+         * AdminCopyReviewReferenceRelease
+         * @description Publication of a copy hold's reference, relative to the held upload.
+         */
+        AdminCopyReviewReferenceRelease: {
+            /** Public Before Upload */
+            public_before_upload: boolean;
+            /** Published At */
+            published_at?: string | null;
+            /**
+             * Reference Agent Id
+             * Format: uuid
+             */
+            reference_agent_id: string;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "recorded" | "derived";
+        };
         /** AdminCopyReviewResolveRequest */
         AdminCopyReviewResolveRequest: {
             /** Reason */
@@ -12306,6 +15533,7 @@ export interface components {
             /** Reconciled Quarantine Ids */
             reconciled_quarantine_ids?: string[];
             review: components["schemas"]["AdminCopyReviewItem"];
+            season_retest?: components["schemas"]["AdminSeasonRetestOutcome"] | null;
         };
         /** AdminCopySimilarityEvidence */
         AdminCopySimilarityEvidence: {
@@ -12433,6 +15661,69 @@ export interface components {
             triggers: ("top_five" | "composite_anomaly" | "tool_anomaly" | "memory_anomaly")[];
         };
         /**
+         * AdminDittoLinkConfigStatus
+         * @description Live ``DITTO_LINK_*`` activation and configuration posture.
+         *
+         *     Never exposes ``DITTO_LINK_CLIENT_ID``, ``DITTO_LINK_CLIENT_SECRET``,
+         *     or ``DITTO_CALLBACK_CHALLENGE_TOKEN`` values.
+         */
+        AdminDittoLinkConfigStatus: {
+            /** Allow Spend Scope */
+            allow_spend_scope: boolean;
+            /** Callback Challenge Configured */
+            callback_challenge_configured: boolean;
+            /** Client Id Configured */
+            client_id_configured: boolean;
+            /** Client Secret Configured */
+            client_secret_configured: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /** Issuer */
+            issuer: string;
+            /** Redirect Url */
+            redirect_url: string;
+            /** Return Url */
+            return_url: string;
+        };
+        /**
+         * AdminDittoLinkCounts
+         * @description Aggregate active link and in-flight attempt counts.
+         */
+        AdminDittoLinkCounts: {
+            /** Coldkey Links Active */
+            coldkey_links_active: number;
+            /** Credits Spend Enabled Count */
+            credits_spend_enabled_count: number;
+            /** Miner Hotkey Links Active */
+            miner_hotkey_links_active: number;
+            /** Pending Attempts */
+            pending_attempts: number;
+        };
+        /**
+         * AdminDittoLinksResponse
+         * @description Read-only Backroom view of Ditto account linking state and active rows.
+         */
+        AdminDittoLinksResponse: {
+            /** Coldkey Ditto Links */
+            coldkey_ditto_links?: components["schemas"]["AdminColdkeyDittoLinkRow"][];
+            /**
+             * Coldkey Ditto Links Truncated
+             * @default false
+             */
+            coldkey_ditto_links_truncated: boolean;
+            config: components["schemas"]["AdminDittoLinkConfigStatus"];
+            counts: components["schemas"]["AdminDittoLinkCounts"];
+            /** Limit */
+            limit: number;
+            /** Miner Ditto Links */
+            miner_ditto_links?: components["schemas"]["AdminMinerDittoLinkRow"][];
+            /**
+             * Miner Ditto Links Truncated
+             * @default false
+             */
+            miner_ditto_links_truncated: boolean;
+        };
+        /**
          * AdminDuelingCommitmentRepublishRequest
          * @description Re-elect validators to publish a committed season's commitment.
          */
@@ -12547,6 +15838,35 @@ export interface components {
             sample_truncated: boolean;
             /** Total */
             total: number;
+        };
+        /** AdminEdgeLaneSettingsRequest */
+        AdminEdgeLaneSettingsRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Reason */
+            reason: string;
+            /**
+             * Scope
+             * @default *
+             */
+            scope: string;
+            settings: components["schemas"]["EdgeLaneSettings"];
+        };
+        /** AdminEdgeLaneSettingsResponse */
+        AdminEdgeLaneSettingsResponse: {
+            /** Current */
+            current: components["schemas"]["EdgeLaneSettingsRevision"][];
+            default: components["schemas"]["EdgeLaneSettings"];
+            effective: components["schemas"]["EffectiveEdgeLaneSettings"];
+            /** History */
+            history: components["schemas"]["EdgeLaneSettingsRevision"][];
         };
         /**
          * AdminEfficiencyBonusSettingsRequest
@@ -12863,6 +16183,81 @@ export interface components {
             /** Unmetered */
             unmetered: boolean;
         };
+        /**
+         * AdminFirstSeenProofResponse
+         * @description Read-only Backroom/admin lookup returning first-seen and inclusion proofs.
+         */
+        AdminFirstSeenProofResponse: {
+            /** Authority Enabled */
+            authority_enabled: boolean;
+            /** Chain Anchor Enabled */
+            chain_anchor_enabled: boolean;
+            /** Enabled */
+            enabled: boolean;
+            first_seen?: components["schemas"]["FirstSeenInclusionProofModel"] | null;
+            /** Lane */
+            lane?: ("agent" | "generator") | null;
+            /** Matches */
+            matches: components["schemas"]["FirstSeenInclusionProofModel"][];
+            /**
+             * Query Kind
+             * @enum {string}
+             */
+            query_kind: "artifact_id" | "source_sha256" | "tree_sha256";
+            /** Query Value */
+            query_value: string;
+            /** Signer Public Keys */
+            signer_public_keys: string[];
+            /** Total Matches */
+            total_matches: number;
+        };
+        /** AdminGammaRouteResponse */
+        AdminGammaRouteResponse: {
+            /**
+             * Apply Path
+             * @default none
+             * @constant
+             */
+            apply_path: "none";
+            /** Current */
+            current: components["schemas"]["GammaRouteSettingsRevision"][];
+            /** Decisions */
+            decisions: components["schemas"]["GammaRouteDecisionRecord"][];
+            default: components["schemas"]["GammaRouteSettings"];
+            effective: components["schemas"]["GammaRouteSettings"];
+            /** History */
+            history: components["schemas"]["GammaRouteSettingsRevision"][];
+            loop: components["schemas"]["GammaRouteLoopStatus"];
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "revision" | "default";
+        };
+        /** AdminGammaRouteSettingsRequest */
+        AdminGammaRouteSettingsRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Reason */
+            reason: string;
+            settings: components["schemas"]["GammaRouteSettings"];
+        };
+        /** AdminGeneratorPrescreenListResponse */
+        AdminGeneratorPrescreenListResponse: {
+            /** Counts By Status */
+            counts_by_status: {
+                [key: string]: number;
+            };
+            /** Prescreens */
+            prescreens: components["schemas"]["GeneratorPrescreenView"][];
+        };
         /** AdminGeneratorProbeResponse */
         AdminGeneratorProbeResponse: {
             current: components["schemas"]["GeneratorProbeEpochView"] | null;
@@ -13046,6 +16441,8 @@ export interface components {
             bench_contract?: components["schemas"]["GeneratorRoundBenchContractPreview"] | null;
             /** Blockers */
             blockers: string[];
+            /** Challenger Queue */
+            challenger_queue?: components["schemas"]["GeneratorChallengerQueueEntry"][];
             /** Columns */
             columns: components["schemas"]["GeneratorRoundColumnSlot"][];
             /** Panel */
@@ -13127,6 +16524,11 @@ export interface components {
             /** Expected Revision */
             expected_revision: number;
             /**
+             * Override Dueling Stop
+             * @default false
+             */
+            override_dueling_stop: boolean;
+            /**
              * Override Scorer Capability
              * @default false
              */
@@ -13149,6 +16551,121 @@ export interface components {
             /** History */
             history: components["schemas"]["GeneratorSettingsRevision"][];
         };
+        /**
+         * AdminGeneratorSinglePassDetail
+         * @description The evidence behind one batch's scores.
+         */
+        AdminGeneratorSinglePassDetail: {
+            /** Attempts */
+            attempts: components["schemas"]["GeneratorRoundAttemptView"][];
+            batch: components["schemas"]["GeneratorPrescreenView"];
+            /** Columns */
+            columns: components["schemas"]["GeneratorSinglePassColumn"][];
+            /**
+             * Oracle Cost Usd
+             * @default 0
+             */
+            oracle_cost_usd: number;
+            /** Panel Cost Usd */
+            panel_cost_usd: number;
+            /** Results */
+            results: components["schemas"]["GeneratorRoundResultView"][];
+            /** Score Params */
+            score_params: {
+                [key: string]: number;
+            };
+            /** Seed */
+            seed: string | null;
+        };
+        /**
+         * AdminGeneratorSinglePassStatus
+         * @description The single-pass scorer: its switches, queue and batches
+         *     (``ditto.api_server.generator_single_pass``).
+         */
+        AdminGeneratorSinglePassStatus: {
+            /** Batches */
+            batches: components["schemas"]["GeneratorPrescreenView"][];
+            /** Blockers */
+            blockers: string[];
+            /** Cases Per Generator */
+            cases_per_generator: number;
+            /** Checks */
+            checks?: components["schemas"]["GeneratorSinglePassCheck"][];
+            /** Failed In Shadow */
+            failed_in_shadow?: string[];
+            /** Floor */
+            floor: number;
+            /**
+             * Frontier Oracle
+             * @enum {string}
+             */
+            frontier_oracle: "off" | "builtin";
+            /** Generators Per Batch */
+            generators_per_batch: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /** Oracle Validators */
+            oracle_validators: number;
+            /** Panel Size */
+            panel_size: number;
+            /** Recorded */
+            recorded: number;
+            /** Single Pass Generator Gate */
+            single_pass_generator_gate: boolean;
+            /** Unapplied */
+            unapplied: number;
+            /** Waiting */
+            waiting: components["schemas"]["GeneratorSinglePassWaiting"][];
+        };
+        /**
+         * AdminGeneratorSourceExcerpt
+         * @description A bounded line range from one file of a generator's source archive.
+         */
+        AdminGeneratorSourceExcerpt: {
+            /** End Line */
+            end_line: number;
+            /** Lines */
+            lines: components["schemas"]["AdminSourceLine"][];
+            /** Path */
+            path: string;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Start Line */
+            start_line: number;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /** Total Lines */
+            total_lines: number;
+        };
+        /**
+         * AdminGeneratorSourceListing
+         * @description Bounded file inventory of one generator's stored source archive.
+         */
+        AdminGeneratorSourceListing: {
+            /** File Count */
+            file_count: number;
+            /** Files */
+            files: components["schemas"]["AdminSourceFileEntry"][];
+            /** Opaque Blobs */
+            opaque_blobs: components["schemas"]["AdminOpaqueBlobEntry"][];
+            /** Opaque Total */
+            opaque_total: number;
+            /** Source Sha256 */
+            source_sha256: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /** Truncated */
+            truncated: boolean;
+        };
         /** AdminGeneratorSourceReleasesResponse */
         AdminGeneratorSourceReleasesResponse: {
             /** Counts */
@@ -13157,6 +16674,49 @@ export interface components {
             };
             /** Items */
             items: components["schemas"]["GeneratorSourceReleaseView"][];
+            payment_replay?: components["schemas"]["GeneratorPaymentReplayView"] | null;
+        };
+        /**
+         * AdminGeneratorSourceSearchResult
+         * @description Regex/literal hits across one generator's readable source files.
+         */
+        AdminGeneratorSourceSearchResult: {
+            /** Files Matched */
+            files_matched: number;
+            /** Files Searched */
+            files_searched: number;
+            /** Has More */
+            has_more: boolean;
+            /** Limit */
+            limit: number;
+            /** Match Count */
+            match_count: number;
+            /** Matches */
+            matches: components["schemas"]["AdminSourceSearchMatch"][];
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "regex" | "literal";
+            /** Offset */
+            offset: number;
+            /** Opaque Skipped */
+            opaque_skipped: number;
+            /** Path Glob */
+            path_glob?: string | null;
+            /** Pattern */
+            pattern: string;
+            /** Returned */
+            returned: number;
+            /** Source Sha256 */
+            source_sha256: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /** Truncated */
+            truncated: boolean;
         };
         /**
          * AdminGeneratorSubmissionActionRequest
@@ -13188,6 +16748,14 @@ export interface components {
         AdminGeneratorSubmissionDetail: {
             /** Attempts */
             attempts: number;
+            /** Copy Hold Cleared At */
+            copy_hold_cleared_at?: string | null;
+            /** Copy Hold Cleared By */
+            copy_hold_cleared_by?: string | null;
+            /** Copy Hold Matched Submission Id */
+            copy_hold_matched_submission_id?: string | null;
+            /** Copy Hold Reason */
+            copy_hold_reason?: string | null;
             /** Lease Expires At */
             lease_expires_at: string | null;
             /** Lease Run Id */
@@ -13213,6 +16781,161 @@ export interface components {
             };
             /** Submissions */
             submissions: components["schemas"]["GeneratorSubmissionSummary"][];
+        };
+        /** AdminGeneratorUnreleasedCopyCoverage */
+        AdminGeneratorUnreleasedCopyCoverage: {
+            /** Evaluated */
+            evaluated: number;
+            /** Flagged */
+            flagged: number;
+            /** Held */
+            held: number;
+            /** Indexed */
+            indexed: number;
+            /** Submissions */
+            submissions: number;
+            /** Unreadable */
+            unreadable: number;
+        };
+        /** AdminGeneratorUnreleasedCopyIndex */
+        AdminGeneratorUnreleasedCopyIndex: {
+            /** Error */
+            error?: string | null;
+            /**
+             * Indexed At
+             * Format: date-time
+             */
+            indexed_at: string;
+            /** Item Count */
+            item_count: number;
+            /** Items Version */
+            items_version: string;
+        };
+        /** AdminGeneratorUnreleasedCopySignal */
+        AdminGeneratorUnreleasedCopySignal: {
+            /** Computed At */
+            computed_at?: string | null;
+            /**
+             * Copy Held
+             * @default false
+             */
+            copy_held: boolean;
+            /** Copy Held At */
+            copy_held_at?: string | null;
+            /** Copy Hold Cleared At */
+            copy_hold_cleared_at?: string | null;
+            /**
+             * Effective Mode
+             * @default off
+             * @enum {string}
+             */
+            effective_mode: "off" | "shadow" | "enforce";
+            /**
+             * Effective Threshold
+             * @default 40
+             */
+            effective_threshold: number;
+            index?: components["schemas"]["AdminGeneratorUnreleasedCopyIndex"] | null;
+            live?: components["schemas"]["GeneratorUnreleasedCopyEvaluation"] | null;
+            /** Live Unavailable Reason */
+            live_unavailable_reason?: string | null;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Mode */
+            mode?: string | null;
+            /** Name */
+            name?: string | null;
+            /** Owner Key */
+            owner_key: string;
+            recorded?: components["schemas"]["GeneratorUnreleasedCopyEvaluation"] | null;
+            /** Status */
+            status: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Submitted At
+             * Format: date-time
+             */
+            submitted_at: string;
+        };
+        /** AdminGeneratorUnreleasedCopySignalList */
+        AdminGeneratorUnreleasedCopySignalList: {
+            coverage: components["schemas"]["AdminGeneratorUnreleasedCopyCoverage"];
+            /**
+             * Effective Mode
+             * @default off
+             * @enum {string}
+             */
+            effective_mode: "off" | "shadow" | "enforce";
+            /**
+             * Effective Threshold
+             * @default 40
+             */
+            effective_threshold: number;
+            /** Items */
+            items: components["schemas"]["AdminGeneratorUnreleasedCopySummary"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /** AdminGeneratorUnreleasedCopySummary */
+        AdminGeneratorUnreleasedCopySummary: {
+            /** Candidate Item Count */
+            candidate_item_count?: number | null;
+            /** Compared Submission Count */
+            compared_submission_count?: number | null;
+            /**
+             * Computed At
+             * Format: date-time
+             */
+            computed_at: string;
+            /**
+             * Copy Held
+             * @default false
+             */
+            copy_held: boolean;
+            /** Enforcement Outcome */
+            enforcement_outcome?: string | null;
+            /** Excluded */
+            excluded?: {
+                [key: string]: number;
+            } | null;
+            /** Flagged */
+            flagged: boolean;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Mode */
+            mode: string;
+            /** Name */
+            name?: string | null;
+            /** Owner Key */
+            owner_key: string;
+            /** Status */
+            status: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Submitted At
+             * Format: date-time
+             */
+            submitted_at: string;
+            /** Top Matched Hotkey */
+            top_matched_hotkey?: string | null;
+            /** Top Matched Name */
+            top_matched_name?: string | null;
+            /** Top Matched Submission Id */
+            top_matched_submission_id?: string | null;
+            /** Top Score */
+            top_score: number;
         };
         /** AdminHotkeyBanAuditEntry */
         AdminHotkeyBanAuditEntry: {
@@ -13300,7 +17023,7 @@ export interface components {
              * @default *
              */
             scope: string;
-            settings: components["schemas"]["InferenceConcurrencySettings"];
+            settings: components["schemas"]["InferenceConcurrencySettingsWrite"];
         };
         /** AdminInferenceConcurrencySettingsResponse */
         AdminInferenceConcurrencySettingsResponse: {
@@ -13422,6 +17145,40 @@ export interface components {
             total_submissions: number;
         };
         /**
+         * AdminMinerDittoLinkRow
+         * @description One active hotkey ↔ Ditto account link row (no email PII).
+         */
+        AdminMinerDittoLinkRow: {
+            /** Bound Coldkey */
+            bound_coldkey?: string | null;
+            /**
+             * Credits Spend Enabled
+             * @default false
+             */
+            credits_spend_enabled: boolean;
+            /** Ditto User Id */
+            ditto_user_id: string;
+            /** Granted Scopes */
+            granted_scopes?: string[];
+            /**
+             * Linked At
+             * Format: date-time
+             */
+            linked_at: string;
+            /**
+             * Linked Via
+             * @enum {string}
+             */
+            linked_via: "dashboard" | "cli";
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
          * AdminMinerFeeSummary
          * @description Ledger-derived gross revenue; wallet holdings are intentionally separate.
          */
@@ -13445,6 +17202,7 @@ export interface components {
             payment_address: string;
             /** Priced Submissions */
             priced_submissions: number;
+            readmission?: components["schemas"]["MinerFeeReadmissionLane"] | null;
             /** Recent Days */
             recent_days: components["schemas"]["MinerFeeDay"][];
             /** Unique Paying Coldkeys */
@@ -13499,6 +17257,408 @@ export interface components {
              * @enum {string}
              */
             status: "active" | "resolved";
+        };
+        /** AdminModelContextRunDetail */
+        AdminModelContextRunDetail: {
+            /** Floor */
+            floor: number | null;
+            run: components["schemas"]["AdminModelContextRunView"];
+            season: components["schemas"]["ModelContextSeasonView"] | null;
+            submission: components["schemas"]["ModelContextSubmissionSummary"] | null;
+        };
+        /**
+         * AdminModelContextRunView
+         * @description One run as Platform stores it (the lease id, a scorer credential, is
+         *     never served). Season seeds are public, so ``per_seed`` is too.
+         */
+        AdminModelContextRunView: {
+            /** Attempts */
+            attempts: number;
+            /** Base Id */
+            base_id: string;
+            /** Components */
+            components: {
+                [key: string]: unknown;
+            } | null;
+            /** Cpm Score Version */
+            cpm_score_version: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Fault */
+            fault: string | null;
+            /** Finished At */
+            finished_at: string | null;
+            /** Gpu Sku */
+            gpu_sku: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "submission" | "reference";
+            /** Lease Expires At */
+            lease_expires_at: string | null;
+            /** Per Seed */
+            per_seed: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /** Score */
+            score: number | null;
+            /** Scorer Id */
+            scorer_id: string | null;
+            /** Scorer Version */
+            scorer_version: string | null;
+            /** Season */
+            season: number;
+            /** Started At */
+            started_at: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "leased" | "scored" | "failed" | "abandoned";
+            /** Submission Id */
+            submission_id: string | null;
+        };
+        /** AdminModelContextScorerStatus */
+        AdminModelContextScorerStatus: {
+            /** Current Season */
+            current_season: number | null;
+            /** Leased Runs */
+            leased_runs: number;
+            /** Loop Last Error */
+            loop_last_error?: string | null;
+            /** Loop Running */
+            loop_running?: boolean | null;
+            /** Queued Runs */
+            queued_runs: number;
+            /** Scorers */
+            scorers: components["schemas"]["ModelContextScorerHeartbeatView"][];
+            /** Screening Submissions */
+            screening_submissions: number;
+        };
+        /** AdminModelContextSettingsRequest */
+        AdminModelContextSettingsRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Reason */
+            reason: string;
+            /**
+             * Scope
+             * @default *
+             */
+            scope: string;
+            settings: components["schemas"]["ModelContextSettings"];
+        };
+        /** AdminModelContextSettingsResponse */
+        AdminModelContextSettingsResponse: {
+            /** Current */
+            current: components["schemas"]["ModelContextSettingsRevision"][];
+            default: components["schemas"]["ModelContextSettings"];
+            effective: components["schemas"]["EffectiveModelContextSettings"];
+            /** History */
+            history: components["schemas"]["ModelContextSettingsRevision"][];
+        };
+        /**
+         * AdminModelContextSubmissionActionRequest
+         * @description A guarded write on one submission (rescore or reject).
+         *
+         *     ``expected_status`` is the status the operator read; a submission that
+         *     moved since is refused (409) so a ruling never lands on a different
+         *     state. ``reason`` is unbounded audit evidence.
+         */
+        AdminModelContextSubmissionActionRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /**
+             * Expected Status
+             * @enum {string}
+             */
+            expected_status: "screening" | "queued" | "scored" | "rejected" | "superseded";
+            /** Reason */
+            reason: string;
+        };
+        /** AdminModelContextSubmissionDetail */
+        AdminModelContextSubmissionDetail: {
+            /** Actions */
+            actions: components["schemas"]["ModelContextOperatorActionView"][];
+            /** Manifest */
+            manifest: {
+                [key: string]: unknown;
+            };
+            /** Runs */
+            runs: components["schemas"]["AdminModelContextRunView"][];
+            /** Screening Attempts */
+            screening_attempts: number;
+            /** Screening Detail */
+            screening_detail: {
+                [key: string]: unknown;
+            } | null;
+            /** Screening Lease Until */
+            screening_lease_until: string | null;
+            summary: components["schemas"]["ModelContextSubmissionSummary"];
+            /** Total Bytes */
+            total_bytes: number;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /** AdminModelContextSubmissionListResponse */
+        AdminModelContextSubmissionListResponse: {
+            /** Counts By Status */
+            counts_by_status: {
+                [key: string]: number;
+            };
+            /** Submissions */
+            submissions: components["schemas"]["ModelContextSubmissionSummary"][];
+            /** Total */
+            total?: number | null;
+        };
+        /** AdminModelTrainingRunDetail */
+        AdminModelTrainingRunDetail: {
+            /** King Score */
+            king_score?: number | null;
+            run: components["schemas"]["AdminModelTrainingRunView"];
+            season?: components["schemas"]["ModelTrainingSeasonView"] | null;
+        };
+        /**
+         * AdminModelTrainingRunView
+         * @description Run detail without ``lease_id`` (a scorer credential).
+         */
+        AdminModelTrainingRunView: {
+            /** Attempts */
+            attempts: number;
+            /** Base Id */
+            base_id: string;
+            /** Components */
+            components?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Eligible
+             * @default false
+             */
+            eligible: boolean;
+            /** Fault */
+            fault?: string | null;
+            /** Finished At */
+            finished_at?: string | null;
+            /** Gpu Sku */
+            gpu_sku?: string | null;
+            /** Holdout Score */
+            holdout_score?: number | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "submission" | "reference";
+            /** Kl Tok */
+            kl_tok?: number | null;
+            /** Lease Expires At */
+            lease_expires_at?: string | null;
+            /** Merged Weights Sha256 */
+            merged_weights_sha256?: string | null;
+            /** Paired Z */
+            paired_z?: number | null;
+            /** Per Seed */
+            per_seed?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Public Score */
+            public_score?: number | null;
+            /** Recitation Share */
+            recitation_share?: number | null;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /** Score */
+            score?: number | null;
+            /** Scorer Id */
+            scorer_id?: string | null;
+            /** Scorer Version */
+            scorer_version?: string | null;
+            /** Season */
+            season: number;
+            /** Started At */
+            started_at?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "leased" | "scored" | "verified" | "failed" | "abandoned";
+            /** Submission Id */
+            submission_id?: string | null;
+            /** Training Score Version */
+            training_score_version: number;
+            /** Verification */
+            verification?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Work Kind
+             * @default train_and_eval
+             * @enum {string}
+             */
+            work_kind: "train_and_eval" | "eval_only" | "verify_spot_check" | "verify_full_retrain";
+        };
+        /** AdminModelTrainingScorerStatus */
+        AdminModelTrainingScorerStatus: {
+            /**
+             * Active Penalties
+             * @default 0
+             */
+            active_penalties: number;
+            /** Heartbeats */
+            heartbeats: components["schemas"]["ModelTrainingScorerHeartbeatView"][];
+            /** Leased Runs */
+            leased_runs: number;
+            /** Loop Last Error */
+            loop_last_error?: string | null;
+            /** Loop Running */
+            loop_running: boolean;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /** Pending Credit Refunds */
+            pending_credit_refunds: number;
+            /**
+             * Pending Verifications
+             * @default 0
+             */
+            pending_verifications: number;
+            /** Queued Runs */
+            queued_runs: number;
+            /** Runs By Work Kind */
+            runs_by_work_kind?: {
+                [key: string]: number;
+            };
+            /** Screening Submissions */
+            screening_submissions: number;
+            season?: components["schemas"]["ModelTrainingSeasonView"] | null;
+        };
+        /** AdminModelTrainingSettingsRequest */
+        AdminModelTrainingSettingsRequest: {
+            /** Actor */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Reason */
+            reason: string;
+            /**
+             * Scope
+             * @default *
+             * @constant
+             */
+            scope: "*";
+            settings: components["schemas"]["ModelTrainingSettings"];
+        };
+        /** AdminModelTrainingSettingsResponse */
+        AdminModelTrainingSettingsResponse: {
+            /** Current */
+            current: components["schemas"]["ModelTrainingSettingsRevisionView"][];
+            default: components["schemas"]["ModelTrainingSettings"];
+            effective: components["schemas"]["EffectiveModelTrainingSettings"];
+            /** History */
+            history: components["schemas"]["ModelTrainingSettingsRevisionView"][];
+        };
+        /** AdminModelTrainingSubmissionActionRequest */
+        AdminModelTrainingSubmissionActionRequest: {
+            /** Actor */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /**
+             * Expected Status
+             * @enum {string}
+             */
+            expected_status: "screening" | "queued" | "scored" | "rejected" | "superseded";
+            /** Reason */
+            reason: string;
+        };
+        /** AdminModelTrainingSubmissionDetail */
+        AdminModelTrainingSubmissionDetail: {
+            /** Attestation Run Id */
+            attestation_run_id?: string | null;
+            /** Coldkey */
+            coldkey?: string | null;
+            /** Credit Charges */
+            credit_charges?: components["schemas"]["ModelTrainingCreditChargeView"][];
+            /** Ditto Link Source */
+            ditto_link_source?: string | null;
+            /** Ditto User Id */
+            ditto_user_id?: string | null;
+            /** Hf Repo */
+            hf_repo: string;
+            /** Manifest */
+            manifest: {
+                [key: string]: unknown;
+            };
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Operator Actions */
+            operator_actions?: components["schemas"]["ModelTrainingOperatorActionView"][];
+            /** Penalties */
+            penalties?: components["schemas"]["ModelTrainingPenaltyView"][];
+            /** Recipe */
+            recipe?: {
+                [key: string]: unknown;
+            } | null;
+            /** Revision */
+            revision: string;
+            /** Runs */
+            runs?: components["schemas"]["AdminModelTrainingRunView"][];
+            /** Screening Attempts */
+            screening_attempts: number;
+            /** Screening Detail */
+            screening_detail?: {
+                [key: string]: unknown;
+            } | null;
+            /** Screening Lease Until */
+            screening_lease_until?: string | null;
+            submission: components["schemas"]["ModelTrainingSubmissionSummary"];
+        };
+        /** AdminModelTrainingSubmissionListResponse */
+        AdminModelTrainingSubmissionListResponse: {
+            /** Counts By Status */
+            counts_by_status: {
+                [key: string]: number;
+            };
+            /** Submissions */
+            submissions: components["schemas"]["ModelTrainingSubmissionSummary"][];
+            /** Total */
+            total: number;
         };
         /**
          * AdminOpaqueBlobEntry
@@ -14388,6 +18548,102 @@ export interface components {
             /** History */
             history: components["schemas"]["QueuePolicySettingsRevision"][];
         };
+        /** AdminQuorumIntegrityResponse */
+        AdminQuorumIntegrityResponse: {
+            /** Bench Version */
+            bench_version: number;
+            /** Broad Spread Count */
+            broad_spread_count: number;
+            /** Min Shared Quorums */
+            min_shared_quorums: number;
+            /** Min Spread */
+            min_spread: number;
+            /** Quorum Size */
+            quorum_size: number;
+            /** Quorums Analyzed */
+            quorums_analyzed: number;
+            /** Single Outlier Count */
+            single_outlier_count: number;
+            /** Suspicious Pairs */
+            suspicious_pairs: components["schemas"]["QuorumIntegritySuspiciousPair"][];
+            /** Tight Pair Gap */
+            tight_pair_gap: number;
+            transcript_coverage: components["schemas"]["QuorumIntegrityTranscriptCoverage"];
+            /** Validator Summaries */
+            validator_summaries: components["schemas"]["QuorumIntegrityValidatorSummary"][];
+            /** Wide Spread Quorum Count */
+            wide_spread_quorum_count: number;
+            /** Wide Spread Quorums */
+            wide_spread_quorums: components["schemas"]["QuorumIntegrityWideSpread"][];
+        };
+        /** AdminReadmissionsResponse */
+        AdminReadmissionsResponse: {
+            activation: components["schemas"]["ReadmissionActivationState"];
+            /** Bench Version */
+            bench_version?: number | null;
+            cost_basis?: components["schemas"]["ReadmissionCostBasis"] | null;
+            /** Free Admissions By Category */
+            free_admissions_by_category?: {
+                [key: string]: number;
+            };
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** Paid */
+            paid?: components["schemas"]["PaidReadmissionRow"][];
+            totals: components["schemas"]["ReadmissionTotals"];
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
+            /** Uploads */
+            uploads?: components["schemas"]["UploadReadmissionRow"][];
+        };
+        /** AdminRecordBuybackReceiptRequest */
+        AdminRecordBuybackReceiptRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Alpha Burned Rao */
+            alpha_burned_rao: number;
+            /** Block Hash */
+            block_hash: string;
+            /** Block Number */
+            block_number: number;
+            /**
+             * Burn Action
+             * @default burn_alpha
+             * @enum {string}
+             */
+            burn_action: "burn_alpha" | "recycle_alpha";
+            /** Confirmation */
+            confirmation: string;
+            /** Executor Coldkey */
+            executor_coldkey: string;
+            /** Extrinsic Hash */
+            extrinsic_hash: string;
+            /** Extrinsic Index */
+            extrinsic_index: number;
+            /** Note */
+            note: string;
+            /** Tao Spent Rao */
+            tao_spent_rao: number;
+            /**
+             * Target Netuid
+             * @default 118
+             */
+            target_netuid: number;
+            /**
+             * Verify On Chain
+             * @default false
+             */
+            verify_on_chain: boolean;
+        };
         /**
          * AdminReinstatementRetryBudget
          * @description What the submission's attempt budget was when it came back.
@@ -14698,6 +18954,32 @@ export interface components {
             actor: string;
             /** Confirmation */
             confirmation: string;
+            /** Reason */
+            reason: string;
+        };
+        /** AdminRotateSeasonRequest */
+        AdminRotateSeasonRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Reason */
+            reason: string;
+        };
+        /** AdminRotateTrainingSeasonRequest */
+        AdminRotateTrainingSeasonRequest: {
+            /** Actor */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /**
+             * Promote Leader To King
+             * @default true
+             */
+            promote_leader_to_king: boolean;
             /** Reason */
             reason: string;
         };
@@ -15497,6 +19779,8 @@ export interface components {
             miner_coldkey?: string | null;
             /** Miner Hotkey */
             miner_hotkey: string;
+            /** Public Status */
+            public_status?: string | null;
             /** Screening Policy Version */
             screening_policy_version: number;
             /** Screening Reason */
@@ -15613,6 +19897,46 @@ export interface components {
             receipt_id: string;
             /** Worker Hotkey */
             worker_hotkey: string;
+        };
+        /**
+         * AdminSeasonRetestOutcome
+         * @description What a clear queued so the hold cannot expire the agent's scores.
+         *
+         *     Bench v16+ scores count for two dueling seasons. A clear that leaves the
+         *     agent scored with less than a full quorum in the open season queues one
+         *     platform re-test per accepted score on that season (free to the miner).
+         */
+        AdminSeasonRetestOutcome: {
+            /**
+             * Already Current
+             * @default 0
+             */
+            already_current: number;
+            /** Bench Version */
+            bench_version?: number | null;
+            /**
+             * Busy
+             * @default 0
+             */
+            busy: number;
+            /** Catch Up Source */
+            catch_up_source?: "ath_clear" | null;
+            /** Dueling Season Id */
+            dueling_season_id?: string | null;
+            /** Error */
+            error?: string | null;
+            /**
+             * Queued
+             * @default 0
+             */
+            queued: number;
+            /**
+             * Replaced
+             * @default 0
+             */
+            replaced: number;
+            /** Skipped */
+            skipped?: string | null;
         };
         /** AdminSetOwnerCooldownRequest */
         AdminSetOwnerCooldownRequest: {
@@ -15919,6 +20243,8 @@ export interface components {
              * @default admin_api
              */
             actor: string;
+            /** Category */
+            category?: ("ditto_fault" | "owner_policy") | null;
             /** Confirmation */
             confirmation: string;
             /** Expected Active Version */
@@ -15969,6 +20295,7 @@ export interface components {
             dominant_failure_code?: string | null;
             /** Earliest Retry After */
             earliest_retry_after: string | null;
+            era_change?: components["schemas"]["PublicEraChange"] | null;
             /** Exhausted Validator Count */
             exhausted_validator_count: number;
             /** Miner Hotkey */
@@ -15992,6 +20319,11 @@ export interface components {
             retry_state: "running" | "retry_available" | "cooling_down" | "exhausted" | "queued";
             /** Score Count */
             score_count: number;
+            /**
+             * Serves Active Bench
+             * @default true
+             */
+            serves_active_bench: boolean;
             /** Silent Expiry Count */
             silent_expiry_count: number;
             /** Snapshot */
@@ -16056,6 +20388,30 @@ export interface components {
             /** History */
             history: components["schemas"]["SubmissionDepositAddressRevision"][];
         };
+        /** AdminSubmissionFeeBuybackRequest */
+        AdminSubmissionFeeBuybackRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Revision */
+            expected_revision: number;
+            policy: components["schemas"]["SubmissionFeeBuybackPolicy-Input"];
+            /** Reason */
+            reason: string;
+        };
+        /** AdminSubmissionFeeBuybackResponse */
+        AdminSubmissionFeeBuybackResponse: {
+            accounting: components["schemas"]["SubmissionFeeBuybackAccounting"];
+            current: components["schemas"]["SubmissionFeeBuybackRevisionView"];
+            /** History */
+            history: components["schemas"]["SubmissionFeeBuybackRevisionView"][];
+            /** Recent Receipts */
+            recent_receipts: components["schemas"]["SubmissionFeeBuybackReceiptView"][];
+        };
         /**
          * AdminSubmissionRetirement
          * @description One durable retirement record.
@@ -16096,6 +20452,11 @@ export interface components {
              * @default admin_api
              */
             actor: string;
+            /**
+             * Clear Readmission Announcement
+             * @default false
+             */
+            clear_readmission_announcement: boolean;
             /** Competition Fees */
             competition_fees?: {
                 [key: string]: components["schemas"]["CompetitionFeePolicy"];
@@ -16108,6 +20469,8 @@ export interface components {
             expected_revision: number;
             /** Fee Amount Rao */
             fee_amount_rao?: number | null;
+            /** Readmission Announced At */
+            readmission_announced_at?: string | null;
             /** Reason */
             reason: string;
         };
@@ -16118,6 +20481,7 @@ export interface components {
             effective_competition_fees?: components["schemas"]["EffectiveCompetitionFee"][];
             /** History */
             history: components["schemas"]["SubmissionSettingsRevision"][];
+            readmission?: components["schemas"]["ReadmissionActivationState"] | null;
         };
         /** AdminTargetedValidationRetryRequest */
         AdminTargetedValidationRetryRequest: {
@@ -16188,6 +20552,51 @@ export interface components {
             current: components["schemas"]["TranscriptMirrorSettingsRevision"];
             /** History */
             history: components["schemas"]["TranscriptMirrorSettingsRevision"][];
+        };
+        /**
+         * AdminTransformAuditResponse
+         * @description Read-only summary counts, posture metadata, and bounded audit events.
+         */
+        AdminTransformAuditResponse: {
+            /** Bench Version */
+            bench_version?: number | null;
+            /**
+             * Enforced Count
+             * @description Transform-audit entries with enforced=true matching bench_version.
+             */
+            enforced_count: number;
+            /** Events */
+            events: components["schemas"]["TransformAuditEntryView"][];
+            /**
+             * Failed Count
+             * @description Transform-audit entries with failed=true matching bench_version.
+             */
+            failed_count: number;
+            /**
+             * Failed Only
+             * @default false
+             */
+            failed_only: boolean;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** Latest Created At */
+            latest_created_at?: string | null;
+            /** Limit */
+            limit: number;
+            posture: components["schemas"]["TransformAuditPostureView"];
+            /**
+             * Total Events
+             * @description Total transform_audit entries matching bench_version.
+             */
+            total_events: number;
+            /**
+             * Truncated
+             * @description More matching events exist beyond limit.
+             */
+            truncated: boolean;
         };
         /** AdminTreasuryRuntimeRequest */
         AdminTreasuryRuntimeRequest: {
@@ -17294,6 +21703,137 @@ export interface components {
             idempotent: boolean;
             quarantine: components["schemas"]["AdminQuarantineItem"];
         };
+        /** AdminWatcherEvent */
+        AdminWatcherEvent: {
+            /** Actor */
+            actor: string;
+            /** Agent Id */
+            agent_id: string | null;
+            /** Client Name */
+            client_name: string | null;
+            /** Dedupe Key */
+            dedupe_key: string | null;
+            /** Details */
+            details: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Event Id
+             * Format: uuid
+             */
+            event_id: string;
+            /** External Url */
+            external_url: string | null;
+            /** Github Repo */
+            github_repo: string | null;
+            /** Hotkey */
+            hotkey: string | null;
+            /** Issue Number */
+            issue_number: number | null;
+            /** Job Id */
+            job_id: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "observation" | "decision" | "miner_reply" | "issue_filed" | "job_dispatched" | "review_requested" | "skipped" | "error";
+            /** Occurred At */
+            occurred_at: string | null;
+            /** Pr Number */
+            pr_number: number | null;
+            /**
+             * Recorded At
+             * Format: date-time
+             */
+            recorded_at: string;
+            /** Redacted At */
+            redacted_at?: string | null;
+            /** Run Id */
+            run_id: string;
+            /** Seq */
+            seq: number;
+            /** Summary */
+            summary: string | null;
+        };
+        /**
+         * AdminWatcherEventPage
+         * @description Newest-first page. ``counts_by_kind`` covers every filter except ``kind``.
+         */
+        AdminWatcherEventPage: {
+            /** Counts By Kind */
+            counts_by_kind: {
+                [key: string]: number;
+            };
+            /** Events */
+            events: components["schemas"]["AdminWatcherEvent"][];
+            /** Has More */
+            has_more: boolean;
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /**
+             * Self Reported
+             * @default true
+             * @constant
+             */
+            self_reported: true;
+            /** Total */
+            total: number;
+        };
+        /**
+         * AdminWatcherEventRecordRequest
+         * @description One event a watcher reports. ``event_id`` is the idempotency key.
+         */
+        AdminWatcherEventRecordRequest: {
+            /** Agent Id */
+            agent_id?: string | null;
+            /** Client Name */
+            client_name?: string | null;
+            /** Dedupe Key */
+            dedupe_key?: string | null;
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Event Id
+             * Format: uuid
+             */
+            event_id: string;
+            /** External Url */
+            external_url?: string | null;
+            /** Github Repo */
+            github_repo?: string | null;
+            /** Hotkey */
+            hotkey?: string | null;
+            /** Issue Number */
+            issue_number?: number | null;
+            /** Job Id */
+            job_id?: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "observation" | "decision" | "miner_reply" | "issue_filed" | "job_dispatched" | "review_requested" | "skipped" | "error";
+            /** Occurred At */
+            occurred_at?: string | null;
+            /** Pr Number */
+            pr_number?: number | null;
+            /** Run Id */
+            run_id: string;
+            /** Summary */
+            summary: string;
+        };
+        /**
+         * AdminWatcherEventRecordResponse
+         * @description ``created`` is false when ``event_id`` was already recorded identically.
+         */
+        AdminWatcherEventRecordResponse: {
+            /** Created */
+            created: boolean;
+            event: components["schemas"]["AdminWatcherEvent"];
+        };
         /**
          * AgentEmissionEligibility
          * @description The shared eligibility record, bound to one exact artifact.
@@ -17356,6 +21896,20 @@ export interface components {
              * Format: date-time
              */
             window_start: string;
+        };
+        /**
+         * AgentHarnessMemory
+         * @description One agent's rollup and newest runs. ``rollup`` is null with no runs.
+         */
+        AgentHarnessMemory: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            rollup: components["schemas"]["HarnessMemoryRollupView"] | null;
+            /** Runs */
+            runs: components["schemas"]["HarnessMemoryRunView"][];
         };
         /**
          * AgentResponse
@@ -17434,12 +21988,15 @@ export interface components {
             agent_name: string;
             /** Blocking Reasons */
             blocking_reasons: string[];
+            era_change?: components["schemas"]["PublicEraChange"] | null;
             /** Has Versioned Dataset */
             has_versioned_dataset: boolean;
             /** Leaseable */
             leaseable: boolean;
             /** Miner Hotkey */
             miner_hotkey: string;
+            /** Public Status */
+            public_status?: string | null;
             /** Required Screening Policy Version */
             required_screening_policy_version: number;
             /** Requires Screened Image */
@@ -17517,6 +22074,437 @@ export interface components {
             /** Reliability Provider Order */
             reliability_provider_order: string[];
         };
+        /** AirdropAssetPolicy */
+        AirdropAssetPolicy: {
+            /**
+             * Asset
+             * @enum {string}
+             */
+            asset: "alpha" | "ditto_credits";
+            /** Funding Source */
+            funding_source: string | null;
+            /** Live Executor */
+            live_executor: string | null;
+            /** Live Max Total Amount */
+            live_max_total_amount: number | null;
+            /** Max Total Amount */
+            max_total_amount: number;
+            /**
+             * Recipient Kind
+             * @enum {string}
+             */
+            recipient_kind: "wallet" | "account";
+            /** Rehearsal Executor */
+            rehearsal_executor: string | null;
+            /** Unit */
+            unit: string;
+        };
+        /** AirdropBalanceCheck */
+        AirdropBalanceCheck: {
+            /** Available */
+            available: number | null;
+            /** Detail */
+            detail: string;
+            /** Required */
+            required: number;
+            /** Source */
+            source: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "sufficient" | "insufficient" | "unavailable";
+        };
+        /** AirdropCapCheck */
+        AirdropCapCheck: {
+            /** Max Recipients */
+            max_recipients: number;
+            /** Max Total Amount */
+            max_total_amount: number;
+            /** Recipient Count */
+            recipient_count: number;
+            /** Total Amount */
+            total_amount: number;
+            /** Within Cap */
+            within_cap: boolean;
+        };
+        /**
+         * AirdropExecuteRequest
+         * @description Execute, guarded by the preview's digest and exact phrase.
+         *
+         *     ``dry_run`` defaults to true: without an explicit ``false`` this returns
+         *     the preview and writes nothing.
+         */
+        AirdropExecuteRequest: {
+            /**
+             * Asset
+             * @enum {string}
+             */
+            asset: "alpha" | "ditto_credits";
+            /** Confirmation */
+            confirmation?: string | null;
+            /** Confirmation Digest */
+            confirmation_digest?: string | null;
+            /**
+             * Dry Run
+             * @default true
+             */
+            dry_run: boolean;
+            /**
+             * Idempotency Key
+             * @description 8-128 chars of [A-Za-z0-9._:-]. Names one run forever: a retry with the same key resumes it and never pays a recipient twice.
+             */
+            idempotency_key: string;
+            /**
+             * Mode
+             * @default rehearsal
+             * @enum {string}
+             */
+            mode: "rehearsal" | "live";
+            /** Reason */
+            reason: string;
+            /** Receipts */
+            receipts?: {
+                [key: string]: string;
+            };
+            /** Recipients */
+            recipients: components["schemas"]["AirdropRecipientInput"][];
+        };
+        /** AirdropExecuteResponse */
+        AirdropExecuteResponse: {
+            /** Dry Run */
+            dry_run: boolean;
+            preview: components["schemas"]["AirdropPreview"];
+            run: components["schemas"]["AirdropRunReport"] | null;
+        };
+        /** AirdropPolicy */
+        AirdropPolicy: {
+            /** Assets */
+            assets: components["schemas"]["AirdropAssetPolicy"][];
+            /** Max Recipients */
+            max_recipients: number;
+        };
+        /** AirdropPreview */
+        AirdropPreview: {
+            /**
+             * Asset
+             * @enum {string}
+             */
+            asset: "alpha" | "ditto_credits";
+            balance: components["schemas"]["AirdropBalanceCheck"];
+            /** Blockers */
+            blockers: string[];
+            cap: components["schemas"]["AirdropCapCheck"];
+            /** Confirmation */
+            confirmation: string;
+            /** Confirmation Digest */
+            confirmation_digest: string;
+            /**
+             * Dry Run
+             * @default true
+             * @constant
+             */
+            dry_run: true;
+            /** Executor */
+            executor: string | null;
+            /** Existing Run Id */
+            existing_run_id: string | null;
+            /** Existing Run Matches */
+            existing_run_matches: boolean | null;
+            /** Idempotency Key */
+            idempotency_key: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "rehearsal" | "live";
+            /** Ready */
+            ready: boolean;
+            /** Reason */
+            reason: string;
+            /** Recipient Count */
+            recipient_count: number;
+            /** Recipients */
+            recipients: components["schemas"]["AirdropPreviewRecipient"][];
+            /** Refused Count */
+            refused_count: number;
+            /**
+             * Spending Authority
+             * @default none
+             * @constant
+             */
+            spending_authority: "none";
+            /** Total Amount */
+            total_amount: number;
+            /** Unit */
+            unit: string;
+            /**
+             * Warnings
+             * @description Advisories that do not block, such as prior payments.
+             */
+            warnings: string[];
+        };
+        /** AirdropPreviewRecipient */
+        AirdropPreviewRecipient: {
+            /** Address */
+            address: string;
+            /** Amount */
+            amount: number;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "wallet" | "account";
+            /**
+             * Payee
+             * @description Who is paid: the coldkey, or the linked Ditto account id.
+             */
+            payee: string | null;
+            /** Position */
+            position: number;
+            /**
+             * Prior Amount
+             * @description What this payee already received or is being paid (every status but failed) for this asset and mode under other run keys, to catch a retry made with a new key.
+             */
+            prior_amount: number;
+            /**
+             * Recipient Key
+             * @description Per-recipient idempotency key; null on a refused row.
+             */
+            recipient_key: string | null;
+            /**
+             * Refused
+             * @description Why this row cannot be paid, or null when it can.
+             */
+            refused: string | null;
+        };
+        /** AirdropPreviewRequest */
+        AirdropPreviewRequest: {
+            /**
+             * Asset
+             * @enum {string}
+             */
+            asset: "alpha" | "ditto_credits";
+            /**
+             * Idempotency Key
+             * @description 8-128 chars of [A-Za-z0-9._:-]. Names one run forever: a retry with the same key resumes it and never pays a recipient twice.
+             */
+            idempotency_key: string;
+            /**
+             * Mode
+             * @default rehearsal
+             * @enum {string}
+             */
+            mode: "rehearsal" | "live";
+            /** Reason */
+            reason: string;
+            /** Recipients */
+            recipients: components["schemas"]["AirdropRecipientInput"][];
+        };
+        /** AirdropRecipientInput */
+        AirdropRecipientInput: {
+            /**
+             * Address
+             * @description SS58 coldkey for a wallet, SS58 miner hotkey for an account.
+             */
+            address: string;
+            /**
+             * Amount
+             * @description Integer amount in the asset's base unit (rao or credit).
+             */
+            amount: number;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "wallet" | "account";
+        };
+        /** AirdropRecipientResult */
+        AirdropRecipientResult: {
+            /** Address */
+            address: string;
+            /** Amount */
+            amount: number;
+            /** Attempted At */
+            attempted_at: string | null;
+            /** Error */
+            error: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "wallet" | "account";
+            /** Payee */
+            payee: string;
+            /** Position */
+            position: number;
+            /** Receipt */
+            receipt: string | null;
+            /** Recipient Key */
+            recipient_key: string;
+            /** Settled At */
+            settled_at: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "dispatching" | "settled" | "failed" | "uncertain";
+        };
+        /** AirdropRunList */
+        AirdropRunList: {
+            policy: components["schemas"]["AirdropPolicy"];
+            /** Runs */
+            runs: components["schemas"]["AirdropRunSummary"][];
+        };
+        /** AirdropRunReport */
+        AirdropRunReport: {
+            /** Actor */
+            actor: string;
+            /**
+             * Asset
+             * @enum {string}
+             */
+            asset: "alpha" | "ditto_credits";
+            /** Completed At */
+            completed_at: string | null;
+            /** Counts */
+            counts: {
+                [key: string]: number;
+            };
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Digest */
+            digest: string;
+            /** Executor */
+            executor: string;
+            /** Idempotency Key */
+            idempotency_key: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "rehearsal" | "live";
+            /** Reason */
+            reason: string;
+            /** Recipient Count */
+            recipient_count: number;
+            /** Recipients */
+            recipients: components["schemas"]["AirdropRecipientResult"][];
+            /**
+             * Resumed
+             * @description True when this call found the run already recorded under its key.
+             * @default false
+             */
+            resumed: boolean;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /** Settled Amount */
+            settled_amount: number;
+            /**
+             * Stale Dispatching
+             * @description Rows claimed over ten minutes ago with no recorded outcome. They are never resent and need reconciliation (SN-490).
+             */
+            stale_dispatching: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "in_progress" | "settled" | "needs_attention";
+            /** Total Amount */
+            total_amount: number;
+            /** Unit */
+            unit: string;
+        };
+        /** AirdropRunSummary */
+        AirdropRunSummary: {
+            /** Actor */
+            actor: string;
+            /**
+             * Asset
+             * @enum {string}
+             */
+            asset: "alpha" | "ditto_credits";
+            /** Completed At */
+            completed_at: string | null;
+            /** Counts */
+            counts: {
+                [key: string]: number;
+            };
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Digest */
+            digest: string;
+            /** Executor */
+            executor: string;
+            /** Idempotency Key */
+            idempotency_key: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "rehearsal" | "live";
+            /** Reason */
+            reason: string;
+            /** Recipient Count */
+            recipient_count: number;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /** Settled Amount */
+            settled_amount: number;
+            /**
+             * Stale Dispatching
+             * @description Rows claimed over ten minutes ago with no recorded outcome. They are never resent and need reconciliation (SN-490).
+             */
+            stale_dispatching: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "in_progress" | "settled" | "needs_attention";
+            /** Total Amount */
+            total_amount: number;
+            /** Unit */
+            unit: string;
+        };
+        /**
+         * AnswerResponse
+         * @description Receipt only. Platform never tells a node whether an answer passed.
+         */
+        AnswerResponse: {
+            /** Received */
+            received: boolean;
+        };
+        /**
+         * ApiSaturation
+         * @description Live Platform API saturation, from this process's memory.
+         */
+        ApiSaturation: {
+            /** @description Absent only in a process started without its database engine. */
+            db_pool?: components["schemas"]["DbPoolSaturation"] | null;
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            public_read_admission: components["schemas"]["PublicReadAdmissionState"];
+            /**
+             * Tracking Since
+             * Format: date-time
+             */
+            tracking_since: string;
+        };
         /** AppliedScreenerReviewSettings */
         AppliedScreenerReviewSettings: {
             /** Checksum */
@@ -17577,7 +22565,7 @@ export interface components {
              * Kind
              * @enum {string}
              */
-            kind: "agent_harness_tarball" | "generator_source_archive";
+            kind: "agent_harness_tarball" | "generator_source_archive" | "model_weights_repo" | "model_training_bundle";
             /** Limits */
             limits?: components["schemas"]["ArtifactLimit"][];
             /** Notes */
@@ -17608,7 +22596,7 @@ export interface components {
             before: string;
             /**
              * Limitations
-             * @default The fetch audit is fail-open: a dropped audit write leaves no row, so absence never proves an artifact was not served. A row records a served presigned URL, not a completed download. Screener node jobs share fleet identities; requester_id names the node or provider.
+             * @default The fetch audit is fail-open: a dropped audit write leaves no row (counted by ditto_artifact_fetch_audit_drops_total and logged under 'artifact fetch audit write failed'), so absence never proves an artifact was not served. A row records a served presigned URL or inline source payload, not a completed download. Screener node jobs share fleet identities; requester_id names the node or provider.
              */
             limitations: string;
             /** Requesters */
@@ -17696,7 +22684,7 @@ export interface components {
              * Unit
              * @enum {string}
              */
-            unit: "bytes" | "files" | "lines" | "characters" | "cases" | "version";
+            unit: "bytes" | "files" | "lines" | "characters" | "cases" | "version" | "rank";
             /** Value */
             value: number | string;
         };
@@ -17771,6 +22759,20 @@ export interface components {
              * @description Expected SHA-256 of the tarball, lowercase hex.
              */
             sha256: string;
+        };
+        /**
+         * Assignment
+         * @description One object the node should hold until its lease lapses.
+         */
+        Assignment: {
+            /** Digest */
+            digest: string;
+            /** Lease Expires At */
+            lease_expires_at: number;
+            /** Media Type */
+            media_type: string;
+            /** Size Bytes */
+            size_bytes: number;
         };
         /**
          * AthReviewQueueSlo
@@ -18132,6 +23134,22 @@ export interface components {
              */
             case_concurrency: number;
             /**
+             * Memory Factor Floor Bps
+             * @default 9000
+             */
+            memory_factor_floor_bps: number;
+            /**
+             * Memory Factor Free Mib
+             * @default 512
+             */
+            memory_factor_free_mib: number;
+            /**
+             * Memory Factor Posture
+             * @default shadow
+             * @enum {string}
+             */
+            memory_factor_posture: "off" | "shadow" | "enforce";
+            /**
              * Relay Delay Fingerprint Max Ms
              * @default 250
              */
@@ -18393,7 +23411,9 @@ export interface components {
          */
         BountyApprovalRequest: {
             /** Amount Alpha Rao */
-            amount_alpha_rao: number;
+            amount_alpha_rao?: number | null;
+            /** Amount Credits */
+            amount_credits?: number | null;
             /** Confirmation */
             confirmation: string;
             /** Payee Coldkey */
@@ -18434,7 +23454,9 @@ export interface components {
         /** BountyAwardRequest */
         BountyAwardRequest: {
             /** Amount Alpha Rao */
-            amount_alpha_rao: number;
+            amount_alpha_rao?: number | null;
+            /** Amount Credits */
+            amount_credits?: number | null;
             /** Attribution */
             attribution: string;
             /** Confirmation */
@@ -18786,10 +23808,18 @@ export interface components {
         BountyObligationView: {
             /** Amount Alpha Rao */
             amount_alpha_rao: number;
+            /** Amount Credits */
+            amount_credits?: number | null;
             /** Approvals */
             approvals: number;
             /** Approvals Required */
             approvals_required: number | null;
+            /**
+             * Asset
+             * @default alpha
+             * @enum {string}
+             */
+            asset: "alpha" | "ditto_credits";
             /** Attribution */
             attribution: string | null;
             /**
@@ -18797,6 +23827,8 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** Ditto Link Source */
+            ditto_link_source?: ("coldkey" | "hotkey") | null;
             /**
              * Kind
              * @enum {string}
@@ -18809,6 +23841,10 @@ export interface components {
             obligation_id: string;
             /** Payee Coldkey */
             payee_coldkey: string;
+            /** Payee Ditto User Id */
+            payee_ditto_user_id?: string | null;
+            /** Payout Hold Reason */
+            payout_hold_reason?: string | null;
             /**
              * Reason
              * @enum {string}
@@ -18848,12 +23884,16 @@ export interface components {
             confirmation: string;
             /** Dual Approver Max Alpha Rao */
             dual_approver_max_alpha_rao: number;
+            /** Dual Approver Max Credits */
+            dual_approver_max_credits?: number | null;
             /** Expected Revision */
             expected_revision: number;
             /** Reason */
             reason: string;
             /** Single Approver Max Alpha Rao */
             single_approver_max_alpha_rao: number;
+            /** Single Approver Max Credits */
+            single_approver_max_credits?: number | null;
         };
         /** BountyPayoutPolicyView */
         BountyPayoutPolicyView: {
@@ -18866,12 +23906,16 @@ export interface components {
             created_at: string;
             /** Dual Approver Max Alpha Rao */
             dual_approver_max_alpha_rao: number;
+            /** Dual Approver Max Credits */
+            dual_approver_max_credits?: number | null;
             /** Reason */
             reason: string;
             /** Revision */
             revision: number;
             /** Single Approver Max Alpha Rao */
             single_approver_max_alpha_rao: number;
+            /** Single Approver Max Credits */
+            single_approver_max_credits?: number | null;
         };
         /** BountyPublishPreview */
         BountyPublishPreview: {
@@ -18923,6 +23967,11 @@ export interface components {
         BountyReconcileRequest: {
             /** Confirmation */
             confirmation: string;
+            /** Manual Outcome */
+            manual_outcome?: ("failed" | "expired") | null;
+            /** Reason */
+            reason?: string | null;
+            receipt?: components["schemas"]["BountyFeeReceipt"] | null;
             /** Rehearsal Outcome */
             rehearsal_outcome?: ("confirmed" | "failed" | "expired" | "unknown") | null;
         };
@@ -18974,7 +24023,17 @@ export interface components {
             /** Appeals Upheld */
             appeals_upheld: number;
             awarded: components["schemas"]["BountyReportAmount"];
+            /**
+             * Awarded Credits
+             * @default 0
+             */
+            awarded_credits: number;
             awards_paid: components["schemas"]["BountyReportAmount"];
+            /**
+             * Awards Paid Credits
+             * @default 0
+             */
+            awards_paid_credits: number;
             /** Checks */
             checks: components["schemas"]["BountyReportCheck"][];
             /** Claims */
@@ -19006,6 +24065,12 @@ export interface components {
             operator_actions: number;
             payments_return_owed: components["schemas"]["BountyReportAmount"];
             payments_returned: components["schemas"]["BountyReportAmount"];
+            /**
+             * Payout Asset
+             * @default alpha
+             * @enum {string}
+             */
+            payout_asset: "alpha" | "ditto_credits";
             /** Publish To First Accept Seconds */
             publish_to_first_accept_seconds: number | null;
             /**
@@ -19021,6 +24086,8 @@ export interface components {
             revision: number;
             /** Reward Pool Alpha Rao */
             reward_pool_alpha_rao: number;
+            /** Reward Pool Credits */
+            reward_pool_credits?: number | null;
             slots: components["schemas"]["BountySlotCounts"];
             /** Spec Digest */
             spec_digest: string;
@@ -19084,6 +24151,11 @@ export interface components {
             attribution: string | null;
             /** Award Alpha Rao */
             award_alpha_rao: number;
+            /**
+             * Award Credits
+             * @default 0
+             */
+            award_credits: number;
             /** Award State */
             award_state: ("retained" | "awaiting_approval" | "over_policy_limit" | "approved" | "dispatched" | "uncertain" | "confirmed" | "failed") | null;
             /**
@@ -19151,6 +24223,16 @@ export interface components {
         BountyReportReceipt: {
             /** Amount Alpha Rao */
             amount_alpha_rao: number;
+            /** Amount Credits */
+            amount_credits?: number | null;
+            /**
+             * Asset
+             * @default alpha
+             * @enum {string}
+             */
+            asset: "alpha" | "ditto_credits";
+            /** External Receipt */
+            external_receipt?: string | null;
             /**
              * Kind
              * @enum {string}
@@ -19161,7 +24243,7 @@ export interface components {
              * Format: uuid
              */
             obligation_id: string;
-            receipt: components["schemas"]["BountyFeeReceipt"];
+            receipt?: components["schemas"]["BountyFeeReceipt"] | null;
             /** Round */
             round: number;
             /** Settled At */
@@ -19422,6 +24504,11 @@ export interface components {
             /** Awarded Alpha Rao */
             awarded_alpha_rao: number;
             /**
+             * Awarded Credits
+             * @default 0
+             */
+            awarded_credits: number;
+            /**
              * Bounty Id
              * Format: uuid
              */
@@ -19444,6 +24531,12 @@ export interface components {
             /** Issue */
             issue: number;
             /**
+             * Payout Asset
+             * @default alpha
+             * @enum {string}
+             */
+            payout_asset: "alpha" | "ditto_credits";
+            /**
              * Published At
              * Format: date-time
              */
@@ -19458,6 +24551,8 @@ export interface components {
             reviews_overdue: number;
             /** Reward Pool Alpha Rao */
             reward_pool_alpha_rao: number;
+            /** Reward Pool Credits */
+            reward_pool_credits?: number | null;
             slots: components["schemas"]["BountySlotCounts"];
             /** Spec Digest */
             spec_digest: string;
@@ -19507,6 +24602,12 @@ export interface components {
              * @default 30
              */
             hold_minutes: number;
+            /**
+             * Payout Asset
+             * @default alpha
+             * @enum {string}
+             */
+            payout_asset: "alpha" | "ditto_credits";
             /** Public Interfaces */
             public_interfaces: string;
             /**
@@ -19516,8 +24617,13 @@ export interface components {
             review_days: number;
             /** Reviewer Login */
             reviewer_login: string;
-            /** Reward Pool Alpha Rao */
+            /**
+             * Reward Pool Alpha Rao
+             * @default 0
+             */
             reward_pool_alpha_rao: number;
+            /** Reward Pool Credits */
+            reward_pool_credits?: number | null;
             /** Scope */
             scope: string;
             /** Title */
@@ -19526,10 +24632,26 @@ export interface components {
         /** BountyTransferView */
         BountyTransferView: {
             /**
+             * Asset
+             * @default alpha
+             * @enum {string}
+             */
+            asset: "alpha" | "ditto_credits";
+            /**
              * Dispatched At
              * Format: date-time
              */
             dispatched_at: string;
+            /** Ditto Link Source */
+            ditto_link_source?: ("coldkey" | "hotkey") | null;
+            /** Error Detail */
+            error_detail?: string | null;
+            /** External Receipt */
+            external_receipt?: string | null;
+            /** Idempotency Key */
+            idempotency_key?: string | null;
+            /** Payee Ditto User Id */
+            payee_ditto_user_id?: string | null;
             receipt: components["schemas"]["BountyFeeReceipt"] | null;
             /** Round */
             round: number;
@@ -20269,6 +25391,703 @@ export interface components {
              */
             std_err: number;
         };
+        /** CathedralAttestationDetail */
+        CathedralAttestationDetail: {
+            attestation: components["schemas"]["CathedralAttestationRow"];
+            /** Bundle Bytes */
+            bundle_bytes: number;
+            /** Lease */
+            lease: {
+                [key: string]: unknown;
+            };
+            /** Runner Policy */
+            runner_policy: {
+                [key: string]: unknown;
+            };
+            /**
+             * Statement
+             * @description Decoded statement.json, when it parses.
+             */
+            statement?: {
+                [key: string]: unknown;
+            } | null;
+            /** Validator Verdicts */
+            validator_verdicts: components["schemas"]["CathedralValidatorVerdictRow"][];
+        };
+        /** CathedralAttestationFeed */
+        CathedralAttestationFeed: {
+            /** Items */
+            items: components["schemas"]["CathedralAttestationFeedItem"][];
+            /**
+             * Next Cursor
+             * @description Opaque; pass as ``after``. Null (or a short page) ends paging.
+             */
+            next_cursor?: string | null;
+        };
+        /** CathedralAttestationFeedItem */
+        CathedralAttestationFeedItem: {
+            /** Bundle */
+            bundle: {
+                [key: string]: unknown;
+            };
+            /** Bundle Sha256 */
+            bundle_sha256: string;
+            /**
+             * Cursor
+             * @description Opaque; pass the page's next_cursor.
+             */
+            cursor: string;
+            /**
+             * Lease
+             * @description LeasePublic.to_json().
+             */
+            lease: {
+                [key: string]: unknown;
+            };
+            /**
+             * Platform Verdict
+             * @enum {string}
+             */
+            platform_verdict: "verified" | "rejected";
+            /** Runner Policy */
+            runner_policy: {
+                [key: string]: unknown;
+            };
+        };
+        /** CathedralAttestationPage */
+        CathedralAttestationPage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["CathedralAttestationRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /** CathedralAttestationRow */
+        CathedralAttestationRow: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Bench Version */
+            bench_version: number;
+            /** Bundle Sha256 */
+            bundle_sha256: string;
+            /** Composite */
+            composite?: number | null;
+            /** Composite Stderr */
+            composite_stderr?: number | null;
+            /** Cost Usd */
+            cost_usd?: number | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Detail */
+            detail?: string | null;
+            /** Hotel */
+            hotel?: string | null;
+            /** Id */
+            id: number;
+            /** Lease Id */
+            lease_id: string;
+            /** Measurement */
+            measurement?: string | null;
+            /**
+             * Platform Verdict
+             * @enum {string}
+             */
+            platform_verdict: "verified" | "rejected";
+            /**
+             * Purpose
+             * @enum {string}
+             */
+            purpose: "shadow" | "canary" | "cutover";
+            /** Rejection Code */
+            rejection_code?: string | null;
+            /** Tenancy */
+            tenancy?: string | null;
+            /**
+             * Validator Rejected
+             * @default 0
+             */
+            validator_rejected: number;
+            /**
+             * Validator Verified
+             * @default 0
+             */
+            validator_verified: number;
+            /** Verifier Package Version */
+            verifier_package_version: string;
+            /** Wall Ms */
+            wall_ms?: number | null;
+        };
+        /** CathedralEvalSettingsAuditPage */
+        CathedralEvalSettingsAuditPage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["CathedralEvalSettingsAuditRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /** CathedralEvalSettingsAuditRow */
+        CathedralEvalSettingsAuditRow: {
+            /** Actor */
+            actor: string;
+            /** After */
+            after: {
+                [key: string]: unknown;
+            };
+            /** Before */
+            before: {
+                [key: string]: unknown;
+            };
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Id */
+            id: number;
+            /** Reason */
+            reason: string;
+            /** Version */
+            version: number;
+        };
+        /** CathedralEvalSettingsUpdate */
+        CathedralEvalSettingsUpdate: {
+            /** Actor */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Version */
+            expected_version: number;
+            /** Reason */
+            reason: string;
+            settings: components["schemas"]["CathedralEvalSettingsValues"];
+        };
+        /**
+         * CathedralEvalSettingsValues
+         * @description The operator knob. Every field has a default; the default is ``off``.
+         */
+        CathedralEvalSettingsValues: {
+            /** Canary Agent Ids */
+            canary_agent_ids?: string[];
+            /** Dedicated Hotel Id */
+            dedicated_hotel_id?: string | null;
+            /**
+             * Fallback After Minutes
+             * @default 60
+             */
+            fallback_after_minutes: number;
+            /**
+             * Max Concurrent Rooms
+             * @default 2
+             */
+            max_concurrent_rooms: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "canary" | "cutover";
+            /**
+             * Replicates Per Agent
+             * @description Weight-eligible Cathedral replicates per agent in canary/cutover. Default 3 (median-of-three for legacy KotH); values below 3 (e.g. 1 for fast single-pass Stage-1 qualification) are allowed only when popi_settings.mode == 'enforce'.
+             * @default 3
+             */
+            replicates_per_agent: number;
+            /**
+             * Runner Policy
+             * @description RunnerPolicy JSON (ditto.sn118.cathedral_runner_policy.v1). Required for any mode other than off; Platform parses it with the shared verifier before saving.
+             */
+            runner_policy?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Score Diff Z
+             * @default 1.64
+             */
+            score_diff_z: number;
+            /**
+             * Shadow Sample Per Hour
+             * @default 4
+             */
+            shadow_sample_per_hour: number;
+            /**
+             * Validator Fallback
+             * @default true
+             */
+            validator_fallback: boolean;
+        };
+        /** CathedralEvalSettingsView */
+        CathedralEvalSettingsView: {
+            /** Confirmation Hint */
+            confirmation_hint: string;
+            defaults: components["schemas"]["CathedralEvalSettingsValues"];
+            /** Room Command Sha256 */
+            room_command_sha256?: string | null;
+            /** Runner Policy Digest */
+            runner_policy_digest?: string | null;
+            settings: components["schemas"]["CathedralEvalSettingsValues"];
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+            /** Version */
+            version: number;
+        };
+        /**
+         * CathedralExchangeRequest
+         * @description The room binds its lease's grant to its in-scorer broker key.
+         *
+         *     Authenticated by the lease-scoped bearer from ``room_input_b64``
+         *     (``inference_exchange.token``), not by a validator hotkey.
+         */
+        CathedralExchangeRequest: {
+            /** Broker Public Key */
+            broker_public_key: string;
+            /**
+             * Grant Id
+             * Format: uuid
+             */
+            grant_id: string;
+            /** Lease Id */
+            lease_id: string;
+            /**
+             * Nonce
+             * Format: uuid
+             */
+            nonce: string;
+            /**
+             * Requested At
+             * Format: date-time
+             */
+            requested_at: string;
+        };
+        /** CathedralFailureRequest */
+        CathedralFailureRequest: {
+            /** Code */
+            code: string;
+            /** Detail */
+            detail?: string | null;
+        };
+        /** CathedralFailureResponse */
+        CathedralFailureResponse: {
+            /** Lease Id */
+            lease_id: string;
+            /**
+             * Lease Status
+             * @enum {string}
+             */
+            lease_status: "issued" | "running" | "submitted" | "verified" | "rejected" | "infra_failed" | "expired";
+        };
+        /** CathedralLeasePage */
+        CathedralLeasePage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["CathedralLeaseRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /** CathedralLeaseRequest */
+        CathedralLeaseRequest: {
+            /** Worker Id */
+            worker_id: string;
+        };
+        /**
+         * CathedralLeaseResponse
+         * @description One issued lease, in the shape the Cathedral eval worker (#3821) reads.
+         */
+        CathedralLeaseResponse: {
+            /**
+             * Lease
+             * @description LeasePublic.to_json().
+             */
+            lease: {
+                [key: string]: unknown;
+            };
+            /**
+             * Room Input B64
+             * @description Base64 of the exact lease.json bytes the room reads (ditto.sn118.cathedral_room_input.v1): the LeasePublic fields at the top level plus runner_policy, job (the JobResponse a validator would lease), artifact, inference_exchange {url, token} and optional scorer endpoints. Its SHA-256 is the statement's lease_bundle_sha256. Never served to validators.
+             */
+            room_input_b64: string;
+            /**
+             * Runner Policy
+             * @description RunnerPolicy.to_json().
+             */
+            runner_policy: {
+                [key: string]: unknown;
+            };
+        };
+        /** CathedralLeaseRow */
+        CathedralLeaseRow: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Bench Version */
+            bench_version: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Deadline */
+            deadline: number;
+            /** Dueling Season Id */
+            dueling_season_id?: string | null;
+            /** Failure Code */
+            failure_code?: string | null;
+            /** Failure Detail */
+            failure_detail?: string | null;
+            /** Finished At */
+            finished_at?: string | null;
+            /** Issued At */
+            issued_at: number;
+            /** Lease Id */
+            lease_id: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /**
+             * Purpose
+             * @enum {string}
+             */
+            purpose: "shadow" | "canary" | "cutover";
+            /** Replicate */
+            replicate: number;
+            /** Seed */
+            seed: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "issued" | "running" | "submitted" | "verified" | "rejected" | "infra_failed" | "expired";
+            /** Weight Eligible */
+            weight_eligible: boolean;
+            /** Worker Id */
+            worker_id: string;
+        };
+        /** CathedralPublicAgentStatus */
+        CathedralPublicAgentStatus: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Latest At */
+            latest_at?: string | null;
+            /** Latest Bundle Sha256 */
+            latest_bundle_sha256?: string | null;
+            /** Latest Verdict */
+            latest_verdict?: ("verified" | "rejected") | null;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "canary" | "cutover";
+            /** Pending */
+            pending: number;
+            /** Rejected */
+            rejected: number;
+            /** Verified */
+            verified: number;
+        };
+        /** CathedralPublicStatus */
+        CathedralPublicStatus: {
+            /** Last Verified At */
+            last_verified_at?: string | null;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "canary" | "cutover";
+            /** Rejected Count */
+            rejected_count: number;
+            /** Shadow Agents Compared */
+            shadow_agents_compared: number;
+            /** Shadow Agreement Rate */
+            shadow_agreement_rate?: number | null;
+            /** Verified Count */
+            verified_count: number;
+        };
+        /** CathedralResultRequest */
+        CathedralResultRequest: {
+            /** Bundle */
+            bundle: {
+                [key: string]: unknown;
+            };
+        };
+        /** CathedralResultResponse */
+        CathedralResultResponse: {
+            /** Bundle Sha256 */
+            bundle_sha256: string;
+            /** Detail */
+            detail?: string | null;
+            /** Lease Id */
+            lease_id: string;
+            /**
+             * Lease Status
+             * @enum {string}
+             */
+            lease_status: "issued" | "running" | "submitted" | "verified" | "rejected" | "infra_failed" | "expired";
+            /**
+             * Platform Verdict
+             * @enum {string}
+             */
+            platform_verdict: "verified" | "rejected";
+            /** Rejection Code */
+            rejection_code?: string | null;
+        };
+        /** CathedralShadowDiffRow */
+        CathedralShadowDiffRow: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Bench Version */
+            bench_version: number;
+            /** Cathedral Composite */
+            cathedral_composite: number;
+            /** Cathedral Stderr */
+            cathedral_stderr: number;
+            /** Diff */
+            diff: number;
+            /** Validator Median Composite */
+            validator_median_composite: number;
+            /** Validator Scores */
+            validator_scores: number;
+            /** Validator Stderr */
+            validator_stderr: number;
+            /** Within */
+            within: boolean;
+            /** Z */
+            z?: number | null;
+        };
+        /** CathedralShadowDiffs */
+        CathedralShadowDiffs: {
+            /** Count */
+            count: number;
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Rows */
+            rows: components["schemas"]["CathedralShadowDiffRow"][];
+            summary: components["schemas"]["CathedralShadowSummary"];
+        };
+        /** CathedralShadowSummary */
+        CathedralShadowSummary: {
+            /** Mean Diff */
+            mean_diff?: number | null;
+            /** Mean Diff Ci95 */
+            mean_diff_ci95?: [
+                number,
+                number
+            ] | null;
+            /** N Agents */
+            n_agents: number;
+            /** N Within */
+            n_within: number;
+            /** Pct Within */
+            pct_within?: number | null;
+            /** Score Diff Z */
+            score_diff_z: number;
+            /** Verifier Disagreements */
+            verifier_disagreements: number;
+        };
+        /** CathedralValidatorVerdictRow */
+        CathedralValidatorVerdictRow: {
+            /** Code */
+            code?: string | null;
+            /** Protocol */
+            protocol?: number | null;
+            /**
+             * Reported At
+             * Format: date-time
+             */
+            reported_at: string;
+            /** Validator Hotkey */
+            validator_hotkey: string;
+            /**
+             * Verdict
+             * @enum {string}
+             */
+            verdict: "verified" | "rejected";
+        };
+        /**
+         * CathedralVerdictReport
+         * @description One element of the bare JSON array ``POST .../verdicts`` takes.
+         */
+        CathedralVerdictReport: {
+            /** Bundle Sha256 */
+            bundle_sha256: string;
+            /** Code */
+            code?: string | null;
+            /**
+             * Verdict
+             * @enum {string}
+             */
+            verdict: "verified" | "rejected";
+        };
+        /** CathedralVerdictsResponse */
+        CathedralVerdictsResponse: {
+            /** Accepted */
+            accepted: number;
+            /** Unknown Bundles */
+            unknown_bundles: string[];
+        };
+        /** CathedralVerifierFleet */
+        CathedralVerifierFleet: {
+            /**
+             * Fleet Ready
+             * @description Every recently-live weight setter is at protocol >= 38 with its verifier in enforce: the cutover gate. No force.
+             */
+            fleet_ready: boolean;
+            /**
+             * Live Enforcing
+             * @description Live at protocol >= 38 in enforce.
+             */
+            live_enforcing: number;
+            /**
+             * Live Supporting
+             * @description Live at protocol >= 38.
+             */
+            live_supporting: number;
+            /** Live Validators */
+            live_validators: number;
+            /**
+             * Required Mode
+             * @default enforce
+             * @constant
+             */
+            required_mode: "enforce";
+            /** Required Protocol */
+            required_protocol: number;
+            /** Rows */
+            rows: components["schemas"]["CathedralVerifierFleetRow"][];
+        };
+        /** CathedralVerifierFleetRow */
+        CathedralVerifierFleetRow: {
+            /**
+             * Cutover Ready
+             * @description Protocol >= 38 and verifier mode enforce.
+             * @default false
+             */
+            cutover_ready: boolean;
+            /** Disagreements */
+            disagreements: number;
+            /** Heartbeat Protocol */
+            heartbeat_protocol?: number | null;
+            /** Heartbeat Seen At */
+            heartbeat_seen_at?: string | null;
+            /** Last Report Protocol */
+            last_report_protocol?: number | null;
+            /** Last Reported At */
+            last_reported_at?: string | null;
+            /** Rejected */
+            rejected: number;
+            /** Supports Verifier */
+            supports_verifier: boolean;
+            /** Validator Hotkey */
+            validator_hotkey: string;
+            /** Verified */
+            verified: number;
+            /**
+             * Verifier Mode
+             * @description Heartbeat cathedral_verifier.mode (off|shadow|enforce).
+             */
+            verifier_mode?: string | null;
+        };
+        /**
+         * CathedralVerifierStatus
+         * @description A protocol-38 validator's local Cathedral bundle verifier.
+         *
+         *     ``verified`` and ``rejected_by_code`` count distinct bundles verified since
+         *     the process started (the validator is stateless, so a restart re-verifies
+         *     from the start of the feed). ``warned_by_code`` counts shadow-only
+         *     acceptances that enforce would reject (an image outside the local
+         *     allowlist).
+         */
+        CathedralVerifierStatus: {
+            /** Last Bundle Sha256 */
+            last_bundle_sha256?: string | null;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /** Rejected By Code */
+            rejected_by_code?: {
+                [key: string]: number;
+            };
+            /**
+             * Verified
+             * @default 0
+             */
+            verified: number;
+            /** Warned By Code */
+            warned_by_code?: {
+                [key: string]: number;
+            };
+        };
+        /**
+         * ChainRegistrationRead
+         * @description The newest registration map Platform read straight from chain storage.
+         */
+        ChainRegistrationRead: {
+            /** Block */
+            block: number;
+            /** Block Timestamp */
+            block_timestamp: string | null;
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            /** Provider */
+            provider: string;
+        };
+        /**
+         * Challenge
+         * @description Prove possession of a byte range, or return it.
+         *
+         *     ``possession`` asks for ``sha256(nonce || bytes[offset:offset+length])``;
+         *     ``retrieval`` asks for the exact bytes. A challenge for a digest the node
+         *     was told to revoke is an ordinary possession challenge: the only correct
+         *     answer is a refusal.
+         */
+        Challenge: {
+            /** Challenge Id */
+            challenge_id: string;
+            /** Deadline At */
+            deadline_at: number;
+            /** Digest */
+            digest: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "possession" | "retrieval";
+            /** Length */
+            length: number;
+            /** Nonce Hex */
+            nonce_hex?: string | null;
+            /** Offset */
+            offset: number;
+        };
         /** ClaControl */
         ClaControl: {
             /** Active Hotkeys */
@@ -20588,6 +26407,48 @@ export interface components {
             zeroed_cases: number;
         };
         /**
+         * CleanBoardSettings
+         * @description Complete subnet-global clean-board policy stored per revision.
+         */
+        CleanBoardSettings: {
+            /**
+             * Attestation Grace Seconds
+             * @default 86400
+             */
+            attestation_grace_seconds: number;
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Unattested Slot Burn Share
+             * @default 0.5
+             */
+            unattested_slot_burn_share: number;
+        };
+        /** CleanBoardSettingsRevision */
+        CleanBoardSettingsRevision: {
+            /** Actor */
+            actor: string;
+            /** Checksum */
+            checksum: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Parent Revision */
+            parent_revision: number;
+            /** Reason */
+            reason: string;
+            /** Revision */
+            revision: number;
+            /** Scope */
+            scope: string;
+            settings: components["schemas"]["CleanBoardSettings"];
+        };
+        /**
          * CodeFingerprint
          * @description A bottom-k MinHash (KMV) sketch of a submission's source.
          *
@@ -20621,6 +26482,140 @@ export interface components {
              * @description Sketch-format version.
              */
             v: number;
+        };
+        /**
+         * ColdkeyDittoLinkConfirmRequest
+         * @description Coldkey-signed confirmation finalizing a coldkey ↔ Ditto link.
+         */
+        ColdkeyDittoLinkConfirmRequest: {
+            /**
+             * Issued At
+             * Format: date-time
+             */
+            issued_at: string;
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /**
+             * Nonce
+             * Format: uuid
+             */
+            nonce: string;
+            /** Signature */
+            signature: string;
+        };
+        /** ColdkeyDittoLinkResponse */
+        ColdkeyDittoLinkResponse: {
+            /**
+             * Allow Spend Scope
+             * @default false
+             */
+            allow_spend_scope: boolean;
+            /** Enabled */
+            enabled: boolean;
+            link?: components["schemas"]["ColdkeyDittoLinkView"] | null;
+        };
+        /**
+         * ColdkeyDittoLinkSignedRequest
+         * @description Coldkey-signed status or unlink request.
+         */
+        ColdkeyDittoLinkSignedRequest: {
+            /**
+             * Issued At
+             * Format: date-time
+             */
+            issued_at: string;
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /**
+             * Nonce
+             * Format: uuid
+             */
+            nonce: string;
+            /** Signature */
+            signature: string;
+        };
+        /**
+         * ColdkeyDittoLinkStartRequest
+         * @description Coldkey-signed request to begin a direct coldkey ↔ Ditto OAuth link.
+         */
+        ColdkeyDittoLinkStartRequest: {
+            /**
+             * Client
+             * @default cli
+             * @enum {string}
+             */
+            client: "dashboard" | "cli";
+            /**
+             * Enable Payments
+             * @default false
+             */
+            enable_payments: boolean;
+            /**
+             * Issued At
+             * Format: date-time
+             */
+            issued_at: string;
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /**
+             * Nonce
+             * Format: uuid
+             */
+            nonce: string;
+            /** Return To */
+            return_to?: string | null;
+            /** Signature */
+            signature: string;
+        };
+        /** ColdkeyDittoLinkStartResponse */
+        ColdkeyDittoLinkStartResponse: {
+            /**
+             * Attempt Id
+             * Format: uuid
+             */
+            attempt_id: string;
+            /** Authorize Url */
+            authorize_url: string;
+            /** Expires In */
+            expires_in: number;
+            /** Poll Token */
+            poll_token: string;
+            /** Requested Scopes */
+            requested_scopes?: string[];
+        };
+        /**
+         * ColdkeyDittoLinkView
+         * @description One coldkey's Ditto account link, proved by coldkey signature + OIDC.
+         */
+        ColdkeyDittoLinkView: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Credits Spend Enabled
+             * @default false
+             */
+            credits_spend_enabled: boolean;
+            /** Ditto Email */
+            ditto_email?: string | null;
+            /** Ditto User Id */
+            ditto_user_id: string;
+            /** Granted Scopes */
+            granted_scopes?: string[];
+            /**
+             * Linked Via
+             * @enum {string}
+             */
+            linked_via: "dashboard" | "cli";
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
         };
         /** CompetitionBench */
         CompetitionBench: {
@@ -20997,14 +26992,17 @@ export interface components {
         CompetitionSubmissionTerms: {
             /** Accepting */
             accepting: boolean;
+            /** Closed Reason */
+            closed_reason?: string | null;
             /**
              * Competition
              * @enum {string}
              */
-            competition: "memory" | "generator";
+            competition: "memory" | "generator" | "model_context" | "model_training";
             cooldown: components["schemas"]["SubmissionCooldownTerms"];
             deliverable: components["schemas"]["ArtifactContract"];
             fee: components["schemas"]["SubmissionFeeTerms"];
+            readmission?: components["schemas"]["ReadmissionTerms"] | null;
             /** Terms Endpoint */
             terms_endpoint?: string | null;
         };
@@ -21508,7 +27506,7 @@ export interface components {
              * Bench Version
              * @enum {integer}
              */
-            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18;
+            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20;
             composite_policy: components["schemas"]["ConfirmationCompositePolicy"];
             /** Confirmation Profile Checksum */
             confirmation_profile_checksum: string;
@@ -21553,7 +27551,7 @@ export interface components {
              * @default 9
              * @enum {integer}
              */
-            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18;
+            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20;
             /** Checksum */
             checksum: string;
             composite: components["schemas"]["ConfirmationCompositeProfile"];
@@ -22652,6 +28650,80 @@ export interface components {
              */
             min_dethrone_confirmations: number;
         };
+        /**
+         * CrownedReleaseEntry
+         * @description Publicly released winner dataset + declarative training recipe.
+         */
+        CrownedReleaseEntry: {
+            /** Base Id */
+            base_id: string;
+            /** Canonical Bundle Sha256 */
+            canonical_bundle_sha256: string;
+            /** Canonical Dataset Sha256 */
+            canonical_dataset_sha256: string;
+            /** Canonical Recipe Sha256 */
+            canonical_recipe_sha256: string;
+            /**
+             * Crowned At
+             * Format: date-time
+             */
+            crowned_at: string;
+            /** Crowned Season */
+            crowned_season: number;
+            /** Example Count */
+            example_count?: number | null;
+            /** Hf Repo */
+            hf_repo: string;
+            /** Hotkey */
+            hotkey: string;
+            /**
+             * Methodology Notes
+             * @default
+             */
+            methodology_notes: string;
+            /** Recipe */
+            recipe: {
+                [key: string]: unknown;
+            };
+            /**
+             * Released At
+             * Format: date-time
+             */
+            released_at: string;
+            /** Revision */
+            revision: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Target Role
+             * @enum {string}
+             */
+            target_role: "executor" | "cpm" | "docpointer" | "tools_head";
+        };
+        /** CrownedReleaseListResponse */
+        CrownedReleaseListResponse: {
+            /** Releases */
+            releases: components["schemas"]["CrownedReleaseEntry"][];
+            /** Total */
+            total: number;
+        };
+        /** DaniLabsBindingSnapshot */
+        DaniLabsBindingSnapshot: {
+            /** Deadline */
+            deadline?: string | null;
+            /** Key Present */
+            key_present: boolean;
+            /** Router Competition */
+            router_competition: boolean;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "unset_or_invalid" | "canary" | "fleet";
+        };
         /** DatabaseBackupManifest */
         DatabaseBackupManifest: {
             /** Alembic Version */
@@ -22741,6 +28813,32 @@ export interface components {
              */
             snapshot_status: "unavailable" | "missing" | "present";
         };
+        /** DatabaseDiskStatus */
+        DatabaseDiskStatus: {
+            /** Available Bytes */
+            available_bytes: number | null;
+            /** Days Until Full */
+            days_until_full: number | null;
+            /** Detail */
+            detail: string;
+            /** Growth Bytes Per Day */
+            growth_bytes_per_day: number | null;
+            /**
+             * Level
+             * @enum {string}
+             */
+            level: "ok" | "warning" | "critical" | "unknown";
+            /** Log Bytes */
+            log_bytes: number | null;
+            /** Observed At */
+            observed_at: string | null;
+            /** Total Bytes */
+            total_bytes: number | null;
+            /** Used Percent */
+            used_percent: number | null;
+            /** Wal Bytes */
+            wal_bytes: number | null;
+        };
         /** DatabaseSnapshot */
         DatabaseSnapshot: {
             /**
@@ -22754,6 +28852,38 @@ export interface components {
             name: string;
             /** Status */
             status: string;
+        };
+        /** DbPoolSaturation */
+        DbPoolSaturation: {
+            /**
+             * Checked Out
+             * @description Connections held by requests right now.
+             */
+            checked_out: number;
+            /**
+             * Checkout Timeout Seconds
+             * @description How long a request waits for a connection.
+             */
+            checkout_timeout_seconds: number;
+            /**
+             * Checkout Timeouts Total
+             * @description Requests that waited the full checkout timeout and failed (QueuePool limit reached) since tracking_since.
+             */
+            checkout_timeouts_total: number;
+            /** First Checkout Timeout At */
+            first_checkout_timeout_at?: string | null;
+            /**
+             * Idle
+             * @description Open connections not in use.
+             */
+            idle: number;
+            /** Last Checkout Timeout At */
+            last_checkout_timeout_at?: string | null;
+            /**
+             * Max Connections
+             * @description Pool ceiling: resident size plus overflow.
+             */
+            max_connections: number;
         };
         /** DecisionLaneErrorCount */
         DecisionLaneErrorCount: {
@@ -22900,66 +29030,120 @@ export interface components {
             window_seconds: number;
         };
         /**
-         * DeferredSourceReviewSettings
-         * @description Hot-swappable post-score deep-review admission and anomaly policy.
-         *
-         *     This board decides *where* the expensive source review runs -- before
-         *     scoring (automatic, by a screener), after it (as an operator-adjudicated
-         *     hold), or, in ``bypass``, nowhere at all. Three of the four modes review
-         *     every submission somewhere; ``bypass`` is the one that does not, and it is
-         *     the only way to send admitted submissions straight to validator scoring.
-         *
-         *     SCOPE -- source integrity only
-         *     ==============================
-         *
-         *     Nothing on this board touches **copy/plagiarism** enforcement. Copy holds
-         *     (``review_kind: "copy"``) are opened from the duplicate-signal decision at
-         *     score finalization, which never reads this board, runs *before* the deferred
-         *     path, and wins outright: a copy hold moves the agent to
-         *     ``ATH_PENDING_REVIEW``, and the deferred path only acts on agents still in
-         *     ``SCORED``/``LIVE``. Setting ``mode="off"`` or ``mode="bypass"`` disables the
-         *     deferred source-integrity branch and **leaves plagiarism detection fully
-         *     armed**. The same is true of the transform/overfit audit, which has its own
-         *     switch. "No source review" never means "no copy detection".
+         * DispatchFenceBusyPair
+         * @description Polls from one validator that bounced off a fence another poll held.
          */
-        DeferredSourceReviewSettings: {
+        DispatchFenceBusyPair: {
+            /** Busy Declines */
+            busy_declines: number;
             /**
-             * Axis Mad Multiplier
-             * @default 6
+             * By Slot
+             * @description The declined validator's busy count per slot.
              */
-            axis_mad_multiplier: number;
+            by_slot: {
+                [key: string]: number;
+            };
             /**
-             * Composite Mad Multiplier
-             * @default 6
+             * Holder Hotkey
+             * @description Whose job transaction held the fence. Null when the holder was not a tracked job poll (an operator cohort write).
              */
-            composite_mad_multiplier: number;
+            holder_hotkey: string | null;
             /**
-             * Integrity Double Check Mode
-             * @default off
-             * @enum {string}
+             * Same Validator
+             * @description The holder was this validator's own sibling slot: the host polls in synchronized bursts and collides with itself.
              */
-            integrity_double_check_mode: "off" | "observe" | "enforce";
+            same_validator: boolean;
             /**
-             * Min Axis Delta
-             * @default 0.15
+             * Validator Hotkey
+             * @description The validator declined.
              */
-            min_axis_delta: number;
+            validator_hotkey: string;
+        };
+        /**
+         * DispatchFenceHolder
+         * @description The job transaction holding the allocator fence at read time.
+         */
+        DispatchFenceHolder: {
             /**
-             * Min Cohort Size
-             * @default 8
+             * Acquired At
+             * Format: date-time
              */
-            min_cohort_size: number;
+            acquired_at: string;
+            /** Held Seconds */
+            held_seconds: number;
+            /** Slot Id */
+            slot_id: string;
+            /** Validator Hotkey */
+            validator_hotkey: string;
+        };
+        /**
+         * DispatchFenceSnapshot
+         * @description What the job allocator's dispatch fence is busy with.
+         *
+         *     A high `recent_utilization` means the allocator transaction itself is slow.
+         *     A low one with many `recent_busy_same_validator` means a host's slots poll
+         *     in bursts and collide with each other, not with the allocator.
+         */
+        DispatchFenceSnapshot: {
+            /** Busy By Validator */
+            busy_by_validator: components["schemas"]["DispatchFenceBusyPair"][];
+            /** Hold Max Seconds */
+            hold_max_seconds: number | null;
             /**
-             * Min Composite Delta
-             * @default 0.1
+             * Hold Outcomes
+             * @description How the recent holds ended: issued, no_candidate, a decline gate, or error_<Exception>.
              */
-            min_composite_delta: number;
+            hold_outcomes: {
+                [key: string]: number;
+            };
+            /** Hold P50 Seconds */
+            hold_p50_seconds: number | null;
+            /** Hold P95 Seconds */
+            hold_p95_seconds: number | null;
+            holder: components["schemas"]["DispatchFenceHolder"] | null;
+            /** Holds By Validator */
+            holds_by_validator: components["schemas"]["DispatchFenceValidatorHolds"][];
             /**
-             * Mode
-             * @default off
-             * @enum {string}
+             * Observed At
+             * Format: date-time
              */
-            mode: "off" | "observe" | "enforce" | "bypass";
+            observed_at: string;
+            /** Recent Busy Declines */
+            recent_busy_declines: number;
+            /** Recent Busy Same Validator */
+            recent_busy_same_validator: number;
+            /** Recent Busy Untracked Holder */
+            recent_busy_untracked_holder: number;
+            /** Recent Held Seconds */
+            recent_held_seconds: number;
+            /** Recent Holds */
+            recent_holds: number;
+            /**
+             * Recent Utilization
+             * @description Share of the window (or of the time since tracking started, if shorter) the fence was held.
+             */
+            recent_utilization: number;
+            /** Recent Window Seconds */
+            recent_window_seconds: number;
+            /**
+             * Tracking Since
+             * Format: date-time
+             */
+            tracking_since: string;
+        };
+        /**
+         * DispatchFenceValidatorHolds
+         * @description One validator's fence holds in the recent window.
+         */
+        DispatchFenceValidatorHolds: {
+            /** Held Seconds */
+            held_seconds: number;
+            /** Holds */
+            holds: number;
+            /** Max Hold Seconds */
+            max_hold_seconds: number;
+            /** Validator Hotkey */
+            validator_hotkey: string;
         };
         /**
          * DockerHealth
@@ -23090,6 +29274,16 @@ export interface components {
             n: number;
             /** Owner Key */
             owner_key: string;
+            /**
+             * Rx Discounted
+             * @default 0
+             */
+            rx_discounted: number;
+            /**
+             * Rx Weight Sum
+             * @default 0
+             */
+            rx_weight_sum: number;
             /** Submission Id */
             submission_id?: string | null;
             /**
@@ -23124,11 +29318,138 @@ export interface components {
             submission_id: string;
         };
         /**
+         * DuelingRealizationBank
+         * @description Signed per-season realization bank (``dittobench-realization-bank/v1``).
+         */
+        DuelingRealizationBank: {
+            /**
+             * Contract
+             * @default dittobench-realization-bank/v1
+             */
+            contract: string;
+            /** Decoys */
+            decoys?: {
+                [key: string]: string[];
+            };
+            /** Model */
+            model?: string | null;
+            /** Paraphrases */
+            paraphrases?: {
+                [key: string]: string[];
+            };
+            /** Style Key */
+            style_key?: string | null;
+        };
+        /**
+         * DuelingRealizationBankFillRequest
+         * @description Scorer request to generate missing realizations for an active slice lease.
+         */
+        DuelingRealizationBankFillRequest: {
+            /**
+             * Lease Id
+             * Format: uuid
+             */
+            lease_id: string;
+            /**
+             * Season Id
+             * Format: uuid
+             */
+            season_id: string;
+            /** Skeletons */
+            skeletons: components["schemas"]["DuelingRealizationSkeletonEntry"][];
+        };
+        /**
+         * DuelingRealizationBankFillResponse
+         * @description Updated season realization bank returned to the scorer.
+         */
+        DuelingRealizationBankFillResponse: {
+            bank: components["schemas"]["DuelingRealizationBank"];
+            /** Bank Sha256 */
+            bank_sha256: string;
+            /**
+             * Newly Realized
+             * @default 0
+             */
+            newly_realized: number;
+        };
+        /**
+         * DuelingRealizationDetails
+         * @description Bench >= 20 seeded realization and semantic-decoy metadata on a slice.
+         *
+         *     Mirrors ``protocol.DuelingRealizationDetails`` in ``research/dittobench-datagen``.
+         */
+        DuelingRealizationDetails: {
+            /** Decoy Records */
+            decoy_records: number;
+            /** Dropped Cases */
+            dropped_cases: number;
+            /** Fallback Records */
+            fallback_records: number;
+            /** Model */
+            model?: string | null;
+            /** Posture */
+            posture: string;
+            /** Realized Columns */
+            realized_columns: number;
+            /** Rx Discounted */
+            rx_discounted: number;
+        };
+        /**
+         * DuelingRealizationSkeletonEntry
+         * @description One value-blind skeleton sent by the scorer to populate the bank.
+         */
+        DuelingRealizationSkeletonEntry: {
+            /** Digest */
+            digest: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "record" | "question";
+            /** Skeleton */
+            skeleton: string;
+        };
+        /**
+         * DuelingRealizationSpec
+         * @description Bench v20+ realization settings and bank attached to a slice lease.
+         */
+        DuelingRealizationSpec: {
+            bank?: components["schemas"]["DuelingRealizationBank"] | null;
+            /** Case Rx Weights */
+            case_rx_weights?: {
+                [key: string]: {
+                    [key: string]: number;
+                };
+            } | null;
+            /**
+             * Decoys Per Case
+             * @default 2
+             */
+            decoys_per_case: number;
+            /** Model */
+            model?: string | null;
+            /**
+             * Posture
+             * @default off
+             * @enum {string}
+             */
+            posture: "off" | "shadow" | "enforce";
+            /** Rx Solved Weight */
+            rx_solved_weight?: number | null;
+            /** Season Secret Hex */
+            season_secret_hex?: string | null;
+        };
+        /**
          * DuelingReport
          * @description The ``details.dueling`` block of a bench >= 16 score report.
          *
          *     ``owner_key`` is the scored agent's owner; the reported composite is
-         *     :meth:`self_composite` (the agent's own columns masked).
+         *     :meth:`self_composite` (the agent's own columns masked). ``column_weight``
+         *     is the bench version's column weight; ``datagen_qualifier`` is present from
+         *     bench 19 only (``min(1, datagen_raw / 0.8)``) and omitted from the dump
+         *     below it, so a bench 16..18 block round-trips unchanged. The block carries
+         *     no bench version: a consumer that knows the row's version checks it with
+         *     :meth:`check_bench_version`.
          */
         DuelingReport: {
             /** Column Weight */
@@ -23139,10 +29460,13 @@ export interface components {
             composite_stderr: number;
             /** Datagen Gate */
             datagen_gate: number;
+            /** Datagen Qualifier */
+            datagen_qualifier?: number | null;
             /** Datagen Raw */
             datagen_raw: number;
             /** Owner Key */
             owner_key: string;
+            realization?: components["schemas"]["DuelingRealizationDetails"] | null;
             /** Season Id */
             season_id: string;
             /** Season Index */
@@ -23502,6 +29826,71 @@ export interface components {
              */
             status: "pending" | "leased" | "ready" | "failed";
         };
+        /**
+         * DuelingSliceColumnRealizationSummary
+         * @description Compact realization telemetry posted per column on ``POST /dueling-slice``.
+         */
+        DuelingSliceColumnRealizationSummary: {
+            /** Bank Sha256 */
+            bank_sha256?: string | null;
+            /**
+             * Decoys Injected
+             * @default 0
+             */
+            decoys_injected: number;
+            /** Drop Reasons */
+            drop_reasons?: {
+                [key: string]: number;
+            } | null;
+            /**
+             * Dropped Cases
+             * @default 0
+             */
+            dropped_cases: number;
+            /** Error */
+            error?: string | null;
+            /**
+             * Fallback Questions
+             * @default 0
+             */
+            fallback_questions: number;
+            /**
+             * Fallback Records
+             * @default 0
+             */
+            fallback_records: number;
+            /** Model */
+            model?: string | null;
+            /** Posture */
+            posture: string;
+            /**
+             * Realized Questions
+             * @default 0
+             */
+            realized_questions: number;
+            /**
+             * Realized Records
+             * @default 0
+             */
+            realized_records: number;
+            /** Realized Sha256 */
+            realized_sha256?: string | null;
+            /**
+             * Rx Discounted Cases
+             * @default 0
+             */
+            rx_discounted_cases: number;
+            /**
+             * Total Questions
+             * @default 0
+             */
+            total_questions: number;
+            /**
+             * Total Records
+             * @default 0
+             */
+            total_records: number;
+        };
         /** DuelingSliceColumnResult */
         DuelingSliceColumnResult: {
             /** Column Id */
@@ -23510,6 +29899,7 @@ export interface components {
             error?: string | null;
             /** Ok */
             ok: boolean;
+            realization?: components["schemas"]["DuelingSliceColumnRealizationSummary"] | null;
             /**
              * Substituted
              * @default false
@@ -23584,10 +29974,17 @@ export interface components {
         };
         /** DuelingSliceView */
         DuelingSliceView: {
+            /** Archive Verified At */
+            archive_verified_at?: string | null;
             /** Attempts */
             attempts: number;
             /** Bench Version */
             bench_version: number;
+            /**
+             * Bytes Archived
+             * @default false
+             */
+            bytes_archived: boolean;
             /** Bytes Pruned */
             bytes_pruned: boolean;
             /** Columns */
@@ -23618,8 +30015,12 @@ export interface components {
             last_retry_reason?: string | null;
             /** Latency Seconds */
             latency_seconds: number | null;
+            /** Lease Expires At */
+            lease_expires_at?: string | null;
             /** Ready At */
             ready_at: string | null;
+            /** Requested By */
+            requested_by?: string | null;
             /**
              * Retries
              * @default 0
@@ -23697,6 +30098,7 @@ export interface components {
             lease_id: string;
             /** Preparation Id */
             preparation_id?: string | null;
+            realization?: components["schemas"]["DuelingRealizationSpec"] | null;
             /** Run Seed */
             run_seed?: number | null;
             /**
@@ -23712,6 +30114,361 @@ export interface components {
         /** DuelingWorkResponse */
         DuelingWorkResponse: {
             work?: components["schemas"]["DuelingWork"] | null;
+        };
+        /** EdgeLaneOverview */
+        EdgeLaneOverview: {
+            /** Active Object Bytes */
+            active_object_bytes: number;
+            /** Current Window Index */
+            current_window_index: number;
+            /** Held Assignments */
+            held_assignments: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow";
+            /** Nodes Active */
+            nodes_active: number;
+            /** Nodes Live */
+            nodes_live: number;
+            /** Nodes Retired */
+            nodes_retired: number;
+            /** Nodes Suspended */
+            nodes_suspended: number;
+            /** Objects Active */
+            objects_active: number;
+            /** Objects Revoked */
+            objects_revoked: number;
+            /** Open Assignments */
+            open_assignments: number;
+            /**
+             * Payouts
+             * @default none
+             * @constant
+             */
+            payouts: "none";
+            /** Recent Windows */
+            recent_windows: components["schemas"]["EdgeWindowRow"][];
+            /** Settings Revision */
+            settings_revision: number;
+            /**
+             * Weight Eligible
+             * @default false
+             * @constant
+             */
+            weight_eligible: false;
+        };
+        /**
+         * EdgeLaneSettings
+         * @description The complete lane policy (one revision = the whole object).
+         *
+         *     Mirrors :class:`ditto_edge_protocol.settings.LaneSettings` field for field,
+         *     and validates by building one, so Platform can never accept a policy the
+         *     shared lane rules would refuse. ``max_total_object_bytes`` is
+         *     Platform-only: it bounds what operators may ingest into object storage.
+         */
+        EdgeLaneSettings: {
+            /**
+             * Availability Floor
+             * @default 0.8
+             */
+            availability_floor: number;
+            /**
+             * Challenge Deadline Seconds
+             * @default 60
+             */
+            challenge_deadline_seconds: number;
+            /**
+             * Challenges Per Window
+             * @default 6
+             */
+            challenges_per_window: number;
+            /**
+             * Lease Seconds
+             * @default 900
+             */
+            lease_seconds: number;
+            /**
+             * Max New Assignments Per Poll
+             * @default 16
+             */
+            max_new_assignments_per_poll: number;
+            /**
+             * Max Nodes
+             * @default 100
+             */
+            max_nodes: number;
+            /**
+             * Max Object Bytes
+             * @default 8388608
+             */
+            max_object_bytes: number;
+            /**
+             * Max Total Object Bytes
+             * @default 1073741824
+             */
+            max_total_object_bytes: number;
+            /**
+             * Min Challenges
+             * @default 3
+             */
+            min_challenges: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "shadow";
+            /**
+             * Node Quota Cap Bytes
+             * @default 2147483648
+             */
+            node_quota_cap_bytes: number;
+            /**
+             * Poll Interval Seconds
+             * @default 30
+             */
+            poll_interval_seconds: number;
+            /**
+             * Replicas
+             * @default 3
+             */
+            replicas: number;
+            /**
+             * Retrieval Share
+             * @default 0.2
+             */
+            retrieval_share: number;
+            /**
+             * Revoked Lookback Seconds
+             * @default 86400
+             */
+            revoked_lookback_seconds: number;
+            /**
+             * Revoked Share
+             * @default 0.15
+             */
+            revoked_share: number;
+            /**
+             * Window Seconds
+             * @default 3600
+             */
+            window_seconds: number;
+        };
+        /** EdgeLaneSettingsRevision */
+        EdgeLaneSettingsRevision: {
+            /** Actor */
+            actor: string;
+            /** Checksum */
+            checksum: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Parent Revision */
+            parent_revision: number;
+            /** Reason */
+            reason: string;
+            /** Revision */
+            revision: number;
+            /** Scope */
+            scope: string;
+            settings: components["schemas"]["EdgeLaneSettings"];
+        };
+        /** EdgeLedgerResponse */
+        EdgeLedgerResponse: {
+            /** Closed Now */
+            closed_now: number[];
+            /** Rows */
+            rows: components["schemas"]["EdgeLedgerRow"][];
+        };
+        /** EdgeLedgerRow */
+        EdgeLedgerRow: {
+            /** Availability */
+            availability: number;
+            /**
+             * Computed At
+             * Format: date-time
+             */
+            computed_at: string;
+            /** Eligible */
+            eligible: boolean;
+            /** Failed */
+            failed: number;
+            /** Held Gib Hours */
+            held_gib_hours: number;
+            /** Hypothetical Share */
+            hypothetical_share: number;
+            /** Missed */
+            missed: number;
+            /** Node Id */
+            node_id: string;
+            /** Operator */
+            operator: string;
+            /** Passed */
+            passed: number;
+            /** Reasons */
+            reasons: string[];
+            /** Refilled */
+            refilled: number;
+            /** Refused */
+            refused: number;
+            /** Revocation Checks */
+            revocation_checks: number;
+            /** Revocation Violations */
+            revocation_violations: number;
+            /** Scheduled */
+            scheduled: number;
+            /** Settings Revision */
+            settings_revision: number;
+            /** Verified Units */
+            verified_units: number;
+            /**
+             * Weight Eligible
+             * @constant
+             */
+            weight_eligible: false;
+            /** Window Index */
+            window_index: number;
+        };
+        /** EdgeNodeRow */
+        EdgeNodeRow: {
+            /** Client Name */
+            client_name: string;
+            /** Client Version */
+            client_version: string;
+            /**
+             * Enrolled At
+             * Format: date-time
+             */
+            enrolled_at: string;
+            /** Held Bytes */
+            held_bytes: number;
+            /** Held Objects */
+            held_objects: number;
+            /** Hotkey Ss58 */
+            hotkey_ss58: string | null;
+            /** Last Poll At */
+            last_poll_at: string | null;
+            latest_window: components["schemas"]["EdgeLedgerRow"] | null;
+            /** Node Id */
+            node_id: string;
+            /** Operator */
+            operator: string;
+            /** Platform */
+            platform: {
+                [key: string]: unknown;
+            };
+            /** Quota Bytes */
+            quota_bytes: number;
+            /** Status */
+            status: string;
+        };
+        /** EdgeNodesResponse */
+        EdgeNodesResponse: {
+            /** Nodes */
+            nodes: components["schemas"]["EdgeNodeRow"][];
+        };
+        /**
+         * EdgeObjectIngestRequest
+         * @description Add one public object to the lane. Admin only, shadow test data.
+         */
+        EdgeObjectIngestRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Data B64 */
+            data_b64: string;
+            /** Media Type */
+            media_type: string;
+            /** Source */
+            source: string;
+        };
+        /** EdgeObjectIngestResponse */
+        EdgeObjectIngestResponse: {
+            /** Created */
+            created: boolean;
+            /** Digest */
+            digest: string;
+            /** Media Type */
+            media_type: string;
+            /** Size Bytes */
+            size_bytes: number;
+        };
+        /** EdgeObjectRevokeRequest */
+        EdgeObjectRevokeRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Reason */
+            reason: string;
+        };
+        /** EdgeObjectRevokeResponse */
+        EdgeObjectRevokeResponse: {
+            /** Digest */
+            digest: string;
+            /** Newly Revoked */
+            newly_revoked: boolean;
+            /** Revoke Reason */
+            revoke_reason: string;
+            /**
+             * Revoked At
+             * Format: date-time
+             */
+            revoked_at: string;
+        };
+        /** EdgeObjectRow */
+        EdgeObjectRow: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Digest */
+            digest: string;
+            /** Holders */
+            holders: number;
+            /** Media Type */
+            media_type: string;
+            /** Revoke Reason */
+            revoke_reason: string | null;
+            /** Revoked At */
+            revoked_at: string | null;
+            /** Size Bytes */
+            size_bytes: number;
+            /** Source */
+            source: string;
+        };
+        /** EdgeObjectsResponse */
+        EdgeObjectsResponse: {
+            /** Objects */
+            objects: components["schemas"]["EdgeObjectRow"][];
+        };
+        /** EdgeWindowRow */
+        EdgeWindowRow: {
+            /**
+             * Closed At
+             * Format: date-time
+             */
+            closed_at: string;
+            /** Eligible Nodes */
+            eligible_nodes: number;
+            /** Node Count */
+            node_count: number;
+            /** Settings Revision */
+            settings_revision: number;
+            /** Verified Units */
+            verified_units: number;
+            /** Window Index */
+            window_index: number;
         };
         /** EffectiveBurnSettings */
         EffectiveBurnSettings: {
@@ -23740,6 +30497,30 @@ export interface components {
             /** Scope */
             scope: string;
             settings: components["schemas"]["BurnSettings"];
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "revision" | "default";
+        };
+        /** EffectiveCleanBoardSettings */
+        EffectiveCleanBoardSettings: {
+            /** Checksum */
+            checksum: string;
+            /** Max Age Seconds */
+            max_age_seconds: number;
+            /**
+             * Required Protocol
+             * @default 36
+             */
+            required_protocol: number;
+            /** Revision */
+            revision: number;
+            /** Scope */
+            scope: string;
+            /** Served */
+            served?: boolean | null;
+            settings: components["schemas"]["CleanBoardSettings"];
             /**
              * Source
              * @enum {string}
@@ -23937,6 +30718,29 @@ export interface components {
              */
             tie_weighting_fleet_ready: boolean;
         };
+        /** EffectiveEdgeLaneSettings */
+        EffectiveEdgeLaneSettings: {
+            /** Checksum */
+            checksum: string;
+            /** Max Age Seconds */
+            max_age_seconds: number;
+            /** Revision */
+            revision: number;
+            /** Scope */
+            scope: string;
+            settings: components["schemas"]["EdgeLaneSettings"];
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "revision" | "default";
+            /**
+             * Weight Eligible
+             * @default false
+             * @constant
+             */
+            weight_eligible: false;
+        };
         /**
          * EffectiveEfficiencyBonusSettings
          * @description What the compute path actually reads: the latest revision (or the env
@@ -24053,6 +30857,42 @@ export interface components {
             settings: components["schemas"]["InferenceConcurrencySettings"];
             /** Source */
             source: string;
+        };
+        /** EffectiveModelContextSettings */
+        EffectiveModelContextSettings: {
+            /** Checksum */
+            checksum: string;
+            /** Revision */
+            revision: number;
+            settings: components["schemas"]["ModelContextSettings"];
+            /**
+             * Settings Valid
+             * @default true
+             */
+            settings_valid: boolean;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "revision" | "default";
+        };
+        /** EffectiveModelTrainingSettings */
+        EffectiveModelTrainingSettings: {
+            /** Checksum */
+            checksum: string;
+            /** Revision */
+            revision: number;
+            settings: components["schemas"]["ModelTrainingSettings"];
+            /**
+             * Settings Valid
+             * @default true
+             */
+            settings_valid: boolean;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "revision" | "default";
         };
         /**
          * EffectiveQueuePolicySettings
@@ -24650,6 +31490,19 @@ export interface components {
              */
             version: 2;
         };
+        /** EnrollResponse */
+        EnrollResponse: {
+            limits: components["schemas"]["LaneLimits"];
+            /** Node Id */
+            node_id: string;
+            /** Server Time */
+            server_time: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "suspended" | "retired";
+        };
         /**
          * EvalPricingResponse
          * @description Returned by ``GET /upload/eval-pricing``.
@@ -24707,6 +31560,8 @@ export interface components {
              * @description Reporter's own failure code or diagnostic message behind ``reason``. Advisory: drives no policy, unsigned, and optional.
              */
             failure_detail?: string | null;
+            /** @description The run's harness memory (peak, time-weighted P50/P95). Unsigned operator telemetry; drives no policy and is never published (SN-500). */
+            harness_memory?: components["schemas"]["HarnessMemoryTelemetry"] | null;
             /**
              * Nonce
              * Format: uuid
@@ -24947,6 +31802,81 @@ export interface components {
             };
         };
         /**
+         * FirstSeenInclusionProofModel
+         * @description One entry plus its Merkle inclusion path and covering signed checkpoint.
+         */
+        FirstSeenInclusionProofModel: {
+            /** Audit Path */
+            audit_path: components["schemas"]["FirstSeenMerkleStepModel"][];
+            checkpoint?: components["schemas"]["PublicFirstSeenCheckpoint"] | null;
+            /** Checkpoint Pending */
+            checkpoint_pending: boolean;
+            leaf: components["schemas"]["FirstSeenLeafModel"];
+            /** Leaf Index */
+            leaf_index: number;
+            /** Verified */
+            verified: boolean;
+        };
+        /**
+         * FirstSeenLeafModel
+         * @description One signed first-seen commitment leaf (hashes and opaque owner commitment).
+         */
+        FirstSeenLeafModel: {
+            /**
+             * Artifact Id
+             * Format: uuid
+             */
+            artifact_id: string;
+            /**
+             * Backfilled
+             * @default false
+             */
+            backfilled: boolean;
+            /** Entry Hash */
+            entry_hash: string;
+            /** Entry Signature */
+            entry_signature: string;
+            /**
+             * Lane
+             * @enum {string}
+             */
+            lane: "agent" | "generator";
+            /** Leaf Hash */
+            leaf_hash: string;
+            /** Owner Commitment */
+            owner_commitment: string;
+            /** Prev Entry Hash */
+            prev_entry_hash: string;
+            /** Schema Version */
+            schema_version: number;
+            /** Seq */
+            seq: number;
+            /** Signer Key Id */
+            signer_key_id: string;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Tree Sha256 */
+            tree_sha256?: string | null;
+            /**
+             * Uploaded At
+             * Format: date-time
+             */
+            uploaded_at: string;
+        };
+        /**
+         * FirstSeenMerkleStepModel
+         * @description One sibling step in a bottom-up RFC-6962 Merkle audit path.
+         */
+        FirstSeenMerkleStepModel: {
+            /** Hash */
+            hash: string;
+            /**
+             * Side
+             * @enum {string}
+             */
+            side: "left" | "right";
+        };
+        /**
          * FleetRelease
          * @description Which build a screener worker is, as distinct from which policy it screens.
          *
@@ -25069,6 +31999,178 @@ export interface components {
             confirmation_digest: string;
         };
         /**
+         * GammaRouteDecisionRecord
+         * @description One audited controller evaluation (append-only).
+         */
+        GammaRouteDecisionRecord: {
+            /** Accrual Usd Per Hour Per Bps */
+            accrual_usd_per_hour_per_bps: number | null;
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "hold" | "would_set" | "error";
+            /** Block Hash */
+            block_hash: string | null;
+            /** Block Number */
+            block_number: number | null;
+            /** Chain Reserve Usd */
+            chain_reserve_usd: number | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Current Bps */
+            current_bps: number | null;
+            /** Desired Bps */
+            desired_bps: number | null;
+            /** Earliest Change Block */
+            earliest_change_block: number | null;
+            /** Error */
+            error: string | null;
+            /** Everyframe Remaining Usd */
+            everyframe_remaining_usd: number | null;
+            /** Everyframe Used Usd */
+            everyframe_used_usd: number | null;
+            /** Evidence */
+            evidence: {
+                [key: string]: unknown;
+            };
+            /** Forecast Usd */
+            forecast_usd: number | null;
+            /** Id */
+            id: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "dry_run";
+            /** Reasons */
+            reasons: string[];
+            /** Reserve Usd */
+            reserve_usd: number | null;
+            /** Settings Revision */
+            settings_revision: number;
+            /** Signing Request */
+            signing_request: {
+                [key: string]: unknown;
+            } | null;
+            /** Spec Version */
+            spec_version: number | null;
+            /** Spend Usd Per Hour */
+            spend_usd_per_hour: number | null;
+            /** Target Bps */
+            target_bps: number | null;
+        };
+        /** GammaRouteLoopStatus */
+        GammaRouteLoopStatus: {
+            /** Last Error */
+            last_error: string | null;
+            /** Last Run At */
+            last_run_at: string | null;
+            /** Running */
+            running: boolean;
+            /** State */
+            state: string;
+        };
+        /**
+         * GammaRouteSettings
+         * @description The complete controller policy stored per revision.
+         */
+        GammaRouteSettings: {
+            /**
+             * Balance Url
+             * @default https://app.everyframe.studio/api/v1/gamma/balance
+             */
+            balance_url: string;
+            /**
+             * Cap Bps
+             * @default 500
+             */
+            cap_bps: number;
+            /**
+             * Conversion Efficiency
+             * @default 0.95
+             */
+            conversion_efficiency: number;
+            /**
+             * Emergency Stop
+             * @default false
+             */
+            emergency_stop: boolean;
+            /**
+             * High Watermark Usd
+             * @default 600
+             */
+            high_watermark_usd: number;
+            /**
+             * Horizon Hours
+             * @default 72
+             */
+            horizon_hours: number;
+            /**
+             * Interval Seconds
+             * @default 900
+             */
+            interval_seconds: number;
+            /**
+             * Low Watermark Usd
+             * @default 150
+             */
+            low_watermark_usd: number;
+            /**
+             * Min Change Blocks
+             * @default 7200
+             */
+            min_change_blocks: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "dry_run";
+            /**
+             * Reserve Hotkeys
+             * @default []
+             */
+            reserve_hotkeys: string[];
+            /**
+             * Service Hotkey
+             * @default 5G9K4zDrdcAE8F1MaaZNxLGXuhMApR5ENZGTs2wAEhiptHEf
+             */
+            service_hotkey: string;
+            /**
+             * Step Bps
+             * @default 25
+             */
+            step_bps: number;
+            /**
+             * Target Netuid
+             * @default 117
+             */
+            target_netuid: number;
+        };
+        /** GammaRouteSettingsRevision */
+        GammaRouteSettingsRevision: {
+            /** Actor */
+            actor: string;
+            /** Checksum */
+            checksum: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Parent Revision */
+            parent_revision: number;
+            /** Reason */
+            reason: string;
+            /** Revision */
+            revision: number;
+            settings: components["schemas"]["GammaRouteSettings"];
+        };
+        /**
          * GeneratorBuildResult
          * @description Mirror of ``genrun.BuildOutput``.
          */
@@ -25140,6 +32242,57 @@ export interface components {
             status: "discriminating" | "trivial" | "unsolved" | "duplicate";
         };
         /**
+         * GeneratorChallengerQueueEntry
+         * @description One never-scored qualified miner generator in the challenger queue.
+         *
+         *     The public default generator is never in the queue: it only fills counted
+         *     columns no miner generator can fill.
+         */
+        GeneratorChallengerQueueEntry: {
+            /** Column Id */
+            column_id?: string | null;
+            /** Family */
+            family: string;
+            /** Family Measured */
+            family_measured: number;
+            /** Family Position */
+            family_position: number;
+            /** Family Size */
+            family_size: number;
+            /** File Count */
+            file_count: number;
+            /** In Flight Round */
+            in_flight_round?: number | null;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Module */
+            module: string;
+            /** Novelty */
+            novelty?: number | null;
+            /** Owner Key */
+            owner_key: string;
+            /** Prescreen Index */
+            prescreen_index?: number | null;
+            /** Prescreen Score */
+            prescreen_score?: number | null;
+            /** Qualified At */
+            qualified_at: string | null;
+            /** Queue Position */
+            queue_position: number | null;
+            /** Size Bytes */
+            size_bytes: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "challenger" | "counted" | "in_flight" | "owner_has_column" | "waiting";
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+        };
+        /**
          * GeneratorCompetitionSettings
          * @description The complete generator competition policy (one revision = whole object).
          *
@@ -25196,8 +32349,12 @@ export interface components {
              * @default 24
              */
             frontier_audit_grace_hours: number;
-            /** Frontier Oracle Agent Id */
-            frontier_oracle_agent_id?: string | null;
+            /**
+             * Frontier Oracle
+             * @default builtin
+             * @enum {string}
+             */
+            frontier_oracle: "off" | "builtin";
             /**
              * Frontier Oracle Timeout Hours
              * @default 12
@@ -25245,15 +32402,63 @@ export interface components {
              */
             onchain_commitment: boolean;
             /**
+             * One Paid Entry Per Operator
+             * @default false
+             */
+            one_paid_entry_per_operator: boolean;
+            /**
              * Panel Size
              * @default 5
              */
             panel_size: number;
             /**
+             * Prescreen Cases
+             * @default 16
+             */
+            prescreen_cases: number;
+            /**
+             * Prescreen Columns
+             * @default 4
+             */
+            prescreen_columns: number;
+            /**
+             * Prescreen Enabled
+             * @default false
+             */
+            prescreen_enabled: boolean;
+            /**
+             * Prescreen Panel Size
+             * @default 3
+             */
+            prescreen_panel_size: number;
+            /**
              * Privacy Window Rounds
              * @default 6
              */
             privacy_window_rounds: number;
+            /**
+             * Realizer Decoys Per Case
+             * @default 2
+             */
+            realizer_decoys_per_case: number;
+            /**
+             * Realizer Equivalence Audit Rate
+             * @default 0.05
+             */
+            realizer_equivalence_audit_rate: number;
+            /**
+             * Realizer Max Disagreement
+             * @default 0.02
+             */
+            realizer_max_disagreement: number;
+            /** Realizer Model */
+            realizer_model?: string | null;
+            /**
+             * Realizer Posture
+             * @default off
+             * @enum {string}
+             */
+            realizer_posture: "off" | "shadow" | "enforce";
             /** Reference Agent Ids */
             reference_agent_ids?: string[];
             /**
@@ -25267,6 +32472,16 @@ export interface components {
              */
             rounds_per_season: number;
             /**
+             * Rx Solved Weight
+             * @default 0.25
+             */
+            rx_solved_weight: number;
+            /**
+             * Season Catchup Budget Usd
+             * @default 10
+             */
+            season_catchup_budget_usd: number;
+            /**
              * Season Catchup Enabled
              * @default true
              */
@@ -25277,10 +32492,46 @@ export interface components {
              */
             season_catchup_max_agents: number;
             /**
+             * Season Catchup Run Cost Usd
+             * @default 0.5
+             */
+            season_catchup_run_cost_usd: number;
+            /**
              * Seeds Per Run
              * @default 2
              */
             seeds_per_run: number;
+            /**
+             * Single Pass Close Margin
+             * @default 0.05
+             */
+            single_pass_close_margin: number;
+            /**
+             * Single Pass Columns
+             * @default 3
+             */
+            single_pass_columns: number;
+            /**
+             * Single Pass Max Attempts
+             * @default 3
+             */
+            single_pass_max_attempts: number;
+            /**
+             * Single Pass Mode
+             * @default off
+             * @enum {string}
+             */
+            single_pass_mode: "off" | "shadow" | "enforce";
+            /**
+             * Single Pass Oracle Max Attempts
+             * @default 4
+             */
+            single_pass_oracle_max_attempts: number;
+            /**
+             * Single Pass Oracle Max Cases
+             * @default 80
+             */
+            single_pass_oracle_max_cases: number;
             /**
              * Skip Unchanged Rounds
              * @default true
@@ -25292,6 +32543,17 @@ export interface components {
              */
             solve_threshold: number;
             /**
+             * Unreleased Copy Mode
+             * @default off
+             * @enum {string}
+             */
+            unreleased_copy_mode: "off" | "shadow" | "enforce";
+            /**
+             * Unreleased Copy Threshold
+             * @default 40
+             */
+            unreleased_copy_threshold: number;
+            /**
              * Upload Cooldown Seconds
              * @default 3600
              */
@@ -25302,6 +32564,11 @@ export interface components {
              */
             upload_fee_required: boolean;
             /**
+             * Uploads Paused
+             * @default false
+             */
+            uploads_paused: boolean;
+            /**
              * Validator Rounds Enabled
              * @default false
              */
@@ -25311,6 +32578,104 @@ export interface components {
              * @default 7
              */
             window_days: number;
+        };
+        /**
+         * GeneratorFrontierAffectedDatasetView
+         * @description One non-top-N generator dataset evaluated for broken-oracle recovery.
+         */
+        GeneratorFrontierAffectedDatasetView: {
+            /** Affected Reason */
+            affected_reason?: ("frontier_held" | "zero_credit_settled" | "retired_oracle" | "no_frontier_lane") | null;
+            /**
+             * Column Cases
+             * @default 0
+             */
+            column_cases: number;
+            /** Column Id */
+            column_id?: string | null;
+            /** Current Round Score */
+            current_round_score?: number | null;
+            /** Detail */
+            detail?: string | null;
+            /**
+             * Disposition
+             * @enum {string}
+             */
+            disposition: "ready" | "reselected" | "capped" | "stale_guard" | "in_counted_top_n" | "already_queued" | "in_flight" | "owner_in_counted_top_n" | "owner_in_flight" | "owner_has_pending_submission" | "owner_already_selected" | "round_not_scored" | "outside_round_window" | "no_unsolved_cases" | "audit_failed" | "round_frontier_not_broken" | "not_eligible_submission";
+            /** Frontier Hold Reason */
+            frontier_hold_reason?: string | null;
+            /**
+             * Frontier Rerun Available
+             * @default false
+             */
+            frontier_rerun_available: boolean;
+            /** Frontier Settle Reason */
+            frontier_settle_reason?: string | null;
+            /** Frontier State */
+            frontier_state?: ("oracle_pending" | "audit_pending" | "settled") | null;
+            /** Last Round Index */
+            last_round_index?: number | null;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Unsolved Cases
+             * @default 0
+             */
+            unsolved_cases: number;
+            /** Unsolved Rate */
+            unsolved_rate?: number | null;
+        };
+        /**
+         * GeneratorFrontierAffectedReport
+         * @description Dry-run or executed report of datasets excluded during a broken-oracle window.
+         */
+        GeneratorFrontierAffectedReport: {
+            /**
+             * Affected Count
+             * @default 0
+             */
+            affected_count: number;
+            /** Blockers */
+            blockers?: string[];
+            /**
+             * Capped Count
+             * @default 0
+             */
+            capped_count: number;
+            /** Challenger Columns */
+            challenger_columns: number;
+            /** Counted Columns */
+            counted_columns: number;
+            /** Dry Run */
+            dry_run: boolean;
+            /**
+             * Eligible Count
+             * @default 0
+             */
+            eligible_count: number;
+            /**
+             * Include No Frontier Lane
+             * @default false
+             */
+            include_no_frontier_lane: boolean;
+            /** Items */
+            items?: components["schemas"]["GeneratorFrontierAffectedDatasetView"][];
+            /** Max Datasets */
+            max_datasets: number;
+            /** Max Round Index */
+            max_round_index?: number | null;
+            /** Min Round Index */
+            min_round_index?: number | null;
+            /**
+             * Selected Count
+             * @default 0
+             */
+            selected_count: number;
+            /** Top N Cutoff Score */
+            top_n_cutoff_score?: number | null;
         };
         /** GeneratorFrontierAuditDetail */
         GeneratorFrontierAuditDetail: {
@@ -25480,6 +32845,68 @@ export interface components {
             validator_hotkey: string;
         };
         /**
+         * GeneratorFrontierRerunRequest
+         * @description Re-run a held or zero-credit settled round's frontier oracle through the
+         *     normal oracle -> audit -> settle lifecycle, or replace a settled
+         *     nonzero-credit round when ``replace_settled`` is explicitly set.
+         */
+        GeneratorFrontierRerunRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Reason */
+            reason: string;
+            /**
+             * Replace Settled
+             * @default false
+             */
+            replace_settled: boolean;
+        };
+        /**
+         * GeneratorFrontierReselectRequest
+         * @description Dry-run or bounded re-selection of datasets penalized by a broken oracle.
+         *
+         *     ``dry_run`` defaults to ``True``: without an explicit ``false`` and the
+         *     exact confirmation phrase, nothing is modified and only the report is
+         *     returned.
+         */
+        GeneratorFrontierReselectRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation?: string | null;
+            /**
+             * Dry Run
+             * @default true
+             */
+            dry_run: boolean;
+            /**
+             * Include No Frontier Lane
+             * @default false
+             */
+            include_no_frontier_lane: boolean;
+            /**
+             * Max Datasets
+             * @default 5
+             */
+            max_datasets: number;
+            /** Max Round Index */
+            max_round_index?: number | null;
+            /** Min Round Index */
+            min_round_index?: number | null;
+            /** Reason */
+            reason: string;
+            /** Submission Ids */
+            submission_ids?: string[] | null;
+        };
+        /**
          * GeneratorFrontierSettleRequest
          * @description Settle a round's frontier lane now, applying what has survived.
          */
@@ -25528,6 +32955,8 @@ export interface components {
             created_at: string;
             /** Frontier Weight */
             frontier_weight: number;
+            /** Hold Reason */
+            hold_reason?: string | null;
             oracle: components["schemas"]["GeneratorFrontierOracleView"] | null;
             /**
              * Oracle Agent Id
@@ -25536,8 +32965,14 @@ export interface components {
             oracle_agent_id: string;
             /** Oracle Attempts */
             oracle_attempts: number;
+            /** Oracle Current */
+            oracle_current: boolean;
             /** Oracle Deadline */
             oracle_deadline: string | null;
+            /** Oracle Model */
+            oracle_model?: string | null;
+            /** Oracle Name */
+            oracle_name: string;
             /** Round Index */
             round_index: number;
             /** Settle Reason */
@@ -25625,6 +33060,95 @@ export interface components {
             champion: boolean;
             /** Owner Key */
             owner_key: string;
+        };
+        /**
+         * GeneratorPaymentReplayView
+         * @description How far the generator payment replay (``first_paid_at``) has got.
+         *
+         *     Each season tick replays only the ledger epoch pins after
+         *     ``processed_through``; the whole history is replayed once at first run
+         *     (``initial``) and again only when data at or before the watermark changes
+         *     (``history_changed``).
+         */
+        GeneratorPaymentReplayView: {
+            /**
+             * Full Replays
+             * @default 0
+             */
+            full_replays: number;
+            /** Last Advance Ms */
+            last_advance_ms?: number | null;
+            /** Last Advance Pins */
+            last_advance_pins?: number | null;
+            /** Last Advanced At */
+            last_advanced_at?: string | null;
+            /** Last Full Replay At */
+            last_full_replay_at?: string | null;
+            /** Last Full Replay Ms */
+            last_full_replay_ms?: number | null;
+            /** Last Full Replay Pins */
+            last_full_replay_pins?: number | null;
+            /** Last Full Replay Reason */
+            last_full_replay_reason?: ("initial" | "history_changed") | null;
+            /**
+             * Paying Pins
+             * @default 0
+             */
+            paying_pins: number;
+            /** Processed Through */
+            processed_through?: string | null;
+        };
+        /**
+         * GeneratorPrescreenView
+         * @description One pre-screen batch (``ditto.api_server.generator_prescreens``): a few
+         *     never-scored generators on a small panel, never paid, only ordering the
+         *     challenger queue.
+         */
+        GeneratorPrescreenView: {
+            /** Bench Version */
+            bench_version: number;
+            /** Cases Per Column */
+            cases_per_column: number;
+            /** Closed At */
+            closed_at?: string | null;
+            /** Columns */
+            columns: components["schemas"]["GeneratorRoundColumnSlot"][];
+            /** Dataset Sha256 */
+            dataset_sha256?: string | null;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /**
+             * Kind
+             * @default prescreen
+             * @enum {string}
+             */
+            kind: "prescreen" | "single_pass";
+            /**
+             * Lease Attempts
+             * @default 0
+             */
+            lease_attempts: number;
+            /**
+             * Opened At
+             * Format: date-time
+             */
+            opened_at: string;
+            /** Panel */
+            panel: components["schemas"]["GeneratorRoundPanelSlot"][];
+            /** Prescreen Index */
+            prescreen_index: number;
+            /** Settings Revision */
+            settings_revision: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "generating" | "running" | "scoring" | "scored" | "void";
+            /** Void Reason */
+            void_reason?: string | null;
         };
         /**
          * GeneratorProbeEpochView
@@ -25753,6 +33277,8 @@ export interface components {
              * Format: uuid
              */
             agent_id: string;
+            /** Column Id */
+            column_id?: string | null;
             /** Detail */
             detail: string | null;
             /** Finished At */
@@ -26023,6 +33549,32 @@ export interface components {
              */
             target: number;
         };
+        /**
+         * GeneratorRoundDatasetChunkResponse
+         * @description ``limit`` bytes of a round dataset from ``offset``. Concatenating the
+         *     decoded chunks from offset 0 until ``next_offset`` is null rebuilds the
+         *     exact dataset, whose SHA-256 is ``dataset_sha256``.
+         */
+        GeneratorRoundDatasetChunkResponse: {
+            /** Chunk Base64 */
+            chunk_base64: string;
+            /** Chunk Bytes */
+            chunk_bytes: number;
+            /** Chunk Sha256 */
+            chunk_sha256: string;
+            /** Dataset Sha256 */
+            dataset_sha256: string;
+            /** Next Offset */
+            next_offset: number | null;
+            /** Offset */
+            offset: number;
+            /** Round Index */
+            round_index: number;
+            /** Seed */
+            seed: string;
+            /** Size Bytes */
+            size_bytes: number;
+        };
         /** GeneratorRoundDatasetResponse */
         GeneratorRoundDatasetResponse: {
             /** Dataset Base64 */
@@ -26162,6 +33714,8 @@ export interface components {
             benchmark_runtime?: {
                 [key: string]: unknown;
             } | null;
+            /** Builtin Oracle Version */
+            builtin_oracle_version?: number | null;
             /** Case Count */
             case_count: number;
             /**
@@ -26215,6 +33769,8 @@ export interface components {
             available: boolean;
             last_skipped_round?: components["schemas"]["GeneratorRoundSkipView"] | null;
             schedule: components["schemas"]["GeneratorRoundSchedule"] | null;
+            /** Single Pass Generator Gate */
+            single_pass_generator_gate?: boolean | null;
             /** Skip Unchanged Rounds */
             skip_unchanged_rounds?: boolean | null;
             /**
@@ -26233,6 +33789,8 @@ export interface components {
             last_actions: string[];
             /** Last Error */
             last_error: string | null;
+            /** Last Skip Reason */
+            last_skip_reason?: string | null;
             /** Last Success At */
             last_success_at: string | null;
             /** Last Tick At */
@@ -26265,6 +33823,11 @@ export interface components {
              * @default false
              */
             reference: boolean;
+            /**
+             * Replacement
+             * @default false
+             */
+            replacement: boolean;
         };
         /**
          * GeneratorRoundPoint
@@ -26768,34 +34331,227 @@ export interface components {
              */
             settings_valid: boolean;
         };
+        /**
+         * GeneratorSinglePassCheck
+         * @description A recorded score that is not a ``round_score``, and what it needs.
+         */
+        GeneratorSinglePassCheck: {
+            /** Ceiling */
+            ceiling: number;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Passes */
+            passes: components["schemas"]["GeneratorSinglePassMeasured"][];
+            /** Score */
+            score: number;
+            /**
+             * Step
+             * @enum {string}
+             */
+            step: "rerun" | "oracle" | "second_pass" | "final";
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+        };
+        /** GeneratorSinglePassColumn */
+        GeneratorSinglePassColumn: {
+            /** Column Id */
+            column_id: string;
+            /** Families */
+            families: components["schemas"]["GeneratorSinglePassFamily"][];
+            /** Frontier Ceiling */
+            frontier_ceiling: number | null;
+            /** Generated */
+            generated: boolean | null;
+            /** Generation Error */
+            generation_error: string | null;
+            /** Independent Agents */
+            independent_agents: number;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Round Score */
+            round_score: number | null;
+            /** Score */
+            score: number | null;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Status */
+            status: string | null;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+        };
+        /**
+         * GeneratorSinglePassFamily
+         * @description One case family a generator emitted on its pass seed.
+         *
+         *     ``family`` is the generator's own ``question_type`` label. Its presence
+         *     proves the code behind it ran; its wording is the miner's claim.
+         */
+        GeneratorSinglePassFamily: {
+            /** Cases */
+            cases: number;
+            /** Credit */
+            credit: number;
+            /** Discriminating */
+            discriminating: number;
+            /** Duplicate */
+            duplicate: number;
+            /** Family */
+            family: string;
+            /** Insufficient Panel */
+            insufficient_panel: number;
+            /** Trivial */
+            trivial: number;
+            /** Unsolved */
+            unsolved: number;
+        };
+        /**
+         * GeneratorSinglePassMeasured
+         * @description One pass behind a generator's score, and its oracle check.
+         */
+        GeneratorSinglePassMeasured: {
+            /** Attested */
+            attested: number;
+            /** Batch Index */
+            batch_index: number;
+            /** Ceiling */
+            ceiling: number;
+            /** Column Id */
+            column_id: string;
+            /** Failed */
+            failed: number;
+            /** Independent Agents */
+            independent_agents: number;
+            /** Oracle */
+            oracle: string | null;
+            /** Oracle Held */
+            oracle_held: string | null;
+            /** Oracle Retry At */
+            oracle_retry_at: string | null;
+            /** Oracle Running */
+            oracle_running: boolean;
+            /** Oracle Runs */
+            oracle_runs: number;
+            /** Oracle Unbelieved */
+            oracle_unbelieved: boolean;
+            /** Panel Score */
+            panel_score: number;
+            /** Retired Oracles */
+            retired_oracles: string[];
+            /** Score */
+            score: number;
+            /** Unanswered */
+            unanswered: number;
+            /** Unsolved */
+            unsolved: number;
+        };
+        /**
+         * GeneratorSinglePassOracleRuling
+         * @description An operator's ruling on the oracle's answers for one single pass.
+         */
+        GeneratorSinglePassOracleRuling: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Reason */
+            reason: string;
+            /**
+             * Ruling
+             * @enum {string}
+             */
+            ruling: "accept" | "rerun";
+        };
+        /**
+         * GeneratorSinglePassWaiting
+         * @description One generator waiting for its single pass, in scoring order.
+         */
+        GeneratorSinglePassWaiting: {
+            /** Attempts */
+            attempts: number;
+            /** Exhausted */
+            exhausted: boolean;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Owner Key */
+            owner_key: string;
+            /** Paid */
+            paid: boolean;
+            /**
+             * Panel Owner
+             * @default false
+             */
+            panel_owner: boolean;
+            /** Retry At */
+            retry_at: string | null;
+            /**
+             * Second Pass
+             * @default false
+             */
+            second_pass: boolean;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Submitted At
+             * Format: date-time
+             */
+            submitted_at: string;
+        };
         /** GeneratorSourceReleaseView */
         GeneratorSourceReleaseView: {
             /** Bench Version */
-            bench_version: number;
+            bench_version: number | null;
+            /** Created At */
+            created_at?: string | null;
             /** Disclosure */
             disclosure: string;
             /** Embargo Hours */
             embargo_hours: number;
             /** First Closed At */
             first_closed_at: string | null;
-            /**
-             * First Season Id
-             * Format: uuid
-             */
-            first_season_id: string;
+            /** First Paid At */
+            first_paid_at?: string | null;
+            /** First Paid Round Index */
+            first_paid_round_index?: number | null;
+            /** First Revealed At */
+            first_revealed_at?: string | null;
+            /** First Season Id */
+            first_season_id: string | null;
             /** Last Revealed At */
             last_revealed_at: string | null;
-            /**
-             * Last Season Id
-             * Format: uuid
-             */
-            last_season_id: string;
+            /** Last Season Id */
+            last_season_id: string | null;
             /** Miner Hotkey */
             miner_hotkey: string;
+            /** Notice Release At */
+            notice_release_at?: string | null;
             /** Owner Key */
             owner_key: string;
+            /** Paid Release At */
+            paid_release_at?: string | null;
+            /** Pinned Release At */
+            pinned_release_at?: string | null;
             /** Release At */
             release_at: string | null;
+            /** Release Basis */
+            release_basis?: ("pinned" | "paid" | "notice") | null;
+            /**
+             * Release Reason
+             * @default pinned
+             * @enum {string}
+             */
+            release_reason: "pinned" | "paid" | "pinned_and_paid";
             /** Released At */
             released_at: string | null;
             /** Scorer Version */
@@ -26808,7 +34564,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "waiting_close" | "waiting_reveal" | "embargoed" | "due" | "withheld" | "released";
+            status: "waiting_close" | "waiting_reveal" | "held" | "embargoed" | "due" | "withheld" | "released";
             /**
              * Submission Id
              * Format: uuid
@@ -26871,6 +34627,13 @@ export interface components {
         GeneratorSubmissionSummary: {
             /** Avatar Url */
             avatar_url?: string | null;
+            /**
+             * Copy Held
+             * @default false
+             */
+            copy_held: boolean;
+            /** Copy Held At */
+            copy_held_at?: string | null;
             /** File Count */
             file_count: number;
             /** Go Version */
@@ -26971,6 +34734,96 @@ export interface components {
             superseded?: string[];
             /** Tree Sha256 */
             tree_sha256: string;
+        };
+        /** GeneratorUnreleasedCopyEnforcement */
+        GeneratorUnreleasedCopyEnforcement: {
+            /**
+             * At
+             * Format: date-time
+             */
+            at: string;
+            /** Mode */
+            mode: string;
+            /** Outcome */
+            outcome: string;
+        };
+        /** GeneratorUnreleasedCopyEvaluation */
+        GeneratorUnreleasedCopyEvaluation: {
+            /** Candidate Item Count */
+            candidate_item_count: number;
+            /** Compared Submission Count */
+            compared_submission_count: number;
+            enforcement?: components["schemas"]["GeneratorUnreleasedCopyEnforcement"] | null;
+            /**
+             * Evidence Status
+             * @enum {string}
+             */
+            evidence_status: "attached" | "not_needed" | "unavailable";
+            /** Excluded */
+            excluded: {
+                [key: string]: number;
+            };
+            /** Flagged */
+            flagged: boolean;
+            /** Items Version */
+            items_version: string;
+            /** Matches */
+            matches: components["schemas"]["GeneratorUnreleasedCopyMatch"][];
+            /** Signal Version */
+            signal_version: string;
+            /** Threshold */
+            threshold: number;
+            /** Top Score */
+            top_score: number;
+        };
+        /** GeneratorUnreleasedCopyItem */
+        GeneratorUnreleasedCopyItem: {
+            /** Candidate */
+            candidate: string;
+            /** Kind */
+            kind: string;
+            /** Matched */
+            matched: string;
+            /** Preview */
+            preview: string;
+        };
+        /** GeneratorUnreleasedCopyMatch */
+        GeneratorUnreleasedCopyMatch: {
+            /** Items */
+            items: components["schemas"]["GeneratorUnreleasedCopyItem"][];
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Name */
+            name?: string | null;
+            /** Owner Key */
+            owner_key: string;
+            /**
+             * Release State
+             * @enum {string}
+             */
+            release_state: "unreleased" | "released_after_upload";
+            /** Released At */
+            released_at?: string | null;
+            /** Score */
+            score: number;
+            /** Shared By Kind */
+            shared_by_kind: {
+                [key: string]: number;
+            };
+            /** Shared Count */
+            shared_count: number;
+            /** Status */
+            status: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Submitted At
+             * Format: date-time
+             */
+            submitted_at: string;
         };
         /**
          * GeneratorUploadTerms
@@ -27236,6 +35089,156 @@ export interface components {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
         };
+        /**
+         * HarnessMemoryList
+         * @description Agents with observations, heaviest P95 first.
+         */
+        HarnessMemoryList: {
+            /** Agents */
+            agents: components["schemas"]["HarnessMemoryRollupView"][];
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /**
+             * Has More
+             * @description More agents follow; page with offset.
+             * @default false
+             */
+            has_more: boolean;
+            /**
+             * Note
+             * @description Coverage reminder: observations start with the release that added them; no earlier run has memory data.
+             */
+            note: string;
+            /**
+             * Offset
+             * @default 0
+             */
+            offset: number;
+        };
+        /**
+         * HarnessMemoryRollupView
+         * @description One agent version's memory across every observed run.
+         */
+        HarnessMemoryRollupView: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Agent Name */
+            agent_name?: string | null;
+            /** Failed Runs */
+            failed_runs: number;
+            /**
+             * Last Recorded At
+             * Format: date-time
+             */
+            last_recorded_at: string;
+            /**
+             * Limit Bytes Max
+             * @description Largest harness cap any observed run ran under.
+             */
+            limit_bytes_max?: number | null;
+            /** Miner Hotkey */
+            miner_hotkey?: string | null;
+            /**
+             * Oom Runs
+             * @description Failed runs whose detail is `harness_oom` (charged) or `harness_oom_grace` (the notice period's no-fault form).
+             */
+            oom_runs: number;
+            /**
+             * P50 Bytes Median
+             * @description Median of the per-run time-weighted P50s.
+             */
+            p50_bytes_median: number;
+            /**
+             * P95 Bytes Max
+             * @description Highest per-run time-weighted P95.
+             */
+            p95_bytes_max: number;
+            /**
+             * P95 Bytes Median
+             * @description Median of the per-run time-weighted P95s.
+             */
+            p95_bytes_median: number;
+            /**
+             * Peak Bytes Max
+             * @description Highest per-run `memory.peak`.
+             */
+            peak_bytes_max: number;
+            /** Runs */
+            runs: number;
+            /** Scored Runs */
+            scored_runs: number;
+        };
+        /**
+         * HarnessMemoryRunView
+         * @description One lease's observation.
+         */
+        HarnessMemoryRunView: {
+            /** Bench Version */
+            bench_version: number;
+            /** Failure Detail */
+            failure_detail?: string | null;
+            /** Failure Reason */
+            failure_reason?: string | null;
+            /**
+             * Lease Issued At
+             * Format: date-time
+             */
+            lease_issued_at: string;
+            /** Limit Bytes */
+            limit_bytes?: number | null;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "scored" | "failed";
+            /** P50 Bytes */
+            p50_bytes: number;
+            /** P95 Bytes */
+            p95_bytes: number;
+            /** Peak Bytes */
+            peak_bytes: number;
+            /**
+             * Recorded At
+             * Format: date-time
+             */
+            recorded_at: string;
+            /** Sampled Seconds */
+            sampled_seconds: number;
+            /** Samples */
+            samples: number;
+            /** Validator Hotkey */
+            validator_hotkey: string;
+        };
+        /**
+         * HarnessMemoryTelemetry
+         * @description One scored or failed run's sandboxed-harness memory (SN-500).
+         *
+         *     Measured by the scorer from the harness cgroup: ``peak_bytes`` is the
+         *     kernel's ``memory.peak`` high-water mark; ``p50_bytes`` and ``p95_bytes``
+         *     are time-weighted percentiles of ``memory.current`` at 1 MiB resolution.
+         *     Unsigned telemetry: it drives no policy. Each agent's own measured runs
+         *     are published on its public pipeline (``harness_memory``).
+         */
+        HarnessMemoryTelemetry: {
+            /** Limit Bytes */
+            limit_bytes?: number | null;
+            /** P50 Bytes */
+            p50_bytes: number;
+            /** P95 Bytes */
+            p95_bytes: number;
+            /** Peak Bytes */
+            peak_bytes: number;
+            /** Sampled Seconds */
+            sampled_seconds: number;
+            /** Samples */
+            samples: number;
+        };
         /** HarnessUsage */
         HarnessUsage: {
             /**
@@ -27388,6 +35391,32 @@ export interface components {
             /** Rows */
             rows: components["schemas"]["InferenceAdmissionRejectionRow"][];
         };
+        /**
+         * InferenceAllowanceWallWindow
+         * @description Scoring grants that reached a run wall, by wall, over one window.
+         *
+         *     A run that ends as ``inference_allowance_exhausted`` left its grant at one
+         *     of these walls. ``request`` and ``token`` are the chat walls and ``cost``
+         *     is an enforced ledger cost ceiling (#3271), named in admission's order
+         *     (cost before token before request). ``unknown`` is a grant marked
+         *     exhausted whose meters prove no wall: a v1 grant or a legacy row. It is
+         *     reported so that a gap is visible, never folded into a named wall. The
+         *     window counts grants whose lease ended inside it or is still live.
+         */
+        InferenceAllowanceWallWindow: {
+            /** Cost */
+            cost: number;
+            /** Grants At Wall */
+            grants_at_wall: number;
+            /** Request */
+            request: number;
+            /** Token */
+            token: number;
+            /** Unknown */
+            unknown: number;
+            /** Window Seconds */
+            window_seconds: number;
+        };
         /** InferenceCalibrationRoute */
         InferenceCalibrationRoute: {
             /** Model */
@@ -27416,6 +35445,8 @@ export interface components {
          */
         InferenceConcurrencySettings: {
             benchmark_runtime?: components["schemas"]["BenchmarkRuntimeSettings"];
+            /** Case Cost Report Microusd */
+            case_cost_report_microusd?: number | null;
             /**
              * Chat Global Concurrency
              * @default 96
@@ -27457,6 +35488,12 @@ export interface components {
              */
             chat_token_budget: number;
             /**
+             * Cost Ceiling Mode
+             * @default off
+             * @enum {string}
+             */
+            cost_ceiling_mode: "off" | "shadow" | "enforce";
+            /**
              * Danilabs Percent
              * @default 0
              */
@@ -27492,12 +35529,15 @@ export interface components {
              * @default 40000
              */
             embedding_per_validator_requests_per_minute: number;
+            /** Run Cost Ceiling Microusd */
+            run_cost_ceiling_microusd?: number | null;
             /**
              * Scored Provider Routing
              * @default throughput
              * @enum {string}
              */
             scored_provider_routing: "throughput" | "bf16_price_order_canary" | "bf16_price_order";
+            seed_lane?: components["schemas"]["SeedLaneSettings"];
         };
         /** InferenceConcurrencySettingsRevision */
         InferenceConcurrencySettingsRevision: {
@@ -27519,6 +35559,112 @@ export interface components {
             /** Scope */
             scope: string;
             settings: components["schemas"]["InferenceConcurrencySettings"];
+        };
+        /**
+         * InferenceConcurrencySettingsWrite
+         * @description The settings body of a write, which may omit ``ADDITIVE_SETTINGS_FIELDS``.
+         *
+         *     The cost-ceiling rules read additive fields. When a write omits one, the
+         *     endpoint overlays its current value and re-validates the merged policy as
+         *     a plain :class:`InferenceConcurrencySettings`, so the rule is judged there
+         *     rather than against a default the caller never sent. Every other rule, and
+         *     every rule over fields the write did send, still runs here.
+         */
+        InferenceConcurrencySettingsWrite: {
+            benchmark_runtime?: components["schemas"]["BenchmarkRuntimeSettings"];
+            /** Case Cost Report Microusd */
+            case_cost_report_microusd?: number | null;
+            /**
+             * Chat Global Concurrency
+             * @default 96
+             */
+            chat_global_concurrency: number;
+            /**
+             * Chat Global Requests Per Minute
+             * @default 23040
+             */
+            chat_global_requests_per_minute: number;
+            /**
+             * Chat Per Ticket Concurrency
+             * @default 16
+             */
+            chat_per_ticket_concurrency: number;
+            /**
+             * Chat Per Ticket Requests Per Minute
+             * @default 1920
+             */
+            chat_per_ticket_requests_per_minute: number;
+            /**
+             * Chat Per Validator Concurrency
+             * @default 48
+             */
+            chat_per_validator_concurrency: number;
+            /**
+             * Chat Per Validator Requests Per Minute
+             * @default 7680
+             */
+            chat_per_validator_requests_per_minute: number;
+            /**
+             * Chat Request Budget
+             * @default 16384
+             */
+            chat_request_budget: number;
+            /**
+             * Chat Token Budget
+             * @default 25000000
+             */
+            chat_token_budget: number;
+            /**
+             * Cost Ceiling Mode
+             * @default off
+             * @enum {string}
+             */
+            cost_ceiling_mode: "off" | "shadow" | "enforce";
+            /**
+             * Danilabs Percent
+             * @default 0
+             */
+            danilabs_percent: number;
+            decision_lane?: components["schemas"]["DecisionLaneSettings"];
+            /**
+             * Embedding Global Concurrency
+             * @default 96
+             */
+            embedding_global_concurrency: number;
+            /**
+             * Embedding Global Requests Per Minute
+             * @default 100000
+             */
+            embedding_global_requests_per_minute: number;
+            /**
+             * Embedding Per Ticket Concurrency
+             * @default 12
+             */
+            embedding_per_ticket_concurrency: number;
+            /**
+             * Embedding Per Ticket Requests Per Minute
+             * @default 10000
+             */
+            embedding_per_ticket_requests_per_minute: number;
+            /**
+             * Embedding Per Validator Concurrency
+             * @default 48
+             */
+            embedding_per_validator_concurrency: number;
+            /**
+             * Embedding Per Validator Requests Per Minute
+             * @default 40000
+             */
+            embedding_per_validator_requests_per_minute: number;
+            /** Run Cost Ceiling Microusd */
+            run_cost_ceiling_microusd?: number | null;
+            /**
+             * Scored Provider Routing
+             * @default throughput
+             * @enum {string}
+             */
+            scored_provider_routing: "throughput" | "bf16_price_order_canary" | "bf16_price_order";
+            seed_lane?: components["schemas"]["SeedLaneSettings"];
         };
         /**
          * InferenceCostEvidence
@@ -27650,6 +35796,10 @@ export interface components {
         InferenceExchangeResponse: {
             /** Bearer */
             bearer: string;
+            /** Cost Ceiling Microusd */
+            cost_ceiling_microusd?: number | null;
+            /** Cost Ceiling Mode */
+            cost_ceiling_mode?: ("off" | "shadow" | "enforce") | null;
             /** Decision Model */
             decision_model?: string | null;
             /** Decision Request Budget */
@@ -27684,6 +35834,14 @@ export interface components {
             proxy_url: string;
             /** Request Budget */
             request_budget?: number | null;
+            /** Seed Cost Ceiling Microusd */
+            seed_cost_ceiling_microusd?: number | null;
+            /** Seed Model */
+            seed_model?: string | null;
+            /** Seed Request Budget */
+            seed_request_budget?: number | null;
+            /** Seed Token Budget */
+            seed_token_budget?: number | null;
             /** Token Budget */
             token_budget?: number | null;
         };
@@ -27713,7 +35871,7 @@ export interface components {
              * Request Kind
              * @enum {string}
              */
-            request_kind: "chat" | "embedding" | "decision";
+            request_kind: "chat" | "embedding" | "decision" | "seed_chat";
             /**
              * Route Basis
              * @enum {string}
@@ -27761,7 +35919,7 @@ export interface components {
              * Request Kind
              * @enum {string}
              */
-            request_kind: "chat" | "embedding" | "decision";
+            request_kind: "chat" | "embedding" | "decision" | "seed_chat";
             /** Settled */
             settled: number;
             /** Timed Out */
@@ -27771,6 +35929,16 @@ export interface components {
         };
         /** InferenceFailureTaxonomy */
         InferenceFailureTaxonomy: {
+            /**
+             * Allowance Walls
+             * @default []
+             */
+            allowance_walls: components["schemas"]["InferenceAllowanceWallWindow"][];
+            /**
+             * Allowance Window Seconds
+             * @default []
+             */
+            allowance_window_seconds: number[];
             /**
              * Confirmation Groups
              * @default []
@@ -27814,6 +35982,21 @@ export interface components {
             classification_basis: string;
             /** Completion Tokens */
             completion_tokens: number;
+            /**
+             * Decision Calls
+             * @default 0
+             */
+            decision_calls: number;
+            /**
+             * Decision Cost Microusd
+             * @default 0
+             */
+            decision_cost_microusd: number;
+            /**
+             * Decision Tokens
+             * @default 0
+             */
+            decision_tokens: number;
             /** Embedding Calls */
             embedding_calls: number;
             /** Embedding Cost Microusd */
@@ -27822,10 +36005,50 @@ export interface components {
             embedding_tokens: number;
             /** Grants */
             grants: number;
+            /**
+             * Ledger Cost Microusd
+             * @default 0
+             */
+            ledger_cost_microusd: number;
+            /**
+             * Miner Seed Cost Microusd
+             * @default 0
+             */
+            miner_seed_cost_microusd: number;
+            /**
+             * Platform Actual Cost Microusd
+             * @default 0
+             */
+            platform_actual_cost_microusd: number;
+            /**
+             * Platform Seed Cost Microusd
+             * @default 0
+             */
+            platform_seed_cost_microusd: number;
             /** Prompt Tokens */
             prompt_tokens: number;
             /** Purpose */
             purpose: string;
+            /**
+             * Seed Calls
+             * @default 0
+             */
+            seed_calls: number;
+            /**
+             * Seed Completion Tokens
+             * @default 0
+             */
+            seed_completion_tokens: number;
+            /**
+             * Seed Cost Microusd
+             * @default 0
+             */
+            seed_cost_microusd: number;
+            /**
+             * Seed Prompt Tokens
+             * @default 0
+             */
+            seed_prompt_tokens: number;
         };
         /** InferenceGrantCostSnapshot */
         InferenceGrantCostSnapshot: {
@@ -27835,15 +36058,50 @@ export interface components {
              * @constant
              */
             aggregation_basis: "grant_created_at_full_lifetime";
+            /**
+             * Chat Cost Microusd
+             * @default 0
+             */
+            chat_cost_microusd: number;
+            /**
+             * Decision Cost Microusd
+             * @default 0
+             */
+            decision_cost_microusd: number;
+            /**
+             * Embedding Cost Microusd
+             * @default 0
+             */
+            embedding_cost_microusd: number;
             /** Grants */
             grants: number;
             /** Groups */
             groups: components["schemas"]["InferenceGrantCostGroup"][];
             /**
+             * Ledger Cost Microusd
+             * @default 0
+             */
+            ledger_cost_microusd: number;
+            /**
+             * Miner Billed Seed Cost Microusd
+             * @default 0
+             */
+            miner_billed_seed_cost_microusd: number;
+            /**
              * Observed At
              * Format: date-time
              */
             observed_at: string;
+            /**
+             * Platform Actual Cost Microusd
+             * @default 0
+             */
+            platform_actual_cost_microusd: number;
+            /**
+             * Platform Seed Cost Microusd
+             * @default 0
+             */
+            platform_seed_cost_microusd: number;
             /**
              * Provider Bill Reconciled
              * @default false
@@ -27856,6 +36114,11 @@ export interface components {
             unclassified_cost_microusd: number;
             /** Unclassified Grants */
             unclassified_grants: number;
+            /**
+             * Unclassified Ledger Cost Microusd
+             * @default 0
+             */
+            unclassified_ledger_cost_microusd: number;
             /**
              * Window End
              * Format: date-time
@@ -27922,7 +36185,7 @@ export interface components {
              * Request Kind
              * @enum {string}
              */
-            request_kind: "chat" | "embedding" | "decision";
+            request_kind: "chat" | "embedding" | "decision" | "seed_chat";
             /** Stale Started Requests */
             stale_started_requests: number;
         };
@@ -27950,7 +36213,7 @@ export interface components {
              * Request Kind
              * @enum {string}
              */
-            request_kind: "chat" | "embedding" | "decision";
+            request_kind: "chat" | "embedding" | "decision" | "seed_chat";
             /** Timed Out */
             timed_out: number;
             /** Tokens */
@@ -27959,6 +36222,76 @@ export interface components {
             tokens_per_second: number;
             /** Window Seconds */
             window_seconds: number;
+        };
+        /**
+         * InferenceLedgerCostBench
+         * @description Ledger cost per run for one bench version's ended leases.
+         */
+        InferenceLedgerCostBench: {
+            /** Bench Version */
+            bench_version: number;
+            /** Cost Wall Grants */
+            cost_wall_grants: number;
+            /** Enforce Grants */
+            enforce_grants: number;
+            /** Grants */
+            grants: number;
+            /** Grants With Would Decline */
+            grants_with_would_decline: number;
+            /** Max Microusd */
+            max_microusd: number | null;
+            /** P50 Microusd */
+            p50_microusd: number | null;
+            /** P95 Microusd */
+            p95_microusd: number | null;
+            /** P99 Microusd */
+            p99_microusd: number | null;
+            /** Shadow Grants */
+            shadow_grants: number;
+            /** Total Microusd */
+            total_microusd: number;
+            /** Unbooked Grants */
+            unbooked_grants: number;
+            /** Would Decline */
+            would_decline: number;
+        };
+        /**
+         * InferenceLedgerCostDistribution
+         * @description What one run costs, so the operator can size the ceiling from data.
+         */
+        InferenceLedgerCostDistribution: {
+            /**
+             * Aggregation Basis
+             * @default grant_expires_at_ended_leases
+             * @constant
+             */
+            aggregation_basis: "grant_expires_at_ended_leases";
+            /** Benches */
+            benches: components["schemas"]["InferenceLedgerCostBench"][];
+            /** Case Cost Report Microusd */
+            case_cost_report_microusd: number | null;
+            /**
+             * Cost Ceiling Mode
+             * @enum {string}
+             */
+            cost_ceiling_mode: "off" | "shadow" | "enforce";
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            /** Run Cost Ceiling Microusd */
+            run_cost_ceiling_microusd: number | null;
+            /**
+             * Window End
+             * Format: date-time
+             */
+            window_end: string;
+            /**
+             * Window Start
+             * Format: date-time
+             */
+            window_start: string;
         };
         /**
          * InferenceRateLimitBurst
@@ -27982,7 +36315,7 @@ export interface components {
              * Request Kind
              * @enum {string}
              */
-            request_kind: "chat" | "embedding" | "decision";
+            request_kind: "chat" | "embedding" | "decision" | "seed_chat";
             /** Threshold */
             threshold: number;
             /** Tickets */
@@ -28145,6 +36478,31 @@ export interface components {
             /** Windows */
             windows: components["schemas"]["InferenceLaneWindow"][];
         };
+        /**
+         * InfraCostItem
+         * @description One recurring monthly fixed infrastructure line item.
+         */
+        InfraCostItem: {
+            /**
+             * Active
+             * @default true
+             */
+            active: boolean;
+            /**
+             * Category
+             * @default other
+             * @enum {string}
+             */
+            category: "platform" | "inference_relay" | "screener" | "validator" | "challenge_scorer" | "cathedral" | "storage" | "database" | "other";
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Monthly Usd Micros */
+            monthly_usd_micros: number;
+            /** Notes */
+            notes?: string | null;
+        };
         /** InfraRetryAgentView */
         InfraRetryAgentView: {
             /** Admitted */
@@ -28283,6 +36641,12 @@ export interface components {
             expected_composite: number;
             /** Expected Run Id */
             expected_run_id: string;
+            /**
+             * Sample Kind
+             * @default auto
+             * @enum {string}
+             */
+            sample_kind: "auto" | "continual_retest" | "canonical";
             /** Seed */
             seed: string;
             /** Validator Hotkey */
@@ -28312,7 +36676,7 @@ export interface components {
              * Disposition
              * @enum {string}
              */
-            disposition: "ready" | "applied" | "already_voided" | "not_found" | "stale_guard" | "insufficient_evidence";
+            disposition: "ready" | "applied" | "already_voided" | "already_queued" | "already_replaced" | "not_found" | "stale_guard" | "insufficient_evidence" | "retest_busy" | "retest_closed" | "not_retestable" | "auto_cap_reached";
             /**
              * Evidence
              * @default {}
@@ -28322,6 +36686,14 @@ export interface components {
             };
             /** Evidence Digest */
             evidence_digest?: string | null;
+            /** Retest Request Id */
+            retest_request_id?: string | null;
+            /**
+             * Sample Kind
+             * @default continual_retest
+             * @enum {string}
+             */
+            sample_kind: "continual_retest" | "canonical";
             /** Seed */
             seed: string;
             /** Validator Hotkey */
@@ -28930,6 +37302,27 @@ export interface components {
             target_node_id: string;
         };
         /**
+         * LaneLimits
+         * @description The slice of lane settings a node needs to behave.
+         */
+        LaneLimits: {
+            /** Challenge Deadline Seconds */
+            challenge_deadline_seconds: number;
+            /** Lease Seconds */
+            lease_seconds: number;
+            /** Max Object Bytes */
+            max_object_bytes: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow";
+            /** Node Quota Cap Bytes */
+            node_quota_cap_bytes: number;
+            /** Poll Interval Seconds */
+            poll_interval_seconds: number;
+        };
+        /**
          * LedgerEntry
          * @description One miner's best eligible score, returned by ``GET /scoring/scores``.
          *
@@ -28953,6 +37346,11 @@ export interface components {
              * @description Benchmark contract version of this platform-authoritative row. During a rollout the ledger may contain a mix: an agent switches to the desired version only after reaching quorum. Additive and optional so older validators safely ignore it.
              */
             bench_version?: number | null;
+            /**
+             * Cathedral Bundle Sha256S
+             * @description Cathedral eval offload (docs/design/cathedral-eval-offload.md): the SHA-256 of every attestation bundle this entry's score was computed from. Present only in canary/cutover for entries scored in Cathedral. A protocol-38 validator in enforce folds the entry only if it verified every listed bundle itself; absent means the entry folds as before.
+             */
+            cathedral_bundle_sha256s?: string[] | null;
             /**
              * Composite
              * @description Best aggregate benchmark score in [0,1].
@@ -29287,6 +37685,8 @@ export interface components {
              * @description Head block the pin's epoch schedule was read at.
              */
             pinned_block?: number | null;
+            /** @description SN118 Proof of Product Improvement (PoPI / PoBI) weight envelope and Phase-1 cost-cut toggles. Omitted while mode is off and no cost-cut toggle is active so the legacy ledger wire stays byte-identical on deploy. */
+            popi_weight_envelope?: components["schemas"]["PopiWeightEnvelope"] | null;
             /** @description Protocol 28. The crown incumbent when the operator's terminal-review emission gate withholds its exact artifact: it is deliberately NOT in entries, because it may not be paid, and is served only on an epoch pin whose crown_mode is incumbent, with crown_incumbent_agent_id equal to its agent_id. The fold adds it to the pool as the incumbent, derives champion, tail, tie pooling and the score-ceiling cohort exactly as for any entry, then burns every share it allocated to this entry instead of renormalizing it onto other miners: a held champion keeps the crown and its slot goes unpaid rather than reassigned. Absent on every other ledger, which then folds exactly as protocol 27. */
             provisional_incumbent?: components["schemas"]["LedgerEntry"] | null;
             /**
@@ -29328,6 +37728,13 @@ export interface components {
              */
             treasury_pin?: components["schemas"]["TreasuryLedgerPin"] | components["schemas"]["EnforcingTreasuryPin"] | null;
             /**
+             * Unpaid Fractions
+             * @description Protocol 36 (#2911). The unpaid fraction of each named entry's paid slot: ``agent_id -> f`` with ``0 < f <= 1``, every key one of entries. A recipient pays ``share * (1 - f)`` to its hotkey and burns ``share * f``; crown, rank, tie pooling and the score-ceiling cohort are unchanged. Served only once every recently-live weight setter reports v36. Absent or empty folds exactly as protocol 35; a map the fold cannot use is ignored whole.
+             */
+            unpaid_fractions?: {
+                [key: string]: number;
+            };
+            /**
              * V9 Confirmation Mode
              * @description Fail-closed marker: every Bench v9 entry must carry a valid full-confirmation receipt while present.
              */
@@ -29349,6 +37756,16 @@ export interface components {
             bench_version?: number | null;
             /** Composite */
             composite: number;
+            /**
+             * N
+             * @description Cases this validator's run scored. Served only together with payout_signature, which binds it; the score signature does not.
+             */
+            n?: number | null;
+            /**
+             * Payout Signature
+             * @description Payout receipt (#2661) over ``ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:{ticket_deadline}:{run_id}:{miner_hotkey}:{n}``, binding the entry's miner_hotkey and this proof's n. Absent for scores submitted before heartbeat protocol 37.
+             */
+            payout_signature?: string | null;
             /**
              * Run Id
              * @description Signature-bound scoring run id.
@@ -29431,7 +37848,7 @@ export interface components {
              * Bench Version
              * @enum {integer}
              */
-            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18;
+            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20;
             /** Case Set Digest */
             case_set_digest: string;
             /** Dataset Revision */
@@ -29504,6 +37921,975 @@ export interface components {
             longmem_stderr_micros: number;
             /** Per Capability */
             per_capability: components["schemas"]["LongMemCapabilityScore"][];
+        };
+        /**
+         * MacComputeAttestationReportWire
+         * @description Wire shape of ``mac-runner`` ``AttestationReport`` JSON.
+         *
+         *     ``payload`` is kept as a raw dict so canonical sorted-key JSON signature
+         *     verification matches Swift ``JSONEncoder`` byte-for-byte without injecting
+         *     default/null keys that were omitted when signing.
+         */
+        MacComputeAttestationReportWire: {
+            /** Payload */
+            payload: {
+                [key: string]: unknown;
+            };
+            /** Publickeybase64 */
+            publicKeyBase64?: string | null;
+            /** Publickeypem */
+            publicKeyPEM?: string | null;
+            /**
+             * Signaturealgorithm
+             * @default ECDSA-P256-SHA256
+             */
+            signatureAlgorithm: string;
+            /** Signaturebase64 */
+            signatureBase64: string;
+        };
+        /**
+         * MacComputeChallengeRequest
+         * @description Request a single-use 32-byte hex attestation challenge.
+         */
+        MacComputeChallengeRequest: {
+            /** Miner Hotkey */
+            miner_hotkey: string;
+        };
+        /**
+         * MacComputeChallengeResponse
+         * @description Single-use replay-protected attestation challenge.
+         */
+        MacComputeChallengeResponse: {
+            /** Challenge */
+            challenge: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Ttl Seconds */
+            ttl_seconds: number;
+        };
+        /**
+         * MacComputeHeartbeatRequest
+         * @description Periodic liveness/slot heartbeat with continuity & optional fresh attestation.
+         */
+        MacComputeHeartbeatRequest: {
+            attestation_report?: components["schemas"]["MacComputeAttestationReportWire"] | null;
+            /** Available Vm Slots */
+            available_vm_slots: number;
+            /** Challenge */
+            challenge?: string | null;
+            /** Consecutive Uptime Seconds */
+            consecutive_uptime_seconds?: number | null;
+            /**
+             * Draining
+             * @default false
+             */
+            draining: boolean;
+            /** Max Vm Slots */
+            max_vm_slots?: number | null;
+            /** Metal Gflops */
+            metal_gflops?: number | null;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Node Id */
+            node_id: string;
+            /**
+             * Paused
+             * @default false
+             */
+            paused: boolean;
+            /**
+             * Unscheduled Restart
+             * @default false
+             */
+            unscheduled_restart: boolean;
+            /** Unscheduled Restarts 7D */
+            unscheduled_restarts_7d?: number | null;
+            /** Uptime Seconds 24H */
+            uptime_seconds_24h?: number | null;
+            /** Uptime Seconds 7D */
+            uptime_seconds_7d?: number | null;
+        };
+        /**
+         * MacComputeHostCapabilities
+         * @description Apple Silicon host hardware summary from ``mac-runner probe``.
+         */
+        MacComputeHostCapabilities: {
+            /**
+             * Available Vm Slots
+             * @default 2
+             */
+            available_vm_slots: number;
+            /**
+             * Chip Model
+             * @default Apple Silicon
+             */
+            chip_model: string;
+            /**
+             * Hardware Model
+             * @default Mac
+             */
+            hardware_model: string;
+            /**
+             * Max Vm Slots
+             * @default 2
+             */
+            max_vm_slots: number;
+            /**
+             * Metal Gflops
+             * @default 0
+             */
+            metal_gflops: number;
+            /**
+             * Total Physical Cores
+             * @default 0
+             */
+            total_physical_cores: number;
+            /**
+             * Unified Memory Bytes
+             * @default 0
+             */
+            unified_memory_bytes: number;
+        };
+        /**
+         * MacComputeHotkeyWeightRow
+         * @description Aggregated shadow & live weight per owner hotkey.
+         */
+        MacComputeHotkeyWeightRow: {
+            /** Available Vm Slots */
+            available_vm_slots: number;
+            /**
+             * Live Weight Bps
+             * @default 0
+             */
+            live_weight_bps: number;
+            /** Node Count */
+            node_count: number;
+            /** Owner Hotkey */
+            owner_hotkey: string;
+            /** Shadow Score */
+            shadow_score: number;
+            /** Shadow Weight Bps */
+            shadow_weight_bps: number;
+            /** Tier2 Node Count */
+            tier2_node_count: number;
+            /** Total Metal Gflops */
+            total_metal_gflops: number;
+            /** Total Vm Slots */
+            total_vm_slots: number;
+        };
+        /**
+         * MacComputeLeaderboardResponse
+         * @description Public Shadow-Mode Mac Compute leaderboard.
+         */
+        MacComputeLeaderboardResponse: {
+            /** Active Tier2 Nodes */
+            active_tier2_nodes: number;
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
+            /** Available Vm Slots */
+            available_vm_slots: number;
+            /** Hotkeys */
+            hotkeys: components["schemas"]["MacComputeHotkeyWeightRow"][];
+            /** Live Emission Share Bps */
+            live_emission_share_bps: number;
+            /** Live Emissions Active */
+            live_emissions_active: boolean;
+            /**
+             * Min Tier
+             * @enum {string}
+             */
+            min_tier: "tier1" | "tier2" | "tier2-mdm";
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
+            /** Nodes */
+            nodes: components["schemas"]["MacComputeNodeRow"][];
+            /** Require Strict Mdm */
+            require_strict_mdm: boolean;
+            scoring_params?: components["schemas"]["MacComputeScoringParams"];
+            /** Shadow Emission Share Bps */
+            shadow_emission_share_bps: number;
+            /** Total Metal Gflops */
+            total_metal_gflops: number;
+            /** Total Nodes */
+            total_nodes: number;
+            /** Total Vm Slots */
+            total_vm_slots: number;
+        };
+        /** MacComputeLeaseOutcomePage */
+        MacComputeLeaseOutcomePage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["MacComputeLeaseOutcomeRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /**
+         * MacComputeLeaseOutcomeRequest
+         * @description Idempotent lease execution outcome reported by Ditto's Compute Router.
+         */
+        MacComputeLeaseOutcomeRequest: {
+            /**
+             * Actor
+             * @default compute_router
+             */
+            actor: string;
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            /** Duration Seconds */
+            duration_seconds?: number | null;
+            /** Event Id */
+            event_id: string;
+            /** Lease Id */
+            lease_id: string;
+            /** Node Id */
+            node_id: string;
+            /** Occurred At */
+            occurred_at?: string | null;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "lease_completed" | "lease_failed_start" | "lease_node_lost" | "lease_graceful_drain";
+        };
+        /** MacComputeLeaseOutcomeRow */
+        MacComputeLeaseOutcomeRow: {
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            /** Duration Seconds */
+            duration_seconds?: number | null;
+            /** Event Id */
+            event_id: string;
+            /**
+             * Idempotent Replay
+             * @default false
+             */
+            idempotent_replay: boolean;
+            /** Lease Id */
+            lease_id: string;
+            /** Node Id */
+            node_id: string;
+            node_score_breakdown?: components["schemas"]["MacComputeScoreBreakdown"] | null;
+            /** Node Shadow Score */
+            node_shadow_score?: number | null;
+            /** Node Shadow Weight Bps */
+            node_shadow_weight_bps?: number | null;
+            /**
+             * Occurred At
+             * Format: date-time
+             */
+            occurred_at: string;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "lease_completed" | "lease_failed_start" | "lease_node_lost" | "lease_graceful_drain";
+            /**
+             * Recorded At
+             * Format: date-time
+             */
+            recorded_at: string;
+            /** Recorded By */
+            recorded_by: string;
+        };
+        /** MacComputeNodePage */
+        MacComputeNodePage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["MacComputeNodeRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /**
+         * MacComputeNodeRow
+         * @description Public / admin view of a registered Mac Compute node with IM v2 breakdown.
+         */
+        MacComputeNodeRow: {
+            /** Available Vm Slots */
+            available_vm_slots: number;
+            /** Blocking Reasons */
+            blocking_reasons?: string[];
+            /** Chip Model */
+            chip_model: string;
+            /**
+             * Consecutive Uptime Seconds
+             * @default 0
+             */
+            consecutive_uptime_seconds: number;
+            /** Hardware Model */
+            hardware_model: string;
+            /**
+             * Key Backing
+             * @enum {string}
+             */
+            key_backing: "secure-enclave" | "software-fallback";
+            /** Last Attestation At */
+            last_attestation_at?: string | null;
+            /** Last Heartbeat At */
+            last_heartbeat_at?: string | null;
+            /** Last Network Probe At */
+            last_network_probe_at?: string | null;
+            /** Last Node Lost At */
+            last_node_lost_at?: string | null;
+            /**
+             * Lease Completed Count
+             * @default 0
+             */
+            lease_completed_count: number;
+            /**
+             * Lease Failed Start Count
+             * @default 0
+             */
+            lease_failed_start_count: number;
+            /**
+             * Lease Graceful Drain Count
+             * @default 0
+             */
+            lease_graceful_drain_count: number;
+            /**
+             * Lease Node Lost Count
+             * @default 0
+             */
+            lease_node_lost_count: number;
+            /**
+             * Live Weight Bps
+             * @default 0
+             */
+            live_weight_bps: number;
+            /** Max Vm Slots */
+            max_vm_slots: number;
+            /** Metal Gflops */
+            metal_gflops: number;
+            /** Network Download Mbps */
+            network_download_mbps?: number | null;
+            /** Network Jitter Ms */
+            network_jitter_ms?: number | null;
+            /** Network Latency Ewma Ms */
+            network_latency_ewma_ms?: number | null;
+            /** Network Latency P95 Ms */
+            network_latency_p95_ms?: number | null;
+            /** Network Upload Mbps */
+            network_upload_mbps?: number | null;
+            /** Node Fingerprint */
+            node_fingerprint: string;
+            /** Node Id */
+            node_id: string;
+            /** Owner Hotkey */
+            owner_hotkey: string;
+            /** Runner Binary Sha256 */
+            runner_binary_sha256?: string | null;
+            score_breakdown?: components["schemas"]["MacComputeScoreBreakdown"];
+            /**
+             * Security Tier
+             * @enum {string}
+             */
+            security_tier: "tier1" | "tier2" | "tier2-mdm";
+            /** Shadow Score */
+            shadow_score: number;
+            /** Shadow Weight Bps */
+            shadow_weight_bps: number;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "ditto_desktop_sidecar" | "standalone_miner";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "offline" | "paused" | "drained" | "revoked";
+            /** Team Identifier */
+            team_identifier?: string | null;
+            /** Tier2 Eligible */
+            tier2_eligible: boolean;
+            /** Tier2 Strict Mdm Eligible */
+            tier2_strict_mdm_eligible: boolean;
+            /** Total Physical Cores */
+            total_physical_cores: number;
+            /** Unified Memory Bytes */
+            unified_memory_bytes: number;
+            /**
+             * Unscheduled Restarts 7D
+             * @default 0
+             */
+            unscheduled_restarts_7d: number;
+            /** Uptime Seconds 24H */
+            uptime_seconds_24h: number;
+            /**
+             * Uptime Seconds 7D
+             * @default 0
+             */
+            uptime_seconds_7d: number;
+            /** Verified Probe Passes */
+            verified_probe_passes: number;
+        };
+        /**
+         * MacComputeProbeReceiptRequest
+         * @description Record a verified synthetic liveness/attestation/benchmark/network probe.
+         */
+        MacComputeProbeReceiptRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Challenge */
+            challenge?: string | null;
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            /** Download Mbps */
+            download_mbps?: number | null;
+            /** Jitter Ms */
+            jitter_ms?: number | null;
+            /** Latency Ms */
+            latency_ms?: number | null;
+            /** Metal Gflops */
+            metal_gflops?: number | null;
+            /** Node Id */
+            node_id: string;
+            /** Passed */
+            passed: boolean;
+            /**
+             * Probe Type
+             * @enum {string}
+             */
+            probe_type: "liveness" | "attestation" | "benchmark" | "network";
+            /** Upload Mbps */
+            upload_mbps?: number | null;
+        };
+        /** MacComputeProbeReceiptRow */
+        MacComputeProbeReceiptRow: {
+            /** Challenge */
+            challenge?: string | null;
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            /** Download Mbps */
+            download_mbps?: number | null;
+            /** Jitter Ms */
+            jitter_ms?: number | null;
+            /** Latency Ms */
+            latency_ms?: number | null;
+            /** Metal Gflops */
+            metal_gflops?: number | null;
+            /** Node Id */
+            node_id: string;
+            /** Passed */
+            passed: boolean;
+            /**
+             * Probe Type
+             * @enum {string}
+             */
+            probe_type: "liveness" | "attestation" | "benchmark" | "network";
+            /**
+             * Receipt Id
+             * Format: uuid
+             */
+            receipt_id: string;
+            /**
+             * Recorded At
+             * Format: date-time
+             */
+            recorded_at: string;
+            /** Recorded By */
+            recorded_by: string;
+            /** Upload Mbps */
+            upload_mbps?: number | null;
+        };
+        /**
+         * MacComputeRegisterRequest
+         * @description Register or re-attest an Apple Silicon node using a signed report.
+         */
+        MacComputeRegisterRequest: {
+            attestation_report: components["schemas"]["MacComputeAttestationReportWire"];
+            capabilities?: components["schemas"]["MacComputeHostCapabilities"];
+            /** Challenge */
+            challenge: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /**
+             * Source
+             * @default standalone_miner
+             * @enum {string}
+             */
+            source: "ditto_desktop_sidecar" | "standalone_miner";
+        };
+        /**
+         * MacComputeScoreBreakdown
+         * @description Per-component IM v2 score decomposition for node observability.
+         */
+        MacComputeScoreBreakdown: {
+            /**
+             * Capacity Factor
+             * @default 0
+             */
+            capacity_factor: number;
+            /**
+             * Composite Score
+             * @default 0
+             */
+            composite_score: number;
+            /**
+             * Decayed Failed Start Faults
+             * @default 0
+             */
+            decayed_failed_start_faults: number;
+            /**
+             * Decayed Node Lost Faults
+             * @default 0
+             */
+            decayed_node_lost_faults: number;
+            /**
+             * Formula Version
+             * @default v2
+             * @constant
+             */
+            formula_version: "v2";
+            /**
+             * Network Factor
+             * @default 0
+             */
+            network_factor: number;
+            /**
+             * Network Probed
+             * @default false
+             */
+            network_probed: boolean;
+            /**
+             * Policy Eligible
+             * @default false
+             */
+            policy_eligible: boolean;
+            /**
+             * Probe Factor
+             * @default 0
+             */
+            probe_factor: number;
+            /**
+             * Reliability Factor
+             * @default 0
+             */
+            reliability_factor: number;
+            /**
+             * Sybil Factor
+             * @default 1
+             */
+            sybil_factor: number;
+            /**
+             * Uptime 24H Ratio
+             * @default 0
+             */
+            uptime_24h_ratio: number;
+            /**
+             * Uptime 7D Ratio
+             * @default 0
+             */
+            uptime_7d_ratio: number;
+            /**
+             * Uptime Factor
+             * @default 0
+             */
+            uptime_factor: number;
+            /**
+             * Uptime Restart Multiplier
+             * @default 1
+             */
+            uptime_restart_multiplier: number;
+            /**
+             * Uptime Streak Multiplier
+             * @default 0
+             */
+            uptime_streak_multiplier: number;
+        };
+        /**
+         * MacComputeScoringParams
+         * @description Audit-logged, operator-configurable parameters for Mac Compute IM v2.
+         *
+         *     All floats are strictly finite and bounded so operators can tune weights
+         *     via Backroom without redeploys while preserving monotonic anti-gaming caps.
+         */
+        MacComputeScoringParams: {
+            /**
+             * Capacity Gflops Weight
+             * @default 0.45
+             */
+            capacity_gflops_weight: number;
+            /**
+             * Capacity Max Gflops Norm
+             * @default 6
+             */
+            capacity_max_gflops_norm: number;
+            /**
+             * Capacity Max Ram Norm
+             * @default 8
+             */
+            capacity_max_ram_norm: number;
+            /**
+             * Capacity Max Slot Norm
+             * @default 1
+             */
+            capacity_max_slot_norm: number;
+            /**
+             * Capacity Ram Weight
+             * @default 0.3
+             */
+            capacity_ram_weight: number;
+            /**
+             * Capacity Slot Avail Floor
+             * @default 0.5
+             */
+            capacity_slot_avail_floor: number;
+            /**
+             * Capacity Slot Weight
+             * @default 0.25
+             */
+            capacity_slot_weight: number;
+            /**
+             * Hotkey Diminishing Returns Exponent
+             * @default 0.85
+             */
+            hotkey_diminishing_returns_exponent: number;
+            /**
+             * Hotkey Diminishing Returns Start
+             * @default 8
+             */
+            hotkey_diminishing_returns_start: number;
+            /**
+             * Network Download Target Mbps
+             * @default 500
+             */
+            network_download_target_mbps: number;
+            /**
+             * Network Download Weight
+             * @default 0.2
+             */
+            network_download_weight: number;
+            /**
+             * Network Ewma Alpha
+             * @default 0.3
+             */
+            network_ewma_alpha: number;
+            /**
+             * Network Floor
+             * @default 0.2
+             */
+            network_floor: number;
+            /**
+             * Network Jitter Bad Ms
+             * @default 60
+             */
+            network_jitter_bad_ms: number;
+            /**
+             * Network Jitter Good Ms
+             * @default 5
+             */
+            network_jitter_good_ms: number;
+            /**
+             * Network Jitter Weight
+             * @default 0.15
+             */
+            network_jitter_weight: number;
+            /**
+             * Network Latency Bad Ms
+             * @default 250
+             */
+            network_latency_bad_ms: number;
+            /**
+             * Network Latency Good Ms
+             * @default 25
+             */
+            network_latency_good_ms: number;
+            /**
+             * Network Latency Weight
+             * @default 0.35
+             */
+            network_latency_weight: number;
+            /**
+             * Network Unprobed Factor
+             * @default 0.65
+             */
+            network_unprobed_factor: number;
+            /**
+             * Network Upload Target Mbps
+             * @default 500
+             */
+            network_upload_target_mbps: number;
+            /**
+             * Network Upload Weight
+             * @default 0.3
+             */
+            network_upload_weight: number;
+            /**
+             * Probe Floor
+             * @default 0.25
+             */
+            probe_floor: number;
+            /**
+             * Probe Unprobed Base
+             * @default 0.75
+             */
+            probe_unprobed_base: number;
+            /**
+             * Reliability Completion Bonus Cap
+             * @default 0.1
+             */
+            reliability_completion_bonus_cap: number;
+            /**
+             * Reliability Completion Bonus Step
+             * @default 0.005
+             */
+            reliability_completion_bonus_step: number;
+            /**
+             * Reliability Failed Start Halflife Hours
+             * @default 24
+             */
+            reliability_failed_start_halflife_hours: number;
+            /**
+             * Reliability Failed Start Penalty
+             * @default 0.08
+             */
+            reliability_failed_start_penalty: number;
+            /**
+             * Reliability Floor
+             * @default 0.05
+             */
+            reliability_floor: number;
+            /**
+             * Reliability Node Lost Halflife Hours
+             * @default 72
+             */
+            reliability_node_lost_halflife_hours: number;
+            /**
+             * Reliability Node Lost Slash
+             * @default 0.45
+             */
+            reliability_node_lost_slash: number;
+            /**
+             * Tier2 Mdm Bonus
+             * @default 1.05
+             */
+            tier2_mdm_bonus: number;
+            /**
+             * Uptime 24H Weight
+             * @default 0.35
+             */
+            uptime_24h_weight: number;
+            /**
+             * Uptime 7D Weight
+             * @default 0.65
+             */
+            uptime_7d_weight: number;
+            /**
+             * Uptime Floor
+             * @default 0.15
+             */
+            uptime_floor: number;
+            /**
+             * Uptime Restart Floor
+             * @default 0.25
+             */
+            uptime_restart_floor: number;
+            /**
+             * Uptime Restart Penalty Rate
+             * @default 0.12
+             */
+            uptime_restart_penalty_rate: number;
+            /**
+             * Uptime Streak Floor
+             * @default 0.45
+             */
+            uptime_streak_floor: number;
+            /**
+             * Uptime Streak Ramp Hours
+             * @default 72
+             */
+            uptime_streak_ramp_hours: number;
+        };
+        /**
+         * MacComputeSettingsRevisionRow
+         * @description Single audit-logged revision of ``mac_compute_im_settings``.
+         */
+        MacComputeSettingsRevisionRow: {
+            /** Actor */
+            actor: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Reason */
+            reason: string;
+            settings: components["schemas"]["MacComputeSettingsValues"];
+            /** Version */
+            version: number;
+        };
+        /**
+         * MacComputeSettingsUpdate
+         * @description CAS-guarded operator mutation of Mac Compute Sub-IM settings.
+         */
+        MacComputeSettingsUpdate: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Version */
+            expected_version: number;
+            /** Reason */
+            reason: string;
+            settings: components["schemas"]["MacComputeSettingsValues"];
+        };
+        /**
+         * MacComputeSettingsValues
+         * @description Operator-controlled policy stored in ``mac_compute_im_settings``.
+         */
+        MacComputeSettingsValues: {
+            /** Allowed Binary Sha256S */
+            allowed_binary_sha256s?: string[];
+            /**
+             * Expected Team Id
+             * @default HS4W876DT9
+             */
+            expected_team_id: string;
+            /**
+             * Min Tier
+             * @default tier2
+             * @enum {string}
+             */
+            min_tier: "tier1" | "tier2" | "tier2-mdm";
+            /**
+             * Mode
+             * @default shadow
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
+            /**
+             * Require Strict Mdm
+             * @default false
+             */
+            require_strict_mdm: boolean;
+            scoring_params?: components["schemas"]["MacComputeScoringParams"];
+            /**
+             * Shadow Emission Share Bps
+             * @default 1000
+             */
+            shadow_emission_share_bps: number;
+        };
+        /**
+         * MacComputeSettingsView
+         * @description Read view of ``mac_compute_im_settings`` singleton plus audit history.
+         */
+        MacComputeSettingsView: {
+            /** Confirmation Hint */
+            confirmation_hint: string;
+            /** History */
+            history?: components["schemas"]["MacComputeSettingsRevisionRow"][];
+            /** Live Emissions Active */
+            live_emissions_active: boolean;
+            settings: components["schemas"]["MacComputeSettingsValues"];
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+            /** Version */
+            version: number;
+        };
+        /**
+         * MacComputeStatusResponse
+         * @description Public or admin summary of Shadow-Mode Mac Compute Sub-IM.
+         */
+        MacComputeStatusResponse: {
+            /** Active Nodes */
+            active_nodes: number;
+            /** Active Strict Mdm Nodes */
+            active_strict_mdm_nodes: number;
+            /** Active Tier2 Nodes */
+            active_tier2_nodes: number;
+            /** Allowed Binary Sha256S */
+            allowed_binary_sha256s: string[];
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
+            /** Available Vm Slots */
+            available_vm_slots: number;
+            /** Ditto Desktop Nodes */
+            ditto_desktop_nodes: number;
+            /** Expected Team Id */
+            expected_team_id: string;
+            /** Live Emission Share Bps */
+            live_emission_share_bps: number;
+            /** Live Emissions Active */
+            live_emissions_active: boolean;
+            /**
+             * Min Tier
+             * @enum {string}
+             */
+            min_tier: "tier1" | "tier2" | "tier2-mdm";
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
+            /** Passed Probe Receipts */
+            passed_probe_receipts: number;
+            /** Require Strict Mdm */
+            require_strict_mdm: boolean;
+            scoring_params?: components["schemas"]["MacComputeScoringParams"];
+            /** Settings Version */
+            settings_version: number;
+            /** Shadow Emission Share Bps */
+            shadow_emission_share_bps: number;
+            /** Standalone Miner Nodes */
+            standalone_miner_nodes: number;
+            /**
+             * Total Lease Node Lost
+             * @default 0
+             */
+            total_lease_node_lost: number;
+            /**
+             * Total Lease Outcomes
+             * @default 0
+             */
+            total_lease_outcomes: number;
+            /** Total Live Weight Bps */
+            total_live_weight_bps: number;
+            /** Total Metal Gflops */
+            total_metal_gflops: number;
+            /** Total Nodes */
+            total_nodes: number;
+            /** Total Probe Receipts */
+            total_probe_receipts: number;
+            /** Total Shadow Weight Bps */
+            total_shadow_weight_bps: number;
+            /** Total Vm Slots */
+            total_vm_slots: number;
         };
         /** ManualBatchEnvelope */
         ManualBatchEnvelope: {
@@ -29827,6 +39213,12 @@ export interface components {
              * Format: uuid
              */
             attempt_id: string;
+            coldkey_link?: components["schemas"]["ColdkeyDittoLinkView"] | null;
+            /**
+             * Credits Spend Enabled
+             * @default false
+             */
+            credits_spend_enabled: boolean;
             /** Ditto Email */
             ditto_email?: string | null;
             /** Ditto User Id */
@@ -29835,17 +39227,35 @@ export interface components {
             error?: string | null;
             /** Github Proof Attempt Id */
             github_proof_attempt_id?: string | null;
+            /** Granted Scopes */
+            granted_scopes?: string[];
             link?: components["schemas"]["MinerDittoLinkView"] | null;
+            /** Miner Coldkey */
+            miner_coldkey?: string | null;
             /** Miner Hotkey */
             miner_hotkey?: string | null;
+            /** Requested Scopes */
+            requested_scopes?: string[];
             /**
              * Status
              * @enum {string}
              */
             status: "pending" | "identity_verified" | "authenticated" | "linked" | "failed" | "expired";
+            /**
+             * Subject Kind
+             * @default hotkey
+             * @enum {string}
+             */
+            subject_kind: "hotkey" | "coldkey";
         };
         /** MinerDittoLinkResponse */
         MinerDittoLinkResponse: {
+            /**
+             * Allow Spend Scope
+             * @default false
+             */
+            allow_spend_scope: boolean;
+            coldkey_link?: components["schemas"]["ColdkeyDittoLinkView"] | null;
             /** Enabled */
             enabled: boolean;
             link?: components["schemas"]["MinerDittoLinkView"] | null;
@@ -29858,6 +39268,11 @@ export interface components {
              * @enum {string}
              */
             client: "dashboard" | "cli";
+            /**
+             * Enable Payments
+             * @default false
+             */
+            enable_payments: boolean;
             /** Return To */
             return_to?: string | null;
         };
@@ -29872,6 +39287,8 @@ export interface components {
             authorize_url: string;
             /** Expires In */
             expires_in: number;
+            /** Requested Scopes */
+            requested_scopes?: string[];
         };
         /**
          * MinerDittoLinkView
@@ -29886,10 +39303,17 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /**
+             * Credits Spend Enabled
+             * @default false
+             */
+            credits_spend_enabled: boolean;
             /** Ditto Email */
             ditto_email?: string | null;
             /** Ditto User Id */
             ditto_user_id: string;
+            /** Granted Scopes */
+            granted_scopes?: string[];
             /**
              * Linked Via
              * @enum {string}
@@ -29920,6 +39344,50 @@ export interface components {
             paid_submissions: number;
             /** Priced Submissions */
             priced_submissions: number;
+        };
+        /**
+         * MinerFeeReadmissionLane
+         * @description The readmission lane's share of miner fee revenue (SN-485).
+         *
+         *     Each proof is counted once: an admitted readmission here, a credited one
+         *     in the upload lane (its banked credit row holds the proof).
+         */
+        MinerFeeReadmissionLane: {
+            /**
+             * Admitted
+             * @default 0
+             */
+            admitted: number;
+            /**
+             * Admitted Amount Rao
+             * @default 0
+             */
+            admitted_amount_rao: number;
+            /**
+             * Credit Funded
+             * @default 0
+             */
+            credit_funded: number;
+            /**
+             * Credited
+             * @default 0
+             */
+            credited: number;
+            /**
+             * Credited Amount Rao
+             * @default 0
+             */
+            credited_amount_rao: number;
+            /**
+             * Upload Readmission Amount Rao
+             * @default 0
+             */
+            upload_readmission_amount_rao: number;
+            /**
+             * Upload Readmissions
+             * @default 0
+             */
+            upload_readmissions: number;
         };
         /**
          * MinerGateNote
@@ -30223,6 +39691,148 @@ export interface components {
              */
             outcome: "cleared" | "rejected" | "held_for_operator_review";
         };
+        /**
+         * MinerSeedBillingResponse
+         * @description Current miner POST /seed billing state, spend controls, and cost history.
+         */
+        MinerSeedBillingResponse: {
+            /**
+             * Balance Paused
+             * @default false
+             */
+            balance_paused: boolean;
+            /**
+             * Billing Mode
+             * @enum {string}
+             */
+            billing_mode: "platform" | "miner_ditto_balance";
+            /**
+             * Credits Spend Enabled
+             * @default false
+             */
+            credits_spend_enabled: boolean;
+            /** Daily Cap Microusd */
+            daily_cap_microusd?: number | null;
+            /** Ditto Email */
+            ditto_email?: string | null;
+            /** Ditto User Id */
+            ditto_user_id?: string | null;
+            /** Ineligible Reason */
+            ineligible_reason?: ("seed_lane_disabled" | "unlinked" | "spend_consent_missing" | "per_run_cap_zero" | "daily_cap_reached") | null;
+            /** Last Balance Exhausted At */
+            last_balance_exhausted_at?: string | null;
+            /** Link Source */
+            link_source?: ("coldkey" | "hotkey") | null;
+            /** Linked */
+            linked: boolean;
+            /**
+             * Ongoing Spend Notice
+             * @default Active agents incur POST /seed inference runs not only during initial 3-validator quorum scoring, but also on continual retests and generator/dueling panel rounds. Set a per-run cap (or $0 to pause paid seeding) and an optional rolling 24h daily cap to bound ongoing spend.
+             */
+            ongoing_spend_notice: string;
+            /**
+             * Paid Seeding Eligible
+             * @default false
+             */
+            paid_seeding_eligible: boolean;
+            /** Per Run Cap Microusd */
+            per_run_cap_microusd: number;
+            /** Platform Default Per Run Cap Microusd */
+            platform_default_per_run_cap_microusd: number;
+            /** Platform Max Per Run Cap Microusd */
+            platform_max_per_run_cap_microusd: number;
+            /** Recent Runs */
+            recent_runs?: components["schemas"]["MinerSeedBillingRunView"][];
+            /**
+             * Runs 24H
+             * @default 0
+             */
+            runs_24h: number;
+            /**
+             * Runs 30D
+             * @default 0
+             */
+            runs_30d: number;
+            /** Seed Lane Enabled */
+            seed_lane_enabled: boolean;
+            /** Seed Model */
+            seed_model?: string | null;
+            /**
+             * Spent 24H Microusd
+             * @default 0
+             */
+            spent_24h_microusd: number;
+            /**
+             * Spent 30D Microusd
+             * @default 0
+             */
+            spent_30d_microusd: number;
+        };
+        /**
+         * MinerSeedBillingRunView
+         * @description One scoring run's POST /seed inference spend summary.
+         */
+        MinerSeedBillingRunView: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Agent Name */
+            agent_name?: string | null;
+            /** Balance Exhausted */
+            balance_exhausted: boolean;
+            /** Balance Exhausted At */
+            balance_exhausted_at?: string | null;
+            /** Bench Version */
+            bench_version: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Grant Id
+             * Format: uuid
+             */
+            grant_id: string;
+            /** Run Kind */
+            run_kind: string;
+            /**
+             * Seed Billing Mode
+             * @enum {string}
+             */
+            seed_billing_mode: "platform" | "miner_ditto_balance";
+            /** Seed Completion Tokens */
+            seed_completion_tokens: number;
+            /** Seed Cost Ceiling Microusd */
+            seed_cost_ceiling_microusd: number;
+            /** Seed Cost Microusd */
+            seed_cost_microusd: number;
+            /** Seed Model */
+            seed_model: string;
+            /** Seed Prompt Tokens */
+            seed_prompt_tokens: number;
+            /** Seed Requests */
+            seed_requests: number;
+        };
+        /**
+         * MinerSeedBillingUpdateRequest
+         * @description Atomic partial or full update of POST /seed caps.
+         *
+         *     Omitted fields keep their stored value on the server so concurrent CLI/UI
+         *     updates to different caps cannot clobber each other. Passing
+         *     ``daily_cap_microusd=None`` explicitly clears the daily cap.
+         */
+        MinerSeedBillingUpdateRequest: {
+            /** Daily Cap Microusd */
+            daily_cap_microusd?: number | null;
+            /**
+             * Per Run Cap Microusd
+             * @default 0
+             */
+            per_run_cap_microusd: number;
+        };
         /** MinerSessionView */
         MinerSessionView: {
             /**
@@ -30251,6 +39861,1952 @@ export interface components {
              * Format: uuid
              */
             session_id: string;
+        };
+        /**
+         * ModelContextBase
+         * @description One allowlisted base model (contract section 2.1).
+         */
+        ModelContextBase: {
+            /** Architectures */
+            architectures: string[];
+            /** Base Id */
+            base_id: string;
+            /** Hf Repo */
+            hf_repo: string;
+            /** Lora Target Modules */
+            lora_target_modules: string[];
+            /** Parameters */
+            parameters: number;
+            /** Revision */
+            revision: string;
+        };
+        /** ModelContextBoardEntry */
+        ModelContextBoardEntry: {
+            /** Base Id */
+            base_id: string;
+            /** Commitment Block */
+            commitment_block: number;
+            /** Components */
+            components?: {
+                [key: string]: number | null;
+            };
+            /** Eligible */
+            eligible: boolean;
+            /** Floor */
+            floor?: number | null;
+            /** Hf Repo */
+            hf_repo: string;
+            /** Hotkey */
+            hotkey: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "lora" | "full";
+            /** Model Url */
+            model_url: string;
+            /** Rank */
+            rank: number;
+            /** Revision */
+            revision: string;
+            /** Score */
+            score: number;
+            /** Season */
+            season: number;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+        };
+        /** ModelContextBoardResponse */
+        ModelContextBoardResponse: {
+            /** Base Floors */
+            base_floors: {
+                [key: string]: number;
+            };
+            /** Count */
+            count: number;
+            /** Entries */
+            entries: components["schemas"]["ModelContextBoardEntry"][];
+            /** Floor Margin */
+            floor_margin: number;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /** Season */
+            season: number | null;
+        };
+        /** ModelContextFaultAck */
+        ModelContextFaultAck: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "released" | "abandoned" | "failed";
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /**
+             * Run Status
+             * @enum {string}
+             */
+            run_status: "queued" | "leased" | "scored" | "failed" | "abandoned";
+            /** Submission Status */
+            submission_status?: ("screening" | "queued" | "scored" | "rejected" | "superseded") | null;
+        };
+        /** ModelContextFaultRequest */
+        ModelContextFaultRequest: {
+            /**
+             * Detail
+             * @default
+             */
+            detail: string;
+            /**
+             * Error Kind
+             * @enum {string}
+             */
+            error_kind: "infra" | "nondeterministic" | "model_load" | "invalid_model";
+            /**
+             * Lease Id
+             * Format: uuid
+             */
+            lease_id: string;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /** Scorer Id */
+            scorer_id: string;
+            /** Scorer Version */
+            scorer_version: string;
+        };
+        /** ModelContextLedgerEntry */
+        ModelContextLedgerEntry: {
+            /** Commitment Block */
+            commitment_block: number;
+            /** Eligible */
+            eligible: boolean;
+            /** Hotkey */
+            hotkey: string;
+            /** Score */
+            score: number;
+            /** Season */
+            season: number;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+        };
+        /**
+         * ModelContextLedgerResponse
+         * @description The model_context ledger validators fold (in shadow, folded to nothing).
+         *
+         *     Entries are the current season's scored active submissions, best first:
+         *     score descending, then commitment block ascending, then submission id.
+         *     Empty while ``mode`` is ``off`` or no season is open.
+         */
+        ModelContextLedgerResponse: {
+            /**
+             * Count
+             * @default 0
+             */
+            count: number;
+            /**
+             * Cpm Score Version
+             * @default 1
+             */
+            cpm_score_version: number;
+            /** Entries */
+            entries?: components["schemas"]["ModelContextLedgerEntry"][];
+            /** Generated At */
+            generated_at?: string | null;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /** Rank Shares */
+            rank_shares?: number[];
+            /** Season */
+            season?: number | null;
+        };
+        /** ModelContextOperatorActionView */
+        ModelContextOperatorActionView: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "rotate_season" | "rescore" | "reject";
+            /** Actor */
+            actor: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Detail */
+            detail: {
+                [key: string]: unknown;
+            } | null;
+            /** Id */
+            id: number;
+            /** Reason */
+            reason: string;
+            /** Subject */
+            subject: string;
+        };
+        /**
+         * ModelContextReferenceWork
+         * @description The season's base floors and the reference runs behind them.
+         */
+        ModelContextReferenceWork: {
+            /** Base Floors */
+            base_floors: {
+                [key: string]: number;
+            };
+            /** Bases */
+            bases: components["schemas"]["ModelContextBase"][];
+            /** Bench Version */
+            bench_version: number | null;
+            /** Floor Margin */
+            floor_margin: number;
+            /** Pending */
+            pending: string[];
+            /** Season */
+            season: number | null;
+            /** Seeds */
+            seeds: number[];
+        };
+        /** ModelContextResultRequest */
+        ModelContextResultRequest: {
+            components: components["schemas"]["ScoreComponents"];
+            /** Cpm Score Version */
+            cpm_score_version: number;
+            /** Gpu Sku */
+            gpu_sku: string;
+            /**
+             * Lease Id
+             * Format: uuid
+             */
+            lease_id: string;
+            /** Per Seed */
+            per_seed: components["schemas"]["SeedResult"][];
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /** Score */
+            score: number;
+            /** Scorer Id */
+            scorer_id: string;
+            /** Scorer Version */
+            scorer_version: string;
+        };
+        /** ModelContextResultResponse */
+        ModelContextResultResponse: {
+            /** Base Floor */
+            base_floor?: number | null;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /** Score */
+            score: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "leased" | "scored" | "failed" | "abandoned";
+            /** Submission Status */
+            submission_status?: ("screening" | "queued" | "scored" | "rejected" | "superseded") | null;
+        };
+        /** ModelContextRunSummary */
+        ModelContextRunSummary: {
+            /** Cpm Score Version */
+            cpm_score_version: number;
+            /** Fault */
+            fault: string | null;
+            /** Finished At */
+            finished_at: string | null;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /** Score */
+            score: number | null;
+            /** Season */
+            season: number;
+            /** Started At */
+            started_at: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "leased" | "scored" | "failed" | "abandoned";
+        };
+        /** ModelContextScorerHeartbeatView */
+        ModelContextScorerHeartbeatView: {
+            /**
+             * First Seen At
+             * Format: date-time
+             */
+            first_seen_at: string;
+            /** Gpu Sku */
+            gpu_sku: string | null;
+            /** Last Poll */
+            last_poll: string;
+            /**
+             * Last Seen At
+             * Format: date-time
+             */
+            last_seen_at: string;
+            /** Scorer Id */
+            scorer_id: string;
+            /** Scorer Version */
+            scorer_version: string | null;
+        };
+        /** ModelContextSeasonListResponse */
+        ModelContextSeasonListResponse: {
+            /** Current */
+            current: number | null;
+            /** Seasons */
+            seasons: components["schemas"]["ModelContextSeasonView"][];
+        };
+        /** ModelContextSeasonView */
+        ModelContextSeasonView: {
+            /** Base Floors */
+            base_floors: {
+                [key: string]: number;
+            };
+            /** Bench Version */
+            bench_version: number;
+            /** Closed At */
+            closed_at: string | null;
+            /**
+             * Closes At
+             * Format: date-time
+             */
+            closes_at: string;
+            /** Cpm Score Version */
+            cpm_score_version: number;
+            /** Gpu Sku */
+            gpu_sku: string | null;
+            /** Open Block */
+            open_block: number;
+            /** Open Block Hash */
+            open_block_hash: string;
+            /**
+             * Opened At
+             * Format: date-time
+             */
+            opened_at: string;
+            /** Season */
+            season: number;
+            /** Seed Strings */
+            seed_strings?: string[];
+            /** Seeds */
+            seeds: number[];
+        };
+        /**
+         * ModelContextSettings
+         * @description The whole model_context policy (one revision = the whole object).
+         */
+        ModelContextSettings: {
+            /** Base Allowlist */
+            base_allowlist?: components["schemas"]["ModelContextBase"][];
+            /**
+             * Bench Version
+             * @default 18
+             */
+            bench_version: number;
+            /**
+             * Budget Tokens
+             * @default 2048
+             */
+            budget_tokens: number;
+            /**
+             * Floor Margin
+             * @default 0.01
+             */
+            floor_margin: number;
+            /**
+             * Lease Ttl Seconds
+             * @default 14400
+             */
+            lease_ttl_seconds: number;
+            /**
+             * Max Attempts
+             * @default 3
+             */
+            max_attempts: number;
+            /**
+             * Max Lora Rank
+             * @default 64
+             */
+            max_lora_rank: number;
+            /**
+             * Max Total Bytes
+             * @default 6442450944
+             */
+            max_total_bytes: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /** Rank Shares */
+            rank_shares?: number[];
+            /**
+             * Season Days
+             * @default 7
+             */
+            season_days: number;
+            /**
+             * Tool K
+             * @default 8
+             */
+            tool_k: number;
+            /**
+             * Upload Cooldown Seconds
+             * @default 21600
+             */
+            upload_cooldown_seconds: number;
+            /**
+             * Upload Fee Required
+             * @default false
+             */
+            upload_fee_required: boolean;
+        };
+        /** ModelContextSettingsRevision */
+        ModelContextSettingsRevision: {
+            /** Actor */
+            actor: string;
+            /** Checksum */
+            checksum: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Parent Revision */
+            parent_revision: number;
+            /** Reason */
+            reason: string;
+            /** Revision */
+            revision: number;
+            /** Scope */
+            scope: string;
+            settings: components["schemas"]["ModelContextSettings"];
+            /**
+             * Settings Valid
+             * @default true
+             */
+            settings_valid: boolean;
+        };
+        /** ModelContextSubmissionListResponse */
+        ModelContextSubmissionListResponse: {
+            /** Submissions */
+            submissions: components["schemas"]["ModelContextSubmissionSummary"][];
+        };
+        /**
+         * ModelContextSubmissionRequest
+         * @description A signed submission.
+         *
+         *     ``manifest`` is the exact UTF-8 text of ``cpm-manifest.json`` at
+         *     ``revision``: ``manifest_sha256`` is computed over these bytes, so a
+         *     client sends the file as it is, not a re-serialized object.
+         */
+        ModelContextSubmissionRequest: {
+            /** Hf Repo */
+            hf_repo: string;
+            /** Hotkey */
+            hotkey: string;
+            /** Manifest */
+            manifest: string;
+            /**
+             * Nonce
+             * Format: uuid
+             */
+            nonce: string;
+            /** Revision */
+            revision: string;
+            /** Signature */
+            signature: string;
+            /** Ts */
+            ts: number;
+        };
+        /** ModelContextSubmissionResponse */
+        ModelContextSubmissionResponse: {
+            /** Base Id */
+            base_id: string;
+            /** Commitment Block */
+            commitment_block: number;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "lora" | "full";
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "screening" | "queued" | "scored" | "rejected" | "superseded";
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+        };
+        /**
+         * ModelContextSubmissionSummary
+         * @description Public view of one submission (weights are public by contract).
+         */
+        ModelContextSubmissionSummary: {
+            /** Base Id */
+            base_id: string;
+            /** Commitment Block */
+            commitment_block: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Hf Repo */
+            hf_repo: string;
+            /** Hotkey */
+            hotkey: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "lora" | "full";
+            latest_run?: components["schemas"]["ModelContextRunSummary"] | null;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Mirror Repo */
+            mirror_repo: string | null;
+            /** Model Url */
+            model_url: string;
+            /** Reject Reason */
+            reject_reason: string | null;
+            /** Revision */
+            revision: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "screening" | "queued" | "scored" | "rejected" | "superseded";
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /** Weights Sha256 */
+            weights_sha256: string | null;
+        };
+        /**
+         * ModelContextUploadTerms
+         * @description What a submission must satisfy right now (read before committing).
+         *
+         *     ``blockers`` lists every refusal Platform can decide without the
+         *     manifest: lane closed, banned hotkey, cooldown, a fee path that is not
+         *     available.
+         */
+        ModelContextUploadTerms: {
+            /** Accepting */
+            accepting: boolean;
+            /** Bases */
+            bases: components["schemas"]["ModelContextBase"][];
+            /** Blockers */
+            blockers?: string[];
+            /**
+             * Commitment Format
+             * @default dcpm1:{manifest_sha256}
+             */
+            commitment_format: string;
+            /**
+             * Competition
+             * @default model_context
+             * @constant
+             */
+            competition: "model_context";
+            /**
+             * Cpm Score Version
+             * @default 1
+             */
+            cpm_score_version: number;
+            /** Licenses */
+            licenses?: string[];
+            /**
+             * Manifest Filename
+             * @default cpm-manifest.json
+             */
+            manifest_filename: string;
+            /**
+             * Manifest Schema
+             * @default ditto-cpm-manifest-v1
+             */
+            manifest_schema: string;
+            /** Max Lora Rank */
+            max_lora_rank: number;
+            /** Max Total Bytes */
+            max_total_bytes: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /** Payment Required */
+            payment_required: boolean;
+            /** Retry At */
+            retry_at?: string | null;
+            /**
+             * Signature Payload
+             * @default ditto-model-context-v1:{hotkey}:{hf_repo}:{revision}:{manifest_sha256}:{ts}:{nonce}
+             */
+            signature_payload: string;
+            /** Upload Cooldown Seconds */
+            upload_cooldown_seconds: number;
+        };
+        /**
+         * ModelContextWorkItem
+         * @description One leased run: a submission, or (``kind=reference``) an unmodified
+         *     base whose score becomes the season floor for that base.
+         */
+        ModelContextWorkItem: {
+            base: components["schemas"]["ModelContextBase"];
+            /** Bench Version */
+            bench_version: number;
+            /** Cpm Score Version */
+            cpm_score_version: number;
+            /** Generate Seeds */
+            generate_seeds: number[];
+            /** Gpu Sku */
+            gpu_sku: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "submission" | "reference";
+            /**
+             * Lease Expires At
+             * Format: date-time
+             */
+            lease_expires_at: string;
+            /**
+             * Lease Id
+             * Format: uuid
+             */
+            lease_id: string;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /** Season */
+            season: number;
+            /** Seeds */
+            seeds: number[];
+            settings: components["schemas"]["ModelContextWorkSettings"];
+            submission: components["schemas"]["ModelContextWorkSubmission"] | null;
+        };
+        /** ModelContextWorkSettings */
+        ModelContextWorkSettings: {
+            /** Budget Tokens */
+            budget_tokens: number;
+            /** Floor Margin */
+            floor_margin: number;
+            /** Tool K */
+            tool_k: number;
+        };
+        /** ModelContextWorkSubmission */
+        ModelContextWorkSubmission: {
+            /** Base Id */
+            base_id: string;
+            /** Hf Repo */
+            hf_repo: string;
+            /** Hotkey */
+            hotkey: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "lora" | "full";
+            /** Manifest */
+            manifest: {
+                [key: string]: unknown;
+            };
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Revision */
+            revision: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /** Weights Sha256 */
+            weights_sha256: string | null;
+        };
+        /**
+         * ModelTrainingBase
+         * @description One allowlisted base model and role (contract section 2.1).
+         */
+        ModelTrainingBase: {
+            /** Architectures */
+            architectures: string[];
+            /** Base Id */
+            base_id: string;
+            /** Hf Repo */
+            hf_repo: string;
+            /** Lora Target Modules */
+            lora_target_modules: string[];
+            /** Parameters */
+            parameters: number;
+            /** Revision */
+            revision: string;
+            /**
+             * Target Role
+             * @enum {string}
+             */
+            target_role: "executor" | "cpm" | "docpointer" | "tools_head";
+        };
+        /** ModelTrainingBoardEntry */
+        ModelTrainingBoardEntry: {
+            /** Base Id */
+            base_id: string;
+            /** Commitment Block */
+            commitment_block: number;
+            /**
+             * Crowned
+             * @default false
+             */
+            crowned: boolean;
+            /** Delta Vs King */
+            delta_vs_king?: number | null;
+            /** Eligible */
+            eligible: boolean;
+            /** Holdout Score */
+            holdout_score?: number | null;
+            /** Hotkey */
+            hotkey: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "recipe_data" | "recipe_data_weights";
+            /** King Score */
+            king_score?: number | null;
+            /** Kl Tok */
+            kl_tok?: number | null;
+            /** Paired Z */
+            paired_z?: number | null;
+            /** Public Hf Repo */
+            public_hf_repo?: string | null;
+            /** Public Revision */
+            public_revision?: string | null;
+            /** Public Score */
+            public_score?: number | null;
+            /** Rank */
+            rank?: number | null;
+            /** Recitation Share */
+            recitation_share?: number | null;
+            /**
+             * Release Status
+             * @default private
+             * @enum {string}
+             */
+            release_status: "private" | "embargoed" | "released";
+            /** Score */
+            score: number;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Target Role
+             * @enum {string}
+             */
+            target_role: "executor" | "cpm" | "docpointer" | "tools_head";
+            /**
+             * Verification Lane
+             * @default retrain
+             * @enum {string}
+             */
+            verification_lane: "retrain" | "optimistic" | "attested";
+            /**
+             * Verification Status
+             * @default not_required
+             * @enum {string}
+             */
+            verification_status: "not_required" | "pending" | "verified" | "skipped" | "failed";
+        };
+        /** ModelTrainingBoardResponse */
+        ModelTrainingBoardResponse: {
+            /** Entries */
+            entries?: components["schemas"]["ModelTrainingBoardEntry"][];
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            season?: components["schemas"]["ModelTrainingSeasonView"] | null;
+        };
+        /** ModelTrainingCreditChargeView */
+        ModelTrainingCreditChargeView: {
+            /** Amount Microusd */
+            amount_microusd: number;
+            /**
+             * Charge Id
+             * Format: uuid
+             */
+            charge_id: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Ditto User Id */
+            ditto_user_id: string;
+            /** Error Detail */
+            error_detail?: string | null;
+            /** External Receipt */
+            external_receipt?: string | null;
+            /** Hotkey */
+            hotkey: string;
+            /** Idempotency Key */
+            idempotency_key: string;
+            /** Link Source */
+            link_source: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "charged" | "refund_pending" | "refunded" | "failed" | "uncertain";
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /** ModelTrainingFaultAck */
+        ModelTrainingFaultAck: {
+            /**
+             * Credit Refund Queued
+             * @default false
+             */
+            credit_refund_queued: boolean;
+            /**
+             * Requeued
+             * @default false
+             */
+            requeued: boolean;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "leased" | "scored" | "verified" | "failed" | "abandoned";
+            /** Submission Status */
+            submission_status?: ("screening" | "queued" | "scored" | "rejected" | "superseded") | null;
+        };
+        /** ModelTrainingFaultRequest */
+        ModelTrainingFaultRequest: {
+            /** Detail */
+            detail: string;
+            /**
+             * Error Kind
+             * @enum {string}
+             */
+            error_kind: "infra" | "nondeterministic" | "training_failed" | "invalid_recipe" | "invalid_dataset" | "kl_out_of_bounds" | "recitation_exceeded" | "invalid_checkpoint" | "invalid_weights";
+            /** Gpu Sku */
+            gpu_sku?: string | null;
+            /**
+             * Lease Id
+             * Format: uuid
+             */
+            lease_id: string;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /** Scorer Id */
+            scorer_id: string;
+            /** Scorer Version */
+            scorer_version?: string | null;
+        };
+        /** ModelTrainingLedgerEntry */
+        ModelTrainingLedgerEntry: {
+            /** Commitment Block */
+            commitment_block: number;
+            /**
+             * Eligible
+             * @default false
+             */
+            eligible: boolean;
+            /** Hotkey */
+            hotkey: string;
+            /** Score */
+            score: number;
+            /** Season */
+            season: number;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+        };
+        /** ModelTrainingLedgerResponse */
+        ModelTrainingLedgerResponse: {
+            /**
+             * Count
+             * @default 0
+             */
+            count: number;
+            /** Entries */
+            entries?: components["schemas"]["ModelTrainingLedgerEntry"][];
+            /** Generated At */
+            generated_at?: string | null;
+            /**
+             * Mode
+             * @default off
+             */
+            mode: string;
+            /** Rank Shares */
+            rank_shares?: number[] | null;
+            /** Season */
+            season?: number | null;
+            /**
+             * Training Score Version
+             * @default 1
+             */
+            training_score_version: number;
+        };
+        /** ModelTrainingOperatorActionView */
+        ModelTrainingOperatorActionView: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "rotate_season" | "rescore" | "reject";
+            /** Actor */
+            actor: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Detail */
+            detail?: {
+                [key: string]: unknown;
+            };
+            /** Id */
+            id: number;
+            /** Reason */
+            reason: string;
+            /** Subject */
+            subject: string;
+        };
+        /**
+         * ModelTrainingPenaltyView
+         * @description A reproducibility-fraud cooldown on a hotkey and its coldkey.
+         */
+        ModelTrainingPenaltyView: {
+            /** Coldkey */
+            coldkey?: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Hotkey */
+            hotkey: string;
+            /** Id */
+            id: number;
+            /** Reason */
+            reason: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Until
+             * Format: date-time
+             */
+            until: string;
+        };
+        /** ModelTrainingPerSeedScore */
+        ModelTrainingPerSeedScore: {
+            /** Holdout Score */
+            holdout_score: number;
+            /** Public Score */
+            public_score: number;
+            /** Score */
+            score: number;
+            /** Seed */
+            seed: number;
+        };
+        /** ModelTrainingReferenceWork */
+        ModelTrainingReferenceWork: {
+            /** King Scores */
+            king_scores?: {
+                [key: string]: number;
+            };
+            /** King Submission Id */
+            king_submission_id?: string | null;
+            /** Pending Bases */
+            pending_bases?: string[];
+            /** Season */
+            season?: number | null;
+        };
+        /** ModelTrainingResultRequest */
+        ModelTrainingResultRequest: {
+            /** Components */
+            components?: {
+                [key: string]: number;
+            };
+            /** Evaluated Weights Sha256 */
+            evaluated_weights_sha256?: string | null;
+            /** Gpu Sku */
+            gpu_sku: string;
+            /** Holdout Score */
+            holdout_score: number;
+            /** Kl Tok */
+            kl_tok?: number | null;
+            /**
+             * Lease Id
+             * Format: uuid
+             */
+            lease_id: string;
+            /** Merged Weights Sha256 */
+            merged_weights_sha256?: string | null;
+            /** Paired Z */
+            paired_z?: number | null;
+            /** Per Seed */
+            per_seed: components["schemas"]["ModelTrainingPerSeedScore"][];
+            /** Probe Kl Tok */
+            probe_kl_tok?: number | null;
+            /** Public Score */
+            public_score: number;
+            /** Recitation Share */
+            recitation_share?: number | null;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /** Score */
+            score: number;
+            /** Scorer Id */
+            scorer_id: string;
+            /** Scorer Version */
+            scorer_version: string;
+            /**
+             * Training Score Version
+             * @default 1
+             */
+            training_score_version: number;
+        };
+        /** ModelTrainingResultResponse */
+        ModelTrainingResultResponse: {
+            /** Eligible */
+            eligible: boolean;
+            /** Next Work Kind */
+            next_work_kind?: ("train_and_eval" | "eval_only" | "verify_spot_check" | "verify_full_retrain") | null;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /** Score */
+            score: number;
+            /** Season */
+            season: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "leased" | "scored" | "verified" | "failed" | "abandoned";
+            /** Submission Status */
+            submission_status?: ("screening" | "queued" | "scored" | "rejected" | "superseded") | null;
+            /** Verification Status */
+            verification_status?: ("not_required" | "pending" | "verified" | "skipped" | "failed") | null;
+            /**
+             * Work Kind
+             * @default train_and_eval
+             * @enum {string}
+             */
+            work_kind: "train_and_eval" | "eval_only" | "verify_spot_check" | "verify_full_retrain";
+        };
+        /** ModelTrainingRunSummary */
+        ModelTrainingRunSummary: {
+            /** Attempts */
+            attempts: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Eligible
+             * @default false
+             */
+            eligible: boolean;
+            /** Fault */
+            fault?: string | null;
+            /** Finished At */
+            finished_at?: string | null;
+            /** Gpu Sku */
+            gpu_sku?: string | null;
+            /** Holdout Score */
+            holdout_score?: number | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "submission" | "reference";
+            /** Kl Tok */
+            kl_tok?: number | null;
+            /** Paired Z */
+            paired_z?: number | null;
+            /** Public Score */
+            public_score?: number | null;
+            /** Recitation Share */
+            recitation_share?: number | null;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /** Score */
+            score?: number | null;
+            /** Season */
+            season: number;
+            /** Started At */
+            started_at?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "leased" | "scored" | "verified" | "failed" | "abandoned";
+            /**
+             * Work Kind
+             * @default train_and_eval
+             * @enum {string}
+             */
+            work_kind: "train_and_eval" | "eval_only" | "verify_spot_check" | "verify_full_retrain";
+        };
+        /** ModelTrainingScorerHeartbeatView */
+        ModelTrainingScorerHeartbeatView: {
+            /**
+             * First Seen At
+             * Format: date-time
+             */
+            first_seen_at: string;
+            /** Gpu Sku */
+            gpu_sku?: string | null;
+            /** Last Poll */
+            last_poll: string;
+            /**
+             * Last Seen At
+             * Format: date-time
+             */
+            last_seen_at: string;
+            /** Live */
+            live: boolean;
+            /** Scorer Id */
+            scorer_id: string;
+            /** Scorer Version */
+            scorer_version?: string | null;
+        };
+        /** ModelTrainingSeasonListResponse */
+        ModelTrainingSeasonListResponse: {
+            /** Seasons */
+            seasons: components["schemas"]["ModelTrainingSeasonView"][];
+        };
+        /** ModelTrainingSeasonView */
+        ModelTrainingSeasonView: {
+            /** Bench Version */
+            bench_version: number;
+            /** Closed At */
+            closed_at?: string | null;
+            /**
+             * Closes At
+             * Format: date-time
+             */
+            closes_at: string;
+            /** Gpu Sku */
+            gpu_sku?: string | null;
+            /** King Scores */
+            king_scores?: {
+                [key: string]: number;
+            };
+            /** King Submission Id */
+            king_submission_id?: string | null;
+            /** Open Block */
+            open_block: number;
+            /** Open Block Hash */
+            open_block_hash: string;
+            /**
+             * Opened At
+             * Format: date-time
+             */
+            opened_at: string;
+            /** Revealed Secret */
+            revealed_secret?: string | null;
+            /** Season */
+            season: number;
+            /** Secret Commitment */
+            secret_commitment: string;
+            /** Seed Strings */
+            seed_strings: string[];
+            /** Seeds */
+            seeds: number[];
+            /** Settings Revision */
+            settings_revision: number;
+            /** Training Score Version */
+            training_score_version: number;
+        };
+        /**
+         * ModelTrainingSettings
+         * @description Complete ``model_training`` competition policy stored per revision.
+         */
+        ModelTrainingSettings: {
+            /**
+             * Admission Fee Microusd
+             * @default 2000000
+             */
+            admission_fee_microusd: number;
+            /**
+             * Admission Fee Mode
+             * @default off
+             * @enum {string}
+             */
+            admission_fee_mode: "off" | "ditto_credits";
+            /** Attestation Image Allowlist */
+            attestation_image_allowlist?: string[];
+            /** Attestation Public Keys */
+            attestation_public_keys?: components["schemas"]["TrainingAttestationKey"][];
+            /**
+             * Attested Sandbox Enabled
+             * @default false
+             */
+            attested_sandbox_enabled: boolean;
+            /**
+             * Audit Sample Rate
+             * @default 0.05
+             */
+            audit_sample_rate: number;
+            /** Base Allowlist */
+            base_allowlist?: components["schemas"]["ModelTrainingBase"][];
+            /**
+             * Bench Version
+             * @default 19
+             */
+            bench_version: number;
+            /**
+             * Crown Margin
+             * @default 0.015
+             */
+            crown_margin: number;
+            /**
+             * Embargo Hours
+             * @default 24
+             */
+            embargo_hours: number;
+            /**
+             * Fraud Cooldown Seconds
+             * @default 2592000
+             */
+            fraud_cooldown_seconds: number;
+            /**
+             * Lease Ttl Seconds
+             * @default 14400
+             */
+            lease_ttl_seconds: number;
+            /**
+             * Max Attempts
+             * @default 3
+             */
+            max_attempts: number;
+            /**
+             * Max Dataset Bytes
+             * @default 536870912
+             */
+            max_dataset_bytes: number;
+            /**
+             * Max Dataset Overlap
+             * @default 0.85
+             */
+            max_dataset_overlap: number;
+            /**
+             * Max Examples
+             * @default 50000
+             */
+            max_examples: number;
+            /**
+             * Max Kl Tok
+             * @default 0.25
+             */
+            max_kl_tok: number;
+            /**
+             * Max Lora Rank
+             * @default 64
+             */
+            max_lora_rank: number;
+            /**
+             * Max Recitation Share
+             * @default 0.05
+             */
+            max_recitation_share: number;
+            /**
+             * Max Seq Len
+             * @default 16384
+             */
+            max_seq_len: number;
+            /**
+             * Max Stages
+             * @default 5
+             */
+            max_stages: number;
+            /**
+             * Max Total Bytes
+             * @default 6442450944
+             */
+            max_total_bytes: number;
+            /**
+             * Max Total Steps
+             * @default 2000
+             */
+            max_total_steps: number;
+            /**
+             * Min Crown Z
+             * @default 1.96
+             */
+            min_crown_z: number;
+            /**
+             * Min Kl Tok
+             * @default 0.0014
+             */
+            min_kl_tok: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /**
+             * Optimistic Eval Enabled
+             * @default false
+             */
+            optimistic_eval_enabled: boolean;
+            /**
+             * Pol Max Loss Delta
+             * @default 0.1
+             */
+            pol_max_loss_delta: number;
+            /**
+             * Pol Max Rel L2
+             * @default 0.1
+             */
+            pol_max_rel_l2: number;
+            /**
+             * Pol Max Segment Steps
+             * @default 100
+             */
+            pol_max_segment_steps: number;
+            /**
+             * Pol Min Cosine
+             * @default 0.98
+             */
+            pol_min_cosine: number;
+            /**
+             * Pol Segments
+             * @default 3
+             */
+            pol_segments: number;
+            /** Rank Shares */
+            rank_shares?: number[];
+            /**
+             * Repro Max Kl Tok
+             * @default 0.02
+             */
+            repro_max_kl_tok: number;
+            /**
+             * Repro Score Tolerance
+             * @default 0.02
+             */
+            repro_score_tolerance: number;
+            /**
+             * Require Ditto Account Link
+             * @default true
+             */
+            require_ditto_account_link: boolean;
+            /**
+             * Season Days
+             * @default 7
+             */
+            season_days: number;
+            /**
+             * Upload Cooldown Seconds
+             * @default 21600
+             */
+            upload_cooldown_seconds: number;
+            /**
+             * Verification Mode
+             * @default spot_check_then_full_crown
+             * @enum {string}
+             */
+            verification_mode: "spot_check_then_full_crown" | "spot_check_only" | "full_retrain";
+        };
+        /** ModelTrainingSettingsRevisionView */
+        ModelTrainingSettingsRevisionView: {
+            /** Actor */
+            actor: string;
+            /** Checksum */
+            checksum: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Parent Revision */
+            parent_revision: number;
+            /** Reason */
+            reason: string;
+            /** Revision */
+            revision: number;
+            /** Scope */
+            scope: string;
+            settings: components["schemas"]["ModelTrainingSettings"];
+            /**
+             * Settings Valid
+             * @default true
+             */
+            settings_valid: boolean;
+        };
+        /** ModelTrainingSpotCheckResultRequest */
+        ModelTrainingSpotCheckResultRequest: {
+            /** Gpu Sku */
+            gpu_sku: string;
+            /**
+             * Lease Id
+             * Format: uuid
+             */
+            lease_id: string;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /** Scorer Id */
+            scorer_id: string;
+            /** Scorer Version */
+            scorer_version: string;
+            /** Segments */
+            segments: components["schemas"]["ModelTrainingSpotCheckSegmentResult"][];
+        };
+        /** ModelTrainingSpotCheckResultResponse */
+        ModelTrainingSpotCheckResultResponse: {
+            /** Next Work Kind */
+            next_work_kind?: ("train_and_eval" | "eval_only" | "verify_spot_check" | "verify_full_retrain") | null;
+            /** Passed */
+            passed: boolean;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "leased" | "scored" | "verified" | "failed" | "abandoned";
+            /**
+             * Submission Status
+             * @enum {string}
+             */
+            submission_status: "screening" | "queued" | "scored" | "rejected" | "superseded";
+            /**
+             * Verification Status
+             * @enum {string}
+             */
+            verification_status: "not_required" | "pending" | "verified" | "skipped" | "failed";
+        };
+        /**
+         * ModelTrainingSpotCheckSegment
+         * @description One Proof-of-Learning segment the scorer must replay and compare.
+         *
+         *     ``start_path`` is ``None`` when the segment starts from step 0 (a fresh
+         *     LoRA on the season's King); otherwise the scorer loads that committed
+         *     checkpoint, replays steps ``start_step+1..end_step`` with the recipe's
+         *     deterministic data order, and compares the result with ``end_path``.
+         */
+        ModelTrainingSpotCheckSegment: {
+            /** Committed Loss */
+            committed_loss: number;
+            /** End Path */
+            end_path: string;
+            /** End Sha256 */
+            end_sha256: string;
+            /** End Step */
+            end_step: number;
+            /** Index */
+            index: number;
+            /** Stage */
+            stage: string;
+            /** Start Path */
+            start_path?: string | null;
+            /** Start Sha256 */
+            start_sha256?: string | null;
+            /** Start Step */
+            start_step: number;
+        };
+        /** ModelTrainingSpotCheckSegmentResult */
+        ModelTrainingSpotCheckSegmentResult: {
+            /** Cosine */
+            cosine: number;
+            /** End Step */
+            end_step: number;
+            /** Kl Tok */
+            kl_tok?: number | null;
+            /** Loss Delta */
+            loss_delta: number;
+            /** Rel L2 */
+            rel_l2: number;
+            /** Start Step */
+            start_step: number;
+        };
+        /** ModelTrainingSubmissionListResponse */
+        ModelTrainingSubmissionListResponse: {
+            /** Submissions */
+            submissions: components["schemas"]["ModelTrainingSubmissionSummary"][];
+            /** Total */
+            total: number;
+        };
+        /** ModelTrainingSubmissionRequest */
+        ModelTrainingSubmissionRequest: {
+            /** Hf Repo */
+            hf_repo: string;
+            /** Hotkey */
+            hotkey: string;
+            /** Manifest Raw */
+            manifest_raw: string;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /**
+             * Nonce
+             * Format: uuid
+             */
+            nonce: string;
+            /** Revision */
+            revision: string;
+            /** Signature */
+            signature: string;
+            /** Ts */
+            ts: number;
+        };
+        /** ModelTrainingSubmissionResponse */
+        ModelTrainingSubmissionResponse: {
+            credit_charge?: components["schemas"]["ModelTrainingCreditChargeView"] | null;
+            submission: components["schemas"]["ModelTrainingSubmissionSummary"];
+        };
+        /**
+         * ModelTrainingSubmissionSummary
+         * @description Public/miner summary (hides private repo/dataset until crowned & released).
+         */
+        ModelTrainingSubmissionSummary: {
+            /** Audit Selected */
+            audit_selected?: boolean | null;
+            /** Base Id */
+            base_id: string;
+            /** Canonical Bundle Sha256 */
+            canonical_bundle_sha256?: string | null;
+            /** Canonical Dataset Sha256 */
+            canonical_dataset_sha256?: string | null;
+            /** Canonical Recipe Sha256 */
+            canonical_recipe_sha256?: string | null;
+            /** Commitment Block */
+            commitment_block: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Crowned At */
+            crowned_at?: string | null;
+            /** Crowned Season */
+            crowned_season?: number | null;
+            /** Dataset Bytes */
+            dataset_bytes: number;
+            /** Example Count */
+            example_count?: number | null;
+            /** Hotkey */
+            hotkey: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "recipe_data" | "recipe_data_weights";
+            latest_run?: components["schemas"]["ModelTrainingRunSummary"] | null;
+            /** Public Hf Repo */
+            public_hf_repo?: string | null;
+            /** Public Revision */
+            public_revision?: string | null;
+            /** Reject Reason */
+            reject_reason?: string | null;
+            /** Release At */
+            release_at?: string | null;
+            /**
+             * Release Status
+             * @default private
+             * @enum {string}
+             */
+            release_status: "private" | "embargoed" | "released";
+            /** Released At */
+            released_at?: string | null;
+            /** Stage Count */
+            stage_count?: number | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "screening" | "queued" | "scored" | "rejected" | "superseded";
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Target Role
+             * @enum {string}
+             */
+            target_role: "executor" | "cpm" | "docpointer" | "tools_head";
+            /** Total Bytes */
+            total_bytes: number;
+            /** Total Steps */
+            total_steps?: number | null;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /**
+             * Verification Lane
+             * @default retrain
+             * @enum {string}
+             */
+            verification_lane: "retrain" | "optimistic" | "attested";
+            /**
+             * Verification Status
+             * @default not_required
+             * @enum {string}
+             */
+            verification_status: "not_required" | "pending" | "verified" | "skipped" | "failed";
+        };
+        /** ModelTrainingUploadTerms */
+        ModelTrainingUploadTerms: {
+            /** Accepting Submissions */
+            accepting_submissions: boolean;
+            /** Admission Fee Microusd */
+            admission_fee_microusd: number;
+            /**
+             * Admission Fee Mode
+             * @enum {string}
+             */
+            admission_fee_mode: "off" | "ditto_credits";
+            /** Attestation Image Allowlist */
+            attestation_image_allowlist?: string[];
+            /** Attestation Public Keys */
+            attestation_public_keys?: components["schemas"]["TrainingAttestationKey"][];
+            /**
+             * Attestation Schema
+             * @default ditto-training-attestation-v1
+             */
+            attestation_schema: string;
+            /**
+             * Attested Sandbox Enabled
+             * @default false
+             */
+            attested_sandbox_enabled: boolean;
+            /**
+             * Audit Sample Rate
+             * @default 0
+             */
+            audit_sample_rate: number;
+            /** Bases */
+            bases: components["schemas"]["ModelTrainingBase"][];
+            /**
+             * Commitment Prefix
+             * @default dmt1:
+             */
+            commitment_prefix: string;
+            /** Crown Margin */
+            crown_margin: number;
+            /** Embargo Hours */
+            embargo_hours: number;
+            /**
+             * Fraud Cooldown Seconds
+             * @default 0
+             */
+            fraud_cooldown_seconds: number;
+            /** King Submission Id */
+            king_submission_id?: string | null;
+            /**
+             * Manifest Schema
+             * @default ditto-model-training-manifest-v1
+             */
+            manifest_schema: string;
+            /** Max Dataset Bytes */
+            max_dataset_bytes: number;
+            /** Max Dataset Overlap */
+            max_dataset_overlap: number;
+            /** Max Examples */
+            max_examples: number;
+            /** Max Kl Tok */
+            max_kl_tok: number;
+            /** Max Lora Rank */
+            max_lora_rank: number;
+            /** Max Recitation Share */
+            max_recitation_share: number;
+            /** Max Seq Len */
+            max_seq_len: number;
+            /** Max Stages */
+            max_stages: number;
+            /** Max Total Bytes */
+            max_total_bytes: number;
+            /** Max Total Steps */
+            max_total_steps: number;
+            /** Min Crown Z */
+            min_crown_z: number;
+            /** Min Kl Tok */
+            min_kl_tok: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /**
+             * Optimistic Eval Enabled
+             * @default false
+             */
+            optimistic_eval_enabled: boolean;
+            /**
+             * Pol Max Segment Steps
+             * @default 100
+             */
+            pol_max_segment_steps: number;
+            /**
+             * Recipe Schema
+             * @default ditto-training-recipe-v1
+             */
+            recipe_schema: string;
+            /** Require Ditto Account Link */
+            require_ditto_account_link: boolean;
+            /** Season */
+            season?: number | null;
+            /**
+             * Signature Domain
+             * @default ditto-model-training-v1
+             */
+            signature_domain: string;
+            /** Upload Cooldown Seconds */
+            upload_cooldown_seconds: number;
+            /**
+             * Verification Mode
+             * @default spot_check_then_full_crown
+             * @enum {string}
+             */
+            verification_mode: "spot_check_then_full_crown" | "spot_check_only" | "full_retrain";
+        };
+        /**
+         * ModelTrainingVerificationSpec
+         * @description What a verification run compares against (verify_* work kinds).
+         */
+        ModelTrainingVerificationSpec: {
+            /** Segments */
+            segments?: components["schemas"]["ModelTrainingSpotCheckSegment"][];
+            /** Source Run Id */
+            source_run_id?: string | null;
+            /** Source Score */
+            source_score?: number | null;
+            /** Submitted Weights Sha256 */
+            submitted_weights_sha256?: string | null;
+        };
+        /** ModelTrainingWorkItem */
+        ModelTrainingWorkItem: {
+            base: components["schemas"]["ModelTrainingBase"];
+            /** Generate Seeds */
+            generate_seeds: number[];
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "submission" | "reference";
+            /** King Submission Id */
+            king_submission_id?: string | null;
+            /**
+             * Lease Expires At
+             * Format: date-time
+             */
+            lease_expires_at: string;
+            /**
+             * Lease Id
+             * Format: uuid
+             */
+            lease_id: string;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /** Season */
+            season: number;
+            /** Seed Strings */
+            seed_strings: string[];
+            /** Seeds */
+            seeds: number[];
+            settings: components["schemas"]["ModelTrainingWorkSettings"];
+            submission?: components["schemas"]["ModelTrainingWorkSubmission"] | null;
+            /** Training Score Version */
+            training_score_version: number;
+            verification?: components["schemas"]["ModelTrainingVerificationSpec"] | null;
+            /**
+             * Work Kind
+             * @default train_and_eval
+             * @enum {string}
+             */
+            work_kind: "train_and_eval" | "eval_only" | "verify_spot_check" | "verify_full_retrain";
+        };
+        /** ModelTrainingWorkSettings */
+        ModelTrainingWorkSettings: {
+            /** Bench Version */
+            bench_version: number;
+            /** Crown Margin */
+            crown_margin: number;
+            /** Max Kl Tok */
+            max_kl_tok: number;
+            /** Max Lora Rank */
+            max_lora_rank: number;
+            /** Max Recitation Share */
+            max_recitation_share: number;
+            /** Max Seq Len */
+            max_seq_len: number;
+            /** Max Total Steps */
+            max_total_steps: number;
+            /** Min Crown Z */
+            min_crown_z: number;
+            /** Min Kl Tok */
+            min_kl_tok: number;
+            /**
+             * Pol Max Loss Delta
+             * @default 0.1
+             */
+            pol_max_loss_delta: number;
+            /**
+             * Pol Max Rel L2
+             * @default 0.1
+             */
+            pol_max_rel_l2: number;
+            /**
+             * Pol Min Cosine
+             * @default 0.98
+             */
+            pol_min_cosine: number;
+            /**
+             * Repro Max Kl Tok
+             * @default 0.02
+             */
+            repro_max_kl_tok: number;
+            /**
+             * Repro Score Tolerance
+             * @default 0.02
+             */
+            repro_score_tolerance: number;
+        };
+        /** ModelTrainingWorkSubmission */
+        ModelTrainingWorkSubmission: {
+            /** Base Id */
+            base_id: string;
+            /** Canonical Dataset Sha256 */
+            canonical_dataset_sha256?: string | null;
+            /** Canonical Recipe Sha256 */
+            canonical_recipe_sha256?: string | null;
+            /** Hf Repo */
+            hf_repo: string;
+            /** Hotkey */
+            hotkey: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "recipe_data" | "recipe_data_weights";
+            /** Manifest */
+            manifest: {
+                [key: string]: unknown;
+            };
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Recipe */
+            recipe?: {
+                [key: string]: unknown;
+            } | null;
+            /** Revision */
+            revision: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Target Role
+             * @enum {string}
+             */
+            target_role: "executor" | "cpm" | "docpointer" | "tools_head";
+            /**
+             * Verification Lane
+             * @default retrain
+             * @enum {string}
+             */
+            verification_lane: "retrain" | "optimistic" | "attested";
+            /** Weights Sha256 */
+            weights_sha256?: string | null;
         };
         /**
          * NameClaimEndorsementView
@@ -30429,6 +41985,35 @@ export interface components {
              */
             nonce: string;
             proof: components["schemas"]["NameClaimProof"];
+        };
+        /**
+         * NodeStatusResponse
+         * @description What the node's own status screen shows (Desktop, CLI).
+         */
+        NodeStatusResponse: {
+            current_window?: components["schemas"]["WindowSummary"] | null;
+            /** Held Bytes */
+            held_bytes: number;
+            /** Held Objects */
+            held_objects: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow";
+            /** Node Id */
+            node_id: string;
+            /**
+             * Payouts
+             * @default none
+             * @constant
+             */
+            payouts: "none";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "suspended" | "retired";
         };
         /**
          * ObservedComponentIdentity
@@ -30672,6 +42257,12 @@ export interface components {
             run_id: string;
             /** Validator Hotkey */
             validator_hotkey: string;
+            /** Void Detail */
+            void_detail?: string | null;
+            /** Void Disposition */
+            void_disposition?: string | null;
+            /** Void Request Id */
+            void_request_id?: string | null;
         };
         /** OutageSweepError */
         OutageSweepError: {
@@ -31223,6 +42814,60 @@ export interface components {
              */
             scope: "plagiarism-screening-only";
         };
+        /** PaidReadmissionRow */
+        PaidReadmissionRow: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Agent Name */
+            agent_name?: string | null;
+            /** Amount Rao */
+            amount_rao: number;
+            /** Bench Version */
+            bench_version: number;
+            /** Block Hash */
+            block_hash: string;
+            /** Credit Audit */
+            credit_audit?: {
+                [key: string]: unknown;
+            } | null;
+            /** Credit Expires At */
+            credit_expires_at?: string | null;
+            /** Credit Spent */
+            credit_spent?: boolean | null;
+            /** Extrinsic Index */
+            extrinsic_index: number;
+            /**
+             * Funding
+             * @enum {string}
+             */
+            funding: "fresh" | "credit";
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "admitted" | "credited";
+            /**
+             * Recorded At
+             * Format: date-time
+             */
+            recorded_at: string;
+            /** Refusal Reason */
+            refusal_reason?: string | null;
+            /** Rollout Id */
+            rollout_id?: string | null;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
         /** PanelCaseResult */
         PanelCaseResult: {
             /** Case Id */
@@ -31263,6 +42908,1966 @@ export interface components {
             reveal_round: number;
             /** Validator Hotkey */
             validator_hotkey: string;
+        };
+        /** PollResponse */
+        PollResponse: {
+            /** Assignments */
+            assignments: components["schemas"]["Assignment"][];
+            /** Challenges */
+            challenges: components["schemas"]["Challenge"][];
+            limits: components["schemas"]["LaneLimits"];
+            /** Next Poll Seconds */
+            next_poll_seconds: number;
+            /** Revocations */
+            revocations: string[];
+            /** Server Time */
+            server_time: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "suspended" | "retired";
+            /** Window Index */
+            window_index: number;
+        };
+        /**
+         * PopiBlindComparison
+         * @description Counts from a comparison where graders did not know which side was which.
+         */
+        PopiBlindComparison: {
+            /** Off Preferred */
+            off_preferred: number;
+            /** On Preferred */
+            on_preferred: number;
+            /**
+             * Ties
+             * @default 0
+             */
+            ties: number;
+        };
+        /**
+         * PopiBucketUtilization
+         * @description Per-bucket active innovation load, target capacity, and burn breakdown.
+         */
+        PopiBucketUtilization: {
+            /**
+             * Active Load
+             * @default 0
+             */
+            active_load: number;
+            /**
+             * Burned Bps
+             * @default 0
+             */
+            burned_bps: number;
+            /**
+             * Paid Bps
+             * @default 0
+             */
+            paid_bps: number;
+            /**
+             * Target
+             * @default 1
+             */
+            target: number;
+            /**
+             * Utilization
+             * @default 0
+             */
+            utilization: number;
+        };
+        /** PopiCapabilityPage */
+        PopiCapabilityPage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["PopiCapabilityRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /**
+         * PopiCapabilityRow
+         * @description Public Shipped-Capabilities Catalog entry.
+         */
+        PopiCapabilityRow: {
+            /** Blog Post Url */
+            blog_post_url: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Generator Semver */
+            generator_semver?: string | null;
+            /**
+             * Shipped At
+             * Format: date-time
+             */
+            shipped_at: string;
+            /** Slug */
+            slug: string;
+            /** Summary */
+            summary: string;
+            /** Title */
+            title: string;
+            /**
+             * Track
+             * @enum {string}
+             */
+            track: "agent" | "generator" | "mac_runner_security";
+        };
+        /** PopiCapabilityUpsertRequest */
+        PopiCapabilityUpsertRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Blog Post Url */
+            blog_post_url: string;
+            /** Generator Semver */
+            generator_semver?: string | null;
+            /** Shipped At */
+            shipped_at?: string | null;
+            /** Slug */
+            slug: string;
+            /** Summary */
+            summary: string;
+            /** Title */
+            title: string;
+            /**
+             * Track
+             * @enum {string}
+             */
+            track: "agent" | "generator" | "mac_runner_security";
+        };
+        /**
+         * PopiCathedralCostBreakdown
+         * @description Cathedral evaluation attestation cost in the selected window.
+         */
+        PopiCathedralCostBreakdown: {
+            /** Accepted Bundles Count */
+            accepted_bundles_count: number;
+            /** Bundles Count */
+            bundles_count: number;
+            /** Total Cost Microusd */
+            total_cost_microusd: number;
+            /** Unmetered Bundles Count */
+            unmetered_bundles_count: number;
+        };
+        /**
+         * PopiCouncilBillingModeCost
+         * @description Council LLM usage and cost grouped by billing mode.
+         */
+        PopiCouncilBillingModeCost: {
+            /** Billing Mode */
+            billing_mode: string;
+            /** Cash Cost Microusd */
+            cash_cost_microusd: number;
+            /** Completion Tokens */
+            completion_tokens: number;
+            /** Metered Votes */
+            metered_votes: number;
+            /** Prompt Tokens */
+            prompt_tokens: number;
+            /** Reasoning Tokens */
+            reasoning_tokens: number;
+            /** Total Cost Microusd */
+            total_cost_microusd: number;
+            /** Unmetered Votes */
+            unmetered_votes: number;
+            /** Votes */
+            votes: number;
+        };
+        /**
+         * PopiCouncilCostBreakdown
+         * @description PoPI Multi-Model Council LLM usage, cash spend, and unmetered coverage.
+         */
+        PopiCouncilCostBreakdown: {
+            /** By Billing Mode */
+            by_billing_mode?: components["schemas"]["PopiCouncilBillingModeCost"][];
+            /** By Model Family */
+            by_model_family?: components["schemas"]["PopiCouncilModelFamilyCost"][];
+            /** Cash Cost Microusd */
+            cash_cost_microusd: number;
+            /** Completion Tokens */
+            completion_tokens: number;
+            /** Evaluations Count */
+            evaluations_count: number;
+            /** Metered Votes */
+            metered_votes: number;
+            /** Prompt Tokens */
+            prompt_tokens: number;
+            /** Reasoning Tokens */
+            reasoning_tokens: number;
+            /** Total Cost Microusd */
+            total_cost_microusd: number;
+            /** Total Votes */
+            total_votes: number;
+            /** Unmetered Votes */
+            unmetered_votes: number;
+        };
+        /**
+         * PopiCouncilLoopRuntime
+         * @description Health and last-tick observability for the automated PoPI council loop.
+         */
+        PopiCouncilLoopRuntime: {
+            /**
+             * Api Key Configured
+             * @default false
+             */
+            api_key_configured: boolean;
+            /**
+             * Backoff Count
+             * @default 0
+             */
+            backoff_count: number;
+            /**
+             * Concurrency
+             * @default 3
+             */
+            concurrency: number;
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Interval Seconds
+             * @default 30
+             */
+            interval_seconds: number;
+            /** Last Skip Reason */
+            last_skip_reason?: string | null;
+            /** Last Tick Counters */
+            last_tick_counters?: {
+                [key: string]: number;
+            };
+            /** Last Tick Error */
+            last_tick_error?: string | null;
+            /** Last Tick Finished At */
+            last_tick_finished_at?: string | null;
+            /** Last Tick Started At */
+            last_tick_started_at?: string | null;
+            /**
+             * Max Per Tick
+             * @default 10
+             */
+            max_per_tick: number;
+            /**
+             * Running
+             * @default false
+             */
+            running: boolean;
+        };
+        /**
+         * PopiCouncilModelFamilyCost
+         * @description Council LLM usage and cost grouped by model family.
+         */
+        PopiCouncilModelFamilyCost: {
+            /** Cash Cost Microusd */
+            cash_cost_microusd: number;
+            /** Completion Tokens */
+            completion_tokens: number;
+            /** Metered Votes */
+            metered_votes: number;
+            /** Model Family */
+            model_family: string;
+            /** Prompt Tokens */
+            prompt_tokens: number;
+            /** Reasoning Tokens */
+            reasoning_tokens: number;
+            /** Total Cost Microusd */
+            total_cost_microusd: number;
+            /** Unmetered Votes */
+            unmetered_votes: number;
+            /** Votes */
+            votes: number;
+        };
+        /**
+         * PopiCouncilVerdictSummary
+         * @description Sanitized council verdict stored on a PoPI/PoBI receipt.
+         */
+        PopiCouncilVerdictSummary: {
+            /**
+             * Consensus
+             * @enum {string}
+             */
+            consensus: "unanimous_accept" | "tiebreaker_accept" | "human_override";
+            /** Notes */
+            notes?: string | null;
+            /** Votes */
+            votes?: components["schemas"]["PopiCouncilVote"][];
+        };
+        /**
+         * PopiCouncilVote
+         * @description One independent model family's blind rubric evaluation.
+         */
+        PopiCouncilVote: {
+            /** Billing Mode */
+            billing_mode?: ("hosted_openrouter" | "direct_provider_key" | "manual_local") | null;
+            /** Completion Tokens */
+            completion_tokens?: number | null;
+            /** Cost Microusd */
+            cost_microusd?: number | null;
+            /** Cost Source */
+            cost_source?: ("provider_usage_cost" | "rate_card_estimate" | "included_quota" | "manual_local" | "unmetered") | null;
+            /** Generalizability */
+            generalizability: number;
+            /** Impact Tier */
+            impact_tier?: ("T1" | "T2" | "T3") | null;
+            /** Latency Ms */
+            latency_ms?: number | null;
+            /** Model Family */
+            model_family: string;
+            /** Model Id */
+            model_id: string;
+            /** Novelty */
+            novelty: number;
+            /** Product Fit */
+            product_fit: number;
+            /** Prompt Tokens */
+            prompt_tokens?: number | null;
+            /** Provider Cost Microusd */
+            provider_cost_microusd?: number | null;
+            /** Rationale */
+            rationale: string;
+            /** Reasoning Tokens */
+            reasoning_tokens?: number | null;
+            /** Total Tokens */
+            total_tokens?: number | null;
+            /**
+             * Verdict
+             * @enum {string}
+             */
+            verdict: "accept" | "reject";
+        };
+        /**
+         * PopiDailyRunRate
+         * @description Daily run-rate figures over one comparison period.
+         */
+        PopiDailyRunRate: {
+            /** Daily Fees Rao */
+            daily_fees_rao: number;
+            /** Daily Fees Usd Micros */
+            daily_fees_usd_micros?: number | null;
+            /** Daily Hosted Inference Actual Microusd */
+            daily_hosted_inference_actual_microusd: number;
+            /** Daily Hosted Inference Ledger Microusd */
+            daily_hosted_inference_ledger_microusd: number;
+            /**
+             * Window End
+             * Format: date-time
+             */
+            window_end: string;
+            /** Window Hours */
+            window_hours: number;
+            /**
+             * Window Start
+             * Format: date-time
+             */
+            window_start: string;
+        };
+        /**
+         * PopiDeferredScoringLiability
+         * @description Estimated remaining inference liability for paid-but-unscored submissions.
+         */
+        PopiDeferredScoringLiability: {
+            /** Agent Median Cost Microusd */
+            agent_median_cost_microusd: number;
+            /** Basis Note */
+            basis_note: string;
+            /** Estimated Agent Liability Microusd */
+            estimated_agent_liability_microusd: number;
+            /** Estimated Generator Liability Microusd */
+            estimated_generator_liability_microusd: number;
+            /** Generator Median Cost Microusd */
+            generator_median_cost_microusd: number;
+            /** Paid Unscored Agents Count */
+            paid_unscored_agents_count: number;
+            /** Paid Unscored Generators Count */
+            paid_unscored_generators_count: number;
+            /** Total Estimated Liability Microusd */
+            total_estimated_liability_microusd: number;
+        };
+        /**
+         * PopiEconomicsSnapshot
+         * @description Authoritative Postgres-backed SN118 & PoPI unit-economics report.
+         */
+        PopiEconomicsSnapshot: {
+            deferred_liability: components["schemas"]["PopiDeferredScoringLiability"];
+            fee_revenue: components["schemas"]["PopiFeeRevenueBreakdown"];
+            fixed_infra: components["schemas"]["PopiFixedInfraCostBreakdown"];
+            net_profit: components["schemas"]["PopiNetProfitMetrics"];
+            popi_context: components["schemas"]["PopiEmissionsContext"];
+            /** Popi Enforced At */
+            popi_enforced_at?: string | null;
+            pre_vs_post_popi: components["schemas"]["PopiPrePostComparison"];
+            /** Tao Usd */
+            tao_usd?: number | null;
+            /** Tao Usd Observed At */
+            tao_usd_observed_at?: string | null;
+            /**
+             * Tao Usd Source
+             * @enum {string}
+             */
+            tao_usd_source: "operator_override" | "live_spot" | "unavailable";
+            variable_costs: components["schemas"]["PopiVariableCostBreakdown"];
+            variable_profit: components["schemas"]["PopiProfitMetrics"];
+            /**
+             * Window
+             * @enum {string}
+             */
+            window: "since_popi_enforce" | "7h" | "24h" | "7d" | "30d" | "custom";
+            /**
+             * Window End
+             * Format: date-time
+             */
+            window_end: string;
+            /** Window Hours */
+            window_hours: number;
+            /**
+             * Window Start
+             * Format: date-time
+             */
+            window_start: string;
+        };
+        /**
+         * PopiEmissionsContext
+         * @description Current PoPI mode, dynamic burn, and active receipt counts.
+         */
+        PopiEmissionsContext: {
+            /** Active Agent Receipts */
+            active_agent_receipts: number;
+            /** Active Generator Receipts */
+            active_generator_receipts: number;
+            /** Active Security Receipts */
+            active_security_receipts: number;
+            /** Council Loop Enabled */
+            council_loop_enabled: boolean;
+            /** Effective Burn Bps */
+            effective_burn_bps: number;
+            /** Gate Slice Active Submissions */
+            gate_slice_active_submissions: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
+        };
+        /** PopiEvaluationPage */
+        PopiEvaluationPage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["PopiEvaluationRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /**
+         * PopiEvaluationRecordRequest
+         * @description Record a Stage-1 Researchability Gate result, council votes, or rejection.
+         */
+        PopiEvaluationRecordRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Cited Blog Url */
+            cited_blog_url?: string | null;
+            /** Cited Submission Id */
+            cited_submission_id?: string | null;
+            /** Council Billing Mode */
+            council_billing_mode?: ("hosted_openrouter" | "direct_provider_key" | "manual_local") | null;
+            /** Council Votes */
+            council_votes?: components["schemas"]["PopiCouncilVote"][];
+            /** Disclosure Channel */
+            disclosure_channel?: ("public" | "private_advisory_or_encrypted_submission") | null;
+            /**
+             * Fix Merged
+             * @default false
+             */
+            fix_merged: boolean;
+            /** Gate Slice Eligible */
+            gate_slice_eligible?: boolean | null;
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Override Status */
+            override_status?: ("accepted" | "rejected" | "needs_tiebreaker" | "needs_human_review" | "gate_only") | null;
+            /** Override Tier */
+            override_tier?: ("T1" | "T2" | "T3") | null;
+            /** Public Rationale */
+            public_rationale?: string | null;
+            /** Rejection Code */
+            rejection_code?: ("BELOW_RESEARCHABILITY_GATE" | "ALREADY_SHIPPED_IN_PRODUCT" | "OVERFIT_OR_BENCH_SPECIFIC" | "NO_MATERIAL_NOVELTY" | "HARNESS_ONLY_OPTIMIZATION") | null;
+            /** Reproducible Poc Required */
+            reproducible_poc_required?: boolean | null;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Stage1 Gate Passed */
+            stage1_gate_passed: boolean;
+            /** Stage1 Score */
+            stage1_score?: number | null;
+            /** Submission Id */
+            submission_id: string;
+            /** Target Repo */
+            target_repo?: string | null;
+            /**
+             * Track
+             * @enum {string}
+             */
+            track: "agent" | "generator" | "mac_runner_security";
+        };
+        /**
+         * PopiEvaluationRetryRequest
+         * @description Supersede an existing evaluation row so ``popi_council_loop`` re-evaluates it.
+         */
+        PopiEvaluationRetryRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Reason */
+            reason: string;
+        };
+        /** PopiEvaluationRow */
+        PopiEvaluationRow: {
+            /** Cited Blog Url */
+            cited_blog_url?: string | null;
+            /** Cited Submission Id */
+            cited_submission_id?: string | null;
+            /** Council Billing Mode */
+            council_billing_mode?: ("hosted_openrouter" | "direct_provider_key" | "manual_local" | "mixed") | null;
+            /**
+             * Council Completion Tokens
+             * @default 0
+             */
+            council_completion_tokens: number;
+            /**
+             * Council Cost Microusd
+             * @default 0
+             */
+            council_cost_microusd: number;
+            /**
+             * Council Metered Votes
+             * @default 0
+             */
+            council_metered_votes: number;
+            /**
+             * Council Prompt Tokens
+             * @default 0
+             */
+            council_prompt_tokens: number;
+            /**
+             * Council Reasoning Tokens
+             * @default 0
+             */
+            council_reasoning_tokens: number;
+            /**
+             * Council Status
+             * @enum {string}
+             */
+            council_status: "accepted" | "rejected" | "needs_tiebreaker" | "needs_human_review" | "gate_only";
+            /**
+             * Council Unmetered Votes
+             * @default 0
+             */
+            council_unmetered_votes: number;
+            /** Council Votes */
+            council_votes?: components["schemas"]["PopiCouncilVote"][];
+            /** Disclosure Channel */
+            disclosure_channel?: ("public" | "private_advisory_or_encrypted_submission") | null;
+            /**
+             * Evaluated At
+             * Format: date-time
+             */
+            evaluated_at: string;
+            /**
+             * Evaluation Id
+             * Format: uuid
+             */
+            evaluation_id: string;
+            /**
+             * Fix Merged
+             * @default false
+             */
+            fix_merged: boolean;
+            /** Gate Slice Eligible */
+            gate_slice_eligible: boolean;
+            /** Impact */
+            impact?: components["schemas"]["PopiImpactSummary"][];
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Public Rationale */
+            public_rationale?: string | null;
+            /** Recommended Tier */
+            recommended_tier?: ("T1" | "T2" | "T3") | null;
+            /** Recorded By */
+            recorded_by: string;
+            /**
+             * Redacted For Responsible Disclosure
+             * @default false
+             */
+            redacted_for_responsible_disclosure: boolean;
+            /** Rejection Code */
+            rejection_code?: ("BELOW_RESEARCHABILITY_GATE" | "ALREADY_SHIPPED_IN_PRODUCT" | "OVERFIT_OR_BENCH_SPECIFIC" | "NO_MATERIAL_NOVELTY" | "HARNESS_ONLY_OPTIMIZATION") | null;
+            /**
+             * Reproducible Poc Required
+             * @default false
+             */
+            reproducible_poc_required: boolean;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Stage1 Gate Passed */
+            stage1_gate_passed: boolean;
+            /** Stage1 Score */
+            stage1_score?: number | null;
+            /** Submission Id */
+            submission_id: string;
+            /** Superseded At */
+            superseded_at?: string | null;
+            /** Superseded By */
+            superseded_by?: string | null;
+            /** Superseded Reason */
+            superseded_reason?: string | null;
+            /** Target Repo */
+            target_repo?: string | null;
+            /**
+             * Track
+             * @enum {string}
+             */
+            track: "agent" | "generator" | "mac_runner_security";
+        };
+        /**
+         * PopiFeeRevenueBreakdown
+         * @description Exact on-chain submission fee revenue and buyback-burn deduction.
+         */
+        PopiFeeRevenueBreakdown: {
+            /** Agent Uploads Count */
+            agent_uploads_count: number;
+            /** Agent Uploads Rao */
+            agent_uploads_rao: number;
+            /** Buyback Obligation Rao */
+            buyback_obligation_rao: number;
+            /** Buyback Obligation Usd Micros */
+            buyback_obligation_usd_micros?: number | null;
+            /** Generator Uploads Count */
+            generator_uploads_count: number;
+            /** Generator Uploads Rao */
+            generator_uploads_rao: number;
+            /** Net Retained Fees Rao */
+            net_retained_fees_rao: number;
+            /** Net Retained Fees Tao */
+            net_retained_fees_tao: number;
+            /** Net Retained Fees Usd Micros */
+            net_retained_fees_usd_micros?: number | null;
+            /**
+             * Other Count
+             * @default 0
+             */
+            other_count: number;
+            /**
+             * Other Rao
+             * @default 0
+             */
+            other_rao: number;
+            /** Readmissions Count */
+            readmissions_count: number;
+            /** Readmissions Rao */
+            readmissions_rao: number;
+            /** Total Fees Rao */
+            total_fees_rao: number;
+            /** Total Fees Tao */
+            total_fees_tao: number;
+            /** Total Fees Usd Micros */
+            total_fees_usd_micros?: number | null;
+        };
+        /**
+         * PopiFixedInfraCostBreakdown
+         * @description Operator fixed infrastructure cost prorated to the selected window.
+         */
+        PopiFixedInfraCostBreakdown: {
+            /** Configured */
+            configured: boolean;
+            /** Items */
+            items?: components["schemas"]["InfraCostItem"][];
+            /** Monthly Total Usd Micros */
+            monthly_total_usd_micros: number;
+            /** Prorated Window Usd Micros */
+            prorated_window_usd_micros: number;
+            /** Revision */
+            revision: number;
+        };
+        /**
+         * PopiHostedInferenceCostBreakdown
+         * @description Lane-by-lane hosted inference grant spend in the selected window.
+         */
+        PopiHostedInferenceCostBreakdown: {
+            /** By Purpose */
+            by_purpose?: components["schemas"]["InferenceGrantCostGroup"][];
+            /** Chat Calls */
+            chat_calls: number;
+            /** Chat Completion Tokens */
+            chat_completion_tokens: number;
+            /** Chat Cost Microusd */
+            chat_cost_microusd: number;
+            /** Chat Prompt Tokens */
+            chat_prompt_tokens: number;
+            /** Decision Calls */
+            decision_calls: number;
+            /** Decision Cost Microusd */
+            decision_cost_microusd: number;
+            /** Decision Tokens */
+            decision_tokens: number;
+            /** Embedding Calls */
+            embedding_calls: number;
+            /** Embedding Cost Microusd */
+            embedding_cost_microusd: number;
+            /** Embedding Tokens */
+            embedding_tokens: number;
+            /** Grants Count */
+            grants_count: number;
+            /** Ledger Cost Microusd */
+            ledger_cost_microusd: number;
+            /** Miner Paid Seed Cost Microusd */
+            miner_paid_seed_cost_microusd: number;
+            /** Platform Actual Cost Microusd */
+            platform_actual_cost_microusd: number;
+            /** Seed Chat Miner Paid Calls */
+            seed_chat_miner_paid_calls: number;
+            /** Seed Chat Miner Paid Cost Microusd */
+            seed_chat_miner_paid_cost_microusd: number;
+            /** Seed Chat Miner Paid Tokens */
+            seed_chat_miner_paid_tokens: number;
+            /** Seed Chat Platform Calls */
+            seed_chat_platform_calls: number;
+            /** Seed Chat Platform Cost Microusd */
+            seed_chat_platform_cost_microusd: number;
+            /** Seed Chat Platform Tokens */
+            seed_chat_platform_tokens: number;
+        };
+        /** PopiImpactRecordPage */
+        PopiImpactRecordPage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["PopiImpactRecordRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /**
+         * PopiImpactRecordRequest
+         * @description Append one on/off result. The server decides the outcome from the numbers.
+         *
+         *     ``off_value``, ``on_value`` and the interval of ``on_value - off_value`` are
+         *     fractions where higher is better. Public endpoints show the outcome label
+         *     only. Everything else stays in Backroom.
+         */
+        PopiImpactRecordRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            blind_comparison?: components["schemas"]["PopiBlindComparison"] | null;
+            /** Code Revision */
+            code_revision: string;
+            /**
+             * Confidence Level
+             * @default 0.95
+             */
+            confidence_level: number;
+            /** Confirmation */
+            confirmation: string;
+            /** Correction Reason */
+            correction_reason?: string | null;
+            /** Eval Set Commitment */
+            eval_set_commitment: string;
+            /** Evaluation Id */
+            evaluation_id?: string | null;
+            /** Feature Slug */
+            feature_slug?: string | null;
+            /** Interval High */
+            interval_high: number;
+            /** Interval Low */
+            interval_low: number;
+            /** Metric */
+            metric: string;
+            /** Off Value */
+            off_value: number;
+            /** On Value */
+            on_value: number;
+            /** Receipt Id */
+            receipt_id?: string | null;
+            /** Sample Size */
+            sample_size: number;
+            /** Supersedes Id */
+            supersedes_id?: string | null;
+        };
+        /**
+         * PopiImpactRecordRow
+         * @description One stored on/off result with the thresholds that decided its outcome.
+         */
+        PopiImpactRecordRow: {
+            /** Blind Off Preferred */
+            blind_off_preferred?: number | null;
+            /** Blind On Preferred */
+            blind_on_preferred?: number | null;
+            /**
+             * Blind Result
+             * @enum {string}
+             */
+            blind_result: "preferred" | "no_clear_preference" | "not_run";
+            /** Blind Ties */
+            blind_ties?: number | null;
+            /** Code Revision */
+            code_revision: string;
+            /** Confidence Level */
+            confidence_level: number;
+            /** Correction Reason */
+            correction_reason?: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Effect */
+            effect: number;
+            /** Eval Set Commitment */
+            eval_set_commitment: string;
+            /** Evaluation Id */
+            evaluation_id?: string | null;
+            /** Feature Slug */
+            feature_slug: string;
+            /**
+             * Impact Record Id
+             * Format: uuid
+             */
+            impact_record_id: string;
+            /** Interval High */
+            interval_high: number;
+            /** Interval Low */
+            interval_low: number;
+            /** Label */
+            label: string;
+            /** Metric */
+            metric: string;
+            /** Mintable */
+            mintable: boolean;
+            /** Off Value */
+            off_value: number;
+            /** On Value */
+            on_value: number;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "gain" | "neutral" | "harm" | "not_measured";
+            /** Outcome Detail */
+            outcome_detail: string;
+            /** Receipt Id */
+            receipt_id?: string | null;
+            /** Recorded By */
+            recorded_by: string;
+            /** Sample Size */
+            sample_size: number;
+            /** Settings Version */
+            settings_version: number;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Submission Id */
+            submission_id: string;
+            /** Superseded By Id */
+            superseded_by_id?: string | null;
+            /** Supersedes Id */
+            supersedes_id?: string | null;
+            thresholds: components["schemas"]["PopiImpactThresholds"];
+        };
+        /**
+         * PopiImpactSummary
+         * @description Public impact label for one agent feature. Details stay in Backroom.
+         */
+        PopiImpactSummary: {
+            /** Feature Slug */
+            feature_slug?: string | null;
+            /**
+             * Label
+             * @default Impact not measured
+             */
+            label: string;
+            /**
+             * Outcome
+             * @default not_measured
+             * @enum {string}
+             */
+            outcome: "gain" | "neutral" | "harm" | "not_measured";
+        };
+        /**
+         * PopiImpactThresholds
+         * @description Thresholds for the agent receipt impact rule.
+         *
+         *     The subnet owner approved these defaults on 2026-12-23. ``owner_confirmed``
+         *     stays ``False`` until an operator records that approval in the audited
+         *     settings. Values are fractions, so ``0.02`` means 2 points.
+         */
+        PopiImpactThresholds: {
+            /**
+             * Max Neutral Drop
+             * @description Drop a neutral result must rule out.
+             * @default 0.01
+             */
+            max_neutral_drop: number;
+            /**
+             * Min Blind Comparisons
+             * @description Fewest blind comparisons.
+             * @default 100
+             */
+            min_blind_comparisons: number;
+            /**
+             * Min Blind Preference
+             * @description Share that must prefer the feature.
+             * @default 0.6
+             */
+            min_blind_preference: number;
+            /**
+             * Min Confidence Level
+             * @description Lowest accepted interval level.
+             * @default 0.95
+             */
+            min_confidence_level: number;
+            /**
+             * Min Gain
+             * @description Smallest effect called a gain.
+             * @default 0.02
+             */
+            min_gain: number;
+            /**
+             * Min Sample Size
+             * @description Fewest on/off pairs that count.
+             * @default 1000
+             */
+            min_sample_size: number;
+            /**
+             * Owner Confirmed
+             * @description The subnet owner approved these numbers.
+             * @default false
+             */
+            owner_confirmed: boolean;
+        };
+        /**
+         * PopiMinerWeightRow
+         * @description Per-miner weight breakdown across the 4 PoPI emission buckets.
+         */
+        PopiMinerWeightRow: {
+            /** Active Agent Receipts */
+            active_agent_receipts: number;
+            /** Active Generator Receipts */
+            active_generator_receipts: number;
+            /**
+             * Active Security Receipts
+             * @default 0
+             */
+            active_security_receipts: number;
+            /** Agent Popi Weight */
+            agent_popi_weight: number;
+            /** Gate Slice Submissions */
+            gate_slice_submissions: number;
+            /** Gate Slice Weight */
+            gate_slice_weight: number;
+            /** Generator Pobi Weight */
+            generator_pobi_weight: number;
+            /** Miner Coldkey */
+            miner_coldkey?: string | null;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /**
+             * Security Popi Weight
+             * @default 0
+             */
+            security_popi_weight: number;
+            /** Total Weight */
+            total_weight: number;
+        };
+        /**
+         * PopiNetProfitMetrics
+         * @description Fully-loaded net profit after prorated fixed infrastructure costs.
+         */
+        PopiNetProfitMetrics: {
+            /** Excludes Unconfigured Fixed Infra */
+            excludes_unconfigured_fixed_infra: boolean;
+            /** Net Margin Actual Bps */
+            net_margin_actual_bps?: number | null;
+            /** Net Margin Ledger Bps */
+            net_margin_ledger_bps?: number | null;
+            /** Net Profit Actual Usd Micros */
+            net_profit_actual_usd_micros?: number | null;
+            /** Net Profit Ledger Usd Micros */
+            net_profit_ledger_usd_micros?: number | null;
+        };
+        /**
+         * PopiPendingCandidate
+         * @description One Stage-1 gate-passing submission awaiting PoPI council evaluation.
+         */
+        PopiPendingCandidate: {
+            /** Agent Name */
+            agent_name?: string | null;
+            /** Agent Version */
+            agent_version?: number | null;
+            /**
+             * Finalized At
+             * Format: date-time
+             */
+            finalized_at: string;
+            /** Generator Module */
+            generator_module?: string | null;
+            /** Generator Name */
+            generator_name?: string | null;
+            /**
+             * Is Retry
+             * @default false
+             */
+            is_retry: boolean;
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Prior Superseded Evaluation Ids */
+            prior_superseded_evaluation_ids?: string[];
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Stage1 Score */
+            stage1_score: number;
+            /** Submission Id */
+            submission_id: string;
+            /** Submitted At */
+            submitted_at?: string | null;
+            /**
+             * Track
+             * @enum {string}
+             */
+            track: "agent" | "generator" | "mac_runner_security";
+        };
+        /**
+         * PopiPendingCandidatePage
+         * @description Read-only feed of pending Stage-1 gate-passing PoPI council candidates.
+         */
+        PopiPendingCandidatePage: {
+            /** Agent Gate Quality Floor */
+            agent_gate_quality_floor: number;
+            /** Agent Stage1 Quorum */
+            agent_stage1_quorum: number;
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
+            /** Council Loop Enabled */
+            council_loop_enabled: boolean;
+            /** Count */
+            count: number;
+            /** Gate Window Days */
+            gate_window_days: number;
+            /** Generator Gate Discrimination Floor */
+            generator_gate_discrimination_floor: number;
+            /**
+             * Has More
+             * @default false
+             */
+            has_more: boolean;
+            /** Items */
+            items: components["schemas"]["PopiPendingCandidate"][];
+            /** Limit */
+            limit: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
+            /** Next Cursor */
+            next_cursor?: string | null;
+        };
+        /**
+         * PopiPrePostComparison
+         * @description Trailing 7d pre-PoPI vs post-PoPI daily run-rate comparison.
+         */
+        PopiPrePostComparison: {
+            /** Available */
+            available: boolean;
+            /** Daily Fees Pct Change */
+            daily_fees_pct_change?: number | null;
+            /** Daily Hosted Inference Actual Pct Change */
+            daily_hosted_inference_actual_pct_change?: number | null;
+            /** Daily Hosted Inference Ledger Pct Change */
+            daily_hosted_inference_ledger_pct_change?: number | null;
+            post_popi?: components["schemas"]["PopiDailyRunRate"] | null;
+            pre_popi?: components["schemas"]["PopiDailyRunRate"] | null;
+        };
+        /**
+         * PopiProfitMetrics
+         * @description Variable profit and margin (basis points) on actual and ledger bases.
+         */
+        PopiProfitMetrics: {
+            /** Variable Margin Actual Bps */
+            variable_margin_actual_bps?: number | null;
+            /** Variable Margin Ledger Bps */
+            variable_margin_ledger_bps?: number | null;
+            /** Variable Profit Actual Usd Micros */
+            variable_profit_actual_usd_micros?: number | null;
+            /** Variable Profit Ledger Usd Micros */
+            variable_profit_ledger_usd_micros?: number | null;
+        };
+        /**
+         * PopiPublicLeaderboardResponse
+         * @description Public time-tapered PoPI / PoBI lifetime leaderboard.
+         */
+        PopiPublicLeaderboardResponse: {
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
+            /** Bucket Shares Bps */
+            bucket_shares_bps: {
+                [key: string]: number;
+            };
+            /** Bucket Utilization */
+            bucket_utilization?: {
+                [key: string]: components["schemas"]["PopiBucketUtilization"];
+            };
+            /**
+             * Burn Fraction
+             * @default 0
+             */
+            burn_fraction: number;
+            /**
+             * Effective Burn Bps
+             * @default 0
+             */
+            effective_burn_bps: number;
+            /** Entries */
+            entries: components["schemas"]["PopiMinerWeightRow"][];
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
+            security_track_policy?: components["schemas"]["PopiSecurityTrackPolicy"];
+            /**
+             * Taper Curve
+             * @enum {string}
+             */
+            taper_curve: "power_law" | "exponential";
+            /** Taper Half Life Days */
+            taper_half_life_days: number;
+            /** Taper Power P */
+            taper_power_p: number;
+            /** Taper Tau Days */
+            taper_tau_days: number;
+            /** Tier Credits */
+            tier_credits: {
+                [key: string]: number;
+            };
+            /** Total Active Receipts */
+            total_active_receipts: number;
+            /** Total Capabilities */
+            total_capabilities: number;
+            /** Track Instructions */
+            track_instructions?: {
+                [key: string]: components["schemas"]["PopiTrackInstruction"];
+            };
+        };
+        /**
+         * PopiPublicTrackManifest
+         * @description Self-describing per-track competition manifest for agents and human miners.
+         */
+        PopiPublicTrackManifest: {
+            /**
+             * Active Load
+             * @default 0
+             */
+            active_load: number;
+            /**
+             * Active Receipts
+             * @default 0
+             */
+            active_receipts: number;
+            /** Bucket Key */
+            bucket_key: string;
+            /**
+             * Burned Bps
+             * @default 0
+             */
+            burned_bps: number;
+            /** Capabilities Url */
+            capabilities_url: string;
+            /**
+             * Disclosure Channel
+             * @default public
+             * @enum {string}
+             */
+            disclosure_channel: "public" | "private_advisory_or_encrypted_submission";
+            /** Focus Areas */
+            focus_areas?: string[];
+            /** How To Submit */
+            how_to_submit?: string[];
+            /**
+             * Instructions Markdown
+             * @default
+             */
+            instructions_markdown: string;
+            /**
+             * Paid Bps
+             * @default 0
+             */
+            paid_bps: number;
+            /** Receipts Url */
+            receipts_url: string;
+            /**
+             * Reproducible Poc Required
+             * @default false
+             */
+            reproducible_poc_required: boolean;
+            /** Share Bps */
+            share_bps: number;
+            /** Skill Repo Url */
+            skill_repo_url?: string | null;
+            /** Skill Url */
+            skill_url: string;
+            /** Submission Channel */
+            submission_channel: string;
+            /** Submission Url */
+            submission_url?: string | null;
+            /** Summary */
+            summary: string;
+            /**
+             * Target Credits
+             * @default 1
+             */
+            target_credits: number;
+            /** Target Repos */
+            target_repos?: string[];
+            /** Tier Credits */
+            tier_credits?: {
+                [key: string]: number;
+            };
+            /** Title */
+            title: string;
+            /**
+             * Track
+             * @enum {string}
+             */
+            track: "agent" | "generator" | "mac_runner_security";
+            /**
+             * Utilization
+             * @default 0
+             */
+            utilization: number;
+        };
+        /**
+         * PopiPublicTracksResponse
+         * @description Agent- and human-friendly discovery manifest across all SN118 PoPI tracks.
+         */
+        PopiPublicTracksResponse: {
+            /** Agent Gate Quality Floor */
+            agent_gate_quality_floor: number;
+            /**
+             * Already Shipped Capabilities Url
+             * @default /api/v1/public/popi/capabilities
+             */
+            already_shipped_capabilities_url: string;
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
+            /**
+             * Burn Fraction
+             * @default 0
+             */
+            burn_fraction: number;
+            /**
+             * Effective Burn Bps
+             * @default 0
+             */
+            effective_burn_bps: number;
+            /**
+             * Evaluations Url Template
+             * @default /api/v1/public/popi/evaluations/{submission_id}
+             */
+            evaluations_url_template: string;
+            /** Gate Window Days */
+            gate_window_days: number;
+            /** Generator Gate Discrimination Floor */
+            generator_gate_discrimination_floor: number;
+            /**
+             * Github Link Url
+             * @default https://dittobench.ai/reviews
+             */
+            github_link_url: string;
+            impact_thresholds?: components["schemas"]["PopiImpactThresholds"];
+            /**
+             * Leaderboard Url
+             * @default /api/v1/public/popi/leaderboard
+             */
+            leaderboard_url: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
+            /**
+             * Receipts Url
+             * @default /api/v1/public/popi/receipts
+             */
+            receipts_url: string;
+            /**
+             * Security Policy Url
+             * @default /api/v1/public/popi/security-policy
+             */
+            security_policy_url: string;
+            /**
+             * Taper Curve
+             * @enum {string}
+             */
+            taper_curve: "power_law" | "exponential";
+            /** Taper Half Life Days */
+            taper_half_life_days: number;
+            /** Taper Power P */
+            taper_power_p: number;
+            /** Taper Tau Days */
+            taper_tau_days: number;
+            /** Tier Credits */
+            tier_credits?: {
+                [key: string]: number;
+            };
+            /** Tracks */
+            tracks: components["schemas"]["PopiPublicTrackManifest"][];
+            /** Tracks By Id */
+            tracks_by_id: {
+                [key: string]: components["schemas"]["PopiPublicTrackManifest"];
+            };
+        };
+        /**
+         * PopiReceiptMintRequest
+         * @description Mint a signed PoPI / PoBI receipt and auto-update the capability catalog.
+         */
+        PopiReceiptMintRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Blog Post Url */
+            blog_post_url: string;
+            /** Confirmation */
+            confirmation: string;
+            council_verdict: components["schemas"]["PopiCouncilVerdictSummary"];
+            /** Disclosure Channel */
+            disclosure_channel?: ("public" | "private_advisory_or_encrypted_submission") | null;
+            /** Feature Slug */
+            feature_slug: string;
+            /** Feature Summary */
+            feature_summary: string;
+            /** Feature Title */
+            feature_title: string;
+            /** Generator Semver */
+            generator_semver?: string | null;
+            /** Impact Override Confirmation */
+            impact_override_confirmation?: string | null;
+            /** Impact Override Reason */
+            impact_override_reason?: string | null;
+            /**
+             * Impact Tier
+             * @enum {string}
+             */
+            impact_tier: "T1" | "T2" | "T3";
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Private Merge Attestation Sha */
+            private_merge_attestation_sha: string;
+            /** Shipped At */
+            shipped_at?: string | null;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Submission Id */
+            submission_id: string;
+            /** Target Repo */
+            target_repo?: string | null;
+            /**
+             * Track
+             * @enum {string}
+             */
+            track: "agent" | "generator" | "mac_runner_security";
+        };
+        /** PopiReceiptPage */
+        PopiReceiptPage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["PopiReceiptRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /** PopiReceiptRevokeRequest */
+        PopiReceiptRevokeRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Reason */
+            reason: string;
+        };
+        /**
+         * PopiReceiptRow
+         * @description Verifiable PoPI / PoBI receipt (public proof, opaque private merge hash).
+         */
+        PopiReceiptRow: {
+            /** Blog Post Url */
+            blog_post_url: string;
+            /** Council Verdict Json */
+            council_verdict_json: {
+                [key: string]: unknown;
+            };
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Current Effective Credit */
+            current_effective_credit: number;
+            /** Current Taper */
+            current_taper: number;
+            /** Disclosure Channel */
+            disclosure_channel?: ("public" | "private_advisory_or_encrypted_submission") | null;
+            /** Feature Slug */
+            feature_slug: string;
+            /** Feature Summary */
+            feature_summary: string;
+            /** Feature Title */
+            feature_title: string;
+            /** Generator Semver */
+            generator_semver?: string | null;
+            impact?: components["schemas"]["PopiImpactSummary"] | null;
+            /**
+             * Impact Override
+             * @default false
+             */
+            impact_override: boolean;
+            /** Impact Override Reason */
+            impact_override_reason?: string | null;
+            /** Impact Record Id */
+            impact_record_id?: string | null;
+            /**
+             * Impact Tier
+             * @enum {string}
+             */
+            impact_tier: "T1" | "T2" | "T3";
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Minted By */
+            minted_by: string;
+            /** Private Merge Attestation Sha */
+            private_merge_attestation_sha: string;
+            /**
+             * Receipt Id
+             * Format: uuid
+             */
+            receipt_id: string;
+            /** Revocation Reason */
+            revocation_reason?: string | null;
+            /** Revoked At */
+            revoked_at?: string | null;
+            /**
+             * Shipped At
+             * Format: date-time
+             */
+            shipped_at: string;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Submission Id */
+            submission_id: string;
+            /** Target Repo */
+            target_repo?: string | null;
+            /** Tier Credit */
+            tier_credit: number;
+            /**
+             * Track
+             * @enum {string}
+             */
+            track: "agent" | "generator" | "mac_runner_security";
+        };
+        /**
+         * PopiSecurityRubricTier
+         * @description One severity tier in the PoPI mac_runner_security pentest rubric.
+         */
+        PopiSecurityRubricTier: {
+            /** Credits */
+            credits: number;
+            /** Severity */
+            severity: string;
+            /** Summary */
+            summary: string;
+            /**
+             * Tier
+             * @enum {string}
+             */
+            tier: "T1" | "T2" | "T3";
+        };
+        /**
+         * PopiSecurityTrackPolicy
+         * @description Authoritative PoPI policy & responsible disclosure rules for security track.
+         */
+        PopiSecurityTrackPolicy: {
+            /**
+             * Disclosure Channel
+             * @default private_advisory_or_encrypted_submission
+             * @enum {string}
+             */
+            disclosure_channel: "public" | "private_advisory_or_encrypted_submission";
+            /**
+             * Private Until Fix Merged
+             * @default true
+             */
+            private_until_fix_merged: boolean;
+            /**
+             * Reproducible Poc Required
+             * @default true
+             */
+            reproducible_poc_required: boolean;
+            /**
+             * Target Repo
+             * @default ditto-assistant/mac-runner
+             */
+            target_repo: string;
+            /** Target Repos */
+            target_repos?: string[];
+            /** Tier Rubric */
+            tier_rubric?: components["schemas"]["PopiSecurityRubricTier"][];
+            /**
+             * Title
+             * @default Mac Runner Security & Pentest
+             */
+            title: string;
+            /**
+             * Track
+             * @default mac_runner_security
+             * @constant
+             */
+            track: "mac_runner_security";
+        };
+        /** PopiSettingsAuditRow */
+        PopiSettingsAuditRow: {
+            /** Actor */
+            actor: string;
+            /** After */
+            after: {
+                [key: string]: unknown;
+            };
+            /** Before */
+            before: {
+                [key: string]: unknown;
+            };
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Id */
+            id: number;
+            /** Reason */
+            reason: string;
+            /** Version */
+            version: number;
+        };
+        /**
+         * PopiSettingsUpdate
+         * @description CAS-guarded operator mutation of PoPI policy settings.
+         */
+        PopiSettingsUpdate: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Version */
+            expected_version: number;
+            /** Reason */
+            reason: string;
+            settings: components["schemas"]["PopiSettingsValues"];
+        };
+        /**
+         * PopiSettingsValues
+         * @description Complete operator-controlled PoPI policy stored in ``popi_settings``.
+         */
+        PopiSettingsValues: {
+            /**
+             * Agent Gate Quality Floor
+             * @default 0.7
+             */
+            agent_gate_quality_floor: number;
+            /**
+             * Agent Popi Share Bps
+             * @default 6400
+             */
+            agent_popi_share_bps: number;
+            /**
+             * Agent Stage1 Quorum
+             * @default 3
+             */
+            agent_stage1_quorum: number;
+            /**
+             * Agent Target Active Credits
+             * @default 10
+             */
+            agent_target_active_credits: number;
+            /**
+             * Council Loop Enabled
+             * @default true
+             */
+            council_loop_enabled: boolean;
+            /**
+             * Disable Continual Retests
+             * @default false
+             */
+            disable_continual_retests: boolean;
+            /**
+             * Disable Dueling Seasons
+             * @default false
+             */
+            disable_dueling_seasons: boolean;
+            /**
+             * Disable Top5 Confirmations
+             * @default false
+             */
+            disable_top5_confirmations: boolean;
+            /**
+             * Gate Slice Share Bps
+             * @default 1200
+             */
+            gate_slice_share_bps: number;
+            /**
+             * Gate Target Active Submissions
+             * @default 5
+             */
+            gate_target_active_submissions: number;
+            /**
+             * Gate Window Days
+             * @default 14
+             */
+            gate_window_days: number;
+            /**
+             * Generator Gate Discrimination Floor
+             * @default 0.15
+             */
+            generator_gate_discrimination_floor: number;
+            /**
+             * Generator Pobi Share Bps
+             * @default 1600
+             */
+            generator_pobi_share_bps: number;
+            /**
+             * Generator Target Active Credits
+             * @default 4
+             */
+            generator_target_active_credits: number;
+            /**
+             * Hybrid Popi Share Bps
+             * @default 5000
+             */
+            hybrid_popi_share_bps: number;
+            impact_thresholds?: components["schemas"]["PopiImpactThresholds"];
+            /**
+             * Min Burn Bps
+             * @default 0
+             */
+            min_burn_bps: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
+            /**
+             * Security Popi Share Bps
+             * @default 800
+             */
+            security_popi_share_bps: number;
+            /**
+             * Security Target Active Credits
+             * @default 4
+             */
+            security_target_active_credits: number;
+            /** Security Target Repos */
+            security_target_repos?: string[];
+            /**
+             * Single Pass Generator Gate
+             * @default false
+             */
+            single_pass_generator_gate: boolean;
+            /**
+             * Taper Curve
+             * @default power_law
+             * @enum {string}
+             */
+            taper_curve: "power_law" | "exponential";
+            /**
+             * Taper Half Life Days
+             * @default 45
+             */
+            taper_half_life_days: number;
+            /**
+             * Taper Power P
+             * @default 1.5
+             */
+            taper_power_p: number;
+            /**
+             * Taper Tau Days
+             * @default 30
+             */
+            taper_tau_days: number;
+            /** Tier Credits */
+            tier_credits?: {
+                [key: string]: number;
+            };
+            /** Track Instructions */
+            track_instructions?: {
+                [key: string]: components["schemas"]["PopiTrackInstruction"];
+            };
+        };
+        /**
+         * PopiSettingsView
+         * @description Read view of the current PoPI policy singleton.
+         */
+        PopiSettingsView: {
+            /** Confirmation Hint */
+            confirmation_hint: string;
+            settings: components["schemas"]["PopiSettingsValues"];
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+            /** Version */
+            version: number;
+        };
+        /**
+         * PopiStatusResponse
+         * @description Unified Backroom MCP observability view for the PoPI migration.
+         */
+        PopiStatusResponse: {
+            /** Accepted Unminted Count */
+            accepted_unminted_count: number;
+            /** Active Agent Receipts */
+            active_agent_receipts: number;
+            /** Active Generator Receipts */
+            active_generator_receipts: number;
+            /**
+             * Active Security Receipts
+             * @default 0
+             */
+            active_security_receipts: number;
+            /**
+             * Agent Receipts Impact Not Measured
+             * @default 0
+             */
+            agent_receipts_impact_not_measured: number;
+            /**
+             * Agent Receipts Impact Override
+             * @default 0
+             */
+            agent_receipts_impact_override: number;
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
+            /** Bucket Utilization */
+            bucket_utilization?: {
+                [key: string]: components["schemas"]["PopiBucketUtilization"];
+            };
+            /**
+             * Burn Fraction
+             * @default 0
+             */
+            burn_fraction: number;
+            /** Capabilities Count */
+            capabilities_count: number;
+            council_loop?: components["schemas"]["PopiCouncilLoopRuntime"] | null;
+            /** Effective Bucket Shares */
+            effective_bucket_shares: {
+                [key: string]: number;
+            };
+            /**
+             * Effective Burn Bps
+             * @default 0
+             */
+            effective_burn_bps: number;
+            /** Gate Slice Active Submissions */
+            gate_slice_active_submissions: number;
+            /** Pending Human Review Count */
+            pending_human_review_count: number;
+            /** Pending Tiebreaker Count */
+            pending_tiebreaker_count: number;
+            /** Recent Audit */
+            recent_audit: components["schemas"]["PopiSettingsAuditRow"][];
+            /** Revoked Receipts */
+            revoked_receipts: number;
+            security_track_policy?: components["schemas"]["PopiSecurityTrackPolicy"];
+            settings_view: components["schemas"]["PopiSettingsView"];
+            /** Shadow L1 Distance */
+            shadow_l1_distance: number;
+            /** Shadow Vs Live Diff */
+            shadow_vs_live_diff: components["schemas"]["PopiWeightDiffEntry"][];
+            /** Top Miners */
+            top_miners: components["schemas"]["PopiMinerWeightRow"][];
+        };
+        /**
+         * PopiTrackInstruction
+         * @description Operator-editable per-track competition guide for agents and human miners.
+         */
+        PopiTrackInstruction: {
+            /** Focus Areas */
+            focus_areas?: string[];
+            /** How To Submit */
+            how_to_submit?: string[];
+            /**
+             * Instructions Markdown
+             * @default
+             */
+            instructions_markdown: string;
+            /** Skill Repo Url */
+            skill_repo_url?: string | null;
+            /** Submission Channel */
+            submission_channel: string;
+            /** Submission Url */
+            submission_url?: string | null;
+            /** Summary */
+            summary: string;
+            /** Title */
+            title: string;
+        };
+        /**
+         * PopiVariableCostBreakdown
+         * @description Unified variable costs across hosted inference, council LLM, and Cathedral.
+         */
+        PopiVariableCostBreakdown: {
+            cathedral_eval: components["schemas"]["PopiCathedralCostBreakdown"];
+            council_llm: components["schemas"]["PopiCouncilCostBreakdown"];
+            hosted_inference: components["schemas"]["PopiHostedInferenceCostBreakdown"];
+            /** Total Variable Cost Actual Microusd */
+            total_variable_cost_actual_microusd: number;
+            /** Total Variable Cost Ledger Microusd */
+            total_variable_cost_ledger_microusd: number;
+        };
+        /**
+         * PopiWeightDiffEntry
+         * @description Per-hotkey comparison between shadow/PoPI weights and live KOTH weights.
+         */
+        PopiWeightDiffEntry: {
+            /** Delta */
+            delta: number;
+            /** Live Weight */
+            live_weight: number;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Popi Weight */
+            popi_weight: number;
+        };
+        /**
+         * PopiWeightEnvelope
+         * @description Compact deterministic PoPI policy + weight vector served on ``LedgerResponse``.
+         *
+         *     Omitted (``None``) when ``mode == "off"`` and all cost-cut toggles are
+         *     ``False`` so the legacy scoring ledger wire is byte-identical on deploy.
+         */
+        PopiWeightEnvelope: {
+            /**
+             * Agent Stage1 Quorum
+             * @default 3
+             */
+            agent_stage1_quorum: number;
+            /** As Of */
+            as_of?: string | null;
+            /** Bucket Utilization */
+            bucket_utilization?: {
+                [key: string]: components["schemas"]["PopiBucketUtilization"];
+            };
+            /**
+             * Burn Fraction
+             * @default 0
+             */
+            burn_fraction: number;
+            /**
+             * Disable Continual Retests
+             * @default false
+             */
+            disable_continual_retests: boolean;
+            /**
+             * Disable Dueling Seasons
+             * @default false
+             */
+            disable_dueling_seasons: boolean;
+            /**
+             * Disable Top5 Confirmations
+             * @default false
+             */
+            disable_top5_confirmations: boolean;
+            /**
+             * Effective Burn Bps
+             * @default 0
+             */
+            effective_burn_bps: number;
+            /**
+             * Hybrid Popi Share Bps
+             * @default 5000
+             */
+            hybrid_popi_share_bps: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "hybrid" | "enforce";
+            /**
+             * Settings Version
+             * @default 0
+             */
+            settings_version: number;
+            /**
+             * Single Pass Generator Gate
+             * @default false
+             */
+            single_pass_generator_gate: boolean;
+            /** Weights */
+            weights?: {
+                [key: string]: number;
+            };
         };
         /**
          * PrevGenCarryoverSettings
@@ -31817,6 +45422,8 @@ export interface components {
              * @description Version of the matched submission; null when it is legacy.
              */
             duplicate_version?: number | null;
+            /** @description Set only on an 'era_changed' row: the submission belongs to an earlier bench version the active one does not admit, so it does not compete there, with the miner's next step. Derived at read time from the queue's own admission predicate, so it clears by itself when the row is admitted. */
+            era_change?: components["schemas"]["PublicEraChange"] | null;
             /**
              * Hold Failure Code
              * @description The agreed machine cause behind an 'operator_hold', when every remaining slot reports the same one, drawn from the same allowlist as a validation attempt's failure_code. Null is the ordinary case and means the cause is mixed, unnamed or stale: the row is unattributed rather than proven to be a fleet failure, and must not be described as one.
@@ -31860,6 +45467,12 @@ export interface components {
              * @description Mean composite across accepted validator scores so far.
              */
             provisional_composite?: number | null;
+            /**
+             * Queue Withdrawn
+             * @description Whether a 'not_queued' row is out of the active benchmark's validator queue because an operator withdrew it, rather than because it predates the active era. Its accepted scores stay on file; no validator scores it while the withdrawal stands. Always false on every other status.
+             * @default false
+             */
+            queue_withdrawn: boolean;
             /**
              * Quorum
              * @description Independent validator scores required to finalize.
@@ -32028,7 +45641,7 @@ export interface components {
             page_size: number;
             /**
              * Status Counts
-             * @description Counts by canonical public lifecycle stage before status filters are applied. Search filtering is reflected when present.
+             * @description Counts by canonical public lifecycle stage before status filters are applied. Search filtering is reflected when present. A finalized previous-era row the active bench does not admit is labelled 'era_changed' on its returned row only and still counts under 'scored' or 'live' here; filter by status=era_changed for the exact set.
              */
             status_counts?: {
                 [key: string]: number;
@@ -32087,7 +45700,8 @@ export interface components {
          *     failure, a claim the worker released before starting it, missing scorer
          *     runtime evidence, a screening node whose source-review court could not
          *     start, Platform briefly unavailable while the screened image was being
-         *     stored, or (once) a private deep review that ran out of time. ``parked``
+         *     stored, (once) a private deep review that ran out of time, or (up to three
+         *     times) unavailable screening executor isolation on a worker node. ``parked``
          *     names a source-review/provider failure (including OpenRouter
          *     throttling), while ``stuck`` names another Ditto-owned infrastructure
          *     failure. Both require a guarded Backroom retry.
@@ -32154,6 +45768,8 @@ export interface components {
             duplicate_of?: string | null;
             /** Duplicate Version */
             duplicate_version?: number | null;
+            /** @description Same as the activity row's era_change. */
+            era_change?: components["schemas"]["PublicEraChange"] | null;
             /**
              * Generated At
              * Format: date-time
@@ -32175,6 +45791,12 @@ export interface components {
             name_handle?: components["schemas"]["PublicNameHandle"] | null;
             /** Preserved Composite */
             preserved_composite?: number | null;
+            /**
+             * Queue Withdrawn
+             * @description Same as the activity row's queue_withdrawn.
+             * @default false
+             */
+            queue_withdrawn: boolean;
             /** Quorum */
             quorum: number;
             /**
@@ -32203,6 +45825,8 @@ export interface components {
             scoring_wait?: components["schemas"]["PublicScoringWait"] | null;
             /** Screening Reason */
             screening_reason?: string | null;
+            /** @description Bench v16+ scored agents only: set when the accepted scores have left the two-season window, so the agent no longer ranks or earns. ``retest`` says whether a free platform re-test is queued and, if not, why. Absent while the quorum is still in the window. */
+            season_expiry?: components["schemas"]["PublicSeasonExpiry"] | null;
             /**
              * Status
              * @description Current public lifecycle stage.
@@ -32281,6 +45905,17 @@ export interface components {
             emission_confirmed_at?: string | null;
             /** Finalized At */
             finalized_at?: string | null;
+            /**
+             * Pipeline Paused
+             * @description True while the subnet-wide pipeline that confirms winner emissions has paused (its chain cursor has not advanced for an hour), for a crowned submission still awaiting that confirmation. The release clock cannot start until the pipeline resumes; nothing is wrong with this submission. False otherwise, including on a Platform that predates the field.
+             * @default false
+             */
+            pipeline_paused: boolean;
+            /**
+             * Pipeline Paused Since
+             * @description When the paused pipeline last advanced. Set only with pipeline_paused.
+             */
+            pipeline_paused_since?: string | null;
             /**
              * Score Quorum
              * @default 3
@@ -33320,7 +46955,7 @@ export interface components {
              * @default 9
              * @enum {integer}
              */
-            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18;
+            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20;
             /**
              * Bundle Id
              * Format: uuid
@@ -33614,14 +47249,14 @@ export interface components {
         PublicDuelingBreakdown: {
             /**
              * Column Weight
-             * @description ``w``.
+             * @description ``w``: 0.1 on bench 16..18, 0.15 from 19.
              */
             column_weight: number;
             /** Columns */
             columns?: components["schemas"]["PublicDuelingColumn"][];
             /**
              * Composite
-             * @description ``datagen_gate x pre_gate_composite``, recomputed from the aggregates; it reproduces the signed composite.
+             * @description ``datagen_gate x pre_gate_composite`` (times ``datagen_qualifier`` from v19), recomputed from the aggregates; it reproduces the signed composite.
              */
             composite: number;
             /** Composite Stderr */
@@ -33636,6 +47271,11 @@ export interface components {
              * @description The run's whole composite gate (quality gates times the applied priced-cost factor).
              */
             datagen_gate: number;
+            /**
+             * Datagen Qualifier
+             * @description Bench v19+ only: ``q = min(1, datagen_raw / 0.8)``, which scales the whole composite so the public datagen half cannot be skipped. Omitted below v19.
+             */
+            datagen_qualifier?: number | null;
             /**
              * Datagen Raw
              * @description The datagen half's raw mean.
@@ -33657,8 +47297,23 @@ export interface components {
              */
             generator_sum: number;
             /**
+             * Memory Factor
+             * @description ``memory_factor_applied_factor_bps / 10000``, when applied.
+             */
+            memory_factor?: number | null;
+            /**
+             * Memory Factor Applied Factor Bps
+             * @description The P95 harness-memory factor inside ``datagen_gate`` when it is applied. Null when no memory factor changed this score.
+             */
+            memory_factor_applied_factor_bps?: number | null;
+            /**
+             * Memory Factor P95 Bytes
+             * @description The run's time-weighted P95 harness memory, when applied.
+             */
+            memory_factor_p95_bytes?: number | null;
+            /**
              * Other Gate Factor
-             * @description ``datagen_gate / priced_cost_factor``: every other gate combined. Null when the run recorded no priced cost or its factor is 0.
+             * @description ``datagen_gate / (priced_cost_factor x memory_factor)``: every other gate combined (``memory_factor`` is 1 when not applied). Null when the run recorded no priced cost or a factor is 0.
              */
             other_gate_factor?: number | null;
             /**
@@ -33805,6 +47460,10 @@ export interface components {
             /** Opened At */
             opened_at: string | null;
             pins: components["schemas"]["PublicDuelingPins"];
+            /** Realization Bank */
+            realization_bank?: {
+                [key: string]: unknown;
+            } | null;
             /** Revealed At */
             revealed_at: string | null;
             /** Season Index */
@@ -34116,6 +47775,11 @@ export interface components {
              * @description The recipient's folded agent id.
              */
             agent_id: string;
+            /**
+             * Attested
+             * @description Whether this exact artifact passed operator board review (a resolved clear in the ATH court; #2911). ``None`` when the clean-board policy was not evaluated for this projection.
+             */
+            attested?: boolean | null;
             /** Miner Hotkey */
             miner_hotkey: string;
             /**
@@ -34124,6 +47788,12 @@ export interface components {
              * @default true
              */
             paid: boolean;
+            /**
+             * Paid Fraction
+             * @description Absent means 1. The fraction of ``share_of_miner_pool`` validators actually pay this hotkey: ``0`` for an unpaid provisional incumbent, ``1 - unpaid_fraction`` while the clean-board burn is enforced, and ``1`` otherwise. The rest is burned.
+             * @default 1
+             */
+            paid_fraction: number;
             /**
              * Raw Rank
              * @description This entry's independent rank by the finalized canonical median ``composite`` -- deliberately a different ordering from the board's ``rank``, which uses ``official_composite``. A champion carrying ``raw_rank: 4`` is not an inconsistency: it means three agents beat it on the single-quorum median while it leads on the continual mean that actually folds into emissions. Do not read this as a leaderboard position.
@@ -34146,6 +47816,12 @@ export interface components {
              * @default 0
              */
             shared_seed_confirmations: number;
+            /**
+             * Unpaid Fraction
+             * @description Absent means 0. The clean-board fraction of this slot the policy leaves unpaid: an unattested agent past its grace window (#2911). Reported in shadow too; ``clean_board_mode`` says whether validators apply it.
+             * @default 0
+             */
+            unpaid_fraction: number;
         };
         /**
          * PublicEmissionShare
@@ -34165,6 +47841,34 @@ export interface components {
             share: number;
         };
         /**
+         * PublicEraChange
+         * @description Set only on an ``era_changed`` row.
+         */
+        PublicEraChange: {
+            /**
+             * Bench Version
+             * @description The active bench version it does not compete on.
+             */
+            bench_version: number;
+            /**
+             * Next Step
+             * @description 'resubmit': upload a new version to compete on the active bench version.
+             * @constant
+             */
+            next_step: "resubmit";
+            /**
+             * Reason
+             * @description 'not_admitted_to_active_bench': the submission belongs to an earlier bench version, and nothing admits it to the active one (not the rollout cohort, a previous-generation carryover, an operator admission or an audited contract refresh). Validators score only the active version, so it is not scored or ranked there. This is not a rejection.
+             * @constant
+             */
+            reason: "not_admitted_to_active_bench";
+            /**
+             * Scored Bench Version
+             * @description The earlier bench version this submission finalized on, when it was scored there. Its scores and history on that version stay visible. Null for a submission that was still waiting for scores when the era changed.
+             */
+            scored_bench_version?: number | null;
+        };
+        /**
          * PublicFeedbackTrackResponse
          * @description Counts only. Never the account, the email, or the report text.
          */
@@ -34179,6 +47883,63 @@ export interface components {
             miner_hotkey: string;
             /** Total */
             total: number;
+        };
+        /**
+         * PublicFirstSeenCheckpoint
+         * @description One signed periodic Merkle root covering log entries ``1..tree_size``.
+         */
+        PublicFirstSeenCheckpoint: {
+            /** Chain Anchor Tx */
+            chain_anchor_tx?: string | null;
+            /** Checkpoint Hash */
+            checkpoint_hash: string;
+            /** Checkpoint Id */
+            checkpoint_id: number;
+            /** First Seq */
+            first_seq: number;
+            /** Head Entry Hash */
+            head_entry_hash: string;
+            /** Last Seq */
+            last_seq: number;
+            /** Merkle Root */
+            merkle_root: string;
+            /** Prev Checkpoint Hash */
+            prev_checkpoint_hash: string;
+            /**
+             * Published At
+             * Format: date-time
+             */
+            published_at: string;
+            /** Schema Version */
+            schema_version: number;
+            /** Signature */
+            signature: string;
+            /** Signer Key Id */
+            signer_key_id: string;
+            /** Tree Size */
+            tree_size: number;
+        };
+        /**
+         * PublicFirstSeenCheckpointsResponse
+         * @description Public read of signed periodic Merkle checkpoints and trusted keys.
+         */
+        PublicFirstSeenCheckpointsResponse: {
+            /** Checkpoints */
+            checkpoints: components["schemas"]["PublicFirstSeenCheckpoint"][];
+            /** Count */
+            count: number;
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** Genesis Hash */
+            genesis_hash: string;
+            latest_checkpoint?: components["schemas"]["PublicFirstSeenCheckpoint"] | null;
+            /** Signer Public Keys */
+            signer_public_keys: string[];
         };
         /**
          * PublicGateEvidence
@@ -34314,22 +48075,114 @@ export interface components {
             window_days: number;
         };
         /**
+         * PublicGeneratorChallengerQueueEntry
+         * @description Public view of one never-scored qualified generator in the challenger queue.
+         */
+        PublicGeneratorChallengerQueueEntry: {
+            /**
+             * Age Steps
+             * @default 0
+             */
+            age_steps: number;
+            /** Avatar Url */
+            avatar_url?: string | null;
+            /** Effective Position */
+            effective_position?: number | null;
+            /** Estimated Wait Hours */
+            estimated_wait_hours?: number | null;
+            /** Estimated Wait Rounds */
+            estimated_wait_rounds?: number | null;
+            /** Family Position */
+            family_position: number;
+            /** In Flight Round */
+            in_flight_round?: number | null;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Name */
+            name?: string | null;
+            name_handle?: components["schemas"]["PublicNameHandle"] | null;
+            /** Qualified At */
+            qualified_at?: string | null;
+            /** Queue Position */
+            queue_position: number | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "challenger" | "counted" | "in_flight" | "owner_has_column" | "waiting";
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /** Version */
+            version?: number | null;
+        };
+        /**
+         * PublicGeneratorChallengerQueueResponse
+         * @description Public challenger queue order and round cadence for never-scored generators.
+         */
+        PublicGeneratorChallengerQueueResponse: {
+            /** Aging Interval Hours */
+            aging_interval_hours: number;
+            /** Awaiting Qualification */
+            awaiting_qualification: number;
+            /** Challenger Columns */
+            challenger_columns: number;
+            /** Entries */
+            entries?: components["schemas"]["PublicGeneratorChallengerQueueEntry"][];
+            /**
+             * Estimated Rounds Per Day
+             * @default 0
+             */
+            estimated_rounds_per_day: number;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** In Flight Count */
+            in_flight_count: number;
+            /**
+             * Incumbent Upgrade Count
+             * @default 0
+             */
+            incumbent_upgrade_count: number;
+            /** Rounds Paused Reason */
+            rounds_paused_reason?: string | null;
+            schedule: components["schemas"]["GeneratorRoundSchedule"];
+            /** Waiting Count */
+            waiting_count: number;
+        };
+        /**
          * PublicGeneratorSource
-         * @description Where one pinned generator's exact source stands.
+         * @description Where one paid or pinned generator's exact source stands.
          */
         PublicGeneratorSource: {
             /** Archive Path */
             archive_path: string;
             /** Available */
             available: boolean;
+            /** First Paid At */
+            first_paid_at?: string | null;
             /** Miner Hotkey */
             miner_hotkey: string;
+            /** Notice Release At */
+            notice_release_at?: string | null;
             /** Owner Key */
             owner_key: string;
+            /** Paid Release At */
+            paid_release_at?: string | null;
+            /** Pinned Release At */
+            pinned_release_at?: string | null;
             /** Public Default */
             public_default: boolean;
             /** Release At */
             release_at?: string | null;
+            /** Release Basis */
+            release_basis?: ("pinned" | "paid" | "notice") | null;
+            /** Release Reason */
+            release_reason?: ("pinned" | "paid" | "pinned_and_paid") | null;
             /** Released At */
             released_at?: string | null;
             /** Scorer Version */
@@ -34343,6 +48196,26 @@ export interface components {
             submission_id: string;
             /** Tree Sha256 */
             tree_sha256: string;
+            /**
+             * Withheld
+             * @default false
+             */
+            withheld: boolean;
+        };
+        /**
+         * PublicGeneratorSourceList
+         * @description Every paid or pinned generator with a public release status, soonest
+         *     release first (released ones last, newest release first).
+         */
+        PublicGeneratorSourceList: {
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Sources */
+            sources: components["schemas"]["PublicGeneratorSource"][];
+            /** Total */
+            total: number;
         };
         /**
          * PublicGeneratorSubmissionDetail
@@ -34356,6 +48229,93 @@ export interface components {
             submission: components["schemas"]["GeneratorSubmissionSummary"];
             /** Versions */
             versions: components["schemas"]["GeneratorSubmissionSummary"][];
+        };
+        /**
+         * PublicHarnessMemory
+         * @description This agent's harness memory across its measured runs (SN-500).
+         *
+         *     Measured only since the release that added the telemetry: earlier runs
+         *     and runs on validators that have not updated carry none, so a short or
+         *     absent list means unmeasured, not light.
+         */
+        PublicHarnessMemory: {
+            /**
+             * Last Recorded At
+             * Format: date-time
+             */
+            last_recorded_at: string;
+            /**
+             * Limit Bytes Max
+             * @description Largest harness cap any measured run ran under.
+             */
+            limit_bytes_max?: number | null;
+            /**
+             * P50 Bytes Median
+             * @description Median of the per-run time-weighted P50s.
+             */
+            p50_bytes_median: number;
+            /**
+             * P95 Bytes Max
+             * @description Highest per-run time-weighted P95.
+             */
+            p95_bytes_max: number;
+            /**
+             * P95 Bytes Median
+             * @description Median of the per-run time-weighted P95s.
+             */
+            p95_bytes_median: number;
+            /**
+             * Peak Bytes Max
+             * @description Highest per-run `memory.peak`.
+             */
+            peak_bytes_max: number;
+            /**
+             * Recent Runs
+             * @description Most recently leased runs first, at most 20.
+             */
+            recent_runs?: components["schemas"]["PublicHarnessMemoryRun"][];
+            /** Runs */
+            runs: number;
+        };
+        /**
+         * PublicHarnessMemoryRun
+         * @description Harness memory the scorer measured for one validator run (SN-500).
+         *
+         *     ``peak_bytes`` is the harness cgroup's ``memory.peak``; ``p50_bytes`` and
+         *     ``p95_bytes`` are time-weighted percentiles of ``memory.current`` at 1 MiB
+         *     resolution. Reported by the validator alongside the run's score or
+         *     failure; no failure detail beyond the outcome is published here.
+         */
+        PublicHarnessMemoryRun: {
+            /** Bench Version */
+            bench_version: number;
+            /**
+             * Lease Issued At
+             * Format: date-time
+             */
+            lease_issued_at: string;
+            /**
+             * Limit Bytes
+             * @description The harness memory cap the run ran under.
+             */
+            limit_bytes?: number | null;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "scored" | "failed";
+            /** P50 Bytes */
+            p50_bytes: number;
+            /** P95 Bytes */
+            p95_bytes: number;
+            /** Peak Bytes */
+            peak_bytes: number;
+            /** Sampled Seconds */
+            sampled_seconds: number;
+            /** Samples */
+            samples: number;
+            /** Validator Hotkey */
+            validator_hotkey: string;
         };
         /**
          * PublicHealthResponse
@@ -34555,6 +48515,16 @@ export interface components {
             /** Champion Share */
             champion_share: number;
             /**
+             * Clean Board Mode
+             * @description The clean-board partial burn (#2911): ``enforce`` when the policy is enabled and the weight-setting fleet folds it, ``shadow`` when the fractions are only computed and published. ``None`` when the policy was not evaluated.
+             */
+            clean_board_mode?: ("enforce" | "shadow") | null;
+            /**
+             * Clean Board Required Protocol
+             * @default 36
+             */
+            clean_board_required_protocol: number;
+            /**
              * Crown Incumbent Active
              * @description Whether the displayed fold defends the crown from the previous pin's champion (crown_mode incumbent) instead of re-deriving it from the earliest lineage on every read.
              * @default false
@@ -34628,6 +48598,12 @@ export interface components {
              * @default 20
              */
             tie_weighting_required_protocol: number;
+            /**
+             * Unattested Burn Share
+             * @description The share of the miner pool the clean-board policy leaves unpaid across all recipients: burned under ``enforce``, what would be burned under ``shadow``.
+             * @default 0
+             */
+            unattested_burn_share: number;
         };
         /**
          * PublicLeaderboardEntry
@@ -35185,7 +49161,7 @@ export interface components {
              * V9 Confirmation Mode
              * @description Active Bench v9 confirmation policy. Shadow publishes measured LongMemEval and ablation evidence without changing ranking or emissions. Enforce makes full confirmation authoritative and suppresses base-only or provisional rows. Null means off.
              */
-            v9_confirmation_mode?: ("shadow" | "enforce") | null;
+            v9_confirmation_mode?: ("enforce" | "shadow") | null;
         };
         /**
          * PublicLedgerActor
@@ -35401,6 +49377,8 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** @description Set only on an 'era_changed' row: why it does not compete on the active bench version and the miner's next step. Same as the activity row's era_change. */
+            era_change?: components["schemas"]["PublicEraChange"] | null;
             /** Name */
             name: string;
             name_handle?: components["schemas"]["PublicNameHandle"] | null;
@@ -35720,6 +49698,29 @@ export interface components {
              * @description Copyable command that prints the regenerated dataset hash.
              */
             verification_command?: string | null;
+        };
+        /** PublicReadAdmissionState */
+        PublicReadAdmissionState: {
+            /** Admitted Total */
+            admitted_total: number;
+            /** Enabled */
+            enabled: boolean;
+            /** In Flight */
+            in_flight: number;
+            /**
+             * Limit
+             * @description Uncached anonymous /api/v1/public and /api/v1/generator reads admitted at once; never more than half the pool.
+             */
+            limit: number;
+            /** Queue Timeout Seconds */
+            queue_timeout_seconds: number;
+            /**
+             * Shed Total
+             * @description Reads answered 503 + Retry-After since start.
+             */
+            shed_total: number;
+            /** Waiting */
+            waiting: number;
         };
         /**
          * PublicRewardEligibility
@@ -36207,7 +50208,9 @@ export interface components {
          *     (``current`` plus the provisional ``previous``); older ones expire from the
          *     authoritative ledger by design, so the platform never pays to re-score the
          *     board on every rotation. This label keeps such an agent visible instead of
-         *     dropping it, without re-scoring it and without changing any pin or weight.
+         *     dropping it, without changing any pin or weight. ``retest`` says whether a
+         *     free, bounded platform re-test (season catch-up or an ATH clear) is
+         *     queued, and if not, why.
          */
         PublicSeasonExpiry: {
             /**
@@ -36225,6 +50228,8 @@ export interface components {
              * @description ``pinned_carry`` only: the pin that still carries it.
              */
             pinned_epoch_index?: number | null;
+            /** @description Whether a free platform re-test on the open season is queued for this agent, and if not, why. Absent when not read. */
+            retest?: components["schemas"]["PublicSeasonRetest"] | null;
             /**
              * Score Dueling Season Ids
              * @description Distinct dueling seasons the accepted scores were taken in.
@@ -36241,6 +50246,37 @@ export interface components {
              * @description The live window: the current season, then the provisional previous one. Only scores from these seasons rank or pay.
              */
             window_dueling_season_ids: string[];
+        };
+        /**
+         * PublicSeasonRetest
+         * @description Whether Ditto is re-scoring an expired bench v16+ agent, and why not.
+         *
+         *     A platform re-test (season catch-up or an ATH clear) is free to the
+         *     miner. Only scores taken in the live window rank or pay again.
+         */
+        PublicSeasonRetest: {
+            /**
+             * Dueling Season Id
+             * @description Queued: the open season it is re-scored on. Otherwise the season whose boundary decided it.
+             */
+            dueling_season_id?: string | null;
+            /**
+             * Note
+             * @description One plain sentence for the miner.
+             */
+            note: string;
+            /**
+             * Reason
+             * @description Queued: ``rotation`` (the season-opening cohort), ``board`` (paid or top-five catch-up), ``board_overflow`` (board agent past the catch-up cap, within the per-season budget), ``off_board`` (off-board agent whose scores expired, within the budget), ``ath_clear`` (its review hold was cleared). Not queued: ``retested`` (a catch-up ran but did not restore a full quorum in the window), ``over_budget`` (the season's catch-up budget ran out; the next boundary reconsiders it), ``board_cap`` (past the board catch-up cap, before the budget existed), ``below_board_floor`` (its last valid score is under the lowest score on the board, so a re-test could not place it), ``owner_has_better_agent`` (its owner already has a better agent on the board), ``superseded_rerun`` (a newer run of the same artifact stands for it), ``already_retested`` (it already had its one off-board catch-up on this bench version), ``unranked`` (its last quorum was not a full, positive run), ``catchup_disabled`` (season catch-up is switched off), ``not_considered`` (no boundary recorded a decision for it).
+             * @enum {string}
+             */
+            reason: "rotation" | "board" | "board_overflow" | "off_board" | "ath_clear" | "retested" | "over_budget" | "board_cap" | "below_board_floor" | "owner_has_better_agent" | "superseded_rerun" | "already_retested" | "unranked" | "catchup_disabled" | "not_considered";
+            /**
+             * State
+             * @description ``queued``: a re-test on the open season is queued or running. ``not_queued``: none is pending; ``reason`` says why.
+             * @enum {string}
+             */
+            state: "queued" | "not_queued";
         };
         /** PublicServiceBucket */
         PublicServiceBucket: {
@@ -36301,6 +50337,74 @@ export interface components {
              * Format: date-time
              */
             submitted_at: string;
+        };
+        /**
+         * PublicSubmissionFeeBuybackReceiptView
+         * @description Public-safe receipt projection omitting internal operator notes and actor.
+         */
+        PublicSubmissionFeeBuybackReceiptView: {
+            /** Alpha Burned Rao */
+            alpha_burned_rao: number;
+            /** Block Hash */
+            block_hash: string;
+            /** Block Number */
+            block_number: number;
+            /**
+             * Burn Action
+             * @enum {string}
+             */
+            burn_action: "burn_alpha" | "recycle_alpha";
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Execution Id
+             * Format: uuid
+             */
+            execution_id: string;
+            /** Executor Coldkey */
+            executor_coldkey: string;
+            /** Extrinsic Hash */
+            extrinsic_hash: string;
+            /** Extrinsic Index */
+            extrinsic_index: number;
+            /** Policy Revision */
+            policy_revision: number;
+            /** Tao Spent Rao */
+            tao_spent_rao: number;
+            /** Target Netuid */
+            target_netuid: number;
+        };
+        /**
+         * PublicSubmissionFeeBuybackResponse
+         * @description Public transparency view of SN118 submission-fee buyback-and-burn.
+         */
+        PublicSubmissionFeeBuybackResponse: {
+            accounting: components["schemas"]["SubmissionFeeBuybackAccounting"];
+            /**
+             * Burn Action
+             * @enum {string}
+             */
+            burn_action: "burn_alpha" | "recycle_alpha";
+            /** Buyback Burn Bps */
+            buyback_burn_bps: number;
+            /** Buyback Burn Pct */
+            buyback_burn_pct: number;
+            /** Include Readmissions */
+            include_readmissions: boolean;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /** Policy Revision */
+            policy_revision: number;
+            /** Recent Receipts */
+            recent_receipts: components["schemas"]["PublicSubmissionFeeBuybackReceiptView"][];
+            /** Target Netuid */
+            target_netuid: number;
         };
         /**
          * PublicSubmissionImageBuild
@@ -36397,6 +50501,8 @@ export interface components {
              * @description Same pin as ``active_bench_version``, named for what it decides. A submission finalized at a different ``score_bench_version`` is not earning on this version's ledger.
              */
             emission_bench_version: number;
+            /** @description Same as the activity row's era_change. */
+            era_change?: components["schemas"]["PublicEraChange"] | null;
             /**
              * Final Composite
              * @description Canonical median over the ``score_bench_version`` scores once quorum is reached; null while scores are still provisional.
@@ -36407,6 +50513,8 @@ export interface components {
              * Format: date-time
              */
             generated_at: string;
+            /** @description The harness's measured memory (peak and time-weighted P50/P95) across its validator runs; null when no run has been measured. */
+            harness_memory?: components["schemas"]["PublicHarnessMemory"] | null;
             /** Inference Runs */
             inference_runs?: components["schemas"]["PublicInferenceRun"][];
             /** @description Ordinary source-review clock and reason while the submission is in the pre-score screening pipeline; null once it leaves that pipeline (whichever way). */
@@ -36459,7 +50567,7 @@ export interface components {
             submission_family?: components["schemas"]["PublicSubmissionFamily"] | null;
             /** Validation Attempts */
             validation_attempts?: components["schemas"]["PublicValidationAttempt"][];
-            /** @description Live validator-retry state while the submission is below quorum; null once it finalizes, and before any validator work exists. */
+            /** @description Live validator-retry state while the submission is below quorum; null once it finalizes, before any validator work exists, and while it is 'not_queued' or 'era_changed' (no validator serves that retry). */
             validator_retry?: components["schemas"]["PublicValidatorRetry"] | null;
         };
         /**
@@ -37116,7 +51224,7 @@ export interface components {
              * Bench Version
              * @enum {integer}
              */
-            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18;
+            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20;
             score_gates: components["schemas"]["PublicV9ScoreGateEvidence"];
         };
         /**
@@ -37303,6 +51411,21 @@ export interface components {
              * @default false
              */
             issuance_paused: boolean;
+            /**
+             * Memory Admitted Slots
+             * @description Benchmark slots this host's announced memory admits at the live sandbox memory cap, after the published host reserve: the validator offers no more than this whatever `configured_slots` says. Null when the host announced no memory (heartbeat protocol below 32).
+             */
+            memory_admitted_slots?: number | null;
+            /**
+             * Memory Note
+             * @description When memory admits fewer slots than configured: how many, and the host memory needed for one slot (if none) and for all. A host admitting none also reads `critical` health.
+             */
+            memory_note?: string | null;
+            /**
+             * Memory Required Mib
+             * @description Least host memory that admits every configured slot at the live cap. Null when unknown.
+             */
+            memory_required_mib?: number | null;
             /** Online */
             online: boolean;
             /**
@@ -37325,6 +51448,13 @@ export interface components {
              * @default 0
              */
             reserved_round_slots: number;
+            /** @description Aggregate run time and dropped leases against peers on the same agents over the response's `run_health_window_hours`. Null when the validator has no counted lease in the window. */
+            run_health?: components["schemas"]["ValidatorRunHealth"] | null;
+            /**
+             * Scorer Benchmarks Status
+             * @description The `capabilities.scorer_benchmarks.status` reported on the latest signed heartbeat (e.g. `fresh_verified`), or null when absent. `source_free_screened_images` depends on this being `fresh_verified`.
+             */
+            scorer_benchmarks_status?: string | null;
             /**
              * Scorer Liveness
              * @description Whether the validator's scorer answered its `/v1/capabilities` probe: `serving`, `degraded` (answered, part of the reply rejected), `not_serving` (no usable answer), or `unreported` (no probe evidence on this heartbeat). Requires heartbeat protocol 15; older validators always read `unreported`.
@@ -37339,6 +51469,12 @@ export interface components {
             seen_at: string;
             /** Software Version */
             software_version: string;
+            /**
+             * Source Free Screened Images
+             * @description Whether this validator's signed heartbeat advertises `scorer_benchmarks.source_free_screened_images=true` with status `fresh_verified`, so Platform can withhold source tarball URLs and serve only the screened image.
+             * @default false
+             */
+            source_free_screened_images: boolean;
             stack?: components["schemas"]["ValidatorStackIdentity"] | null;
             stack_health?: components["schemas"]["ValidatorStackHealth"] | null;
             /**
@@ -37375,7 +51511,36 @@ export interface components {
             online_window_seconds: number;
             /** Reported Count */
             reported_count: number;
+            /**
+             * Require Source Free Screened Images
+             * @description Whether Platform currently refuses scoring tickets to validators that do not advertise `fresh_verified` `source_free_screened_images=true` and withholds source tarballs on validator artifact routes.
+             * @default false
+             */
+            require_source_free_screened_images: boolean;
+            /**
+             * Run Health Window Hours
+             * @description The window every validator's `run_health` covers.
+             * @default 48
+             */
+            run_health_window_hours: number;
+            /**
+             * Sandbox Memory Limit Mib
+             * @description The live per-harness memory cap each validator's `memory_admitted_slots` is judged at.
+             */
+            sandbox_memory_limit_mib?: number | null;
+            /**
+             * Serving Count
+             * @description Validators with `bench_serviceability == 'serving'`.
+             * @default 0
+             */
+            serving_count: number;
             slot_policy: components["schemas"]["PublicValidatorSlotPolicy"];
+            /**
+             * Source Free Serving Count
+             * @description Serving validators advertising `fresh_verified` `source_free_screened_images=true`.
+             * @default 0
+             */
+            source_free_serving_count: number;
             /** Stale Window Seconds */
             stale_window_seconds: number;
             /** Validators */
@@ -37654,20 +51819,13 @@ export interface components {
          *
          *     Each revision stores the whole policy (not a diff), so a frozen snapshot is
          *     always reconstructable and a read never merges partial revisions.
+         *
+         *     Revisions written before source review was retired (2026-11-07) also carry
+         *     a ``deferred_source_review`` block. Nothing read it after that retirement,
+         *     so it is no longer a field: ``extra="ignore"`` drops it when an old
+         *     revision is read, and a write that still sends it stores nothing for it.
          */
         QueuePolicySettings: {
-            /**
-             * @default {
-             *       "axis_mad_multiplier": 6,
-             *       "composite_mad_multiplier": 6,
-             *       "integrity_double_check_mode": "off",
-             *       "min_axis_delta": 0.15,
-             *       "min_cohort_size": 8,
-             *       "min_composite_delta": 0.1,
-             *       "mode": "off"
-             *     }
-             */
-            deferred_source_review: components["schemas"]["DeferredSourceReviewSettings"];
             /**
              * Fresh Submission Slots
              * @default [
@@ -37745,6 +51903,364 @@ export interface components {
             /** Scope */
             scope: string;
             settings: components["schemas"]["QueuePolicySettings"];
+        };
+        /** QuorumIntegrityScore */
+        QuorumIntegrityScore: {
+            /** Composite */
+            composite: number;
+            /** Run Id */
+            run_id: string;
+            /** Transcript Declared */
+            transcript_declared: boolean;
+            /** Validator Hotkey */
+            validator_hotkey: string;
+        };
+        /** QuorumIntegritySuspiciousPair */
+        QuorumIntegritySuspiciousPair: {
+            /** Mean Pair Gap */
+            mean_pair_gap: number;
+            /** Pair Higher Count */
+            pair_higher_count: number;
+            /** Pair Lower Count */
+            pair_lower_count: number;
+            /** Shared Quorums */
+            shared_quorums: number;
+            /** Tight Pair Distant Third Count */
+            tight_pair_distant_third_count: number;
+            /** Validator A */
+            validator_a: string;
+            /** Validator B */
+            validator_b: string;
+        };
+        /** QuorumIntegrityTranscriptCoverage */
+        QuorumIntegrityTranscriptCoverage: {
+            /** Coverage Ratio */
+            coverage_ratio: number;
+            /** Declared Count */
+            declared_count: number;
+            /** Missing Count */
+            missing_count: number;
+            /** Total Scores */
+            total_scores: number;
+        };
+        /** QuorumIntegrityValidatorSummary */
+        QuorumIntegrityValidatorSummary: {
+            /** Mean Signed Deviation */
+            mean_signed_deviation: number;
+            /** Outlier High Count */
+            outlier_high_count: number;
+            /** Outlier Low Count */
+            outlier_low_count: number;
+            /** Quorum Count */
+            quorum_count: number;
+            /** Transcript Declared Count */
+            transcript_declared_count: number;
+            /** Validator Hotkey */
+            validator_hotkey: string;
+        };
+        /** QuorumIntegrityWideSpread */
+        QuorumIntegrityWideSpread: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Agent Name */
+            agent_name: string;
+            /** Agent Status */
+            agent_status: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "single_outlier" | "broad_spread";
+            /** Max Composite */
+            max_composite: number;
+            /** Median Composite */
+            median_composite: number;
+            /** Min Composite */
+            min_composite: number;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Outlier Direction */
+            outlier_direction?: ("high" | "low") | null;
+            /** Outlier Validator Hotkey */
+            outlier_validator_hotkey?: string | null;
+            /** Scores */
+            scores: components["schemas"]["QuorumIntegrityScore"][];
+            /** Spread */
+            spread: number;
+        };
+        /**
+         * ReadmissionActivationState
+         * @description Whether the readmission fee and self-serve readmission are live.
+         *
+         *     Active only when ``readmission_announced_at`` is set, the active
+         *     benchmark is at least ``min_bench_version`` and ``effective_at``
+         *     (announcement plus the notice period) has passed. Read-only: the price
+         *     is always the upload default fee, never a setting of its own.
+         */
+        ReadmissionActivationState: {
+            /** Active */
+            active: boolean;
+            /** Active Bench Version */
+            active_bench_version: number;
+            /** Announced At */
+            announced_at?: string | null;
+            /** Effective At */
+            effective_at?: string | null;
+            /** Fee Amount Rao */
+            fee_amount_rao: number;
+            /**
+             * Fee Source
+             * @default upload_default
+             * @constant
+             */
+            fee_source: "upload_default";
+            /** Inactive Reasons */
+            inactive_reasons?: ("announcement_unset" | "bench_version_below_minimum" | "notice_period")[];
+            /** Min Bench Version */
+            min_bench_version: number;
+            /** Notice Period Seconds */
+            notice_period_seconds: number;
+            /** Settings Revision */
+            settings_revision: number;
+        };
+        /** ReadmissionCheckRequest */
+        ReadmissionCheckRequest: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Bench Version */
+            bench_version: number;
+            /** Hotkey */
+            hotkey: string;
+            /**
+             * Reserve Slot
+             * @default false
+             */
+            reserve_slot: boolean;
+            /** Signature */
+            signature: string;
+            /**
+             * Signature Nonce
+             * Format: uuid4
+             */
+            signature_nonce: string;
+            /** Signature Timestamp */
+            signature_timestamp: number;
+        };
+        /** ReadmissionCheckResponse */
+        ReadmissionCheckResponse: {
+            activation: components["schemas"]["ReadmissionActivationState"];
+            /** Admission Expires At */
+            admission_expires_at?: string | null;
+            /** Admission Token */
+            admission_token?: string | null;
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Bench Version */
+            bench_version: number;
+            /** Cooldown Seconds */
+            cooldown_seconds: number;
+            eligibility?: components["schemas"]["ReadmissionEligibilityView"] | null;
+            /** Error Codes */
+            error_codes?: number[];
+            /** Messages */
+            messages?: string[];
+            /** Netuid */
+            netuid: number;
+            /** Ok */
+            ok: boolean;
+            /** Payment Amount Rao */
+            payment_amount_rao?: number | null;
+            /**
+             * Payment Required
+             * @default false
+             */
+            payment_required: boolean;
+            /** Payment Send Address */
+            payment_send_address?: string | null;
+            /** Retry At */
+            retry_at?: string | null;
+            /** Rollout Id */
+            rollout_id?: string | null;
+            /** Subtensor Network */
+            subtensor_network: string;
+        };
+        /** ReadmissionCommitRequest */
+        ReadmissionCommitRequest: {
+            /** Admission Token */
+            admission_token?: string | null;
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Bench Version */
+            bench_version: number;
+            /** Hotkey */
+            hotkey: string;
+            /** Payment Block Hash */
+            payment_block_hash: string;
+            /** Payment Block Number */
+            payment_block_number: number;
+            /** Payment Extrinsic Index */
+            payment_extrinsic_index: number;
+            /** Signature */
+            signature: string;
+            /**
+             * Signature Nonce
+             * Format: uuid4
+             */
+            signature_nonce: string;
+            /** Signature Timestamp */
+            signature_timestamp: number;
+        };
+        /** ReadmissionCommitResponse */
+        ReadmissionCommitResponse: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Bench Version */
+            bench_version: number;
+            /** Credit Expires At */
+            credit_expires_at?: string | null;
+            /** Dataset Sha256 */
+            dataset_sha256?: string | null;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "admitted" | "credited";
+            /**
+             * Payment Disposition
+             * @enum {string}
+             */
+            payment_disposition: "consumed" | "credit_consumed" | "credited";
+            /** Position */
+            position?: number | null;
+            /**
+             * Recovered
+             * @default false
+             */
+            recovered: boolean;
+            /** Refusal Reason */
+            refusal_reason?: string | null;
+            /** Rollout Id */
+            rollout_id?: string | null;
+        };
+        /**
+         * ReadmissionCostBasis
+         * @description The measured cost of evaluating one agent on the active benchmark.
+         *
+         *     Published as the stated cost basis of the readmission fee (SN-485 section
+         *     2); the fee itself is the upload fee. Measured from Platform's inference
+         *     ledger: the median, across agents that reached a scoring quorum on
+         *     ``bench_version``, of each agent's mean scored-run cost, times
+         *     ``runs_per_evaluation``. ``null`` costs mean too few agents to measure.
+         */
+        ReadmissionCostBasis: {
+            /** Agents Sampled */
+            agents_sampled: number;
+            /** Bench Version */
+            bench_version: number;
+            /**
+             * Measured At
+             * Format: date-time
+             */
+            measured_at: string;
+            /** Median Agent Cost Usd */
+            median_agent_cost_usd?: number | null;
+            /** Median Run Cost Usd */
+            median_run_cost_usd?: number | null;
+            /** Runs Per Evaluation */
+            runs_per_evaluation: number;
+            /**
+             * Source
+             * @default Platform inference ledger: chat + embedding cost of scored leases on the current metering contract
+             */
+            source: string;
+        };
+        /**
+         * ReadmissionEligibilityView
+         * @description What the stranded-era read says about this agent.
+         */
+        ReadmissionEligibilityView: {
+            /** Already Admitted */
+            already_admitted: boolean;
+            /** Cohort Sibling Agent Id */
+            cohort_sibling_agent_id?: string | null;
+            /** Owner Best Stranded */
+            owner_best_stranded?: boolean | null;
+            /** Previous Bench Version */
+            previous_bench_version?: number | null;
+            /** Previous Median Composite */
+            previous_median_composite?: number | null;
+            /** Previous Score Count */
+            previous_score_count?: number | null;
+            /** Stranded */
+            stranded: boolean;
+        };
+        /**
+         * ReadmissionTerms
+         * @description The SN-485 readmission rules for one competition.
+         *
+         *     A readmission is the owner re-entering an existing agent lineage: into a
+         *     new benchmark era, or re-running it unchanged after one of its
+         *     evaluations completed. It costs exactly the upload fee and shares the
+         *     upload cooldown.
+         */
+        ReadmissionTerms: {
+            activation: components["schemas"]["ReadmissionActivationState"];
+            cost_basis?: components["schemas"]["ReadmissionCostBasis"] | null;
+            /** Rules */
+            rules?: string[];
+        };
+        /** ReadmissionTotals */
+        ReadmissionTotals: {
+            /**
+             * Admitted
+             * @default 0
+             */
+            admitted: number;
+            /**
+             * Admitted Amount Rao
+             * @default 0
+             */
+            admitted_amount_rao: number;
+            /**
+             * Credit Funded
+             * @default 0
+             */
+            credit_funded: number;
+            /**
+             * Credited
+             * @default 0
+             */
+            credited: number;
+            /**
+             * Credited Amount Rao
+             * @default 0
+             */
+            credited_amount_rao: number;
+            /**
+             * Upload Readmission Amount Rao
+             * @default 0
+             */
+            upload_readmission_amount_rao: number;
+            /**
+             * Upload Readmissions
+             * @default 0
+             */
+            upload_readmissions: number;
         };
         /** ReceiptDiagnosticObservation */
         ReceiptDiagnosticObservation: {
@@ -37844,6 +52360,59 @@ export interface components {
             fields: string[];
         };
         /**
+         * RegistrationChangeView
+         * @description A uid whose hotkey differs between Pylon's snapshot and what is served.
+         */
+        RegistrationChangeView: {
+            /** Chain Hotkey */
+            chain_hotkey: string | null;
+            /** Pylon Hotkey */
+            pylon_hotkey: string | null;
+            /** Uid */
+            uid: number;
+        };
+        /**
+         * RegistrationFreshnessView
+         * @description Pylon's recent-neurons snapshot height against a fresh finalized head.
+         *
+         *     Pylon ages its cache by when it wrote it, so only ``snapshot_block`` shows
+         *     a refresh that read a lagging node. When ``chain_registrations`` is newer
+         *     than the snapshot, every consumer (upload admission, public activity, the
+         *     emission ledger) is served its uid/hotkey/coldkey and ``changes`` lists
+         *     the uids it corrected.
+         */
+        RegistrationFreshnessView: {
+            chain_registrations: components["schemas"]["ChainRegistrationRead"] | null;
+            /** Changes */
+            changes: components["schemas"]["RegistrationChangeView"][];
+            /** Finalized Block */
+            finalized_block: number | null;
+            /** Finalized Block Error */
+            finalized_block_error: string | null;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** Lag Check Interval Seconds */
+            lag_check_interval_seconds: number | null;
+            /** Lag Reconcile Threshold Blocks */
+            lag_reconcile_threshold_blocks: number;
+            /** Netuid */
+            netuid: number;
+            /** Serving Registrations Block */
+            serving_registrations_block: number;
+            /** Snapshot Block */
+            snapshot_block: number;
+            /** Snapshot Lag Blocks */
+            snapshot_lag_blocks: number | null;
+            /**
+             * Snapshot Observed At
+             * Format: date-time
+             */
+            snapshot_observed_at: string;
+        };
+        /**
          * RelayFailure
          * @description Private first-failure metadata; no prompts, headers or exception text.
          */
@@ -37871,7 +52440,7 @@ export interface components {
              * Request Kind
              * @enum {string}
              */
-            request_kind: "chat" | "embedding" | "decision";
+            request_kind: "chat" | "embedding" | "decision" | "seed_chat";
             /**
              * Saturation
              * @description `active_requests / global_limit`.
@@ -37896,6 +52465,7 @@ export interface components {
             };
             /** Checked Out Revision */
             checked_out_revision?: string | null;
+            danilabs_binding?: components["schemas"]["DaniLabsBindingSnapshot"] | null;
             /** Error */
             error?: string | null;
             /** Process Started At */
@@ -38009,6 +52579,13 @@ export interface components {
              * @description Count in the last 15 min.
              */
             recent_15m: number;
+            /**
+             * Recent 15M By Slot
+             * @description The last-15-minute count split by the slot the poll offered (`unknown` when it named none).
+             */
+            recent_15m_by_slot?: {
+                [key: string]: number;
+            };
             /**
              * Total
              * @description Count since tracking_since.
@@ -39226,6 +53803,24 @@ export interface components {
             surface: "source_emission" | "treasury_receipt";
         };
         /**
+         * ScoreComponents
+         * @description The metrics of contract section 4.3, averaged over cases.
+         */
+        ScoreComponents: {
+            /** Distractor Rate */
+            distractor_rate: number;
+            /** Memory Cases */
+            memory_cases: number;
+            /** Memory Recall */
+            memory_recall: number;
+            /** Packed Tokens */
+            packed_tokens?: number | null;
+            /** Tool Cases */
+            tool_cases: number;
+            /** Tool Recall */
+            tool_recall: number;
+        };
+        /**
          * ScoreReport
          * @description A completed DittoBench evaluation result for one agent.
          *
@@ -39450,6 +54045,15 @@ export interface components {
              * @default false
              */
             generator_frontier_oracle: boolean;
+            /** Generator Frontier Oracle Builtin */
+            generator_frontier_oracle_builtin?: number | null;
+            /**
+             * Generator Frontier Oracle Full Memory
+             * @default false
+             */
+            generator_frontier_oracle_full_memory: boolean;
+            /** Generator Frontier Oracle Models */
+            generator_frontier_oracle_models?: string[] | null;
             /** Generator Round Bench Versions */
             generator_round_bench_versions?: number[] | null;
             /** Generator Round Max Cases */
@@ -40204,6 +54808,12 @@ export interface components {
         ScreenerCapacityView: {
             /** Builds */
             builds?: components["schemas"]["TrustedImageBuildView"][];
+            /**
+             * Capability Auth Mode
+             * @default compat
+             * @enum {string}
+             */
+            capability_auth_mode: "compat" | "enforce";
             /** Event Retention Days */
             event_retention_days?: number | null;
             /** Events */
@@ -40311,6 +54921,8 @@ export interface components {
             host_specs?: components["schemas"]["HostSpecs"] | null;
             /** Instance Id */
             instance_id?: string | null;
+            /** Nonce */
+            nonce?: string | null;
             /** Policy Version */
             policy_version: number;
             progress?: components["schemas"]["ScreenerProgress"] | null;
@@ -40515,6 +55127,10 @@ export interface components {
         ScreenerNodeCredentialResponse: {
             /** Api Token */
             api_token: string;
+            /** Capability Tokens */
+            capability_tokens?: {
+                [key: string]: string;
+            };
             /** Environment */
             environment: string;
             /**
@@ -40612,6 +55228,24 @@ export interface components {
              * @enum {string}
              */
             expected_status: "active" | "draining" | "quarantined" | "revoked";
+            /** Reason */
+            reason: string;
+        };
+        /**
+         * ScreenerNodeRevokeRequest
+         * @description Audited operator request to permanently revoke an enrolled screener node.
+         */
+        ScreenerNodeRevokeRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /**
+             * Environment
+             * @default prod
+             */
+            environment: string;
             /** Reason */
             reason: string;
         };
@@ -41228,13 +55862,13 @@ export interface components {
              *       "openai/gpt-5.6-sol"
              *     ]
              */
-            l2_fallback_models: ("openai/gpt-5.6-terra" | "openai/gpt-6-sol" | "openai/gpt-6.1-terra" | "moonshotai/kimi-k3" | "z-ai/glm-5.2" | "openai/gpt-5.6-sol")[];
+            l2_fallback_models: ("openai/gpt-5.6-terra" | "openai/gpt-6-sol" | "openai/gpt-6.1-terra" | "openai/gpt-6.1-sol" | "moonshotai/kimi-k3" | "z-ai/glm-5.2" | "openai/gpt-5.6-sol")[];
             /**
              * L2 Model
              * @default openai/gpt-5.6-terra
              * @enum {string}
              */
-            l2_model: "openai/gpt-5.6-terra" | "openai/gpt-6-sol" | "openai/gpt-6.1-terra" | "moonshotai/kimi-k3" | "z-ai/glm-5.2" | "openai/gpt-5.6-sol";
+            l2_model: "openai/gpt-5.6-terra" | "openai/gpt-6-sol" | "openai/gpt-6.1-terra" | "openai/gpt-6.1-sol" | "moonshotai/kimi-k3" | "z-ai/glm-5.2" | "openai/gpt-5.6-sol";
             /**
              * L3 Enabled
              * @default true
@@ -41245,7 +55879,7 @@ export interface components {
              * @default openai/gpt-5.6-sol
              * @enum {string}
              */
-            l3_model: "openai/gpt-5.6-sol" | "openai/gpt-6-sol" | "openai/gpt-6.1-terra";
+            l3_model: "openai/gpt-5.6-sol" | "openai/gpt-6-sol" | "openai/gpt-6.1-terra" | "openai/gpt-6.1-sol";
             /**
              * Max Completion Tokens
              * @default 2400
@@ -41777,11 +56411,108 @@ export interface components {
             evidence_sha256: string;
             /** Image Sha256 */
             image_sha256?: string | null;
+            /** Policy Version */
+            policy_version: number;
+        };
+        /**
+         * SeedLaneSettings
+         * @description Operator policy for the dedicated ``POST /seed`` inference lane (SN-508).
+         *
+         *     ``enabled``, ``model``, prices, cost ceiling, and token/request walls are
+         *     stamped onto each new ``bench_version >= 18`` grant at mint. Concurrency,
+         *     RPM, and the ``enabled`` kill-switch are live admission rails at the relay.
+         */
+        SeedLaneSettings: {
             /**
-             * Policy Version
-             * @constant
+             * Billing Mode
+             * @default platform
+             * @enum {string}
              */
-            policy_version: 13;
+            billing_mode: "platform" | "miner_ditto_balance";
+            /**
+             * Completion Microusd Per Mtok
+             * @default 81500
+             */
+            completion_microusd_per_mtok: number;
+            /**
+             * Cost Ceiling Microusd
+             * @default 500000
+             */
+            cost_ceiling_microusd: number;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Global Concurrency
+             * @default 256
+             */
+            global_concurrency: number;
+            /**
+             * Global Requests Per Minute
+             * @default 15360
+             */
+            global_requests_per_minute: number;
+            /**
+             * Model
+             * @default z-ai/glm-5.3-flash
+             */
+            model: string | null;
+            /**
+             * Per Ticket Concurrency
+             * @default 16
+             */
+            per_ticket_concurrency: number;
+            /**
+             * Per Ticket Requests Per Minute
+             * @default 960
+             */
+            per_ticket_requests_per_minute: number;
+            /**
+             * Per Validator Concurrency
+             * @default 64
+             */
+            per_validator_concurrency: number;
+            /**
+             * Per Validator Requests Per Minute
+             * @default 3840
+             */
+            per_validator_requests_per_minute: number;
+            /**
+             * Prompt Microusd Per Mtok
+             * @default 52500
+             */
+            prompt_microusd_per_mtok: number;
+            /**
+             * Request Budget
+             * @default 4096
+             */
+            request_budget: number;
+            /**
+             * Token Budget
+             * @default 20000000
+             */
+            token_budget: number;
+        };
+        /** SeedResult */
+        SeedResult: {
+            /** Distractor Rate */
+            distractor_rate: number;
+            /** Memory Cases */
+            memory_cases: number;
+            /** Memory Recall */
+            memory_recall: number;
+            /** Packed Tokens */
+            packed_tokens?: number | null;
+            /** Score */
+            score: number;
+            /** Seed */
+            seed: number;
+            /** Tool Cases */
+            tool_cases: number;
+            /** Tool Recall */
+            tool_recall: number;
         };
         /**
          * ShadowReviewObservationRequest
@@ -41901,6 +56632,296 @@ export interface components {
              */
             jaccard_threshold: number;
         };
+        /** SliceArchiveFailure */
+        SliceArchiveFailure: {
+            /** Attempts */
+            attempts: number;
+            /** Error */
+            error: string | null;
+            /**
+             * Preparation Id
+             * Format: uuid
+             */
+            preparation_id: string;
+            /** Retry At */
+            retry_at: string | null;
+            /**
+             * Season Id
+             * Format: uuid
+             */
+            season_id: string;
+        };
+        /** SliceArchiveSettings */
+        SliceArchiveSettings: {
+            /**
+             * Max Slices Per Tick
+             * @default 10
+             */
+            max_slices_per_tick: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "dry_run" | "copy" | "archive";
+        };
+        /** SliceArchiveSettingsRequest */
+        SliceArchiveSettingsRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Reason */
+            reason: string;
+            settings: components["schemas"]["SliceArchiveSettings"];
+        };
+        /** SliceArchiveSettingsRevisionView */
+        SliceArchiveSettingsRevisionView: {
+            /** Actor */
+            actor: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Max Slices Per Tick
+             * @default 10
+             */
+            max_slices_per_tick: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "dry_run" | "copy" | "archive";
+            /** Parent Revision */
+            parent_revision: number;
+            /** Reason */
+            reason: string;
+            /** Revision */
+            revision: number;
+        };
+        /** SliceArchiveStatusResponse */
+        SliceArchiveStatusResponse: {
+            /** Archived Raw Bytes */
+            archived_raw_bytes: number;
+            /** Archived Rows */
+            archived_rows: number;
+            /** Archived Stored Bytes */
+            archived_stored_bytes: number;
+            /** Bytes In Database */
+            bytes_in_database: number;
+            /** Copied Rows */
+            copied_rows: number;
+            /** Database Bytes */
+            database_bytes: number;
+            disk: components["schemas"]["DatabaseDiskStatus"];
+            /** Eligible Bytes */
+            eligible_bytes: number;
+            /** Eligible Rows */
+            eligible_rows: number;
+            /** Failed Rows */
+            failed_rows: number;
+            /** Failures */
+            failures: components["schemas"]["SliceArchiveFailure"][];
+            /** History */
+            history: components["schemas"]["SliceArchiveSettingsRevisionView"][];
+            /** Hold Days After Reveal */
+            hold_days_after_reveal: number;
+            last_tick: components["schemas"]["SliceArchiveTick"] | null;
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            /** Reusable Bytes */
+            reusable_bytes: number;
+            /** Rows In Database */
+            rows_in_database: number;
+            settings: components["schemas"]["SliceArchiveSettings"];
+            /** Settings Revision */
+            settings_revision: number;
+            /** Slice Growth Bytes Per Day */
+            slice_growth_bytes_per_day: number;
+            /** Table Bytes */
+            table_bytes: number;
+            verification?: components["schemas"]["SliceArchiveVerification"] | null;
+        };
+        /** SliceArchiveTick */
+        SliceArchiveTick: {
+            /** Cleared */
+            cleared: number;
+            /** Copied */
+            copied: number;
+            /** Failed */
+            failed: number;
+            /** Last Error */
+            last_error: string | null;
+            /**
+             * Last Tick At
+             * Format: date-time
+             */
+            last_tick_at: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "dry_run" | "copy" | "archive";
+            /** Raw Bytes */
+            raw_bytes: number;
+            /** Selected */
+            selected: number;
+            /** Settings Revision */
+            settings_revision: number;
+            /** Skipped */
+            skipped: number;
+            /** Stored Bytes */
+            stored_bytes: number;
+        };
+        /** SliceArchiveVerification */
+        SliceArchiveVerification: {
+            /** Detail */
+            detail: string | null;
+            /**
+             * Location
+             * @enum {string}
+             */
+            location: "archive" | "none";
+            /**
+             * Preparation Id
+             * Format: uuid
+             */
+            preparation_id: string;
+            /** Raw Bytes */
+            raw_bytes: number | null;
+            /** Slice Sha256 */
+            slice_sha256: string;
+            /** Verified */
+            verified: boolean;
+        };
+        /** SliceRestoreRequest */
+        SliceRestoreRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Reason */
+            reason: string;
+        };
+        /** SliceRestoreResponse */
+        SliceRestoreResponse: {
+            /**
+             * Keep Until
+             * Format: date-time
+             */
+            keep_until: string;
+            /**
+             * Preparation Id
+             * Format: uuid
+             */
+            preparation_id: string;
+            /** Raw Bytes */
+            raw_bytes: number;
+            /**
+             * Restored At
+             * Format: date-time
+             */
+            restored_at: string;
+            /** Slice Sha256 */
+            slice_sha256: string;
+        };
+        /**
+         * Sn118InfraCostRevisionRow
+         * @description Audit history row for ``sn118_infra_cost_revisions``.
+         */
+        Sn118InfraCostRevisionRow: {
+            /** Actor */
+            actor: string;
+            /** Configured */
+            configured: boolean;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Item Count */
+            item_count: number;
+            /** Monthly Total Usd Micros */
+            monthly_total_usd_micros: number;
+            /** Parent Revision */
+            parent_revision: number;
+            /** Reason */
+            reason: string;
+            /** Revision */
+            revision: number;
+        };
+        /**
+         * Sn118InfraCostScheduleView
+         * @description Current CAS-versioned fixed infrastructure cost schedule.
+         */
+        Sn118InfraCostScheduleView: {
+            /**
+             * Configured
+             * @default false
+             */
+            configured: boolean;
+            /**
+             * Confirmation Hint
+             * @default APPLY INFRA COSTS
+             */
+            confirmation_hint: string;
+            /** Items */
+            items?: components["schemas"]["InfraCostItem"][];
+            /**
+             * Monthly Total Usd Micros
+             * @default 0
+             */
+            monthly_total_usd_micros: number;
+            /** Recent Revisions */
+            recent_revisions?: components["schemas"]["Sn118InfraCostRevisionRow"][];
+            /**
+             * Revision
+             * @default 0
+             */
+            revision: number;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+        };
+        /**
+         * Sn118InfraCostUpdateRequest
+         * @description CAS-guarded update request for ``PUT /api/v1/admin/popi/infra-costs``.
+         */
+        Sn118InfraCostUpdateRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /**
+             * Configured
+             * @default true
+             */
+            configured: boolean;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Items */
+            items: components["schemas"]["InfraCostItem"][];
+            /** Reason */
+            reason: string;
+        };
         /**
          * SourceArchiveProviderStatus
          * @description Served configuration only; never a URL, credential, or health claim.
@@ -41984,7 +57005,7 @@ export interface components {
             exact_sha_public_handoff_count: number;
             /**
              * Limitations
-             * @default Public fetch auditing is fail-open. Missing rows do not prove no public handoff. Eligibility uses the policy at the reference time and current source status; an earlier shorter release window may be omitted. Derived eligibility is not historical availability proof: emission confirmation may arrive late with an earlier payout-block time. Private operator, miner, screener and validator reads are not publication.
+             * @default Public fetch auditing is fail-open. Missing rows do not prove no public handoff. policy_revision, disclosure and embargo_hours are the policy at the reference time. derived_eligibility_at is when the source first became downloadable under any policy revision, so an earlier release stands after a longer embargo or disclosure = never. It is never before the winner-emission proof was recorded, uses the current source status, and can lie after the reference time. Private operator, miner, screener and validator reads are not publication.
              */
             limitations: string;
             /** Policy Revision */
@@ -42010,12 +57031,18 @@ export interface components {
             catch_up?: components["schemas"]["CatchUpStatus"] | null;
             /** Collector Blocked Reason */
             collector_blocked_reason?: string | null;
+            /** Collector Cursor Advanced At */
+            collector_cursor_advanced_at?: string | null;
             /** Collector Cursor Block */
             collector_cursor_block?: number | null;
             /** Collector Cursor Hash */
             collector_cursor_hash?: string | null;
             /** Collector Runtime Code Hash */
             collector_runtime_code_hash?: string | null;
+            /** Collector Stall After Seconds */
+            collector_stall_after_seconds?: number | null;
+            /** Collector Stalled */
+            collector_stalled?: boolean | null;
             /** Confirmed Kings */
             confirmed_kings: number;
             /**
@@ -42518,6 +57545,8 @@ export interface components {
             agent_name: string;
             /** Agent Sha256 */
             agent_sha256: string | null;
+            /** Category */
+            category?: string | null;
             /** Dataset Sha256 */
             dataset_sha256: string | null;
             /** First Lease At */
@@ -42528,6 +57557,15 @@ export interface components {
             live_lease_count: number;
             /** Miner Hotkey */
             miner_hotkey: string;
+            /**
+             * Origin
+             * @default operator_stranded_admission
+             */
+            origin: string;
+            /** Payment Ref */
+            payment_ref?: {
+                [key: string]: unknown;
+            } | null;
             /** Position */
             position: number | null;
             /** Previous Bench Version */
@@ -42716,6 +57754,259 @@ export interface components {
             revision: number;
         };
         /**
+         * SubmissionFeeBuybackAccounting
+         * @description Forward-only piecewise obligation vs verified on-chain executions.
+         *
+         *     Fees verified strictly before ``accrual_start_at`` (the timestamp of
+         *     revision 1) are reported in ``historical_excluded_fees_rao`` and never
+         *     create retroactive buyback liability.
+         */
+        SubmissionFeeBuybackAccounting: {
+            /** Accrual Start At */
+            accrual_start_at?: string | null;
+            /** Buyback Burn Bps */
+            buyback_burn_bps: number;
+            /** Buyback Burn Pct */
+            buyback_burn_pct: number;
+            /** Deposit Address */
+            deposit_address: string;
+            /** Executed Tao Rao */
+            executed_tao_rao: number;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** Gross Eligible Fees Rao */
+            gross_eligible_fees_rao: number;
+            /**
+             * Historical Excluded Fees Rao
+             * @default 0
+             */
+            historical_excluded_fees_rao: number;
+            /** Last Execution At */
+            last_execution_at?: string | null;
+            /** Pending Obligation Rao */
+            pending_obligation_rao: number;
+            /** Readmission Fees Rao */
+            readmission_fees_rao: number;
+            /** Receipt Count */
+            receipt_count: number;
+            /** Target Buyback Rao */
+            target_buyback_rao: number;
+            /** Total Alpha Burned Rao */
+            total_alpha_burned_rao: number;
+            /** Upload Fees Rao */
+            upload_fees_rao: number;
+        };
+        /**
+         * SubmissionFeeBuybackPolicy
+         * @description Operator-controlled buyback-and-burn policy for miner submission fees.
+         */
+        "SubmissionFeeBuybackPolicy-Input": {
+            /**
+             * Burn Action
+             * @default burn_alpha
+             * @enum {string}
+             */
+            burn_action: "burn_alpha" | "recycle_alpha";
+            /**
+             * Buyback Burn Bps
+             * @default 0
+             */
+            buyback_burn_bps: number;
+            /**
+             * Include Readmissions
+             * @default true
+             */
+            include_readmissions: boolean;
+            /**
+             * Max Slippage Bps
+             * @default 200
+             */
+            max_slippage_bps: number;
+            /**
+             * Max Sweep Rao
+             * @default 10000000000
+             */
+            max_sweep_rao: number;
+            /**
+             * Min Sweep Rao
+             * @default 100000000
+             */
+            min_sweep_rao: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /**
+             * Sweep Cadence Hours
+             * @default 24
+             */
+            sweep_cadence_hours: number;
+            /**
+             * Target Netuid
+             * @default 118
+             */
+            target_netuid: number;
+        };
+        /**
+         * SubmissionFeeBuybackPolicy
+         * @description Operator-controlled buyback-and-burn policy for miner submission fees.
+         */
+        "SubmissionFeeBuybackPolicy-Output": {
+            /**
+             * Burn Action
+             * @default burn_alpha
+             * @enum {string}
+             */
+            burn_action: "burn_alpha" | "recycle_alpha";
+            /**
+             * Buyback Burn Bps
+             * @default 0
+             */
+            buyback_burn_bps: number;
+            /** Buyback Burn Pct */
+            readonly buyback_burn_pct: number;
+            /**
+             * Include Readmissions
+             * @default true
+             */
+            include_readmissions: boolean;
+            /**
+             * Max Slippage Bps
+             * @default 200
+             */
+            max_slippage_bps: number;
+            /**
+             * Max Sweep Rao
+             * @default 10000000000
+             */
+            max_sweep_rao: number;
+            /**
+             * Min Sweep Rao
+             * @default 100000000
+             */
+            min_sweep_rao: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /**
+             * Sweep Cadence Hours
+             * @default 24
+             */
+            sweep_cadence_hours: number;
+            /**
+             * Target Netuid
+             * @default 118
+             */
+            target_netuid: number;
+        };
+        /** SubmissionFeeBuybackReceiptView */
+        SubmissionFeeBuybackReceiptView: {
+            /** Actor */
+            actor: string;
+            /** Alpha Burned Rao */
+            alpha_burned_rao: number;
+            /** Block Hash */
+            block_hash: string;
+            /** Block Number */
+            block_number: number;
+            /**
+             * Burn Action
+             * @enum {string}
+             */
+            burn_action: "burn_alpha" | "recycle_alpha";
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Execution Id
+             * Format: uuid
+             */
+            execution_id: string;
+            /** Executor Coldkey */
+            executor_coldkey: string;
+            /** Extrinsic Hash */
+            extrinsic_hash: string;
+            /** Extrinsic Index */
+            extrinsic_index: number;
+            /** Note */
+            note: string;
+            /** Policy Revision */
+            policy_revision: number;
+            /** Tao Spent Rao */
+            tao_spent_rao: number;
+            /** Target Netuid */
+            target_netuid: number;
+        };
+        /** SubmissionFeeBuybackRevisionView */
+        SubmissionFeeBuybackRevisionView: {
+            /** Actor */
+            actor: string;
+            /** Created At */
+            created_at: string | null;
+            /** Parent Revision */
+            parent_revision: number;
+            policy: components["schemas"]["SubmissionFeeBuybackPolicy-Output"];
+            /** Reason */
+            reason: string;
+            /** Revision */
+            revision: number;
+        };
+        /**
+         * SubmissionFeeBuybackSweepPreview
+         * @description Dry-run next sweep calculation (moves zero funds).
+         */
+        SubmissionFeeBuybackSweepPreview: {
+            /** Blocked Reason */
+            blocked_reason?: string | null;
+            /**
+             * Burn Action
+             * @enum {string}
+             */
+            burn_action: "burn_alpha" | "recycle_alpha";
+            /** Buyback Burn Bps */
+            buyback_burn_bps: number;
+            /** Buyback Burn Pct */
+            buyback_burn_pct: number;
+            /** Capped By Max Sweep */
+            capped_by_max_sweep: boolean;
+            /** Deposit Address */
+            deposit_address: string;
+            /** Eligible To Execute */
+            eligible_to_execute: boolean;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** Max Slippage Bps */
+            max_slippage_bps: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /** Pending Obligation Rao */
+            pending_obligation_rao: number;
+            /** Policy Revision */
+            policy_revision: number;
+            /** Remaining Obligation Rao */
+            remaining_obligation_rao: number;
+            /** Sweep Amount Rao */
+            sweep_amount_rao: number;
+            /** Target Netuid */
+            target_netuid: number;
+        };
+        /**
          * SubmissionFeeTerms
          * @description One competition's fee, resolved from the submission settings.
          */
@@ -42836,6 +58127,8 @@ export interface components {
             fee_amount_rao: number;
             /** Parent Revision */
             parent_revision: number;
+            /** Readmission Announced At */
+            readmission_announced_at?: string | null;
             /** Reason */
             reason: string;
             /** Revision */
@@ -42938,6 +58231,11 @@ export interface components {
          *     ``f"{composite!r}:{seed}"`` — with the validator's hotkey keypair. The
          *     platform reconstructs and verifies the same bytes, so a captured signature
          *     cannot be replayed against a different agent or a reissued ticket.
+         *
+         *     From heartbeat protocol 37 the validator adds ``payout_signature``, a
+         *     separate receipt over ``ditto-score-payout:v1:{netuid}:{validator_hotkey}:``
+         *     ``{agent_id}:{ticket_deadline}:{run_id}:{miner_hotkey}:{n}`` (#2661). The
+         *     score signature's bytes are unchanged by it.
          * @example {
          *       "report": {
          *         "composite": 0.82,
@@ -42956,6 +58254,13 @@ export interface components {
          *     }
          */
         SubmitScoreRequest: {
+            /** @description The run's harness memory (peak, time-weighted P50/P95). Unsigned operator telemetry; drives no policy and is never published (SN-500). */
+            harness_memory?: components["schemas"]["HarnessMemoryTelemetry"] | null;
+            /**
+             * Payout Signature
+             * @description Optional payout receipt (#2661): hex sr25519 signature over ``ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:{ticket_deadline}:{run_id}:{miner_hotkey}:{n}``, binding the hotkey the score pays and the case count scored. Platform verifies it against the agent's miner hotkey, the report's n and its configured netuid, refuses a mismatch, and serves it on the ledger proof. Omitted by validators before heartbeat protocol 37.
+             */
+            payout_signature?: string | null;
             /** @description The DittoBench score report. */
             report: components["schemas"]["ScoreReport"];
             /**
@@ -43088,7 +58393,7 @@ export interface components {
          * @description Authoritative reason the platform issued the current ticket lease.
          * @enum {string}
          */
-        TicketPurpose: "legacy_unclassified" | "canonical_quorum" | "continual_retest" | "benchmark_canary" | "generator_round";
+        TicketPurpose: "legacy_unclassified" | "canonical_quorum" | "continual_retest" | "benchmark_canary" | "generator_round" | "cathedral_eval";
         /**
          * ToolProvenanceEvidence
          * @description Per-case v10+ broker-to-endpoint tool provenance (``tool_provenance``).
@@ -43275,6 +58580,10 @@ export interface components {
             lane?: string | null;
             /** Latency Ms */
             latency_ms?: number | null;
+            /** Ledger Cost After */
+            ledger_cost_after?: number | null;
+            /** Ledger Cost Microusd */
+            ledger_cost_microusd?: number | null;
             /** Nonce */
             nonce?: string | null;
             /** Prompt Tokens */
@@ -43327,6 +58636,20 @@ export interface components {
             scope: string;
             settings: components["schemas"]["TrackShareSettings"];
         };
+        /**
+         * TrainingAttestationKey
+         * @description One trusted Ed25519 receipt-signing public key (raw 32 bytes, hex).
+         */
+        TrainingAttestationKey: {
+            /** Issuer */
+            issuer: string;
+            /** Kid */
+            kid: string;
+            /** Not After */
+            not_after?: number | null;
+            /** Public Key */
+            public_key: string;
+        };
         /** TranscriptMirrorSettingsRevision */
         TranscriptMirrorSettingsRevision: {
             /** Actor */
@@ -43341,6 +58664,106 @@ export interface components {
             reason: string;
             /** Revision */
             revision: number;
+        };
+        /**
+         * TransformAuditEntryView
+         * @description One transform-audit event from the append-only score audit log.
+         */
+        TransformAuditEntryView: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /**
+             * Base Only
+             * @default 0
+             */
+            base_only: number;
+            /** Bench Version */
+            bench_version?: number | null;
+            /**
+             * Both Correct
+             * @default 0
+             */
+            both_correct: number;
+            /**
+             * Both Wrong
+             * @default 0
+             */
+            both_wrong: number;
+            /**
+             * Created At
+             * Format: date-time
+             * @description When Platform appended the entry to score_audit_log (UTC).
+             */
+            created_at: string;
+            /**
+             * Discordant
+             * @description Discordant audit pairs (base_only + transform_only).
+             */
+            discordant: number;
+            /**
+             * Enforced
+             * @description Whether Platform finalization acted on this verdict to hold the agent (false for observational entries).
+             */
+            enforced: boolean;
+            /**
+             * Failed
+             * @description True when discordant >= min_discordant and pvalue <= alpha.
+             */
+            failed: boolean;
+            /**
+             * Pvalue
+             * @description One-sided exact binomial p-value for base_only vs discordant; null when discordant < min_discordant.
+             */
+            pvalue?: number | null;
+            /**
+             * Seq
+             * @description score_audit_log append order.
+             */
+            seq: number;
+            /**
+             * Transform Only
+             * @default 0
+             */
+            transform_only: number;
+        };
+        /**
+         * TransformAuditPostureView
+         * @description Effective transform-audit posture across Platform and the Go scorer.
+         */
+        TransformAuditPostureView: {
+            /**
+             * Audit Alpha
+             * @description One-sided exact binomial significance threshold used by Platform's observational brittleness verdict.
+             */
+            audit_alpha: number;
+            /**
+             * Audit Bps
+             * @description Per-case transform-audit selection rate in basis points, matching datagen persona.AuditBps and validator AUDIT_BPS.
+             */
+            audit_bps: number;
+            /**
+             * Min Discordant
+             * @description Minimum discordant audit pairs (base_only + transform_only) required before Platform computes a p-value.
+             */
+            min_discordant: number;
+            /**
+             * Platform Hold Enforced
+             * @description Whether Platform finalization opens an automatic ATH hold on a failed transform audit. Always false (observational only).
+             */
+            platform_hold_enforced: boolean;
+            /**
+             * Scorer Enforced Min Bench Version
+             * @description Minimum bench_version where the Go scorer unconditionally enforces the transform-audit penalty inside compositeGateV7.
+             */
+            scorer_enforced_min_bench_version: number;
+            /**
+             * Scorer Max Penalty
+             * @description Maximum multiplicative composite penalty applied by the Go scorer for v7+ runs (0.40 = up to 40% reduction).
+             */
+            scorer_max_penalty: number;
         };
         /** TreasuryActivationPreflight */
         TreasuryActivationPreflight: {
@@ -44535,6 +59958,10 @@ export interface components {
              * @enum {string}
              */
             payment_disposition: "consumed" | "credit_consumed" | "reusable_credit";
+            /** Readmission Kind */
+            readmission_kind?: ("identical_rescore" | "near_duplicate") | null;
+            /** Readmission Of Agent Id */
+            readmission_of_agent_id?: string | null;
             status: components["schemas"]["AgentStatus"];
             /**
              * Version
@@ -44619,10 +60046,147 @@ export interface components {
             payment_required: boolean;
             /** Payment Send Address */
             payment_send_address?: string | null;
+            /** Readmission Kind */
+            readmission_kind?: "identical_rescore" | null;
+            /** Readmission Of Agent Id */
+            readmission_of_agent_id?: string | null;
             /** Retry At */
             retry_at?: string | null;
             /** Subtensor Network */
             subtensor_network?: string | null;
+        };
+        /**
+         * UploadPaymentProofAgent
+         * @description The agent upload a proof funded, or the identical upload behind a credit.
+         */
+        UploadPaymentProofAgent: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Agent Name */
+            agent_name: string;
+            /** Agent Status */
+            agent_status: string;
+            /** Agent Version */
+            agent_version?: number | null;
+            /** Artifact Sha256 */
+            artifact_sha256: string;
+            /**
+             * Submitted At
+             * Format: date-time
+             */
+            submitted_at: string;
+        };
+        /**
+         * UploadPaymentProofReadmission
+         * @description The readmission lane's record of a proof (SN-485).
+         */
+        UploadPaymentProofReadmission: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Bench Version */
+            bench_version: number;
+            /** Credit Audit */
+            credit_audit?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Funding
+             * @enum {string}
+             */
+            funding: "fresh" | "credit";
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "admitted" | "credited";
+            /**
+             * Recorded At
+             * Format: date-time
+             */
+            recorded_at: string;
+            /** Refusal Reason */
+            refusal_reason?: string | null;
+            /** Rollout Id */
+            rollout_id?: string | null;
+        };
+        /**
+         * UploadPaymentProofView
+         * @description Platform's record of one ``(block_hash, extrinsic_index)`` payment proof.
+         */
+        UploadPaymentProofView: {
+            agent?: components["schemas"]["UploadPaymentProofAgent"] | null;
+            /** Amount Rao */
+            amount_rao?: number | null;
+            /** Block Hash */
+            block_hash: string;
+            /** Block Timestamp */
+            block_timestamp?: string | null;
+            /** Dest Address */
+            dest_address?: string | null;
+            /** Extrinsic Index */
+            extrinsic_index: number;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** Generator Submission Id */
+            generator_submission_id?: string | null;
+            /** Miner Coldkey */
+            miner_coldkey?: string | null;
+            /** Miner Hotkey */
+            miner_hotkey?: string | null;
+            readmission?: components["schemas"]["UploadPaymentProofReadmission"] | null;
+            /** Recorded At */
+            recorded_at?: string | null;
+            /** Recovery Expired */
+            recovery_expired?: boolean | null;
+            /** Recovery Expires At */
+            recovery_expires_at?: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "unrecorded" | "funded_agent" | "reusable_credit" | "funded_generator" | "funded_readmission";
+        };
+        /** UploadReadmissionRow */
+        UploadReadmissionRow: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Agent Name */
+            agent_name?: string | null;
+            /** Amount Rao */
+            amount_rao?: number | null;
+            /** Bench Version */
+            bench_version: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "identical_rescore" | "near_duplicate";
+            /**
+             * Lineage Agent Id
+             * Format: uuid
+             */
+            lineage_agent_id: string;
+            /** Lineage Evaluation Completed */
+            lineage_evaluation_completed: boolean;
+            /** Miner Coldkey */
+            miner_coldkey: string;
         };
         /**
          * V12AnswerStuffingGate
@@ -45441,7 +61005,7 @@ export interface components {
              * Bench Version
              * @enum {integer}
              */
-            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18;
+            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20;
             /** Dataset Sha256 */
             dataset_sha256: string;
             /** Effective Composite Micros */
@@ -45534,7 +61098,7 @@ export interface components {
              * Bench Version
              * @enum {integer}
              */
-            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18;
+            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20;
             composite_policy: components["schemas"]["V9ConfirmationCompositePolicy"];
             /** Confirmation Profile Checksum */
             confirmation_profile_checksum: string;
@@ -45629,7 +61193,7 @@ export interface components {
              * Bench Version
              * @enum {integer}
              */
-            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18;
+            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20;
             /**
              * Bundle Id
              * Format: uuid
@@ -45942,7 +61506,7 @@ export interface components {
              * Bench Version
              * @enum {integer}
              */
-            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18;
+            bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20;
             claim_provenance?: components["schemas"]["V13ClaimProvenanceGate"] | null;
             inference_latency?: components["schemas"]["V12InferenceLatencyGate"] | null;
             model_dependence?: components["schemas"]["V12ModelDependenceGate"] | null;
@@ -46024,6 +61588,110 @@ export interface components {
              * @default false
              */
             valid: boolean;
+        };
+        /**
+         * ValidatorArtifactFetchEndpointCount
+         * @description Validator fetch counts grouped by route and served-artifact flags.
+         */
+        ValidatorArtifactFetchEndpointCount: {
+            /** Endpoint */
+            endpoint: string;
+            /** Fetch Count */
+            fetch_count: number;
+            /** Served Screened Image */
+            served_screened_image: boolean | null;
+            /** Served Source */
+            served_source: boolean;
+        };
+        /**
+         * ValidatorArtifactFetchSummary
+         * @description Fleet-wide validator artifact fetch counts for a bounded time window.
+         */
+        ValidatorArtifactFetchSummary: {
+            /**
+             * Absence Proves No Fetch
+             * @default false
+             * @constant
+             */
+            absence_proves_no_fetch: false;
+            /** By Endpoint */
+            by_endpoint: components["schemas"]["ValidatorArtifactFetchEndpointCount"][];
+            /** By Validator */
+            by_validator: components["schemas"]["ValidatorArtifactFetchValidatorCount"][];
+            /** Distinct Validator Count */
+            distinct_validator_count: number;
+            /**
+             * Limitations
+             * @default The fetch audit is fail-open: a dropped audit write leaves no row, so absence never proves an artifact was not served. A row records a served presigned URL, not a completed download. Validator hotkeys are truncated to a short prefix and keyed hash rather than returned in full.
+             */
+            limitations: string;
+            /**
+             * Requester Kind
+             * @default validator
+             * @constant
+             */
+            requester_kind: "validator";
+            /** Served Screened Image False Count */
+            served_screened_image_false_count: number;
+            /** Served Screened Image True Count */
+            served_screened_image_true_count: number;
+            /** Served Screened Image Unknown Count */
+            served_screened_image_unknown_count: number;
+            /** Served Source False Count */
+            served_source_false_count: number;
+            /** Served Source True Count */
+            served_source_true_count: number;
+            /** Total Fetches */
+            total_fetches: number;
+            /**
+             * Validators Truncated
+             * @default false
+             */
+            validators_truncated: boolean;
+            /** Window Days */
+            window_days: number;
+            /**
+             * Window End
+             * Format: date-time
+             */
+            window_end: string;
+            /**
+             * Window Start
+             * Format: date-time
+             */
+            window_start: string;
+        };
+        /**
+         * ValidatorArtifactFetchValidatorCount
+         * @description Per-validator fetch counts identified only by truncated prefix and hash.
+         */
+        ValidatorArtifactFetchValidatorCount: {
+            /**
+             * First Fetched At
+             * Format: date-time
+             */
+            first_fetched_at: string;
+            /**
+             * Last Fetched At
+             * Format: date-time
+             */
+            last_fetched_at: string;
+            /** Served Screened Image False Count */
+            served_screened_image_false_count: number;
+            /** Served Screened Image True Count */
+            served_screened_image_true_count: number;
+            /** Served Screened Image Unknown Count */
+            served_screened_image_unknown_count: number;
+            /** Served Source False Count */
+            served_source_false_count: number;
+            /** Served Source True Count */
+            served_source_true_count: number;
+            /** Total Fetches */
+            total_fetches: number;
+            /** Validator Hotkey Hash */
+            validator_hotkey_hash: string;
+            /** Validator Hotkey Prefix */
+            validator_hotkey_prefix: string;
         };
         /**
          * ValidatorCapabilities
@@ -46166,11 +61834,28 @@ export interface components {
             /** Issuance Paused */
             issuance_paused: boolean;
             /**
+             * Memory Admitted Slots
+             * @description Derived: harnesses at the live sandbox memory cap this host's announced memory admits after the published host reserve. Null when the host announced no memory. A validator with a custom reserve may admit slightly fewer or more.
+             */
+            memory_admitted_slots?: number | null;
+            /**
+             * Memory Note
+             * @description When memory admits fewer slots than configured: how many, and the host memory needed for one slot (if none) and for all.
+             */
+            memory_note?: string | null;
+            /**
+             * Memory Required Mib
+             * @description Derived: the least host memory that admits every configured slot at the live sandbox memory cap. Null when unknown.
+             */
+            memory_required_mib?: number | null;
+            /**
              * Reserved Round Slots
              * @description Of the allowed slots, how many are held back for generator-round runs: canonical and retest work cannot take them. Zero while validator rounds are disabled or the validator does not advertise round support.
              * @default 0
              */
             reserved_round_slots: number;
+            /** @description Run time and dropped leases against peers on the same agents over the summary's `run_health_window_hours`. Null when the validator has no counted lease in the window. */
+            run_health?: components["schemas"]["ValidatorRunHealth"] | null;
             /**
              * Seen At
              * Format: date-time
@@ -46181,8 +61866,35 @@ export interface components {
              * @description Healthy slots dispatch will fund right now: the fleet view's `allowed_slots` narrowed to `healthy_slots`, and zero unless the validator can serve the active benchmark.
              */
             serviceable_slots: number;
+            /**
+             * Slots
+             * @description Every configured slot with its state or unusable reason.
+             */
+            slots?: components["schemas"]["ValidatorCapacitySlot"][];
+            /**
+             * Unusable Slots
+             * @description Configured slots whose `state` is `unusable`.
+             * @default 0
+             */
+            unusable_slots: number;
             /** Validator Hotkey */
             validator_hotkey: string;
+        };
+        /**
+         * ValidatorCapacitySlot
+         * @description One configured slot and what it is doing, or why it cannot work.
+         */
+        ValidatorCapacitySlot: {
+            /** Reason */
+            reason?: ("admission_draining" | "admission_paused" | "admission_resource_constrained" | "host_memory_admission" | "validator_unhealthy" | "bench_scorer_unverified" | "bench_software_obsolete" | "source_free_required" | "issuance_paused" | "platform_slot_cap") | null;
+            /** Slot Id */
+            slot_id: string;
+            /**
+             * State
+             * @description `claimed` holds a lease or signed occupancy; `free` can take canonical or retest work now; `reserved_round` is held back for generator-round runs; `unusable` cannot take any ticket, and `reason` says why.
+             * @enum {string}
+             */
+            state: "claimed" | "free" | "reserved_round" | "unusable";
         };
         /**
          * ValidatorCapacitySummary
@@ -46199,6 +61911,12 @@ export interface components {
             active_bench_version: number;
             /** Claimed Slots */
             claimed_slots: number;
+            /**
+             * Configured Slots
+             * @description Sum of every live validator's configured slots.
+             * @default 0
+             */
+            configured_slots: number;
             /**
              * Eligible Unleased Count
              * @description Active-era submissions passing the fleet-wide queue filter with quorum slots left and no live lease. Owner serialization and per-validator exclusions are not applied, so this is an upper bound on leasable work.
@@ -46217,6 +61935,12 @@ export interface components {
             /** Live Validator Count */
             live_validator_count: number;
             /**
+             * Memory Admitted Slots
+             * @description Sum over live validators that announced memory of `min(memory_admitted_slots, configured_slots)`: the most slots this fleet's hosts can run at the live cap, whatever `configured_slots` says.
+             * @default 0
+             */
+            memory_admitted_slots: number;
+            /**
              * Oldest Eligible Unleased Age Seconds
              * @description Queue age of the oldest of those submissions on the allocator's FIFO clock (arrival clamped to the era start). Null when none wait.
              */
@@ -46225,6 +61949,23 @@ export interface components {
             online_window_seconds: number;
             /** Relay */
             relay: components["schemas"]["RelayLaneSaturation"][];
+            /**
+             * Run Health Flagged Validator Count
+             * @description Live validators whose `run_health.reasons` is not empty, counted over every live validator, not only the listed rows.
+             * @default 0
+             */
+            run_health_flagged_validator_count: number;
+            /**
+             * Run Health Window Hours
+             * @description The window every validator's `run_health` covers.
+             * @default 48
+             */
+            run_health_window_hours: number;
+            /**
+             * Sandbox Memory Limit Mib
+             * @description The live per-harness memory cap `memory_admitted_slots` uses.
+             */
+            sandbox_memory_limit_mib?: number | null;
             /** Serviceable Slots */
             serviceable_slots: number;
             /**
@@ -46234,6 +61975,13 @@ export interface components {
             serviceable_validator_count: number;
             /** Unestimated Assignment Count */
             unestimated_assignment_count: number;
+            /**
+             * Unusable Slots By Reason
+             * @description Configured slots that cannot take a ticket, by reason, across every live validator. Claimed slots are never counted here.
+             */
+            unusable_slots_by_reason?: {
+                [key: string]: number;
+            };
             /** Validators */
             validators: components["schemas"]["ValidatorCapacityEntry"][];
             /** Validators Truncated */
@@ -46303,6 +62051,8 @@ export interface components {
             benchmark_progress?: components["schemas"]["BenchmarkProgress"] | null;
             /** @description Signed execution capabilities (protocol v7). */
             capabilities?: components["schemas"]["ValidatorCapabilities"] | null;
+            /** @description Local Cathedral attestation verifier state under heartbeat protocol v38. Not part of the signed heartbeat bytes. Null on older validators. */
+            cathedral_verifier?: components["schemas"]["CathedralVerifierStatus"] | null;
             /**
              * Code Digest
              * @description SHA-256 of the installed validator Python source.
@@ -46315,6 +62065,11 @@ export interface components {
             confirmation_progress?: components["schemas"]["ConfirmationProgress"][] | null;
             /** @description Fixed host hardware (CPUs, RAM, disk, architecture) sampled once per boot, under heartbeat protocol v32. Null when the probe failed or on older validators. */
             host_specs?: components["schemas"]["HostSpecs"] | null;
+            /**
+             * Nonce
+             * @description Optional one-time replay protection nonce.
+             */
+            nonce?: string | null;
             /**
              * Protocol Version
              * @description Heartbeat protocol version.
@@ -46388,6 +62143,11 @@ export interface components {
              */
             leases?: components["schemas"]["HeldLease"][] | null;
             /**
+             * Sandbox Memory Limit Mib
+             * @description The live per-harness memory cap, so a validator sizes host memory admission to it before its first lease. A host that admits no slot gets no lease, and without this would never learn of a cap change. ``null`` means not answered: keep the cap last seen.
+             */
+            sandbox_memory_limit_mib?: number | null;
+            /**
              * Seen At
              * Format: date-time
              */
@@ -46398,6 +62158,8 @@ export interface components {
          * @description Process-local poll outcome tally; resets when Platform API restarts.
          */
         ValidatorRequestOutcomeSummary: {
+            /** @description The job allocator's dispatch fence: who holds it, hold times, and whose allocator_busy polls bounced off whose. */
+            allocator?: components["schemas"]["DispatchFenceSnapshot"] | null;
             /**
              * Observed At
              * Format: date-time
@@ -46439,6 +62201,53 @@ export interface components {
             outcomes: components["schemas"]["RequestOutcomeCount"][];
             /** Validator Hotkey */
             validator_hotkey: string;
+        };
+        /**
+         * ValidatorRunHealth
+         * @description One validator's run time and dropped leases against its peers (#2921).
+         *
+         *     Telemetry only: no reason here changes dispatch, slots or scoring. A host
+         *     can heartbeat healthy and serving while running every benchmark twice as
+         *     slowly as its peers; this is the platform's own record of its leases.
+         */
+        ValidatorRunHealth: {
+            /**
+             * Drop Rate
+             * @description `dropped_leases / (scored_runs + dropped_leases)`; null when both are zero.
+             */
+            drop_rate: number | null;
+            /**
+             * Dropped Leases
+             * @description Canonical leases left expired inside the window on an agent another validator scored, excluding causes the host does not own (a provider outage park, a saturated relay lane, the agent's own OOM or allowance). A ticket keeps only its latest lease, so this understates, never inflates.
+             */
+            dropped_leases: number;
+            /**
+             * Median Peer Run Ratio
+             * @description Median over shared runs of this validator's run divided by the other validators' median run on the same agent. Null below five shared runs, so one slow submission never reads as a slow host.
+             */
+            median_peer_run_ratio: number | null;
+            /**
+             * Median Run Seconds
+             * @description Median seconds from ticket issue to score write. Null without a scored run.
+             */
+            median_run_seconds: number | null;
+            /** Reasons */
+            reasons: ("slow_runs" | "peer_scored_expiries" | "seed_deadline_expiries")[];
+            /**
+             * Scored Runs
+             * @description Canonical-quorum runs this validator scored on the active benchmark inside the window.
+             */
+            scored_runs: number;
+            /**
+             * Seed Deadline Expiries
+             * @description Of `dropped_leases`, those the scorer stopped at its `/seed` deadline in `starting_harness` (`seed_deadline_exceeded`). Validators older than that code report the same stall as `scoring_error`, counted only in `dropped_leases`.
+             */
+            seed_deadline_expiries: number;
+            /**
+             * Shared Agent Runs
+             * @description Of those, runs on an agent at least one other validator also scored: the sample `median_peer_run_ratio` is taken over.
+             */
+            shared_agent_runs: number;
         };
         /**
          * ValidatorSlotAllocation
@@ -47172,6 +62981,19 @@ export interface components {
              */
             vector_digest: string;
         };
+        /** WindowSummary */
+        WindowSummary: {
+            /** Failed */
+            failed: number;
+            /** Missed */
+            missed: number;
+            /** Passed */
+            passed: number;
+            /** Scheduled */
+            scheduled: number;
+            /** Window Index */
+            window_index: number;
+        };
     };
     responses: never;
     parameters: never;
@@ -47414,6 +63236,41 @@ export interface operations {
             };
         };
     };
+    get_agent_harness_memory_api_v1_admin_agents__agent_id__harness_memory_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentHarnessMemory"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_lineage_source_diff_api_v1_admin_agents__agent_id__lineage_source_diff_get: {
         parameters: {
             query: {
@@ -47555,6 +63412,178 @@ export interface operations {
             };
         };
     };
+    list_airdrop_runs_api_v1_admin_airdrops_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+                idempotency_key?: string | null;
+                asset?: ("alpha" | "ditto_credits") | null;
+                mode?: ("rehearsal" | "live") | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AirdropRunList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    execute_airdrop_api_v1_admin_airdrops_execute_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Admin-Actor"?: string | null;
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AirdropExecuteRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AirdropExecuteResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_airdrop_api_v1_admin_airdrops_preview_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AirdropPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AirdropPreview"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_airdrop_run_api_v1_admin_airdrops__run_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AirdropRunReport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_api_saturation_api_v1_admin_api_saturation_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSaturation"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_artifact_fetch_audit_api_v1_admin_artifact_fetch_audit_get: {
         parameters: {
             query?: {
@@ -47578,6 +63607,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ArtifactFetchAudit"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_validator_artifact_fetch_summary_api_v1_admin_artifact_fetch_audit_validator_summary_get: {
+        parameters: {
+            query?: {
+                window_days?: number;
+                before?: string | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidatorArtifactFetchSummary"];
                 };
             };
             /** @description Validation Error */
@@ -48330,7 +64393,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 appeal_id: string;
@@ -48422,7 +64484,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 claim_id: string;
@@ -48505,7 +64566,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 claim_id: string;
@@ -48588,7 +64648,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 claim_id: string;
@@ -48680,7 +64739,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 obligation_id: string;
@@ -48763,7 +64821,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 obligation_id: string;
@@ -48906,7 +64963,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path?: never;
             cookie?: never;
@@ -49182,7 +65238,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path?: never;
             cookie?: never;
@@ -49213,6 +65268,15 @@ export interface operations {
             };
             /** @description Unauthorized */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -49254,7 +65318,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 slot_id: string;
@@ -49337,7 +65400,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 slot_id: string;
@@ -49420,7 +65482,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 transfer_id: string;
@@ -49453,6 +65514,15 @@ export interface operations {
             };
             /** @description Unauthorized */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -49563,7 +65633,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 bounty_id: string;
@@ -49646,7 +65715,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 bounty_id: string;
@@ -49729,7 +65797,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 bounty_id: string;
@@ -49812,7 +65879,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 bounty_id: string;
@@ -49943,6 +66009,277 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BurnSettingsRevision"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_attestations_api_v1_admin_cathedral_eval_attestations_get: {
+        parameters: {
+            query?: {
+                status?: ("verified" | "rejected") | null;
+                code?: string | null;
+                agent_id?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralAttestationPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_attestation_api_v1_admin_cathedral_eval_attestations__bundle_sha256__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                bundle_sha256: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralAttestationDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_leases_api_v1_admin_cathedral_eval_leases_get: {
+        parameters: {
+            query?: {
+                status?: ("issued" | "running" | "submitted" | "verified" | "rejected" | "infra_failed" | "expired") | null;
+                agent_id?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralLeasePage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_settings_api_v1_admin_cathedral_eval_settings_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralEvalSettingsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_settings_api_v1_admin_cathedral_eval_settings_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CathedralEvalSettingsUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralEvalSettingsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    settings_audit_api_v1_admin_cathedral_eval_settings_audit_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralEvalSettingsAuditPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shadow_diffs_api_v1_admin_cathedral_eval_shadow_diffs_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralShadowDiffs"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    verifier_fleet_api_v1_admin_cathedral_eval_verifier_fleet_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralVerifierFleet"];
                 };
             };
             /** @description Validation Error */
@@ -50139,6 +66476,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_settings_api_v1_admin_clean_board_settings_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminCleanBoardSettingsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_settings_revision_api_v1_admin_clean_board_settings_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminCleanBoardSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CleanBoardSettingsRevision"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -50893,6 +67296,7 @@ export interface operations {
                 include?: "current_comparison" | null;
                 generation?: "active" | "rollout" | "history" | "all";
                 review_kind?: ("copy" | "benchmark_overfit" | "deferred_source_review" | "anomalous_score") | null;
+                order?: "oldest" | "public_reference_first";
             };
             header?: {
                 authorization?: string | null;
@@ -51274,6 +67678,312 @@ export interface operations {
             };
         };
     };
+    get_admin_ditto_account_links_api_v1_admin_ditto_account_links_get: {
+        parameters: {
+            query?: {
+                hotkey?: string | null;
+                coldkey?: string | null;
+                ditto_user_id?: string | null;
+                limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminDittoLinksResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_settings_api_v1_admin_edge_lane_settings_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminEdgeLaneSettingsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_settings_revision_api_v1_admin_edge_lane_settings_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminEdgeLaneSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeLaneSettingsRevision"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ledger_api_v1_admin_edge_ledger_get: {
+        parameters: {
+            query?: {
+                window_index?: number | null;
+                node_id?: string | null;
+                limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeLedgerResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    nodes_api_v1_admin_edge_nodes_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeNodesResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    objects_api_v1_admin_edge_objects_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeObjectsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ingest_api_v1_admin_edge_objects_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EdgeObjectIngestRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeObjectIngestResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_api_v1_admin_edge_objects__digest__revoke_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                digest: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EdgeObjectRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeObjectRevokeResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    overview_api_v1_admin_edge_overview_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeLaneOverview"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_settings_api_v1_admin_efficiency_bonus_settings_get: {
         parameters: {
             query?: never;
@@ -51459,6 +68169,112 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["EmissionEligibilitySettingsRevision"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_first_seen_proof_api_v1_admin_first_seen_proof_get: {
+        parameters: {
+            query?: {
+                artifact_id?: string | null;
+                source_sha256?: string | null;
+                tree_sha256?: string | null;
+                lane?: ("agent" | "generator") | null;
+                checkpoint_id?: number | null;
+                limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminFirstSeenProofResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_gamma_route_api_v1_admin_gamma_route_get: {
+        parameters: {
+            query?: {
+                decision_limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGammaRouteResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_gamma_route_settings_revision_api_v1_admin_gamma_route_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminGammaRouteSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GammaRouteSettingsRevision"];
                 };
             };
             /** @description Validation Error */
@@ -51676,6 +68492,111 @@ export interface operations {
             };
         };
     };
+    get_slice_archive_api_v1_admin_generator_competition_dueling_slice_archive_get: {
+        parameters: {
+            query?: {
+                verify_preparation_id?: string | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SliceArchiveStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_slice_archive_settings_api_v1_admin_generator_competition_dueling_slice_archive_settings_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SliceArchiveSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SliceArchiveSettingsRevisionView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    restore_slice_api_v1_admin_generator_competition_dueling_slice_archive__preparation_id__restore_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                preparation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SliceRestoreRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SliceRestoreResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     admin_dueling_slices_api_v1_admin_generator_competition_dueling_slices_get: {
         parameters: {
             query?: {
@@ -51753,7 +68674,7 @@ export interface operations {
     admin_generator_source_releases_api_v1_admin_generator_competition_dueling_source_releases_get: {
         parameters: {
             query?: {
-                status?: ("waiting_close" | "waiting_reveal" | "embargoed" | "due" | "withheld" | "released") | null;
+                status?: ("waiting_close" | "waiting_reveal" | "held" | "embargoed" | "due" | "withheld" | "released") | null;
                 submission_id?: string | null;
                 limit?: number;
                 offset?: number;
@@ -51773,6 +68694,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AdminGeneratorSourceReleasesResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_frontier_affected_datasets_api_v1_admin_generator_competition_frontier_affected_datasets_get: {
+        parameters: {
+            query?: {
+                max_datasets?: number;
+                min_round_index?: number | null;
+                max_round_index?: number | null;
+                include_no_frontier_lane?: boolean;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GeneratorFrontierAffectedReport"];
                 };
             };
             /** @description Validation Error */
@@ -51808,6 +68765,75 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GeneratorFrontierAuditListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_reselect_frontier_affected_datasets_api_v1_admin_generator_competition_frontier_reselect_affected_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GeneratorFrontierReselectRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GeneratorFrontierAffectedReport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_list_prescreens_api_v1_admin_generator_competition_prescreens_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorPrescreenListResponse"];
                 };
             };
             /** @description Validation Error */
@@ -52151,6 +69177,42 @@ export interface operations {
             };
         };
     };
+    admin_round_dataset_chunk_api_v1_admin_generator_competition_rounds__round_index__dataset_chunk_get: {
+        parameters: {
+            query?: {
+                offset?: number;
+                limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                round_index: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GeneratorRoundDatasetChunkResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     admin_round_frontier_api_v1_admin_generator_competition_rounds__round_index__frontier_get: {
         parameters: {
             query?: never;
@@ -52235,6 +69297,43 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["GeneratorFrontierAuditRuling"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GeneratorFrontierView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_rerun_frontier_api_v1_admin_generator_competition_rounds__round_index__frontier_rerun_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                round_index: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GeneratorFrontierRerunRequest"];
             };
         };
         responses: {
@@ -52536,6 +69635,111 @@ export interface operations {
             };
         };
     };
+    admin_single_pass_status_api_v1_admin_generator_competition_single_pass_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorSinglePassStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_single_pass_detail_api_v1_admin_generator_competition_single_pass__batch_index__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                batch_index: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorSinglePassDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_rule_single_pass_oracle_api_v1_admin_generator_competition_single_pass__batch_index__columns__column_id__oracle_ruling_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                batch_index: number;
+                column_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GeneratorSinglePassOracleRuling"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorSinglePassDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     admin_list_submissions_api_v1_admin_generator_competition_submissions_get: {
         parameters: {
             query?: {
@@ -52584,6 +69788,43 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorSubmissionDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    clear_submission_copy_hold_api_v1_admin_generator_competition_submissions__submission_id__clear_copy_hold_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminGeneratorSubmissionActionRequest"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -52703,6 +69944,228 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AdminGeneratorSubmissionDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_generator_source_archive_api_v1_admin_generator_competition_submissions__submission_id__source_archive_get: {
+        parameters: {
+            query?: {
+                offset?: number;
+                max_bytes?: number;
+            };
+            header?: {
+                "x-admin-actor"?: string | null;
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminArchiveChunk"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_generator_source_file_api_v1_admin_generator_competition_submissions__submission_id__source_file_get: {
+        parameters: {
+            query: {
+                path: string;
+                start_line?: number;
+                end_line?: number;
+            };
+            header?: {
+                "x-admin-actor"?: string | null;
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorSourceExcerpt"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_generator_source_files_api_v1_admin_generator_competition_submissions__submission_id__source_files_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-admin-actor"?: string | null;
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorSourceListing"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_generator_source_search_api_v1_admin_generator_competition_submissions__submission_id__source_search_get: {
+        parameters: {
+            query: {
+                pattern: string;
+                mode?: "regex" | "literal";
+                ignore_case?: boolean;
+                path_glob?: string | null;
+                context?: number;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                "x-admin-actor"?: string | null;
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorSourceSearchResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_generator_unreleased_copy_signals_api_v1_admin_generator_competition_unreleased_copy_signals_get: {
+        parameters: {
+            query?: {
+                flagged_only?: boolean;
+                min_score?: number;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorUnreleasedCopySignalList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_generator_unreleased_copy_signal_api_v1_admin_generator_competition_unreleased_copy_submissions__submission_id__get: {
+        parameters: {
+            query?: {
+                live?: boolean;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorUnreleasedCopySignal"];
                 };
             };
             /** @description Validation Error */
@@ -52846,6 +70309,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_harness_memory_api_v1_admin_harness_memory_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HarnessMemoryList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -53151,6 +70648,39 @@ export interface operations {
             };
         };
     };
+    get_inference_ledger_cost_distribution_api_v1_admin_inference_ledger_cost_distribution_get: {
+        parameters: {
+            query?: {
+                hours?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceLedgerCostDistribution"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_inference_routes_api_v1_admin_inference_routes_get: {
         parameters: {
             query?: never;
@@ -53365,6 +70895,282 @@ export interface operations {
             };
         };
     };
+    post_admin_mac_compute_lease_outcome_api_v1_admin_mac_compute_lease_outcome_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MacComputeLeaseOutcomeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeLeaseOutcomeRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_admin_mac_compute_lease_outcomes_api_v1_admin_mac_compute_lease_outcomes_get: {
+        parameters: {
+            query?: {
+                node_id?: string | null;
+                outcome?: ("lease_completed" | "lease_failed_start" | "lease_node_lost" | "lease_graceful_drain") | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeLeaseOutcomePage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_admin_mac_compute_nodes_api_v1_admin_mac_compute_nodes_get: {
+        parameters: {
+            query?: {
+                owner_hotkey?: string | null;
+                source?: ("ditto_desktop_sidecar" | "standalone_miner") | null;
+                status?: ("active" | "offline" | "paused" | "drained" | "revoked") | null;
+                tier2_only?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeNodePage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_mac_compute_node_api_v1_admin_mac_compute_nodes__node_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                node_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeNodeRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_admin_mac_compute_probe_receipt_api_v1_admin_mac_compute_probe_receipt_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MacComputeProbeReceiptRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeProbeReceiptRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_mac_compute_settings_api_v1_admin_mac_compute_settings_get: {
+        parameters: {
+            query?: {
+                history_limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeSettingsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_admin_mac_compute_settings_api_v1_admin_mac_compute_settings_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MacComputeSettingsUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeSettingsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_mac_compute_status_api_v1_admin_mac_compute_status_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_miner_fee_summary_api_v1_admin_miner_fees_get: {
         parameters: {
             query?: never;
@@ -53419,6 +71225,624 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AdminOwnerFootprint"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_run_detail_api_v1_admin_model_context_runs__run_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminModelContextRunDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    scorer_status_api_v1_admin_model_context_scorer_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminModelContextScorerStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rotate_api_v1_admin_model_context_seasons_rotate_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminRotateSeasonRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelContextSeasonView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_settings_api_v1_admin_model_context_settings_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminModelContextSettingsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_settings_revision_api_v1_admin_model_context_settings_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminModelContextSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelContextSettingsRevision"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_list_submissions_api_v1_admin_model_context_submissions_get: {
+        parameters: {
+            query?: {
+                hotkey?: string | null;
+                status?: ("screening" | "queued" | "scored" | "rejected" | "superseded") | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminModelContextSubmissionListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_submission_detail_api_v1_admin_model_context_submissions__submission_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminModelContextSubmissionDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reject_submission_by_operator_api_v1_admin_model_context_submissions__submission_id__reject_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminModelContextSubmissionActionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminModelContextSubmissionDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rescore_submission_api_v1_admin_model_context_submissions__submission_id__rescore_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminModelContextSubmissionActionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminModelContextSubmissionDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_run_api_v1_admin_model_training_runs__run_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminModelTrainingRunDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_scorer_status_api_v1_admin_model_training_scorer_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminModelTrainingScorerStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rotate_season_api_v1_admin_model_training_seasons_rotate_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminRotateTrainingSeasonRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelTrainingSeasonView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_settings_api_v1_admin_model_training_settings_get: {
+        parameters: {
+            query?: {
+                history_limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminModelTrainingSettingsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    write_settings_api_v1_admin_model_training_settings_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminModelTrainingSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelTrainingSettingsRevisionView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_admin_submissions_api_v1_admin_model_training_submissions_get: {
+        parameters: {
+            query?: {
+                hotkey?: string | null;
+                status?: ("screening" | "queued" | "scored" | "rejected" | "superseded") | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminModelTrainingSubmissionListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_submission_api_v1_admin_model_training_submissions__submission_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminModelTrainingSubmissionDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_reject_submission_api_v1_admin_model_training_submissions__submission_id__reject_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminModelTrainingSubmissionActionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminModelTrainingSubmissionDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rescore_submission_api_v1_admin_model_training_submissions__submission_id__rescore_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminModelTrainingSubmissionActionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminModelTrainingSubmissionDetail"];
                 };
             };
             /** @description Validation Error */
@@ -53646,6 +72070,634 @@ export interface operations {
             };
         };
     };
+    list_popi_capabilities_api_v1_admin_popi_capabilities_get: {
+        parameters: {
+            query?: {
+                track?: ("agent" | "generator" | "mac_runner_security") | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiCapabilityPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upsert_popi_capability_api_v1_admin_popi_capabilities_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiCapabilityUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiCapabilityRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_popi_economics_api_v1_admin_popi_economics_get: {
+        parameters: {
+            query?: {
+                window?: "since_popi_enforce" | "7h" | "24h" | "7d" | "30d" | "custom";
+                hours?: number | null;
+                since?: string | null;
+                until?: string | null;
+                tao_usd?: number | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiEconomicsSnapshot"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_popi_evaluations_api_v1_admin_popi_evaluations_get: {
+        parameters: {
+            query?: {
+                track?: ("agent" | "generator" | "mac_runner_security") | null;
+                council_status?: ("accepted" | "rejected" | "needs_tiebreaker" | "needs_human_review" | "gate_only") | null;
+                submission_id?: string | null;
+                miner_coldkey?: string | null;
+                include_superseded?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiEvaluationPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_popi_evaluation_api_v1_admin_popi_evaluations_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiEvaluationRecordRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiEvaluationRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retry_popi_evaluation_api_v1_admin_popi_evaluations__evaluation_id__retry_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                evaluation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiEvaluationRetryRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiEvaluationRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_popi_impact_records_api_v1_admin_popi_impact_get: {
+        parameters: {
+            query?: {
+                submission_id?: string | null;
+                feature_slug?: string | null;
+                include_superseded?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiImpactRecordPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_popi_impact_api_v1_admin_popi_impact_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiImpactRecordRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiImpactRecordRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_popi_infra_costs_api_v1_admin_popi_infra_costs_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Sn118InfraCostScheduleView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_popi_infra_costs_api_v1_admin_popi_infra_costs_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Sn118InfraCostUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Sn118InfraCostScheduleView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_popi_pending_candidates_api_v1_admin_popi_pending_candidates_get: {
+        parameters: {
+            query?: {
+                track?: ("agent" | "generator" | "mac_runner_security") | null;
+                limit?: number;
+                cursor?: string | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiPendingCandidatePage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_popi_receipts_api_v1_admin_popi_receipts_get: {
+        parameters: {
+            query?: {
+                track?: ("agent" | "generator" | "mac_runner_security") | null;
+                miner_coldkey?: string | null;
+                include_revoked?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiReceiptPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    mint_popi_receipt_api_v1_admin_popi_receipts_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiReceiptMintRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiReceiptRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_popi_receipt_api_v1_admin_popi_receipts__receipt_id__revoke_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                receipt_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiReceiptRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiReceiptRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_popi_settings_api_v1_admin_popi_settings_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiSettingsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_popi_settings_api_v1_admin_popi_settings_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiSettingsUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiSettingsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_popi_status_api_v1_admin_popi_status_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_popi_tracks_api_v1_admin_popi_tracks_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiPublicTracksResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_provider_outages_api_v1_admin_provider_outages_get: {
         parameters: {
             query?: {
@@ -53734,6 +72786,110 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["QueuePolicySettingsRevision"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_quorum_integrity_api_v1_admin_quorum_integrity_get: {
+        parameters: {
+            query?: {
+                bench_version?: number | null;
+                min_spread?: number;
+                tight_pair_gap?: number;
+                min_shared_quorums?: number;
+                limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminQuorumIntegrityResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_readmissions_api_v1_admin_readmissions_get: {
+        parameters: {
+            query?: {
+                bench_version?: number | null;
+                miner_coldkey?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminReadmissionsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_registration_freshness_api_v1_admin_registration_freshness_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegistrationFreshnessView"];
                 };
             };
             /** @description Validation Error */
@@ -54574,6 +73730,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ScreenerNodeChannelSettingsRevision"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_screener_node_api_v1_admin_screener_nodes__node_id__revoke_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-admin-actor"?: string | null;
+                authorization?: string | null;
+            };
+            path: {
+                node_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScreenerNodeRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScreenerNodeView"];
                 };
             };
             /** @description Validation Error */
@@ -55776,6 +74970,43 @@ export interface operations {
             };
         };
     };
+    download_screening_artifact_api_v1_admin_screening_submissions__agent_id__artifact_bytes_get: {
+        parameters: {
+            query?: {
+                offset?: number;
+                max_bytes?: number;
+            };
+            header?: {
+                "x-admin-actor"?: string | null;
+                authorization?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminArchiveChunk"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_screening_failure_diagnostic_api_v1_admin_screening_submissions__agent_id__attempts__attempt_id__failure_diagnostic_get: {
         parameters: {
             query?: never;
@@ -56872,6 +76103,141 @@ export interface operations {
             };
         };
     };
+    get_submission_fee_buyback_api_v1_admin_submission_fee_buyback_get: {
+        parameters: {
+            query?: {
+                history_limit?: number;
+                receipt_limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminSubmissionFeeBuybackResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_submission_fee_buyback_api_v1_admin_submission_fee_buyback_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminSubmissionFeeBuybackRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminSubmissionFeeBuybackResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_submission_fee_buyback_sweep_api_v1_admin_submission_fee_buyback_preview_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubmissionFeeBuybackSweepPreview"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_submission_fee_buyback_receipt_api_v1_admin_submission_fee_buyback_receipts_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminRecordBuybackReceiptRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubmissionFeeBuybackReceiptView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_settings_api_v1_admin_submission_settings_get: {
         parameters: {
             query?: never;
@@ -57049,7 +76415,7 @@ export interface operations {
             query?: {
                 scope?: "traces" | "ledger";
                 lane?: ("inference" | "confirmation" | "screening") | null;
-                kind?: ("chat" | "embedding" | "decision" | "kaniko" | "smoke" | "review") | null;
+                kind?: ("chat" | "embedding" | "decision" | "seed_chat" | "kaniko" | "smoke" | "review") | null;
                 dt?: string | null;
                 hour?: string | null;
                 prefix?: string | null;
@@ -57275,6 +76641,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TranscriptMirrorSettingsRevision"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_transform_audit_api_v1_admin_transform_audit_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                failed_only?: boolean;
+                bench_version?: number | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminTransformAuditResponse"];
                 };
             };
             /** @description Validation Error */
@@ -58106,6 +77507,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AdminUnreleasedCopySignalList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_upload_payment_proof_api_v1_admin_upload_payments__block_hash___extrinsic_index__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                block_hash: string;
+                extrinsic_index: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UploadPaymentProofView"];
                 };
             };
             /** @description Validation Error */
@@ -59328,6 +78763,87 @@ export interface operations {
             };
         };
     };
+    watcher_events_api_v1_admin_watcher_events_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+                event_id?: string | null;
+                run_id?: string | null;
+                kind?: ("observation" | "decision" | "miner_reply" | "issue_filed" | "job_dispatched" | "review_requested" | "skipped" | "error") | null;
+                agent_id?: string | null;
+                hotkey?: string | null;
+                dedupe_key?: string | null;
+                github_repo?: string | null;
+                pr_number?: number | null;
+                issue_number?: number | null;
+                job_id?: string | null;
+                since?: string | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminWatcherEventPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_watcher_event_api_v1_admin_watcher_events_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-admin-actor"?: string | null;
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminWatcherEventRecordRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminWatcherEventRecordResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     submit_owner_link_api_v1_attestations_owner_link_post: {
         parameters: {
             query?: never;
@@ -59817,6 +79333,173 @@ export interface operations {
             };
         };
     };
+    lease_api_v1_cathedral_eval_lease_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CathedralLeaseRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralLeaseResponse"];
+                };
+            };
+            /** @description Lane off, at capacity, or nothing eligible. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Cathedral eval worker token is not configured. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    report_failure_api_v1_cathedral_eval_leases__lease_id__failure_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                lease_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CathedralFailureRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralFailureResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    room_inference_exchange_api_v1_cathedral_eval_leases__lease_id__inference_exchange_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                lease_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CathedralExchangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceExchangeResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    submit_result_api_v1_cathedral_eval_leases__lease_id__result_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                lease_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CathedralResultRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralResultResponse"];
+                };
+            };
+            /** @description Lease already has a result, is inactive, or expired. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     sign_cla_api_v1_cla_sign_post: {
         parameters: {
             query?: never;
@@ -59882,6 +79565,482 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+        };
+    };
+    coldkey_link_attempt_api_v1_coldkey_ditto_link_attempts__attempt_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                attempt_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MinerDittoLinkAttemptResponse"];
+                };
+            };
+            /** @description Missing or malformed Bearer poll_token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    confirm_coldkey_link_api_v1_coldkey_ditto_link_attempts__attempt_id__confirm_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                attempt_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ColdkeyDittoLinkConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MinerDittoLinkAttemptResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_coldkey_link_api_v1_coldkey_ditto_link_start_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ColdkeyDittoLinkStartRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ColdkeyDittoLinkStartResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    coldkey_link_status_api_v1_coldkey_ditto_link_status_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ColdkeyDittoLinkSignedRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ColdkeyDittoLinkResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unlink_coldkey_api_v1_coldkey_ditto_link_unlink_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ColdkeyDittoLinkSignedRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    acknowledge_api_v1_edge_ack_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Ditto-Edge-Node": string;
+                "X-Ditto-Edge-Timestamp": string;
+                "X-Ditto-Edge-Nonce": string;
+                "X-Ditto-Edge-Signature": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * Held
+                     * @default []
+                     */
+                    held?: string[];
+                    /**
+                     * Released
+                     * @default []
+                     */
+                    released?: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AckResponse"];
+                };
+            };
+        };
+    };
+    answer_api_v1_edge_challenges__challenge_id__post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Ditto-Edge-Node": string;
+                "X-Ditto-Edge-Timestamp": string;
+                "X-Ditto-Edge-Nonce": string;
+                "X-Ditto-Edge-Signature": string;
+            };
+            path: {
+                challenge_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Data B64 */
+                    data_b64?: string | null;
+                    /**
+                     * Outcome
+                     * @enum {string}
+                     */
+                    outcome: "proof" | "bytes" | "refused";
+                    /** Proof Hex */
+                    proof_hex?: string | null;
+                    /** Refusal */
+                    refusal?: ("revoked" | "not_held" | "busy") | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnswerResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    enroll_api_v1_edge_nodes_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Ditto-Edge-Node": string;
+                "X-Ditto-Edge-Timestamp": string;
+                "X-Ditto-Edge-Nonce": string;
+                "X-Ditto-Edge-Signature": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * ClientInfo
+                     * @description Which node implementation is talking. A label, never a scoring input.
+                     */
+                    client: {
+                        /** Name */
+                        name: string;
+                        /** Version */
+                        version: string;
+                    };
+                    hotkey_binding?: {
+                        /** Hotkey Ss58 */
+                        hotkey_ss58: string;
+                        /** Issued At */
+                        issued_at: number;
+                        /** Signature Hex */
+                        signature_hex: string;
+                    } | null;
+                    /**
+                     * NodePlatform
+                     * @description What the node says about its machine.
+                     *
+                     *     Self-reported, so it is shown to operators and never scored: a root-owned
+                     *     box can report anything about itself.
+                     */
+                    platform?: {
+                        /**
+                         * Arch
+                         * @default
+                         */
+                        arch?: string;
+                        /** Memory Gb */
+                        memory_gb?: number | null;
+                        /**
+                         * Model
+                         * @default
+                         */
+                        model?: string;
+                        /**
+                         * Os
+                         * @default
+                         */
+                        os?: string;
+                    };
+                    /**
+                     * Protocol
+                     * @constant
+                     */
+                    protocol: "edge/v1";
+                    /** Public Key Hex */
+                    public_key_hex: string;
+                    /** Quota Bytes */
+                    quota_bytes: number;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrollResponse"];
+                };
+            };
+        };
+    };
+    node_status_api_v1_edge_nodes_me_get: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Ditto-Edge-Node": string;
+                "X-Ditto-Edge-Timestamp": string;
+                "X-Ditto-Edge-Nonce": string;
+                "X-Ditto-Edge-Signature": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NodeStatusResponse"];
+                };
+            };
+        };
+    };
+    leave_api_v1_edge_nodes_me_leave_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Ditto-Edge-Node": string;
+                "X-Ditto-Edge-Timestamp": string;
+                "X-Ditto-Edge-Nonce": string;
+                "X-Ditto-Edge-Signature": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * Reason
+                     * @default
+                     */
+                    reason?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    fill_api_v1_edge_objects__digest__get: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Ditto-Edge-Node": string;
+                "X-Ditto-Edge-Timestamp": string;
+                "X-Ditto-Edge-Nonce": string;
+                "X-Ditto-Edge-Signature": string;
+            };
+            path: {
+                digest: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The object's bytes. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    poll_api_v1_edge_poll_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Ditto-Edge-Node": string;
+                "X-Ditto-Edge-Timestamp": string;
+                "X-Ditto-Edge-Nonce": string;
+                "X-Ditto-Edge-Signature": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Free Bytes */
+                    free_bytes: number;
+                    /**
+                     * Protocol
+                     * @constant
+                     */
+                    protocol: "edge/v1";
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PollResponse"];
                 };
             };
         };
@@ -59994,6 +80153,7 @@ export interface operations {
     lease_dueling_api_v1_generator_scorer_dueling_work_get: {
         parameters: {
             query?: {
+                work_kind?: ("slice" | "battery") | null;
                 scorer_id?: string | null;
                 scorer_version?: string | null;
                 min_cases?: number | null;
@@ -60053,6 +80213,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GeneratorScorerFaultAck"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_realization_bank_fill_api_v1_generator_scorer_realization_bank_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DuelingRealizationBankFillRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DuelingRealizationBankFillResponse"];
                 };
             };
             /** @description Validation Error */
@@ -60267,6 +80462,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PublicGeneratorBoardResponse"];
+                };
+            };
+        };
+    };
+    public_challenger_queue_api_v1_generator_queue_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicGeneratorChallengerQueueResponse"];
                 };
             };
         };
@@ -60638,6 +80853,187 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_mac_compute_challenge_api_v1_mac_compute_challenge_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MacComputeChallengeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeChallengeResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    heartbeat_mac_compute_node_api_v1_mac_compute_heartbeat_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MacComputeHeartbeatRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeNodeRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_mac_compute_leaderboard_api_v1_mac_compute_leaderboard_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeLeaderboardResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_mac_compute_node_api_v1_mac_compute_nodes__node_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                node_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeNodeRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    register_mac_compute_node_api_v1_mac_compute_register_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MacComputeRegisterRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeNodeRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_mac_compute_status_api_v1_mac_compute_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeStatusResponse"];
                 };
             };
         };
@@ -61408,6 +81804,59 @@ export interface operations {
             };
         };
     };
+    get_my_seed_billing_api_v1_me_seed_billing_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MinerSeedBillingResponse"];
+                };
+            };
+        };
+    };
+    update_my_seed_billing_api_v1_me_seed_billing_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MinerSeedBillingUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MinerSeedBillingResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     my_submissions_api_v1_me_submissions_get: {
         parameters: {
             query?: never;
@@ -61756,6 +82205,676 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_fault_api_v1_model_context_scorer_fault_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelContextFaultRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelContextFaultAck"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reference_work_api_v1_model_context_scorer_reference_work_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelContextReferenceWork"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_results_api_v1_model_context_scorer_results_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelContextResultRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelContextResultResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    lease_work_api_v1_model_context_scorer_work_get: {
+        parameters: {
+            query: {
+                scorer_id: string;
+                scorer_version?: string | null;
+                gpu_sku?: string | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelContextWorkItem"];
+                };
+            };
+            /** @description Nothing to score. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    board_api_v1_model_context_board_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelContextBoardResponse"];
+                };
+            };
+        };
+    };
+    seasons_api_v1_model_context_seasons_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelContextSeasonListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_submissions_api_v1_model_context_submissions_get: {
+        parameters: {
+            query: {
+                hotkey: string;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelContextSubmissionListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    submit_api_v1_model_context_submissions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelContextSubmissionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelContextSubmissionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_submission_api_v1_model_context_submissions__submission_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelContextSubmissionListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_terms_api_v1_model_context_upload_terms_get: {
+        parameters: {
+            query?: {
+                hotkey?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelContextUploadTerms"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_fault_api_v1_model_training_scorer_fault_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelTrainingFaultRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelTrainingFaultAck"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reference_work_api_v1_model_training_scorer_reference_work_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelTrainingReferenceWork"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_results_api_v1_model_training_scorer_results_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelTrainingResultRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelTrainingResultResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_spot_check_results_api_v1_model_training_scorer_spot_check_results_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelTrainingSpotCheckResultRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelTrainingSpotCheckResultResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    lease_work_api_v1_model_training_scorer_work_get: {
+        parameters: {
+            query: {
+                scorer_id: string;
+                scorer_version?: string | null;
+                gpu_sku?: string | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelTrainingWorkItem"];
+                };
+            };
+            /** @description Nothing to train or score. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_board_api_v1_model_training_board_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelTrainingBoardResponse"];
+                };
+            };
+        };
+    };
+    get_crowned_releases_api_v1_model_training_releases_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CrownedReleaseListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_seasons_api_v1_model_training_seasons_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelTrainingSeasonListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_submissions_api_v1_model_training_submissions_get: {
+        parameters: {
+            query?: {
+                hotkey?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelTrainingSubmissionListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    submit_training_bundle_api_v1_model_training_submissions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelTrainingSubmissionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelTrainingSubmissionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_terms_api_v1_model_training_upload_terms_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelTrainingUploadTerms"];
                 };
             };
         };
@@ -62428,6 +83547,57 @@ export interface operations {
             };
         };
     };
+    public_agent_status_api_v1_public_cathedral_eval_agents__agent_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralPublicAgentStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    public_status_api_v1_public_cathedral_eval_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralPublicStatus"];
+                };
+            };
+        };
+    };
     current_document_api_v1_public_cla_get: {
         parameters: {
             query?: never;
@@ -62555,6 +83725,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    public_generator_sources_api_v1_public_dueling_generator_sources_get: {
+        parameters: {
+            query?: {
+                miner_hotkey?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicGeneratorSourceList"];
                 };
             };
             /** @description Validation Error */
@@ -62786,6 +83989,69 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PublicFeedbackTrackResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_public_first_seen_checkpoints_api_v1_public_first_seen_checkpoints_get: {
+        parameters: {
+            query?: {
+                since_checkpoint_id?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicFirstSeenCheckpointsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_public_first_seen_checkpoint_api_v1_public_first_seen_checkpoints__checkpoint_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                checkpoint_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicFirstSeenCheckpoint"];
                 };
             };
             /** @description Validation Error */
@@ -63045,6 +84311,210 @@ export interface operations {
             };
         };
     };
+    public_popi_capabilities_api_v1_public_popi_capabilities_get: {
+        parameters: {
+            query?: {
+                track?: ("agent" | "generator" | "mac_runner_security") | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiCapabilityPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    public_popi_submission_evaluations_api_v1_public_popi_evaluations__submission_id__get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiEvaluationPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    public_popi_leaderboard_api_v1_public_popi_leaderboard_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiPublicLeaderboardResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    public_popi_receipts_api_v1_public_popi_receipts_get: {
+        parameters: {
+            query?: {
+                track?: ("agent" | "generator" | "mac_runner_security") | null;
+                miner_coldkey?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiReceiptPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    public_popi_security_policy_api_v1_public_popi_security_policy_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiSecurityTrackPolicy"];
+                };
+            };
+        };
+    };
+    public_popi_tracks_api_v1_public_popi_tracks_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiPublicTracksResponse"];
+                };
+            };
+        };
+    };
+    public_popi_track_skill_api_v1_public_popi_tracks__track__SKILL_md_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                track: "agent" | "generator" | "mac_runner_security";
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Live agent- and human-friendly SKILL.md for a PoPI track. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/markdown; charset=utf-8": unknown;
+                    "text/plain": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     screener_capacity_watchdog_api_v1_public_screener_capacity_watchdog_get: {
         parameters: {
             query?: {
@@ -63092,6 +84562,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PublicScreenerHeartbeatsResponse"];
+                };
+            };
+        };
+    };
+    get_public_submission_fee_buyback_api_v1_public_submission_fee_buyback_get: {
+        parameters: {
+            query?: {
+                receipt_limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicSubmissionFeeBuybackResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -63361,6 +84862,72 @@ export interface operations {
             };
         };
     };
+    check_api_v1_readmission_check_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReadmissionCheckRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReadmissionCheckResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    commit_api_v1_readmission_commit_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReadmissionCommitRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReadmissionCommitResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     agent_by_hotkey_api_v1_retrieval_agent_by_hotkey_get: {
         parameters: {
             query: {
@@ -63454,6 +85021,116 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GeneratorLedgerResponse"];
+                };
+            };
+            /** @description Missing/invalid validator auth. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stale or replayed ledger request proof. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Chain unavailable, or nonce store unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_context_ledger_api_v1_scoring_model_context_ledger_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-validator-hotkey"?: string | null;
+                "x-validator-ledger-nonce"?: string | null;
+                "x-validator-ledger-requested-at"?: string | null;
+                "x-validator-ledger-signature"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelContextLedgerResponse"];
+                };
+            };
+            /** @description Missing/invalid validator auth. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stale or replayed ledger request proof. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Chain unavailable, or nonce store unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_training_ledger_api_v1_scoring_model_training_ledger_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-validator-hotkey"?: string | null;
+                "x-validator-ledger-nonce"?: string | null;
+                "x-validator-ledger-requested-at"?: string | null;
+                "x-validator-ledger-signature"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelTrainingLedgerResponse"];
                 };
             };
             /** @description Missing/invalid validator auth. */
@@ -64671,6 +86348,13 @@ export interface operations {
             };
             /** @description Invalid screener credentials, signature, or timestamp. */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Heartbeat nonce has already been used. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -65904,7 +87588,7 @@ export interface operations {
                     "application/json": components["schemas"]["SubmitScoreResponse"];
                 };
             };
-            /** @description Signature did not verify / not a permitted validator. */
+            /** @description Signature or payout receipt did not verify / not a permitted validator. */
             401: {
                 headers: {
                     [name: string]: unknown;
@@ -66002,6 +87686,10 @@ export interface operations {
             query?: never;
             header?: {
                 "x-validator-hotkey"?: string | null;
+                "x-validator-transcript-sha256"?: string | null;
+                "x-validator-transcript-nonce"?: string | null;
+                "x-validator-transcript-requested-at"?: string | null;
+                "x-validator-transcript-signature"?: string | null;
             };
             path: {
                 agent_id: string;
@@ -66018,6 +87706,126 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SubmitTranscriptResponse"];
+                };
+            };
+            /** @description Invalid Content-Length or empty transcript body. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Missing/invalid validator auth. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Stale or replayed transcript proof, or no matching recorded score for these bytes. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Transcript exceeds size cap. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Malformed UUID path parameter. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Chain unavailable for the permit check. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+        };
+    };
+    attestation_feed_api_v1_validator_cathedral_eval_attestations_get: {
+        parameters: {
+            query?: {
+                after?: string | null;
+                limit?: number;
+            };
+            header?: {
+                "x-validator-hotkey"?: string | null;
+                "x-validator-ledger-nonce"?: string | null;
+                "x-validator-ledger-requested-at"?: string | null;
+                "x-validator-ledger-signature"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralAttestationFeed"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    report_verdicts_api_v1_validator_cathedral_eval_verdicts_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-validator-hotkey"?: string | null;
+                "x-validator-ledger-nonce"?: string | null;
+                "x-validator-ledger-requested-at"?: string | null;
+                "x-validator-ledger-signature"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CathedralVerdictReport"][];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralVerdictsResponse"];
                 };
             };
             /** @description Validation Error */
@@ -66249,6 +88057,13 @@ export interface operations {
             };
             /** @description Invalid permit, identity, signature, or timestamp. */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Heartbeat nonce has already been used. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

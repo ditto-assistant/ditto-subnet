@@ -6,11 +6,11 @@ import json
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
-from sqlalchemy import exists, func, select, true
+from sqlalchemy import case, exists, func, select, true
 
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.benchmark_contract import (
@@ -18,7 +18,11 @@ from ditto.api_models.benchmark_contract import (
     benchmark_contract,
     latest_benchmark_contract,
 )
-from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_models.ticket_status import (
+    DIAGNOSTIC_LEASE_PURPOSES,
+    TicketPurpose,
+    TicketStatus,
+)
 from ditto.api_models.validator_capabilities import (
     ScorerBenchmarkCapability,
     ValidatorCapabilities,
@@ -38,8 +42,11 @@ from ditto.db.models import (
     ValidatorTicket,
 )
 from ditto.db.queries.dueling_season_window import (
+    DeferredDuelingSlice,
     DuelingSeasonWindow,
+    dueling_head_slice_status,
     dueling_season_window,
+    dueling_slice_states_for_agents,
     season_scope_predicate,
 )
 from ditto_screening_protocol.dueling import is_dueling_bench_version
@@ -1000,6 +1007,30 @@ async def rollout_for_desired_version(
     )
 
 
+async def latest_rollouts_by_desired_version(
+    session: AsyncSession, *, desired_versions: Collection[int]
+) -> dict[int, BenchmarkRollout | None]:
+    """Batch-fetch the latest durable rollout row for each target version."""
+    versions = sorted(set(desired_versions))
+    result: dict[int, BenchmarkRollout | None] = dict.fromkeys(versions)
+    if not versions:
+        return result
+    rows = (
+        await session.scalars(
+            select(BenchmarkRollout)
+            .where(BenchmarkRollout.desired_version.in_(versions))
+            .order_by(
+                BenchmarkRollout.desired_version.asc(),
+                BenchmarkRollout.created_at.desc(),
+            )
+        )
+    ).all()
+    for row in rows:
+        if result[row.desired_version] is None:
+            result[row.desired_version] = row
+    return result
+
+
 async def append_rollout_audit(
     session: AsyncSession,
     rollout: BenchmarkRollout,
@@ -1080,10 +1111,18 @@ async def supersede_open_rollout(
 
 
 async def authority_selection_state(
-    session: AsyncSession, *, bench_version: int
+    session: AsyncSession,
+    *,
+    bench_version: int,
+    rollout_by_version: dict[int, BenchmarkRollout | None] | None = None,
 ) -> dict[str, Any]:
     """Describe whether a historical contract can safely own weight authority."""
-    rollout = await rollout_for_desired_version(session, desired_version=bench_version)
+    if rollout_by_version is not None and bench_version in rollout_by_version:
+        rollout = rollout_by_version[bench_version]
+    else:
+        rollout = await rollout_for_desired_version(
+            session, desired_version=bench_version
+        )
     if rollout is None:
         return {
             "version": bench_version,
@@ -1736,11 +1775,109 @@ async def rollout_cohort_score_complete(
         )
     ).all():
         statuses[agent_id] = status
-    return all(
-        statuses.get(agent_id) in PERMANENTLY_INELIGIBLE_MEMBER_STATUSES
-        or int(count) >= SCORING_QUORUM
+    short = [
+        agent_id
         for agent_id, count in count_rows
+        if statuses.get(agent_id) not in PERMANENTLY_INELIGIBLE_MEMBER_STATUSES
+        and int(count) < SCORING_QUORUM
+    ]
+    if not short:
+        return True
+    return set(short) <= await agent_attributable_exhausted_members(
+        session, rollout=rollout, agent_ids=short
     )
+
+
+async def agent_attributable_exhausted_members(
+    session: AsyncSession,
+    *,
+    rollout: BenchmarkRollout,
+    agent_ids: Collection[UUID],
+) -> set[UUID]:
+    """Members whose desired-version quorum died on the artifact's own failure.
+
+    The desired-version twin of the terminal close-out: every remaining slot
+    the member still needs is exhausted on one named agent-attributable code
+    (an oversized request, a spent allowance, ...). Re-leasing the same image
+    repeats that failure, so waiting for the member deadlocks activation as
+    surely as a ban would. The member stays unranked on the desired version
+    until its owner resubmits; it is resolved for the barrier, never scored.
+
+    The closed-out member keeps its status, so this reads the evidence
+    instead: ``withdrawal_gate`` only accepts an ``evaluating`` submission,
+    and a frozen member is ``scored`` or ``live``. Fail-closed exactly like
+    the close-out -- a live lease, an infra or missing detail, or mixed
+    causes keep the member blocking until an operator retry settles it.
+    """
+    from ditto.db.queries.retry_state import (
+        HARNESS_KILLED_137_DETAIL,
+        current_failure_detail,
+        is_agent_attributable_exhaustion,
+        is_agent_attributable_failure_detail,
+    )
+    from ditto.db.queries.tickets import scoring_retry_ticket
+
+    ids = set(agent_ids)
+    if not ids:
+        return set()
+    # ``active_bench_version`` reaches this on every call while the barrier
+    # is open, so it reads plain columns, never ORM rows: no log tail or
+    # per-case score breakdown is fetched, and no partial ticket or score
+    # lands in a session the caller may go on to lease or write from. The
+    # rows carry exactly the attributes the retry-state predicates read.
+    tickets: dict[UUID, list[ValidatorTicket]] = {agent_id: [] for agent_id in ids}
+    for ticket in await session.execute(
+        select(
+            ValidatorTicket.agent_id,
+            ValidatorTicket.validator_hotkey,
+            ValidatorTicket.status,
+            ValidatorTicket.purpose,
+            ValidatorTicket.provider_outage_epoch,
+            ValidatorTicket.attempt_count,
+            ValidatorTicket.manual_retry_grants,
+            ValidatorTicket.failure_detail,
+            ValidatorTicket.failed_at,
+            ValidatorTicket.issued_at,
+        ).where(
+            ValidatorTicket.agent_id.in_(ids),
+            ValidatorTicket.bench_version == rollout.desired_version,
+            scoring_retry_ticket(),
+        )
+    ):
+        tickets[ticket.agent_id].append(cast("ValidatorTicket", ticket))
+    # Members still working, or with no agent-caused failure at all, cannot
+    # qualify; skip the score read for them (the common, healthy case).
+    candidates = {
+        agent_id
+        for agent_id, rows in tickets.items()
+        if not any(ticket.status == TicketStatus.ISSUED for ticket in rows)
+        and any(
+            is_agent_attributable_failure_detail(
+                detail := current_failure_detail(ticket)
+            )
+            or detail == HARNESS_KILLED_137_DETAIL
+            for ticket in rows
+        )
+    }
+    if not candidates:
+        return set()
+    scores: dict[UUID, list[Score]] = {agent_id: [] for agent_id in candidates}
+    for score in await session.execute(
+        select(Score.agent_id, Score.validator_hotkey).where(
+            Score.agent_id.in_(candidates),
+            Score.bench_version == rollout.desired_version,
+            # The barrier's own season-scoped count, so ``needed`` matches it.
+            await _desired_season_scope(session, rollout),
+        )
+    ):
+        scores[score.agent_id].append(cast("Score", score))
+    return {
+        agent_id
+        for agent_id in candidates
+        if is_agent_attributable_exhaustion(
+            scores=scores[agent_id], tickets=tickets[agent_id]
+        )
+    }
 
 
 async def issue_rollout_ticket(
@@ -1752,6 +1889,7 @@ async def issue_rollout_ticket(
     artifact_mode: Literal["legacy", "prefer_screened", "screened_only"] = "legacy",
     validator_running_benchmark: bool = False,
     slot_id: str = "slot-0",
+    deferred_dueling_slices: list[DeferredDuelingSlice] | None = None,
 ) -> ValidatorTicket | None:
     """Issue one cohort lease, balanced one score per agent per coverage round."""
     # Retained as a keyword-compatible parameter for mixed platform callers;
@@ -1768,6 +1906,7 @@ async def issue_rollout_ticket(
         ttl=ttl,
         validator_running_benchmark=validator_running_benchmark,
         slot_id=slot_id,
+        deferred_dueling_slices=deferred_dueling_slices,
     )
 
 
@@ -1855,7 +1994,7 @@ def _rollout_member_candidates(
         select(func.count(ValidatorTicket.validator_hotkey))
         .where(
             ValidatorTicket.agent_id == BenchmarkRolloutMember.agent_id,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             ValidatorTicket.bench_version == rollout.desired_version,
             ValidatorTicket.status == TicketStatus.ISSUED,
             ValidatorTicket.deadline > now,
@@ -1930,6 +2069,7 @@ async def issue_rollout_topup_ticket(
     ttl: timedelta,
     validator_running_benchmark: bool = False,
     slot_id: str = "slot-0",
+    deferred_dueling_slices: list[DeferredDuelingSlice] | None = None,
 ) -> ValidatorTicket | None:
     """Finish a frozen member the activated rollout left below quorum.
 
@@ -2028,6 +2168,32 @@ async def issue_rollout_topup_ticket(
         validator_running_benchmark=validator_running_benchmark,
         slot_id=slot_id,
         extra_predicates=extra_predicates,
+        deferred_dueling_slices=deferred_dueling_slices,
+    )
+
+
+async def _rollout_dueling_slice_states(
+    session: AsyncSession,
+    *,
+    rollout: BenchmarkRollout,
+    validator_hotkey: str,
+) -> tuple[set[UUID], set[UUID]]:
+    """Return ``(ready_agent_ids, pending_agent_ids)`` for this validator's
+    open season."""
+    if not is_dueling_bench_version(rollout.desired_version):
+        return set(), set()
+    member_ids = list(
+        await session.scalars(
+            select(BenchmarkRolloutMember.agent_id).where(
+                BenchmarkRolloutMember.rollout_id == rollout.rollout_id
+            )
+        )
+    )
+    return await dueling_slice_states_for_agents(
+        session,
+        bench_version=rollout.desired_version,
+        validator_hotkey=validator_hotkey,
+        agent_ids=member_ids,
     )
 
 
@@ -2041,6 +2207,7 @@ async def _issue_rollout_member_ticket(
     validator_running_benchmark: bool,
     slot_id: str,
     extra_predicates: Sequence[ColumnElement[bool]] = (),
+    deferred_dueling_slices: list[DeferredDuelingSlice] | None = None,
 ) -> ValidatorTicket | None:
     """Lease one frozen ``rollout`` member to ``validator_hotkey``'s slot."""
     from ditto.db.queries.tickets import (
@@ -2114,12 +2281,24 @@ async def _issue_rollout_member_ticket(
         score_season_scope=await _desired_season_scope(session, rollout),
     )
 
+    ready_agent_ids, _pending_agent_ids = await _rollout_dueling_slice_states(
+        session,
+        rollout=rollout,
+        validator_hotkey=validator_hotkey,
+    )
+
     def ordered_candidate(statement: Select) -> Select:
-        return (
-            statement.order_by(
-                occupancy.asc(),
-                BenchmarkRolloutMember.position,
+        order_clauses: list[Any] = []
+        if ready_agent_ids:
+            order_clauses.append(
+                case(
+                    (BenchmarkRolloutMember.agent_id.in_(ready_agent_ids), 0),
+                    else_=1,
+                )
             )
+        order_clauses.extend((occupancy.asc(), BenchmarkRolloutMember.position))
+        return (
+            statement.order_by(*order_clauses)
             .limit(1)
             .with_for_update(skip_locked=True)
         )
@@ -2154,6 +2333,41 @@ async def _issue_rollout_member_ticket(
                     )
                 )
             )
+        elif ready_agent_ids and member.agent_id not in ready_agent_ids:
+            head_status = await dueling_head_slice_status(
+                session,
+                bench_version=rollout.desired_version,
+                validator_hotkey=validator_hotkey,
+                agent_id=member.agent_id,
+            )
+            if head_status.state in ("pending", "unreserved"):
+                # This validator's top priority candidate is unreserved or
+                # waiting for dueling-slice preparation. If a tail member
+                # already has a ready slice for this validator, dispatch that
+                # productive work now and enqueue/promote the priority head's
+                # slice after commit so it never starves behind ``prewarm``.
+                ready_tail = await session.scalar(
+                    ordered_candidate(
+                        member_statement.where(
+                            BenchmarkRolloutMember.position > priority_target,
+                            BenchmarkRolloutMember.agent_id.in_(ready_agent_ids),
+                        )
+                    )
+                )
+                if ready_tail is not None:
+                    if (
+                        deferred_dueling_slices is not None
+                        and head_status.needs_lease_promotion
+                        and head_status.run_seed is not None
+                    ):
+                        deferred_dueling_slices.append(
+                            DeferredDuelingSlice(
+                                bench_version=rollout.desired_version,
+                                run_seed=head_status.run_seed,
+                                priority=True,
+                            )
+                        )
+                    member = ready_tail
     if member is None:
         return None
     # Re-check under the agent row lock every other issuer takes, so a
@@ -2258,7 +2472,7 @@ async def _issue_rollout_member_ticket(
             ticket.status != TicketStatus.EXPIRED
             or (retry_after is not None and retry_after > now)
             or (
-                ticket.purpose != TicketPurpose.BENCHMARK_CANARY
+                ticket.purpose not in DIAGNOSTIC_LEASE_PURPOSES
                 and ticket.provider_outage_epoch is None
                 and ticket.attempt_count >= ticket_attempt_cap(ticket)
             )
@@ -2359,6 +2573,10 @@ async def activation_blocking_quorum(
             )
         )
     )
+    if members:
+        members -= await agent_attributable_exhausted_members(
+            session, rollout=rollout, agent_ids=members
+        )
     if not members:
         return None
     return ActivationBlockingQuorum(
@@ -2683,7 +2901,8 @@ def bench_promotion_requirement(
 
     - :func:`rollout_cohort_score_complete` over the rollout's frozen
       ``priority_cohort_target``: every position needs ``SCORING_QUORUM``
-      accepted desired-version scores, permanently ineligible members skipped;
+      accepted desired-version scores, permanently ineligible members and
+      agent-attributable exhaustions skipped;
     - ``count_ranked_quorum_agents(desired) >= MIN_DESIRED_AUTHORITY_AGENTS``:
       the emission set (champion plus participation tail) must all hold a
       ranked desired-version quorum before any of them are ranked on it.
@@ -2697,7 +2916,8 @@ def bench_promotion_requirement(
         f"moves to v{rollout_version} only once the first {priority_cohort_size} "
         "inherited priority-cohort positions each hold a complete "
         f"{SCORING_QUORUM}-score v{rollout_version} quorum (permanently "
-        "ineligible members are skipped) and at least "
+        "ineligible members, and members whose own failure exhausted that "
+        "quorum, are skipped) and at least "
         f"{MIN_DESIRED_AUTHORITY_AGENTS} agents hold a complete ranked "
         f"v{rollout_version} quorum, the champion plus the full participation "
         "tail. The whole ledger then flips at once."
@@ -2842,13 +3062,23 @@ async def rollout_state(
     priority_members = [
         member for member in members if member.position <= priority_target
     ]
-    # Same skip-ineligible first-five barrier as rollout_cohort_score_complete,
-    # computed from the member/status rows already loaded above.
-    priority_ready_count = sum(
-        member_statuses.get(member.agent_id) in PERMANENTLY_INELIGIBLE_MEMBER_STATUSES
-        or counts.get(member.agent_id, 0) >= SCORING_QUORUM
+    # Same first-five barrier as rollout_cohort_score_complete: a permanently
+    # ineligible member, or one whose own failure exhausted the quorum, is
+    # satisfied. Computed from the member/status rows already loaded above.
+    priority_short = [
+        member.agent_id
         for member in priority_members
-    )
+        if member_statuses.get(member.agent_id)
+        not in PERMANENTLY_INELIGIBLE_MEMBER_STATUSES
+        and counts.get(member.agent_id, 0) < SCORING_QUORUM
+    ]
+    priority_ready_count = len(priority_members) - len(priority_short)
+    if priority_short:
+        priority_ready_count += len(
+            await agent_attributable_exhausted_members(
+                session, rollout=rollout, agent_ids=priority_short
+            )
+        )
     priority_complete = (
         len(priority_members) == priority_target
         and priority_ready_count == priority_target

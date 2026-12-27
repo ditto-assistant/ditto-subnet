@@ -1,0 +1,53 @@
+---
+- name: Validate Ditto linking configuration before reading secrets
+  ansible.builtin.assert:
+    that:
+      - not (platform_ditto_link_enabled | bool) or platform_ditto_link_client_id | length > 0
+      - not (platform_ditto_link_enabled | bool) or secret_ditto_link_client_secret | length > 0
+      - not (platform_ditto_link_enabled | bool) or platform_ditto_link_redirect_url is match('^https://[A-Za-z0-9.:-]+/api/v1/miner-auth/ditto/callback$')
+      - "'\n' not in platform_ditto_link_redirect_url"
+      - "'\r' not in platform_ditto_link_redirect_url"
+    quiet: true
+    fail_msg: Sign in with Ditto requires client_id, Secret Manager id, and exact HTTPS callback.
+
+- name: Read Ditto linking client secret from Secret Manager
+  ansible.builtin.command:
+    argv:
+      - gcloud
+      - secrets
+      - versions
+      - access
+      - latest
+      - "--secret={{ secret_ditto_link_client_secret }}"
+      - "--project={{ gcp_project }}"
+  register: platform_ditto_link_secret_read
+  changed_when: false
+  check_mode: false
+  no_log: true
+  when: secret_ditto_link_client_secret | length > 0
+
+- name: Assemble Ditto linking secret without retaining a previous value
+  ansible.builtin.set_fact:
+    platform_secrets: "{{ platform_secrets | default({}) | combine({'ditto_link_client_secret': platform_ditto_link_secret_read.stdout if secret_ditto_link_client_secret | length > 0 else ''}) }}"
+  no_log: true
+
+- name: Require an already provisioned Platform environment
+  ansible.builtin.stat:
+    path: "{{ platform_root }}/.env"
+  register: platform_ditto_link_env
+
+- name: Refuse to create a partial Platform environment
+  ansible.builtin.assert:
+    that:
+      - platform_ditto_link_env.stat.exists
+      - platform_ditto_link_env.stat.isreg
+    quiet: true
+
+- name: Update only the managed Sign in with Ditto environment block
+  ansible.builtin.blockinfile:
+    path: "{{ platform_root }}/.env"
+    marker: "# {mark} ANSIBLE MANAGED DITTO LINK"
+    block: "{{ lookup('ansible.builtin.template', 'ditto-link.env.j2') }}"
+    backup: true
+  register: platform_ditto_link_update
+  no_log: true

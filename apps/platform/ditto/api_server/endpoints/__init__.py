@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from ditto.api_server.endpoints.admin_airdrops import (
+    router as admin_airdrops_router,
+)
+from ditto.api_server.endpoints.admin_api_saturation import (
+    router as admin_api_saturation_router,
+)
 from ditto.api_server.endpoints.admin_artifact_release_settings import (
     router as admin_artifact_release_settings_router,
 )
@@ -22,6 +28,9 @@ from ditto.api_server.endpoints.admin_burn_settings import (
 )
 from ditto.api_server.endpoints.admin_claim_provenance import (
     router as admin_claim_provenance_router,
+)
+from ditto.api_server.endpoints.admin_clean_board_settings import (
+    router as admin_clean_board_settings_router,
 )
 from ditto.api_server.endpoints.admin_competition_improvement import (
     router as admin_competition_improvement_router,
@@ -47,8 +56,17 @@ from ditto.api_server.endpoints.admin_copy_review import (
 from ditto.api_server.endpoints.admin_database_backup import (
     router as admin_database_backup_router,
 )
+from ditto.api_server.endpoints.admin_ditto_links import (
+    router as admin_ditto_links_router,
+)
 from ditto.api_server.endpoints.admin_dueling import (
     router as admin_dueling_router,
+)
+from ditto.api_server.endpoints.admin_dueling_slice_archive import (
+    router as admin_dueling_slice_archive_router,
+)
+from ditto.api_server.endpoints.admin_edge_lane_settings import (
+    router as admin_edge_lane_settings_router,
 )
 from ditto.api_server.endpoints.admin_efficiency_bonus_settings import (
     router as admin_efficiency_bonus_settings_router,
@@ -59,11 +77,23 @@ from ditto.api_server.endpoints.admin_emission_allocation import (
 from ditto.api_server.endpoints.admin_emission_eligibility import (
     router as admin_emission_eligibility_router,
 )
+from ditto.api_server.endpoints.admin_first_seen import (
+    router as admin_first_seen_router,
+)
+from ditto.api_server.endpoints.admin_gamma_route import (
+    router as admin_gamma_route_router,
+)
 from ditto.api_server.endpoints.admin_generator_competition import (
     router as admin_generator_competition_router,
 )
 from ditto.api_server.endpoints.admin_generator_rounds import (
     router as admin_generator_rounds_router,
+)
+from ditto.api_server.endpoints.admin_generator_single_pass import (
+    router as admin_generator_single_pass_router,
+)
+from ditto.api_server.endpoints.admin_harness_memory import (
+    router as admin_harness_memory_router,
 )
 from ditto.api_server.endpoints.admin_hotkey_bans import (
     router as admin_hotkey_bans_router,
@@ -89,6 +119,12 @@ from ditto.api_server.endpoints.admin_lease_revocations import (
 from ditto.api_server.endpoints.admin_miner_fees import (
     router as admin_miner_fees_router,
 )
+from ditto.api_server.endpoints.admin_model_context import (
+    router as admin_model_context_router,
+)
+from ditto.api_server.endpoints.admin_model_training import (
+    router as admin_model_training_router,
+)
 from ditto.api_server.endpoints.admin_outlier_escalation import (
     router as admin_outlier_escalation_router,
 )
@@ -103,6 +139,12 @@ from ditto.api_server.endpoints.admin_quarantine import (
 )
 from ditto.api_server.endpoints.admin_queue_policy_settings import (
     router as admin_queue_policy_settings_router,
+)
+from ditto.api_server.endpoints.admin_quorum_integrity import (
+    router as admin_quorum_integrity_router,
+)
+from ditto.api_server.endpoints.admin_registration_freshness import (
+    router as admin_registration_freshness_router,
 )
 from ditto.api_server.endpoints.admin_retirement import (
     router as admin_retirement_router,
@@ -137,6 +179,12 @@ from ditto.api_server.endpoints.admin_source_review_queue_slo import (
 from ditto.api_server.endpoints.admin_submission_deposit_address import (
     router as admin_submission_deposit_address_router,
 )
+from ditto.api_server.endpoints.admin_submission_fee_buyback import (
+    admin_router as admin_submission_fee_buyback_router,
+)
+from ditto.api_server.endpoints.admin_submission_fee_buyback import (
+    public_router as public_submission_fee_buyback_router,
+)
 from ditto.api_server.endpoints.admin_submission_settings import (
     router as admin_submission_settings_router,
 )
@@ -149,6 +197,9 @@ from ditto.api_server.endpoints.admin_track_share_settings import (
 from ditto.api_server.endpoints.admin_transcript_mirror_settings import (
     router as admin_transcript_mirror_settings_router,
 )
+from ditto.api_server.endpoints.admin_transform_audit import (
+    router as admin_transform_audit_router,
+)
 from ditto.api_server.endpoints.admin_treasury_quote import (
     router as admin_treasury_quote_router,
 )
@@ -160,6 +211,9 @@ from ditto.api_server.endpoints.admin_treasury_settings import (
 )
 from ditto.api_server.endpoints.admin_unreleased_copy import (
     router as admin_unreleased_copy_router,
+)
+from ditto.api_server.endpoints.admin_upload_payments import (
+    router as admin_upload_payments_router,
 )
 from ditto.api_server.endpoints.admin_v13_private_generation import (
     router as admin_v13_private_generation_router,
@@ -181,6 +235,9 @@ from ditto.api_server.endpoints.admin_validator_slot_settings import (
 )
 from ditto.api_server.endpoints.admin_validator_weights import (
     router as admin_validator_weights_router,
+)
+from ditto.api_server.endpoints.admin_watcher_events import (
+    router as admin_watcher_events_router,
 )
 from ditto.api_server.endpoints.attestation import router as attestation_router
 from ditto.api_server.endpoints.ditto_callback_challenge import (
@@ -207,10 +264,24 @@ from ditto.api_server.endpoints.miner_ditto_link import (
 )
 from ditto.api_server.endpoints.miner_mcp import router as miner_mcp_router
 from ditto.api_server.endpoints.miner_me import router as miner_me_router
+from ditto.api_server.endpoints.miner_seed_billing import (
+    router as miner_seed_billing_router,
+)
+from ditto.api_server.endpoints.model_context import router as model_context_router
+from ditto.api_server.endpoints.model_context_scorer import (
+    router as model_context_scorer_router,
+)
+from ditto.api_server.endpoints.model_training import router as model_training_router
+from ditto.api_server.endpoints.model_training_scorer import (
+    router as model_training_scorer_router,
+)
 from ditto.api_server.endpoints.name_claims import router as name_claims_router
 from ditto.api_server.endpoints.public import router as public_router
 from ditto.api_server.endpoints.public_dueling import (
     router as public_dueling_router,
+)
+from ditto.api_server.endpoints.public_first_seen import (
+    router as public_first_seen_router,
 )
 from ditto.api_server.endpoints.retrieval import router as retrieval_router
 from ditto.api_server.endpoints.scoring import router as scoring_router
@@ -222,9 +293,12 @@ from ditto.api_server.endpoints.validator_confirmation import (
 )
 
 __all__ = [
+    "admin_api_saturation_router",
     "admin_database_backup_router",
+    "admin_registration_freshness_router",
     "health_router",
     "inference_router",
+    "admin_airdrops_router",
     "admin_artifact_release_settings_router",
     "admin_transcript_mirror_settings_router",
     "admin_ath_review_queue_slo_router",
@@ -232,9 +306,14 @@ __all__ = [
     "admin_attestation_router",
     "admin_benchmark_rollout_router",
     "admin_burn_settings_router",
+    "admin_gamma_route_router",
+    "admin_clean_board_settings_router",
+    "admin_dueling_slice_archive_router",
+    "admin_edge_lane_settings_router",
     "admin_track_share_settings_router",
     "admin_emission_allocation_router",
     "admin_emission_eligibility_router",
+    "admin_first_seen_router",
     "admin_treasury_settings_router",
     "admin_treasury_receipts_router",
     "admin_treasury_quote_router",
@@ -242,23 +321,34 @@ __all__ = [
     "admin_inference_concurrency_settings_router",
     "admin_inference_observability_router",
     "admin_generator_competition_router",
+    "admin_ditto_links_router",
     "admin_dueling_router",
     "public_dueling_router",
+    "public_first_seen_router",
     "admin_generator_rounds_router",
+    "admin_generator_single_pass_router",
     "admin_scoring_lease_settings_router",
     "generator_router",
     "generator_scorer_router",
+    "admin_model_context_router",
+    "admin_model_training_router",
+    "model_context_router",
+    "model_context_scorer_router",
+    "model_training_router",
+    "model_training_scorer_router",
     "admin_traces_router",
     "admin_queue_policy_settings_router",
     "admin_efficiency_bonus_settings_router",
     "admin_inference_routes_router",
     "admin_hotkey_bans_router",
+    "admin_watcher_events_router",
     "admin_leaderboard_router",
     "admin_validator_weights_router",
     "admin_lease_revocations_router",
     "admin_confirmation_seed_anchors_router",
     "admin_copy_court_router",
     "admin_unreleased_copy_router",
+    "admin_upload_payments_router",
     "admin_competition_improvement_router",
     "admin_screening_review_cost_router",
     "admin_copy_review_router",
@@ -267,8 +357,10 @@ __all__ = [
     "admin_continual_retest_settings_router",
     "admin_miner_fees_router",
     "admin_outlier_escalation_router",
+    "admin_transform_audit_router",
     "admin_owner_router",
     "admin_quarantine_router",
+    "admin_quorum_integrity_router",
     "admin_retirement_router",
     "admin_scoring_readiness_router",
     "admin_screener_review_settings_router",
@@ -281,9 +373,12 @@ __all__ = [
     "admin_v13_private_generation_router",
     "admin_submission_settings_router",
     "admin_submission_deposit_address_router",
+    "admin_submission_fee_buyback_router",
+    "public_submission_fee_buyback_router",
     "admin_confirmation_score_voids_router",
     "admin_provider_outages_router",
     "admin_validation_retry_router",
+    "admin_harness_memory_router",
     "admin_validator_capacity_router",
     "admin_validator_request_outcomes_router",
     "admin_validator_slot_settings_router",
@@ -292,6 +387,7 @@ __all__ = [
     "miner_auth_router",
     "miner_avatars_router",
     "miner_ditto_link_router",
+    "miner_seed_billing_router",
     "miner_github_link_router",
     "contributor_cla_router",
     "bounties_admin_router",

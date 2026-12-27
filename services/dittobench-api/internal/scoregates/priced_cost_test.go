@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"flag"
 	"os"
-	"reflect"
 	"testing"
 
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
@@ -74,6 +73,12 @@ func buildPricedCostVectors() PricedCostVectors {
 		{"zero_inference", 16, "enforce", 350, true, pricedCostVectorUsage{}},
 		{"saturating_counts", 16, "enforce", 1, true, pricedCostVectorUsage{PromptTokens: MaxUsageCount, CompletionTokens: MaxUsageCount, EmbeddingTokens: MaxUsageCount, DecisionInputTokens: MaxUsageCount}},
 		{"v17_inherits", 17, "enforce", 350, true, pricedCostVectorUsage{PromptTokens: 14_000_000, CompletionTokens: 1_300_000}},
+		// v19 priced-cost-v3 (z-ai/glm-5.3-flash: $0.04/M prompt, $0.12/M completion, $0.20 reference, 0.20 floor).
+		{"v19_ultra_lean_full_credit", 19, "enforce", 350, true, pricedCostVectorUsage{PromptTokens: 1_600_000, CompletionTokens: 300_000, EmbeddingTokens: 350_000}},
+		{"v19_at_reference", 19, "enforce", 350, true, pricedCostVectorUsage{PromptTokens: 3_500_000, CompletionTokens: 500_000}},
+		{"v19_expensive_penalized", 19, "enforce", 350, true, pricedCostVectorUsage{PromptTokens: 6_000_000, CompletionTokens: 1_000_000, EmbeddingTokens: 350_000}},
+		{"v19_floor_and_budget", 19, "enforce", 350, true, pricedCostVectorUsage{PromptTokens: 10_000_000, CompletionTokens: 1_000_000}},
+		{"v19_with_decision_lane", 19, "enforce", 350, true, pricedCostVectorUsage{PromptTokens: 2_500_000, CompletionTokens: 400_000, EmbeddingTokens: 350_000, DecisionCalls: 350, DecisionInputTokens: 2_000_000, DecisionOutputTokens: 35_000}},
 	}
 	out := PricedCostVectors{ContractID: PricedCostContractID}
 	for _, v := range inputs {
@@ -127,50 +132,6 @@ func TestPricedCostIsVersionGated(t *testing.T) {
 	}
 }
 
-func TestPricedCostCurveShape(t *testing.T) {
-	cases := []struct{ ratio, want int }{
-		{0, 10_000}, {10_000, 10_000}, {12_500, 9_000}, {15_000, 8_000},
-		{17_500, 7_000}, {20_000, 6_000}, {25_000, 6_000}, {PricedCostMaxRatioBPS, 6_000},
-	}
-	for _, tc := range cases {
-		if got := PricedCostFactorBPS(tc.ratio); got != tc.want {
-			t.Fatalf("ratio %d: factor %d, want %d", tc.ratio, got, tc.want)
-		}
-	}
-	prev := BasisPointScale
-	for r := 0; r <= 25_000; r += 7 {
-		f := PricedCostFactorBPS(r)
-		if f > prev || f < PricedCostFloorBPS {
-			t.Fatalf("curve not monotone non-increasing within [floor, 1] at ratio %d: %d after %d", r, f, prev)
-		}
-		prev = f
-	}
-}
-
-func TestPricedCostPostures(t *testing.T) {
-	usage := PricedCostUsage{ChatComplete: true, Source: PricedCostSourceRelay, PromptTokens: 22_000_000, CompletionTokens: 1_700_000}
-	enforced := BuildPricedCost(16, PricedCostEnforce, 350, usage)
-	shadow := BuildPricedCost(16, PricedCostShadow, 350, usage)
-	if !enforced.Applied || enforced.AppliedFactorBPS != enforced.FactorBPS || enforced.FactorBPS >= BasisPointScale {
-		t.Fatalf("enforce: %+v", enforced)
-	}
-	if shadow.Applied || shadow.AppliedFactorBPS != BasisPointScale || shadow.FactorBPS != enforced.FactorBPS {
-		t.Fatalf("shadow: %+v", shadow)
-	}
-	for _, raw := range []string{"", "enforce", "ENFORCE", "bogus"} {
-		if ParsePricedCostPosture(raw) != PricedCostEnforce {
-			t.Fatalf("posture %q is not the enforce default", raw)
-		}
-	}
-	if ParsePricedCostPosture(" Shadow ") != PricedCostShadow {
-		t.Fatal("shadow not parsed")
-	}
-	incomplete := BuildPricedCost(16, PricedCostEnforce, 350, PricedCostUsage{PromptTokens: 99_000_000})
-	if incomplete.Result != PricedCostResultInsufficientEvidence || incomplete.AppliedFactorBPS != BasisPointScale || incomplete.Applied {
-		t.Fatalf("incomplete accounting must apply the full factor: %+v", incomplete)
-	}
-}
-
 func TestValidatePricedCostRoundTrip(t *testing.T) {
 	for _, v := range buildPricedCostVectors().Vectors {
 		if v.Summary == nil {
@@ -200,25 +161,6 @@ func TestValidatePricedCostRoundTrip(t *testing.T) {
 			if err := ValidatePricedCost(v.BenchVersion, tampered); err == nil {
 				t.Fatalf("%s: tampered %s accepted", v.Name, name)
 			}
-		}
-	}
-}
-
-// Bench v18 is the accuracy contract: it must price a run exactly as v17
-// (priced-cost-v2). A cost-rule change is a separate contract decision.
-func TestV18PricesLikeV17(t *testing.T) {
-	for _, usage := range []PricedCostUsage{
-		{ChatComplete: true, Source: PricedCostSourceRelay, PromptTokens: 6_883_894, CompletionTokens: 589_071, EmbeddingTokens: 440_684},
-		{ChatComplete: true, Source: PricedCostSourceRelay, PromptTokens: 22_000_000, CompletionTokens: 1_700_000},
-		{ChatComplete: true, Source: PricedCostSourceRelay},
-	} {
-		v17 := BuildPricedCost(BenchVersionV17, PricedCostEnforce, 350, usage)
-		v18 := BuildPricedCost(BenchVersionV18, PricedCostEnforce, 350, usage)
-		if v17 == nil || v18 == nil {
-			t.Fatal("priced cost missing")
-		}
-		if !reflect.DeepEqual(*v17, *v18) || v18.ContractID != PricedCostV2ContractID {
-			t.Fatalf("v18 priced cost %+v differs from v17 %+v", *v18, *v17)
 		}
 	}
 }

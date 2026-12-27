@@ -7,7 +7,8 @@ holds the run's ``priced_cost`` summary. This module turns both into
 ``get_agent_scores`` and the dashboard.
 
 Disclosure mirrors the Backroom canary read (``benchmark-canary.schemas.ts``):
-the datagen half, gate, column weight and each column's ``n``/``sum`` and
+the datagen half, gate, column weight, the bench v19+ datagen qualifier and
+each column's ``n``/``sum`` and
 substitution flag. The owner key, generator submission ids, ``sum_sq`` and the
 slice digest never leave this module; a column's ownership is reduced to
 whether it was self-masked for this agent. Nothing here feeds ranking, weights
@@ -21,7 +22,12 @@ import math
 
 from pydantic import ValidationError
 
-from ditto.api_models.public import PublicDuelingBreakdown, PublicDuelingColumn
+from ditto.api_models.public import (
+    DUELING_BREAKDOWN_FORMULA,
+    DUELING_HELD_OUT_BREAKDOWN_FORMULA,
+    PublicDuelingBreakdown,
+    PublicDuelingColumn,
+)
 from ditto.api_server.gate_evidence import stored_gate_evidence
 from ditto_screening_protocol.dueling import (
     DuelingReport,
@@ -48,6 +54,11 @@ def public_dueling_breakdown(
         report = DuelingReport.model_validate(dueling)
     except ValidationError:
         logger.warning("ignoring malformed stored scores.dueling")
+        return None
+    try:
+        report.check_bench_version(bench_version)
+    except ValueError:
+        logger.warning("ignoring stored scores.dueling of another bench version")
         return None
 
     weight = report.column_weight
@@ -81,23 +92,45 @@ def public_dueling_breakdown(
     inner = share * report.datagen_raw + generator
 
     priced = None
+    memory = None
     stored = stored_gate_evidence(gate_evidence)
     if stored is not None:
         priced = stored.priced_cost
+        memory = stored.memory_factor
     applied_bps = priced.applied_factor_bps if priced is not None else None
     factor = applied_bps / 10_000 if applied_bps is not None else None
+    # SN-500 step 2: a memory factor is shown only once it changed the score.
+    # In shadow it stays operator evidence and divides out as 1.
+    memory_applied = (
+        memory
+        if memory is not None
+        and memory.applied
+        and memory.applied_factor_bps is not None
+        else None
+    )
+    memory_bps = memory_applied.applied_factor_bps if memory_applied else None
+    memory_mult = memory_bps / 10_000 if memory_bps is not None else 1.0
     other = (
-        _unit(report.datagen_gate / factor)
-        if factor is not None and factor > 0 and math.isfinite(report.datagen_gate)
+        _unit(report.datagen_gate / (factor * memory_mult))
+        if factor is not None
+        and factor > 0
+        and memory_mult > 0
+        and math.isfinite(report.datagen_gate)
         else None
     )
     try:
         return PublicDuelingBreakdown(
+            formula=(
+                DUELING_BREAKDOWN_FORMULA
+                if report.datagen_qualifier is None
+                else DUELING_HELD_OUT_BREAKDOWN_FORMULA
+            ),
             season_id=report.season_id,
             season_index=report.season_index,
             datagen_raw=report.datagen_raw,
             datagen_gate=report.datagen_gate,
             column_weight=weight,
+            datagen_qualifier=report.datagen_qualifier,
             counted_columns=counted,
             datagen_share=_unit(share),
             generator_sum=_unit(generator),
@@ -110,6 +143,11 @@ def public_dueling_breakdown(
             priced_cost_posture=priced.posture if priced is not None else None,
             priced_cost_result=priced.result if priced is not None else None,
             priced_cost_window=priced.window if priced is not None else None,
+            memory_factor_applied_factor_bps=memory_bps,
+            memory_factor=memory_mult if memory_bps is not None else None,
+            memory_factor_p95_bytes=(
+                memory_applied.p95_bytes if memory_applied is not None else None
+            ),
             other_gate_factor=other,
             columns=columns,
         )

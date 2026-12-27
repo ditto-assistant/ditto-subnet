@@ -210,6 +210,9 @@ def validate(plan: dict, *, project: str = "ditto-app-dev") -> int:
                     in {("topic", "requests"), ("subscription", "reports")}
                     else signer
                 )
+                mailbox_name = f"sn118-manual-{name}"
+                # A refreshed IAM binding may use the provider's full resource ID.
+                mailbox_resource = f"projects/{project}/{kind}s/{mailbox_name}"
                 if (
                     value.get("member") != expected
                     or value.get("role")
@@ -218,7 +221,7 @@ def validate(plan: dict, *, project: str = "ditto-app-dev") -> int:
                         if kind == "topic"
                         else "roles/pubsub.subscriber"
                     )
-                    or value.get(kind) != f"sn118-manual-{name}"
+                    or value.get(kind) not in (mailbox_name, mailbox_resource)
                 ):
                     raise ValueError(
                         "mailbox authority is broader than the reviewed direction"

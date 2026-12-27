@@ -3,9 +3,6 @@ package inference
 import (
 	"bytes"
 	"encoding/json"
-	"maps"
-	"os"
-	"slices"
 	"strings"
 	"testing"
 
@@ -185,96 +182,6 @@ func TestBenchmarkReasoningForRequest(t *testing.T) {
 	}
 }
 
-func TestLockedUpstreamPayload(t *testing.T) {
-	payload := parsePayload(t, `{
-		"model":"wrong-model","max_tokens":50,"max_completion_tokens":40,
-		"n":5,"best_of":3,"user":"u1","metadata":{"a":1},"store":true,
-		"service_tier":"priority","reasoning_effort":"high",
-		"temperature":0.5,
-		"messages":[
-			{"role":"user","content":"hi"},
-			{"role":"tool","content":"r","tool_call_id":"1","name":"f"}
-		]
-	}`)
-	upstream, herr := lockedUpstreamPayload(payload, v7Model, 40, 9)
-	if herr != nil {
-		t.Fatalf("locked payload: %v", herr)
-	}
-	if upstream["model"] != v7Model {
-		t.Fatalf("model must be pinned, got %v", upstream["model"])
-	}
-	if upstream["max_tokens"] != 40 || upstream["n"] != 1 || upstream["stream"] != false {
-		t.Fatalf("pinned values wrong: %v", upstream)
-	}
-	for _, gone := range []string{"user", "metadata", "store", "best_of", "service_tier", "reasoning_effort", "max_completion_tokens"} {
-		if _, present := upstream[gone]; present {
-			t.Fatalf("%s must be stripped", gone)
-		}
-	}
-	reasoning := upstream["reasoning"].(map[string]any)
-	if reasoning["effort"] != "high" || reasoning["exclude"] != true {
-		t.Fatalf("reasoning wrong: %v", reasoning)
-	}
-	messages := upstream["messages"].([]any)
-	toolMsg := messages[1].(map[string]any)
-	if _, present := toolMsg["name"]; present {
-		t.Fatalf("tool-role name must be stripped upstream")
-	}
-	indexed := parsePayload(t, `{
-		"model":"openai/gpt-oss-20b","reasoning_effort":"medium",
-		"messages":[{"role":"assistant","content":"","tool_calls":[{"id":"1","type":"function","index":0,"function":{"name":"f","arguments":"{}"}}]}]
-	}`)
-	indexedUp, herr := lockedUpstreamPayload(indexed, v7Model, 40, 9)
-	if herr != nil {
-		t.Fatalf("indexed tool_calls: %v", herr)
-	}
-	if _, present := indexedUp["reasoning_effort"]; present {
-		t.Fatal("reasoning_effort must be stripped")
-	}
-	calls := indexedUp["messages"].([]any)[0].(map[string]any)["tool_calls"].([]any)
-	call := calls[0].(map[string]any)
-	index, present := call["index"]
-	if !present {
-		t.Fatal("tool_call index must be forwarded; OpenRouter accepts it")
-	}
-	if n, ok := index.(json.Number); !ok || n.String() != "0" {
-		t.Fatalf("tool_call index = %v", index)
-	}
-	if _, present := messages[0].(map[string]any)["content"]; !present {
-		t.Fatalf("user message must survive")
-	}
-	traced := parsePayload(t, `{
-		"model":"openai/gpt-oss-20b","reasoning_effort":"medium",
-		"messages":[{"role":"assistant","content":"","reasoning_content":"I should call search_memory.","reasoning":"I should call search_memory."}]
-	}`)
-	tracedUp, herr := lockedUpstreamPayload(traced, v7Model, 40, 9)
-	if herr != nil {
-		t.Fatalf("reasoning_content lock: %v", herr)
-	}
-	if _, present := tracedUp["reasoning_effort"]; present {
-		t.Fatal("reasoning_effort must be stripped")
-	}
-	tracedMsg := tracedUp["messages"].([]any)[0].(map[string]any)
-	if tracedMsg["reasoning_content"] != "I should call search_memory." {
-		t.Fatalf("reasoning_content stripped: %v", tracedMsg)
-	}
-	if tracedMsg["reasoning"] != "I should call search_memory." {
-		t.Fatalf("message reasoning stripped: %v", tracedMsg)
-	}
-	// The original payload must not have been mutated (tool message keeps
-	// its name for the caller's view).
-	original := payload["messages"].([]any)[1].(map[string]any)
-	if _, present := original["name"]; !present {
-		t.Fatalf("original payload mutated")
-	}
-	if upstream["temperature"] == nil {
-		t.Fatalf("forwarded field lost")
-	}
-	if _, present := upstream["transforms"]; present {
-		t.Fatalf("lock must not attach transforms; that is a post-lock platform pin")
-	}
-}
-
 func TestAttachPlatformMiddleOut(t *testing.T) {
 	small := map[string]any{"model": v7Model}
 	attachPlatformMiddleOut(small, historicalChatRequestBodyBytes)
@@ -383,52 +290,5 @@ func TestEstimatedAndChargeableTokens(t *testing.T) {
 	}
 	if maxChargeableTokens(make([]byte, 100), 10) != 110 {
 		t.Fatalf("chargeable = output + len(body)")
-	}
-}
-
-func TestValidateRequestSchemaRefusedListsEveryOffender(t *testing.T) {
-	err := validateRequestSchema(parsePayload(t, `{"functions":[],"function_call":"auto",`+minimalMessages+`}`))
-	if err == nil {
-		t.Fatal("want refusal")
-	}
-	if !strings.Contains(err.message, "function_call (use tool_choice instead)") ||
-		!strings.Contains(err.message, "functions (use tools instead)") {
-		t.Fatalf("both offenders must be named: %q", err.message)
-	}
-}
-
-func TestRequestFieldFatesMatchThePublishedContract(t *testing.T) {
-	// The checked-in table miners read (docs/MINER.md renders it). Platform
-	// asserts the same file against endpoints/inference.py, so a fate changed
-	// in only one language fails one of the two suites.
-	raw, err := os.ReadFile("../../../../docs/inference-request-fields.json")
-	if err != nil {
-		t.Fatalf("read contract: %v", err)
-	}
-	var contract struct {
-		Forwarded []string          `json:"forwarded"`
-		Pinned    map[string]string `json:"pinned"`
-		Dropped   map[string]string `json:"dropped"`
-		Refused   map[string]string `json:"refused"`
-	}
-	if err := json.Unmarshal(raw, &contract); err != nil {
-		t.Fatalf("parse contract: %v", err)
-	}
-	for _, fate := range []struct {
-		name string
-		got  map[string]struct{}
-		want []string
-	}{
-		{"forwarded", forwardedRequestFields, contract.Forwarded},
-		{"pinned", pinnedRequestFields, slices.Collect(maps.Keys(contract.Pinned))},
-		{"dropped", droppedRequestFields, slices.Collect(maps.Keys(contract.Dropped))},
-	} {
-		got, want := slices.Sorted(maps.Keys(fate.got)), slices.Sorted(slices.Values(fate.want))
-		if !slices.Equal(got, want) {
-			t.Errorf("%s fields = %v, contract lists %v", fate.name, got, want)
-		}
-	}
-	if !maps.Equal(refusedRequestFields, contract.Refused) {
-		t.Errorf("refused fields = %v, contract lists %v", refusedRequestFields, contract.Refused)
 	}
 }

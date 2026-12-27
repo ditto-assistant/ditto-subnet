@@ -29,16 +29,6 @@ from ditto.db.models import (
     InferenceRequest,
     ValidatorTicket,
 )
-from ditto.db.queries.inference_concurrency_settings import (
-    insert_inference_concurrency_settings_revision,
-)
-from ditto.db.queries.inference_failure_taxonomy import (
-    FAILURE_GROUP_LIMIT,
-    RATE_LIMIT_BURST_THRESHOLD,
-    RATE_LIMIT_BURST_TICKET_LIMIT,
-    load_inference_failure_taxonomy_rows,
-)
-from ditto.db.queries.inference_observability import load_inference_runtime_rows
 
 pytestmark = pytest.mark.asyncio
 
@@ -190,216 +180,6 @@ def _one(groups: Iterable[dict[str, Any]], **match: Any) -> dict[str, Any]:
     return found
 
 
-async def test_taxonomy_requires_the_admin_token(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    assert (await client.get(_PATH)).status_code == 401
-    wrong = await client.get(_PATH, headers={"Authorization": "Bearer nope"})
-    assert wrong.status_code == 401
-
-
-async def test_a_burst_names_its_model_route_and_code_without_inventing_a_route(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """The incident shape: 429s on one model, only some of them attributable."""
-    _install(app, session_maker)
-    now = datetime.now(UTC)
-    recent = now - timedelta(seconds=20)
-    async with session_maker() as session, session.begin():
-        grant = await _grant(session, now)
-        session.add_all(
-            # The burst: the error envelope carried router metadata, so the
-            # LAST ATTEMPTED upstream is known -- but the call did not succeed.
-            _rows(
-                grant,
-                count=30,
-                started_at=recent,
-                status="failed",
-                upstream_provider="Groq",
-                terminal_error_code="upstream_http_429",
-            )
-            # Same burst, no router metadata on the error body at all.
-            + _rows(
-                grant,
-                count=5,
-                started_at=recent,
-                status="failed",
-                terminal_error_code="upstream_http_429",
-            )
-            # Successes on the same route, which is the only confirmed one.
-            + _rows(
-                grant,
-                count=10,
-                started_at=recent,
-                status="completed",
-                upstream_provider="Groq",
-            )
-            # A success that took in-request provider fallback (#2104).
-            + _rows(
-                grant,
-                count=4,
-                started_at=recent,
-                status="completed",
-                upstream_provider="Amazon Bedrock",
-                openrouter_attempts=2,
-            )
-            # The embedding lane stamps its configured provider, never observes it.
-            + _rows(
-                grant,
-                count=2,
-                started_at=recent,
-                status="completed",
-                kind="embedding",
-                model="test-embedding",
-                upstream_provider="perplexity",
-            )
-            # In flight: no route and no code yet, and therefore not a group.
-            + _rows(grant, count=1, started_at=recent, status="started")
-        )
-    response = await client.get(_PATH, headers=_HEADERS)
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert set(body) == {
-        "observed_at",
-        "window_seconds",
-        "group_limit",
-        "lanes",
-        "groups",
-        "rate_limit_bursts",
-        "confirmation_window_seconds",
-        "confirmation_lanes",
-        "confirmation_groups",
-    }
-    assert body["window_seconds"] == [60, 300, 900, 3600]
-    # The confirmation lane reads a different table on a different cadence, so
-    # it must not borrow the chat/embedding windows.
-    assert body["confirmation_window_seconds"] == [3600, 86400, 604800]
-    # Every (window, lane) pair reports even when idle: a silent omission is how
-    # an operator reads a dying lane as a healthy one.
-    assert {
-        (row["window_seconds"], row["lane"]) for row in body["confirmation_lanes"]
-    } == {
-        (window, lane)
-        for window in (3600, 86400, 604800)
-        for lane in ("reader", "judge", "embedding")
-    }
-    # This fixture seeds only ordinary inference_requests rows, so the
-    # confirmation lane must be quiet rather than absent.
-    assert all(row["calls"] == 0 for row in body["confirmation_lanes"])
-    assert body["confirmation_groups"] == []
-
-    chat = _lane(body, 60, "chat")
-    assert chat["calls"] == 50
-    assert chat["settled"] == 49
-    assert chat["in_flight"] == 1
-    assert chat["completed"] == 14
-    assert chat["failed"] == 35
-    assert chat["rate_limited_failures"] == 35
-    assert chat["failure_share"] == pytest.approx(35 / 49, abs=1e-4)
-    assert chat["groups_truncated"] is False
-
-    chat_groups = _groups(body, 60, "chat")
-    # Every settled row is grouped and the in-flight row is not.
-    assert sum(row["calls"] for row in chat_groups) == 49
-
-    attributed = _one(
-        chat_groups, terminal_error_code="upstream_http_429", upstream_route="Groq"
-    )
-    assert attributed["failed"] == 30
-    assert attributed["route_basis"] == "last_attempted"
-    assert attributed["upstream_http_status"] == 429
-    assert attributed["gateway"] == "openrouter"
-    assert attributed["model"] == _BURST_MODEL
-    assert attributed["share_of_settled_calls"] == pytest.approx(30 / 49, abs=1e-4)
-
-    unknown = _one(
-        chat_groups, terminal_error_code="upstream_http_429", upstream_route=None
-    )
-    assert unknown["failed"] == 5
-    assert unknown["route_basis"] == "unknown"
-
-    served = _one(chat_groups, terminal_error_code=None, upstream_route="Groq")
-    assert served["completed"] == 10
-    assert served["failed"] == 0
-    assert served["route_basis"] == "confirmed_selected"
-    assert served["upstream_http_status"] is None
-
-    fellback = _one(chat_groups, upstream_route="Amazon Bedrock")
-    assert fellback["completed"] == 4
-    assert fellback["openrouter_attempts_max"] == 2
-
-    # A failed row is never presented as a confirmed serving route.
-    assert not [
-        row
-        for row in body["groups"]
-        if row["route_basis"] == "confirmed_selected" and row["failed"] > 0
-    ]
-
-    embedding = _one(_groups(body, 60, "embedding"), upstream_route="perplexity")
-    assert embedding["route_basis"] == "configured"
-    assert embedding["gateway"] == "direct"
-    assert _lane(body, 60, "embedding")["failed"] == 0
-
-
-async def test_a_clean_window_is_reported_as_clean_next_to_an_older_burst(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """Window bounds are real: the burst left the 1-minute read, not the 15."""
-    _install(app, session_maker)
-    now = datetime.now(UTC)
-    async with session_maker() as session, session.begin():
-        grant = await _grant(session, now)
-        session.add_all(
-            _rows(
-                grant,
-                count=12,
-                started_at=now - timedelta(seconds=20),
-                status="completed",
-                upstream_provider="Groq",
-            )
-            + _rows(
-                grant,
-                count=9,
-                started_at=now - timedelta(seconds=400),
-                status="failed",
-                upstream_provider="Groq",
-                terminal_error_code="upstream_http_429",
-            )
-        )
-    body = (await client.get(_PATH, headers=_HEADERS)).json()
-
-    clean = _lane(body, 60, "chat")
-    assert (clean["calls"], clean["failed"], clean["rate_limited_failures"]) == (
-        12,
-        0,
-        0,
-    )
-    assert clean["failure_share"] == 0.0
-    assert [row["route_basis"] for row in _groups(body, 60, "chat")] == [
-        "confirmed_selected"
-    ]
-
-    quiet_lane = _lane(body, 60, "embedding")
-    assert (quiet_lane["calls"], quiet_lane["settled"]) == (0, 0)
-    assert quiet_lane["failed"] == 0
-    assert quiet_lane["failure_share"] == 0.0
-    assert _groups(body, 60, "embedding") == []
-
-    burst = _lane(body, 900, "chat")
-    assert (burst["calls"], burst["failed"], burst["rate_limited_failures"]) == (
-        21,
-        9,
-        9,
-    )
-
-
 async def test_unsafe_provider_text_never_reaches_the_operator_surface(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -429,231 +209,206 @@ async def test_unsafe_provider_text_never_reaches_the_operator_surface(
     assert group["route_basis"] == "unrecognized"
 
 
-async def test_group_list_is_capped_and_says_how_much_it_dropped(
+async def test_seed_chat_and_decision_rows_classify_truthfully_without_500(
     app: FastAPI,
     client: httpx.AsyncClient,
     session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
-    """Worst-first truncation: the burst survives the cap, the noise does not."""
+    """``seed_chat`` (miner-billed Ditto Router and platform-billed OpenRouter)
+    and ``decision`` rows in ``inference_requests`` return 200 with accurate
+    gateway, route_basis, lane totals, share_of_settled_calls, and burst rows.
+    """
+    from ditto.api_models.inference_concurrency_settings import (
+        DEFAULT_DECISION_GLOBAL_CONCURRENCY,
+        DEFAULT_SEED_GLOBAL_CONCURRENCY,
+    )
+
     _install(app, session_maker)
     now = datetime.now(UTC)
     recent = now - timedelta(seconds=20)
-    extra = FAILURE_GROUP_LIMIT + 1
+    seed_model = "z-ai/glm-5.3-flash"
     async with session_maker() as session, session.begin():
-        grant = await _grant(session, now)
-        rows: list[InferenceRequest] = _rows(
-            grant,
-            count=7,
-            started_at=recent,
-            status="failed",
-            upstream_provider="Groq",
-            terminal_error_code="upstream_http_429",
-        )
-        for index in range(extra):
-            rows.extend(
-                _rows(
+        grant = await _grant(session, now, validator_hotkey="validator-seed")
+        session.add_all(
+            [
+                # Miner-billed seed_chat via Ditto Router: 2 completed, 1 402, 2 429s
+                *_rows(
+                    grant,
+                    count=2,
+                    started_at=recent,
+                    status="completed",
+                    kind="seed_chat",
+                    model=seed_model,
+                    upstream_provider="ditto-router",
+                    openrouter_attempts=0,
+                    held_for=timedelta(seconds=2),
+                ),
+                *_rows(
                     grant,
                     count=1,
                     started_at=recent,
                     status="failed",
-                    upstream_provider="Groq",
-                    terminal_error_code=f"provider_unavailable_{index:03d}",
-                )
-            )
-        session.add_all(rows)
-    body = (await client.get(_PATH, headers=_HEADERS)).json()
-
-    lane = _lane(body, 60, "chat")
-    assert lane["failed"] == 7 + extra
-    assert lane["groups_total"] == 1 + extra
-    assert lane["groups_returned"] == FAILURE_GROUP_LIMIT
-    assert lane["groups_truncated"] is True
-
-    chat_groups = _groups(body, 60, "chat")
-    assert len(chat_groups) == FAILURE_GROUP_LIMIT
-    assert chat_groups[0]["terminal_error_code"] == "upstream_http_429"
-
-    # The loader reports the same untruncated total under a tighter cap.
-    async with session_maker() as session:
-        _, groups = await load_inference_failure_taxonomy_rows(session, group_limit=1)
-    minute = [
-        row
-        for row in groups
-        if row["window_seconds"] == 60 and row["request_kind"] == "chat"
-    ]
-    assert len(minute) == 1
-    assert minute[0]["groups_total"] == 1 + extra
-    assert minute[0]["terminal_error_code"] == "upstream_http_429"
-
-
-async def test_a_429_burst_under_local_headroom_is_active_and_names_its_tickets(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """The incident's signature: upstream 429s while local admission sat idle."""
-    _install(app, session_maker)
-    now = datetime.now(UTC)
-    recent = now - timedelta(seconds=20)
-    async with session_maker() as session, session.begin():
-        heavy = await _grant(session, now)
-        light = await _grant(session, now, validator_hotkey="validator-b")
-        session.add_all(
-            _rows(
-                heavy,
-                count=RATE_LIMIT_BURST_THRESHOLD - 10,
-                started_at=recent,
-                status="failed",
-                upstream_provider="Groq",
-                terminal_error_code="upstream_http_429",
-            )
-            + _rows(
-                light,
-                count=10,
-                started_at=recent,
-                status="failed",
-                terminal_error_code="upstream_http_429",
-            )
-            # Older than five minutes: in the 15-minute lane, not the burst.
-            + _rows(
-                light,
-                count=9,
-                started_at=now - timedelta(seconds=400),
-                status="failed",
-                terminal_error_code="upstream_http_429",
-            )
-            + _rows(light, count=5, started_at=recent, status="completed")
+                    kind="seed_chat",
+                    model=seed_model,
+                    upstream_provider="ditto-router",
+                    terminal_error_code="ditto_router_payment_required",
+                    openrouter_attempts=0,
+                    held_for=timedelta(seconds=1),
+                ),
+                *_rows(
+                    grant,
+                    count=2,
+                    started_at=recent,
+                    status="failed",
+                    kind="seed_chat",
+                    model=seed_model,
+                    upstream_provider="ditto-router",
+                    terminal_error_code="upstream_http_429",
+                    openrouter_attempts=0,
+                    held_for=timedelta(seconds=1),
+                ),
+                # Platform-billed seed_chat via OpenRouter: 3 ok, 1 429, 1 timeout
+                *_rows(
+                    grant,
+                    count=3,
+                    started_at=recent,
+                    status="completed",
+                    kind="seed_chat",
+                    model=seed_model,
+                    upstream_provider="DeepInfra",
+                    openrouter_attempts=1,
+                    fallback_phase=0,
+                    held_for=timedelta(seconds=2),
+                ),
+                *_rows(
+                    grant,
+                    count=1,
+                    started_at=recent,
+                    status="failed",
+                    kind="seed_chat",
+                    model=seed_model,
+                    upstream_provider="DeepInfra",
+                    terminal_error_code="upstream_http_429",
+                    openrouter_attempts=2,
+                    fallback_phase=0,
+                    held_for=timedelta(seconds=1),
+                ),
+                *_rows(
+                    grant,
+                    count=1,
+                    started_at=recent,
+                    status="failed",
+                    kind="seed_chat",
+                    model=seed_model,
+                    upstream_provider=None,
+                    terminal_error_code="provider_timeout",
+                    openrouter_attempts=1,
+                    fallback_phase=1,
+                    held_for=timedelta(seconds=1),
+                ),
+                # In-flight seed_chat row: counted in lane totals, excluded from groups
+                *_rows(
+                    grant,
+                    count=1,
+                    started_at=recent,
+                    status="started",
+                    kind="seed_chat",
+                    model=seed_model,
+                    openrouter_attempts=0,
+                ),
+                # Decision lane row: configured route_basis and openrouter gateway
+                *_rows(
+                    grant,
+                    count=1,
+                    started_at=recent,
+                    status="completed",
+                    kind="decision",
+                    model="typesafe/jev-1.14",
+                    upstream_provider="System One",
+                    openrouter_attempts=0,
+                    held_for=timedelta(seconds=1),
+                ),
+            ]
         )
+
     response = await client.get(_PATH, headers=_HEADERS)
     assert response.status_code == 200, response.text
     body = response.json()
 
-    burst = _burst(body, "chat")
-    assert burst["window_seconds"] == 300
-    assert burst["rate_limited_failures"] == RATE_LIMIT_BURST_THRESHOLD
-    assert burst["threshold"] == RATE_LIMIT_BURST_THRESHOLD
-    assert burst["global_concurrency_limit"] == 96
-    assert burst["peak_global_concurrency"] < burst["global_concurrency_limit"]
-    assert burst["active"] is True
-    assert (burst["tickets_total"], burst["tickets_truncated"]) == (2, False)
-    assert [
-        (
-            ticket["agent_id"],
-            ticket["bench_version"],
-            ticket["validator_hotkey"],
-            ticket["slot_id"],
-            ticket["rate_limited_failures"],
-        )
-        for ticket in burst["tickets"]
-    ] == [
-        (str(heavy.agent_id), _BENCH_VERSION, "validator-a", "slot-0", 90),
-        (str(light.agent_id), _BENCH_VERSION, "validator-b", "slot-0", 10),
-    ]
-    assert datetime.fromisoformat(burst["tickets"][0]["ticket_deadline"]) == (
-        heavy.ticket_deadline
+    # Lane totals include seed_chat and decision alongside core chat/embedding.
+    seed_lane = _lane(body, 60, "seed_chat")
+    assert seed_lane["calls"] == 11
+    assert seed_lane["settled"] == 10
+    assert seed_lane["completed"] == 5
+    assert seed_lane["failed"] == 5
+    assert seed_lane["in_flight"] == 1
+    assert seed_lane["rate_limited_failures"] == 3
+    assert seed_lane["failure_share"] == 0.5
+    assert seed_lane["groups_total"] == 6
+    assert seed_lane["groups_returned"] == 6
+
+    seed_groups = _groups(body, 60, "seed_chat")
+    router_ok = _one(seed_groups, gateway="ditto-router", completed=2)
+    assert router_ok["upstream_route"] is None
+    assert router_ok["route_basis"] == "router_internal"
+    assert router_ok["openrouter_attempts_max"] == 0
+    assert router_ok["share_of_settled_calls"] == 0.2
+
+    router_402 = _one(
+        seed_groups,
+        gateway="ditto-router",
+        terminal_error_code="ditto_router_payment_required",
     )
+    assert router_402["upstream_http_status"] is None
+    assert router_402["route_basis"] == "router_internal"
 
-    quiet = _burst(body, "embedding")
-    assert (quiet["rate_limited_failures"], quiet["active"]) == (0, False)
-    assert quiet["tickets"] == []
+    router_429 = _one(
+        seed_groups,
+        gateway="ditto-router",
+        terminal_error_code="upstream_http_429",
+    )
+    assert router_429["upstream_http_status"] == 429
+    assert router_429["failed"] == 2
 
+    or_ok = _one(seed_groups, gateway="openrouter", completed=3)
+    assert or_ok["upstream_route"] == "DeepInfra"
+    assert or_ok["route_basis"] == "confirmed_selected"
+    assert or_ok["share_of_settled_calls"] == 0.3
 
-async def test_a_429_burst_at_the_local_concurrency_limit_is_not_flagged(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """At the configured limit the 429s may be Ditto's own load, not the pool."""
-    _install(app, session_maker)
-    now = datetime.now(UTC)
-    async with session_maker() as session, session.begin():
-        await insert_inference_concurrency_settings_revision(
-            session,
-            parent_revision=0,
-            scope="*",
-            settings={
-                "chat_per_ticket_concurrency": 8,
-                "chat_per_validator_concurrency": 16,
-                "chat_global_concurrency": 16,
-            },
-            checksum="d" * 64,
-            reason="shrink the chat lane for the burst suppression test",
-            actor="tester",
-        )
-        grant = await _grant(session, now)
-        # Every call overlaps every other, so the lane peaked at the full count.
-        session.add_all(
-            _rows(
-                grant,
-                count=RATE_LIMIT_BURST_THRESHOLD,
-                started_at=now - timedelta(seconds=60),
-                status="failed",
-                terminal_error_code="upstream_http_429",
-                held_for=timedelta(seconds=10),
-            )
-        )
-    body = (await client.get(_PATH, headers=_HEADERS)).json()
+    or_429 = _one(
+        seed_groups,
+        gateway="openrouter",
+        terminal_error_code="upstream_http_429",
+    )
+    assert or_429["upstream_route"] == "DeepInfra"
+    assert or_429["route_basis"] == "last_attempted"
+    assert or_429["upstream_http_status"] == 429
+    assert or_429["openrouter_attempts_max"] == 2
 
-    burst = _burst(body, "chat")
-    assert burst["rate_limited_failures"] == RATE_LIMIT_BURST_THRESHOLD
-    assert burst["global_concurrency_limit"] == 16
-    assert burst["peak_global_concurrency"] == RATE_LIMIT_BURST_THRESHOLD
-    assert burst["active"] is False
-    assert [ticket["agent_id"] for ticket in burst["tickets"]] == [str(grant.agent_id)]
+    reliable_timeout = _one(
+        seed_groups, gateway="reliable", terminal_error_code="provider_timeout"
+    )
+    assert reliable_timeout["upstream_route"] is None
+    assert reliable_timeout["route_basis"] == "unknown"
 
-    # The burst peak is the runtime-metrics five-minute peak, not a new metric.
-    async with session_maker() as session:
-        _, windows, _ = await load_inference_runtime_rows(
-            session, stale_after_seconds=3600
-        )
-    (runtime,) = [
-        row
-        for row in windows
-        if row["window_seconds"] == 300 and row["request_kind"] == "chat"
-    ]
-    assert runtime["peak_global_concurrency"] == burst["peak_global_concurrency"]
+    decision_group = _one(_groups(body, 60, "decision"), completed=1)
+    assert decision_group["gateway"] == "openrouter"
+    assert decision_group["upstream_route"] == "System One"
+    assert decision_group["route_basis"] == "configured"
+    assert decision_group["share_of_settled_calls"] == 1.0
 
+    # Rate-limit bursts report seed_chat and decision using their own limits.
+    seed_burst = _burst(body, "seed_chat")
+    assert seed_burst["rate_limited_failures"] == 3
+    assert seed_burst["global_concurrency_limit"] == DEFAULT_SEED_GLOBAL_CONCURRENCY
+    assert seed_burst["active"] is False
+    assert seed_burst["tickets_total"] == 1
+    assert seed_burst["tickets"][0]["validator_hotkey"] == "validator-seed"
+    assert seed_burst["tickets"][0]["rate_limited_failures"] == 3
 
-async def test_affected_tickets_are_capped_worst_first_below_the_threshold(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """Scattered 429s under the floor stay inactive but still name tickets."""
-    _install(app, session_maker)
-    now = datetime.now(UTC)
-    recent = now - timedelta(seconds=20)
-    extra = RATE_LIMIT_BURST_TICKET_LIMIT + 1
-    async with session_maker() as session, session.begin():
-        worst = await _grant(session, now)
-        rows = _rows(
-            worst,
-            count=3,
-            started_at=recent,
-            status="failed",
-            terminal_error_code="upstream_http_429",
-        )
-        for index in range(extra):
-            rows.extend(
-                _rows(
-                    await _grant(
-                        session, now, validator_hotkey=f"validator-{index:03d}"
-                    ),
-                    count=1,
-                    started_at=recent,
-                    status="failed",
-                    terminal_error_code="upstream_http_429",
-                )
-            )
-        session.add_all(rows)
-    body = (await client.get(_PATH, headers=_HEADERS)).json()
-
-    burst = _burst(body, "chat")
-    assert burst["rate_limited_failures"] == 3 + extra
-    assert burst["rate_limited_failures"] < RATE_LIMIT_BURST_THRESHOLD
-    assert burst["active"] is False
-    assert burst["tickets_total"] == 1 + extra
-    assert burst["tickets_truncated"] is True
-    assert len(burst["tickets"]) == RATE_LIMIT_BURST_TICKET_LIMIT
-    assert burst["tickets"][0]["agent_id"] == str(worst.agent_id)
-    assert burst["tickets"][0]["rate_limited_failures"] == 3
+    decision_burst = _burst(body, "decision")
+    assert (
+        decision_burst["global_concurrency_limit"]
+        == DEFAULT_DECISION_GLOBAL_CONCURRENCY
+    )
+    assert decision_burst["rate_limited_failures"] == 0

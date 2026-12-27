@@ -23,10 +23,10 @@
 # proposes digest and tag updates for review.
 
 # --- stage 1: fetch the weights with the HF CLI (not present in the TEI image) ---
-FROM python:3.11-slim@sha256:b7a9e5f6a93d6d4a31f129bbd4bdee69efccb6ded0fb230d78aafaf37af98377 AS fetch
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS fetch
 
 ARG MODEL_ID=jinaai/jina-embeddings-v2-base-code
-ARG MODEL_REVISION=main
+ARG MODEL_REVISION=516f4baf13dec4ddddda8631e019b5737c8bc250
 
 RUN pip install --no-cache-dir "huggingface_hub[cli]==0.25.2"
 
@@ -38,7 +38,7 @@ RUN huggingface-cli download "$MODEL_ID" \
     --local-dir-use-symlinks False
 
 # --- stage 2: the TEI runtime with the model already on disk ---
-FROM ghcr.io/huggingface/text-embeddings-inference:cpu-1.9.3@sha256:ad950d30878eceb72aaf32024d26fa2b1d04a75304fa0b4776b49aa1941fea07
+FROM ghcr.io/huggingface/text-embeddings-inference:cpu-1.10.1@sha256:65757d88b73e0a897d63716e4069116e90789b3dd7524dab420133f175e3718f
 RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade ca-certificates && rm -rf /var/lib/apt/lists/*
 
 COPY --from=fetch /model /model

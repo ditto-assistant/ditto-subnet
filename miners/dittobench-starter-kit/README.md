@@ -274,7 +274,7 @@ The command requires Rust and Go, plus the same local provider setup as
 `serve`: Ollama `embeddinggemma` is required for memory, and chat uses the
 provider selected in `.env`. It builds both binaries, uses an isolated temporary
 database, selects free loopback ports, submits a run on the live scoring bench
-(read from the public rollout endpoint at start; currently 18, with the
+(read from the public rollout endpoint at start; currently 20, with the
 script's `LIVE_SCORING_BENCH_VERSION` as the offline fallback),
 displays progress and the final score/provenance counts, and cleans up on exit.
 `--run-size small` is a smoke profile. `--run-size full` is the on-chain-shaped
@@ -861,7 +861,11 @@ produces a container serving that protocol on :8080.
 > profile, with connector tools that no longer say whether they are linked)
 > plus a 175-case generator slice, 5 columns of 35 cases from the top
 > generator-competition miners, scored as one composite
-> (`0.5 x datagen + 0.1 per column`). Slice cases reach your harness as
+> (`0.5 x datagen + 0.1 per column`). Bench v19, staged and not active,
+> changes the split to `0.25 x datagen + 0.15 per column`, times a datagen
+> qualifier `min(1, datagen / 0.8)` so the public half cannot be skipped
+> ([dueling-bench.md](../../research/dittobench-datagen/docs/dueling-bench.md)
+> section 9). Slice cases reach your harness as
 > ordinary memory `/seed` and `/run` calls. This kit accepts `bench_version` 16
 > on `/run`. Rehearse it locally with
 > `uv run ditto practice --bench-version 16`: the rehearsal builds a local slice
@@ -885,8 +889,8 @@ live cost before it recycles anything; to do it separately, run
 on-chain upload happens through `ditto upload` (the miner CLI from the
 `ditto-subnet` repository root), with
 your registered hotkey. The Backroom-controlled fee is denominated in TAO and
-was `0.1 TAO` (`100,000,000 rao`) as of 2026-09-14. The CLI shows the exact TAO amount
-before you confirm. TAO/USD conversion is reporting-only and does not affect
+was `0.075 TAO` (`75,000,000 rao`) as of 2026-11-12. The CLI shows the exact TAO amount
+from `/api/v1/upload/check` before you confirm. TAO/USD conversion is reporting-only and does not affect
 the fee, admission, or payment validation.
 
 The CLI saves a finalized payment receipt before upload so a failed upload can
@@ -1115,10 +1119,10 @@ The wire stays at version 9 — no `protocol.rs` change is required to *parse*
 v13 traffic, only `MAX_SUPPORTED_BENCH_VERSION` moves to 13 with the v13
 wiring sweep (#1519) so `/run` accepts the new number when a validator
 rehearses it. Bench 15 kept this v13 surface and these gates and added the
-production-scale catalog and decision lane. Bench 17, the dueling bench with
-the priced-cost-v2 factor, is now the live scoring contract;
+production-scale catalog and decision lane. Bench 20, the generalization
+contract on the dueling bench, is now the live scoring contract;
 `local-rehearsal.py` defaults to the live version and falls back to
-`LIVE_SCORING_BENCH_VERSION` 17 offline.
+`LIVE_SCORING_BENCH_VERSION` 20 offline.
 
 - **Tool catalog is per seed** (#1843, #1842, #1580, #1840): paraphrased
   descriptions, `enum` on `set_theme`/`set_reasoning_effort`,

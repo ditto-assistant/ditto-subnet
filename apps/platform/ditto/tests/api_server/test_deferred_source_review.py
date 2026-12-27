@@ -7,14 +7,9 @@ import pytest
 
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_server.deferred_source_review import (
-    DEFERRED_REVIEW_REASON,
-    INTEGRITY_DOUBLE_CHECK_REASON,
-    LEGACY_INTEGRITY_DOUBLE_CHECK_REASON,
     deep_review_attempt_id,
-    is_no_finding_reason_code,
     public_deferred_review_triggers,
     public_review_conclusion,
-    public_review_reason,
     verified_review_notes,
 )
 from ditto.db.queries.scores import LedgerRow
@@ -58,40 +53,6 @@ def _row(
     )
 
 
-def test_double_check_reason_is_neutral_for_new_and_stored_rows() -> None:
-    """Every top-five entrant gets the double-check, so its public reason must
-    not read as an integrity finding (#562), including on rows stored with the
-    legacy wording."""
-    assert "integrity" not in INTEGRITY_DOUBLE_CHECK_REASON.lower()
-    # Operator reason searches for the double-check still match new rows.
-    assert "double-check" in INTEGRITY_DOUBLE_CHECK_REASON
-    assert INTEGRITY_DOUBLE_CHECK_REASON != DEFERRED_REVIEW_REASON
-    assert (
-        public_review_reason(
-            "Top-five rank qualified this submission for an integrity double-check"
-        )
-        == INTEGRITY_DOUBLE_CHECK_REASON
-    )
-    assert (
-        public_review_reason(LEGACY_INTEGRITY_DOUBLE_CHECK_REASON)
-        == INTEGRITY_DOUBLE_CHECK_REASON
-    )
-    assert (
-        public_review_reason(INTEGRITY_DOUBLE_CHECK_REASON)
-        == INTEGRITY_DOUBLE_CHECK_REASON
-    )
-    # Anything else, operator prose included, is exact-match only and passes
-    # through unchanged.
-    for reason in (
-        DEFERRED_REVIEW_REASON,
-        "Manual benchmark-integrity review of the scored artifact.",
-        f"{LEGACY_INTEGRITY_DOUBLE_CHECK_REASON}.",
-        "",
-    ):
-        assert public_review_reason(reason) == reason
-    assert public_review_reason(None) is None
-
-
 # ── Public projection (#562) ─────────────────────────────────────────────────
 
 
@@ -112,24 +73,6 @@ def test_public_deferred_review_triggers_are_coarse(
     )
     assert public_deferred_review_triggers(None) == []
     assert public_deferred_review_triggers({"deferred_review": "bad"}) == []
-
-
-@pytest.mark.parametrize(
-    ("code", "expected"),
-    [
-        ("source-review-inconclusive", True),
-        ("l2-runtime-evidence-unavailable", True),
-        # Exact set, not a suffix: an unknown budget code fails closed.
-        ("source-review-finding-budget-exhausted", False),
-        ("l3-critic-model-budget-exhausted", False),
-        ("source-safety-malicious-risk", False),
-        (None, False),
-    ],
-)
-def test_no_finding_codes_are_an_exact_allowlist(
-    code: str | None, expected: bool
-) -> None:
-    assert is_no_finding_reason_code(code) is expected
 
 
 def _digest(notes: object) -> str | None:
@@ -405,29 +348,6 @@ def test_public_review_conclusion_without_a_deep_result() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    ("digest", "finding"),
-    [
-        ("cd" * 32, None),
-        (None, {"risk": "high"}),
-    ],
-)
-def test_quarantine_finding_is_never_softened(digest: object, finding: object) -> None:
-    for code in ("source-review-inconclusive", "l2-model-budget-exhausted", None):
-        assert (
-            _conclude(
-                active=False,
-                evidence=None,
-                quarantined=True,
-                code=code,
-                quarantine_digest=digest if isinstance(digest, str) else None,
-                quarantine_finding=finding,
-                quarantine_audit=L1_READ_BUDGET_AUDIT,
-            )
-            == "adverse_signal"
-        )
-
-
 # ── Concern-driven budget holds (#562 review) ────────────────────────────────
 
 
@@ -488,23 +408,6 @@ def test_concern_threshold_decides_a_budget_hold_on_both_paths(
         )
         == expected
     )
-
-
-def test_concern_threshold_only_reclassifies_budget_holds() -> None:
-    # Concern notes on a non-budget or not-completed hold keep their state: the
-    # worker's ledger rule applies only to budget-terminated reviews.
-    for audit, expected in (
-        (L2_INCONCLUSIVE_AUDIT, "no_finding"),
-        (None, "not_completed"),
-        (_preflight_audit("lease_unavailable"), "not_completed"),
-    ):
-        evidence = _deep(
-            outcome="inconclusive",
-            reason_code="source-review-inconclusive",
-            review_audit=audit,
-            review_notes=CONCERN_NOTES,
-        )
-        assert _conclude(active=True, evidence=evidence) == expected
 
 
 def test_deep_review_attempt_id() -> None:

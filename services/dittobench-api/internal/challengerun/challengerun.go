@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/ditto-assistant/dittobench-api/internal/runner"
@@ -83,7 +84,29 @@ type Options struct {
 	// wave is then not seeded (it would only spend embeddings), and its cases
 	// still dispatch so they come back BudgetExhausted.
 	Exhausted func() bool
+	// SeedBudget, when set, enforces a cumulative /seed wall-clock budget
+	// across all waves of this execution (SN-508: 45m canonical, 30m generator
+	// rounds).
+	SeedBudget *runner.SeedBudget
+	// BeginSeedWave, when set, opens a wave-scoped POST /seed inference
+	// capability (SN-508) immediately before each /seed wave and returns its
+	// base URL plus a revoke function called immediately on return (2xx or
+	// error).
+	BeginSeedWave func() (seedBaseURL string, revoke func())
+	// OnCaseDone, when set, is called after each included case completes (from
+	// worker goroutines, so callers must synchronize if needed). Generator-round
+	// and dueling-slice runners wire this to store progress so long columns do
+	// not trip the validator's unchanged-progress stall detector.
+	OnCaseDone func()
 }
+
+// oracleSingleDateDirectiveSuffix keeps extra dates out of the frontier
+// oracle's reply to a single-date case (SN-508). z-ai/glm-5.3-flash finds the
+// gold date on "first after" questions but cites the anchor event's date in
+// the same sentence, which the frozen v13+ AnswerDate grader rejects as
+// inconsistent. Only the oracle's prompt carries it; a panel agent never sees
+// it, and grading keeps the unmodified question.
+const oracleSingleDateDirectiveSuffix = "\n\nState only the requested date in your reply; do not mention any other dates."
 
 // CaseOutcome is one graded case: the panel result the scorer submits plus the
 // grader's notes for the audit trail.
@@ -110,31 +133,84 @@ func Execute(ctx context.Context, harnessURL string, p challenge.Pack, opts Opti
 	if r := challenge.Validate(p); !r.Valid {
 		return nil, fmt.Errorf("challenge pack is invalid (%d issues)", len(r.Issues))
 	}
-	return execute(ctx, harnessURL, p, opts)
+	if opts.BenchVersion == 0 {
+		opts.BenchVersion = p.GradingBenchVersion
+	}
+	return execute(ctx, httpHarness(harnessURL, opts), p, opts)
+}
+
+// Oracle is the built-in frontier oracle (internal/frontieroracle). It runs in
+// this process: no container, tool catalog or HTTP hop.
+type Oracle interface {
+	Seed(ctx context.Context, wave protocol.SeedRequest) error
+	Answer(ctx context.Context, caseID, userID, question string) (string, error)
+}
+
+// harness is what one execution seeds and asks.
+type harness struct {
+	seed func(ctx context.Context, wave protocol.SeedRequest) error
+	run  func(ctx context.Context, c challenge.Case, caseID, userID string) (protocol.RunResponse, error)
+}
+
+func httpHarness(harnessURL string, opts Options) harness {
+	return harness{
+		seed: func(ctx context.Context, wave protocol.SeedRequest) error {
+			if opts.BeginSeedWave != nil {
+				seedURL, revoke := opts.BeginSeedWave()
+				wave.SeedInferenceBaseURL = seedURL
+				if revoke != nil {
+					defer revoke()
+				}
+			}
+			_, err := runner.SeedForVersionWithBudget(ctx, harnessURL, wave, opts.BenchVersion, opts.SeedBudget)
+			return err
+		},
+		run: func(ctx context.Context, c challenge.Case, caseID, userID string) (protocol.RunResponse, error) {
+			caseOpts := runner.CaseOptions{UserID: userID, BenchVersion: opts.BenchVersion}
+			if opts.InferenceBaseURL != nil {
+				caseOpts.InferenceBaseURL = opts.InferenceBaseURL(caseID)
+			}
+			if opts.ToolEndpoint != nil {
+				caseOpts.ToolEndpoint = opts.ToolEndpoint(c.ID, caseID, userID)
+			}
+			resp, _, err := runner.RunCaseWithTelemetry(ctx, harnessURL, caseID, c.Question, opts.Tools, caseOpts)
+			if err == nil && opts.ObservedCalls != nil {
+				resp = withObservedCalls(resp, opts.ObservedCalls(caseID))
+			}
+			return resp, err
+		},
+	}
 }
 
 // ExecuteOracle runs the frontier oracle on a validated source pack: it
-// derives challenge.OraclePack for caseIDs (one memory graph per case, seeded
-// with only that case's challenge.OracleContext) and executes it exactly like
-// Execute, graded at the source pack's declared policy. The derived pack is a
-// trusted derivation of a valid pack, so it is executed without re-running
-// pack validation (it holds one user and wave per case by design). Outcomes
-// are in caseIDs order and carry the source pack's case ids.
-func ExecuteOracle(ctx context.Context, harnessURL string, source challenge.Pack, caseIDs []string, opts Options) ([]CaseOutcome, error) {
+// derives challenge.OraclePack for caseIDs (the source pack's memory waves
+// unchanged, only the listed cases) and executes it exactly like Execute, so
+// the oracle seeds and searches the same memory every panel agent did and is
+// graded at the source pack's declared policy. The derived pack is a trusted
+// derivation of a valid pack, so it is executed without re-running pack
+// validation (it may hold fewer than challenge.MinCases cases). Outcomes are
+// in caseIDs order and carry the source pack's case ids.
+func ExecuteOracle(ctx context.Context, o Oracle, source challenge.Pack, caseIDs []string, opts Options) ([]CaseOutcome, error) {
 	if r := challenge.Validate(source); !r.Valid {
 		return nil, fmt.Errorf("challenge pack is invalid (%d issues)", len(r.Issues))
 	}
 	if opts.Include != nil {
 		return nil, errors.New("oracle execution selects cases by caseIDs, not Include")
 	}
-	oracle, _, err := challenge.OraclePack(source, caseIDs)
+	oracle, err := challenge.OraclePack(source, caseIDs)
 	if err != nil {
 		return nil, fmt.Errorf("oracle pack: %w", err)
 	}
-	return execute(ctx, harnessURL, oracle, opts)
+	return execute(ctx, harness{
+		seed: o.Seed,
+		run: func(ctx context.Context, c challenge.Case, caseID, userID string) (protocol.RunResponse, error) {
+			text, err := o.Answer(ctx, caseID, userID, oraclePrompt(c))
+			return protocol.RunResponse{FinalText: text}, err
+		},
+	}, oracle, opts)
 }
 
-func execute(ctx context.Context, harnessURL string, p challenge.Pack, opts Options) ([]CaseOutcome, error) {
+func execute(ctx context.Context, h harness, p challenge.Pack, opts Options) ([]CaseOutcome, error) {
 	nonce := opts.Nonce
 	if len(nonce) == 0 {
 		nonce = make([]byte, 32)
@@ -145,9 +221,6 @@ func execute(ctx context.Context, harnessURL string, p challenge.Pack, opts Opti
 	concurrency := opts.Concurrency
 	if concurrency <= 0 {
 		concurrency = DefaultConcurrency
-	}
-	if opts.BenchVersion == 0 {
-		opts.BenchVersion = p.GradingBenchVersion
 	}
 	proj := newProjection(nonce)
 	waves := proj.waves(p.MemoryWaves)
@@ -163,8 +236,7 @@ func execute(ctx context.Context, harnessURL string, p challenge.Pack, opts Opti
 			if opts.Exhausted != nil && opts.Exhausted() {
 				return nil
 			}
-			_, err := runner.SeedForVersion(ctx, harnessURL, wave, opts.BenchVersion)
-			return err
+			return h.seed(ctx, wave)
 		},
 		func(ctx context.Context, _ int, bucket []int) error {
 			run := make([]int, 0, len(bucket))
@@ -185,9 +257,15 @@ func execute(ctx context.Context, harnessURL string, p challenge.Pack, opts Opti
 						Notes:           []string{note},
 						BudgetExhausted: true,
 					}
+					if opts.OnCaseDone != nil {
+						opts.OnCaseDone()
+					}
 					return
 				}
-				outcomes[i] = runCase(ctx, harnessURL, p.Cases[i], p.GradingCase(i), proj, opts)
+				outcomes[i] = runCase(ctx, h, p.Cases[i], p.GradingCase(i), proj)
+				if opts.OnCaseDone != nil {
+					opts.OnCaseDone()
+				}
 			})
 			return ctx.Err()
 		},
@@ -211,30 +289,33 @@ func execute(ctx context.Context, harnessURL string, p challenge.Pack, opts Opti
 	return kept, nil
 }
 
-func runCase(ctx context.Context, harnessURL string, c challenge.Case, graded protocol.MemoryCase, proj *projection, opts Options) CaseOutcome {
-	opaqueID := proj.id("case", c.ID)
-	opaqueUser := proj.id("user", c.UserID)
-	caseOpts := runner.CaseOptions{UserID: opaqueUser, BenchVersion: opts.BenchVersion}
-	if opts.InferenceBaseURL != nil {
-		caseOpts.InferenceBaseURL = opts.InferenceBaseURL(opaqueID)
-	}
-	if opts.ToolEndpoint != nil {
-		caseOpts.ToolEndpoint = opts.ToolEndpoint(c.ID, opaqueID, opaqueUser)
-	}
+func runCase(ctx context.Context, h harness, c challenge.Case, graded protocol.MemoryCase, proj *projection) CaseOutcome {
 	out := CaseOutcome{PanelCaseResult: challenge.PanelCaseResult{CaseID: c.ID}}
-	resp, _, err := runner.RunCaseWithTelemetry(ctx, harnessURL, opaqueID, c.Question, opts.Tools, caseOpts)
+	resp, err := h.run(ctx, c, proj.id("case", c.ID), proj.id("user", c.UserID))
 	if err != nil {
 		out.Fault = true
 		out.Notes = []string{"no response from harness (error or timeout); excluded as a fault"}
 		return out
 	}
-	if opts.ObservedCalls != nil {
-		resp = withObservedCalls(resp, opts.ObservedCalls(opaqueID))
-	}
 	cs := scorer.GradeMemory(graded, resp)
 	out.Score = cs.Score
 	out.Notes = cs.Notes
 	return out
+}
+
+func isSingleDateCase(c challenge.Case) bool {
+	if len(c.Claims) > 0 {
+		return len(c.Claims) == 1 && strings.EqualFold(strings.TrimSpace(c.Claims[0].Kind), protocol.ClaimKindDate)
+	}
+	return len(c.AnswerItems) == 0 && strings.EqualFold(strings.TrimSpace(c.AnswerKind), protocol.AnswerDate)
+}
+
+// oraclePrompt is the question the frontier oracle answers.
+func oraclePrompt(c challenge.Case) string {
+	if isSingleDateCase(c) {
+		return c.Question + oracleSingleDateDirectiveSuffix
+	}
+	return c.Question
 }
 
 // withObservedCalls grades on the validator-observed trajectory whenever any

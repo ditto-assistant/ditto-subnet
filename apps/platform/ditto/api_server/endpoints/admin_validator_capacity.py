@@ -6,11 +6,14 @@ the allocator's shared queue filter, and the live hosted-inference load. This
 module adds only the roll-up and the progress-rate estimate.
 
 Read-only by design. The distributed slow lane the issue also asks for is a
-scheduling change and is out of scope here.
+scheduling change and is out of scope here. Each row also carries its run
+health against peers on the same agents (#2921,
+``ditto.db.queries.validator_run_health``).
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Annotated, Literal, cast
@@ -18,17 +21,22 @@ from typing import Annotated, Literal, cast
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ditto.api_models.inference_failure_taxonomy import InferenceRequestKind
 from ditto.api_models.public import PublicBenchmarkProgress, PublicValidatorHeartbeat
 from ditto.api_models.validator_capacity import (
     RelayLaneSaturation,
+    SlotUnusableReason,
     ValidatorCapacityAssignment,
     ValidatorCapacityEntry,
+    ValidatorCapacitySlot,
     ValidatorCapacitySummary,
+    ValidatorRunHealth,
 )
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.api_server.endpoints.public import load_validator_fleet
 from ditto.api_server.inference_concurrency_settings import settings_from_row
+from ditto.api_server.validator_memory_admission import host_memory_admission
 from ditto.db.queries.benchmark_admission import admission_rollout_for_active_version
 from ditto.db.queries.inference_concurrency_settings import (
     latest_inference_concurrency_settings_revision,
@@ -40,6 +48,7 @@ from ditto.db.queries.inference_observability import (
     load_live_lease_inference_activity,
 )
 from ditto.db.queries.queue_order import unleased_queue_backlog
+from ditto.db.queries.validator_run_health import ValidatorRunHealthRow
 
 router = APIRouter(tags=["admin"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
@@ -99,11 +108,96 @@ def _assignment(
     )
 
 
+def _slot_index(slot_id: str) -> tuple[int, str]:
+    """Order ``slot-N`` numerically, anything else after it by name."""
+    prefix, _, number = slot_id.rpartition("-")
+    if prefix == "slot" and number.isdigit():
+        return int(number), ""
+    return 1 << 30, slot_id
+
+
+def _slot_breakdown(
+    validator: PublicValidatorHeartbeat,
+    *,
+    claimed: set[str],
+    memory_admitted: int | None,
+    require_source_free: bool = False,
+) -> list[ValidatorCapacitySlot]:
+    """Label every configured slot, mirroring the validator's and dispatch's gates.
+
+    The validator offers ``healthy_slots``: none unless it is ``accepting``, and
+    at most the memory-admitted count, taken from the lowest slot index up. A
+    slot it does not offer is unusable for the validator's reason. Platform
+    then funds at most ``allowed_slots`` of the offered slots, holding the last
+    ``reserved_round_slots`` of those for generator rounds, and none at all when
+    the validator cannot serve the active benchmark, lacks required source-free
+    support, or issuance is paused.
+    """
+    healthy = set(validator.healthy_slots)
+    slot_ids = sorted(
+        {f"slot-{index}" for index in range(validator.configured_slots)}
+        | healthy
+        | claimed,
+        key=_slot_index,
+    )
+    offered = [slot for slot in slot_ids if slot in healthy]
+    platform_reason: SlotUnusableReason | None = None
+    if validator.bench_serviceability == "scorer_unverified":
+        platform_reason = "bench_scorer_unverified"
+    elif validator.bench_serviceability == "software_obsolete":
+        platform_reason = "bench_software_obsolete"
+    elif require_source_free and not validator.source_free_screened_images:
+        platform_reason = "source_free_required"
+    elif validator.issuance_paused:
+        platform_reason = "issuance_paused"
+    funded = [] if platform_reason else offered[: validator.allowed_slots]
+    reserved = (
+        set(funded[len(funded) - validator.reserved_round_slots :])
+        if validator.reserved_round_slots
+        else set()
+    )
+    breakdown = []
+    for slot_id in slot_ids:
+        reason: SlotUnusableReason | None = None
+        if slot_id in claimed:
+            state = "claimed"
+        elif slot_id in reserved:
+            state = "reserved_round"
+        elif slot_id in funded:
+            state = "free"
+        else:
+            state = "unusable"
+            if slot_id in healthy:
+                reason = platform_reason or "platform_slot_cap"
+            elif validator.admission != "accepting":
+                reason = cast(SlotUnusableReason, f"admission_{validator.admission}")
+            elif (
+                memory_admitted is not None
+                and _slot_index(slot_id)[0] >= memory_admitted
+            ):
+                reason = "host_memory_admission"
+            else:
+                reason = "validator_unhealthy"
+        breakdown.append(
+            ValidatorCapacitySlot(
+                slot_id=slot_id,
+                state=cast(
+                    Literal["claimed", "free", "reserved_round", "unusable"], state
+                ),
+                reason=reason,
+            )
+        )
+    return breakdown
+
+
 def _entry(
     validator: PublicValidatorHeartbeat,
     *,
     now: datetime,
     activity: Mapping[LeaseSlotKey, LeaseInferenceActivity] | None = None,
+    sandbox_memory_limit_mib: int | None = None,
+    require_source_free: bool = False,
+    run_health: ValidatorRunHealth | ValidatorRunHealthRow | None = None,
 ) -> ValidatorCapacityEntry:
     # ``assigned_benchmarks`` is every live lease with its synchronized progress
     # merged in, so a lease the validator has not reported yet still appears
@@ -118,6 +212,25 @@ def _entry(
         )
         for slot in slots
     }
+    admission = host_memory_admission(
+        memory_total_mib=(
+            validator.host_specs.memory_total_mib
+            if validator.host_specs is not None
+            else None
+        ),
+        configured_slots=validator.configured_slots,
+        sandbox_memory_limit_mib=sandbox_memory_limit_mib,
+    )
+    memory_admitted = admission.admitted_slots if admission is not None else None
+    source_free_blocked = (
+        require_source_free and not validator.source_free_screened_images
+    )
+    slots = _slot_breakdown(
+        validator,
+        claimed=claimed,
+        memory_admitted=memory_admitted,
+        require_source_free=require_source_free,
+    )
     return ValidatorCapacityEntry(
         validator_hotkey=validator.validator_hotkey,
         seen_at=validator.seen_at,
@@ -127,7 +240,7 @@ def _entry(
         configured_slots=validator.configured_slots,
         serviceable_slots=(
             min(validator.allowed_slots, len(validator.healthy_slots))
-            if validator.bench_serviceability == "serving"
+            if validator.bench_serviceability == "serving" and not source_free_blocked
             else 0
         ),
         reserved_round_slots=validator.reserved_round_slots,
@@ -143,6 +256,35 @@ def _entry(
             )
             for progress in validator.assigned_benchmarks
         ],
+        memory_admitted_slots=memory_admitted,
+        memory_required_mib=admission.required_mib if admission is not None else None,
+        memory_note=admission.note() if admission is not None else None,
+        unusable_slots=sum(slot.state == "unusable" for slot in slots),
+        slots=slots,
+        run_health=(
+            validator.run_health
+            if run_health is None
+            else (
+                run_health
+                if isinstance(run_health, ValidatorRunHealth)
+                else _run_health(run_health)
+            )
+        ),
+    )
+
+
+def _run_health(row: ValidatorRunHealthRow | None) -> ValidatorRunHealth | None:
+    if row is None:
+        return None
+    return ValidatorRunHealth(
+        scored_runs=row.scored_runs,
+        shared_agent_runs=row.shared_agent_runs,
+        median_run_seconds=row.median_run_seconds,
+        median_peer_run_ratio=row.median_peer_run_ratio,
+        dropped_leases=row.dropped_leases,
+        drop_rate=row.drop_rate,
+        seed_deadline_expiries=row.seed_deadline_expiries,
+        reasons=list(row.reasons),
     )
 
 
@@ -163,9 +305,20 @@ async def get_validator_capacity(
     fleet = await load_validator_fleet(
         session, request.app.state, now=now, lease_inference_activity=activity
     )
+    settings = settings_from_row(
+        await latest_inference_concurrency_settings_revision(session)
+    )
+    sandbox_memory_limit_mib = settings.benchmark_runtime.sandbox_memory_limit_mib
     entries = sorted(
         (
-            _entry(validator, now=now, activity=activity)
+            _entry(
+                validator,
+                now=now,
+                activity=activity,
+                sandbox_memory_limit_mib=sandbox_memory_limit_mib,
+                require_source_free=fleet.require_source_free_screened_images,
+                run_health=validator.run_health,
+            )
             for validator in fleet.validators
             if validator.online
         ),
@@ -180,26 +333,26 @@ async def get_validator_capacity(
             session, bench_version=fleet.active_bench_version
         ),
     )
-    settings = settings_from_row(
-        await latest_inference_concurrency_settings_revision(session)
-    )
-    global_limits = {
+    global_limits: dict[InferenceRequestKind, int] = {
         "chat": settings.chat_global_concurrency,
         "embedding": settings.embedding_global_concurrency,
+        "decision": settings.decision_lane.global_concurrency,
+        "seed_chat": settings.seed_lane.global_concurrency,
     }
     inference_config = request.app.state.config.inference_proxy
     relay = []
     for row in await load_inference_current_rows(
         session, stale_after_seconds=inference_config.timeout_seconds * 2
     ):
-        kind = cast(Literal["chat", "embedding", "decision"], str(row["request_kind"]))
+        kind = cast(InferenceRequestKind, str(row["request_kind"]))
         active = int(row["active_requests"])
+        limit = global_limits[kind]
         relay.append(
             RelayLaneSaturation(
                 request_kind=kind,
                 active_requests=active,
-                global_limit=global_limits[kind],
-                saturation=round(active / global_limits[kind], 4),
+                global_limit=limit,
+                saturation=round(active / limit, 4),
             )
         )
     return ValidatorCapacitySummary(
@@ -210,7 +363,26 @@ async def get_validator_capacity(
         serviceable_validator_count=sum(
             entry.serviceable_slots > 0 for entry in entries
         ),
+        configured_slots=sum(entry.configured_slots for entry in entries),
+        # Capped at each host's configured slots: spare memory on one host
+        # runs nothing for another.
+        memory_admitted_slots=sum(
+            min(entry.memory_admitted_slots, entry.configured_slots)
+            for entry in entries
+            if entry.memory_admitted_slots is not None
+        ),
         serviceable_slots=sum(entry.serviceable_slots for entry in entries),
+        unusable_slots_by_reason=dict(
+            sorted(
+                Counter(
+                    slot.reason
+                    for entry in entries
+                    for slot in entry.slots
+                    if slot.reason is not None
+                ).items()
+            )
+        ),
+        sandbox_memory_limit_mib=sandbox_memory_limit_mib,
         claimed_slots=sum(entry.claimed_slots for entry in entries),
         active_assignment_count=len(assignments),
         estimated_remaining_slot_minutes=round(
@@ -231,6 +403,11 @@ async def get_validator_capacity(
             else None
         ),
         relay=relay,
+        run_health_window_hours=fleet.run_health_window_hours,
+        run_health_flagged_validator_count=sum(
+            entry.run_health is not None and bool(entry.run_health.reasons)
+            for entry in entries
+        ),
         validators=entries[:VALIDATOR_ROW_LIMIT],
         validators_truncated=len(entries) > VALIDATOR_ROW_LIMIT,
     )

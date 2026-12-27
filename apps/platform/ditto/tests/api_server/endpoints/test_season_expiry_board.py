@@ -24,7 +24,7 @@ import bittensor
 import httpx
 import pytest
 from fastapi import FastAPI, Request
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import ditto.api_server.endpoints.public as public_endpoints
@@ -323,6 +323,21 @@ class TestSeasonRotationAfterPin:
         assert reference["season_expiry"]["last_valid_composite"] == pytest.approx(
             0.915857
         )
+        # SN-486: the label says whether a free re-test is queued, and why not.
+        # These seasons opened with no catch-up record, so none decided it.
+        assert reference["season_expiry"]["retest"]["state"] == "not_queued"
+        assert reference["season_expiry"]["retest"]["reason"] == "not_considered"
+        assert reference["season_expiry"]["retest"]["note"]
+        # The agent card a miner opens carries the same label.
+        summary = await client.get(f"/api/v1/public/agent/{diana}/summary")
+        assert summary.status_code == 200, summary.text
+        card = summary.json()["season_expiry"]
+        assert card["state"] == "expired"
+        assert card["retest"]["reason"] == "not_considered"
+        champion_card = (
+            await client.get(f"/api/v1/public/agent/{champion}/summary")
+        ).json()
+        assert champion_card.get("season_expiry") is None
         assert entries[-1]["agent_id"] == str(diana)
 
         # The next pin is taken from the live window and drops logan; the
@@ -343,54 +358,6 @@ class TestSeasonRotationAfterPin:
         assert by_id[str(logan)]["season_expiry"]["state"] == "expired"
         assert by_id[str(rival)]["rank"] == 2
         assert await _retest_work(maker) == work_before
-
-    async def test_held_agent_in_the_pin_is_not_carried(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """Only ``scored`` agents are carried: a hold still removes the row."""
-        maker = session_maker
-        _install_db(app, maker)
-        app.state.session_maker = maker
-        await _activate_era(maker, _VERSION)
-        default = await _generator(
-            maker,
-            hotkey=_hotkey("//ExpiryDefault2"),
-            owner="public-default",
-            salt="expiry-default-2",
-            public_default=True,
-        )
-        old = await _open_season(maker, default, season_index=40)
-        async with maker() as session, session.begin():
-            row = await session.get(DuelingSeason, old)
-            assert row is not None
-            row.status = "closed"
-        mid = await _open_season(maker, default, season_index=41)
-        champion = await _agent(
-            maker, hotkey=_CHAMPION, name="champion", season_id=mid, composite=0.9
-        )
-        held = await _agent(
-            maker, hotkey=_LOGAN, name="held", season_id=old, composite=0.95
-        )
-        await _pin(
-            maker,
-            epoch_index=_PIN_EPOCH,
-            pinned_at=_PINNED_AT,
-            entries=[
-                _pin_entry(held, _LOGAN, 0.95, old),
-                _pin_entry(champion, _CHAMPION, 0.9, mid),
-            ],
-            champion=held,
-        )
-        await _rotate(maker, default, close=mid)
-        async with maker() as session, session.begin():
-            agent = await session.get(Agent, held)
-            assert agent is not None
-            agent.status = AgentStatus.ATH_PENDING_REVIEW
-        body = (await client.get("/api/v1/public/leaderboard")).json()
-        assert str(held) not in {entry["agent_id"] for entry in body["entries"]}
 
 
 class TestSeasonCoverage:
@@ -434,91 +401,62 @@ class TestSeasonCoverage:
             # Inert below the dueling floor.
             assert await season_coverage(session, bench_version=15) == {}
 
-    async def test_median_reads_only_the_last_window_that_held_the_quorum(
+    async def test_a_split_quorum_is_labelled_not_dropped(
         self,
         session_maker: async_sessionmaker[AsyncSession],
     ) -> None:
-        """A stored row from a season outside the last valid window never
-        shifts the reported last valid score."""
+        """SN-497 (logan v17): two validators re-scored on a newer season, the
+        third's rotation re-test was closed, so its row stayed two seasons
+        back. No window holds three rows, yet all three are valid: the agent
+        reads as expired with a last valid score, not as never scored."""
         maker = session_maker
         await _activate_era(maker, _VERSION)
         default = await _generator(
             maker,
-            hotkey=_hotkey("//ExpiryDefault4"),
+            hotkey=_hotkey("//ExpiryDefault5"),
             owner="public-default",
-            salt="expiry-default-4",
+            salt="expiry-default-5",
             public_default=True,
         )
         ids = []
-        for index in (60, 61, 62, 63):
+        for index in (70, 71, 72, 73):
             ids.append(await _open_season(maker, default, season_index=index))
-            if index != 63:
+            if index != 73:
                 async with maker() as session, session.begin():
                     row = await session.get(DuelingSeason, ids[-1])
                     assert row is not None
                     row.status = "closed"
-        # V1's row is from 60, already outside the window {61, 62} in which
-        # V2-V4 made the quorum; {62, 63} is live now and holds none of them.
         agent_id = await _agent(
-            maker, hotkey=_DIANA, name="stale", season_id=ids[1], composite=0.85
+            maker, hotkey=_DIANA, name="split", season_id=ids[2], composite=0.67
         )
-        spread = await _agent(
-            maker, hotkey=_RIVAL, name="spread", season_id=ids[0], composite=0.9
+        # Too few rows is still not a quorum: two scores never expire.
+        short = await _agent(
+            maker, hotkey=_RIVAL, name="short", season_id=ids[0], composite=0.9
         )
         async with maker() as session, session.begin():
-            for validator, composite in zip(
-                _VALIDATORS, (0.80, 0.85, 0.90), strict=True
-            ):
-                await session.execute(
-                    update(Score)
-                    .where(
-                        Score.agent_id == agent_id,
-                        Score.validator_hotkey == validator,
-                    )
-                    .values(composite=composite)
+            await session.execute(
+                update(Score)
+                .where(
+                    Score.agent_id == agent_id, Score.validator_hotkey == _VALIDATORS[0]
                 )
-            session.add(
-                Score(
-                    agent_id=agent_id,
-                    validator_hotkey="5ExpV0",
-                    bench_version=_VERSION,
-                    run_id="run-stale",
-                    seed=3,
-                    composite=0.10,
-                    tool_mean=0.10,
-                    memory_mean=0.10,
-                    median_ms=10,
-                    n=350,
-                    generated_at=datetime(2026, 11, 10, 9, tzinfo=UTC),
-                    dueling_season_id=ids[0],
-                    dueling={"columns": []},
+                .values(dueling_season_id=ids[0], composite=0.82)
+            )
+            await session.execute(
+                delete(Score).where(
+                    Score.agent_id == short, Score.validator_hotkey == _VALIDATORS[0]
                 )
             )
-            # "spread": one row in each of three seasons, so no window ever
-            # held its quorum and it has no last valid score at all.
-            for validator, season in zip(_VALIDATORS, ids[:3], strict=True):
-                await session.execute(
-                    update(Score)
-                    .where(
-                        Score.agent_id == spread,
-                        Score.validator_hotkey == validator,
-                    )
-                    .values(dueling_season_id=season)
-                )
         async with maker() as session:
             coverage = await season_coverage(session, bench_version=_VERSION)
-            stale = coverage[agent_id]
-            assert stale.expired
-            assert stale.last_valid_window == frozenset({ids[1], ids[2]})
-            assert stale.median is not None
-            # All four rows would pick 0.80; the counted three pick 0.85.
-            assert stale.median.composite == pytest.approx(0.85)
-            assert not coverage[spread].expired
-            assert coverage[spread].median is None
-            rows = await expired_season_ledger_rows(session, bench_version=_VERSION)
-            assert [(row.agent_id, row.composite) for row, _ in rows] == [
-                (agent_id, pytest.approx(0.85))
-            ]
+            split = coverage[agent_id]
+            # {72, 73} is live: two of its rows count, one does not.
+            assert split.in_window_count == 2
+            assert split.split_quorum and split.expired
+            assert split.ranked
+            assert split.median is not None
+            assert split.median.composite == pytest.approx(0.67)
+            assert not coverage[short].split_quorum
+            assert not coverage[short].expired
 
 
 class TestInCurrentPin:

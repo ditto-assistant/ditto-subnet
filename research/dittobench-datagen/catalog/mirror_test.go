@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -56,33 +55,5 @@ func TestScreenerOracleToolNamesMatchV13Surface(t *testing.T) {
 	}
 	if want := ProductionToolNames(protocol.BenchVersionV13); !reflect.DeepEqual(names, want) {
 		t.Fatalf("screener _ORACLE_TOOL_NAMES drifted from CatalogForVersion(13):\n got %v\nwant %v\nregenerate with: go run ./cmd/catalogmirror -bench-version 13 -format python", names, want)
-	}
-}
-
-func TestOpenClawPluginToolsMatchV13Surface(t *testing.T) {
-	manifest := readMirror(t, "services/dittobench-api/integrations/openclaw/plugin/openclaw.plugin.json")
-	var parsed struct {
-		Contracts struct {
-			Tools []string `json:"tools"`
-		} `json:"contracts"`
-	}
-	if err := json.Unmarshal([]byte(manifest), &parsed); err != nil {
-		t.Fatal(err)
-	}
-	want := ProductionToolNames(protocol.BenchVersionV13)
-	if !reflect.DeepEqual(parsed.Contracts.Tools, want) {
-		t.Fatalf("openclaw.plugin.json contracts.tools drifted:\n got %v\nwant %v", parsed.Contracts.Tools, want)
-	}
-	index := readMirror(t, "services/dittobench-api/integrations/openclaw/plugin/index.js")
-	block := regexp.MustCompile(`(?s)const TOOL_NAMES = \[(.*?)\];`).FindStringSubmatch(index)
-	if block == nil {
-		t.Fatal("TOOL_NAMES block not found in index.js")
-	}
-	var names []string
-	for _, m := range regexp.MustCompile(`"([a-z_]+)"`).FindAllStringSubmatch(block[1], -1) {
-		names = append(names, m[1])
-	}
-	if !reflect.DeepEqual(names, want) {
-		t.Fatalf("openclaw index.js TOOL_NAMES drifted:\n got %v\nwant %v", names, want)
 	}
 }

@@ -136,12 +136,106 @@
   changed_when: false
   no_log: true
 
-- name: Read wandb API key from Secret Manager (when telemetry enabled)
-  ansible.builtin.command: "gcloud secrets versions access latest --secret={{ validator_wandb_secret }} --project={{ validator_gcp_project }}"
-  register: validator_wandb_read
-  changed_when: false
+- name: Initialize W&B telemetry key state (fail-open default)
+  ansible.builtin.set_fact:
+    validator_wandb_api_key_resolved: ""
+    validator_wandb_key_available: false
   no_log: true
-  when: validator_wandb_enabled
+
+- name: Resolve per-validator W&B API key from Secret Manager (when telemetry enabled)
+  when:
+    - validator_wandb_enabled | bool
+    - validator_wandb_mode == 'online'
+  block:
+    - name: Read dedicated per-validator W&B API key from Secret Manager
+      ansible.builtin.command:
+        argv:
+          - gcloud
+          - secrets
+          - versions
+          - access
+          - latest
+          - "--secret={{ validator_wandb_secret }}"
+          - "--project={{ validator_gcp_project }}"
+      register: validator_wandb_read
+      changed_when: false
+      failed_when: false
+      no_log: true
+      when: validator_wandb_secret | length > 0
+
+    - name: Fall back to legacy shared W&B secret during rolling migration
+      ansible.builtin.command:
+        argv:
+          - gcloud
+          - secrets
+          - versions
+          - access
+          - latest
+          - "--secret={{ validator_wandb_legacy_secret }}"
+          - "--project={{ validator_gcp_project }}"
+      register: validator_wandb_legacy_read
+      changed_when: false
+      failed_when: false
+      no_log: true
+      when:
+        - validator_wandb_legacy_secret | default('') | length > 0
+        - validator_wandb_legacy_secret != validator_wandb_secret
+        - (validator_wandb_read.rc | default(1)) != 0
+          or (validator_wandb_read.stdout | default('') | trim | length == 0)
+
+    - name: Select resolved W&B API key candidate
+      ansible.builtin.set_fact:
+        validator_wandb_key_raw: >-
+          {%- if (validator_wandb_read.rc | default(1)) == 0
+                 and (validator_wandb_read.stdout | default('') | trim | length > 0) -%}
+          {{ validator_wandb_read.stdout }}
+          {%- elif (validator_wandb_legacy_read.rc | default(1)) == 0
+                   and (validator_wandb_legacy_read.stdout | default('') | trim | length > 0) -%}
+          {{ validator_wandb_legacy_read.stdout }}
+          {%- else -%}
+          {%- endif -%}
+      no_log: true
+
+    - name: Accept only a non-empty single-line W&B API key
+      ansible.builtin.set_fact:
+        validator_wandb_api_key_resolved: "{{ validator_wandb_key_raw | trim }}"
+        validator_wandb_key_available: true
+      when:
+        - validator_wandb_key_raw | trim | length > 0
+        - "'\\n' not in validator_wandb_key_raw"
+        - "'\\r' not in validator_wandb_key_raw"
+      no_log: true
+
+    - name: Warn when W&B telemetry is enabled but no valid key version is available
+      ansible.builtin.debug:
+        msg: >-
+          No valid single-line W&B API key found in {{ validator_wandb_secret }}
+          {%- if validator_wandb_legacy_secret | default('') | length > 0 %}
+          (or fallback {{ validator_wandb_legacy_secret }})
+          {%- endif %};
+          rendering WANDB_MODE=disabled so scoring remains unaffected.
+      when: not (validator_wandb_key_available | bool)
+
+- name: Persist per-validator W&B API key to a restricted host file
+  ansible.builtin.copy:
+    content: "{{ validator_wandb_api_key_resolved }}\n"
+    dest: "{{ validator_wandb_key_file }}"
+    owner: "{{ validator_user }}"
+    group: "{{ validator_group }}"
+    mode: "0600"
+  no_log: true
+  when:
+    - validator_wandb_enabled | bool
+    - validator_wandb_mode == 'online'
+    - validator_wandb_key_available | bool
+  notify: restart ditto-validator
+
+- name: Remove stale W&B API key file when online telemetry is inactive
+  ansible.builtin.file:
+    path: "{{ validator_wandb_key_file }}"
+    state: absent
+  when: not ((validator_wandb_enabled | bool) and validator_wandb_mode == 'online' and (validator_wandb_key_available | bool))
+  notify: restart ditto-validator
 
 - name: Read Pylon identity (write) token (when the Pylon weight path is enabled)
   ansible.builtin.command: "gcloud secrets versions access latest --secret={{ validator_pylon_identity_token_secret }} --project={{ validator_gcp_project }}"
@@ -166,7 +260,12 @@
     mode: "0640"
   vars:
     validator_mnemonic: "{{ validator_mnemonic_read.stdout }}"
-    validator_wandb_api_key: "{{ validator_wandb_read.stdout | default('') }}"
+    validator_wandb_effective_mode: >-
+      {%- if not (validator_wandb_enabled | bool) -%}disabled
+      {%- elif validator_wandb_mode == 'online' and not (validator_wandb_key_available | bool) -%}disabled
+      {%- else -%}{{ validator_wandb_mode }}
+      {%- endif -%}
+    validator_wandb_use_key_file: "{{ (validator_wandb_enabled | bool) and validator_wandb_mode == 'online' and (validator_wandb_key_available | bool) }}"
     validator_pylon_identity_token: "{{ validator_pylon_identity_read.stdout | default('') }}"
     validator_pylon_open_access_token: "{{ validator_pylon_open_access_read.stdout | default('') }}"
   no_log: true

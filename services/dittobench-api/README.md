@@ -4,10 +4,11 @@ Production Go processes expose loopback-only pprof listeners. Collection from
 both host services and the scorer's shared Compose network namespace is covered
 by [`../../docs/PERFORMANCE-PROFILING.md`](../../docs/PERFORMANCE-PROFILING.md).
 
-DittoBench is the benchmark for Bittensor SN118, the Ditto subnet. This repo is
-the engine that runs it: per submission it generates a fresh anti-cheat dataset
-(procedural tool cases and a procedural persona memory haystack), runs a miner's
-harness over every case, and scores the result deterministically.
+DittoBench is the benchmark for Bittensor SN118, the Ditto subnet. This service
+(`services/dittobench-api/` in the `ditto-subnet` monorepo) is the engine that
+runs it: per submission it generates a fresh anti-cheat dataset (procedural tool
+cases and a procedural persona memory haystack), runs a miner's harness over
+every case, and scores the result deterministically.
 
 The same binary runs in two places:
 
@@ -17,15 +18,15 @@ The same binary runs in two places:
   iterate without TAO or the chain. See [Off-chain practice](#off-chain-practice).
 
 Generation is non-LLM and scoring is judge-free: a score is a pure function of
-(dataset, transcript), graded by the deterministic checker in the public
-[`dittobench-datagen`](https://github.com/ditto-assistant/dittobench-datagen)
-module. Anyone can reproduce a composite from the dataset seed and the
-transcript, so there is no central scorer to trust.
+(dataset, transcript), graded by the deterministic checker in the in-tree
+[`research/dittobench-datagen`](../../research/dittobench-datagen) module.
+Anyone can reproduce a composite from the dataset seed and the transcript, so
+there is no central scorer to trust.
 
 ## What a validator does
 
 A subnet validator scores miner submissions and sets on-chain weights from the
-results. This repo is the scoring half of that job. Per submission it:
+results. This service is the scoring half of that job. Per submission it:
 
 1. Loads the exact language-neutral OCI image built by the trusted screener.
    Validators never receive miner source: the scorer advertises
@@ -40,8 +41,7 @@ results. This repo is the scoring half of that job. Per submission it:
 4. Returns a `ScoreReport`: the composite, the per-case breakdown, and the
    anti-copy sketch the platform's duplicate gate consumes.
 
-The validator worker in
-[`ditto-subnet`](https://github.com/ditto-assistant/ditto-subnet) drives the
+The validator worker in [`ditto/validator`](../../ditto/validator) drives the
 engine end to end: it leases a scoring ticket from the platform, runs this engine
 on a Docker-capable host, submits the signed score to the public ledger, and
 recomputes the deterministic weights it sets on-chain. Because scoring is
@@ -50,7 +50,8 @@ re-derive a composite independently; no validator has to trust another's number.
 
 Loading an image needs a Docker daemon, so a validator runs the engine on a VM
 or similar host, not on a daemon-less platform. Point it at a dedicated
-rootless daemon and require that boundary before accepting work:
+rootless daemon and require that boundary before accepting work (run from
+`services/dittobench-api/`):
 
 ```sh
 export DOCKER_HOST=unix:///run/ditto-validator-docker/docker.sock
@@ -59,11 +60,14 @@ go run ./cmd/dittobench-api   # listens on :8000 (or $PORT; -port to override)
 ```
 
 The validator image adds the Docker CLI and Git to the same statically linked
-API binary. If it is itself containerized, mount only the dedicated rootless
-socket and set the same policy flag; do not mount `/var/run/docker.sock`:
+API binary. Build from the monorepo root because `services/dittobench-api/Dockerfile`
+copies both `services/dittobench-api/go.mod` and `research/dittobench-datagen/go.mod`.
+If the scorer is itself containerized, mount only the dedicated rootless socket
+and set the same policy flag; do not mount `/var/run/docker.sock`:
 
 ```sh
-docker build --target sandbox -t dittobench-api:sandbox .
+# Run from the monorepo root
+docker build -f services/dittobench-api/Dockerfile --target sandbox -t dittobench-api:sandbox .
 docker run --rm \
   --user 65532:65532 \
   --group-add "$(stat -c '%g' /run/ditto-validator-docker/docker.sock)" \
@@ -88,9 +92,42 @@ of the macOS host's value.
 > identity; it does not make a shared host safe.
 
 The binary is self-contained: dataset generation, execution, and grading run
-locally with no external services. For how it slots into the worker, see the
-subnet's
-[`VALIDATOR-ONBOARDING.md`](https://github.com/ditto-assistant/ditto-subnet/blob/main/docs/VALIDATOR-ONBOARDING.md).
+locally with no external services. For how it slots into the validator stack,
+see [`docs/VALIDATOR.md`](../../docs/VALIDATOR.md).
+
+## Build targets and release alignment
+
+`services/dittobench-api/Dockerfile` is a multi-stage Dockerfile built with the
+monorepo root as context (`.`), so `services/dittobench-api/` and its in-tree
+dependency `research/dittobench-datagen/` are always built as one reviewed
+source unit. The retired `relay` target lives separately under
+[`compat/model-relay/`](compat/model-relay/README.md):
+
+| Target | Dockerfile | Context | Role |
+| --- | --- | --- | --- |
+| `sandbox` | `services/dittobench-api/Dockerfile` | `.` (monorepo root) | Active validator sidecar image (`dittobench-api` in [`docker-compose.yml`](../../docker-compose.yml)): statically linked `dittobench-api`, `updater-bootstrap`, Docker CLI, Git, and pinned confirmation/coding assets. |
+| `runtime` | `services/dittobench-api/Dockerfile` | `.` (monorepo root) | Distroless (`gcr.io/distroless/static:nonroot`) image for hosted Cloud Run / off-chain practice (no Docker daemon or CLI). |
+| `coding-executor-scorer` | `services/dittobench-api/Dockerfile` | `.` (monorepo root) | Dedicated coding-track scorer binary (`dittobench-coding-executor-scorer`) with Docker CLI and the locked coding policy. |
+| `relay` | `services/dittobench-api/compat/model-relay/Dockerfile` | `services/dittobench-api/compat/model-relay` | Retired compatibility target verified against [`compat/model-relay/SHA256SUMS`](compat/model-relay/SHA256SUMS) and built only for `compat-2` validator updaters. Active inference uses the in-scorer broker and Platform inference proxy rather than `model-relay`. |
+
+Both deployment paths eliminate local-vs-compose drift:
+
+- **Source builds:** [`scripts/validator-compose.sh`](../../scripts/validator-compose.sh)
+  requires a clean `services/dittobench-api` and `research/dittobench-datagen`
+  tree, resolves `DITTOBENCH_SOURCE_REVISION` directly from
+  `git log -1 --format=%H -- services/dittobench-api research/dittobench-datagen`
+  (and `DITTOBENCH_SOFTWARE_VERSION` from root `pyproject.toml`), stamps those
+  values into the `sandbox` image via build args, and rebuilds/replaces
+  `dittobench-api` whenever that component revision changes.
+- **Managed releases:** [`scripts/build-stack-release.py`](../../scripts/build-stack-release.py)
+  removes every `build:` stanza and source-build anchor from
+  `docker-compose.yml`, substitutes immutable GHCR `@sha256:` image digests for
+  all managed services, and sets `pull_policy: never` so hosts only run the
+  signed release artifacts.
+
+Audits and releases always pin against the monorepo commit SHA (or the component
+revision derived from it) or the immutable GHCR `@sha256:` digest rather than a
+separate upstream repository pin.
 
 ## Off-chain practice
 
@@ -136,7 +173,7 @@ You build your harness there, run it, expose it, then point this engine at its
 URL.
 
 ```
-miner harness (starter-kit)              scoring engine (this repo)
+miner harness (starter-kit)              scoring engine (services/dittobench-api)
   POST /seed <───────────────────────────  install a fresh memory haystack
   POST /run  <───────────────────────────  run a fresh anti-cheat dataset
   GET  /health                              health check + score
@@ -163,7 +200,7 @@ private catalog, Platform lease, deployment, or score activation.
 ## Control-plane authentication
 
 The API port serves the validator's operator control plane. Every route on it
-except `GET /health` requires a credential:
+except `GET /health` requires a high-entropy bearer credential:
 
 ```
 Authorization: Bearer $DITTOBENCH_BROKER_CONTROL_TOKEN
@@ -172,7 +209,28 @@ Authorization: Bearer $DITTOBENCH_BROKER_CONTROL_TOKEN
 The credential is the same bearer the validator already presents on the
 inference-session routes, so there is one secret per host rather than a second
 scheme. `DITTOBENCH_CONTROL_TOKEN` overrides it if a deployment wants the
-control-plane secret separated from the inference-broker one.
+control-plane secret separated from the inference-broker one. A valid token
+must be at least **32 bytes** (e.g. `openssl rand -hex 32`), valid UTF-8 with
+no whitespace or control characters, and must not be the published Compose
+default placeholder.
+
+### Zero-downtime secret rotation
+
+Set `DITTOBENCH_CONTROL_TOKEN_PREVIOUS` (or
+`DITTOBENCH_BROKER_CONTROL_TOKEN_PREVIOUS`) to the retiring 32+ byte secret
+while rolling validators to the new primary token. Both primary and previous
+tokens are compared in constant time; weak or default previous values are
+ignored. Remove the `_PREVIOUS` variable once all callers use the new primary
+token.
+
+### Private interface binding
+
+By default `dittobench-api` listens on `:<port>` (`0.0.0.0:<port>`) so Docker
+Compose and Cloud Run deployments keep working unchanged. Host-systemd and
+non-containerized deployments should bind strictly to loopback or a private
+interface IP via `-bind <ip>` or `DITTOBENCH_BIND_ADDR=<ip>` (for example,
+`-bind 127.0.0.1` or `DITTOBENCH_BIND_ADDR=127.0.0.1`; the `-bind` flag takes
+precedence over `DITTOBENCH_BIND_ADDR`).
 
 `GET /health` is the only route served without a credential. It returns a
 constant `{"status":"ok"}` and reads nothing off the server, which is what makes
@@ -186,19 +244,19 @@ fails the build if a new route lands outside it unclassified.
 
 | Mode | Behavior |
 |---|---|
-| `shadow` (default) | Checks the credential, logs what enforcement *would* reject, serves the request anyway. |
-| `enforce` | Rejects with `401` when the credential is absent, malformed, or unrecognized. |
+| `shadow` (default) | Checks the credential, logs what enforcement *would* reject (including weak/default tokens and unauthenticated loopback calls), serves the request anyway. |
+| `enforce` | Rejects with `401` when the credential is absent, malformed, or unrecognized on every protected route and inference-broker control route, with **no loopback bypass**. |
 
-Shadow is the default so upgrading this service alone changes no behavior.
-Before switching a deployment to `enforce`, watch for
-`control-plane auth (shadow, would reject)` lines and confirm they have stopped
-— those are the calls that will start failing. Under `enforce` the process
-refuses to start without a credential rather than 401ing every caller, and the
-published Compose default token is treated as unset, so enforcement requires a
-real per-host secret. The inference-session broker follows the same mode: it
-still admits the published default under `shadow` (logging one would-reject
-line), and refuses it under `enforce`. In ditto-subnet's Compose stack, set
-`DITTOBENCH_CONTROL_AUTH_MODE` in `.env` and recreate `dittobench-api`.
+Shadow is the default in `docker-compose.yml` so upgrading this service alone
+changes no behavior for self-hosted stacks. Managed Ansible validator stacks
+default to `enforce` using a generated 64-hex-char host-local secret. Before
+switching a self-hosted deployment to `enforce`, set a per-host 32+ byte
+`DITTOBENCH_BROKER_CONTROL_TOKEN` in `.env`, recreate both `dittobench-api` and
+`ditto-subnet`, watch for `(shadow, would reject)` lines and confirm they have
+stopped, then set `DITTOBENCH_CONTROL_AUTH_MODE=enforce` in `.env` and recreate
+`dittobench-api`. Under `enforce` the process refuses to start if the token is
+missing, shorter than 32 bytes, contains whitespace/control characters, or uses
+the published Compose default.
 
 ## Endpoints
 
@@ -233,11 +291,11 @@ immutable signed stack descriptor supplied by Compose:
   "source_revision": "0123456789abcdef0123456789abcdef01234567",
   "source_revision_origin": "binary",
   "source_revision_mismatch": false,
-  "supported_bench_versions": [8, 9, 10, 11, 12, 13]
+  "supported_bench_versions": [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
 }
 ```
 
-`supported_bench_versions` lists the versions in the advertised v8–v13 window
+`supported_bench_versions` lists the versions in the advertised v8–v20 window
 that this build reports as production-ready (`supportedBenchVersions` in
 `cmd/dittobench-api/main.go`). It is empty when the v8 efficiency readiness
 check fails, and every scoring and practice request is then rejected. A
@@ -247,10 +305,10 @@ check (`runtimeSupportedBenchVersions`), so validators do not negotiate work
 that host cannot run safely.
 
 Release identity is **derived from the compiled binary**, not asserted by the
-environment. The image build links it in:
+environment. The image build links it in (run from the monorepo root):
 
 ```sh
-docker build --target sandbox \
+docker build -f services/dittobench-api/Dockerfile --target sandbox \
   --build-arg DITTOBENCH_SOURCE_SHA=<40-hex commit> \
   --build-arg DITTOBENCH_SOFTWARE_VERSION=<release> .
 ```
@@ -395,7 +453,11 @@ daemon; submit a reachable `harness_url` there instead.
 ### `GET /v1/runs/{id}`
 Fetch the job: `status`, `mode`, and (when `done`) the full `ScoreReport` with
 the per-case breakdown, plus `transcript_sha256` — the digest of the run's
-canonical transcript artifact. Returns `404` if unknown.
+canonical transcript artifact. A sandboxed run that finishes or fails with its
+memory sampled also carries `harness_memory`: the harness cgroup's
+`memory.peak` and time-weighted P50/P95 of `memory.current` (1 MiB buckets),
+which the validator forwards to Platform as unsigned operator telemetry
+(SN-500). Returns `404` if unknown.
 ```sh
 curl localhost:8000/v1/runs/<run_id>
 ```
@@ -421,7 +483,8 @@ curl localhost:8000/v1/runs/<run_id>/transcript
 ## Scoring
 
 Scoring is deterministic: a pure function of (dataset, transcript), reproducible
-by anyone from the public `dittobench-datagen` module. See
+by anyone from the in-tree
+[`research/dittobench-datagen`](../../research/dittobench-datagen) module. See
 `docs/judge-determinism.md` for the grading rules.
 
 Tool cases: deterministic trajectory and argument accuracy
@@ -536,7 +599,7 @@ caller-supplied harness URLs, so it guards against abuse:
   platform-owned dynamic relative efficiency policy.
 - `docs/hermes-benchmark/README.md`: the reproducible Hermes Agent adapter and
   sanitized full-v6 OpenRouter measurement.
-- `docs/openclaw-benchmark/README.md`: the native-memory OpenClaw adapter and
+- `docs/openclaw-benchmark/README.md`: the retired OpenClaw adapter’s history and
   sanitized full-v6 OpenRouter measurement.
 
 ## License

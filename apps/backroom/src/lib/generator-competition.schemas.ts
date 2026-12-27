@@ -1,5 +1,13 @@
 import { z } from 'zod'
-import { auditReasonSchema } from './admin.schemas'
+import {
+  archiveChunkRangeInputSchema,
+  auditReasonSchema,
+  sourceExcerptInputSchema,
+  sourceExcerptSchema,
+  sourceListingSchema,
+  sourceSearchInputSchema,
+  sourceSearchResultSchema,
+} from './admin.schemas'
 
 // DittoBench generator competition. Miners submit CPU-only Go generator
 // source; the scorer qualifies it (build, valid packs on secret seeds,
@@ -15,6 +23,8 @@ const frontierState = z.enum(['oracle_pending', 'audit_pending', 'settled'])
 const ss58 = z.string().regex(/^[1-9A-HJ-NP-Za-km-z]{47,48}$/)
 
 export const GENERATOR_SETTINGS_SCOPE = '*'
+// Platform MAX_ROUND_COLUMNS: counted plus challenger columns in one round.
+export const MAX_ROUND_COLUMNS = 8
 export const PROBE_ROTATION_CONFIRMATION = 'ROTATE GENERATOR PROBE SEED'
 export const REJECT_GENERATOR_CONFIRMATION = 'REJECT GENERATOR SUBMISSION'
 export const REINSTATE_GENERATOR_CONFIRMATION = 'REINSTATE GENERATOR SUBMISSION'
@@ -35,9 +45,26 @@ export function frontierAuditConfirmation(roundIndex: number, columnId: string, 
   return `RULE FRONTIER AUDIT ${roundIndex} ${columnId} ${valid ? 'VALID' : 'INVALID'}`
 }
 
+// Platform oracle_ruling_confirmation.
+export function oracleRulingConfirmation(batchIndex: number, columnId: string, ruling: string) {
+  return `RULE ORACLE ${batchIndex} ${columnId} ${ruling.toUpperCase()}`
+}
+
 export function frontierSettleConfirmation(roundIndex: number) {
   return `SETTLE GENERATOR FRONTIER ${roundIndex}`
 }
+
+export function frontierRerunConfirmation(roundIndex: number) {
+  return `RERUN GENERATOR FRONTIER ${roundIndex}`
+}
+
+export function frontierReplaceSettledConfirmation(roundIndex: number) {
+  return `REPLACE SETTLED GENERATOR FRONTIER ${roundIndex}`
+}
+
+export const FRONTIER_RESELECT_CONFIRMATION = 'RESELECT FRONTIER AFFECTED DATASETS'
+export const MAX_FRONTIER_RESELECT_DATASETS = 20
+export const DEFAULT_FRONTIER_RESELECT_DATASETS = 5
 
 export function generatorSettingsConfirmation(mode: string) {
   return `APPLY GENERATOR COMPETITION ${mode.toUpperCase()}`
@@ -67,7 +94,11 @@ export const generatorCompetitionSettingsSchema = z.object({
   retry_backoff_seconds: z.number().int().min(60).max(86_400),
   epochs_per_round: z.number().int().min(1).max(48),
   counted_columns: z.number().int().min(1).max(6),
-  challenger_columns: z.number().int().min(0).max(2),
+  // The minimum a round seats: above 0, every waiting template family gets a
+  // challenger column up to MAX_ROUND_COLUMNS. The setting is still bounded by
+  // that capacity: counted plus challenger columns hold at most
+  // MAX_ROUND_COLUMNS (Platform refuses more; the write below checks it first).
+  challenger_columns: z.number().int().min(0).max(MAX_ROUND_COLUMNS - 1),
   reference_agent_ids: z.array(uuid).max(3),
   privacy_window_rounds: z.number().int().min(1).max(180),
   onchain_commitment: z.boolean(),
@@ -83,10 +114,14 @@ export const generatorCompetitionSettingsSchema = z.object({
   // A competitionFees generator fee_required override decides instead when
   // set. Ships off.
   upload_fee_required: z.boolean(),
+  // Close new miner uploads (no fee is charged) and nothing else: seasons,
+  // slices, qualification, rounds and the ledger keep running. Required on a
+  // write, so an omitted field can never reopen uploads.
+  uploads_paused: z.boolean(),
   // Dueling bench (v16+): open seasons that pin up to five eligible
   // generators into every bench v16+ agent run. Ships off; seasons open only
-  // while a v16+ contract is active or rolling out (shadow seasons) and the
-  // source release policy discloses.
+  // while a v16+ contract is active or rolling out (shadow seasons). The
+  // source release policy does not gate them.
   dueling_enabled: z.boolean(),
   // Generator rounds per dueling season (default 1). Platform refuses to
   // enable dueling with rounds_per_season x epochs_per_round < 2.
@@ -104,20 +139,65 @@ export const generatorCompetitionSettingsSchema = z.object({
   // public top-five agent with no score in the season that just closed, so
   // it does not expire unscored. season_catchup_enabled is the kill switch
   // (ships on); season_catchup_max_agents caps the agents per season (0..10,
-  // default 5). A write that omits them keeps the shipped defaults.
+  // default 5). Board agents past the cap, then scored agents off the board
+  // whose window scores expire (once per agent and bench version), queue
+  // while their estimated cost fits season_catchup_budget_usd (0..200, default
+  // 10; runs x the metered per-run cost of the last 24 hours, or
+  // season_catchup_run_cost_usd, default 0.5, when nothing was metered). A
+  // write that omits them keeps the shipped defaults.
   season_catchup_enabled: z.boolean().default(true),
   season_catchup_max_agents: z.number().int().min(0).max(10).default(5),
+  season_catchup_budget_usd: z.number().min(0).max(200).default(10),
+  season_catchup_run_cost_usd: z.number().gt(0).max(20).default(0.5),
   // Frontier cases: a case no two panel owners solved that the frontier
-  // oracle (frontier_oracle_agent_id, a subnet-run reference agent answering
-  // from a bounded context) passed and no failed sampled audit voided earns
-  // frontier_weight of full credit instead of the unsolved penalty. Off while
-  // frontier_oracle_agent_id is null (the default); a write that omits these
-  // keeps the shipped defaults.
+  // oracle, built into the scorer, passed and no failed sampled audit voided
+  // earns frontier_weight of full credit instead of the unsolved penalty. Off
+  // for a Platform or revision that predates frontier_oracle; a write that
+  // omits it keeps it off.
   frontier_weight: z.number().min(0).max(1).default(1),
-  frontier_oracle_agent_id: uuid.nullable().default(null),
+  frontier_oracle: z.enum(['off', 'builtin']).default('off'),
   frontier_audit_cases: z.number().int().min(0).max(16).default(3),
   frontier_audit_grace_hours: z.number().int().min(1).max(336).default(24),
   frontier_oracle_timeout_hours: z.number().int().min(1).max(168).default(12),
+  // Pre-screens (ships off: inference spend): batches of up to
+  // prescreen_columns never-scored generators, prescreen_cases cases each, on
+  // the top prescreen_panel_size runnable owners while no round needs the
+  // panel. A Platform or revision that predates the lane reads as off.
+  prescreen_enabled: z.boolean().default(false),
+  prescreen_cases: z.number().int().min(8).max(80).default(16),
+  prescreen_panel_size: z.number().int().min(1).max(16).default(3),
+  prescreen_columns: z.number().int().min(1).max(8).default(4),
+  // Single-pass scorer (ships off: inference spend): each never-scored
+  // generator's first round_score, from one round-sized panel run, while
+  // popi_settings.single_pass_generator_gate pauses rounds. Its only
+  // switch: mode is not read. A Platform or revision that predates it reads as off.
+  single_pass_mode: z.enum(GENERATOR_MODES).default('off'),
+  single_pass_columns: z.number().int().min(1).max(8).default(3),
+  single_pass_max_attempts: z.number().int().min(1).max(10).default(3),
+  // Checks before a pass score is final: a second pass when the floor is
+  // within the margin, and the frontier oracle on the unsolved cases that
+  // decide a generator, bounded in cases and runs per pass.
+  single_pass_close_margin: z.number().min(0).max(0.15).default(0.05),
+  single_pass_oracle_max_cases: z.number().int().min(0).max(80).default(80),
+  single_pass_oracle_max_attempts: z.number().int().min(1).max(10).default(4),
+  // Generator unreleased-copy hold (SN-520 / SN-479): off skips evaluation,
+  // shadow records signals only, enforce places an operator review hold (never
+  // an auto-reject) on flagged cross-owner copies of earlier unreleased
+  // generators. Ships off; a Platform or revision that predates it reads off.
+  unreleased_copy_mode: z.enum(GENERATOR_MODES).default('off'),
+  unreleased_copy_threshold: z.number().gt(0).max(100_000).default(40),
+  // Policy switch (SN-487 / SN-443): enforce at most one paid board entry /
+  // column per operator or shared codebase. Ships off; no behavior change when off.
+  one_paid_entry_per_operator: z.boolean().default(false),
+  // Bench v20 scorer-side seeded realization, semantic decoys, and red-team
+  // rx per-case discounting. Ships off; a Platform or revision that predates
+  // them reads the defaults.
+  realizer_posture: z.enum(GENERATOR_MODES).default('off'),
+  rx_solved_weight: z.number().min(0).max(1).default(0.25),
+  realizer_decoys_per_case: z.number().int().min(0).max(8).default(2),
+  realizer_equivalence_audit_rate: z.number().min(0).max(1).default(0.05),
+  realizer_max_disagreement: z.number().min(0).max(1).default(0.02),
+  realizer_model: z.string().nullable().default(null),
 })
 
 // The shortest safe dueling season in subnet epochs (dueling-bench.md
@@ -130,6 +210,8 @@ export const MIN_DUELING_SEASON_EPOCHS = 2
 // (setGeneratorSettings checks the stored revision).
 const generatorSettingsReadSchema = generatorCompetitionSettingsSchema.extend({
   upload_fee_required: z.boolean().default(false),
+  // A Platform or revision that predates the pause reads as open.
+  uploads_paused: z.boolean().default(false),
   // A revision written before the field reads as the shipped 3, as Platform
   // reads it.
   min_round_validators: z.number().int().min(1).max(32).default(3),
@@ -172,6 +254,7 @@ export const setGeneratorSettingsInputSchema = z
     reason: auditReasonSchema(8),
     confirmation: z.string(),
     overrideScorerCapability: z.boolean().default(false),
+    overrideDuelingStop: z.boolean().default(false),
   })
   .superRefine((input, context) => {
     const expected = generatorSettingsConfirmation(input.settings.mode)
@@ -197,6 +280,15 @@ export const setGeneratorSettingsInputSchema = z
         code: 'custom',
         message: 'dueling_shadow_bench_version needs dueling_enabled',
         path: ['settings', 'dueling_shadow_bench_version'],
+      })
+    }
+    const columns = input.settings.counted_columns + input.settings.challenger_columns
+    if (columns > MAX_ROUND_COLUMNS) {
+      context.addIssue({
+        code: 'custom',
+        message: `a round holds at most ${MAX_ROUND_COLUMNS} columns: `
+          + `counted_columns + challenger_columns = ${columns}`,
+        path: ['settings', 'challenger_columns'],
       })
     }
   })
@@ -248,6 +340,8 @@ const submissionSummarySchema = z.object({
   public_default: z.boolean().optional(),
   round_score: z.number().nullable().optional(),
   round_scored_index: z.number().int().nullable().optional(),
+  copy_held: z.boolean().optional(),
+  copy_held_at: z.string().nullable().optional(),
 })
 
 export const generatorSubmissionListSchema = z.object({
@@ -265,6 +359,123 @@ export const generatorSubmissionDetailSchema = z.object({
   // Older Platforms omit both; a missing field reads as "not computed".
   operator_ruling: z.boolean().optional(),
   reinstate_blockers: z.array(z.string()).optional(),
+  copy_hold_reason: z.string().nullable().optional(),
+  copy_hold_matched_submission_id: uuid.nullable().optional(),
+  copy_hold_cleared_at: z.string().nullable().optional(),
+  copy_hold_cleared_by: z.string().nullable().optional(),
+})
+
+const generatorUnreleasedCopyItemSchema = z.object({
+  kind: z.string(),
+  preview: z.string(),
+  candidate: z.string(),
+  matched: z.string(),
+})
+
+const generatorUnreleasedCopyMatchSchema = z.object({
+  submission_id: uuid,
+  miner_hotkey: z.string(),
+  owner_key: z.string(),
+  name: z.string().nullable().optional(),
+  status: z.string(),
+  submitted_at: z.string(),
+  released_at: z.string().nullable().optional(),
+  release_state: z.enum(['unreleased', 'released_after_upload']),
+  score: z.number(),
+  shared_count: z.number().int(),
+  shared_by_kind: z.record(z.string(), z.number().int()),
+  items: z.array(generatorUnreleasedCopyItemSchema),
+})
+
+const generatorUnreleasedCopyEvaluationSchema = z.object({
+  signal_version: z.string(),
+  items_version: z.string(),
+  threshold: z.number(),
+  flagged: z.boolean(),
+  top_score: z.number(),
+  candidate_item_count: z.number().int(),
+  compared_submission_count: z.number().int(),
+  excluded: z.record(z.string(), z.number().int()),
+  evidence_status: z.enum(['attached', 'not_needed', 'unavailable']),
+  matches: z.array(generatorUnreleasedCopyMatchSchema),
+  enforcement: z.object({
+    outcome: z.string(),
+    mode: z.string(),
+    at: z.string(),
+  }).nullable().optional(),
+})
+
+export const generatorUnreleasedCopySignalsInputSchema = z.object({
+  flaggedOnly: z.boolean().default(true),
+  minScore: z.number().min(0).default(0),
+  limit: z.number().int().min(1).max(200).default(50),
+  offset: z.number().int().min(0).default(0),
+})
+
+export const generatorUnreleasedCopySignalInputSchema = z.object({
+  submissionId: uuid,
+  live: z.boolean().default(false),
+})
+
+export const generatorUnreleasedCopySignalListSchema = z.object({
+  items: z.array(z.object({
+    submission_id: uuid,
+    miner_hotkey: z.string(),
+    owner_key: z.string(),
+    name: z.string().nullable().optional(),
+    status: z.string(),
+    copy_held: z.boolean(),
+    submitted_at: z.string(),
+    mode: z.string(),
+    flagged: z.boolean(),
+    top_score: z.number(),
+    top_matched_submission_id: uuid.nullable().optional(),
+    top_matched_hotkey: z.string().nullable().optional(),
+    top_matched_name: z.string().nullable().optional(),
+    computed_at: z.string(),
+    enforcement_outcome: z.string().nullable().optional(),
+    excluded: z.record(z.string(), z.number().int()).nullable().optional(),
+    candidate_item_count: z.number().int().nullable().optional(),
+    compared_submission_count: z.number().int().nullable().optional(),
+  })),
+  total: z.number().int(),
+  limit: z.number().int(),
+  offset: z.number().int(),
+  coverage: z.object({
+    submissions: z.number().int(),
+    indexed: z.number().int(),
+    unreadable: z.number().int(),
+    evaluated: z.number().int(),
+    flagged: z.number().int(),
+    held: z.number().int(),
+  }),
+  effective_mode: z.enum(GENERATOR_MODES),
+  effective_threshold: z.number(),
+})
+
+export const generatorUnreleasedCopySignalSchema = z.object({
+  submission_id: uuid,
+  miner_hotkey: z.string(),
+  owner_key: z.string(),
+  name: z.string().nullable().optional(),
+  status: z.string(),
+  copy_held: z.boolean(),
+  copy_held_at: z.string().nullable().optional(),
+  copy_hold_cleared_at: z.string().nullable().optional(),
+  submitted_at: z.string(),
+  index: z.object({
+    items_version: z.string(),
+    item_count: z.number().int(),
+    error: z.string().nullable().optional(),
+    indexed_at: z.string(),
+  }).nullable().optional(),
+  mode: z.string().nullable().optional(),
+  computed_at: z.string().nullable().optional(),
+  recorded: generatorUnreleasedCopyEvaluationSchema.nullable().optional(),
+  live: generatorUnreleasedCopyEvaluationSchema.nullable().optional(),
+  live_unavailable_reason: z.string().nullable().optional(),
+  effective_mode: z.enum(GENERATOR_MODES),
+  effective_threshold: z.number(),
 })
 
 const panelSlotSchema = z.object({
@@ -370,6 +581,30 @@ export const listGeneratorSubmissionsInputSchema = z.object({
 
 export const generatorSubmissionIdInputSchema = z.object({ submissionId: uuid })
 export const generatorRunIdInputSchema = z.object({ runId: uuid })
+
+// Generator source reads use the screening source readers' bounded Platform
+// inspector and audit trail, keyed on the generator submission instead of an
+// agent, with the archive digest the miner signed (source_sha256).
+const generatorSourceIdentity = { submission_id: uuid, source_sha256: sha256 }
+export const generatorSourceExcerptInputSchema = sourceExcerptInputSchema
+  .omit({ agentId: true })
+  .extend({ submissionId: uuid })
+export const generatorSourceSearchInputSchema = sourceSearchInputSchema
+  .omit({ agentId: true })
+  .extend({ submissionId: uuid })
+export const generatorSourceListingSchema = sourceListingSchema
+  .omit({ agent_id: true, artifact_sha256: true })
+  .extend(generatorSourceIdentity)
+export const generatorSourceExcerptSchema = sourceExcerptSchema
+  .omit({ agent_id: true })
+  .extend(generatorSourceIdentity)
+export const generatorSourceSearchResultSchema = sourceSearchResultSchema
+  .omit({ agent_id: true, artifact_sha256: true })
+  .extend(generatorSourceIdentity)
+export const generatorSourceArchiveInputSchema = z.object({
+  submissionId: uuid,
+  ...archiveChunkRangeInputSchema,
+})
 export const generatorPromotionInputSchema = z.object({
   limit: z.number().int().min(1).max(500).default(100),
   offset: z.number().int().min(0).default(0),
@@ -483,6 +718,8 @@ const roundPanelSlotSchema = z.object({
   // Set when the agent became ineligible while the round ran.
   dropped_reason: z.string().nullable().optional().default(null),
   dropped_at: z.string().nullable().optional().default(null),
+  // Took a dropped agent's seat (single-pass batches only).
+  replacement: z.boolean().default(false),
 })
 
 const skippedPanelAgentSchema = z.object({
@@ -607,6 +844,37 @@ export const roundBenchContractPreviewSchema = z.object({
   scorer_grading_versions: z.array(z.number().int()).nullable().optional().default(null),
 })
 
+// One never-scored qualified miner generator in challenger pick order
+// (Platform GeneratorChallengerQueueEntry). Template families are interleaved:
+// family_position counts the family's scored or in-flight members plus its
+// members ahead of this one. Within a position the queue takes the highest
+// novelty: the share of its probe cases no measured generator and no
+// generator ahead of it emitted.
+const challengerQueueEntrySchema = z.object({
+  queue_position: z.number().int().nullable(),
+  submission_id: uuid,
+  miner_hotkey: z.string(),
+  owner_key: z.string(),
+  module: z.string(),
+  file_count: z.number().int(),
+  size_bytes: z.number().int(),
+  qualified_at: z.string().nullable(),
+  family: z.string(),
+  family_size: z.number().int(),
+  family_measured: z.number().int(),
+  family_position: z.number().int(),
+  // Absent from a Platform that predates novelty ordering; null in flight.
+  novelty: z.number().min(0).max(1).nullable().optional().default(null),
+  // Its latest pre-screen batch and its column score there once scored.
+  // Within a family position a positive score goes first (best first), then
+  // the unscreened, then a zero. Absent from a Platform without pre-screens.
+  prescreen_index: z.number().int().nullable().optional().default(null),
+  prescreen_score: z.number().nullable().optional().default(null),
+  status: z.enum(['challenger', 'counted', 'in_flight', 'owner_has_column', 'waiting']),
+  column_id: z.string().nullable().optional().default(null),
+  in_flight_round: z.number().int().nullable().optional().default(null),
+})
+
 export const generatorRoundPreviewSchema = z.object({
   schedule: roundScheduleSchema,
   columns: z.array(columnSlotSchema),
@@ -616,6 +884,8 @@ export const generatorRoundPreviewSchema = z.object({
   blockers: z.array(z.string()),
   skipped_panel_agents: z.array(skippedPanelAgentSchema).optional().default([]),
   bench_contract: roundBenchContractPreviewSchema.nullable().optional().default(null),
+  // Absent from a Platform that predates the challenger queue.
+  challenger_queue: z.array(challengerQueueEntrySchema).optional().default([]),
 })
 
 export const generatorRoundLoopSchema = z.object({
@@ -627,6 +897,7 @@ export const generatorRoundLoopSchema = z.object({
       last_error: z.string().nullable(),
       last_actions: z.array(z.string()),
       ticks: z.number().int(),
+      last_skip_reason: z.string().nullable().optional().default(null),
     })
     .nullable(),
   schedule: roundScheduleSchema.nullable(),
@@ -644,6 +915,7 @@ export const generatorRoundLoopSchema = z.object({
     .nullable()
     .optional()
     .default(null),
+  single_pass_generator_gate: z.boolean().nullable().optional().default(null),
 })
 
 const generatorScorerHeartbeatSchema = z.object({
@@ -683,12 +955,30 @@ export const generatorRoundTickSchema = z.object({
   error: z.string().nullable().optional(),
 })
 
-export const generatorRoundDatasetSchema = z.object({
+// One page of a closed round's dataset (Platform
+// GeneratorRoundDatasetChunkResponse). A whole dataset (5.4 MB for an
+// 8-column round, 7.2 MB as base64) exceeds the 1 MiB one MCP tool result may
+// carry and did not reliably arrive inside the 20 s Platform budget, so the
+// tool pages it by byte offset; 512 KiB encodes to ~683 KiB.
+export const GENERATOR_ROUND_DATASET_CHUNK_MAX_BYTES = 512 * 1024
+
+export const generatorRoundDatasetInputSchema = z.object({
+  roundIndex: z.number().int().nonnegative(),
+  offset: z.number().int().min(0).default(0),
+  limit: z.number().int().min(1).max(GENERATOR_ROUND_DATASET_CHUNK_MAX_BYTES)
+    .default(GENERATOR_ROUND_DATASET_CHUNK_MAX_BYTES),
+})
+
+export const generatorRoundDatasetChunkSchema = z.object({
   round_index: z.number().int(),
   dataset_sha256: sha256,
   seed: sha256,
   size_bytes: z.number().int(),
-  dataset_base64: z.string(),
+  offset: z.number().int(),
+  chunk_bytes: z.number().int(),
+  chunk_sha256: sha256,
+  next_offset: z.number().int().nullable(),
+  chunk_base64: z.string(),
 })
 
 export const defaultGeneratorResponseSchema = z.object({
@@ -706,6 +996,168 @@ export const tickGeneratorRoundsInputSchema = z.object({
 export const listGeneratorRoundsInputSchema = z.object({
   limit: z.number().int().min(1).max(100).default(20),
   offset: z.number().int().min(0).default(0),
+})
+
+export const listGeneratorPrescreensInputSchema = listGeneratorRoundsInputSchema
+
+// One pre-screen batch (Platform GeneratorPrescreenView). Its index is at or
+// above 2**40, apart from round indexes; it is never paid and only orders the
+// challenger queue.
+const prescreenBatchSchema = z.object({
+  prescreen_index: z.number().int(),
+  kind: z.enum(['prescreen', 'single_pass']).default('prescreen'),
+  status: z.enum(['generating', 'running', 'scoring', 'scored', 'void']),
+  opened_at: z.string(),
+  expires_at: z.string(),
+  closed_at: z.string().nullable().optional().default(null),
+  settings_revision: z.number().int(),
+  cases_per_column: z.number().int(),
+  bench_version: z.number().int(),
+  columns: z.array(columnSlotSchema),
+  panel: z.array(roundPanelSlotSchema),
+  dataset_sha256: z.string().nullable().optional().default(null),
+  lease_attempts: z.number().int().default(0),
+  void_reason: z.string().nullable().optional().default(null),
+})
+
+export const generatorPrescreenListSchema = z.object({
+  prescreens: z.array(prescreenBatchSchema),
+  counts_by_status: z.record(z.string(), z.number().int()),
+})
+
+export const ruleGeneratorOracleInputSchema = z
+  .object({
+    batchIndex: z.number().int().positive(),
+    columnId: z.string().min(1).max(32),
+    ruling: z.enum(['accept', 'rerun']),
+    reason: auditReasonSchema(8),
+    confirmation: z.string(),
+  })
+  .superRefine((input, context) => {
+    const expected = oracleRulingConfirmation(input.batchIndex, input.columnId, input.ruling)
+    if (input.confirmation !== expected) {
+      context.addIssue({
+        code: 'custom',
+        message: `confirmation must be exactly ${expected}`,
+        path: ['confirmation'],
+      })
+    }
+  })
+
+// batchIndex reads one batch's evidence; without it, the lane's status.
+export const generatorSinglePassInputSchema = z.object({
+  batchIndex: z.number().int().positive().optional(),
+  limit: z.number().int().min(1).max(50).default(10),
+  offset: z.number().int().min(0).default(0),
+})
+
+export const generatorSinglePassStatusSchema = z.object({
+  mode: z.enum(GENERATOR_MODES),
+  single_pass_generator_gate: z.boolean(),
+  blockers: z.array(z.string()),
+  // Online validators whose scorer has the oracle Platform counts.
+  frontier_oracle: z.enum(['off', 'builtin']).default('off'),
+  oracle_validators: z.number().int().default(0),
+  cases_per_generator: z.number().int(),
+  panel_size: z.number().int(),
+  generators_per_batch: z.number().int(),
+  waiting: z.array(z.object({
+    submission_id: uuid,
+    miner_hotkey: z.string(),
+    owner_key: z.string(),
+    paid: z.boolean(),
+    submitted_at: z.string(),
+    attempts: z.number().int(),
+    retry_at: z.string().nullable(),
+    exhausted: z.boolean(),
+    second_pass: z.boolean().default(false),
+    panel_owner: z.boolean().default(false),
+  })),
+  floor: z.number().nullable().default(null),
+  checks: z.array(z.object({
+    submission_id: uuid,
+    miner_hotkey: z.string(),
+    step: z.enum(['rerun', 'oracle', 'second_pass', 'final']),
+    score: z.number(),
+    ceiling: z.number(),
+    passes: z.array(z.object({
+      batch_index: z.number().int(),
+      column_id: z.string(),
+      independent_agents: z.number().int(),
+      panel_score: z.number(),
+      score: z.number(),
+      ceiling: z.number(),
+      unsolved: z.number().int(),
+      attested: z.number().int(),
+      unanswered: z.number().int(),
+      // Which oracle answered (builtin-v<n>), and the ones whose stored
+      // answers no longer count.
+      oracle: z.string().nullable().default(null),
+      failed: z.number().int().default(0),
+      oracle_unbelieved: z.boolean().default(false),
+      retired_oracles: z.array(z.string()).default([]),
+      oracle_runs: z.number().int(),
+      oracle_running: z.boolean(),
+      oracle_retry_at: z.string().nullable(),
+      oracle_held: z.string().nullable(),
+    })),
+  })).default([]),
+  recorded: z.number().int(),
+  unapplied: z.number().int(),
+  failed_in_shadow: z.array(uuid).default([]),
+  batches: z.array(prescreenBatchSchema),
+})
+
+export const generatorSinglePassDetailSchema = z.object({
+  batch: prescreenBatchSchema,
+  seed: z.string().nullable(),
+  score_params: z.record(z.string(), z.number()),
+  columns: z.array(z.object({
+    column_id: z.string(),
+    submission_id: uuid,
+    miner_hotkey: z.string(),
+    source_sha256: z.string(),
+    generated: z.boolean().nullable(),
+    generation_error: z.string().nullable(),
+    status: z.string().nullable(),
+    independent_agents: z.number().int().nullable().default(null),
+    score: z.number().nullable(),
+    frontier_ceiling: z.number().nullable(),
+    round_score: z.number().nullable(),
+    families: z.array(z.object({
+      family: z.string(),
+      cases: z.number().int(),
+      credit: z.number(),
+      discriminating: z.number().int(),
+      trivial: z.number().int(),
+      unsolved: z.number().int(),
+      duplicate: z.number().int(),
+      insufficient_panel: z.number().int(),
+    })),
+  })),
+  attempts: z.array(z.object({
+    agent_id: uuid,
+    validator_hotkey: z.string(),
+    ticket_deadline: z.string(),
+    slot_id: z.string(),
+    status: z.enum(['leased', 'completed', 'failed']),
+    detail: z.string().nullable(),
+    issued_at: z.string(),
+    finished_at: z.string().nullable(),
+    column_id: z.string().nullable().default(null),
+  })),
+  results: z.array(z.object({
+    agent_id: uuid,
+    validator_hotkey: z.string(),
+    run_id: z.string(),
+    answered: z.number().int(),
+    faulted: z.number().int(),
+    mean_score: z.number().nullable(),
+    recorded_at: z.string(),
+    excluded_reason: z.string().nullable().optional().default(null),
+  })),
+  panel_cost_usd: z.number(),
+  oracle_cost_usd: z.number().default(0),
 })
 
 export const generatorRoundIndexInputSchema = z.object({
@@ -805,6 +1257,11 @@ export const generatorFrontierSchema = z.object({
   round_index: z.number().int(),
   state: frontierState,
   oracle_agent_id: uuid,
+  // builtin-v<n>, or the uploaded agent an older lane had. A lane whose oracle
+  // is not current is held; re-run it.
+  oracle_name: z.string().nullable().default(null),
+  oracle_current: z.boolean().default(true),
+  oracle_model: z.string().nullable().default(null),
   frontier_weight: z.number(),
   audit_cases: z.number().int(),
   candidates: z.array(z.string()),
@@ -831,6 +1288,7 @@ export const generatorFrontierSchema = z.object({
   created_at: z.string(),
   settled_at: z.string().nullable().optional(),
   settle_reason: z.string().nullable().optional(),
+  hold_reason: z.string().nullable().optional().default(null),
 })
 
 // The MCP paging contract (docs/mcp.md, Paging): count is the queue total,
@@ -935,6 +1393,172 @@ export const settleGeneratorFrontierInputSchema = z
       context.addIssue({
         code: 'custom',
         message: `confirmation must be exactly ${expected}`,
+        path: ['confirmation'],
+      })
+    }
+  })
+
+export const rerunGeneratorFrontierInputSchema = z
+  .object({
+    roundIndex: z.number().int().nonnegative(),
+    reason: auditReasonSchema(8),
+    confirmation: z.string(),
+    replaceSettled: z.boolean().optional().default(false),
+  })
+  .superRefine((input, context) => {
+    const expected = input.replaceSettled
+      ? frontierReplaceSettledConfirmation(input.roundIndex)
+      : frontierRerunConfirmation(input.roundIndex)
+    if (input.confirmation !== expected) {
+      context.addIssue({
+        code: 'custom',
+        message: `confirmation must be exactly ${expected}`,
+        path: ['confirmation'],
+      })
+    }
+  })
+
+const frontierAffectedReasonSchema = z.enum([
+  'frontier_held',
+  'zero_credit_settled',
+  'retired_oracle',
+  'no_frontier_lane',
+])
+
+const frontierReselectDispositionSchema = z.enum([
+  'ready',
+  'reselected',
+  'capped',
+  'stale_guard',
+  'in_counted_top_n',
+  'already_queued',
+  'in_flight',
+  'owner_in_counted_top_n',
+  'owner_in_flight',
+  'owner_has_pending_submission',
+  'owner_already_selected',
+  'round_not_scored',
+  'outside_round_window',
+  'no_unsolved_cases',
+  'audit_failed',
+  'round_frontier_not_broken',
+  'not_eligible_submission',
+])
+
+const frontierAffectedDatasetSchema = z.object({
+  submission_id: uuid,
+  last_round_index: z.number().int().nullable().optional().default(null),
+  column_id: z.string().nullable().optional().default(null),
+  current_round_score: z.number().nullable().optional().default(null),
+  unsolved_cases: z.number().int().nonnegative().default(0),
+  column_cases: z.number().int().nonnegative().default(0),
+  unsolved_rate: z.number().nullable().optional().default(null),
+  frontier_state: frontierState.nullable().optional().default(null),
+  frontier_hold_reason: z.string().nullable().optional().default(null),
+  frontier_settle_reason: z.string().nullable().optional().default(null),
+  affected_reason: frontierAffectedReasonSchema.nullable().optional().default(null),
+  frontier_rerun_available: z.boolean().default(false),
+  disposition: frontierReselectDispositionSchema,
+  detail: z.string().nullable().optional().default(null),
+})
+
+export const generatorFrontierAffectedReportSchema = z.object({
+  dry_run: z.boolean(),
+  counted_columns: z.number().int(),
+  challenger_columns: z.number().int(),
+  top_n_cutoff_score: z.number().nullable().optional().default(null),
+  max_datasets: z.number().int(),
+  min_round_index: z.number().int().nullable().optional().default(null),
+  max_round_index: z.number().int().nullable().optional().default(null),
+  include_no_frontier_lane: z.boolean().default(false),
+  blockers: z.array(z.string()).default([]),
+  affected_count: z.number().int().nonnegative(),
+  eligible_count: z.number().int().nonnegative(),
+  selected_count: z.number().int().nonnegative(),
+  capped_count: z.number().int().nonnegative(),
+  items: z.array(frontierAffectedDatasetSchema),
+})
+
+export const listGeneratorFrontierAffectedInputSchema = z
+  .object({
+    maxDatasets: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_FRONTIER_RESELECT_DATASETS)
+      .default(DEFAULT_FRONTIER_RESELECT_DATASETS),
+    minRoundIndex: z.number().int().nonnegative().optional(),
+    maxRoundIndex: z.number().int().nonnegative().optional(),
+    includeNoFrontierLane: z.boolean().default(false),
+  })
+  .superRefine((input, context) => {
+    if (
+      input.minRoundIndex !== undefined &&
+      input.maxRoundIndex !== undefined &&
+      input.minRoundIndex > input.maxRoundIndex
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'minRoundIndex must not exceed maxRoundIndex',
+        path: ['minRoundIndex'],
+      })
+    }
+    if (
+      input.includeNoFrontierLane &&
+      input.minRoundIndex === undefined &&
+      input.maxRoundIndex === undefined
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'includeNoFrontierLane requires minRoundIndex or maxRoundIndex',
+        path: ['includeNoFrontierLane'],
+      })
+    }
+  })
+
+export const reselectGeneratorFrontierAffectedInputSchema = z
+  .object({
+    dryRun: z.boolean().default(true),
+    maxDatasets: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_FRONTIER_RESELECT_DATASETS)
+      .default(DEFAULT_FRONTIER_RESELECT_DATASETS),
+    minRoundIndex: z.number().int().nonnegative().optional(),
+    maxRoundIndex: z.number().int().nonnegative().optional(),
+    includeNoFrontierLane: z.boolean().default(false),
+    submissionIds: z.array(uuid).min(1).max(50).optional(),
+    reason: auditReasonSchema(8),
+    confirmation: z.string().optional(),
+  })
+  .superRefine((input, context) => {
+    if (
+      input.minRoundIndex !== undefined &&
+      input.maxRoundIndex !== undefined &&
+      input.minRoundIndex > input.maxRoundIndex
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'minRoundIndex must not exceed maxRoundIndex',
+        path: ['minRoundIndex'],
+      })
+    }
+    if (
+      input.includeNoFrontierLane &&
+      input.minRoundIndex === undefined &&
+      input.maxRoundIndex === undefined
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'includeNoFrontierLane requires minRoundIndex or maxRoundIndex',
+        path: ['includeNoFrontierLane'],
+      })
+    }
+    if (!input.dryRun && input.confirmation !== FRONTIER_RESELECT_CONFIRMATION) {
+      context.addIssue({
+        code: 'custom',
+        message: `confirmation must be exactly ${FRONTIER_RESELECT_CONFIRMATION}`,
         path: ['confirmation'],
       })
     }

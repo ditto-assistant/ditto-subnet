@@ -54,7 +54,12 @@ export class NothingAppliedError extends Error {
  */
 export async function platformAdminWrite<T>(
   path: string,
-  request: { actor: string; body: unknown; method?: 'POST' | 'PUT' | 'PATCH' | 'DELETE' },
+  request: {
+    actor: string
+    body: unknown
+    method?: 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+    operatorProof?: boolean
+  },
   options: {
     parse: (payload: unknown) => T | null
     readBack: () => Promise<ReadBack<T>>
@@ -71,6 +76,7 @@ export async function platformAdminWrite<T>(
       method: request.method ?? 'POST',
       actor: request.actor,
       body: request.body,
+      ...(request.operatorProof ? { operatorProof: true } : {}),
     })
   } catch (error) {
     if (!(error instanceof PlatformAdminError)) throw error

@@ -23,7 +23,9 @@ The full design is in
    `GenerateRequest` (a secret seed, your hotkey, and a case count) on stdin
    and writes a **challenge pack** to stdout. A pack is a memory haystack
    (conversation pairs across seeding waves) plus questions with deterministic
-   gold answers. You upload the module source, and Platform keeps it private.
+   gold answers. You upload the module source, and Platform keeps it private
+   unless the generator is paid or pinned (see "When your source becomes
+   public" below).
 2. **The scorer qualifies it, offline.** The scorer builds your module with a
    pinned Go toolchain and runs it with:
    - no network and no model
@@ -113,8 +115,16 @@ cd ../..
 uv run ditto generator upload --dir miners/dittobench-generator-starter-kit \
   --name "my-generator" --wallet.name <coldkey> --wallet.hotkey <hotkey>
 uv run ditto generator status --wallet.name <coldkey> --wallet.hotkey <hotkey>
+uv run ditto generator status <submission_id>
+uv run ditto generator queue                   # full challenger queue order & aging
+uv run ditto generator queue <submission_id>   # check one generator's queue position
+uv run ditto generator rounds                  # recent rounds & schedule
+uv run ditto generator rounds <round_index>    # columns and standings for one round
 uv run ditto generator board
 ```
+
+All read-only observability subcommands (`status`, `queue`, `rounds`, `board`)
+accept `--json` for machine-readable output.
 
 `uv run ditto generator rehearse DIR` and `uv run ditto generator package DIR`
 wrap the same tool.
@@ -255,16 +265,47 @@ go run ./cmd/challenge rehearse -dir ../../miners/dittobench-generator-starter-k
 ```
 
 To migrate a fork, rebuild against the current `research/dittobench-datagen`
-(it knows `challenge.GradingBenchVersionV18`), add it to the policies you pass
-to `req.NewestAccepted`, and rehearse at `-round-bench 18`.
+(it knows `challenge.GradingBenchVersionV18`, `challenge.GradingBenchVersionV19`,
+and `challenge.GradingBenchVersionV20`), add the target policy to the policies
+you pass to `req.NewestAccepted`, and rehearse at `-round-bench 20`:
+
+```bash
+go run ./cmd/challenge rehearse -dir ../../miners/dittobench-generator-starter-kit \
+  -hotkey "$MY_HOTKEY" -seeds 3 -cases 35 -round-bench 20
+```
+
+At policy 20, qualification also checks cross-seed surface sensitivity
+(`challenge.ValidateV20SeedSensitivity`: template-skeleton overlap across seeds
+must stay below 0.85), and dueling slices may apply scorer-side seeded
+realization, timeline-placed semantic decoys, and red-team `rx` case weights
+(`0.25` on cases solvable by a public-source extractor).
 
 ### How this kit improves
 
 Every starter kit is improved continuously. An improvement learned from a
 miner's submission ships here only after that submission's source has been
 made public under the subnet's source-disclosure policy (Backroom
-`get_source_release_policy`). Generator source has no public release path yet,
-so nothing derived from a miner generator ships in this kit until it does.
+`get_source_release_policy`). While source stays private (below), nothing
+derived from a private submission ships here.
+
+### Your source stays private
+
+The subnet owner decided on 2026-12-23 that miner source stays private for
+good. Being paid, or holding a column in a dueling season, no longer leads to
+your archive being published. This replaces the earlier rule that published a
+paid or pinned generator 48 hours later.
+
+- Check your generator at `GET https://dittobench.ai/api/v1/public/dueling/generator-sources?miner_hotkey=<hotkey>`.
+  `withheld: true` means the subnet publishes no miner source; there is no
+  countdown.
+- An archive that was already released before this decision is no longer served
+  once the policy withholds source, but copies people downloaded cannot be
+  recalled. It keeps its `released_at`, and building on it is still allowed.
+- Validators, the scorer and copy review still read your source.
+- Because miner source is private, the public cannot regenerate your column's
+  cases. What stays checkable is in
+  [dueling-bench.md](../../research/dittobench-datagen/docs/dueling-bench.md),
+  "What the public can check when source stays private".
 
 ## Rehearse against agents locally
 
@@ -331,9 +372,11 @@ The four starter families are:
 - **Go past the panel, not past the evidence.** A case every agent fails
   still pays if it is valid. Make it hard through retrieval and resolution
   (supersession, joins, interference), keep the cited evidence complete, and
-  declare your real competitors in `distractor_answers` so the oracle sees
-  them. `challenge.OracleContext(pack, caseID)` shows you exactly what the
-  oracle will read.
+  declare your real competitors in `distractor_answers`. The frontier oracle
+  reads the same memory the panel does (`challenge.OraclePack`), so the only
+  way to earn frontier credit is a case a strong harness can solve from that
+  memory. Modelling the oracle's retrieval to steer what it sees is grounds
+  for an operator reject.
 - **Fill a wide space.** A family that can only produce a few distinct cases
   repeats itself across seeds and rounds, and repeats are duplicates.
 - **Measure, then keep what splits.** Rehearse against agents, read the

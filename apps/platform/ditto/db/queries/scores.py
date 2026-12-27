@@ -51,9 +51,11 @@ from ditto.api_models.confirmation_bundles import (
     confirmation_capable,
     supports_confirmation,
 )
+from ditto.db.builtin_oracle import is_submission
 from ditto.db.errors import IntegrityError as DbIntegrityError
 from ditto.db.models import (
     Agent,
+    AgentKingship,
     ConfirmationBundle,
     ConfirmationBundleSettingsRevision,
     ConfirmationBundleSubject,
@@ -292,6 +294,8 @@ class LedgerScoreProofRow:
     bench_version: int
     signature: str | None
     details: dict | None
+    n: int | None = None
+    payout_signature: str | None = None
 
 
 @dataclass(frozen=True)
@@ -475,6 +479,20 @@ class LedgerRow:
     fold reads). A v16 row without it never ranks or pays."""
     dueling: dict | None = None
     """Bench v16+: the representative score's signed ``details.dueling``."""
+    superseded_rerun: bool = False
+    """A newer finalized run of this exact artifact exists in the same owner family.
+
+    ``--allow-identical-rescore`` buys another seeded evaluation of the same
+    tarball as a separate ``agent_id``. If every such run competed on score, the
+    owner would be represented by the luckiest draw, and paying to re-roll would
+    be a lottery (SN-485). Instead the newest finalized run of one
+    ``(owner root, sha256)`` represents that content, and the older runs are
+    demoted behind every current row of the family
+    (:func:`~ditto.score_order.owner_family_key`). Distinct versions still
+    compete on score as before. Only a ranked run supersedes a ranked run: a
+    0.000, partial-profile or shadow rerun is a failed run, not a new draw.
+    Internal only. It never appears on a wire model.
+    """
 
 
 @dataclass(frozen=True)
@@ -870,7 +888,9 @@ async def get_public_health(session: AsyncSession, *, now: datetime) -> HealthRo
     row per agent per validator).
     """
     total_miners = (
-        await session.execute(select(func.count(func.distinct(Agent.miner_hotkey))))
+        await session.execute(
+            select(func.count(func.distinct(Agent.miner_hotkey))).where(is_submission())
+        )
     ).scalar_one()
 
     # Scored counts require an actual ``scores`` row (INNER JOIN), so they can
@@ -923,6 +943,7 @@ async def upsert_score(
     n: int,
     generated_at: datetime,
     signature: str | None = None,
+    payout_signature: str | None = None,
     details: dict | None = None,
     model_usage: LeaseModelUsage | None = None,
     gate_evidence: dict | None = None,
@@ -951,6 +972,10 @@ async def upsert_score(
     signed ``details.dueling`` aggregates of *this* run, overwritten on every
     report like ``gate_evidence``.
 
+    ``payout_signature`` is *this* run's payout receipt (#2661), overwritten on
+    every report, ``None`` included: it binds the run's ``run_id`` and ``n``, so
+    a re-score without one must not keep serving the previous run's receipt.
+
     Raises:
         DbIntegrityError: Any constraint violation on ``scores`` (the FK to
             ``agents`` when ``agent_id`` is unknown, or a CHECK on a value
@@ -974,6 +999,7 @@ async def upsert_score(
                 n=n,
                 generated_at=generated_at,
                 signature=signature,
+                payout_signature=payout_signature,
                 details=details,
                 gate_evidence=gate_evidence,
                 dueling_season_id=dueling_season_id,
@@ -997,6 +1023,7 @@ async def upsert_score(
         existing.n = n
         existing.generated_at = generated_at
         existing.signature = signature
+        existing.payout_signature = payout_signature
         existing.details = details
         existing.gate_evidence = gate_evidence
         existing.dueling_season_id = dueling_season_id
@@ -1039,16 +1066,26 @@ async def get_score_for_validator(
     *,
     agent_id: UUID,
     validator_hotkey: str,
+    run_id: str | None = None,
 ) -> Score | None:
     """One validator's recorded score row for an agent, or ``None``.
 
     Backs the transcript upload path: the declared ``transcript_sha256`` in
     this row's details is what an uploaded artifact's bytes must hash to.
+    When an agent has been scored across multiple benchmark eras by the same
+    validator (e.g. a rollout cohort member scored on both v18 and v19),
+    ``run_id`` selects the exact score row whose transcript is being uploaded.
     """
     stmt = select(Score).where(
         Score.agent_id == agent_id,
         Score.validator_hotkey == validator_hotkey,
     )
+    if run_id is not None:
+        stmt = (
+            stmt.where(Score.run_id == run_id)
+            .order_by(Score.bench_version.desc())
+            .limit(1)
+        )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
 
@@ -1774,11 +1811,127 @@ async def v9_confirmation_enforcement_active(session: AsyncSession) -> bool:
     return await _v9_confirmation_enforcement_settings(session) is not None
 
 
+OWNER_LINEAGE_HISTORY_STATUSES: tuple[AgentStatus, ...] = (
+    AgentStatus.SCREENING_PASSED,
+    AgentStatus.EVALUATING,
+    AgentStatus.SCORED,
+    AgentStatus.LIVE,
+)
+"""Statuses admissible as an owner's own prior-lineage alibi.
+
+Excludes rejected, banned, quarantined, unscreened, and unresolved-hold
+submissions so disputed or refused artifacts never serve as a copy alibi,
+while retaining earlier-era scored generations, live champions, and earlier
+in-flight uploads that have passed screening.
+"""
+
+
+@dataclass(frozen=True)
+class OwnerHistoryRow:
+    """Moderation-only metadata for one earlier same-owner submission.
+
+    Unlike :class:`LedgerRow`, this carries no score or ranking fields because
+    an owner's earlier generation may belong to a previous benchmark era, hold
+    ``live`` status, or still be evaluating on the current era. All identity
+    and anti-copy fingerprint columns are computed at upload time on
+    ``agents``, independent of ``scores`` and ``bench_version``.
+    """
+
+    agent_id: UUID
+    miner_hotkey: str
+    first_seen: datetime
+    sha256: str
+    size_bytes: int | None
+    status: AgentStatus
+    miner_coldkey: str | None = None
+    normalized_source_hash: str | None = None
+    content_fingerprint: dict | None = None
+    structural_fingerprint: dict | None = None
+    composite: float | None = None
+
+
+async def list_owner_anti_copy_history(
+    session: AsyncSession,
+    *,
+    miner_hotkey: str,
+    before: datetime,
+    miner_coldkey: str | None = None,
+    linked_owner_hotkeys: frozenset[str] = frozenset(),
+    exclude_agent_id: UUID | None = None,
+    statuses: tuple[AgentStatus, ...] = OWNER_LINEAGE_HISTORY_STATUSES,
+) -> list[OwnerHistoryRow]:
+    """Every earlier clean submission by this owner across eras and statuses.
+
+    :func:`list_anti_copy_history` is intentionally scoped to ``scored`` rows
+    with scores on the finalizing ticket's ``bench_version``. That hides a
+    miner's continuous lineage whenever prior generations were scored on an
+    earlier bench version, are currently ``live``, or were uploaded earlier
+    (before a matched third-party agent) and have not yet finished quorum on
+    the current era.
+
+    This query loads only the finalizing owner's own prior submissions (same
+    hotkey, same payment-time coldkey, or cryptographically linked hotkeys —
+    matching ``_same_owner`` in :mod:`ditto.api_server.scoring_gate`), with no
+    ``scores`` join and no ``bench_version`` filter. Consumers use these rows
+    strictly as a same-owner alibi: they never trigger holds and never accuse
+    another owner.
+    """
+    owner_hotkeys = sorted({miner_hotkey, *linked_owner_hotkeys})
+    owner_clauses: list[ColumnElement[bool]] = [
+        Agent.miner_hotkey.in_(owner_hotkeys),
+    ]
+    if miner_coldkey is not None:
+        owner_clauses.append(EvaluationPayment.miner_coldkey == miner_coldkey)
+    filters: list[ColumnElement[bool]] = [
+        or_(*owner_clauses),
+        Agent.status.in_(statuses),
+        Agent.created_at <= before,
+    ]
+    if exclude_agent_id is not None:
+        filters.append(Agent.agent_id != exclude_agent_id)
+    rows = (
+        await session.execute(
+            select(
+                Agent.agent_id,
+                Agent.miner_hotkey,
+                Agent.created_at,
+                Agent.status,
+                Agent.sha256,
+                Agent.size_bytes,
+                Agent.normalized_source_hash,
+                Agent.content_fingerprint,
+                Agent.structural_fingerprint,
+                EvaluationPayment.miner_coldkey,
+            )
+            .outerjoin(EvaluationPayment, EvaluationPayment.agent_id == Agent.agent_id)
+            .where(*filters)
+            .order_by(Agent.created_at.asc(), Agent.agent_id.asc())
+        )
+    ).all()
+    return [
+        OwnerHistoryRow(
+            agent_id=row.agent_id,
+            miner_hotkey=row.miner_hotkey,
+            first_seen=row.created_at,
+            sha256=row.sha256,
+            size_bytes=row.size_bytes,
+            status=AgentStatus(row.status),
+            miner_coldkey=row.miner_coldkey,
+            normalized_source_hash=row.normalized_source_hash,
+            content_fingerprint=row.content_fingerprint,
+            structural_fingerprint=row.structural_fingerprint,
+        )
+        for row in rows
+    ]
+
+
 async def list_anti_copy_history(
     session: AsyncSession,
     *,
     bench_version: int,
     before: datetime,
+    statuses: tuple[AgentStatus, ...] = (AgentStatus.SCORED,),
+    kings_only: bool = False,
 ) -> list[LedgerRow]:
     """Every finalized generation uploaded before ``before``, not owner-reduced.
 
@@ -1814,6 +1967,16 @@ async def list_anti_copy_history(
     Unlike the ledger this takes an explicit ``bench_version`` and never resolves
     rollout authority: the caller is finalizing one ticket at one version and
     must compare within that era.
+
+    ``statuses`` / ``kings_only`` exist for one second caller: the anti-copy
+    gate's public-release alibi. Source release covers ``scored``, ``live`` and
+    ``banned`` kings (``SOURCE_RELEASE_STATUSES``), but the default read omits a
+    published king that is now ``live``, was banned after publication, or holds
+    scores only from an earlier bench version. Its content is still public.
+    ``kings_only=True`` restricts the read to agents that ever held the crown
+    (only kings are released) and drops the ``bench_version`` filter, so a king
+    released in an earlier era is still found; ``statuses`` picks which of the
+    release statuses to read.
     """
     agent_best = (
         select(
@@ -1836,7 +1999,20 @@ async def list_anti_copy_history(
             )
             .label("srn"),
         )
-        .where(Score.bench_version == bench_version)
+        # The public-release alibi is era-independent: a king released while it
+        # held the crown on an earlier bench version is still public, and the
+        # fingerprints it is compared on do not depend on the bench. So the
+        # kings-only read takes every era's scores; one median row per agent
+        # survives either way, and its composite is not read on that path.
+        # The king restriction sits inside the window too, so dropping the era
+        # filter never widens the scan past the (small) set of crowned agents.
+        .where(
+            *(
+                [Score.agent_id.in_(select(AgentKingship.agent_id))]
+                if kings_only
+                else [Score.bench_version == bench_version]
+            )
+        )
         .subquery()
     )
     rows = (
@@ -1867,8 +2043,13 @@ async def list_anti_copy_history(
             .join(agent_best, agent_best.c.agent_id == Agent.agent_id)
             .outerjoin(EvaluationPayment, EvaluationPayment.agent_id == Agent.agent_id)
             .where(
-                Agent.status == AgentStatus.SCORED,
+                Agent.status.in_(statuses),
                 Agent.created_at <= before,
+                *(
+                    [Agent.agent_id.in_(select(AgentKingship.agent_id))]
+                    if kings_only
+                    else []
+                ),
                 # Same integer-arithmetic median as the ledger: exact, and
                 # portable across Postgres and the SQLite unit-test path.
                 or_(
@@ -1924,6 +2105,10 @@ async def list_eligible_ledger(
 ) -> list[LedgerRow]:
     """Return the best eligible score per payment-time coldkey.
 
+    "Best" is across *distinct* artifacts. Identical-content reruns of one
+    artifact are represented by the newest finalized run, never the highest
+    (:attr:`LedgerRow.superseded_rerun`).
+
     ``diagnostic_*`` membership overrides are for the read-only ATH court
     projection only. They change no stored status. Authority callers leave
     both empty; the canonical quorum, shadow and confirmation gates still
@@ -1949,7 +2134,8 @@ async def list_eligible_ledger(
     the right call for every consumer except the scoring gate, which is the
     only reader that compares them. The public leaderboard, validator ledger
     read, and ticket-eligibility paths were paying that serialization cost on
-    every poll for data they never used.
+    every poll for data they never used. ``normalized_source_hash`` is one short
+    string, so every row carries it whatever this flag says.
 
     ``details_keys=(...)`` is the middle setting between the two: the row still
     carries a ``details`` dict, but Postgres builds it from only those keys, so
@@ -1990,7 +2176,11 @@ async def list_eligible_ledger(
     2. join to ``agents`` filtered to ``scored``.
     3. after the canonical rows are materialized, rank them by the requested
        owner score and keep each attested payment owner root's first agent.
-       This also dedupes one owner across linked hotkeys and names.
+       This also dedupes one owner across linked hotkeys and names. Repeated
+       runs of one artifact (same owner root and ``sha256``) do not compete on
+       score: the newest finalized run represents that content and the older
+       runs are flagged :attr:`LedgerRow.superseded_rerun` and ranked behind
+       every current row (SN-485), so re-rolling is never a max over draws.
     4. before the losing generations are discarded, read the lineage's earliest
        band-equivalent arrival off them into the surviving row's
        :attr:`LedgerRow.crown_first_seen`. The owner family is the only place
@@ -2126,6 +2316,7 @@ async def list_eligible_ledger(
             EvaluationPayment.miner_coldkey.label("miner_coldkey"),
             _emission_owner_key().label("emission_owner"),
             Agent.created_at.label("first_seen"),
+            Agent.sha256.label("artifact_sha256"),
             case(
                 (Agent.agent_id.in_(diagnostic_scored_agent_ids), AgentStatus.SCORED),
                 else_=Agent.status,
@@ -2168,10 +2359,12 @@ async def list_eligible_ledger(
                 if diagnostic_excluded_agent_ids
                 else literal(True)
             ),
-            or_(
-                agent_best.c.srn * 2 == agent_best.c.cnt,
-                agent_best.c.srn * 2 == agent_best.c.cnt + 1,
-            ),
+            # Spelled as a range, not two equalities: PostgreSQL has no statistics
+            # on a window output and guesses one match in 200 for ``=``. Stacked
+            # with ``version_rn`` that estimated this relation at one row, so
+            # every join above it became a nested loop over the whole pool.
+            agent_best.c.srn * 2 >= agent_best.c.cnt,
+            agent_best.c.srn * 2 <= agent_best.c.cnt + 1,
         )
         .subquery()
     )
@@ -2260,7 +2453,8 @@ async def list_eligible_ledger(
     # agents). This is the small scalar boundary both aggregates share.
     authoritative = (
         select(selected_version)
-        .where(selected_version.c.version_rn == 1)
+        # ``<= 1`` for the same planner reason as the median range above.
+        .where(selected_version.c.version_rn <= 1)
         .cte("authoritative")
         .prefix_with("MATERIALIZED")
     )
@@ -2498,11 +2692,37 @@ async def list_eligible_ledger(
         )
         .cte("rooted_candidates")
     )
+    # SN-485: repeated runs of one artifact are sequential draws of the same
+    # content, not competing generations. The newest finalized run of each
+    # (owner root, sha256) represents that content; older runs are demoted
+    # behind every current row of the family. Without this, the owner-best
+    # selection below would take the MAX over identical-content re-rolls.
+    #
+    # Partitioned by ``eligible`` too. An unranked run (a 0.000 composite, a
+    # partial profile, a shadow upload) is a failed run rather than a draw on
+    # the score scale, so it never displaces a ranked run of the same bytes.
+    # That also keeps every Python consumer that filters to ``eligible`` before
+    # reducing the family on the same representative as this SQL selection.
+    rerun_marked = select(
+        rooted,
+        (
+            func.row_number().over(
+                partition_by=(
+                    rooted.c.owner_root,
+                    rooted.c.artifact_sha256,
+                    rooted.c.eligible,
+                ),
+                order_by=(rooted.c.first_seen.desc(), rooted.c.agent_id.desc()),
+            )
+            > 1
+        ).label("superseded_rerun"),
+    ).cte("rerun_marked_candidates")
     owner_order = owner_family_order_terms(
-        eligible=rooted.c.eligible,
-        composite=rooted.c.official_score,
-        first_seen=rooted.c.first_seen,
-        agent_id=rooted.c.agent_id,
+        eligible=rerun_marked.c.eligible,
+        composite=rerun_marked.c.official_score,
+        first_seen=rerun_marked.c.first_seen,
+        agent_id=rerun_marked.c.agent_id,
+        superseded=rerun_marked.c.superseded_rerun,
     )
     # Rank the owner's family once so a deduped read can serve one row per
     # owner. Weight and emission callers must not use this collapse on a pool
@@ -2511,9 +2731,9 @@ async def list_eligible_ledger(
     # it in the other order lets a deregistered best row win the family and
     # the later registration filter zeroes the linked owner.
     owner_ranked = select(
-        rooted,
+        rerun_marked,
         func.row_number()
-        .over(partition_by=rooted.c.owner_root, order_by=owner_order)
+        .over(partition_by=rerun_marked.c.owner_root, order_by=owner_order)
         .label("owner_rank"),
     ).cte("owner_ranked")
     # Resolve seniority *per row*, against the score that row defends — not
@@ -2528,42 +2748,59 @@ async def list_eligible_ledger(
     # ancestor's 3.5-hour head start, defending a score its own lineage had
     # already beaten and lost. Narrowing the band cannot reach that case,
     # because the offending ancestor *is* the reference the band is measured
-    # from. A correlated minimum can, at the cost of one indexed probe per
-    # candidate row.
+    # from. A minimum taken separately for each surviving row can.
     #
     # Two-sided, and asymmetric. Above the defended score is a reign the owner
     # has regressed out of, and it should stop counting at once. Below it is an
     # ancestor the owner improved past, which must keep counting out to the
     # dethrone margin -- charging an owner for a sub-hysteresis improvement is
     # the failure this anchor exists to prevent.
-    ancestors = rooted.alias("crown_ancestors")
-    crown_first_seen = (
-        select(func.min(ancestors.c.first_seen))
-        .where(
-            ancestors.c.owner_root == owner_ranked.c.owner_root,
-            ancestors.c.eligible,
-            ancestors.c.bench_version == owner_ranked.c.bench_version,
-            ancestors.c.official_score
-            >= owner_ranked.c.official_score
-            - _crown_anchor_floor(
-                owner_ranked.c.official_score, owner_ranked.c.bench_version
-            ),
-            ancestors.c.official_score
-            <= owner_ranked.c.official_score
-            + _crown_band(owner_ranked.c.official_score, owner_ranked.c.bench_version),
-        )
-        .scalar_subquery()
-        .label("crown_first_seen")
-    )
-    owner_provenance = select(owner_ranked, crown_first_seen).cte("owner_provenance")
-    winner_select = select(owner_provenance)
+    #
+    # Joined on the owner root and aggregated, not a correlated subquery: a
+    # correlated probe of a CTE has no index, so it rescanned the whole pool for
+    # every surviving row.
     if dedupe_owners:
-        winner_select = winner_select.where(owner_provenance.c.owner_rank == 1)
+        kept = (
+            select(owner_ranked).where(owner_ranked.c.owner_rank == 1).cte("owner_kept")
+        )
     elif include_family_members:
         raise ValueError(
             "include_family_members cannot be combined with dedupe_owners=False"
         )
-    winners = winner_select.cte("ledger_winners")
+    else:
+        kept = owner_ranked
+    ancestors = rooted.alias("crown_ancestors")
+    crown_anchors = (
+        select(
+            kept.c.agent_id,
+            func.min(ancestors.c.first_seen).label("crown_first_seen"),
+        )
+        .join(
+            ancestors,
+            and_(
+                ancestors.c.owner_root == kept.c.owner_root,
+                ancestors.c.bench_version == kept.c.bench_version,
+            ),
+        )
+        .where(
+            ancestors.c.eligible,
+            ancestors.c.official_score
+            >= kept.c.official_score
+            - _crown_anchor_floor(kept.c.official_score, kept.c.bench_version),
+            ancestors.c.official_score
+            <= kept.c.official_score
+            + _crown_band(kept.c.official_score, kept.c.bench_version),
+        )
+        .group_by(kept.c.agent_id)
+        .cte("crown_anchors")
+    )
+    # ``agent_id`` is unique here (one version per agent survives above), and a
+    # row with no qualifying ancestor keeps a NULL anchor.
+    winners = (
+        select(kept, crown_anchors.c.crown_first_seen)
+        .outerjoin(crown_anchors, crown_anchors.c.agent_id == kept.c.agent_id)
+        .cte("ledger_winners")
+    )
 
     details_evidence = None
     if details_keys is not None:
@@ -2725,7 +2962,6 @@ async def list_eligible_ledger(
             Agent.structural_fingerprint.label("structural_fingerprint"),
             Agent.prompt_fingerprint.label("prompt_fingerprint"),
             Agent.code_embedding.label("code_embedding"),
-            Agent.normalized_source_hash.label("normalized_source_hash"),
             Agent.code_embed_model.label("code_embed_model"),
         )
     else:
@@ -2734,7 +2970,6 @@ async def list_eligible_ledger(
             null().label("structural_fingerprint"),
             null().label("prompt_fingerprint"),
             null().label("code_embedding"),
-            null().label("normalized_source_hash"),
             null().label("code_embed_model"),
         )
     family_agent = Agent.__table__.alias("family_agent")
@@ -2829,6 +3064,7 @@ async def list_eligible_ledger(
             EvaluationPayment.miner_coldkey,
             Agent.sha256,
             Agent.size_bytes,
+            Agent.normalized_source_hash.label("normalized_source_hash"),
             *sketch_columns,
             Agent.created_at.label("first_seen"),
             winners.c.status,
@@ -2848,6 +3084,7 @@ async def list_eligible_ledger(
             Score.dueling_season_id,
             Score.dueling,
             winners.c.crown_first_seen,
+            winners.c.superseded_rerun,
             *receipt_columns,
         )
         .select_from(winners)
@@ -3037,6 +3274,7 @@ async def list_eligible_ledger(
                 v9_confirmation=v9_confirmation,
                 dueling_season_id=row.dueling_season_id,
                 dueling=row.dueling,
+                superseded_rerun=bool(row.superseded_rerun),
             )
         )
     return ledger
@@ -3174,6 +3412,27 @@ async def quorum_score_rows(
     return out
 
 
+async def payout_receipt_coverage(
+    session: AsyncSession, *, bench_version: int
+) -> tuple[int, int]:
+    """Count ``(score rows, rows with a payout receipt)`` at one bench version.
+
+    Every ``scores`` row is one validator's canonical-quorum receipt (top-5
+    confirmations live in their own tables), and each is served as a ledger
+    proof once its agent reaches quorum. A payout receipt (#2661) is stored only
+    after it verified at submit, so the second count is the receipts a reader
+    would find. Read-only; backs Backroom's rollout console.
+    """
+    total, with_receipt = (
+        await session.execute(
+            select(func.count(), func.count(Score.payout_signature)).where(
+                Score.bench_version == bench_version
+            )
+        )
+    ).one()
+    return int(total), int(with_receipt)
+
+
 async def quorum_ledger_proof_rows(
     session: AsyncSession,
     agent_ids: Sequence[UUID],
@@ -3232,6 +3491,8 @@ async def quorum_ledger_proof_rows(
             Score.seed,
             Score.bench_version,
             Score.signature,
+            Score.n,
+            Score.payout_signature,
             projected_details,
         )
         .select_from(Score)
@@ -3253,6 +3514,8 @@ async def quorum_ledger_proof_rows(
                 bench_version=row.bench_version,
                 signature=row.signature,
                 details=row.details,
+                n=row.n,
+                payout_signature=row.payout_signature,
             )
         )
     return out
@@ -3301,6 +3564,7 @@ async def list_provisional_ledger(
     session: AsyncSession,
     *,
     bench_version: int | None = None,
+    active_version: int | None = None,
 ) -> list[tuple[LedgerRow, int]]:
     """Return each unfinalized owner's best partially scored submission.
 
@@ -3314,7 +3578,20 @@ async def list_provisional_ledger(
     One row per *owner*, matching how :func:`list_eligible_ledger` partitions
     the finalized board: a coldkey funding several hotkeys holds one emission
     position, so its provisional overlay must not preview several either.
+
+    ``active_version`` is the caller's already-resolved live era, so one
+    response judges close-out against the same era it reports; when omitted
+    it is read here.
+
+    A row the miner projection has closed is not provisional: it will never
+    reach quorum. Retired, terminal-failure (``scoring_failed``), withdrawn
+    (``not_queued``) and era-refused (``era_changed``) rows keep their stored
+    ``evaluating`` status, so they are excluded here, before the per-owner
+    dedupe, using the same :func:`closed_submission_statuses` the miner pages
+    use (SN-483). A partial composite on such a row would otherwise read as
+    the agent's score.
     """
+    from ditto.api_server.submission_status import closed_submission_statuses
     from ditto.db.queries.benchmark_rollout import active_bench_version
 
     canonical_version = bench_version or await active_bench_version(session)
@@ -3363,6 +3640,23 @@ async def list_provisional_ledger(
         if agent.agent_id not in by_agent:
             by_agent[agent.agent_id] = (agent, row.miner_coldkey, [])
         by_agent[agent.agent_id][2].append(row_score_view(row))
+
+    if by_agent:
+        # Close-out is what the miner sees, which is always judged against the
+        # live active era, also on a historical board's preview.
+        closed = await closed_submission_statuses(
+            session,
+            agents=[agent for agent, _coldkey, _scores in by_agent.values()],
+            active_version=(
+                active_version
+                if active_version is not None
+                else canonical_version
+                if bench_version is None
+                else await active_bench_version(session)
+            ),
+        )
+        for agent_id in closed:
+            by_agent.pop(agent_id, None)
 
     candidates: list[tuple[LedgerRow, int]] = []
     for agent, miner_coldkey, scores in by_agent.values():

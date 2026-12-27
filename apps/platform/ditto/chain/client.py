@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from contextlib import asynccontextmanager, nullcontext
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote, urlsplit
 
@@ -26,12 +27,19 @@ from ditto.chain.models import (
     ChainEpoch,
     ChainMinerEarning,
     ChainMinerEmissionReceipt,
+    ChainRegistration,
+    ChainRegistrations,
     ChainWeight,
     ChainWeightsSnapshot,
     ChainWeightVector,
     EpochSchedule,
     ExtrinsicInfo,
+    HotkeyCommitment,
+    HotkeyRegistration,
     NeuronInfo,
+    NeuronSnapshot,
+    RegistrationChange,
+    RegistrationFreshness,
     _call_args_to_dict,
 )
 from ditto.chain.treasury_read_trace import TreasuryReadTrace
@@ -52,6 +60,17 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _RECENT_NEURONS_CACHE_TTL_SECONDS = 12.0
+
+# Pylon re-reads the metagraph every 90 blocks (its soft limit of 100 less a
+# 10-block lead). A snapshot further behind the finalized head than this has
+# fallen out of that cycle, so registrations are re-read from chain storage
+# rather than waiting for a refresh that may keep reading a lagging node.
+SNAPSHOT_LAG_RECONCILE_BLOCKS = 120
+
+# A provider whose finalized block is older than this is behind the chain
+# itself: its storage cannot prove a hotkey unregistered while another
+# provider may be current.
+_CHAIN_HEAD_MAX_AGE_SECONDS = 120.0
 
 
 # --- Substrate WebSocket URLs (used only for the Pylon events gap) ---
@@ -74,6 +93,8 @@ _OWNER_STORAGE = "Owner"
 _SUBNET_OWNER_HOTKEY_STORAGE = "SubnetOwnerHotkey"
 _KEYS_STORAGE = "Keys"
 _WEIGHTS_STORAGE = "Weights"
+_COMMITMENTS_MODULE = "Commitments"
+_COMMITMENT_OF_STORAGE = "CommitmentOf"
 _TIMESTAMP_MODULE = "Timestamp"
 _TIMESTAMP_NOW_STORAGE = "Now"
 
@@ -188,9 +209,19 @@ class ChainClient:
         self._config = config
         self._pylon: AsyncPylonClient | None = None
         self._recent_neurons_lock = asyncio.Lock()
-        self._recent_neurons_cache: dict[int, tuple[float, tuple[NeuronInfo, ...]]] = {}
-        self._recent_neurons_flights: dict[int, asyncio.Task[list[NeuronInfo]]] = {}
+        self._recent_neurons_cache: dict[int, tuple[float, NeuronSnapshot]] = {}
+        self._recent_neurons_flights: dict[int, asyncio.Task[NeuronSnapshot]] = {}
+        # Registrations read from chain storage, newest per netuid. They replace
+        # a snapshot's uid/hotkey/coldkey until Pylon catches up to their block.
+        self._chain_registrations_lock = asyncio.Lock()
+        self._chain_registrations: dict[int, tuple[float, ChainRegistrations]] = {}
+        self._chain_registration_flights: dict[
+            int, asyncio.Task[ChainRegistrations]
+        ] = {}
+        self._metagraph_lag_checks: dict[int, asyncio.Task[None]] = {}
+        self._metagraph_lag_checked_at: dict[int, float] = {}
         self._clock = time.monotonic
+        self._wall_clock = time.time
 
     def _new_treasury_substrate(
         self, *, archive: bool = False, url: str | None = None
@@ -244,13 +275,21 @@ class ChainClient:
         tb: TracebackType | None,
     ) -> None:
         """Close the underlying Pylon client."""
-        flights = tuple(self._recent_neurons_flights.values())
+        flights = (
+            *self._recent_neurons_flights.values(),
+            *self._chain_registration_flights.values(),
+            *self._metagraph_lag_checks.values(),
+        )
         for flight in flights:
             flight.cancel()
         if flights:
             await asyncio.gather(*flights, return_exceptions=True)
         self._recent_neurons_flights.clear()
         self._recent_neurons_cache.clear()
+        self._chain_registration_flights.clear()
+        self._chain_registrations.clear()
+        self._metagraph_lag_checks.clear()
+        self._metagraph_lag_checked_at.clear()
         if self._pylon is not None:
             await self._pylon.__aexit__(exc_type, exc, tb)
             self._pylon = None
@@ -264,7 +303,11 @@ class ChainClient:
     # --- Neuron discovery ---
 
     async def get_recent_neurons(self, netuid: int) -> list[NeuronInfo]:
-        """Fetch the current metagraph from Pylon's cached recent-neurons endpoint.
+        """Fetch the subnet's current neurons.
+
+        Pylon's cached recent-neurons snapshot, with each uid's hotkey and
+        coldkey taken from a newer chain-storage read when one is held (see
+        :meth:`get_neuron_snapshot`).
 
         Args:
             netuid: Subnet netuid to fetch.
@@ -276,6 +319,30 @@ class ChainClient:
             ChainConnectionError: When Pylon is unreachable or returns an error.
             ChainTimeoutError: When the request exceeds the configured timeout.
         """
+        return list((await self.get_neuron_snapshot(netuid)).neurons)
+
+    async def get_neuron_snapshot(self, netuid: int) -> NeuronSnapshot:
+        """Pylon's recent-neurons snapshot and the chain block it describes.
+
+        Pylon re-reads the metagraph on its own schedule over one long-lived
+        node connection and ages the cache by when it wrote it, so a refresh
+        that reads a lagging node is served as fresh: a re-registered uid can
+        keep its previous hotkey for hours. The snapshot's block is therefore
+        compared with a fresh finalized head (see
+        :attr:`ChainConfig.metagraph_lag_check_seconds`), and registrations
+        read from chain storage at a newer block replace the snapshot's.
+
+        Raises:
+            ChainConnectionError: When Pylon is unreachable or returns an error.
+            ChainTimeoutError: When the request exceeds the configured timeout.
+        """
+        snapshot = await self._pylon_neuron_snapshot(netuid)
+        self._schedule_metagraph_lag_check(netuid, snapshot.block)
+        cached = self._chain_registrations.get(netuid)
+        return snapshot.with_registrations(cached[1] if cached else None)
+
+    async def _pylon_neuron_snapshot(self, netuid: int) -> NeuronSnapshot:
+        """Pylon's recent-neurons snapshot, shared for one block."""
         self._ensure_pylon()
         now = self._clock()
         async with self._recent_neurons_lock:
@@ -284,7 +351,7 @@ class ChainClient:
                 cached is not None
                 and now - cached[0] < _RECENT_NEURONS_CACHE_TTL_SECONDS
             ):
-                return list(cached[1])
+                return cached[1]
 
             flight = self._recent_neurons_flights.get(netuid)
             if flight is None:
@@ -296,9 +363,9 @@ class ChainClient:
 
         # A disconnected request must not cancel the shared Pylon refresh for
         # every other waiter. The Pylon client retains its own request timeout.
-        return list(await asyncio.shield(flight))
+        return await asyncio.shield(flight)
 
-    async def _refresh_recent_neurons(self, netuid: int) -> list[NeuronInfo]:
+    async def _refresh_recent_neurons(self, netuid: int) -> NeuronSnapshot:
         """Fetch and translate one shared recent-neurons snapshot."""
         pylon = self._ensure_pylon()
         try:
@@ -308,45 +375,356 @@ class ChainClient:
                 raise _translate_pylon_error(
                     e, f"get_recent_neurons(netuid={netuid})"
                 ) from e
-            neurons = [
-                NeuronInfo.from_pylon(neuron, hotkey=hotkey)
-                for hotkey, neuron in response.neurons.items()
-            ]
+            block = int(response.block.number)
+            snapshot = NeuronSnapshot(
+                block=block,
+                neurons=tuple(
+                    NeuronInfo.from_pylon(neuron, hotkey=hotkey)
+                    for hotkey, neuron in response.neurons.items()
+                ),
+                observed_at=datetime.now(UTC),
+                registrations_block=block,
+            )
             async with self._recent_neurons_lock:
-                self._recent_neurons_cache[netuid] = (
-                    self._clock(),
-                    tuple(neurons),
-                )
-            return neurons
+                self._recent_neurons_cache[netuid] = (self._clock(), snapshot)
+            return snapshot
         finally:
             async with self._recent_neurons_lock:
                 current = asyncio.current_task()
                 if self._recent_neurons_flights.get(netuid) is current:
                     self._recent_neurons_flights.pop(netuid, None)
 
+    async def get_hotkey_registration(
+        self, hotkey: str, netuid: int, *, confirm_absence: bool = True
+    ) -> HotkeyRegistration:
+        """Return whether ``hotkey`` is registered on ``netuid``, with evidence.
+
+        The metagraph snapshot answers for a hotkey it contains. A hotkey it
+        lacks is looked up in chain storage at a fresh finalized head before
+        it is reported unregistered, because the snapshot can trail the chain
+        by far more than Pylon's refresh interval. That read is shared for one
+        block and also replaces every re-registered uid in what other
+        consumers see. ``confirm_absence=False`` answers from the snapshot
+        alone, for callers that have not authenticated the hotkey.
+
+        Raises:
+            ChainConnectionError: When Pylon, or every chain provider needed
+                to confirm an absence, is unreachable.
+            ChainTimeoutError: When those reads time out.
+        """
+        snapshot = await self.get_neuron_snapshot(netuid)
+        neuron = snapshot.neuron(hotkey)
+        if neuron is not None or not confirm_absence:
+            return HotkeyRegistration(
+                hotkey=hotkey,
+                netuid=netuid,
+                uid=None if neuron is None else neuron.uid,
+                coldkey=None if neuron is None else neuron.coldkey,
+                snapshot_block=snapshot.block,
+            )
+        chain = await self._fresh_chain_registrations(netuid)
+        # A read no newer than what the snapshot already reflects cannot
+        # contradict it: a hotkey it still lists has since been replaced.
+        entry = (
+            chain.lookup(hotkey) if chain.block > snapshot.registrations_block else None
+        )
+        if entry is not None:
+            lag = chain.block - snapshot.block
+            logger.log(
+                logging.WARNING
+                if lag > SNAPSHOT_LAG_RECONCILE_BLOCKS
+                else logging.INFO,
+                "hotkey %s holds uid %s on netuid=%s at block %s but is absent "
+                "from Pylon's recent-neurons snapshot at block %s (%s blocks behind)",
+                hotkey,
+                entry.uid,
+                netuid,
+                chain.block,
+                snapshot.block,
+                lag,
+            )
+        return HotkeyRegistration(
+            hotkey=hotkey,
+            netuid=netuid,
+            uid=None if entry is None else entry.uid,
+            coldkey=None if entry is None else entry.coldkey,
+            snapshot_block=snapshot.block,
+            chain_block=chain.block,
+        )
+
     async def is_registered(self, hotkey: str, netuid: int) -> bool:
         """Return ``True`` iff ``hotkey`` is registered on ``netuid``.
 
-        Walks the latest :meth:`get_recent_neurons` response. The Pylon
-        cache is one block stale at worst (~12 s), acceptable for
-        registration checks at HTTP-request scope.
+        See :meth:`get_hotkey_registration`: a snapshot miss is confirmed in
+        chain storage before this returns ``False``.
 
         Raises:
-            ChainConnectionError: When Pylon is unreachable.
+            ChainConnectionError: When Pylon or the chain is unreachable.
             ChainTimeoutError: When the request exceeds the configured timeout.
         """
-        neurons = await self.get_recent_neurons(netuid)
-        return any(n.hotkey == hotkey for n in neurons)
+        return (await self.get_hotkey_registration(hotkey, netuid)).registered
 
     async def get_registered_coldkey(self, hotkey: str, netuid: int) -> str | None:
         """Return the current coldkey owner when ``hotkey`` is registered.
 
-        This uses the same recent-neurons snapshot as :meth:`is_registered`, so
-        pre-payment policy checks can bind to ownership without a second chain
-        backend or trusting a miner-supplied coldkey.
+        Same answer as :meth:`is_registered`, so pre-payment policy checks can
+        bind to ownership without trusting a miner-supplied coldkey.
         """
-        neurons = await self.get_recent_neurons(netuid)
-        return next((n.coldkey for n in neurons if n.hotkey == hotkey), None)
+        return (await self.get_hotkey_registration(hotkey, netuid)).coldkey
+
+    async def get_registration_freshness(self, netuid: int) -> RegistrationFreshness:
+        """Pylon's snapshot height against a fresh finalized head, for operators.
+
+        Reads Pylon's cached snapshot and one finalized header; never triggers
+        a chain-storage registration read. A failed header read is reported
+        rather than raised so the snapshot's own height stays visible.
+        """
+        snapshot = await self._pylon_neuron_snapshot(netuid)
+        try:
+            finalized_block: int | None = (await self.get_finalized_block()).number
+            finalized_block_error = None
+        except ChainError as e:
+            finalized_block = None
+            finalized_block_error = self._safe_rpc_error(e)[:300]
+        cached = self._chain_registrations.get(netuid)
+        chain = cached[1] if cached else None
+        serving = snapshot.with_registrations(chain)
+        pylon_hotkeys = {n.uid: n.hotkey for n in snapshot.neurons}
+        serving_hotkeys = {n.uid: n.hotkey for n in serving.neurons}
+        changes = tuple(
+            RegistrationChange(
+                uid=uid,
+                pylon_hotkey=pylon_hotkeys.get(uid),
+                chain_hotkey=serving_hotkeys.get(uid),
+            )
+            for uid in sorted(pylon_hotkeys.keys() | serving_hotkeys.keys())
+            if pylon_hotkeys.get(uid) != serving_hotkeys.get(uid)
+        )
+        return RegistrationFreshness(
+            netuid=netuid,
+            snapshot_block=snapshot.block,
+            snapshot_observed_at=snapshot.observed_at,
+            finalized_block=finalized_block,
+            finalized_block_error=finalized_block_error,
+            chain_registrations=chain,
+            serving_registrations_block=serving.registrations_block,
+            changes=changes,
+        )
+
+    def _schedule_metagraph_lag_check(self, netuid: int, snapshot_block: int) -> None:
+        """Start a background height check when one is due; never delays a read."""
+        interval = self._config.metagraph_lag_check_seconds
+        if interval is None or netuid in self._metagraph_lag_checks:
+            return
+        now = self._clock()
+        checked_at = self._metagraph_lag_checked_at.get(netuid)
+        if checked_at is not None and now - checked_at < interval:
+            return
+        self._metagraph_lag_checked_at[netuid] = now
+        task = asyncio.create_task(
+            self._check_metagraph_lag(netuid, snapshot_block),
+            name=f"metagraph-lag-check-{netuid}",
+        )
+        self._metagraph_lag_checks[netuid] = task
+
+        def _forget(done: asyncio.Task[None]) -> None:
+            if self._metagraph_lag_checks.get(netuid) is done:
+                del self._metagraph_lag_checks[netuid]
+
+        task.add_done_callback(_forget)
+
+    async def _check_metagraph_lag(self, netuid: int, snapshot_block: int) -> None:
+        """Re-read registrations from chain storage when the snapshot trails."""
+        try:
+            head = await self.get_finalized_block()
+            cached = self._chain_registrations.get(netuid)
+            current = max(snapshot_block, cached[1].block if cached else 0)
+            if head.number - current <= SNAPSHOT_LAG_RECONCILE_BLOCKS:
+                return
+            logger.warning(
+                "Pylon recent-neurons snapshot for netuid=%s is at block %s, "
+                "%s blocks behind finalized block %s; reading registrations "
+                "from chain storage",
+                netuid,
+                snapshot_block,
+                head.number - snapshot_block,
+                head.number,
+            )
+            await self._fresh_chain_registrations(netuid)
+        except Exception as e:  # noqa: BLE001 - a background check must not surface
+            logger.warning(
+                "metagraph lag check for netuid=%s failed: %s",
+                netuid,
+                self._safe_rpc_error(e),
+            )
+
+    async def _fresh_chain_registrations(self, netuid: int) -> ChainRegistrations:
+        """Chain-storage registrations no older than one block, shared."""
+        now = self._clock()
+        async with self._chain_registrations_lock:
+            cached = self._chain_registrations.get(netuid)
+            if (
+                cached is not None
+                and now - cached[0] < _RECENT_NEURONS_CACHE_TTL_SECONDS
+            ):
+                return cached[1]
+            flight = self._chain_registration_flights.get(netuid)
+            if flight is None:
+                flight = asyncio.create_task(
+                    self._refresh_chain_registrations(netuid),
+                    name=f"chain-registrations-{netuid}",
+                )
+                self._chain_registration_flights[netuid] = flight
+        # Shielded for the same reason as the Pylon refresh: one caller's
+        # disconnect must not cancel the read every other waiter shares.
+        return await asyncio.shield(flight)
+
+    async def _refresh_chain_registrations(self, netuid: int) -> ChainRegistrations:
+        """Read registrations once and keep the newest read seen."""
+        try:
+            chain = await self.read_chain_registrations(netuid)
+            async with self._chain_registrations_lock:
+                cached = self._chain_registrations.get(netuid)
+                # A provider behind an earlier read must not roll it back.
+                if cached is None or chain.block >= cached[1].block:
+                    self._chain_registrations[netuid] = (self._clock(), chain)
+                else:
+                    chain = cached[1]
+            return chain
+        finally:
+            async with self._chain_registrations_lock:
+                current = asyncio.current_task()
+                if self._chain_registration_flights.get(netuid) is current:
+                    self._chain_registration_flights.pop(netuid, None)
+
+    async def read_chain_registrations(self, netuid: int) -> ChainRegistrations:
+        """Read every uid's hotkey and owner coldkey at a fresh finalized head.
+
+        One ``Keys`` map and one batched ``Owner`` read at a single finalized
+        block hash, on a new connection to each provider in the epoch
+        schedule's order. A provider whose finalized block is more than two
+        minutes old, or whose block time cannot be read, is not shown current
+        and is passed over; when no provider that answered is current, the
+        newest answer is returned.
+
+        Raises:
+            ChainConnectionError: When no provider returned a registration map.
+            ChainTimeoutError: When every provider timed out.
+        """
+        failures: list[tuple[str, Exception]] = []
+        behind: ChainRegistrations | None = None
+        urls = tuple(
+            dict.fromkeys((*self._historical_substrate_urls(), self._substrate_url()))
+        )
+        for url in urls:
+            provider = urlsplit(url).hostname or "configured archive"
+            try:
+                async with asyncio.timeout(self._config.archive_rpc_timeout_seconds):
+                    chain = await self._read_chain_registrations_from(
+                        url, provider, netuid
+                    )
+            except Exception as error:
+                failures.append((provider, error))
+                logger.warning(
+                    "chain registration read failed provider=%s error=%s",
+                    provider,
+                    self._safe_rpc_error(error),
+                )
+                continue
+            age = chain.head_age_seconds(self._wall_clock())
+            if age is not None and age <= _CHAIN_HEAD_MAX_AGE_SECONDS:
+                return chain
+            if age is None:
+                logger.warning(
+                    "chain registration read provider=%s gave no block time; "
+                    "finalized block %s cannot be shown current",
+                    provider,
+                    chain.block,
+                )
+            else:
+                logger.warning(
+                    "chain registration read provider=%s is behind: finalized "
+                    "block %s is %.0fs old",
+                    provider,
+                    chain.block,
+                    age,
+                )
+            if behind is None or chain.block > behind.block:
+                behind = chain
+        if behind is not None:
+            return behind
+        summary = "; ".join(
+            f"{provider}: {self._safe_rpc_error(error)}" for provider, error in failures
+        )
+        if failures and all(
+            isinstance(error, (TimeoutError, ChainTimeoutError))
+            for _, error in failures
+        ):
+            raise ChainTimeoutError(
+                f"read_chain_registrations({netuid}) timed out: {summary}"
+            )
+        raise ChainConnectionError(
+            f"read_chain_registrations({netuid}) failed: {summary}"
+        )
+
+    async def _read_chain_registrations_from(
+        self, url: str, provider: str, netuid: int
+    ) -> ChainRegistrations:
+        """Read one provider's registrations at its own finalized head."""
+        async with self._new_treasury_substrate(url=url) as substrate:
+            block_hash = await substrate.get_chain_finalised_head()
+            header = await substrate.get_block_header(block_hash=block_hash)
+            block = _block_number_from_header(header)
+            block_timestamp = await self._read_block_timestamp(substrate, block_hash)
+            key_map = await substrate.query_map(
+                module=_SUBTENSOR_MODULE,
+                storage_function=_KEYS_STORAGE,
+                params=[netuid],
+                block_hash=block_hash,
+                fully_exhaust=True,
+            )
+            hotkeys = sorted(
+                [(int(uid), str(hotkey)) async for uid, hotkey in key_map if hotkey]
+            )
+            if not hotkeys:
+                # An empty map is a wrong netuid or a failed read, never proof
+                # that no hotkey is registered.
+                raise ChainConnectionError(
+                    f"no registrations for netuid={netuid} at block {block}"
+                )
+            storage_keys = [
+                await substrate.create_storage_key(
+                    _SUBTENSOR_MODULE, _OWNER_STORAGE, [hotkey], block_hash
+                )
+                for _, hotkey in hotkeys
+            ]
+            owners = {
+                key.to_hex(): _unwrap_substrate_value(value)
+                for key, value in await substrate.query_multi(
+                    storage_keys, block_hash=block_hash
+                )
+            }
+        # Every registered hotkey has an owner. A missing one is a partial
+        # read, and an empty coldkey would merge unrelated owners downstream.
+        missing = sum(1 for key in storage_keys if not owners.get(key.to_hex()))
+        if missing:
+            raise ChainConnectionError(
+                f"owner read missing {missing} of {len(hotkeys)} hotkeys for "
+                f"netuid={netuid} at block {block}"
+            )
+        return ChainRegistrations(
+            netuid=netuid,
+            block=block,
+            block_timestamp=block_timestamp,
+            provider=provider,
+            observed_at=datetime.now(UTC),
+            registrations=tuple(
+                ChainRegistration(
+                    uid=uid, hotkey=hotkey, coldkey=str(owners[key.to_hex()])
+                )
+                for (uid, hotkey), key in zip(hotkeys, storage_keys, strict=True)
+            ),
+        )
 
     # --- Block + extrinsic reads ---
 
@@ -469,6 +847,52 @@ class ChainClient:
             )
         raise ChainConnectionError(
             f"get_extrinsic_at_block_hash({block_hash}) failed: "
+            f"{summary or 'no archive endpoint configured'}"
+        )
+
+    async def get_block_extrinsics(
+        self, block_number: int, block_hash: str
+    ) -> list[ExtrinsicInfo]:
+        """Read every extrinsic in ``block_hash`` from Substrate archive/live RPC."""
+        from async_substrate_interface import AsyncSubstrateInterface
+
+        failures: list[tuple[str, Exception]] = []
+        urls = tuple(
+            dict.fromkeys((*self._historical_substrate_urls(), self._substrate_url()))
+        )
+        for url in urls:
+            provider = urlsplit(url).hostname or "configured archive"
+            try:
+                async with asyncio.timeout(self._config.archive_rpc_timeout_seconds):
+                    async with AsyncSubstrateInterface(url=url) as substrate:
+                        block = await substrate.get_block(block_hash=block_hash)
+            except Exception as error:
+                failures.append((provider, error))
+                logger.warning(
+                    "block extrinsics read failed provider=%s block=%s error=%s",
+                    provider,
+                    block_hash,
+                    self._safe_rpc_error(error),
+                )
+                continue
+            extrinsics = (block or {}).get("extrinsics")
+            if not extrinsics:
+                failures.append((provider, RuntimeError("block body unavailable")))
+                continue
+            return [
+                _extrinsic_info_from_substrate(raw, block_number, index)
+                for index, raw in enumerate(extrinsics)
+            ]
+
+        summary = "; ".join(
+            f"{provider}: {self._safe_rpc_error(error)}" for provider, error in failures
+        )
+        if failures and all(isinstance(error, TimeoutError) for _, error in failures):
+            raise ChainTimeoutError(
+                f"get_block_extrinsics({block_hash}) timed out: {summary}"
+            )
+        raise ChainConnectionError(
+            f"get_block_extrinsics({block_hash}) failed: "
             f"{summary or 'no archive endpoint configured'}"
         )
 
@@ -977,6 +1401,7 @@ class ChainClient:
             vectors=tuple(vectors),
             epoch=epoch,
             block_timestamp=block_timestamp,
+            registered_hotkeys=frozenset(hotkeys.values()),
         )
 
     async def get_miner_emission_receipt(
@@ -1330,6 +1755,7 @@ class ChainClient:
                     tuple(vectors),
                     tuple(last_updates),
                     tuple(timestamps),
+                    registered_hotkeys=tuple(sorted(hotkeys.values())),
                 )
         except ChainEmissionReceiptUnavailable:
             raise
@@ -1594,13 +2020,87 @@ class ChainClient:
 
     # --- Success status (Pylon gap) ---
 
+    async def get_extrinsic_events(
+        self, block_hash: str, extrinsic_index: int
+    ) -> list[dict[str, Any]]:
+        """Read finalized ``System.Events`` records for one extrinsic index.
+
+        Pylon does not surface extrinsic events; this fills that gap via
+        ``async-substrate-interface`` against the configured archive failover
+        list. Fails closed with :class:`ExtrinsicNotFoundError` unless a
+        ``System.ExtrinsicSuccess`` or ``System.ExtrinsicFailed`` event is
+        present for ``extrinsic_index`` at ``block_hash``.
+
+        Args:
+            block_hash: Canonical block hash containing the extrinsic.
+            extrinsic_index: Zero-based index of the extrinsic within the block.
+
+        Returns:
+            All event records emitted during ``ApplyExtrinsic(extrinsic_index)``
+            in emission order.
+
+        Raises:
+            ExtrinsicNotFoundError: When neither ``ExtrinsicSuccess`` nor
+                ``ExtrinsicFailed`` is found for ``extrinsic_index``.
+            ChainConnectionError: When no archive node can serve the block.
+            ChainTimeoutError: When every archive query times out.
+        """
+        from async_substrate_interface import AsyncSubstrateInterface
+
+        try:
+            events = await self._query_historical_storage(
+                AsyncSubstrateInterface,
+                module=_SYSTEM_MODULE,
+                storage_function="Events",
+                block_hash=block_hash,
+            )
+        except TimeoutError as e:
+            raise ChainTimeoutError(
+                f"get_extrinsic_events({block_hash}, {extrinsic_index}) timed out"
+            ) from e
+        except Exception as e:
+            raise ChainConnectionError(
+                f"get_extrinsic_events({block_hash}, {extrinsic_index}) failed: "
+                f"{self._safe_rpc_error(e)}"
+            ) from e
+
+        matched: list[dict[str, Any]] = []
+        has_terminal_event = False
+        for record in _iter_event_records(events):
+            # async-substrate-interface returns flat dicts with ``phase`` (str)
+            # and ``extrinsic_idx`` (int | None); also accept dict phases
+            # ``{"ApplyExtrinsic": idx}``.
+            phase = record.get("phase")
+            if isinstance(phase, dict):
+                idx = phase.get(_APPLY_EXTRINSIC_PHASE)
+            elif phase == _APPLY_EXTRINSIC_PHASE:
+                idx = record.get("extrinsic_idx")
+            else:
+                continue
+            if type(idx) is not int or idx != extrinsic_index:
+                continue
+            matched.append(record)
+            module_id, event_id = _event_identity(record)
+            if module_id == _SYSTEM_MODULE and event_id in (
+                _EXTRINSIC_SUCCESS_EVENT,
+                _EXTRINSIC_FAILED_EVENT,
+            ):
+                has_terminal_event = True
+
+        if not has_terminal_event:
+            raise ExtrinsicNotFoundError(
+                f"no ExtrinsicSuccess/Failed event for index {extrinsic_index} "
+                f"at block {block_hash}"
+            )
+        return matched
+
     async def check_extrinsic_success(
         self, block_hash: str, extrinsic_index: int
     ) -> bool:
         """Read ``system.Events`` at ``block_hash`` to resolve extrinsic success.
 
         Pylon does NOT surface ``system.ExtrinsicSuccess`` / ``ExtrinsicFailed``
-        events; this method fills that gap via ``async-substrate-interface``.
+        events; this method fills that gap via :meth:`get_extrinsic_events`.
         The main caller is ``ditto.api.payment_verifier``, which uses this to
         confirm a miner's upload-payment extrinsic actually executed
         successfully on chain after Pylon has confirmed its call args.
@@ -1620,41 +2120,18 @@ class ChainClient:
             ChainConnectionError: When the substrate node is unreachable.
             ChainTimeoutError: When the events query exceeds its timeout.
         """
-        from async_substrate_interface import AsyncSubstrateInterface
-
-        try:
-            events = await self._query_historical_storage(
-                AsyncSubstrateInterface,
-                module=_SYSTEM_MODULE,
-                storage_function="Events",
-                block_hash=block_hash,
-            )
-        except TimeoutError as e:
-            raise ChainTimeoutError(
-                f"check_extrinsic_success({block_hash}, {extrinsic_index}) timed out"
-            ) from e
-        except Exception as e:
-            raise ChainConnectionError(
-                f"check_extrinsic_success({block_hash}, {extrinsic_index}) failed: "
-                f"{self._safe_rpc_error(e)}"
-            ) from e
-
-        for record in _iter_event_records(events):
-            # Each record from async-substrate-interface is a flat dict with
-            # ``phase`` (str), ``extrinsic_idx`` (int | None), ``module_id``,
-            # ``event_id``, plus nested ``event`` data we don't need here.
-            if record.get("phase") != _APPLY_EXTRINSIC_PHASE:
+        records = await self.get_extrinsic_events(block_hash, extrinsic_index)
+        saw_success = False
+        for record in records:
+            module_id, event_id = _event_identity(record)
+            if module_id != _SYSTEM_MODULE:
                 continue
-            if record.get("extrinsic_idx") != extrinsic_index:
-                continue
-            if record.get("module_id") != _SYSTEM_MODULE:
-                continue
-            event_id = record.get("event_id")
-            if event_id == _EXTRINSIC_SUCCESS_EVENT:
-                return True
             if event_id == _EXTRINSIC_FAILED_EVENT:
                 return False
-
+            if event_id == _EXTRINSIC_SUCCESS_EVENT:
+                saw_success = True
+        if saw_success:
+            return True
         raise ExtrinsicNotFoundError(
             f"no ExtrinsicSuccess/Failed event for index {extrinsic_index} "
             f"at block {block_hash}"
@@ -1710,6 +2187,51 @@ class ChainClient:
             )
         return str(coldkey)
 
+    async def get_hotkey_commitment(
+        self, hotkey: str, netuid: int
+    ) -> HotkeyCommitment | None:
+        """Read ``Commitments.CommitmentOf(netuid, hotkey)`` at the finalized head.
+
+        The model_context competition reads a miner's ``dcpm1:`` commitment
+        and its block (the submission's priority). ``None`` when the hotkey
+        has no commitment on ``netuid``.
+
+        Raises:
+            ChainConnectionError: When no provider answers.
+            ChainTimeoutError: When every provider times out.
+        """
+        from async_substrate_interface import AsyncSubstrateInterface
+
+        head = await self.get_finalized_block()
+        try:
+            result = await self._query_historical_storage(
+                AsyncSubstrateInterface,
+                module=_COMMITMENTS_MODULE,
+                storage_function=_COMMITMENT_OF_STORAGE,
+                params=[netuid, hotkey],
+                block_hash=head.hash,
+            )
+        except TimeoutError as e:
+            raise ChainTimeoutError(
+                f"get_hotkey_commitment({hotkey}, {netuid}) timed out"
+            ) from e
+        except Exception as e:
+            raise ChainConnectionError(
+                f"get_hotkey_commitment({hotkey}, {netuid}) failed: "
+                f"{self._safe_rpc_error(e)}"
+            ) from e
+        decoded = decode_commitment_registration(_unwrap_substrate_value(result))
+        if decoded is None:
+            return None
+        block, data = decoded
+        return HotkeyCommitment(
+            hotkey=hotkey,
+            netuid=netuid,
+            block=block,
+            data=data,
+            read_at_block=head.number,
+        )
+
     async def get_block_timestamp(self, block_hash: str) -> int:
         """Read ``Timestamp.Now`` at ``block_hash`` and return seconds.
 
@@ -1731,6 +2253,10 @@ class ChainClient:
             ChainConnectionError: When the substrate node is unreachable.
             ChainTimeoutError: When the query exceeds its timeout.
         """
+        return (await self.get_block_timestamp_ms(block_hash)) // 1000
+
+    async def get_block_timestamp_ms(self, block_hash: str) -> int:
+        """Keep native precision for comparing custody intent and execution."""
         from async_substrate_interface import AsyncSubstrateInterface
 
         try:
@@ -1754,9 +2280,7 @@ class ChainClient:
             raise ExtrinsicNotFoundError(
                 f"no Timestamp.Now entry at block {block_hash}"
             )
-        # Substrate ``pallet_timestamp`` stores milliseconds. Convert to
-        # seconds at the boundary so downstream code never sees ms.
-        return int(raw) // 1000
+        return int(raw)
 
     def _substrate_url(self) -> str:
         """Resolve substrate WebSocket URL for the configured network identifier."""
@@ -1956,8 +2480,70 @@ def _iter_event_records(events: Any) -> list[dict[str, Any]]:
         return []
     value = getattr(events, "value", events)
     if isinstance(value, list):
-        return [dict(r) for r in value if isinstance(r, dict)]
+        records: list[dict[str, Any]] = []
+        for item in value:
+            rec = getattr(item, "value", item)
+            if isinstance(rec, dict):
+                records.append(dict(rec))
+        return records
     return []
+
+
+def _event_identity(record: dict[str, Any]) -> tuple[str, str]:
+    """Return ``(module_id, event_id)`` from a flat or nested event record."""
+    nested = record.get("event")
+    src = nested if isinstance(nested, dict) else {}
+    module_id = str(record.get("module_id") or src.get("module_id") or "")
+    event_id = str(record.get("event_id") or src.get("event_id") or "")
+    return module_id, event_id
+
+
+def _commitment_bytes(raw: Any) -> bytes | None:
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw)
+    if isinstance(raw, str):
+        try:
+            return bytes.fromhex(raw.removeprefix("0x"))
+        except ValueError:
+            return None
+    if isinstance(raw, (list, tuple)) and all(
+        type(b) is int and 0 <= b <= 255 for b in raw
+    ):
+        return bytes(raw)
+    return None
+
+
+def decode_commitment_registration(value: Any) -> tuple[int, bytes] | None:
+    """``(block, first field bytes)`` from a decoded ``CommitmentOf`` value.
+
+    The pallet stores ``Registration { deposit, block, info: CommitmentInfo
+    { fields: [Data] } }``; ``async-substrate-interface`` decodes ``Data::RawN``
+    as ``{"RawN": "0x..."}`` (as ``bittensor``'s ``decode_metadata`` reads
+    it), sometimes with the field list wrapped once more. Any other shape, or
+    a non-``Raw`` first field, reads as empty data at the stamped block.
+    """
+    if not isinstance(value, dict):
+        return None
+    block = value.get("block")
+    if type(block) is not int or block < 0:
+        return None
+    info = value.get("info")
+    fields = info.get("fields") if isinstance(info, dict) else None
+    while (
+        isinstance(fields, (list, tuple))
+        and len(fields) == 1
+        and isinstance(fields[0], (list, tuple))
+    ):
+        fields = fields[0]
+    if not isinstance(fields, (list, tuple)) or not fields:
+        return block, b""
+    first = fields[0]
+    if isinstance(first, dict) and len(first) == 1:
+        key, raw = next(iter(first.items()))
+        if str(key).startswith("Raw"):
+            data = _commitment_bytes(raw)
+            return block, data if data is not None else b""
+    return block, b""
 
 
 def _unwrap_substrate_value(result: Any) -> Any:

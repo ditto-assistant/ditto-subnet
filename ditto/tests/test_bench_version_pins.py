@@ -420,3 +420,18 @@ def test_dashboard_types_mirror_the_confirmable_epochs() -> None:
         assert unions, f"{path.name} has no bench_version union"
         for union in unions:
             assert _int_set(union) == expected, f"{path.name}: {union!r} is stale"
+
+
+def test_builtin_oracle_version_matches_the_scorer() -> None:
+    """Platform counts only answers of ``BUILTIN_ORACLE_VERSION``. The scorer
+    refuses a job for any version but its own, so the two move together."""
+    root = Path(__file__).resolve().parents[2]
+    scorer = root / "services/dittobench-api/internal/frontieroracle/oracle.go"
+    version = re.search(r"^\tVersion = (\d+)$", scorer.read_text(), re.M)
+    assert version is not None
+    for package in (root, root / "apps/platform"):
+        source = package / "ditto/api_models/generator_round_validator.py"
+        pinned = re.search(
+            r"^BUILTIN_ORACLE_VERSION = (\d+)$", source.read_text(), re.M
+        )
+        assert pinned is not None and pinned[1] == version[1], source

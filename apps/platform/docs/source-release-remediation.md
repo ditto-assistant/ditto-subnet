@@ -33,14 +33,30 @@ already downloaded or invalidate issued URLs before their TTL expires.
    weight-setting events invalidate the old binding even when vector values
    happen to be identical. `LastUpdate` is not used as submission provenance:
    it advances on commit and can refer to a newer pending vector.
-5. At a successful distribution, more than two thirds of effective active,
-   permitted validator stake must support the same exact submission. The
-   comparison uses conservative bounds for the chain's quantized stake values;
-   unknown or conflicting provenance cannot count as supporting stake. The
-   miner must actually receive positive incentive equal to the greatest miner
-   payout that tempo. Exact payout ties qualify; a positive tail allocation
-   alone does not. Owner and owner-associated recycled/burned incentives do
-   not count as paid miner earnings.
+5. At a successful distribution, the exact submission must prove both
+   cryptographic attribution and a >2/3 on-chain supermajority using
+   conservative `q +/- 1` bounds for the chain's quantized stake values, with
+   unknown evidence and even `q = 0` validators kept in the denominator:
+   - Either strictly more than two thirds (`> 2/3`) of effective active,
+     permitted validator stake holds verified signed receipts backing the same
+     exact `(agent_id, artifact_sha256, miner_hotkey)`; OR
+   - Strictly more than half (`> 1/2`, `attributed_lower > attributed_other_upper`)
+     of effective active, permitted validator stake holds verified signed
+     receipts backing that exact submission — which uniquely identifies at most
+     one submission per tempo and controls Bittensor Yuma consensus at
+     `kappa = 0.5` — AND adding unattributed electorate voters (`stake_u16 > 0`,
+     no verified receipt of their own; explicit dissenting receipts never
+     corroborate) whose consumed on-chain weight vector places maximal
+     non-owner weight on the same winning `miner_hotkey` (with any tied maximal
+     destinations also earning maximal payout) reaches strictly more than two
+     thirds (`> 2/3`) of effective stake. This keeps external weight-copying
+     validators that do not submit Platform receipts from deadlocking source
+     releases while preventing any minority (`<= 1/2`) or dissenting split from
+     confirming a submission.
+   The miner must actually receive positive incentive equal to the greatest
+   miner payout that tempo. Exact payout ties qualify; a positive tail
+   allocation alone does not. Owner and owner-associated recycled/burned
+   incentives do not count as paid miner earnings.
 6. Every public source path uses the verified emission timestamp plus the
    current 48-hour policy delay. Existing score-quorum and eligible-status
    checks still apply. Legacy `weight_confirmed_at` rows are never converted

@@ -27,6 +27,14 @@ export interface EmissionRecipient {
    * holds this slot while its review is open and validators burn the share
    * instead of reassigning it. Absent means paid. */
   paid?: boolean;
+  /** Clean-board burn (#2911): whether this exact artifact passed operator
+   * board review. Absent when the policy was not evaluated. */
+  attested?: boolean | null;
+  /** The slot fraction the policy leaves unpaid (absent means 0). Published
+   * in shadow too; only `clean_board_mode: "enforce"` applies it. */
+  unpaid_fraction?: number | null;
+  /** The slot fraction validators actually pay (absent means 1). */
+  paid_fraction?: number | null;
   shared_seed_confirmations?: number | null;
 }
 
@@ -91,6 +99,12 @@ export interface EmissionsFold {
   /** "enforce" while the terminal-review gate is withholding from this
    * projection; absent when it is off or in shadow. */
   reward_eligibility_mode?: string | null;
+  /** Clean-board burn (#2911): "enforce" when validators apply the unpaid
+   * fractions, "shadow" when they are only published. */
+  clean_board_mode?: "enforce" | "shadow" | null;
+  clean_board_required_protocol?: number | null;
+  /** Share of the miner pool the policy leaves unpaid across recipients. */
+  unattested_burn_share?: number | null;
   margin?: number;
   dethrone_z?: number;
   champion_share?: number;
@@ -437,6 +451,31 @@ export interface SeasonExpiry {
   in_window_score_count: number;
   last_valid_composite: number;
   pinned_epoch_index?: number | null;
+  /** SN-486: whether a free platform re-test is queued, and if not, why. */
+  retest?: SeasonRetest | null;
+}
+
+export interface SeasonRetest {
+  state: "queued" | "not_queued";
+  reason:
+    | "rotation"
+    | "board"
+    | "board_overflow"
+    | "off_board"
+    | "ath_clear"
+    | "retested"
+    | "over_budget"
+    | "board_cap"
+    | "below_board_floor"
+    | "owner_has_better_agent"
+    | "superseded_rerun"
+    | "already_retested"
+    | "unranked"
+    | "catchup_disabled"
+    | "not_considered";
+  dueling_season_id?: string | null;
+  /** One plain sentence from Platform, shown as-is. */
+  note: string;
 }
 
 export type V9GateResult =
@@ -479,7 +518,7 @@ export interface V9AuthoritativeToolGate {
  * protocol package (`ditto/tests/test_bench_version_pins.py` diffs it).
  */
 export interface V9BaseEvidence {
-  bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18;
+  bench_version: 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20;
   score_gates: {
     rollout_mode: "shadow" | "enforce";
     model_use: V9ModelUseGate;
@@ -604,8 +643,9 @@ export interface DuelingColumn {
 }
 
 /** Bench v16+ dueling arithmetic, `gate x ((1 - w x |U|) x datagen + w x sum
- * col)`, projected by Platform from the stored aggregates and the priced-cost
- * gate evidence. Omitted below v16. Mirrors `PublicDuelingBreakdown`. */
+ * col)` (from v19 `gate x q x (...)` with w = 0.15), projected by Platform from
+ * the stored aggregates and the priced-cost gate evidence. Omitted below v16.
+ * Mirrors `PublicDuelingBreakdown`. */
 export interface DuelingBreakdown {
   formula: string;
   season_id: string;
@@ -613,6 +653,8 @@ export interface DuelingBreakdown {
   datagen_raw: number;
   datagen_gate: number;
   column_weight: number;
+  /** Bench v19+ only: `min(1, datagen_raw / 0.8)`. */
+  datagen_qualifier?: number | null;
   counted_columns: number;
   datagen_share: number;
   generator_sum: number;

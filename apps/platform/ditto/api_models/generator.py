@@ -29,6 +29,16 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ditto.api_models.admin_quarantine import (
+    AdminOpaqueBlobEntry,
+    AdminSourceFileEntry,
+    AdminSourceLine,
+    AdminSourceSearchMatch,
+)
+from ditto.api_models.generator_round_validator import (
+    BUILTIN_ORACLE_VERSION,
+    MAX_ROUND_COLUMNS,
+)
 from ditto.api_models.name_claim import PublicNameHandle
 
 GENERATOR_SETTINGS_SCOPE = "*"
@@ -47,6 +57,7 @@ MIN_DUELING_SEASON_EPOCHS = 2
 SOURCE_SIGNATURE_DOMAIN = "ditto-generator-v1"
 
 GeneratorMode = Literal["off", "shadow", "enforce"]
+GeneratorUnreleasedCopyMode = Literal["off", "shadow", "enforce"]
 SubmissionStatus = Literal["active", "superseded", "rejected"]
 RunStatus = Literal[
     "leased",
@@ -94,6 +105,7 @@ def generator_settings_confirmation(mode: str) -> str:
 PROBE_ROTATION_CONFIRMATION = "ROTATE GENERATOR PROBE SEED"
 REJECT_SUBMISSION_CONFIRMATION = "REJECT GENERATOR SUBMISSION"
 REINSTATE_SUBMISSION_CONFIRMATION = "REINSTATE GENERATOR SUBMISSION"
+CLEAR_COPY_HOLD_CONFIRMATION = "CLEAR GENERATOR COPY HOLD"
 
 
 def source_signature_payload(
@@ -113,6 +125,12 @@ class GeneratorModel(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
 
+# The model the built-in frontier oracle answers on: exactly the route the scorer
+# pins (dittobench-api ``llm.FrontierOracleModel``). It is part of what an oracle
+# version is, so it is not a setting.
+FRONTIER_ORACLE_MODEL = "z-ai/glm-5.3-flash"
+
+
 class GeneratorCompetitionSettings(BaseModel):
     """The complete generator competition policy (one revision = whole object).
 
@@ -125,7 +143,11 @@ class GeneratorCompetitionSettings(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
 
     mode: GeneratorMode = "off"
-    """``off`` refuses uploads, leases nothing, and opens no rounds; ``shadow``
+    """``off`` refuses uploads, leases nothing, opens no rounds, and stops
+    dueling seasons and their slices. Every bench v16+ agent run needs a
+    slice, so while such a bench is active ``off`` also stops agent scoring; a
+    write that would do that is refused without ``override_dueling_stop``. To
+    close uploads only, set ``uploads_paused``. ``shadow``
     runs the lane with every ledger entry ``weight_eligible=False``;
     ``enforce`` runs it identically but marks qualified miner generators
     ``weight_eligible``. Validators pay those entries only from a governed
@@ -150,12 +172,18 @@ class GeneratorCompetitionSettings(BaseModel):
     """Generator columns every agent is compared on: the best qualified
     generators by latest round score, filled by the public default generator
     while too few qualify."""
-    challenger_columns: Annotated[int, Field(ge=0, le=2)] = 1
+    challenger_columns: Annotated[int, Field(ge=0, le=MAX_ROUND_COLUMNS - 1)] = 1
     """Extra columns for qualified generators that have never held a column.
-    They are scored as generators but never move an agent."""
-    reference_agent_ids: Annotated[list[UUID], Field(max_length=3)] = Field(
-        default_factory=list
-    )
+    They are scored as generators but never move an agent. Bounded by the
+    round's column capacity: counted plus challenger columns hold at most
+    ``MAX_ROUND_COLUMNS`` (8), so five counted columns leave room for three.
+    This is the minimum a round seats: above zero, every template family with
+    a never-scored generator waiting gets one challenger column, up to that
+    capacity. Spare challenger columns go on down the challenger queue, then
+    re-measure scored generators. Zero turns challenger columns off."""
+    reference_agent_ids: Annotated[
+        list[Annotated[UUID, Field(strict=False)]], Field(max_length=3)
+    ] = Field(default_factory=list)
     """Subnet-run baseline agents added to every round panel. Each counts as
     its own independent solver owner."""
     privacy_window_rounds: Annotated[int, Field(ge=1, le=180)] = 6
@@ -197,14 +225,20 @@ class GeneratorCompetitionSettings(BaseModel):
     instead of this switch. Off by default, and a revision written before
     this field existed reads as off."""
 
+    uploads_paused: bool = False
+    """Refuse new miner uploads and charge no fee, and nothing else: seasons,
+    slices, qualification, rounds, pre-screens and the ledger keep running on
+    the generators already uploaded, and the public default generator can
+    still be registered. A revision written before this field existed reads
+    as False."""
+
     dueling_enabled: bool = False
     """Open dueling seasons (bench v16+, ``dueling-bench.md``): freeze up to
     five eligible generators per season and serve their slices to every
     bench v16+ agent run. Seasons open only while this is set and a v16+
     contract is active or is the desired version of an open rollout (a shadow
-    season), and never while the source release policy has ``disclosure =
-    never``. Off by default, and a revision written before this field existed
-    reads as off."""
+    season). The source release policy does not gate them. Off by default, and
+    a revision written before this field existed reads as off."""
     rounds_per_season: Annotated[int, Field(ge=1, le=48)] = 1
     """Generator rounds per dueling season (one 4-epoch round, about 4.8 h,
     by default). A season is at least 2 epochs: a write that enables dueling
@@ -232,26 +266,45 @@ class GeneratorCompetitionSettings(BaseModel):
     season_catchup_enabled: bool = True
     """At a season boundary, re-score once on the new set every paid or
     public top-five agent with no score in the season that just closed
-    (:func:`ditto.api_server.dueling_seasons.queue_catchup_retests`). Without
-    it, an agent that scored after a season's opening cohort was picked
-    expires one season later, with no re-score. The kill switch: off queues
-    none. On by default, and a revision written before this field existed
-    reads as on."""
+    (:func:`ditto.api_server.dueling_seasons.queue_catchup_retests`), then,
+    within ``season_catchup_budget_usd``, board agents past the cap and
+    scored off-board agents whose window scores expire. Without it, an agent
+    that scored after a season's opening cohort was picked expires one season
+    later, with no re-score. The kill switch: off queues none (an ATH clear
+    still re-scores its agent). On by default, and a revision written before
+    this field existed reads as on."""
     season_catchup_max_agents: Annotated[int, Field(ge=0, le=10)] = 5
-    """At most this many catch-up agents per season (each re-scored by
-    every validator that scored it), in board order. Zero queues none."""
+    """At most this many board catch-up agents per season (each re-scored by
+    every validator that scored it), in board order, always queued. Board
+    agents past it are overflow, bounded by ``season_catchup_budget_usd``."""
+    season_catchup_budget_usd: Annotated[float, Field(ge=0.0, le=200.0)] = 10.0
+    """Estimated USD ceiling per season boundary for catch-up re-tests beyond
+    the first ``season_catchup_max_agents`` board agents: board agents past
+    the cap, then scored agents off the board whose last in-window scores
+    expire at this boundary (best last median first; one off-board catch-up
+    per agent per bench version). Estimated as runs x the metered rotation
+    cost per run of the last 24 hours (``season_catchup_run_cost_usd`` when
+    nothing was metered). Agents it cannot fit are recorded as capped, with
+    the reason, on the season and on the public expiry label. Zero queues
+    no overflow. A revision written before this field existed reads as 10."""
+    season_catchup_run_cost_usd: Annotated[float, Field(gt=0.0, le=20.0)] = 0.5
+    """Fallback cost of one re-test run, in USD, for the catch-up budget
+    estimate when no rotation re-test was metered in the last 24 hours."""
 
     frontier_weight: Annotated[float, Field(ge=0.0, le=1.0)] = 1.0
     """Share of full credit a frontier case earns: a case no two independent
     panel owners solved that the frontier oracle answered and no failed audit
-    voided. Zero turns frontier scoring off. Takes effect only with
-    ``frontier_oracle_agent_id`` set. A revision written before this field
-    existed reads as 1.0."""
-    frontier_oracle_agent_id: Annotated[UUID | None, Field(strict=False)] = None
-    """The subnet-run reference agent that runs as the frontier oracle on a
-    scored round's unsolved cases, each from only its bounded
-    ``challenge.OracleContext``. Unset (the default) runs no oracle, so no
-    case is ever attested and frontier scoring stays inert."""
+    voided. Zero turns frontier scoring off. Takes effect only while
+    ``frontier_oracle`` is on. A revision written before this field existed
+    reads as 1.0."""
+    frontier_oracle: Literal["off", "builtin"] = "builtin"
+    """Who answers the cases the panel left unsolved. ``builtin`` is the oracle
+    that ships in the scorer (``ditto.db.builtin_oracle``), leased only to
+    validators whose scorer has the version Platform counts. With none online,
+    or ``off``, nothing is answered and a generator that depends on it waits.
+    No uploaded agent can be the oracle. On for a new policy; a revision
+    written before this field existed reads as off, so an operator turns it
+    on."""
     frontier_audit_cases: Annotated[int, Field(ge=0, le=16)] = 3
     """Oracle-attested cases per column an operator audits, drawn with
     ``challenge.FrontierAuditSample`` from the secret round seed. One invalid
@@ -261,8 +314,107 @@ class GeneratorCompetitionSettings(BaseModel):
     """Hours an audit may stay unruled before the round's attestations are
     applied anyway: operator silence never withholds frontier credit."""
     frontier_oracle_timeout_hours: Annotated[int, Field(ge=1, le=168)] = 12
-    """Hours a scored round waits for its oracle run before it settles with
-    no attestations."""
+    """Hours a scored round waits for its oracle run before holding the
+    frontier lane for operator action (``frontier_hold_reason``) rather than
+    auto-settling to zero credit."""
+
+    prescreen_enabled: bool = False
+    """Pre-screen never-scored generators before they take a challenger
+    column (:mod:`ditto.api_server.generator_prescreens`): a batch of up to
+    ``prescreen_columns`` generators from the head of the challenger queue,
+    ``prescreen_cases`` cases each on a fresh secret seed, run by the top
+    ``prescreen_panel_size`` runnable ledger owners while no round needs the
+    panel. Inference spend that is never paid out: a pre-screen score only
+    orders the challenger queue. Ships off, and a revision written before
+    this field existed reads as off."""
+    prescreen_cases: Annotated[int, Field(ge=MIN_PACK_CASES, le=MAX_CASES_PER_SEED)] = (
+        16
+    )
+    """Cases per pre-screen column (the original ``cases_per_seed`` default)."""
+    prescreen_panel_size: Annotated[int, Field(ge=1, le=16)] = 3
+    """Top runnable ledger owners on a pre-screen panel."""
+    prescreen_columns: Annotated[int, Field(ge=1, le=8)] = 4
+    """Never-scored generators per pre-screen batch, one per owner."""
+
+    single_pass_mode: GeneratorMode = "off"
+    """Score each never-scored generator once, on one round-sized panel run,
+    while ``popi_settings.single_pass_generator_gate`` pauses rounds
+    (:mod:`ditto.api_server.generator_single_pass`). ``shadow`` records the
+    scores apart; ``enforce`` also writes them, and those shadow recorded, to
+    ``round_score``, which the PoPI council gates on. It needs
+    ``validator_rounds_enabled`` and does not read ``mode``: this field is its
+    only switch. Do not set ``mode=off`` for it, which also stops dueling
+    seasons and with them agent scoring. Spends inference. Ships off, and a
+    revision written before this field existed reads as off."""
+    single_pass_columns: Annotated[int, Field(ge=1, le=8)] = 3
+    """Generators per single-pass batch, one per owner. A panel agent runs a
+    whole batch on one lease, so more columns make each run longer and lose
+    more when it fails; the cost per generator is the same. The scorer host
+    builds and runs four generators at a time, dueling slices included, so
+    the default leaves one place free: a slice an agent run waits on never
+    queues behind a batch."""
+    single_pass_max_attempts: Annotated[int, Field(ge=1, le=10)] = 3
+    """Batches that may fail to measure a generator, through no fault of its
+    own, before it waits for an operator. Raising it returns those generators
+    to the queue."""
+    single_pass_close_margin: Annotated[float, Field(ge=0.0, le=0.15)] = 0.05
+    """A first pass this close to the council's floor, on either side, is
+    measured once more on a fresh seed, and the generator's score is the mean
+    of the two. Never more than two. Zero scores every generator once. A
+    revision written before this field existed reads as 0.05."""
+    single_pass_oracle_max_cases: Annotated[int, Field(ge=0, le=MAX_CASES_PER_SEED)] = (
+        MAX_CASES_PER_SEED
+    )
+    """Unsolved cases of one pass the frontier oracle (``frontier_oracle``) may
+    answer, and only when they decide whether the generator reaches the
+    floor. The default covers a whole pack. A lower cap never fails a
+    generator: one it leaves undecided waits, and raising the cap goes on from
+    the cases already answered. Zero runs no oracle."""
+    single_pass_oracle_max_attempts: Annotated[int, Field(ge=1, le=10)] = 4
+    """Oracle runs leased for one pass, failed ones included, before it waits
+    for an operator. Raising it resumes."""
+
+    unreleased_copy_mode: GeneratorUnreleasedCopyMode = "off"
+    """Generator unreleased-copy signal at qualification (SN-520 / SN-479):
+    ``off`` skips evaluation (shipped default); ``shadow`` evaluates and
+    records signals without holding; ``enforce`` places an operator review hold
+    (never an auto-reject) on flagged cross-owner copies of earlier unreleased
+    generators. A revision written before this field existed reads as off."""
+    unreleased_copy_threshold: Annotated[float, Field(gt=0.0, le=100_000.0)] = 40.0
+    """Weighted shared-feature threshold for the generator unreleased-copy
+    signal (default 40.0). A revision written before this field existed reads
+    as 40.0."""
+    one_paid_entry_per_operator: bool = False
+    """Policy flag (SN-487 / SN-443): enforce at most one paid board entry /
+    column per operator or shared codebase. Ships OFF by default; mechanism
+    only until operator policy is finalized. A revision written before this
+    field existed reads as off, with no behavior change while off."""
+
+    realizer_posture: Literal["off", "shadow", "enforce"] = "off"
+    """Bench v20 scorer-side seeded realization and semantic-decoy posture:
+    ``off`` skips realization (shipped default); ``shadow`` runs realization
+    for telemetry without replacing the scored slice; ``enforce`` scores on
+    realized cases with timeline-placed semantic decoys. A revision written
+    before this field existed reads as off."""
+    rx_solved_weight: Annotated[float, Field(ge=0.0, le=1.0)] = 0.25
+    """Per-case weight applied on bench v20+ to any case solved by the
+    public-source red-team baseline (default 0.25, matching
+    ``protocol.DuelingRxSolvedWeight``). A revision written before this field
+    existed reads as 0.25."""
+    realizer_decoys_per_case: Annotated[int, Field(ge=0, le=8)] = 2
+    """Semantic decoy records injected per case by the v20 realizer (default
+    2). A revision written before this field existed reads as 2."""
+    realizer_equivalence_audit_rate: Annotated[float, Field(ge=0.0, le=1.0)] = 0.05
+    """Fraction of realized (original, realized) pairs audited for semantic
+    equivalence (default 0.05). A revision written before this field existed
+    reads as 0.05."""
+    realizer_max_disagreement: Annotated[float, Field(ge=0.0, le=1.0)] = 0.02
+    """Maximum equivalence-audit disagreement rate before realization falls
+    back (default 0.02). A revision written before this field existed reads
+    as 0.02."""
+    realizer_model: str | None = None
+    """Optional pinned model identifier for the v20 scorer-side paraphrase
+    realizer. Unset uses the scorer's deterministic template/entity realizer."""
 
     @model_validator(mode="after")
     def _coherent(self) -> GeneratorCompetitionSettings:
@@ -272,9 +424,26 @@ class GeneratorCompetitionSettings(BaseModel):
             raise ValueError("min_panel must not exceed the round panel size")
         if len(set(self.reference_agent_ids)) != len(self.reference_agent_ids):
             raise ValueError("reference_agent_ids must be unique")
-        if self.counted_columns + self.challenger_columns > 8:
-            raise ValueError("a round holds at most 8 columns")
+        if self.counted_columns + self.challenger_columns > MAX_ROUND_COLUMNS:
+            raise ValueError(f"a round holds at most {MAX_ROUND_COLUMNS} columns")
         return self
+
+    @property
+    def accepts_uploads(self) -> bool:
+        """Miners may upload: the lane is on and uploads are not paused."""
+        return self.mode != "off" and not self.uploads_paused
+
+    @property
+    def uploads_closed_reason(self) -> str | None:
+        """What a miner is told while uploads are closed, or None when open."""
+        if self.mode == "off":
+            return "the generator competition is not accepting submissions"
+        if self.uploads_paused:
+            return (
+                "new generator uploads are paused; do not send a fee. "
+                "Generators already uploaded keep running"
+            )
+        return None
 
     def dueling_season_refusal(self) -> str | None:
         """Why this policy cannot run dueling seasons, or None.
@@ -304,21 +473,39 @@ class GeneratorCompetitionSettings(BaseModel):
 
     @property
     def frontier_enabled(self) -> bool:
-        """Frontier scoring runs: a positive weight and an oracle agent."""
-        return self.frontier_weight > 0 and self.frontier_oracle_agent_id is not None
+        """Frontier scoring runs: a positive weight and an oracle."""
+        return self.frontier_weight > 0 and self.frontier_oracle != "off"
 
-    def measurement_params(self) -> dict[str, float | int | str]:
+    def measurement_params(
+        self, *, bench_version: int | None = None
+    ) -> dict[str, float | int | str]:
         """Everything this policy changes about what a round measures: the
         score params, plus the frontier policy while frontier scoring runs.
         With frontier off this is exactly ``score_params()``, so a policy
-        that predates frontier scoring keeps its unchanged-round signature."""
+        that predates frontier scoring keeps its unchanged-round signature.
+
+        ``bench_version`` is the round's."""
         params: dict[str, float | int | str] = dict(self.score_params())
         if self.frontier_enabled:
             params["frontier_weight"] = self.frontier_weight
-            params["frontier_oracle_agent_id"] = str(self.frontier_oracle_agent_id)
+            params["frontier_oracle"] = (
+                f"{self.frontier_oracle}-v{BUILTIN_ORACLE_VERSION}"
+            )
             params["frontier_audit_cases"] = self.frontier_audit_cases
             params["frontier_audit_grace_hours"] = self.frontier_audit_grace_hours
             params["frontier_oracle_timeout_hours"] = self.frontier_oracle_timeout_hours
+        if self.realizer_posture != "off" and (
+            bench_version is None or bench_version >= 20
+        ):
+            params["realizer_posture"] = self.realizer_posture
+            params["rx_solved_weight"] = self.rx_solved_weight
+            params["realizer_decoys_per_case"] = self.realizer_decoys_per_case
+            params["realizer_equivalence_audit_rate"] = (
+                self.realizer_equivalence_audit_rate
+            )
+            params["realizer_max_disagreement"] = self.realizer_max_disagreement
+            if self.realizer_model is not None:
+                params["realizer_model"] = self.realizer_model
         return params
 
 
@@ -354,6 +541,10 @@ class AdminGeneratorSettingsRequest(BaseModel):
     override_scorer_capability: bool = False
     """Apply a ``cases_per_seed`` the live generator scorer refuses (for
     example ahead of a scorer redeploy). Refused without it."""
+    override_dueling_stop: bool = False
+    """Apply a policy that stops the dueling slices a live bench v16+ contract
+    needs (``mode=off`` or ``dueling_enabled=false``), which stops agent
+    scoring. Refused without it."""
 
     @model_validator(mode="after")
     def _require_complete_policy(self) -> AdminGeneratorSettingsRequest:
@@ -552,6 +743,8 @@ class GeneratorSubmissionSummary(GeneratorModel):
     public_default: bool = False
     round_score: float | None = None
     round_scored_index: int | None = None
+    """The round that scored it; null with a ``round_score`` means a single
+    pass did."""
     name: str | None = None
     """Public display name: the miner's chosen name, struck when another
     family holds an upheld handle claim on it; ``None`` when unnamed."""
@@ -560,6 +753,10 @@ class GeneratorSubmissionSummary(GeneratorModel):
     """Same-origin path of the miner's profile picture, when they set one."""
     version: int | None = None
     """This generator's position among the hotkey's uploads (1 = first)."""
+    copy_held: bool = False
+    """True while an active submission is held for operator copy review."""
+    copy_held_at: datetime | None = None
+    """When the active copy hold was placed, if any."""
 
 
 class GeneratorSubmissionListResponse(GeneratorModel):
@@ -767,11 +964,69 @@ class AdminGeneratorSubmissionDetail(GeneratorModel):
     """Why ``reinstate`` would refuse right now without
     ``override_operator_ruling`` (empty when it would proceed). Only computed
     for a rejected submission; the write re-checks the same predicate."""
+    copy_hold_reason: str | None = None
+    """Miner-visible hold reason while held for operator copy review."""
+    copy_hold_matched_submission_id: UUID | None = None
+    """Operator-only top matched earlier unreleased submission for a copy hold."""
+    copy_hold_cleared_at: datetime | None = None
+    """When an operator cleared a copy hold on this submission."""
+    copy_hold_cleared_by: str | None = None
+    """Operator actor who cleared the copy hold."""
 
 
 class AdminGeneratorSubmissionListResponse(GeneratorModel):
     submissions: list[GeneratorSubmissionSummary]
     counts_by_status: dict[str, int]
+
+
+class AdminGeneratorSourceListing(GeneratorModel):
+    """Bounded file inventory of one generator's stored source archive."""
+
+    submission_id: UUID
+    source_sha256: str
+    file_count: int
+    files: list[AdminSourceFileEntry]
+    opaque_blobs: list[AdminOpaqueBlobEntry]
+    opaque_total: int
+    """Total unreadable members found; ``opaque_blobs`` shows at most 128."""
+
+    truncated: bool
+
+
+class AdminGeneratorSourceExcerpt(GeneratorModel):
+    """A bounded line range from one file of a generator's source archive."""
+
+    submission_id: UUID
+    source_sha256: str
+    path: str
+    total_lines: int
+    start_line: int
+    end_line: int
+    lines: list[AdminSourceLine]
+
+
+class AdminGeneratorSourceSearchResult(GeneratorModel):
+    """Regex/literal hits across one generator's readable source files."""
+
+    submission_id: UUID
+    source_sha256: str
+    pattern: str
+    mode: Literal["regex", "literal"]
+    path_glob: str | None = None
+    matches: list[AdminSourceSearchMatch]
+    match_count: int
+    """Matches the scan found. A lower bound when ``truncated``."""
+
+    returned: int
+    limit: int
+    offset: int
+    has_more: bool
+    files_searched: int
+    files_matched: int
+    opaque_skipped: int
+    """Members never searched because they are binary or oversized."""
+
+    truncated: bool
 
 
 class GeneratorProbeEpochView(GeneratorModel):
@@ -849,3 +1104,115 @@ class GeneratorPromotionCandidate(GeneratorModel):
 
 class AdminGeneratorPromotionCandidatesResponse(GeneratorModel):
     candidates: list[GeneratorPromotionCandidate]
+
+
+# --- generator unreleased-copy signals (operator-only) --------------------
+
+
+class GeneratorUnreleasedCopyItem(GeneratorModel):
+    kind: str
+    preview: str
+    candidate: str
+    matched: str
+
+
+class GeneratorUnreleasedCopyMatch(GeneratorModel):
+    submission_id: UUID
+    miner_hotkey: str
+    owner_key: str
+    name: str | None = None
+    status: str
+    submitted_at: datetime
+    released_at: datetime | None = None
+    release_state: Literal["unreleased", "released_after_upload"]
+    score: float
+    shared_count: int
+    shared_by_kind: dict[str, int]
+    items: list[GeneratorUnreleasedCopyItem]
+
+
+class GeneratorUnreleasedCopyEnforcement(GeneratorModel):
+    outcome: str
+    mode: str
+    at: datetime
+
+
+class GeneratorUnreleasedCopyEvaluation(GeneratorModel):
+    signal_version: str
+    items_version: str
+    threshold: float
+    flagged: bool
+    top_score: float
+    candidate_item_count: int
+    compared_submission_count: int
+    excluded: dict[str, int]
+    evidence_status: Literal["attached", "not_needed", "unavailable"]
+    matches: list[GeneratorUnreleasedCopyMatch]
+    enforcement: GeneratorUnreleasedCopyEnforcement | None = None
+
+
+class AdminGeneratorUnreleasedCopyIndex(GeneratorModel):
+    items_version: str
+    item_count: int
+    error: str | None = None
+    indexed_at: datetime
+
+
+class AdminGeneratorUnreleasedCopySignal(GeneratorModel):
+    submission_id: UUID
+    miner_hotkey: str
+    owner_key: str
+    name: str | None = None
+    status: str
+    copy_held: bool = False
+    copy_held_at: datetime | None = None
+    copy_hold_cleared_at: datetime | None = None
+    submitted_at: datetime
+    index: AdminGeneratorUnreleasedCopyIndex | None = None
+    mode: str | None = None
+    computed_at: datetime | None = None
+    recorded: GeneratorUnreleasedCopyEvaluation | None = None
+    live: GeneratorUnreleasedCopyEvaluation | None = None
+    live_unavailable_reason: str | None = None
+    effective_mode: GeneratorUnreleasedCopyMode = "off"
+    effective_threshold: float = 40.0
+
+
+class AdminGeneratorUnreleasedCopySummary(GeneratorModel):
+    submission_id: UUID
+    miner_hotkey: str
+    owner_key: str
+    name: str | None = None
+    status: str
+    copy_held: bool = False
+    submitted_at: datetime
+    mode: str
+    flagged: bool
+    top_score: float
+    top_matched_submission_id: UUID | None = None
+    top_matched_hotkey: str | None = None
+    top_matched_name: str | None = None
+    computed_at: datetime
+    enforcement_outcome: str | None = None
+    excluded: dict[str, int] | None = None
+    candidate_item_count: int | None = None
+    compared_submission_count: int | None = None
+
+
+class AdminGeneratorUnreleasedCopyCoverage(GeneratorModel):
+    submissions: int
+    indexed: int
+    unreadable: int
+    evaluated: int
+    flagged: int
+    held: int
+
+
+class AdminGeneratorUnreleasedCopySignalList(GeneratorModel):
+    items: list[AdminGeneratorUnreleasedCopySummary]
+    total: int
+    limit: int
+    offset: int
+    coverage: AdminGeneratorUnreleasedCopyCoverage
+    effective_mode: GeneratorUnreleasedCopyMode = "off"
+    effective_threshold: float = 40.0

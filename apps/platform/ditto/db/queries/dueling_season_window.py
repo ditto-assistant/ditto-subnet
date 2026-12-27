@@ -31,7 +31,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 from sqlalchemy import and_, false, or_, select, true
@@ -148,3 +148,220 @@ async def season_scope_predicate(
         return true()
     windows = await dueling_season_windows(session, versions)
     return season_scoped(version_column, season_column, windows, planning=planning)
+
+
+async def dueling_slice_states_for_agents(
+    session: AsyncSession,
+    *,
+    bench_version: int,
+    validator_hotkey: str,
+    agent_ids: Iterable[UUID],
+) -> tuple[set[UUID], set[UUID]]:
+    """Return ``(ready_agent_ids, pending_agent_ids)`` for this validator's open season.
+
+    Below the dueling floor, or when no season is open for ``bench_version``,
+    both sets are empty so dispatch order is completely unchanged.
+    """
+    if not is_dueling_bench_version(bench_version):
+        return set(), set()
+    unique_ids = list(dict.fromkeys(agent_ids))
+    if not unique_ids:
+        return set(), set()
+    from ditto.api_server.onchain_seed import derive_validator_seed
+    from ditto.db.models import Agent, BenchmarkDataset, DuelingSlicePreparation
+
+    season_id = await session.scalar(
+        select(DuelingSeason.id).where(
+            DuelingSeason.bench_version == bench_version,
+            DuelingSeason.status == "open",
+            DuelingSeason.season_seed.is_not(None),
+        )
+    )
+    if season_id is None:
+        return set(), set()
+    seed_rows = (
+        await session.execute(
+            select(
+                Agent.agent_id,
+                BenchmarkDataset.seed_block_hash,
+                Agent.dataset_seed_block_hash,
+            )
+            .outerjoin(
+                BenchmarkDataset,
+                (BenchmarkDataset.agent_id == Agent.agent_id)
+                & (BenchmarkDataset.bench_version == bench_version),
+            )
+            .where(Agent.agent_id.in_(unique_ids))
+        )
+    ).all()
+    agents_by_seed: dict[int, list[UUID]] = {}
+    for agent_id, ds_block_hash, agent_block_hash in seed_rows:
+        block_hash = ds_block_hash or agent_block_hash
+        if not block_hash:
+            continue
+        run_seed = derive_validator_seed(block_hash, agent_id, validator_hotkey)
+        agents_by_seed.setdefault(run_seed, []).append(agent_id)
+    if not agents_by_seed:
+        return set(), set()
+    slice_rows = (
+        await session.execute(
+            select(
+                DuelingSlicePreparation.run_seed,
+                DuelingSlicePreparation.status,
+                or_(
+                    DuelingSlicePreparation.slice_bytes.is_not(None),
+                    DuelingSlicePreparation.archive_key.is_not(None),
+                ),
+            ).where(
+                DuelingSlicePreparation.season_id == season_id,
+                DuelingSlicePreparation.run_seed.in_(agents_by_seed.keys()),
+            )
+        )
+    ).all()
+    ready_agent_ids: set[UUID] = set()
+    pending_agent_ids: set[UUID] = set()
+    for run_seed, status, has_bytes in slice_rows:
+        for agent_id in agents_by_seed.get(run_seed, ()):
+            if status == "ready" and has_bytes:
+                ready_agent_ids.add(agent_id)
+            elif status in ("pending", "leased"):
+                pending_agent_ids.add(agent_id)
+    return ready_agent_ids, pending_agent_ids
+
+
+_LEASE_OR_HIGHER_PRIORITIES = frozenset({"lease", "lease_priority", "season_duel"})
+
+
+@dataclass(frozen=True)
+class DeferredDuelingSlice:
+    """Skipped head-of-line dueling slice to enqueue/promote after lease commit."""
+
+    bench_version: int
+    run_seed: int
+    priority: bool = False
+
+
+@dataclass(frozen=True)
+class DuelingHeadSliceStatus:
+    """Open-season dueling-slice disposition for one head-of-line candidate."""
+
+    state: Literal["ready", "pending", "unreserved", "failed", "unavailable"]
+    run_seed: int | None = None
+    needs_lease_promotion: bool = False
+
+
+async def dueling_head_slice_status(
+    session: AsyncSession,
+    *,
+    bench_version: int,
+    validator_hotkey: str,
+    agent_id: UUID,
+) -> DuelingHeadSliceStatus:
+    """Inspect one candidate's open-season dueling slice on its unique key.
+
+    Called only when the bounded queue probe already found at least one ready
+    slice for this validator and the canonical head is not in that ready set,
+    so we can distinguish:
+    - ``unreserved`` / ``pending`` (including ``prewarm`` needing promotion to
+      ``lease``) -> safe to enqueue/promote and fall through to a ready slice;
+    - ``failed`` / pruned bytes -> fail fast with ``Retry-After: 300`` for
+      operator review;
+    - ``ready`` -> became ready since the probe, dispatch immediately;
+    - ``unavailable`` -> no open season, no verifiable seed block hash, or
+      the ticket already pins a historical slice (resolve directly).
+    """
+    if not is_dueling_bench_version(bench_version):
+        return DuelingHeadSliceStatus(state="unavailable")
+    from ditto.api_server.onchain_seed import derive_validator_seed
+    from ditto.db.models import (
+        Agent,
+        BenchmarkDataset,
+        DuelingSlicePreparation,
+        ValidatorTicket,
+    )
+
+    pinned_ticket = (
+        await session.execute(
+            select(
+                ValidatorTicket.dueling_season_id,
+                ValidatorTicket.slice_sha256,
+            ).where(
+                ValidatorTicket.agent_id == agent_id,
+                ValidatorTicket.bench_version == bench_version,
+                ValidatorTicket.validator_hotkey == validator_hotkey,
+            )
+        )
+    ).one_or_none()
+    if (
+        pinned_ticket is not None
+        and pinned_ticket[0] is not None
+        and pinned_ticket[1] is not None
+    ):
+        return DuelingHeadSliceStatus(state="unavailable")
+
+    season_id = await session.scalar(
+        select(DuelingSeason.id).where(
+            DuelingSeason.bench_version == bench_version,
+            DuelingSeason.status == "open",
+            DuelingSeason.season_seed.is_not(None),
+        )
+    )
+    if season_id is None:
+        return DuelingHeadSliceStatus(state="unavailable")
+    seed_row = (
+        await session.execute(
+            select(
+                BenchmarkDataset.seed_block_hash,
+                Agent.dataset_seed_block_hash,
+            )
+            .outerjoin(
+                BenchmarkDataset,
+                (BenchmarkDataset.agent_id == Agent.agent_id)
+                & (BenchmarkDataset.bench_version == bench_version),
+            )
+            .where(Agent.agent_id == agent_id)
+        )
+    ).one_or_none()
+    if seed_row is None:
+        return DuelingHeadSliceStatus(state="unavailable")
+    block_hash = seed_row[0] or seed_row[1]
+    if not block_hash:
+        return DuelingHeadSliceStatus(state="unavailable")
+    run_seed = derive_validator_seed(block_hash, agent_id, validator_hotkey)
+    prep_row = (
+        await session.execute(
+            select(
+                DuelingSlicePreparation.status,
+                DuelingSlicePreparation.requested_by,
+                or_(
+                    DuelingSlicePreparation.slice_bytes.is_not(None),
+                    DuelingSlicePreparation.archive_key.is_not(None),
+                ),
+            ).where(
+                DuelingSlicePreparation.season_id == season_id,
+                DuelingSlicePreparation.run_seed == run_seed,
+            )
+        )
+    ).one_or_none()
+    if prep_row is None:
+        return DuelingHeadSliceStatus(
+            state="unreserved",
+            run_seed=run_seed,
+            needs_lease_promotion=True,
+        )
+    status, requested_by, has_bytes = prep_row
+    if status == "ready":
+        if has_bytes:
+            return DuelingHeadSliceStatus(state="ready", run_seed=run_seed)
+        return DuelingHeadSliceStatus(state="failed", run_seed=run_seed)
+    if status == "failed":
+        return DuelingHeadSliceStatus(state="failed", run_seed=run_seed)
+    if status == "leased":
+        return DuelingHeadSliceStatus(
+            state="pending", run_seed=run_seed, needs_lease_promotion=False
+        )
+    return DuelingHeadSliceStatus(
+        state="pending",
+        run_seed=run_seed,
+        needs_lease_promotion=requested_by not in _LEASE_OR_HIGHER_PRIORITIES,
+    )

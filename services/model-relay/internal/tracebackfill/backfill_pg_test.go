@@ -107,10 +107,11 @@ func TestBackfillExportsLedgerRowsByDayAndDeletesOnlyWhatItShipped(t *testing.T)
 		testutil.SeedSQL(t, pool,
 			`INSERT INTO inference_requests (grant_id, nonce, generation, status, model, reserved_tokens,
 			    prompt_tokens, completion_tokens, cost_microusd, started_at, completed_at, upstream_provider,
-			    timed_out, latency_ms, request_kind, upstream_attempts)
+			    timed_out, latency_ms, request_kind, upstream_attempts, ledger_cost_microusd)
 			 VALUES ($1, $2, 1, 'completed', 'openai/gpt-oss-20b', 64, 10, 5, 2100, $3, $4, 'deepinfra',
-			         false, 800, 'chat', 1)`,
-			grantOld, uuid.New(), startedAt, startedAt.Add(time.Second))
+			         false, 800, 'chat', 1, $5)`,
+			// Even rows booked ledger cost; odd rows predate the ledger (0).
+			grantOld, uuid.New(), startedAt, startedAt.Add(time.Second), int64(22*((i+1)%2)))
 	}
 	testutil.SeedSQL(t, pool,
 		`INSERT INTO inference_requests (grant_id, nonce, generation, status, model, reserved_tokens,
@@ -134,7 +135,7 @@ func TestBackfillExportsLedgerRowsByDayAndDeletesOnlyWhatItShipped(t *testing.T)
 	}
 	recs := sink.records(t)
 	var days []string
-	total := 0
+	total, ledgerRows := 0, 0
 	for key, rs := range recs {
 		if !strings.HasPrefix(key, "ledger/v1/lane=inference/kind=chat/dt=") {
 			t.Fatalf("key layout: %s", key)
@@ -145,6 +146,14 @@ func TestBackfillExportsLedgerRowsByDayAndDeletesOnlyWhatItShipped(t *testing.T)
 			if r.Event != traces.EventBackfill || r.Relay.Source != "postgres-backfill" || r.Grant == nil || r.Grant.AgentID != agentID.String() || r.Request.Body != nil {
 				t.Fatalf("record: %+v", r)
 			}
+			// Only a booked ledger cost is exported; a pre-ledger 0 is not a
+			// booked zero, and the grant's running total was never recorded.
+			if r.Usage == nil || (r.Usage.LedgerCostMicrousd != nil && *r.Usage.LedgerCostMicrousd != 22) || r.Grant.LedgerCostAfter != nil {
+				t.Fatalf("ledger fields: %+v %+v", r.Usage, r.Grant)
+			}
+			if r.Usage.LedgerCostMicrousd != nil {
+				ledgerRows++
+			}
 			day := key[strings.Index(key, "dt=")+3 : strings.Index(key, "/hour=")]
 			if r.Outcome.StartedAt.UTC().Format("2006-01-02") != day {
 				t.Fatalf("record %s filed under %s", r.Outcome.StartedAt, day)
@@ -153,6 +162,9 @@ func TestBackfillExportsLedgerRowsByDayAndDeletesOnlyWhatItShipped(t *testing.T)
 	}
 	if total != 11 {
 		t.Fatalf("records in sink: %d", total)
+	}
+	if ledgerRows != 5 {
+		t.Fatalf("booked ledger cost exported on %d rows, want 5", ledgerRows)
 	}
 	if len(recs) < 2 {
 		t.Fatalf("rows spanning midnight must land in separate day objects: %v", days)

@@ -27,7 +27,10 @@ SN118 publishes publicly and how. Implementation tracked per section below.
    a cleared finalized state remain prerequisites; neither a later score nor
    an operator clear resets the earnings-based clock. Quarantined, held, and
    rejected submissions remain private. The subnet-wide disclosure policy can
-   withhold all source even after these prerequisites have been met.
+   withhold all source even after these prerequisites have been met, and the
+   owner decided on 2026-12-23 that miner source stays private for good. Under
+   `disclosure = never` every submission reads `withheld` with no unlock time,
+   and source released earlier is no longer served.
 
    **Current rollout stage:** the weight-only release gate is disabled and no
    production observer writes completed-emission confirmations. Source remains
@@ -299,7 +302,8 @@ rate-limited, `Cache-Control: public, max-age=30`. Read-only, aggregate-only.
   `promotion_pending` is true the board's `scoring_bench_version` is ahead of it
   by design, and `promotion_requirement` names the two gates still holding
   emissions (the priority-cohort quorum, counted with permanently ineligible
-  members satisfied, and the ranked quorum over the emission set). See
+  and agent-attributably exhausted members satisfied, and the ranked quorum
+  over the emission set). See
   `benchmark-v3-rollout.md` for the gate semantics.
 - `GET /api/v1/public/bench/transcript/{sha256}/telemetry` → an allowlisted
   metrics projection from the immutable transcript whose digest is already
@@ -344,8 +348,9 @@ rate-limited, `Cache-Control: public, max-age=30`. Read-only, aggregate-only.
   KOTH crown**, the exact submission has earned winner emissions in a completed
   tempo, the configured embargo has elapsed since `emission_confirmed_at`, one benchmark
   version has three independently inserted score rows, and the agent is
-  currently in a cleared finalized state (`scored` or legacy `live`). Before the
-  deadline it fails with 425. An agent that has **never been king fails closed
+  currently in a cleared finalized state (`scored` or legacy `live`). Under
+  `disclosure = never` it always fails with 403, including for source released
+  before that policy. Before the deadline it fails with 425. An agent that has **never been king fails closed
   with 404** — `"only the king's source is released"` — as do unknown,
   held-for-review, quarantined, and rejected agents; an ever-king agent still
   awaiting completed winner-earnings confirmation is withheld with no unlock time. The response
@@ -378,7 +383,10 @@ rate-limited, `Cache-Control: public, max-age=30`. Read-only, aggregate-only.
   payload, prev_hash, entry_hash, recorded_at } ] }`.
   The **append-only, hash-chained audit log** (task #51): every scoring event in
   order — each validator's signed `score` and each `agent_finalized` (quorum
-  reached, the median + scoring validators). `entry_hash` is SHA-256 over the
+  reached, the median + scoring validators). An `agent_quorum_reopened` entry
+  means the quorum was raised after an agent finalized below it: the agent went
+  back to the validator queue and finalizes again at the full quorum.
+  `entry_hash` is SHA-256 over the
   entry's canonical content (which embeds `prev_hash`); `prev_hash` links to the
   previous `entry_hash`, rooted at `genesis_hash` (64 zeros). A consumer replays
   from `since_seq=0`, re-requests with the last `seq` seen, and recomputes each

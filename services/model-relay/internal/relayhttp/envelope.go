@@ -26,6 +26,16 @@ const (
 	CodeDeclineModelNotPermitted   = 4107
 	CodeDeclineGrantNotExchanged   = 4108
 	CodeDeclineReservationTooLarge = 4109
+	// CodeDeclineCostCeiling is the run's dollar ceiling (#3271): settled
+	// list-price ledger cost over every lane meets the grant's enforced
+	// ceiling. Ship the 4110-aware scorer before enforcing: an old broker
+	// treats an unknown 4110 as platform fault and re-leases the run.
+	CodeDeclineCostCeiling = 4110
+	// CodeDeclineSeedBalanceExhausted is returned with HTTP 402 Payment Required
+	// on miner-billed POST /seed calls when Ditto Router reports an exhausted
+	// balance or revoked spend consent (SN-508). Harnesses must stop calling
+	// /seed rather than retrying, while live QA continues unaffected.
+	CodeDeclineSeedBalanceExhausted = 4111
 )
 
 // ErrorEnvelope is the exact JSON error body shape:
@@ -89,6 +99,8 @@ const (
 	DeclineModelNotPermitted
 	DeclineGrantNotExchanged
 	DeclineReservationTooLarge
+	DeclineCostCeilingExhausted
+	DeclineSeedBalanceExhausted
 )
 
 // Lane names used in decline messages. Note the chat lane is called
@@ -97,6 +109,7 @@ const (
 	LaneInference = "inference"
 	LaneEmbedding = "embedding"
 	LaneDecision  = "decision"
+	LaneSeed      = "seed"
 )
 
 // declineWire fixes the (status, code, message-suffix) triple per decline.
@@ -115,6 +128,8 @@ var declineWire = map[Decline]struct {
 	DeclineModelNotPermitted:    {http.StatusTooManyRequests, CodeDeclineModelNotPermitted, "grant does not permit this model"},
 	DeclineGrantNotExchanged:    {http.StatusTooManyRequests, CodeDeclineGrantNotExchanged, "grant has not been exchanged for a bearer"},
 	DeclineReservationTooLarge:  {http.StatusTooManyRequests, CodeDeclineReservationTooLarge, "request exceeds the grant's entire token budget"},
+	DeclineCostCeilingExhausted: {http.StatusTooManyRequests, CodeDeclineCostCeiling, "grant has spent its cost ceiling"},
+	DeclineSeedBalanceExhausted: {http.StatusPaymentRequired, CodeDeclineSeedBalanceExhausted, "balance exhausted; top up linked Ditto credits to resume"},
 }
 
 // Retryable reports whether the decline is the one retryable member
@@ -145,6 +160,10 @@ func (d Decline) String() string {
 		return "grant_not_exchanged"
 	case DeclineReservationTooLarge:
 		return "reservation_too_large"
+	case DeclineCostCeilingExhausted:
+		return "cost_ceiling_exhausted"
+	case DeclineSeedBalanceExhausted:
+		return "seed_balance_exhausted"
 	}
 	return "unknown"
 }

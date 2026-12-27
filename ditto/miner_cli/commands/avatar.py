@@ -26,7 +26,7 @@ from ditto.miner_cli.miner_avatar import (
     signer_address,
 )
 from ditto.miner_cli.network import resolve_network
-from ditto.miner_cli.wallet import load_wallet, resolve_wallet_names
+from ditto.miner_cli.wallet import add_wallet_flags, load_wallet, resolve_wallet_names
 
 if TYPE_CHECKING:
     from ditto.miner_cli.miner_avatar import KeyKind
@@ -40,6 +40,7 @@ def add_subparser(
     parents: list[argparse.ArgumentParser] | None = None,
 ) -> argparse.ArgumentParser:
     """Register ``avatar {set,clear}``."""
+    sub_parents = parents or []
     parser = subparsers.add_parser(
         "avatar",
         help="Set or clear a miner profile picture.",
@@ -47,29 +48,16 @@ def add_subparser(
             "Signed-hotkey profile picture. Upload a PNG, JPEG, or WebP image "
             "and show it on the public dashboard. Signing does not transfer TAO."
         ),
-        parents=parents or [],
+        parents=sub_parents,
     )
     avatar_subs = parser.add_subparsers(dest="avatar_command", required=True)
-    _add_set(avatar_subs)
-    _add_clear(avatar_subs)
+    _add_set(avatar_subs, sub_parents)
+    _add_clear(avatar_subs, sub_parents)
     return parser
 
 
 def _wallet_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--wallet.name",
-        "--coldkey",
-        dest="coldkey_name",
-        default=os.environ.get("WALLET_NAME"),
-        help="Coldkey wallet name. Flag or WALLET_NAME env.",
-    )
-    parser.add_argument(
-        "--wallet.hotkey",
-        "--hotkey",
-        dest="hotkey_name",
-        default=os.environ.get("HOTKEY_NAME"),
-        help="Hotkey name. Flag or HOTKEY_NAME env.",
-    )
+    add_wallet_flags(parser)
     parser.add_argument(
         "--key-kind",
         dest="key_kind",
@@ -100,10 +88,14 @@ def _wallet_flags(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_set(subparsers: argparse._SubParsersAction) -> None:
+def _add_set(
+    subparsers: argparse._SubParsersAction,
+    parents: list[argparse.ArgumentParser],
+) -> None:
     parser = subparsers.add_parser(
         "set",
         help="Upload a signed PNG, JPEG, or WebP profile picture.",
+        parents=parents,
     )
     parser.add_argument(
         "--file",
@@ -115,10 +107,14 @@ def _add_set(subparsers: argparse._SubParsersAction) -> None:
     parser.set_defaults(func=run)
 
 
-def _add_clear(subparsers: argparse._SubParsersAction) -> None:
+def _add_clear(
+    subparsers: argparse._SubParsersAction,
+    parents: list[argparse.ArgumentParser],
+) -> None:
     parser = subparsers.add_parser(
         "clear",
         help="Remove the current profile picture for this hotkey.",
+        parents=parents,
     )
     _wallet_flags(parser)
     parser.set_defaults(func=run)

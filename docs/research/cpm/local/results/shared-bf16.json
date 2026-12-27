@@ -1,0 +1,37 @@
+{
+  "base": "base08-bf16",
+  "load_s": 0.95,
+  "targets": {
+    "tools": 186,
+    "cpm": 186
+  },
+  "loaded_footprint_gb": 1.991,
+  "tools": {
+    "cos_min": 0.999492,
+    "cos_mean": 0.999893,
+    "share_ge_0.999": 1.0,
+    "recall@8": 1.0,
+    "n": 186,
+    "catalog_s": {
+      "7": 26.2,
+      "42": 21.73,
+      "1234": 27.35,
+      "2026": 25.69
+    },
+    "query_s_p50": 0.0253,
+    "shortlists_same_as_ref": "175/200"
+  },
+  "cpm": {
+    "wide": {
+      "rows": 209,
+      "same_spans": 0.9713,
+      "pack_s_p50": 0.393
+    },
+    "wide-long": {
+      "rows": 218,
+      "same_spans": 0.9771,
+      "pack_s_p50": 1.657
+    }
+  },
+  "peak_footprint_gb": 4.428
+}

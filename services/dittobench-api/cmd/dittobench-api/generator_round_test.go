@@ -1,9 +1,15 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/ditto-assistant/dittobench-api/internal/frontieroracle"
+	"github.com/ditto-assistant/dittobench-api/internal/runner"
 	"github.com/ditto-assistant/dittobench-datagen/challenge"
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
@@ -30,7 +36,7 @@ func TestGeneratorRoundAdmission(t *testing.T) {
 	}
 	for _, edit := range []func(*submitRequest){
 		func(r *submitRequest) { r.BenchVersion = 12 },
-		func(r *submitRequest) { r.BenchVersion = 19 },
+		func(r *submitRequest) { r.BenchVersion = 21 },
 		func(r *submitRequest) { r.PrivateDatasetBytes = nil },
 		func(r *submitRequest) { r.ExpectedDatasetSHA256 = "ABC" },
 		func(r *submitRequest) { r.PrivateDatasetBytes = make([]byte, challenge.MaxRoundDatasetBytes+1) },
@@ -57,7 +63,7 @@ func TestGeneratorRoundMaxCasesFeatureNamesThePackContractBound(t *testing.T) {
 // advertises n: the spelling is a cross-component contract.
 func TestGeneratorRoundBenchFeaturesNameEverySupportedPolicy(t *testing.T) {
 	got := generatorRoundBenchFeatures()
-	want := []string{"generator-round-bench-13", "generator-round-bench-14", "generator-round-bench-15", "generator-round-bench-16", "generator-round-bench-17", "generator-round-bench-18"}
+	want := []string{"generator-round-bench-13", "generator-round-bench-14", "generator-round-bench-15", "generator-round-bench-16", "generator-round-bench-17", "generator-round-bench-18", "generator-round-bench-19", "generator-round-bench-20"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("features %v, want %v", got, want)
 	}
@@ -66,7 +72,7 @@ func TestGeneratorRoundBenchFeaturesNameEverySupportedPolicy(t *testing.T) {
 			t.Fatalf("v%d is a pack policy but not a round version", v)
 		}
 	}
-	if runsGeneratorRoundAt(12) || runsGeneratorRoundAt(19) {
+	if runsGeneratorRoundAt(12) || runsGeneratorRoundAt(21) {
 		t.Fatal("round versions outside the pack policies")
 	}
 }
@@ -94,6 +100,8 @@ func TestGeneratorFrontierOracleAdmission(t *testing.T) {
 		PrivateDatasetBytes:   []byte(`{"contract":"x"}`),
 		ExpectedDatasetSHA256: strings.Repeat("a", 64),
 		OracleCaseIDs:         []string{"c0/a", "c1/b"},
+		InferenceSessionID:    "s-oracle",
+		BuiltinOracleVersion:  frontieroracle.Version,
 	}
 	if err := validatePrivateDatasetRequest(oracle, false, true); err != nil {
 		t.Fatalf("valid oracle request refused: %v", err)
@@ -102,7 +110,20 @@ func TestGeneratorFrontierOracleAdmission(t *testing.T) {
 		t.Fatal("an oracle run needs the round capability")
 	}
 	for name, edit := range map[string]func(*submitRequest){
-		"no cases":      func(r *submitRequest) { r.OracleCaseIDs = nil },
+		"no cases":        func(r *submitRequest) { r.OracleCaseIDs = nil },
+		"a harness image": func(r *submitRequest) { r.ScreenedImageURL = "https://x.example/i.tar" },
+		"a harness url":   func(r *submitRequest) { r.HarnessURL = "http://x.example" },
+		// The caller records the version with the answers. A caller that names
+		// none is asking for the retired uploaded-agent oracle.
+		"no version":       func(r *submitRequest) { r.BuiltinOracleVersion = 0 },
+		"another version":  func(r *submitRequest) { r.BuiltinOracleVersion++ },
+		"version on panel": func(r *submitRequest) { r.PrivateDatasetMode, r.OracleCaseIDs = generatorRoundMode, nil },
+		"version on public": func(r *submitRequest) {
+			r.PrivateDatasetMode, r.PrivateDatasetBytes, r.OracleCaseIDs = "", nil, nil
+		},
+		// The oracle answers only on its ticket grant's pinned route; a
+		// sessionless run would answer on the contract model (SN-496).
+		"no session":    func(r *submitRequest) { r.InferenceSessionID = "" },
 		"repeated case": func(r *submitRequest) { r.OracleCaseIDs = []string{"c0/a", "c0/a"} },
 		"empty case":    func(r *submitRequest) { r.OracleCaseIDs = []string{""} },
 		"too many": func(r *submitRequest) {
@@ -150,5 +171,58 @@ func TestPracticeRefusesOracleCaseIDs(t *testing.T) {
 	rr := submitOn(newPracticeTestServer(), `{"bench_version":15,"run_size":"small","harness_url":"http://127.0.0.1:9","oracle_case_ids":["c0/k1"]}`)
 	if rr.Code != 400 || !strings.Contains(rr.Body.String(), "not accepted on practice") {
 		t.Fatalf("practice with oracle_case_ids = %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestDirectHarnessNeverReceivesProcessOracleAuthToken(t *testing.T) {
+	t.Setenv("DITTOBENCH_ORACLE_AUTH_TOKEN", "shared-host-secret-must-not-leak")
+	if !lockedEnvKeys["DITTOBENCH_ORACLE_AUTH_TOKEN"] {
+		t.Fatal("DITTOBENCH_ORACLE_AUTH_TOKEN must be locked against caller req.Env override")
+	}
+	tokA, err := mintHarnessAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokB, err := mintHarnessAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tokA) != 64 || tokA == tokB {
+		t.Fatalf("mintHarnessAuthToken must return unique 64-hex tokens, got %q and %q", tokA, tokB)
+	}
+
+	var seenAuth []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = append(seenAuth, r.Header.Get("Authorization"))
+		switch r.URL.Path {
+		case "/seed":
+			_ = json.NewEncoder(w).Encode(protocol.SeedResponse{Pairs: 1})
+		case "/run":
+			_ = json.NewEncoder(w).Encode(protocol.RunResponse{FinalText: "ok"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Direct (non-sandbox) context without WithAuthToken must send no Authorization header.
+	directCtx := runner.TrustSandbox(context.Background())
+	if _, err := runner.SeedForVersion(directCtx, srv.URL, protocol.SeedRequest{UserID: "u1"}, protocol.BenchVersionV18); err != nil {
+		t.Fatalf("direct /seed failed: %v", err)
+	}
+	if _, err := runner.RunCase(directCtx, srv.URL, "c1", "q", nil, runner.CaseOptions{BenchVersion: protocol.BenchVersionV18}); err != nil {
+		t.Fatalf("direct /run failed: %v", err)
+	}
+	if len(seenAuth) != 2 || seenAuth[0] != "" || seenAuth[1] != "" {
+		t.Fatalf("direct harness unexpectedly received Authorization headers: %q", seenAuth)
+	}
+
+	// Sandboxed context with minted per-run token attaches Bearer <tokA>.
+	sandboxCtx := runner.WithAuthToken(directCtx, tokA)
+	if _, err := runner.RunCase(sandboxCtx, srv.URL, "c2", "q", nil, runner.CaseOptions{BenchVersion: protocol.BenchVersionV18}); err != nil {
+		t.Fatalf("sandboxed /run failed: %v", err)
+	}
+	if got := seenAuth[2]; got != "Bearer "+tokA {
+		t.Fatalf("sandboxed /run Authorization=%q, want %q", got, "Bearer "+tokA)
 	}
 }

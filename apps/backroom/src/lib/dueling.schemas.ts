@@ -165,11 +165,15 @@ export const duelingSlicesSchema = z.object({
     slice_sha256: nullableString,
     size_bytes: nullableInt,
     bytes_pruned: z.boolean(),
+    bytes_archived: z.boolean().optional().default(false),
+    archive_verified_at: nullableString.optional().default(null),
     columns: z.array(z.record(z.string(), z.unknown())).nullable(),
     error: nullableString,
     scorer_version: nullableString,
+    requested_by: nullableString.optional().default(null),
     created_at: z.string(),
     first_leased_at: nullableString,
+    lease_expires_at: nullableString.optional().default(null),
     ready_at: nullableString,
     failed_at: nullableString,
     latency_seconds: z.number().nullable(),
@@ -185,11 +189,16 @@ export const duelingSlicesSchema = z.object({
   latency_p95_seconds: z.number().nullable(),
 })
 
-// Each pinned generator's source release (bench v16+): release_at =
-// max(reveal of the last season that pinned it, close of the first season that
-// pinned it + embargo_hours); released once due while the policy publishes.
+// Each paid or pinned generator's source release: pinned_release_at =
+// max(reveal of the first season that pinned it, its close + embargo_hours),
+// paid_release_at = first_paid_at + embargo_hours, notice_release_at =
+// created_at + embargo_hours, release_at = max(the earlier of pinned and paid,
+// notice): no source goes public less than the embargo after its countdown
+// first appeared. Released once due while the policy publishes; every
+// unreleased row is `withheld` while disclosure is never. Neither paid
+// nor pinned: no row.
 export const generatorSourceReleaseStatus = z.enum([
-  'waiting_close', 'waiting_reveal', 'embargoed', 'due', 'withheld', 'released',
+  'waiting_close', 'waiting_reveal', 'held', 'embargoed', 'due', 'withheld', 'released',
 ])
 
 export const generatorSourceReleasesSchema = z.object({
@@ -199,12 +208,21 @@ export const generatorSourceReleasesSchema = z.object({
     owner_key: z.string(),
     tree_sha256: z.string(),
     source_sha256: z.string(),
-    bench_version: z.number().int(),
-    first_season_id: uuid,
-    last_season_id: uuid,
+    release_reason: z.enum(['pinned', 'paid', 'pinned_and_paid']).optional().default('pinned'),
+    release_basis: z.enum(['pinned', 'paid', 'notice']).nullable().optional().default(null),
+    bench_version: z.number().int().nullable(),
+    first_season_id: uuid.nullable(),
+    last_season_id: uuid.nullable(),
     seasons: z.number().int(),
     first_closed_at: nullableString,
+    first_revealed_at: nullableString.optional().default(null),
     last_revealed_at: nullableString,
+    first_paid_at: nullableString.optional().default(null),
+    first_paid_round_index: z.number().int().nullable().optional().default(null),
+    pinned_release_at: nullableString.optional().default(null),
+    paid_release_at: nullableString.optional().default(null),
+    notice_release_at: nullableString.optional().default(null),
+    created_at: nullableString.optional().default(null),
     embargo_hours: z.number().int(),
     disclosure: z.string(),
     release_at: nullableString,
@@ -214,6 +232,21 @@ export const generatorSourceReleasesSchema = z.object({
     updated_at: z.string(),
   })),
   counts: z.record(z.string(), z.number().int()).default({}),
+  // The first_paid_at replay watermark: each season tick replays only ledger
+  // epoch pins after processed_through; a full replay runs once at first
+  // (initial) and again only when history before it changed.
+  payment_replay: z.object({
+    processed_through: nullableString.optional().default(null),
+    paying_pins: z.number().int().optional().default(0),
+    full_replays: z.number().int().optional().default(0),
+    last_full_replay_at: nullableString.optional().default(null),
+    last_full_replay_reason: z.enum(['initial', 'history_changed']).nullable().optional().default(null),
+    last_full_replay_pins: z.number().int().nullable().optional().default(null),
+    last_full_replay_ms: z.number().int().nullable().optional().default(null),
+    last_advanced_at: nullableString.optional().default(null),
+    last_advance_pins: z.number().int().nullable().optional().default(null),
+    last_advance_ms: z.number().int().nullable().optional().default(null),
+  }).nullable().optional().default(null),
 })
 
 export const listGeneratorSourceReleasesInputSchema = z.object({
@@ -285,6 +318,130 @@ export const retryDuelingSliceInputSchema = z
   })
   .superRefine((input, context) => {
     const expected = retryDuelingSliceConfirmation(input.preparationId)
+    if (input.confirmation !== expected) {
+      context.addIssue({
+        code: 'custom',
+        message: `confirmation must be exactly ${expected}`,
+        path: ['confirmation'],
+      })
+    }
+  })
+
+// Old slice bytes in private object storage, and the database host's disk.
+// Never the bytes themselves: they are hidden benchmark cases.
+export const DUELING_SLICE_ARCHIVE_CONFIRMATION = 'APPLY DUELING SLICE ARCHIVE SETTINGS'
+const sliceArchiveMode = z.enum(['off', 'dry_run', 'copy', 'archive'])
+const sliceArchiveSettings = z.object({
+  mode: sliceArchiveMode,
+  max_slices_per_tick: z.number().int(),
+})
+export const sliceArchiveRevisionSchema = sliceArchiveSettings.extend({
+  revision: z.number().int(),
+  parent_revision: z.number().int(),
+  reason: z.string(),
+  actor: z.string(),
+  created_at: z.string(),
+})
+
+export const sliceArchiveStatusSchema = z.object({
+  observed_at: z.string(),
+  settings: sliceArchiveSettings,
+  settings_revision: z.number().int(),
+  history: z.array(sliceArchiveRevisionSchema),
+  hold_days_after_reveal: z.number().int(),
+  rows_in_database: z.number().int(),
+  bytes_in_database: z.number().int(),
+  eligible_rows: z.number().int(),
+  eligible_bytes: z.number().int(),
+  copied_rows: z.number().int(),
+  archived_rows: z.number().int(),
+  archived_raw_bytes: z.number().int(),
+  archived_stored_bytes: z.number().int(),
+  failed_rows: z.number().int(),
+  failures: z.array(z.object({
+    preparation_id: uuid,
+    season_id: uuid,
+    attempts: z.number().int(),
+    error: nullableString,
+    retry_at: nullableString,
+  })),
+  slice_growth_bytes_per_day: z.number().int(),
+  table_bytes: z.number().int(),
+  reusable_bytes: z.number().int(),
+  database_bytes: z.number().int(),
+  last_tick: z.object({
+    last_tick_at: z.string(),
+    settings_revision: z.number().int(),
+    mode: sliceArchiveMode,
+    selected: z.number().int(),
+    copied: z.number().int(),
+    cleared: z.number().int(),
+    skipped: z.number().int(),
+    failed: z.number().int(),
+    raw_bytes: z.number().int(),
+    stored_bytes: z.number().int(),
+    last_error: nullableString,
+  }).nullable(),
+  disk: z.object({
+    level: z.enum(['ok', 'warning', 'critical', 'unknown']),
+    detail: z.string(),
+    observed_at: nullableString,
+    total_bytes: nullableInt,
+    available_bytes: nullableInt,
+    used_percent: z.number().nullable(),
+    wal_bytes: nullableInt,
+    log_bytes: nullableInt,
+    growth_bytes_per_day: nullableInt,
+    days_until_full: z.number().nullable(),
+  }),
+  verification: z.object({
+    preparation_id: uuid,
+    slice_sha256: z.string(),
+    location: z.enum(['archive', 'none']),
+    verified: z.boolean(),
+    raw_bytes: nullableInt,
+    detail: nullableString,
+  }).nullable().optional().default(null),
+})
+
+export const sliceRestoreSchema = z.object({
+  preparation_id: uuid,
+  slice_sha256: z.string(),
+  raw_bytes: z.number().int(),
+  restored_at: z.string(),
+  keep_until: z.string(),
+})
+
+export const getDuelingSliceArchiveInputSchema = z.object({
+  verifyPreparationId: uuid.nullish(),
+})
+
+export const setDuelingSliceArchiveInputSchema = z
+  .object({
+    expectedRevision: z.number().int().min(0),
+    mode: sliceArchiveMode,
+    maxSlicesPerTick: z.number().int().min(1).max(200),
+    reason: auditReasonSchema(8),
+    confirmation: z.string(),
+  })
+  .superRefine((input, context) => {
+    if (input.confirmation !== DUELING_SLICE_ARCHIVE_CONFIRMATION) {
+      context.addIssue({
+        code: 'custom',
+        message: `confirmation must be exactly ${DUELING_SLICE_ARCHIVE_CONFIRMATION}`,
+        path: ['confirmation'],
+      })
+    }
+  })
+
+export const restoreDuelingSliceInputSchema = z
+  .object({
+    preparationId: uuid,
+    reason: auditReasonSchema(8),
+    confirmation: z.string(),
+  })
+  .superRefine((input, context) => {
+    const expected = `RESTORE DUELING SLICE ${input.preparationId.toLowerCase()}`
     if (input.confirmation !== expected) {
       context.addIssue({
         code: 'custom',

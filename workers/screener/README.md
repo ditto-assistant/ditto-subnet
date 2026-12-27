@@ -190,8 +190,10 @@ Required values are supplied through the production host's protected
 - `SCREENER_PLATFORM_API_URL`: platform API base URL.
 - `SCREENER_API_TOKEN`: dedicated bearer token, at least 32 characters.
 - `SCREENER_HOTKEY`: allowlisted public screener SS58 address.
-- `SCREENER_WALLET_NAME` and `SCREENER_WALLET_HOTKEY`, or
-  `SCREENER_MNEMONIC`: signing-key source. Prefer the host wallet.
+- `SCREENER_NODE_CREDENTIAL_FILE`, `SCREENER_MNEMONIC_FILE` (mode 0600),
+  `SCREENER_WALLET_NAME` and `SCREENER_WALLET_HOTKEY`, or legacy
+  `SCREENER_MNEMONIC` (deprecated): signing-key source. Prefer
+  `SCREENER_NODE_CREDENTIAL_FILE`, `SCREENER_MNEMONIC_FILE`, or the host wallet.
 - `SCREENER_GH_TOKEN_FILE`: optional path to a read-only token used only as a
   BuildKit secret for a private harness dependency.
 - `SCREENER_POLICY_MANIFEST_FILE`: optional protected private manifest. When
@@ -219,6 +221,31 @@ Required values are supplied through the production host's protected
   screened image, passing ones included -- how close the fleet runs to the caps
   cannot be read from rejections alone. An image without a shell reports
   nothing and screening is unchanged.
+- `SCREENER_TOOL_CATALOG_PROBE_MODE`: `shadow` (default), `enforce`, or
+  `off`. For a submission screened at bench v18 or later, after the seed probe,
+  one scorer-shaped `POST /run` offers a freshly drawn catalog of the
+  contract's maximum size (2,000 toolkit tools, pinned to
+  `catalog.MaxCatalogTools` in `ditto_screener/data/tool-catalog-probe-v18.json`
+  and checked by tests on both the Go and Python side). The isolated fake
+  gateway measures every model request the harness forwards: its byte size,
+  tool count, and a provable lower bound on its gpt-oss (o200k) prompt tokens
+  that counts only names, descriptions and message text, one token per word.
+  A request whose bound exceeds the 131,072-token context window of
+  `openai/gpt-oss-20b` is the DITTO-2564 failure: every provider refuses it on
+  each scored case with a large catalog. `shadow` records it as
+  `tool-catalog-context-overflow` evidence beside the existing outcome;
+  `enforce` makes it a deterministic rejection with that reason code. Every
+  probed screen also records `tool-catalog-request-size` (largest request's
+  tools, token bound and bytes, plus a note when it carries more than the 128
+  tools Groq accepts; the scored route falls back past Groq, so that never
+  fails). A failed `/run` or an unmeasurable body passes.
+  `SCREENER_TOOL_CATALOG_PROBE_TIMEOUT_SECONDS` (default `60`) bounds the run.
+  To enforce, add `SCREENER_TOOL_CATALOG_PROBE_MODE=enforce` to
+  `infra/ansible/roles/screener_worker/templates/screener.env.j2` in a reviewed
+  change and roll the screener fleet (the rendered `screener.env` is
+  overwritten on each apply, so a hand edit does not last). Do it once the
+  shadow `tool-catalog-context-overflow` records name only harnesses that also
+  fail scored v18 runs with `inference_request_rejected:request_too_large`.
 - `SCREENER_V13_RUNTIME_RECEIPTS_MODE`: `off` (default) or `shadow`. The shadow
   mode sends bounded `/run` and `/seed` requests through the isolated smoke
   network and records digest-only, exact-attempt observations for V13 runtime
@@ -229,8 +256,8 @@ Required values are supplied through the production host's protected
   A source hold before runtime leaves these checks `not_recorded`.
 - `SCREENER_L2_REVIEW_MODE`: `off` (default), `shadow`, or `enforce`.
 - `SCREENER_L2_REVIEW_MODEL`: defaults to `openai/gpt-6-sol`;
-  `openai/gpt-6.1-terra` is also accepted (Platform revisions may select it
-  for L2 and L3); legacy
+  `openai/gpt-6.1-terra` and `openai/gpt-6.1-sol` are also accepted (Platform
+  revisions may select either for L2 and L3); legacy
   `moonshotai/kimi-k3` remains accepted only for a deliberate rollback.
   `SCREENER_L2_FALLBACK_MODELS` is the ordered OpenRouter model-failover chain
   (`z-ai/glm-5.2` by default). A fallback is used only after a
@@ -240,7 +267,7 @@ Required values are supplied through the production host's protected
   active while making the L2 result authoritative. Platform review-settings
   revisions can change this between leases without a worker restart.
 - `SCREENER_L3_REVIEW_MODEL`: defaults to `openai/gpt-6-sol` (or
-  `openai/gpt-6.1-terra`); both layers use
+  `openai/gpt-6.1-terra` / `openai/gpt-6.1-sol`); both layers use
   OpenRouter ZDR routing and deny data collection.
 - `SCREENER_L2_ANALYZER_IMAGE`: locked to the updater-built
   `ditto-screener-l2-analyzer:active` image.
@@ -278,6 +305,34 @@ Required values are supplied through the production host's protected
 - `SCREENER_SIGNED_RUNTIME_LEASE_MAX_AGE_SECONDS` (default `300`, 1-3600):
   oldest signed cohort observation accepted at claim receipt. The report-only
   L2 canary uses the same receipt-anchored rule.
+- `SCREENER_BUILD_BACKEND`: `local` (default) or `cathedral`; anything else
+  refuses to start. `cathedral` builds the miner tarball in a Cathedral sealed
+  AMD SEV-SNP room instead of the local `docker buildx build`, then runs every
+  existing check (load, smoke, export, upload) unchanged and saves a build
+  receipt per build as `<source sha256>-<sandbox id>.json`. Off by default; with
+  `local` nothing about builds changes. Cathedral-side failures (API, transport,
+  hash mismatch, a time-out Cathedral imposes) are retryable infrastructure
+  with code `cathedral-build-infrastructure`, never a miner reject. A failed
+  Dockerfile build, Ditto's own build time limit (when the room can honour it
+  in full, up to 1700 s) and a declared `VOLUME` are the same miner rejects as
+  a local build. With `SCREENER_BUILD_TIMEOUT_SECONDS` above 1700 (the default
+  is 2700), a Cathedral in-room time-out is infrastructure (Cathedral's cap,
+  not Ditto's); nodes that want time-out rejects set it to 1700 or less. Only
+  public sources are safe to build there (an operator can still read a box).
+  Settings, used only when the backend is `cathedral`:
+  - `SCREENER_CATHEDRAL_API_KEY_FILE`: required path to the API key; read at use,
+    never logged.
+  - `SCREENER_CATHEDRAL_API_URL` (default `https://api.polaris.computer`).
+  - `SCREENER_CATHEDRAL_TEMPLATE` (default `sealed-4x8`).
+  - `SCREENER_CATHEDRAL_BUILDER_IMAGE` (default `docker:27-dind`; must be a
+    `docker:*-dind` image).
+  - `SCREENER_CATHEDRAL_BUILDER_DIGEST` (default the digest of `docker:27-dind`
+    on 18 Nov 2026, `sha256:d2dc198f...b165f8`); a room reporting another
+    builder digest is refused as infrastructure.
+  - `SCREENER_CATHEDRAL_BUILD_MEMORY` (default `7g`, part of the signed recipe).
+  - `SCREENER_CATHEDRAL_MAX_SPEND_USD` (default `0.5`).
+  - `SCREENER_CATHEDRAL_RECEIPT_DIR` (default
+    `/opt/ditto/screener/state/build-receipts`).
 - `SCREENER_STATIC_PREFLIGHT_V2_MODE`: `off` (default), `shadow`, or `enforce`.
   `off` and `shadow` preserve the v1 decisive result; `shadow` additionally
   computes the reachability-and-causality v2 candidate for comparison.

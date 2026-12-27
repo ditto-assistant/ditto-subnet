@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       confirmation:
-        description: Type GROW PLATFORM POSTGRES BOOT DISK TO 100GB
+        description: Type GROW PLATFORM POSTGRES BOOT DISK TO 200GB
         required: true
         type: string
 
@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   grow-cloud-disk:
-    if: github.ref == 'refs/heads/main' && inputs.confirmation == 'GROW PLATFORM POSTGRES BOOT DISK TO 100GB'
+    if: github.ref == 'refs/heads/main' && inputs.confirmation == 'GROW PLATFORM POSTGRES BOOT DISK TO 200GB'
     environment: infra-apply
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -40,13 +40,13 @@ jobs:
           d=json.load(open('/tmp/disk.json'))
           assert d['name']=='ditto-pg-platform' and d['status']=='READY'
           assert d['users']==['https://www.googleapis.com/compute/v1/projects/ditto-app-dev/zones/us-central1-a/instances/ditto-pg-platform']
-          assert int(d['sizeGb']) in (30,100), 'unexpected disk size; refusing mutation'
-          print('Reviewed operation: existing ditto-pg-platform disk', d['sizeGb'], 'GB -> 100 GB; no replacement or deletion')
+          assert int(d['sizeGb']) in (100,200), 'unexpected disk size; refusing mutation'
+          print('Reviewed operation: existing ditto-pg-platform disk', d['sizeGb'], 'GB -> 200 GB; no replacement or deletion')
           PY
-          if [ "$(jq -r .sizeGb /tmp/disk.json)" = 30 ]; then
-            gcloud compute disks resize ditto-pg-platform --project=ditto-app-dev --zone=us-central1-a --size=100GB --quiet
+          if [ "$(jq -r .sizeGb /tmp/disk.json)" = 100 ]; then
+            gcloud compute disks resize ditto-pg-platform --project=ditto-app-dev --zone=us-central1-a --size=200GB --quiet
           fi
-          test "$(gcloud compute disks describe ditto-pg-platform --project=ditto-app-dev --zone=us-central1-a --format='value(sizeGb)')" = 100
+          test "$(gcloud compute disks describe ditto-pg-platform --project=ditto-app-dev --zone=us-central1-a --format='value(sizeGb)')" = 200
   expand-guest-and-check:
     needs: grow-cloud-disk
     environment: prod
@@ -66,7 +66,7 @@ jobs:
           service_account: ${{ secrets.GCP_PLATFORM_DEPLOY_SA }}
       - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
       - name: Expand verified root filesystem and recover PostgreSQL readiness
-        run: .agents/skills/ditto-subnet-release-ops/scripts/recover_platform_postgres_disk.sh 'GROW PLATFORM POSTGRES BOOT DISK TO 100GB'
+        run: .agents/skills/ditto-subnet-release-ops/scripts/recover_platform_postgres_disk.sh 'GROW PLATFORM POSTGRES BOOT DISK TO 200GB'
       - name: Record bounded post-recovery diagnostics
         if: always()
         run: .agents/skills/gcloud-ditto-readonly/scripts/inspect_platform_postgres.sh

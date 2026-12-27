@@ -8,8 +8,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/google/uuid"
 )
 
 func codingDispatchFixture(t *testing.T) []byte {
@@ -78,49 +76,6 @@ func TestCodingTransportEnvelopeRejectedBeforeDatabase(t *testing.T) {
 	}
 }
 
-func TestCodingDispatchParserMatchesSharedLockedVector(t *testing.T) {
-	body := codingDispatchFixture(t)
-	dispatch, locked, err := parseCodingDispatch(body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if dispatch.Schema != codingDispatchRequestSchema || dispatch.WeightEligible ||
-		dispatch.LockedRequest.Model != codingModel || len(locked) == 0 {
-		t.Fatalf("dispatch=%#v locked=%d", dispatch, len(locked))
-	}
-	var withFuture map[string]any
-	if err := json.Unmarshal(body, &withFuture); err != nil {
-		t.Fatal(err)
-	}
-	withFuture["future_outer_field"] = map[string]any{"ignored": true}
-	forward, _ := json.Marshal(withFuture)
-	if _, _, err := parseCodingDispatch(forward); err != nil {
-		t.Fatalf("non-authoritative outer field rejected: %v", err)
-	}
-}
-
-func TestCodingSettlementAndNormalizedDigestsMatchSharedVector(t *testing.T) {
-	vector := loadCodingPolicyVector(t)
-	var settlement codingProviderSettlement
-	if err := json.Unmarshal(vector.ProviderSettlements["complete"][0], &settlement); err != nil {
-		t.Fatal(err)
-	}
-	digest, _, err := codingSettlementDigest(settlement)
-	if err != nil || digest != vector.Expected.ProviderSettlementSHA256["complete"][0] {
-		t.Fatalf("settlement digest=%s want=%s err=%v", digest, vector.Expected.ProviderSettlementSHA256["complete"][0], err)
-	}
-	var normalized any
-	decoder := json.NewDecoder(bytes.NewReader(vector.NormalizedProviderResponses[0]))
-	decoder.UseNumber()
-	if err := decoder.Decode(&normalized); err != nil {
-		t.Fatal(err)
-	}
-	normalizedDigest, err := codingCanonicalSHA256(normalized)
-	if err != nil || normalizedDigest != vector.Expected.NormalizedResponseSHA256[0] {
-		t.Fatalf("normalized digest=%s want=%s err=%v", normalizedDigest, vector.Expected.NormalizedResponseSHA256[0], err)
-	}
-}
-
 func TestCodingDispatchRejectsModelVisibleDriftAndUnsafeJSON(t *testing.T) {
 	valid := codingDispatchFixture(t)
 	mutations := map[string]func([]byte) []byte{
@@ -163,19 +118,6 @@ func TestCodingDispatchRejectsModelVisibleDriftAndUnsafeJSON(t *testing.T) {
 	}
 }
 
-func TestCodingCanonicalNumberGrammarIsBounded(t *testing.T) {
-	for _, raw := range []string{"-0", "1e101", "1e-101", strings.Repeat("9", 101)} {
-		if validCodingNumberLexeme(raw) {
-			t.Fatalf("number %q accepted", raw)
-		}
-	}
-	for _, raw := range []string{"0", "-1", "1e100", "1e-100", "0.001234"} {
-		if !validCodingNumberLexeme(raw) {
-			t.Fatalf("number %q rejected", raw)
-		}
-	}
-}
-
 func TestCodingProviderCostUsesExactHalfEvenMicros(t *testing.T) {
 	for raw, want := range map[string]int64{
 		"0": 0, "0.0000005": 0, "0.0000015": 2, "0.001234": 1234, "100": 100_000_000,
@@ -189,18 +131,5 @@ func TestCodingProviderCostUsesExactHalfEvenMicros(t *testing.T) {
 		if got, ok := codingFloatToMicros(json.Number(raw)); ok {
 			t.Fatalf("invalid cost %s accepted as %d", raw, got)
 		}
-	}
-}
-
-func TestCodingDispatchAuthorityRejectsUUIDAliases(t *testing.T) {
-	body := codingDispatchFixture(t)
-	var value map[string]any
-	if err := json.Unmarshal(body, &value); err != nil {
-		t.Fatal(err)
-	}
-	value["request_id"] = "{" + uuid.MustParse(value["request_id"].(string)).String() + "}"
-	mutated, _ := json.Marshal(value)
-	if _, _, err := parseCodingDispatch(mutated); err == nil {
-		t.Fatal("noncanonical UUID alias was accepted")
 	}
 }

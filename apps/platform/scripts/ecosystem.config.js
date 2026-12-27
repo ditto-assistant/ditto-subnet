@@ -7,19 +7,23 @@
 //
 //   pm2 start scripts/ecosystem.config.js --update-env
 //   pm2 logs ditto-api
-//   pm2 reload scripts/ecosystem.config.js --update-env   # see "Restarts" below
+//   ./scripts/update.sh                                   # to change or redeploy
+//
+// !! `pm2 reload` ALSO KEEPS THE OLD ENVIRONMENT of an online app, even with
+// !! --update-env, and `pm2 restart <name> --update-env` lets .env override the
+// !! `env` blocks below. Only `pm2 delete` + `pm2 start` applies both correctly.
+// !! scripts/update.sh does that and verifies it (scripts/pm2_env_check.js).
 //
 // !! CHANGING `script`, `interpreter`, `interpreter_args`, `exec_mode`, OR `cwd`
 // !! REQUIRES RECREATING THE APP, NOT RELOADING IT.
-// `pm2 reload` reconciles `args` and env but keeps those five fields from pm2's
-// saved dump, so a reload after editing them relaunches the OLD program with the
+// `pm2 reload` reconciles `args` but keeps those five fields from pm2's saved
+// dump, so a reload after editing them relaunches the OLD program with the
 // NEW args. That is exactly how moving `script` from `uv` to `.venv/bin/python`
 // took prod down: pm2 ran `/usr/local/bin/uv -m ditto.api_server`, uv exited on
 // `unexpected argument '-m' found`, and the API sat in `waiting restart` with
 // pid 0 behind a 502.
-// scripts/update.sh detects this automatically (scripts/pm2_deploy_plan.js diffs
-// the running launch identity and recreates the app when it drifted), so a normal
-// deploy is safe. Doing it by hand: `pm2 delete <app>` then `pm2 start`.
+// scripts/update.sh always recreates (scripts/pm2_deploy_plan.js reports any
+// launch-identity drift it finds), so a normal deploy is safe. Doing it by hand: `pm2 delete <app>` then `pm2 start`.
 //
 // Launcher: the venv interpreter is invoked DIRECTLY, not via `uv run`.
 // `uv run` does not exec into the interpreter -- it forks it as a child process

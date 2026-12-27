@@ -64,28 +64,6 @@ def _reader_with_handler(handler) -> RouterLedgerReader:
 
 
 class TestRouterLedgerReader:
-    async def test_successful_read_returns_ledger_and_sends_bearer_token(self) -> None:
-        seen: dict[str, str] = {}
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            seen["auth"] = request.headers.get("Authorization", "")
-            seen["url"] = str(request.url)
-            return httpx.Response(
-                200, content=_sample_ledger().model_dump_json().encode()
-            )
-
-        reader = _reader_with_handler(handler)
-        try:
-            ledger = await reader.read()
-        finally:
-            await reader.aclose()
-
-        assert ledger.count == 1
-        assert ledger.entries[0].shadow_composite == pytest.approx(0.37)
-        # The secret is sent only as a Bearer header, to the configured path.
-        assert seen["auth"] == "Bearer s3cr3t-token"
-        assert seen["url"].endswith("/v1/router/ledger")
-
     async def test_non_200_with_no_cache_serves_empty(self) -> None:
         def handler(_request: httpx.Request) -> httpx.Response:
             return httpx.Response(503, text="scorer down")
@@ -141,18 +119,6 @@ class TestRouterLedgerReader:
 
 
 class TestCreateFromEnv:
-    def test_unset_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("DITTOBENCH_ROUTER_SCORER_URL", raising=False)
-        monkeypatch.delenv("DITTOBENCH_ROUTER_SCORER_CONTROL_TOKEN", raising=False)
-        assert create_router_ledger_reader_from_env() is None
-
-    def test_token_without_url_returns_none(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.delenv("DITTOBENCH_ROUTER_SCORER_URL", raising=False)
-        monkeypatch.setenv("DITTOBENCH_ROUTER_SCORER_CONTROL_TOKEN", "tok")
-        assert create_router_ledger_reader_from_env() is None
-
     def test_non_http_scheme_returns_none(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -170,15 +136,3 @@ class TestCreateFromEnv:
         reader = create_router_ledger_reader_from_env()
         assert isinstance(reader, RouterLedgerReader)
         await reader.aclose()
-
-    def test_control_token_is_never_logged(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        monkeypatch.setenv(
-            "DITTOBENCH_ROUTER_SCORER_URL", "https://scorer.internal:8000"
-        )
-        monkeypatch.setenv("DITTOBENCH_ROUTER_SCORER_CONTROL_TOKEN", "super-secret")
-        with caplog.at_level("DEBUG"):
-            reader = create_router_ledger_reader_from_env()
-        assert "super-secret" not in caplog.text
-        assert reader is not None

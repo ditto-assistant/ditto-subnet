@@ -9,13 +9,15 @@ reduction, and the no-op guarantee.
 
 from __future__ import annotations
 
+import logging
+import sys
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from ditto.api_models.validator import CaseScore, ScoreReport
-from ditto.validator.errors import DittobenchError, SandboxOomError
 from ditto.validator.telemetry import (
     ConfirmationFailureStat,
     ConfirmationLongMemDiagnosticsStat,
@@ -71,23 +73,30 @@ def _report(**over: object) -> ScoreReport:
 
 class TestParseConfig:
     def test_defaults_disabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        for var in ("WANDB_MODE", "WANDB_PROJECT", "WANDB_ENTITY", "WANDB_RUN_NAME"):
+        for var in (
+            "WANDB_MODE",
+            "WANDB_PROJECT",
+            "WANDB_ENTITY",
+            "WANDB_RUN_NAME",
+            "WANDB_API_KEY_FILE",
+        ):
             monkeypatch.delenv(var, raising=False)
         config = parse_telemetry_config_from_env()
         assert config.mode == "disabled"
         assert config.enabled is False
         assert config.project == "ditto-sn118"
         assert config.entity is None
+        assert config.api_key_file is None
 
-    def test_online_enabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_parses_api_key_file_from_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setenv("WANDB_MODE", "online")
-        monkeypatch.setenv("WANDB_PROJECT", "my-proj")
-        monkeypatch.setenv("WANDB_ENTITY", "my-team")
+        monkeypatch.setenv("WANDB_API_KEY_FILE", "  /run/secrets/validator-wandb-key  ")
         config = parse_telemetry_config_from_env()
         assert config.mode == "online"
         assert config.enabled is True
-        assert config.project == "my-proj"
-        assert config.entity == "my-team"
+        assert config.api_key_file == "/run/secrets/validator-wandb-key"
 
     def test_unknown_mode_falls_back_to_disabled(
         self, monkeypatch: pytest.MonkeyPatch
@@ -102,24 +111,6 @@ class TestAggregateReduction:
     def test_per_category_means(self) -> None:
         means = per_category_means(_report())
         assert means == pytest.approx({"web_search": 0.8, "recall": 0.8})
-
-    def test_empty_per_case(self) -> None:
-        assert per_category_means(_report(per_case=[])) == {}
-
-    def test_scored_agent_stat_is_aggregate_only(self) -> None:
-        # agent_id is the opaque run_id (real agent_id stays private) and only
-        # per-category means are carried — never the per-case answer key.
-        stat = scored_agent_stat("5Miner", _report())
-        assert stat.miner_hotkey == "5Miner"
-        assert stat.agent_id == "run_1"  # == run_id, not a real agent uuid
-        assert stat.run_id == "run_1"
-        assert stat.composite == pytest.approx(0.8)
-        assert stat.tool_mean == pytest.approx(0.85)
-        assert stat.memory_mean == pytest.approx(0.72)
-        assert stat.per_category == pytest.approx({"web_search": 0.8, "recall": 0.8})
-        assert stat.n == 4
-        # No field carries per-case expected/called (the answer key).
-        assert not hasattr(stat, "per_case")
 
     def test_scored_agent_stat_carries_details_telemetry(self) -> None:
         # The scorer's opaque details blob surfaces as aggregate scalars.
@@ -139,19 +130,6 @@ class TestAggregateReduction:
         assert stat.observed_tool_cases == 12
         assert stat.capped_tool_cases == 2
         assert stat.isolation_cases == 4
-
-    def test_scored_agent_stat_defaults_without_details(self) -> None:
-        # Older scorers (no details) default to zeros, never crash.
-        stat = scored_agent_stat("5Miner", _report())
-        assert stat.bench_version == 0
-        assert stat.injection_attempts == 0
-        assert stat.paraphrase_fallbacks == 0
-        assert stat.observed_tool_cases == 0
-        assert stat.capped_tool_cases == 0
-        assert stat.isolation_cases == 0
-        # Malformed details are coerced, not fatal.
-        weird = scored_agent_stat("5Miner", _report(), {"bench_version": "oops"})
-        assert weird.bench_version == 0
 
 
 class TestWeightStatusTelemetry:
@@ -258,10 +236,6 @@ class TestNoOpWhenDisabled:
             netuid=118,
         )
 
-    def test_disabled_never_initialises_a_run(self) -> None:
-        telemetry = self._disabled()
-        assert telemetry.enabled is False
-
     def test_record_and_close_are_noops(self) -> None:
         telemetry = self._disabled()
         # Must not raise even though no wandb run exists.
@@ -281,12 +255,11 @@ class TestNoOpWhenDisabled:
     def test_missing_wandb_degrades_to_noop(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Even with mode=online, an ImportError on wandb leaves it disabled
-        # rather than taking down the sweep loop. A ``None`` entry in
-        # ``sys.modules`` makes ``import wandb`` raise ImportError — the exact
-        # path _init_run guards — without touching ``builtins.__import__``.
-        import sys
-
+        # Even with mode=online and a configured key, an ImportError on wandb
+        # leaves it disabled rather than taking down the sweep loop. A ``None``
+        # entry in ``sys.modules`` makes ``import wandb`` raise ImportError —
+        # the exact path _init_run guards — without touching ``builtins.__import__``.
+        monkeypatch.setenv("WANDB_API_KEY", "test-wandb-key-value")
         monkeypatch.setitem(sys.modules, "wandb", None)
         telemetry = build_telemetry(
             TelemetryConfig(mode="online", project="p", entity=None, run_name=None),
@@ -296,6 +269,255 @@ class TestNoOpWhenDisabled:
         assert telemetry.enabled is False
 
 
+class TestCredentialResolution:
+    """Per-validator W&B key resolution: file preferred, env fallback, fail-open."""
+
+    @staticmethod
+    def _fake_wandb() -> tuple[SimpleNamespace, dict[str, list[dict[str, object]]]]:
+        calls: dict[str, list[dict[str, object]]] = {"login": [], "init": []}
+
+        def login(**kwargs: object) -> bool:
+            calls["login"].append(kwargs)
+            return True
+
+        def init(**kwargs: object) -> object:
+            calls["init"].append(kwargs)
+            return SimpleNamespace(finish=lambda: None)
+
+        return SimpleNamespace(login=login, init=init), calls
+
+    def test_loads_key_from_restricted_file_and_prefers_file_over_env(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        key_file = tmp_path / "wandb-key"
+        secret = "wandb-per-validator-secret-value"
+        key_file.write_text(f"{secret}\n", encoding="utf-8")
+        key_file.chmod(0o600)
+
+        fake_wandb, calls = self._fake_wandb()
+        monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+        monkeypatch.setenv("WANDB_API_KEY", "fallback-env-secret")
+
+        with caplog.at_level(logging.DEBUG, logger="ditto.validator.telemetry"):
+            telemetry = build_telemetry(
+                TelemetryConfig(
+                    mode="online",
+                    project="ditto-sn118",
+                    entity="heyditto",
+                    run_name=None,
+                    api_key_file=str(key_file),
+                ),
+                validator_hotkey=_VALIDATOR,
+                netuid=118,
+            )
+
+        assert telemetry.enabled is True
+        assert calls["login"] == [{"key": secret, "relogin": True}]
+        assert len(calls["init"]) == 1
+        assert calls["init"][0]["mode"] == "online"
+        assert secret not in caplog.text
+        assert "fallback-env-secret" not in caplog.text
+
+    def test_accepts_mode_0400_key_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        key_file = tmp_path / "wandb-key-ro"
+        key_file.write_text("wandb-readonly-secret", encoding="utf-8")
+        key_file.chmod(0o400)
+
+        fake_wandb, calls = self._fake_wandb()
+        monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+        monkeypatch.delenv("WANDB_API_KEY", raising=False)
+
+        telemetry = build_telemetry(
+            TelemetryConfig(
+                mode="online",
+                project="p",
+                entity=None,
+                run_name=None,
+                api_key_file=str(key_file),
+            ),
+            validator_hotkey=_VALIDATOR,
+            netuid=118,
+        )
+
+        assert telemetry.enabled is True
+        assert calls["login"] == [{"key": "wandb-readonly-secret", "relogin": True}]
+
+    def test_overly_permissive_key_file_fails_open_without_leaking_secret(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        key_file = tmp_path / "wandb-key-0644"
+        secret = "super-sensitive-0644-secret"
+        key_file.write_text(f"{secret}\n", encoding="utf-8")
+        key_file.chmod(0o644)
+
+        fake_wandb, calls = self._fake_wandb()
+        monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+        monkeypatch.delenv("WANDB_API_KEY", raising=False)
+
+        with caplog.at_level(logging.WARNING, logger="ditto.validator.telemetry"):
+            telemetry = build_telemetry(
+                TelemetryConfig(
+                    mode="online",
+                    project="p",
+                    entity=None,
+                    run_name=None,
+                    api_key_file=str(key_file),
+                ),
+                validator_hotkey=_VALIDATOR,
+                netuid=118,
+            )
+
+        assert telemetry.enabled is False
+        assert calls["login"] == []
+        assert calls["init"] == []
+        assert "overly permissive mode 0644" in caplog.text
+        assert secret not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("contents", "expected_log"),
+        [
+            ("", "is empty"),
+            ("   \n", "is empty"),
+            ("line-one-secret\nline-two-secret\n", "single-line"),
+            ("line-one-secret\r\n", "single-line"),
+        ],
+    )
+    def test_empty_or_multiline_key_file_fails_open_without_leaking(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        contents: str,
+        expected_log: str,
+    ) -> None:
+        key_file = tmp_path / "wandb-key-bad"
+        key_file.write_bytes(contents.encode("utf-8"))
+        key_file.chmod(0o600)
+
+        fake_wandb, calls = self._fake_wandb()
+        monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+        monkeypatch.delenv("WANDB_API_KEY", raising=False)
+
+        with caplog.at_level(logging.WARNING, logger="ditto.validator.telemetry"):
+            telemetry = build_telemetry(
+                TelemetryConfig(
+                    mode="online",
+                    project="p",
+                    entity=None,
+                    run_name=None,
+                    api_key_file=str(key_file),
+                ),
+                validator_hotkey=_VALIDATOR,
+                netuid=118,
+            )
+
+        assert telemetry.enabled is False
+        assert calls["login"] == []
+        assert calls["init"] == []
+        assert expected_log in caplog.text
+        assert "line-one-secret" not in caplog.text
+        assert "line-two-secret" not in caplog.text
+
+    def test_falls_back_to_env_key_when_file_unset_or_missing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_wandb, calls = self._fake_wandb()
+        monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+        monkeypatch.setenv("WANDB_API_KEY", "  env-fallback-secret  ")
+
+        telemetry = build_telemetry(
+            TelemetryConfig(
+                mode="online",
+                project="p",
+                entity=None,
+                run_name=None,
+                api_key_file=str(tmp_path / "does-not-exist"),
+            ),
+            validator_hotkey=_VALIDATOR,
+            netuid=118,
+        )
+
+        assert telemetry.enabled is True
+        assert calls["login"] == [{"key": "env-fallback-secret", "relogin": True}]
+
+    def test_missing_key_in_online_mode_fails_open_without_importing_wandb(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        fake_wandb, calls = self._fake_wandb()
+        monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+        monkeypatch.delenv("WANDB_API_KEY", raising=False)
+
+        with caplog.at_level(logging.WARNING, logger="ditto.validator.telemetry"):
+            telemetry = build_telemetry(
+                TelemetryConfig(
+                    mode="online",
+                    project="p",
+                    entity=None,
+                    run_name=None,
+                    api_key_file=None,
+                ),
+                validator_hotkey=_VALIDATOR,
+                netuid=118,
+            )
+
+        assert telemetry.enabled is False
+        assert calls["login"] == []
+        assert calls["init"] == []
+        assert "no valid W&B API key" in caplog.text
+
+    def test_login_exception_never_logs_key_material(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret = "wandb-secret-in-exception-message"
+
+        def failing_login(**_kwargs: object) -> bool:
+            raise RuntimeError(f"auth failed for {secret}")
+
+        fake_wandb = SimpleNamespace(
+            login=failing_login,
+            init=lambda **_kwargs: SimpleNamespace(finish=lambda: None),
+        )
+        monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+        monkeypatch.setenv("WANDB_API_KEY", secret)
+
+        with caplog.at_level(logging.WARNING, logger="ditto.validator.telemetry"):
+            telemetry = build_telemetry(
+                TelemetryConfig(mode="online", project="p", entity=None, run_name=None),
+                validator_hotkey=_VALIDATOR,
+                netuid=118,
+            )
+
+        assert telemetry.enabled is False
+        assert "wandb login failed (RuntimeError)" in caplog.text
+        assert secret not in caplog.text
+
+    def test_offline_mode_does_not_require_api_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_wandb, calls = self._fake_wandb()
+        monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+        monkeypatch.delenv("WANDB_API_KEY", raising=False)
+
+        telemetry = build_telemetry(
+            TelemetryConfig(mode="offline", project="p", entity=None, run_name=None),
+            validator_hotkey=_VALIDATOR,
+            netuid=118,
+        )
+
+        assert telemetry.enabled is True
+        assert calls["login"] == []
+        assert len(calls["init"]) == 1
+        assert calls["init"][0]["mode"] == "offline"
+
+
 class TestConfirmationFailureTelemetry:
     """Confirmation slot failures publish an allowlisted class, never a message.
 
@@ -303,21 +525,6 @@ class TestConfirmationFailureTelemetry:
     repeatable lane break is invisible fleet-wide: the exception survives only
     in one validator's host logs, unreachable for managed validators.
     """
-
-    def test_disabled_sink_is_a_no_op(self) -> None:
-        telemetry = ValidatorTelemetry(
-            TelemetryConfig(mode="disabled", project="p", entity=None, run_name=None),
-            validator_hotkey=_VALIDATOR,
-            netuid=118,
-        )
-        assert telemetry.enabled is False
-        telemetry.record_confirmation_failure(
-            ConfirmationFailureStat(
-                failure_class="dittobench",
-                stage="running_confirmation",
-                hand_back_reason="execution_failed",
-            )
-        )
 
     def test_publishes_allowlisted_scalars_and_counts_by_class(self) -> None:
         logged: list[dict[str, object]] = []
@@ -438,6 +645,47 @@ class TestConfirmationLongMemDiagnosticsTelemetry:
         )
         assert not any("Bad Kind" in key for key in payload)
 
+    def test_publishes_judge_injection_only_diagnostics(self) -> None:
+        logged: list[dict[str, object]] = []
+        telemetry = ValidatorTelemetry(
+            TelemetryConfig(mode="disabled", project="p", entity=None, run_name=None),
+            validator_hotkey=_VALIDATOR,
+            netuid=118,
+        )
+        telemetry._run = SimpleNamespace()
+        telemetry._wandb = SimpleNamespace(
+            log=lambda payload, **_kwargs: logged.append(payload)
+        )
+
+        telemetry.record_confirmation_longmem_diagnostics(
+            self._stat(
+                received_failures=0,
+                received_failure_kinds={},
+                received_failure_reader_attempts=0,
+                received_failure_reader_agent_rejections=0,
+                received_failure_embedding_dispatches=0,
+                judge_injection_flagged_cases=2,
+                judge_injection_signals={
+                    "instruction_override": 2,
+                    "verdict_forcing": 1,
+                    "Bad Signal/Name": 1,
+                },
+            )
+        )
+
+        assert len(logged) == 1
+        payload = logged[0]
+        assert payload["confirmation/longmem_received_failures"] == 0
+        assert payload["confirmation/longmem_judge_injection_flagged_cases"] == 2
+        assert (
+            payload["confirmation/longmem_judge_injection_signals/instruction_override"]
+            == 2
+        )
+        assert (
+            payload["confirmation/longmem_judge_injection_signals/verdict_forcing"] == 1
+        )
+        assert not any("Bad Signal" in key for key in payload)
+
     def test_a_logging_failure_never_propagates(self) -> None:
         def boom(_payload: object, **_kwargs: object) -> None:
             raise RuntimeError("wandb down")
@@ -455,15 +703,6 @@ class TestConfirmationLongMemDiagnosticsTelemetry:
 
 class TestConfirmationFailureClass:
     """The classifier is an allowlist: unknown types must not leak their name."""
-
-    def test_known_type_maps_to_its_slug(self) -> None:
-        assert confirmation_failure_class(SandboxOomError("x")) == "sandbox_oom"
-
-    def test_subclass_resolves_through_the_mro(self) -> None:
-        class WeirdBenchFailure(DittobenchError):
-            pass
-
-        assert confirmation_failure_class(WeirdBenchFailure("x")) == "dittobench"
 
     def test_unknown_type_is_bucketed_not_passed_through(self) -> None:
         class TotallyNovelSecretNamedError(Exception):

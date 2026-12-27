@@ -18,10 +18,13 @@ from typing import Any
 
 import pytest
 
-from ditto.api_models.public import DUELING_BREAKDOWN_FORMULA
+from ditto.api_models.public import (
+    DUELING_BREAKDOWN_FORMULA,
+    DUELING_HELD_OUT_BREAKDOWN_FORMULA,
+)
 from ditto.api_server.dueling_breakdown import public_dueling_breakdown
 from ditto.api_server.endpoints import public as public_endpoint
-from ditto_screening_protocol.dueling import DuelingReport
+from ditto_screening_protocol.dueling import DuelingReport, dueling_datagen_qualifier
 
 OWNER = "5OwnerOfTheScoredAgentXXXXXXXXXXXXXXXXXXXXXXXX"
 RIVAL = "5RivalGeneratorOwnerXXXXXXXXXXXXXXXXXXXXXXXXXX"
@@ -110,74 +113,112 @@ def priced_gate_evidence(*, applied_bps: int = 9392) -> dict[str, Any]:
     }
 
 
-def test_v16_breakdown_reproduces_the_signed_composite_with_self_mask() -> None:
-    raw = dueling_report()
+def v19_dueling_report(*, datagen_raw: float = 0.6) -> dict[str, Any]:
+    """The same slice at bench 19: w = 0.15 and the datagen qualifier."""
+    return {
+        **dueling_report(),
+        "datagen_raw": datagen_raw,
+        "column_weight": 0.15,
+        "datagen_qualifier": dueling_datagen_qualifier(19, datagen_raw),
+    }
+
+
+def test_v19_breakdown_applies_the_datagen_qualifier() -> None:
+    raw = v19_dueling_report()
     breakdown = public_dueling_breakdown(
-        bench_version=16, dueling=raw, gate_evidence=priced_gate_evidence()
+        bench_version=19, dueling=raw, gate_evidence=priced_gate_evidence()
     )
     assert breakdown is not None
-    assert breakdown.formula == DUELING_BREAKDOWN_FORMULA
-    assert breakdown.season_id == _SEASON
-    assert breakdown.datagen_raw == 0.9
-    assert breakdown.datagen_gate == 0.79832
-    assert breakdown.column_weight == 0.1
+    assert breakdown.formula == DUELING_HELD_OUT_BREAKDOWN_FORMULA
+    assert breakdown.column_weight == 0.15
+    assert breakdown.datagen_qualifier == pytest.approx(0.75)
     assert breakdown.counted_columns == 4
-    assert breakdown.datagen_share == pytest.approx(0.6)
-    assert breakdown.generator_sum == pytest.approx(0.23)
-    assert breakdown.pre_gate_composite == pytest.approx(0.77)
-    # Bit for bit the reported (self-masked) composite.
+    assert breakdown.datagen_share == pytest.approx(0.4)
+    # 0.15 x (0.8 + 0.6 + 0.5 + 0.4): c1, the agent's own, is masked.
+    assert breakdown.generator_sum == pytest.approx(0.345)
+    assert breakdown.pre_gate_composite == pytest.approx(0.4 * 0.6 + 0.345)
+    # Bit for bit the reported composite, the qualifier included.
     assert breakdown.composite == DuelingReport.model_validate(raw).self_composite()
-    assert breakdown.composite == pytest.approx(0.79832 * 0.77)
-    assert breakdown.priced_cost_applied_factor_bps == 9392
-    assert breakdown.priced_cost_factor_bps == 9392
-    assert breakdown.priced_cost_factor == pytest.approx(0.9392)
-    assert breakdown.priced_cost_window == "whole_run"
-    assert breakdown.priced_cost_posture == "enforce"
-    assert breakdown.other_gate_factor == pytest.approx(0.85)
-
-    by_id = {c.column_id: c for c in breakdown.columns}
-    assert [c.column_id for c in breakdown.columns] == ["c0", "c1", "c2", "c3", "c4"]
-    assert by_id["c0"].public_default and not by_id["c0"].substituted
-    assert by_id["c1"].self_masked and by_id["c1"].contribution == 0.0
-    assert by_id["c1"].mean == 1.0
-    assert by_id["c2"].grading_bench_version == 15
-    assert by_id["c2"].mean == pytest.approx(0.6)
-    assert by_id["c2"].contribution == pytest.approx(0.06)
-    assert by_id["c3"].substituted and not by_id["c3"].public_default
-    assert not any(by_id[c].self_masked for c in ("c0", "c2", "c3", "c4"))
+    assert breakdown.composite == pytest.approx(0.79832 * 0.75 * (0.24 + 0.345))
+    assert breakdown.model_dump(mode="json")["datagen_qualifier"] == pytest.approx(0.75)
+    # Above the 0.8 floor the qualifier is 1.
+    high = public_dueling_breakdown(
+        bench_version=19,
+        dueling=v19_dueling_report(datagen_raw=0.9),
+        gate_evidence=None,
+    )
+    assert high is not None and high.datagen_qualifier == 1.0
+    assert high.composite == pytest.approx(0.79832 * (0.4 * 0.9 + 0.345))
 
 
-def test_breakdown_masks_like_the_canary_read() -> None:
+def test_v20_breakdown_recomputes_rx_weighted_column_means_exactly() -> None:
+    raw = v19_dueling_report(datagen_raw=0.9)
+    raw["columns"] = [dict(c) for c in raw["columns"]]
+    # c0 has 7 discounted cases (weight 0.25) and 28 full cases
+    # -> rx_weight_sum = 29.75.
+    raw["columns"][0]["rx_weight_sum"] = 29.75
+    raw["columns"][0]["rx_discounted"] = 7
+    raw["columns"][0]["sum"] = 23.8  # mean = 23.8 / 29.75 = 0.8
+    raw["realization"] = {
+        "posture": "enforce",
+        "realized_columns": 5,
+        "fallback_records": 2,
+        "decoy_records": 70,
+        "dropped_cases": 0,
+        "rx_discounted": 7,
+    }
     breakdown = public_dueling_breakdown(
-        bench_version=16, dueling=dueling_report(), gate_evidence=priced_gate_evidence()
+        bench_version=20, dueling=raw, gate_evidence=priced_gate_evidence()
     )
     assert breakdown is not None
-    published = json.dumps(breakdown.model_dump(mode="json"))
-    for secret in (
-        OWNER,
-        RIVAL,
-        OTHER,
-        "own-gen",
-        "rival-gen",
-        "other-gen",
-        "default-gen",
-        "ab" * 32,
-    ):
-        assert secret not in published
-    for key in ("owner_key", "submission_id", "sum_sq", "slice_sha256"):
-        assert f'"{key}"' not in published
+    assert breakdown.columns[0].mean == pytest.approx(0.8)
+    assert breakdown.composite == DuelingReport.model_validate(raw).self_composite()
 
 
-def test_shadow_priced_cost_reports_a_neutral_applied_factor() -> None:
+def _with_memory_factor(*, applied_bps: int | None) -> dict[str, Any]:
+    evidence = priced_gate_evidence()
+    evidence["memory_factor"] = {
+        "posture": "enforce" if applied_bps is not None else "shadow",
+        "applied": applied_bps is not None,
+        "result": "measured",
+        "p95_bytes": 1280 << 20,
+        "peak_bytes": 1400 << 20,
+        "limit_bytes": 2048 << 20,
+        "free_bytes": 512 << 20,
+        "samples": 300,
+        "floor_bps": 9000,
+        "factor_bps": 9500,
+        "applied_factor_bps": applied_bps if applied_bps is not None else 10_000,
+    }
+    return evidence
+
+
+def test_shadow_memory_factor_stays_off_the_public_breakdown() -> None:
+    """SN-500: a shadow factor is operator evidence, not public arithmetic."""
     breakdown = public_dueling_breakdown(
         bench_version=16,
         dueling=dueling_report(),
-        gate_evidence=priced_gate_evidence(applied_bps=10_000),
+        gate_evidence=_with_memory_factor(applied_bps=None),
     )
     assert breakdown is not None
-    assert breakdown.priced_cost_applied_factor_bps == 10_000
-    assert breakdown.priced_cost_factor_bps == 9392
-    assert breakdown.other_gate_factor == pytest.approx(0.79832)
+    assert breakdown.memory_factor_applied_factor_bps is None
+    assert breakdown.memory_factor is None
+    assert breakdown.memory_factor_p95_bytes is None
+    assert breakdown.other_gate_factor == pytest.approx(0.85)
+
+
+def test_applied_memory_factor_is_shown_and_divided_out_of_other_gates() -> None:
+    breakdown = public_dueling_breakdown(
+        bench_version=16,
+        dueling=dueling_report(),
+        gate_evidence=_with_memory_factor(applied_bps=9500),
+    )
+    assert breakdown is not None
+    assert breakdown.memory_factor_applied_factor_bps == 9500
+    assert breakdown.memory_factor == pytest.approx(0.95)
+    assert breakdown.memory_factor_p95_bytes == 1280 << 20
+    # datagen_gate = priced x memory x every other gate.
+    assert breakdown.other_gate_factor == pytest.approx(0.79832 / (0.9392 * 0.95))
 
 
 @pytest.mark.parametrize(
@@ -188,6 +229,9 @@ def test_shadow_priced_cost_reports_a_neutral_applied_factor() -> None:
         (16, None, priced_gate_evidence()),
         (16, {"season_id": _SEASON}, None),
         (16, {**dueling_report(), "column_weight": 0.2}, None),
+        # A block weighted for another bench version than its row.
+        (19, dueling_report(), None),
+        (18, v19_dueling_report(), None),
     ],
 )
 def test_breakdown_fails_closed(
@@ -238,17 +282,3 @@ def test_public_validator_score_carries_the_v16_breakdown() -> None:
     assert breakdown["priced_cost_applied_factor_bps"] == 9392
     assert len(breakdown["columns"]) == 5
     assert OWNER not in json.dumps(published)
-
-
-def test_pre_v16_validator_score_json_is_unchanged() -> None:
-    """Below v16 the new field is omitted, not null: the row's JSON is the
-    same bytes it was before the field existed."""
-    legacy = _validator_score(
-        details={"bench_version": 15}, dueling=None, gate_evidence=None
-    )
-    published = legacy.model_dump(mode="json")
-    assert "dueling_breakdown" not in published
-    assert "dueling_breakdown" not in legacy.model_dump_json()
-    # A stray aggregate on a pre-16 row is never projected.
-    stray = _validator_score(details={"bench_version": 15})
-    assert "dueling_breakdown" not in stray.model_dump(mode="json")

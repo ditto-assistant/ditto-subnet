@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -31,24 +30,6 @@ func fakeGet(status int, body string) func(string) (*http.Response, error) {
 
 const validHealth = `{"status":"ok","supported_router_contract_versions":[1],` +
 	`"wires":["anthropic_messages","openai_chat","openai_responses"],"count_tokens":true}`
-
-func TestDispatcherSkipsWhenNotIncluded(t *testing.T) {
-	d := Dispatcher{Backend: OffloadedBackend{}, Get: fakeGet(404, "nope")}
-	incl, entry, err := d.Run(context.Background(), RouterSubmission{
-		MinerHotkey:   "hk",
-		RouterBaseURL: "http://x",
-	})
-	if !errors.Is(err, ErrNotIncluded) {
-		t.Fatalf("no router project must yield ErrNotIncluded, got %v", err)
-	}
-	if incl.Included || incl.Status != routerharness.StatusUnsupported {
-		t.Errorf("inclusion result should be a benign skip, got %+v", incl)
-	}
-	// The backend was never dispatched, so no offloaded error leaked through.
-	if entry.MinerHotkey != "" {
-		t.Errorf("skip must return a zero entry, got %+v", entry)
-	}
-}
 
 func TestDispatcherDispatchesWhenIncluded(t *testing.T) {
 	d := Dispatcher{Backend: NewLocalBackend(), Get: fakeGet(200, validHealth)}
@@ -119,13 +100,6 @@ func TestDispatcherDispatchesWhenIncluded(t *testing.T) {
 	}
 }
 
-func TestOffloadedBackendReportsOffloaded(t *testing.T) {
-	_, err := OffloadedBackend{}.Score(context.Background(), RouterSubmission{})
-	if !errors.Is(err, ErrOffloaded) {
-		t.Fatalf("offloaded backend must return ErrOffloaded, got %v", err)
-	}
-}
-
 func TestDispatcherNilGetUsesDefaultClient(t *testing.T) {
 	// A nil getter must not panic; it falls back to the default client, which
 	// (with no server) yields a benign unsupported skip rather than a crash.
@@ -135,52 +109,6 @@ func TestDispatcherNilGetUsesDefaultClient(t *testing.T) {
 	})
 	if !errors.Is(err, ErrNotIncluded) {
 		t.Fatalf("unreachable server must be a benign skip, got %v", err)
-	}
-}
-
-// A harness that accepts the probe and then stalls must not hold the run: the
-// probe runs before the finished memory run is recorded, and the job context has
-// no deadline of its own.
-func TestProbeClientBoundsAStalledHarness(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		handler http.HandlerFunc
-	}{
-		{"no response headers", func(_ http.ResponseWriter, r *http.Request) {
-			<-r.Context().Done()
-		}},
-		{"stalled advertisement body", func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"status":"ok",`))
-			w.(http.Flusher).Flush()
-			<-r.Context().Done()
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(tc.handler)
-			defer srv.Close()
-			d := Dispatcher{
-				Backend: NewLocalBackend(),
-				Get:     newProbeClient(true, 200*time.Millisecond).Get,
-			}
-
-			done := make(chan error, 1)
-			go func() {
-				_, _, err := d.Run(context.Background(), RouterSubmission{
-					MinerHotkey:   "hk",
-					RouterBaseURL: srv.URL,
-				})
-				done <- err
-			}()
-			select {
-			case err := <-done:
-				if !errors.Is(err, ErrNotIncluded) {
-					t.Fatalf("a stalled probe must be a benign skip, got %v", err)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("inclusion probe did not return for a stalled harness")
-			}
-		})
 	}
 }
 

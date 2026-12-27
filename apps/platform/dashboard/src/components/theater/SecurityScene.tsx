@@ -8,7 +8,7 @@ import { For, Show } from "solid-js";
 import type { JSX } from "solid-js";
 
 import { reviewStages } from "../operations/progress";
-import { PaperDitto, PaperHuman } from "./PaperFigures";
+import { PixelDitto, PaperHuman } from "./PaperFigures";
 import type { Mood } from "./PaperFigures";
 import { humanPersona } from "./persona";
 import { NameTag } from "./SceneBits";
@@ -116,7 +116,7 @@ export function SecurityScene(props: {
       <For each={bench()}>
         {(member, index) => (
           <>
-            <PaperDitto
+            <PixelDitto
               persona={member.persona}
               x={389 + index() * 24}
               y={220}
@@ -137,7 +137,7 @@ export function SecurityScene(props: {
         {(member) => (
           <>
             <Suitcase x={24} y={214} />
-            <PaperDitto
+            <PixelDitto
               persona={member().persona}
               x={4}
               y={FLOOR - 40}
@@ -152,7 +152,7 @@ export function SecurityScene(props: {
         {(member) => (
           <>
             <Suitcase x={112} y={214} class="sec-bag-live" />
-            <PaperDitto
+            <PixelDitto
               persona={member().persona}
               x={235}
               y={FLOOR - FIG}
@@ -176,7 +176,7 @@ export function SecurityScene(props: {
               <Suitcase x={170} y={214} />
             </g>
             <g class="sec-walker" style={{ "--fx": `${LIGHT_FINISH[replayLight()].x}px` }}>
-              <PaperDitto
+              <PixelDitto
                 persona={member().persona}
                 x={LIGHT_FINISH[replayLight()].x}
                 y={FLOOR - FIG}

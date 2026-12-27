@@ -570,6 +570,18 @@
         ],
         "default": null
       },
+      "builtin_oracle_version": {
+        "anyOf": [
+          {
+            "minimum": 1,
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
       "case_count": {
         "maximum": 640,
         "minimum": 1,

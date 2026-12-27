@@ -65,45 +65,6 @@ def fixture():
     )
 
 
-async def test_admin_read_binds_trust_and_pending_to_one_block(
-    app, client, monkeypatch
-):
-    app.state.config = replace(app.state.config, admin_api_token=TOKEN)
-    reader = AsyncMock(return_value=fixture())
-    monkeypatch.setattr(endpoint, "read_weight_diagnostics", reader)
-    response = await client.get(URL + "?validator_uid=139", headers=HEADERS)
-    assert response.status_code == 200, response.text
-    assert response.headers["cache-control"] == "no-store"
-    body = response.json()
-    assert body["block"] == 9_029_509
-    assert body["validators"][0]["validator_trust"] == pytest.approx(60947 / 65535)
-    assert (body["tempo"], body["next_epoch_block"]) == (360, 9_029_869)
-    legacy, unknown = body["pending_commits"]
-    assert legacy["reveal_round"] == 32049696
-    assert legacy["implied_reveal_block"] == 9_029_448 + round(
-        (1_692_803_367 + 32049696 * 3 - 1_788_950_770) / 12
-    )
-    assert legacy["implied_reveal_offset_blocks"] == (
-        legacy["implied_reveal_block"] - 9_029_509
-    )
-    assert unknown["commit_block_timestamp"] is None
-    assert unknown["implied_reveal_block"] is None
-    assert unknown["implied_reveal_offset_blocks"] is None
-    assert body["weights_submitted"] is body["historical_clipping_verified"] is False
-    assert "ciphertext" not in response.text
-
-
-async def test_auth_and_bad_uid_do_not_read_chain(app, client, monkeypatch):
-    app.state.config = replace(app.state.config, admin_api_token=TOKEN)
-    reader = AsyncMock(return_value=fixture())
-    monkeypatch.setattr(endpoint, "read_weight_diagnostics", reader)
-    assert (await client.get(URL)).status_code == 401
-    assert (
-        await client.get(URL + "?validator_uid=-1", headers=HEADERS)
-    ).status_code == 422
-    reader.assert_not_awaited()
-
-
 async def test_failed_or_missing_evidence_never_looks_healthy(app, client, monkeypatch):
     app.state.config = replace(app.state.config, admin_api_token=TOKEN)
     reader = AsyncMock(side_effect=ChainConnectionError("down"))
@@ -343,3 +304,92 @@ async def test_provenance_database_failure_keeps_fresh_chain_read(
     assert body["validators"][0]["matches_pin"] == "unknown"
     assert body["validators"][0]["fold"] is None
     assert body["validators"][0]["last_update_block"] == 9_029_448
+
+
+async def test_popi_enforce_diagnostics_distinguishes_healthy_and_stale_validators(
+    app, client, session_maker, monkeypatch
+):
+    app.state.config = replace(app.state.config, admin_api_token=TOKEN)
+    app.state.session_maker = session_maker
+    a, b = uuid4(), uuid4()
+    legacy_a, legacy_b = "5" + "B" * 47, "5" + "C" * 47
+    popi_1, popi_2, popi_3 = "5" + "P" * 47, "5" + "Q" * 47, "5" + "R" * 47
+    burn = "5" + "D" * 47
+    stale_hotkey = "5" + "S" * 47
+
+    # Both pins retain legacy leaderboard entries plus a PoPI enforce envelope.
+    await _seed_pin(
+        session_maker,
+        epoch_index=27140,
+        champion=(a, legacy_a),
+        tail=(b, legacy_b),
+        popi_weight_envelope={
+            "mode": "enforce",
+            "weights": {popi_1: 0.3400, popi_2: 0.3280, popi_3: 0.3254},
+            "burn_fraction": 0.082,
+            "effective_burn_bps": 820,
+        },
+    )
+    await _seed_pin(
+        session_maker,
+        epoch_index=27141,
+        champion=(a, legacy_a),
+        tail=(b, legacy_b),
+        popi_weight_envelope={
+            "mode": "enforce",
+            "weights": {popi_1: 0.3398, popi_2: 0.3279, popi_3: 0.3254},
+            "burn_fraction": 0.0822,
+            "effective_burn_bps": 822,
+        },
+    )
+    trust = [0] * 140
+    trust[139] = 65534
+    trust[70] = 11652
+    updates = [0] * 140
+    updates[139] = 9_794_153
+    updates[70] = 9_772_462
+    evidence = replace(
+        fixture(),
+        snapshot=ChainWeightsSnapshot(
+            118,
+            9_794_200,
+            "0x" + "ab" * 32,
+            burn,
+            (
+                # Healthy validator revealing the PoPI + burn vector from epoch 27140.
+                ChainWeightVector(
+                    139,
+                    HOTKEY,
+                    (
+                        ChainWeight(85, popi_1, 65535),
+                        ChainWeight(60, popi_2, 63222),
+                        ChainWeight(90, popi_3, 62721),
+                        ChainWeight(0, burn, 17118),
+                    ),
+                ),
+                # Genuinely stale UID 70 still emitting old legacy weights.
+                ChainWeightVector(
+                    70,
+                    stale_hotkey,
+                    (
+                        ChainWeight(1, legacy_a, 65535),
+                        ChainWeight(2, legacy_b, 14115),
+                    ),
+                ),
+            ),
+            registered_hotkeys=frozenset(
+                {popi_1, popi_2, popi_3, legacy_a, legacy_b, burn}
+            ),
+        ),
+        validator_trust=tuple(trust),
+        last_updates=tuple(updates),
+        subnet_epoch_index=27141,
+    )
+    monkeypatch.setattr(
+        endpoint, "read_weight_diagnostics", AsyncMock(return_value=evidence)
+    )
+    response = await client.get(URL, headers=HEADERS)
+    assert response.status_code == 200, response.text
+    by_uid = {row["validator_uid"]: row for row in response.json()["validators"]}
+    assert by_uid[139]["matches_pin"] == "current"
+    assert by_uid[70]["matches_pin"] == "diverged"

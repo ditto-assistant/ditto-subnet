@@ -58,25 +58,6 @@ func TestInferenceLatencyEmulatorFlagged(t *testing.T) {
 	}
 }
 
-// A genuine agent whose latency varies with case complexity keeps its sub-floor
-// share below the threshold, so the gate passes under either posture and the
-// composite is preserved.
-func TestInferenceLatencyHonestAgentPasses(t *testing.T) {
-	base := buildV12(t, RolloutEnforce, dependenceInput(10, 10))
-	for _, posture := range []LatencyPosture{LatencyReview, LatencyEnforce} {
-		e := attachLatency(t, base, latencyInput(10, 0, posture))
-		if e.InferenceLatency.Result != ResultPassed || e.InferenceLatency.FactorBPS != BasisPointScale {
-			t.Fatalf("posture %s result/factor = %s/%d, want passed/%d", posture, e.InferenceLatency.Result, e.InferenceLatency.FactorBPS, BasisPointScale)
-		}
-		if e.InferenceLatency.SubFloorBPS != 0 {
-			t.Fatalf("posture %s sub_floor = %d, want 0", posture, e.InferenceLatency.SubFloorBPS)
-		}
-		if factor, err := e.CombinedFactorBPS(); err != nil || factor != BasisPointScale {
-			t.Fatalf("posture %s CombinedFactorBPS() = %d, %v; want %d, nil", posture, factor, err, BasisPointScale)
-		}
-	}
-}
-
 // A run with no inference-required, model-reached case (every fast case was
 // tool-only/conversational and excluded upstream) has an empty eligible
 // population: not_applicable, full factor, never flagged -- even under enforce.

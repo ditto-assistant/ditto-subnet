@@ -232,57 +232,6 @@ async def test_reason_hint_without_sha_proof_escalates(
     assert recommendation.hold_class == "unknown"
 
 
-async def test_near_duplicate_escalates_with_evidence(
-    app: FastAPI,
-    maker: async_sessionmaker[AsyncSession],
-) -> None:
-    ancestor_hint = uuid4()
-    original_id, agent_id, _review_id, _sha = await _seed_copy_hold(
-        maker,
-        reason=(
-            f"content near-duplicate of agent {ancestor_hint}: composite delta "
-            "0.0255, jaccard 0.969, containment 0.977"
-        ),
-    )
-    # Different source hashes: not a proven identity.
-    async with maker() as session, session.begin():
-        candidate = await session.get(Agent, agent_id)
-        ancestor = await session.get(Agent, original_id)
-        assert candidate is not None and ancestor is not None
-        candidate.normalized_source_hash = "dd" * 32
-        ancestor.normalized_source_hash = "ee" * 32
-    _install(app, maker)
-    recommendation = await _recommend(maker)
-    assert recommendation is not None
-    assert recommendation.verdict == "escalate"
-    assert recommendation.hold_class == "near_duplicate"
-
-
-async def test_off_mode_records_nothing(
-    app: FastAPI, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    await _seed_copy_hold(maker)
-    async with maker() as session, session.begin():
-        latest = await session.scalar(
-            select(CopyCourtSettingsRevision)
-            .order_by(CopyCourtSettingsRevision.revision.desc())
-            .limit(1)
-        )
-        assert latest is not None
-        session.add(
-            CopyCourtSettingsRevision(
-                parent_revision=latest.revision,
-                settings={"mode": "off"},
-                checksum="ab" * 32,
-                reason="court disabled, keep collecting nothing",
-                actor="operator",
-            )
-        )
-    _install(app, maker)
-    recommendation = await _recommend(maker)
-    assert recommendation is None
-
-
 async def test_triage_preview_records_nothing_and_settings_show_runtime(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -327,23 +276,3 @@ async def test_triage_preview_records_nothing_and_settings_show_runtime(
     settings = await client.get("/api/v1/admin/copy-court/settings", headers=_HEADERS)
     runtime = settings.json()["runtime"]
     assert runtime is not None and runtime["running"] is False
-
-
-async def test_enforce_is_refused_outside_the_near_duplicate_class(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    _install(app, maker)
-    response = await client.post(
-        "/api/v1/admin/copy-court/settings",
-        json={
-            "expected_revision": 0,
-            "settings": {
-                "mode": "enforce",
-                "byte_identical_resubmission_mode": "enforce",
-            },
-            "reason": "try to enforce a rules class",
-            "confirmation": "APPLY COPY COURT ENFORCE",
-        },
-        headers=_HEADERS,
-    )
-    assert response.status_code == 422

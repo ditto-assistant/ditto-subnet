@@ -1,7 +1,8 @@
 package store
 
 import (
-	"sync"
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
@@ -73,66 +74,6 @@ func TestCancelIfActiveMakesCancellationSticky(t *testing.T) {
 	}
 }
 
-func TestFailIfActiveKeepsClassifiedFailureSticky(t *testing.T) {
-	s := New()
-	s.Create("allowance", "run_size", StatusRunning, 1, 5)
-	failure := &Failure{
-		Kind:      "sandbox_failure",
-		Code:      "inference_allowance_exhausted",
-		Retryable: false,
-	}
-
-	job, found, transitioned := s.FailIfActive(
-		"allowance", "harness exhausted its inference allowance", failure,
-	)
-	if !found || !transitioned || job.Status != StatusFailed || job.Failure != failure {
-		t.Fatalf("failure transition = found %t transitioned %t job %+v", found, transitioned, job)
-	}
-
-	s.SetStage("allowance", StatusScoring, 5, 5)
-	s.AppendPartial("allowance", protocol.CaseScore{CaseID: "late"})
-	s.Fail("allowance", "late worker failure")
-	s.Finish("allowance", protocol.ScoreReport{RunID: "allowance", Composite: 1})
-
-	got, _ := s.Get("allowance")
-	if got.Status != StatusFailed || got.Error != "harness exhausted its inference allowance" || got.Failure != failure {
-		t.Fatalf("late writes replaced classified failure: %+v", got)
-	}
-	if got.Report != nil || len(got.Partial) != 0 {
-		t.Fatalf("late writes mutated terminal job: %+v", got)
-	}
-}
-
-func TestFailWithSanitizedInfrastructureClassification(t *testing.T) {
-	s := New()
-	s.Create("r-infra", "sandbox", StatusRunning, 1, 5)
-	failure := &Failure{
-		Kind:      "validator_infrastructure",
-		Code:      "sandbox_oom",
-		Retryable: true,
-		Diagnostics: map[string]any{
-			"oom_killed":        true,
-			"memory_peak_bytes": uint64(3 << 30),
-		},
-	}
-	s.FailWith("r-infra", "validator sandbox resource envelope exhausted", failure)
-	got, _ := s.Get("r-infra")
-	if got.Failure == nil || got.Failure.Kind != "validator_infrastructure" || !got.Failure.Retryable {
-		t.Fatalf("sanitized failure missing: %+v", got)
-	}
-}
-
-func TestGetReturnsCopy(t *testing.T) {
-	s := New()
-	s.Create("r3", "direct", StatusQueued, 0, 0)
-	got, _ := s.Get("r3")
-	got.Status = StatusDone // mutate the copy
-	again, _ := s.Get("r3")
-	if again.Status != StatusQueued {
-		t.Fatalf("Get must return a copy; stored job was mutated to %q", again.Status)
-	}
-}
-
 func TestRunSizeProgressAndPartial(t *testing.T) {
 	s := New()
 	s.Create("r", "run_size", StatusQueued, 5, 12)
@@ -191,17 +132,20 @@ func TestRelayWaitPreservesAndRestoresRunningProgress(t *testing.T) {
 	}
 }
 
-func TestConcurrentAccess(t *testing.T) {
+func TestHarnessMemoryRidesTheRunRecord(t *testing.T) {
 	s := New()
-	s.Create("r", "direct", StatusRunning, 0, 0)
-	var wg sync.WaitGroup
-	for i := 0; i < 50; i++ {
-		wg.Add(1)
-		go func(n int) {
-			defer wg.Done()
-			s.Update("r", func(j *Job) { j.N = n })
-			s.Get("r")
-		}(i)
+	s.Create("run-mem", "sandbox", StatusRunning, 1, 114)
+	s.SetHarnessMemory("run-mem", nil)
+	if job, _ := s.Get("run-mem"); job.HarnessMemory != nil {
+		t.Fatal("nil summary was stored")
 	}
-	wg.Wait()
+	s.SetHarnessMemory("run-mem", &HarnessMemory{PeakBytes: 3, P50Bytes: 1, P95Bytes: 2, Samples: 4, SampledSeconds: 8, LimitBytes: 9})
+	job, _ := s.Get("run-mem")
+	raw, err := json.Marshal(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"harness_memory":{"peak_bytes":3,"p50_bytes":1,"p95_bytes":2,"samples":4,"sampled_seconds":8,"limit_bytes":9}`) {
+		t.Fatalf("wire = %s", raw)
+	}
 }

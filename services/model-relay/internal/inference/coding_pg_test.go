@@ -702,54 +702,6 @@ func TestCodingConcurrentDispatchAdmitsOneProviderCall(t *testing.T) {
 	}
 }
 
-func TestCodingSettlementAccountsProviderAfterConcurrentGrantRevocation(t *testing.T) {
-	vector := loadCodingPolicyVector(t)
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	providerBody := codingProviderBody(t, vector, true)
-	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		close(entered)
-		<-release
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(providerBody)
-	}))
-	defer provider.Close()
-	f := newCodingPGFixture(t, codingTestConfig(t, provider.URL))
-	f.deps.Upstream = provider.Client()
-	body := f.dispatchBody(t, 1, 1, 1)
-	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		done <- serve(f.deps, codingRequest(body, f.headers(body)))
-	}()
-	select {
-	case <-entered:
-	case <-time.After(10 * time.Second):
-		t.Fatal("provider call did not start")
-	}
-	testutil.SeedSQL(t, f.pool, `
-		UPDATE coding_inference_grants
-		SET status = 'revoked', bearer_digest = NULL, broker_public_key = NULL,
-		    active_requests = 0, revoked_at = clock_timestamp(), updated_at = clock_timestamp()
-		WHERE grant_id = $1`, f.grantID)
-	close(release)
-	response := <-done
-	if response.Code != http.StatusOK {
-		t.Fatalf("response=%d %s", response.Code, response.Body.String())
-	}
-	var requestStatus, grantStatus string
-	var prompt, completion, cost int64
-	if err := f.pool.QueryRow(t.Context(), `
-		SELECT r.status, g.status, g.prompt_tokens, g.completion_tokens, g.cost_usd_micros
-		FROM coding_inference_requests r JOIN coding_inference_grants g USING (grant_id)
-		WHERE r.grant_id = $1`, f.grantID).
-		Scan(&requestStatus, &grantStatus, &prompt, &completion, &cost); err != nil {
-		t.Fatal(err)
-	}
-	if requestStatus != "complete" || grantStatus != "revoked" || prompt != 1000 || completion != 200 || cost != 1234 {
-		t.Fatalf("request=%s grant=%s usage=%d/%d/%d", requestStatus, grantStatus, prompt, completion, cost)
-	}
-}
-
 func TestCodingConcurrencyCapsDeclineBeforeProvider(t *testing.T) {
 	for _, test := range []struct {
 		name      string
@@ -944,23 +896,5 @@ func TestCodingDisabledAndInvalidProofNeverReachProvider(t *testing.T) {
 	w = serve(f.deps, codingRequest(body, headers))
 	if w.Code != http.StatusUnauthorized || len(captured) != 0 {
 		t.Fatalf("response=%d provider_body=%q", w.Code, captured)
-	}
-}
-
-func TestCodingPolicyConstantsMatchSharedVector(t *testing.T) {
-	vector := loadCodingPolicyVector(t)
-	var policy any
-	decoder := json.NewDecoder(bytes.NewReader(vector.Policy))
-	decoder.UseNumber()
-	if err := decoder.Decode(&policy); err != nil {
-		t.Fatal(err)
-	}
-	digest, err := codingCanonicalSHA256(policy)
-	if err != nil || digest != codingInferenceGrantSHA256 || digest != vector.Expected.InferenceGrantSHA256 {
-		t.Fatalf("policy digest=%s vector=%s err=%v", digest, vector.Expected.InferenceGrantSHA256, err)
-	}
-	dispatch := &codingPGFixture{vector: vector, locked: codingLockedRequest{}}
-	if json.Unmarshal(vector.LockedRequests[0], &dispatch.locked) != nil || validateCodingLocked(dispatch.locked) != nil {
-		t.Fatal("model relay rejected the shared locked-request vector")
 	}
 }

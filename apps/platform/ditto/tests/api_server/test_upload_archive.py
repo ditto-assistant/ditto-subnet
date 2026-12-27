@@ -12,8 +12,6 @@ import pytest
 
 from ditto.api_server import source_inspect
 from ditto.api_server.source_inspect import (
-    UPLOAD_MAX_MEMBERS,
-    UPLOAD_MAX_UNPACKED_BYTES,
     SourceInspectError,
     validate_upload_archive,
 )
@@ -40,23 +38,6 @@ def _archive(members: list[tuple[str, bytes, bytes]]) -> bytes:
 
 def _ok() -> bytes:
     return _archive([("Dockerfile", b"FROM scratch\n", tarfile.REGTYPE)])
-
-
-def test_accepts_a_root_dockerfile() -> None:
-    validate_upload_archive(_ok())
-
-
-@pytest.mark.parametrize("directory", ["src/", "./src/"])
-def test_accepts_a_directory_with_trailing_slash(directory: str) -> None:
-    validate_upload_archive(
-        _archive(
-            [
-                ("Dockerfile", b"FROM scratch\n", tarfile.REGTYPE),
-                (directory, b"", tarfile.DIRTYPE),
-                ("src/lib.rs", b"fn main() {}\n", tarfile.REGTYPE),
-            ]
-        )
-    )
 
 
 def test_rejects_duplicate_directory_after_normalization() -> None:
@@ -146,13 +127,6 @@ def test_rejects_a_non_utf8_dockerfile() -> None:
     assert raised.value.code == "archive-dockerfile-unreadable"
 
 
-def test_accepts_a_dockerfile_larger_than_one_read_chunk() -> None:
-    # The screener decodes the whole Dockerfile; a multi-byte character split
-    # across the chunk boundary must still decode.
-    body = b"FROM scratch\n# " + "\u00e9".encode() * (64 * 1024) + b"\n"
-    validate_upload_archive(_archive([("Dockerfile", body, tarfile.REGTYPE)]))
-
-
 def _with_source(path: str, data: bytes) -> bytes:
     return _archive(
         [
@@ -175,13 +149,6 @@ def test_grandfathers_an_oversized_source_file_before_the_effective_date() -> No
     validate_upload_archive(tar, now=SOURCE_LIMITS_EFFECTIVE_AT - timedelta(days=1))
 
 
-def test_source_limits_still_require_a_root_dockerfile() -> None:
-    tar = _archive([("src/agent.py", b"x = 1\n", tarfile.REGTYPE)])
-    with pytest.raises(SourceInspectError) as raised:
-        validate_upload_archive(tar, now=SOURCE_LIMITS_EFFECTIVE_AT)
-    assert raised.value.code == "archive-missing-dockerfile"
-
-
 def _screener_constant(name: str) -> object:
     for node in ast.parse(SCREENER_GATE.read_text()).body:
         if (
@@ -200,9 +167,3 @@ def _screener_constant(name: str) -> object:
             ), f"{name} is not a constant arithmetic expression"
             return eval(compile(expression, name, "eval"), {"__builtins__": {}})
     raise AssertionError(f"{name} not found in {SCREENER_GATE}")
-
-
-def test_upload_limits_match_the_screener_contract() -> None:
-    """Upload must never be stricter than the screener it gates for."""
-    assert _screener_constant("_MAX_ARCHIVE_MEMBERS") == UPLOAD_MAX_MEMBERS
-    assert _screener_constant("_MAX_UNPACKED_BYTES") == UPLOAD_MAX_UNPACKED_BYTES

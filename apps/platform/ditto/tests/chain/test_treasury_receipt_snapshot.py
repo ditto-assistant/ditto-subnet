@@ -50,34 +50,6 @@ class Reads:
 
 
 @pytest.mark.asyncio
-async def test_finality_and_exact_runtime_hash_reads_are_shared_in_one_proof():
-    raw = Reads()
-    snapshot = _FinalizedReceiptSnapshot(raw)
-    assert await finalized_block(
-        snapshot, 100, FINNEY_GENESIS
-    ) == await finalized_block(snapshot, 100, FINNEY_GENESIS)
-    await finalized_block(snapshot, 101, FINNEY_GENESIS)
-    assert raw.calls["head"] == raw.calls["number", "block200"] == 1
-    assert raw.calls["hash", 0] == raw.calls["hash", 200] == 1
-    assert raw.calls["state_getStorageHash", ("0x3a636f6465", "block100")] == 1
-    assert raw.calls["state_getStorageHash", ("0x3a636f6465", "block101")] == 1
-    assert await snapshot.query() == 1
-    assert await snapshot.query() == 2  # no identity/storage/effect memoization
-    assert await snapshot.rpc_request("chain_getBlock", ["block100"]) == {"result": 1}
-    assert await snapshot.rpc_request("chain_getBlock", ["block100"]) == {"result": 2}
-
-
-@pytest.mark.asyncio
-async def test_new_proof_gets_new_finality_and_hashes():
-    raw = Reads()
-    await finalized_block(_FinalizedReceiptSnapshot(raw), 100, FINNEY_GENESIS)
-    raw.head = 201
-    await finalized_block(_FinalizedReceiptSnapshot(raw), 100, FINNEY_GENESIS)
-    assert raw.calls["head"] == 2
-    assert raw.calls["state_getStorageHash", ("0x3a636f6465", "block100")] == 2
-
-
-@pytest.mark.asyncio
 async def test_failed_rpc_is_not_cached_and_cached_dict_is_not_mutable_by_caller():
     raw = Reads()
     original = raw.rpc_request
@@ -111,20 +83,4 @@ async def test_unknown_runtime_hash_still_refuses(bad):
 
     raw.rpc_request = unsupported
     with pytest.raises(ValueError, match="not audited"):
-        await finalized_block(_FinalizedReceiptSnapshot(raw), 100, FINNEY_GENESIS)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("bad", ["Null", None, 0, {"Yuma": None}])
-async def test_new_runtime_requires_explicit_yuma_on_both_sides(bad):
-    raw = Reads()
-    original = raw.query
-
-    async def changed(**kwargs):
-        if kwargs["block_hash"] == "block99":
-            return bad
-        return await original(**kwargs)
-
-    raw.query = changed
-    with pytest.raises(ValueError, match="Yuma"):
         await finalized_block(_FinalizedReceiptSnapshot(raw), 100, FINNEY_GENESIS)

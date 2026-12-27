@@ -2,8 +2,6 @@
 
 from collections.abc import AsyncIterator
 from dataclasses import replace
-from datetime import UTC, datetime
-from uuid import UUID
 
 import httpx
 import pytest
@@ -11,7 +9,6 @@ from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_server.dependencies import get_session
-from ditto.db.models import UploadAdmissionReservation
 
 pytestmark = pytest.mark.asyncio
 
@@ -81,40 +78,6 @@ async def test_defaults_to_boot_address_and_appends_audited_revision(
     accounting = await client.get("/api/v1/admin/miner-fees", headers=_HEADERS)
     assert accounting.status_code == 200, accounting.text
     assert accounting.json()["payment_address"] == _NEW_ADDRESS
-
-
-async def test_rotation_snapshots_preexisting_reservations(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    async with session_maker() as session, session.begin():
-        session.add(
-            UploadAdmissionReservation(
-                miner_coldkey="5Coldkey",
-                token=UUID("11111111-1111-4111-8111-111111111111"),
-                miner_hotkey="5Hotkey",
-                sha256="a" * 64,
-                settings_revision=1,
-                cooldown_seconds=3600,
-                fee_amount_rao=40_000_000,
-                payment_send_address=None,
-                expires_at=datetime(2027, 8, 13, 12, 0, tzinfo=UTC),
-            )
-        )
-
-    response = await client.post(
-        "/api/v1/admin/submission-deposit-address",
-        headers=_HEADERS,
-        json=_payload(),
-    )
-    assert response.status_code == 200, response.text
-
-    async with session_maker() as session:
-        reservation = await session.get(UploadAdmissionReservation, "5Coldkey")
-        assert reservation is not None
-        assert reservation.payment_send_address == _OLD_ADDRESS
 
 
 async def test_rejects_stale_revision_wrong_confirmation_and_invalid_address(

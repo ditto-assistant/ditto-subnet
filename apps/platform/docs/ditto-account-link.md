@@ -52,6 +52,28 @@ the token request to the configured issuer. It is never logged or served.
    `GET /api/v1/me/ditto-link/attempts/{id}` lets the dashboard and CLI poll
    (it carries the parked identity once authenticated).
 
+## Coldkey-signed linking & payment scope (`credits:spend`)
+
+Miners can also link a **coldkey directly** without a hotkey session (aligned with
+Sign in with Bittensor / Pay with TAO):
+
+- `POST /api/v1/coldkey/ditto-link/start` — domain-tagged, nonce-protected
+  sr25519 signature (`ditto-coldkey-ditto-link-start:v1`) creates an attempt
+  and returns `authorize_url` + a single-attempt `poll_token`.
+- The public OIDC callback and `/miner-auth/ditto/accept` page name the exact
+  coldkey (and any `credits:spend` payment permission) for two-sided consent.
+- `POST /api/v1/coldkey/ditto-link/attempts/{id}/confirm` — fresh coldkey
+  signature (`ditto-coldkey-ditto-link-confirm:v1`) writes `coldkey_ditto_links`.
+- `POST /api/v1/coldkey/ditto-link/status` and `POST /api/v1/coldkey/ditto-link/unlink`
+  verify signed coldkey proofs; `GET /api/v1/me/ditto-link` also surfaces any
+  active `coldkey_link` alongside the hotkey link.
+- `DITTO_LINK_ALLOW_SPEND_SCOPE` (default `false`): when enabled, callers may
+  opt in with `enable_payments: true` (`ditto link-ditto --enable-payments`) to
+  request `credits:spend`. Platform records only the scopes echoed by Ditto's
+  token endpoint (`granted_scopes`, `credits_spend_enabled`). `services/model-relay`
+  falls back from `miner_ditto_links` to `coldkey_ditto_links` and supports
+  `DITTO_ROUTER_REQUIRE_SPEND_CONSENT=true` for user-billed endpoints.
+
 ## Configuration
 
 | Env | Default | Meaning |
@@ -62,7 +84,8 @@ the token request to the configured issuer. It is never logged or served.
 | `DITTO_LINK_CLIENT_SECRET` | — | DittoBench app secret. Required when enabled. |
 | `DITTO_LINK_REDIRECT_URL` | — | Exact verified callback, e.g. `https://dittobench.ai/api/v1/miner-auth/ditto/callback`. |
 | `DITTO_LINK_RETURN_URL` | `https://dittobench.ai/#/reviews` | Where the browser lands afterwards. |
-| `DITTO_LINK_SCOPES` | `openid email connection:github:read` | Identity plus GitHub connection metadata; no memory, tool or spend access. |
+| `DITTO_LINK_SCOPES` | `openid email` | Base requested scopes. Add `connection:github:read` to reuse the account's GitHub connection for hotkey links (see [GitHub reuse](#github-reuse)). No memory scope is requested. |
+| `DITTO_LINK_ALLOW_SPEND_SCOPE` | `false` | Allows callers to opt into `credits:spend` via `enable_payments: true`. |
 
 Register the callback origin on the app first (`heyditto apps origins verify
 --app <id> https://dittobench.ai`), then set the four `DITTO_LINK_*` values
@@ -75,19 +98,23 @@ does not require the direct GitHub OAuth app or its credentials; disabling
 direct OAuth leaves an enabled Connect Ditto flow available. Disable both
 features to stop every source of new links. Existing proof history is retained.
 
-## What the link is used for
+## GitHub reuse
 
-Connect Ditto is the main onboarding flow. GitHub must already be connected in
-the consenting Ditto account; Ditto's generic prerequisite screen offers the
-connection when it is missing. After code exchange, Platform checks
+With `connection:github:read` in `DITTO_LINK_SCOPES`, a hotkey link also reuses
+the GitHub account connected to the consenting Ditto account. Ditto's
+prerequisite screen offers the connection when it is missing. Coldkey links never
+request it, because a GitHub proof is signed by a hotkey. If Ditto does not grant
+the scope, the account is linked without a GitHub proof. After code exchange,
+Platform checks
 `/oauth/connections` using the access token and requires the response subject
 to match the verified ID-token subject. Tokens are neither stored nor returned.
 An unavailable provider or mismatched identity stops the attempt.
 
 For the GitHub proof, Platform creates a parallel GitHub attempt with the same
 server-generated UUID as the Ditto attempt. This equality records provenance;
-neither UUID is caller-selected. The shared browser acceptance approves it,
-and the signed GitHub proof endpoint additionally requires the original
+neither UUID is caller-selected. The shared browser acceptance approves it, so
+that page names the GitHub account and says the hotkey will be able to claim
+GitHub bounty credit as it. The signed GitHub proof endpoint additionally requires the original
 Ditto attempt to be linked by its starting miner session. The CLI signs the
 existing canonical GitHub payload and uses the unchanged finalized owner,
 nonce, global numeric GitHub uniqueness and immutable history checks. A matching
@@ -100,9 +127,11 @@ The short-lived proof attempt expires after ten minutes. Multiple hotkeys can
 share a Ditto router account, while a numeric GitHub identity retains its
 single active bounty hotkey. Connecting Ditto does not enable credit spending.
 
-Deploy the backend/API and consent UI first. An explicit legacy
-`DITTO_LINK_SCOPES=openid email` preserves identity-only linking during a staged
-rollout; remove that override when the prerequisite API and UI are ready.
+GitHub reuse is off by default. Deploy Ditto's prerequisite API and consent UI
+first, then set `platform_ditto_link_scopes: "openid email connection:github:read"`
+in `host_vars` and converge.
+
+## What the link is used for
 
 - **Relay attribution** (`services/model-relay`, config-gated, off by
   default): when the Ditto Router upstream is enabled, a grant whose agent's

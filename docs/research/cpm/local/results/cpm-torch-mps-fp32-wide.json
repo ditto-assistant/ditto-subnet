@@ -1,0 +1,40 @@
+{
+  "backend": "torch",
+  "device": "mps",
+  "dtype": "fp32",
+  "data": "wide.jsonl",
+  "rows": 209,
+  "stride": 3,
+  "load_s": 1.4,
+  "loaded_footprint_gb": 4.574,
+  "peak_footprint_gb": 5.633,
+  "tokens": {
+    "p50": 1593,
+    "max": 1651
+  },
+  "forward_s": {
+    "p50": 0.594,
+    "p95": 0.619
+  },
+  "decode_s": {
+    "p50": 0.013,
+    "p95": 0.019
+  },
+  "pack_s": {
+    "p50": 0.608,
+    "p95": 0.634
+  },
+  "ms_per_1k_tokens": 377.0,
+  "needle_gold_contained": 0.7692,
+  "null_correct": 0.9649,
+  "n_pos": 152,
+  "n_null": 57,
+  "ref": {
+    "same_spans": 1.0,
+    "needle_gold_contained": 0.7692,
+    "null_correct": 0.9649,
+    "packet_tokens": 68.4
+  },
+  "packet_tokens": 68.4,
+  "packet_tokens_note": "spans identical to reference; packet tokens taken from it"
+}
