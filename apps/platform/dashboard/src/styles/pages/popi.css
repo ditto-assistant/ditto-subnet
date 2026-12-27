@@ -110,9 +110,21 @@
   margin-top: 10px;
 }
 
-.popi-note a {
+.popi-note a,
+.popi-receipt-item a,
+.popi-contributions a {
   color: var(--accent);
   text-underline-offset: 3px;
+}
+
+.popi-preview-banner p + p {
+  margin-top: 8px;
+}
+
+.popi-contributions ul {
+  margin: 8px 0;
+  padding-left: 20px;
+  font-size: 13px;
 }
 
 .popi-stats {

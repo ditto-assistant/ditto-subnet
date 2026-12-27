@@ -19,7 +19,7 @@ export function PopiContributions(): JSX.Element {
   const tasks = useEndpoint<PopiContributionTaskPage>("/public/popi/contributions/tasks?limit=50");
 
   return (
-    <section class="popi-section" aria-label="Merged contributions">
+    <section class="popi-section popi-contributions" aria-label="Merged contributions">
       <div class="popi-section-title">
         <h3>Merged contributions</h3>
         <span>Preview, not paid</span>
@@ -48,8 +48,8 @@ export function PopiContributions(): JSX.Element {
               </p>
               <Show when={!data().agreement_published}>
                 <p>
-                  <strong>Blocked:</strong> no contributor agreement is published yet, so no
-                  contribution can qualify.
+                  <b>Blocked:</b> no contributor agreement is published yet, so no contribution can
+                  qualify.
                 </p>
               </Show>
               <Show when={!data().policy_owner_confirmed}>
