@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.581.3 (2026-12-27)
+
+### Bug Fixes
+
+- Update sandbox Docker daemon to 29.10.2
+  ([#3419](https://github.com/ditto-assistant/ditto-subnet/pull/3419),
+  [`3445abe`](https://github.com/ditto-assistant/ditto-subnet/commit/3445abee64a9551b43e3096e597eedf817705d0d))
+
+
 ## v0.581.2 (2026-12-27)
 
 ### Performance Improvements
