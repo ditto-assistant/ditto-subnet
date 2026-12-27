@@ -6,6 +6,9 @@ submission, review decision and payment is recorded publicly. The board is
 at [dittobench.ai/bounties](https://dittobench.ai/bounties), and the miner CLI
 reads the same API with `ditto bounty list` and `ditto bounty show`.
 
+**No bounty is open yet.** An open one appears on the board; a GitHub issue or
+label on its own is not an offer.
+
 **v1 runs in rehearsal.** Entry fees and payments are simulated and no alpha
 moves. The board, the CLI and the API mark every rehearsal fee, refund and
 award as simulated. Live funding is a separate, later decision.

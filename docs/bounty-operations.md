@@ -23,6 +23,9 @@ capped pilot still needs before activation.
 2. Choose the reviewer actor (the Backroom identity who decides submissions)
    and the reviewer's public GitHub login.
 3. Choose the dedicated fee escrow coldkey and hotkey for the revision.
+4. Open the public issue from the
+   [build bounty template](../.github/ISSUE_TEMPLATE/bounty.md). Keep its status
+   as not open until the revision is published.
 
 ## Publish
 
