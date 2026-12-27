@@ -735,4 +735,33 @@ describe("PopiPage", () => {
       "curl -fsSL https://platform-api.heyditto.ai/api/v1/public/popi/tracks/mac_runner_security/SKILL.md",
     );
   });
+
+  it("shows a confirmed receipt without a merge, shipped date or writeup", async () => {
+    mockStandardEndpoints();
+    const base = vi.mocked(getJSON).getMockImplementation()!;
+    vi.mocked(getJSON).mockImplementation(async (path: string) =>
+      path.startsWith("/public/popi/receipts")
+        ? {
+            ...SAMPLE_RECEIPTS,
+            items: [
+              {
+                ...SAMPLE_RECEIPTS.items[0]!,
+                state: "confirmed",
+                state_label: "Improvement confirmed",
+                blog_post_url: null,
+                private_merge_attestation_sha: null,
+                shipped_at: null,
+              },
+            ],
+          }
+        : base(path),
+    );
+    render(() => <PopiPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Receipts (1)" }));
+    expect(await screen.findByTestId("popi-receipt-state")).toHaveTextContent(
+      "Improvement confirmed",
+    );
+    expect(screen.queryByRole("link", { name: /Public writeup/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Live /)).not.toBeInTheDocument();
+  });
 });

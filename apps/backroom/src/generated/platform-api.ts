@@ -4573,6 +4573,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/popi/receipt-audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Popi Receipt Audit
+         * @description Receipt log newest first, with the operator behind each entry.
+         */
+        get: operations["list_popi_receipt_audit_api_v1_admin_popi_receipt_audit_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/popi/receipts": {
         parameters: {
             query?: never;
@@ -4602,6 +4622,23 @@ export interface paths {
         put?: never;
         /** Revoke Popi Receipt */
         post: operations["revoke_popi_receipt_api_v1_admin_popi_receipts__receipt_id__revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/popi/receipts/{receipt_id}/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Update Popi Receipt */
+        post: operations["update_popi_receipt_api_v1_admin_popi_receipts__receipt_id__update_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -10838,7 +10875,13 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Public Popi Capabilities */
+        /**
+         * Public Popi Capabilities
+         * @description Shipped capabilities.
+         *
+         *     ``include_unshipped`` adds rewarded features that are not live yet. Both kinds
+         *     count as prior art when the council reviews a submission.
+         */
         get: operations["public_popi_capabilities_api_v1_public_popi_capabilities_get"];
         put?: never;
         post?: never;
@@ -10874,6 +10917,26 @@ export interface paths {
         };
         /** Public Popi Leaderboard */
         get: operations["public_popi_leaderboard_api_v1_public_popi_leaderboard_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/popi/receipt-audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Public Popi Receipt Audit
+         * @description Every mint, update and revocation, newest first. Revoked receipts included.
+         */
+        get: operations["public_popi_receipt_audit_api_v1_public_popi_receipt_audit_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -43031,11 +43094,11 @@ export interface components {
         };
         /**
          * PopiCapabilityRow
-         * @description Public Shipped-Capabilities Catalog entry.
+         * @description Public catalog entry: a shipped capability or a rewarded one not yet live.
          */
         PopiCapabilityRow: {
             /** Blog Post Url */
-            blog_post_url: string;
+            blog_post_url?: string | null;
             /**
              * Created At
              * Format: date-time
@@ -43045,13 +43108,23 @@ export interface components {
             created_by: string;
             /** Generator Semver */
             generator_semver?: string | null;
-            /**
-             * Shipped At
-             * Format: date-time
-             */
-            shipped_at: string;
+            /** Receipt Id */
+            receipt_id?: string | null;
+            /** Shipped At */
+            shipped_at?: string | null;
             /** Slug */
             slug: string;
+            /**
+             * State
+             * @default live
+             * @enum {string}
+             */
+            state: "confirmed" | "merged" | "live";
+            /**
+             * State Label
+             * @default Live
+             */
+            state_label: string;
             /** Summary */
             summary: string;
             /** Title */
@@ -44305,9 +44378,73 @@ export interface components {
                 [key: string]: components["schemas"]["PopiPublicTrackManifest"];
             };
         };
+        /** PopiReceiptAuditPage */
+        PopiReceiptAuditPage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["PopiReceiptAuditRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /**
+         * PopiReceiptAuditRow
+         * @description One entry of the append-only receipt log.
+         */
+        PopiReceiptAuditRow: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "mint" | "update" | "revoke";
+            /**
+             * Backfilled
+             * @default false
+             */
+            backfilled: boolean;
+            /** Changes */
+            changes: components["schemas"]["PopiReceiptChange"][];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Id */
+            id: number;
+            /** Operator */
+            operator?: string | null;
+            /** Operator Role */
+            operator_role: string;
+            /** Reason */
+            reason: string;
+            /**
+             * Receipt Id
+             * Format: uuid
+             */
+            receipt_id: string;
+            /** Receipt Version */
+            receipt_version: number;
+        };
+        /**
+         * PopiReceiptChange
+         * @description One field of a receipt before and after an audited action.
+         */
+        PopiReceiptChange: {
+            /** Field */
+            field: string;
+            /** New */
+            new?: string | null;
+            /** Old */
+            old?: string | null;
+        };
         /**
          * PopiReceiptMintRequest
-         * @description Mint a signed PoPI / PoBI receipt and auto-update the capability catalog.
+         * @description Mint a PoPI / PoBI receipt once an improvement is confirmed.
+         *
+         *     ``blog_post_url``, ``private_merge_attestation_sha`` and ``shipped_at`` are
+         *     optional and can be added later with an update. Omit them until they are real.
          */
         PopiReceiptMintRequest: {
             /**
@@ -44316,7 +44453,7 @@ export interface components {
              */
             actor: string;
             /** Blog Post Url */
-            blog_post_url: string;
+            blog_post_url?: string | null;
             /** Confirmation */
             confirmation: string;
             council_verdict: components["schemas"]["PopiCouncilVerdictSummary"];
@@ -44344,7 +44481,9 @@ export interface components {
             /** Miner Hotkey */
             miner_hotkey: string;
             /** Private Merge Attestation Sha */
-            private_merge_attestation_sha: string;
+            private_merge_attestation_sha?: string | null;
+            /** Reason */
+            reason?: string | null;
             /** Shipped At */
             shipped_at?: string | null;
             /** Source Sha256 */
@@ -44388,7 +44527,7 @@ export interface components {
          */
         PopiReceiptRow: {
             /** Blog Post Url */
-            blog_post_url: string;
+            blog_post_url?: string | null;
             /** Council Verdict Json */
             council_verdict_json: {
                 [key: string]: unknown;
@@ -44434,25 +44573,39 @@ export interface components {
             /** Minted By */
             minted_by: string;
             /** Private Merge Attestation Sha */
-            private_merge_attestation_sha: string;
+            private_merge_attestation_sha?: string | null;
             /**
              * Receipt Id
              * Format: uuid
              */
             receipt_id: string;
+            /**
+             * Redacted For Responsible Disclosure
+             * @default false
+             */
+            redacted_for_responsible_disclosure: boolean;
             /** Revocation Reason */
             revocation_reason?: string | null;
             /** Revoked At */
             revoked_at?: string | null;
-            /**
-             * Shipped At
-             * Format: date-time
-             */
-            shipped_at: string;
+            /** Shipped At */
+            shipped_at?: string | null;
             /** Source Sha256 */
             source_sha256: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "confirmed" | "merged" | "live";
+            /** State Label */
+            state_label: string;
             /** Submission Id */
             submission_id: string;
+            /**
+             * Taper Started At
+             * Format: date-time
+             */
+            taper_started_at: string;
             /** Target Repo */
             target_repo?: string | null;
             /** Tier Credit */
@@ -44462,6 +44615,34 @@ export interface components {
              * @enum {string}
              */
             track: "agent" | "generator" | "mac_runner_security";
+            /** Version */
+            version: number;
+        };
+        /**
+         * PopiReceiptUpdateRequest
+         * @description Set, correct or clear the shipping details of a receipt.
+         *
+         *     A field that is left out stays as it is. An explicit ``null`` clears it.
+         *     Nothing else on a receipt can be changed.
+         */
+        PopiReceiptUpdateRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Blog Post Url */
+            blog_post_url?: string | null;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Version */
+            expected_version: number;
+            /** Private Merge Attestation Sha */
+            private_merge_attestation_sha?: string | null;
+            /** Reason */
+            reason: string;
+            /** Shipped At */
+            shipped_at?: string | null;
         };
         /**
          * PopiSecurityRubricTier
@@ -72532,6 +72713,41 @@ export interface operations {
             };
         };
     };
+    list_popi_receipt_audit_api_v1_admin_popi_receipt_audit_get: {
+        parameters: {
+            query?: {
+                receipt_id?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiReceiptAuditPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_popi_receipts_api_v1_admin_popi_receipts_get: {
         parameters: {
             query?: {
@@ -72618,6 +72834,43 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["PopiReceiptRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiReceiptRow"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_popi_receipt_api_v1_admin_popi_receipts__receipt_id__update_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                receipt_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PopiReceiptUpdateRequest"];
             };
         };
         responses: {
@@ -84386,6 +84639,7 @@ export interface operations {
         parameters: {
             query?: {
                 track?: ("agent" | "generator" | "mac_runner_security") | null;
+                include_unshipped?: boolean;
                 limit?: number;
                 offset?: number;
             };
@@ -84467,6 +84721,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PopiPublicLeaderboardResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    public_popi_receipt_audit_api_v1_public_popi_receipt_audit_get: {
+        parameters: {
+            query?: {
+                receipt_id?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiReceiptAuditPage"];
                 };
             };
             /** @description Validation Error */

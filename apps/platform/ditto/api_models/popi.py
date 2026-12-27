@@ -3,17 +3,19 @@
 All wire models use ``ConfigDict(extra="ignore")`` for forward-compatible
 rolling upgrades. Private backend internals are never stored or returned in any
 model here; private-repo merges are referenced solely by opaque SHA-256 commit
-attestations alongside public blog post URLs and miner source SHA-256s.
+attestations, next to the miner source SHA-256 and an optional public blog post.
 """
 
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -62,8 +64,21 @@ PopiRejectionCode = Literal[
 ]
 PopiImpactOutcome = Literal["gain", "neutral", "harm", "not_measured"]
 PopiBlindResult = Literal["preferred", "no_clear_preference", "not_run"]
+PopiReceiptState = Literal["confirmed", "merged", "live"]
+PopiReceiptAuditAction = Literal["mint", "update", "revoke"]
+
+RECEIPT_STATE_LABELS: dict[PopiReceiptState, str] = {
+    "confirmed": "Improvement confirmed",
+    "merged": "Merged",
+    "live": "Live",
+}
 
 BASIS_POINT_SCALE = 10_000
+RECEIPT_UPDATE_FIELDS = (
+    "blog_post_url",
+    "private_merge_attestation_sha",
+    "shipped_at",
+)
 HEX64_PATTERN = r"^[0-9a-f]{64}$"
 SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]{1,95}$"
 SEMVER_PATTERN = r"^\d+\.\d+\.\d+$"
@@ -683,17 +698,20 @@ class PopiCouncilVerdictSummary(BaseModel):
 
 
 class PopiCapabilityRow(BaseModel):
-    """Public Shipped-Capabilities Catalog entry."""
+    """Public catalog entry: a shipped capability or a rewarded one not yet live."""
 
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     slug: _Slug
     title: str
     summary: str
-    blog_post_url: str
+    blog_post_url: str | None = None
     track: PopiTrack
     generator_semver: str | None = None
-    shipped_at: datetime
+    state: PopiReceiptState = "live"
+    state_label: str = RECEIPT_STATE_LABELS["live"]
+    shipped_at: datetime | None = None
+    receipt_id: UUID | None = None
     created_by: str
     created_at: datetime
 
@@ -723,6 +741,85 @@ class PopiCapabilityPage(BaseModel):
 _OperatorReason = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=8, max_length=2000)
 ]
+
+# Audit reasons keep the operator's full text.
+_AuditReason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=8)]
+
+_PLACEHOLDER_HOSTS = ("example.com", "example.org", "example.net", "localhost")
+_PLACEHOLDER_WORDS = frozenset(
+    {
+        "coming-soon",
+        "n-a",
+        "na",
+        "none",
+        "null",
+        "pending",
+        "placeholder",
+        "tba",
+        "tbd",
+        "todo",
+        "xxx",
+    }
+)
+_PRIVATE_REPO_URL_RE = re.compile(
+    r"ditto-assistant/(?:backend|heyditto-stack)(?![\w.-])", re.IGNORECASE
+)
+_EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+_EARLIEST_SHIPPED_AT = datetime(2024, 1, 1, tzinfo=UTC)
+
+
+def _check_blog_post_url(value: str) -> str:
+    """Accept a real public https page. Leave the field out when there is none."""
+    url = value.strip()
+    parts = urlsplit(url)
+    host = (parts.hostname or "").rstrip(".").lower()
+    if (
+        parts.scheme != "https"
+        or "." not in host
+        or parts.username is not None
+        or re.search(r"\s", url)
+    ):
+        raise ValueError("blog_post_url must be a public https URL")
+    segments = [s.lower() for s in parts.path.split("/") if s]
+    if (
+        not segments
+        or any(host == h or host.endswith(f".{h}") for h in _PLACEHOLDER_HOSTS)
+        or _PLACEHOLDER_WORDS.intersection(segments)
+    ):
+        raise ValueError(
+            "blog_post_url looks like a placeholder; omit it until the post exists"
+        )
+    if _PRIVATE_REPO_URL_RE.search(url):
+        raise ValueError("blog_post_url must not link to a private repository")
+    return url
+
+
+def _check_merge_attestation(value: str) -> str:
+    """Reject digests that are made up: a repeated pattern or the empty hash."""
+    if value in (value + value)[1:-1] or value == _EMPTY_SHA256:
+        raise ValueError(
+            "private_merge_attestation_sha looks like a placeholder; "
+            "omit it until the change is merged"
+        )
+    return value
+
+
+def _check_shipped_at(value: datetime) -> datetime:
+    aware = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if aware < _EARLIEST_SHIPPED_AT:
+        raise ValueError(
+            "shipped_at looks like a placeholder; omit it until the feature is live"
+        )
+    return aware
+
+
+_BlogPostUrl = Annotated[
+    str,
+    Field(min_length=1, max_length=512),
+    AfterValidator(_check_blog_post_url),
+]
+_MergeAttestation = Annotated[_Hex64, AfterValidator(_check_merge_attestation)]
+_ShippedAt = Annotated[datetime, AfterValidator(_check_shipped_at)]
 
 
 class PopiImpactSummary(BaseModel):
@@ -856,10 +953,17 @@ class PopiReceiptRow(BaseModel):
     tier_credit: float
     current_taper: float
     current_effective_credit: float
-    blog_post_url: str
-    private_merge_attestation_sha: str
+    state: PopiReceiptState
+    state_label: str
+    blog_post_url: str | None = None
+    private_merge_attestation_sha: str | None = None
     council_verdict_json: dict
-    shipped_at: datetime
+    shipped_at: datetime | None = None
+    # The payout clock. Set once at mint; publishing details never moves it.
+    taper_started_at: datetime
+    version: int
+    # Public view of a security receipt whose fix is not merged yet.
+    redacted_for_responsible_disclosure: bool = False
     revoked_at: datetime | None = None
     revocation_reason: str | None = None
     disclosure_channel: PopiDisclosureChannel | None = None
@@ -875,7 +979,11 @@ class PopiReceiptRow(BaseModel):
 
 
 class PopiReceiptMintRequest(BaseModel):
-    """Mint a signed PoPI / PoBI receipt and auto-update the capability catalog."""
+    """Mint a PoPI / PoBI receipt once an improvement is confirmed.
+
+    ``blog_post_url``, ``private_merge_attestation_sha`` and ``shipped_at`` are
+    optional and can be added later with an update. Omit them until they are real.
+    """
 
     model_config = ConfigDict(extra="ignore")
 
@@ -888,10 +996,12 @@ class PopiReceiptMintRequest(BaseModel):
     feature_title: Annotated[str, Field(min_length=1, max_length=200)]
     feature_summary: Annotated[str, Field(min_length=1, max_length=2000)]
     impact_tier: PopiImpactTier
-    blog_post_url: Annotated[str, Field(min_length=1, max_length=512)]
-    private_merge_attestation_sha: _Hex64
+    blog_post_url: _BlogPostUrl | None = None
+    private_merge_attestation_sha: _MergeAttestation | None = None
     council_verdict: PopiCouncilVerdictSummary
-    shipped_at: datetime | None = None
+    shipped_at: _ShippedAt | None = None
+    # Public audit reason. Defaults to the basis the receipt was minted on.
+    reason: _AuditReason | None = None
     disclosure_channel: PopiDisclosureChannel | None = None
     target_repo: Annotated[
         str | None, Field(default=None, min_length=1, max_length=200)
@@ -935,10 +1045,72 @@ class PopiReceiptMintRequest(BaseModel):
         return self
 
 
+class PopiReceiptUpdateRequest(BaseModel):
+    """Set, correct or clear the shipping details of a receipt.
+
+    A field that is left out stays as it is. An explicit ``null`` clears it.
+    Nothing else on a receipt can be changed.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: Annotated[int, Field(ge=1)]
+    blog_post_url: _BlogPostUrl | None = None
+    private_merge_attestation_sha: _MergeAttestation | None = None
+    shipped_at: _ShippedAt | None = None
+    reason: _AuditReason
+    actor: Annotated[str, Field(min_length=1, max_length=320)] = "admin_api"
+    confirmation: Annotated[str, Field(min_length=1, max_length=128)]
+
+    @model_validator(mode="after")
+    def _names_a_field(self) -> PopiReceiptUpdateRequest:
+        if not self.model_fields_set.intersection(RECEIPT_UPDATE_FIELDS):
+            raise ValueError(f"set at least one of {', '.join(RECEIPT_UPDATE_FIELDS)}")
+        return self
+
+
+class PopiReceiptChange(BaseModel):
+    """One field of a receipt before and after an audited action."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    field: str
+    old: str | None = None
+    new: str | None = None
+
+
+class PopiReceiptAuditRow(BaseModel):
+    """One entry of the append-only receipt log."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    id: int
+    receipt_id: UUID
+    receipt_version: int
+    action: PopiReceiptAuditAction
+    changes: list[PopiReceiptChange]
+    reason: str
+    operator_role: str
+    # Backroom only. Public endpoints show the role.
+    operator: str | None = None
+    # Built from the receipt when the log was added, not written at the time.
+    backfilled: bool = False
+    created_at: datetime
+
+
+class PopiReceiptAuditPage(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    items: list[PopiReceiptAuditRow]
+    count: int
+    limit: int
+    offset: int
+
+
 class PopiReceiptRevokeRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    reason: Annotated[str, Field(min_length=8)]
+    reason: _AuditReason
     actor: Annotated[str, Field(min_length=1, max_length=320)] = "admin_api"
     confirmation: Annotated[str, Field(min_length=1, max_length=128)]
 

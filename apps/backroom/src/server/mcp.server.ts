@@ -93,6 +93,7 @@ import {
   listPopiEvaluations,
   listPopiImpact,
   listPopiPendingCandidates,
+  listPopiReceiptAudit,
   listPopiReceipts,
   mintPopiReceipt,
   recordPopiEvaluation,
@@ -100,6 +101,7 @@ import {
   retryPopiEvaluation,
   setPopiSettings,
   setSn118InfraCosts,
+  updatePopiReceipt,
   updatePopiTrackInstructions,
   upsertPopiCapability,
 } from './popi.service'
@@ -124,6 +126,7 @@ import {
   listPopiEvaluationsInputSchema,
   listPopiImpactInputSchema,
   listPopiPendingCandidatesInputSchema,
+  listPopiReceiptAuditInputSchema,
   listPopiReceiptsInputSchema,
   mintPopiReceiptInputSchema,
   popiStatusInputSchema,
@@ -133,6 +136,7 @@ import {
   retryPopiEvaluationInputSchema,
   setPopiSettingsInputSchema,
   setSn118InfraCostsInputSchema,
+  updatePopiReceiptInputSchema,
   updatePopiTrackInstructionsInputSchema,
   upsertPopiCapabilityInputSchema,
 } from '../lib/popi.schemas'
@@ -1069,7 +1073,8 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   list_popi_pending_candidates: 'Pending PoPI queue.',
   get_popi_tracks: 'PoPI tracks & guides.',
   list_popi_receipts: 'PoPI receipts.',
-  list_popi_capabilities: 'Shipped capabilities.',
+  list_popi_receipt_audit: 'PoPI receipt log.',
+  list_popi_capabilities: 'Capability catalog.',
   list_popi_evaluations: 'PoPI evaluations.',
   upsert_popi_capability: 'Upsert capability. Write.',
   set_popi_settings: 'Set PoPI policy (CAS). Write.',
@@ -1079,9 +1084,10 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   list_popi_impact: 'PoPI impact records.',
   record_popi_impact: 'Add PoPI impact record. Write.',
   mint_popi_receipt: 'Mint PoPI receipt. Write.',
+  update_popi_receipt: 'Update PoPI receipt. Write.',
   get_mac_compute_status: 'Mac Compute Sub-IM mode, Tier 2 nodes, VM slots, shadow weights.',
-  get_mac_compute_settings: 'Mac Compute IM v2 settings, scoring_params & audit history.',
-  list_mac_compute_nodes: 'List attested Apple Silicon Mac Compute nodes (filters/paging).',
+  get_mac_compute_settings: 'Mac Compute IM v2 settings & audit.',
+  list_mac_compute_nodes: 'Attested Mac Compute nodes.',
   set_mac_compute_settings: 'Set Mac Compute mode, IM v2 weights, hashes, MDM (CAS). Write.',
   get_track_share_settings: 'Per-track emission split, fleet fold, v33 gate, generator mode.',
   get_emission_allocation: 'Burn/track/Gamma split (% of emission): live, pinned, history.',
@@ -4237,7 +4243,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'List PoPI / PoBI receipts',
       description:
-        'List PoPI/PoBI/security receipts newest first, filtered by track (agent|generator|mac_runner_security), minerColdkey, and includeRevoked. Returns tier credit, live time-based taper, effective credit, blog_post_url, opaque private_merge_attestation_sha, and on agent receipts the public impact label and any impact override with its reason. Requires backroom:read.',
+        'List PoPI/PoBI/security receipts newest first, filtered by track (agent|generator|mac_runner_security), minerColdkey, and includeRevoked. Returns state (confirmed|merged|live), version, taper_started_at (the payout clock, fixed at mint), tier credit, live taper, effective credit, blog_post_url, opaque private_merge_attestation_sha and shipped_at when set, and on agent receipts the public impact label and any impact override with its reason. Requires backroom:read.',
       inputSchema: listPopiReceiptsInputSchema,
       annotations: toolAnnotations('read'),
     },
@@ -4250,7 +4256,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'List PoPI shipped capabilities',
       description:
-        'List the Public Shipped-Capabilities Catalog (slug, title, summary, blog_post_url, track, generator_semver, shipped_at) used by miners and the Multi-Model Council to detect already-shipped features. Requires backroom:read.',
+        'List the capability catalog (slug, title, summary, blog_post_url, track, generator_semver, state, shipped_at, receipt_id). state live is shipped; confirmed and merged are rewarded but not live. The council rejects copies of both, and the public list shows only live ones by default. Requires backroom:read.',
       inputSchema: listPopiCapabilitiesInputSchema,
       annotations: toolAnnotations('read'),
     },
@@ -4278,7 +4284,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Upsert PoPI shipped capability',
       description:
-        'Seed or update an entry in the Public Shipped-Capabilities Catalog (slug, title, summary, blog_post_url, track agent|generator|mac_runner_security, optional generator_semver, optional shipped_at). Audited under signed-in operator actor. Requires backroom:write.',
+        'Seed or update an entry in the Public Shipped-Capabilities Catalog (slug, title, summary, blog_post_url, track agent|generator|mac_runner_security, optional generator_semver, shipped_at required for a new entry). An entry that follows a receipt and is not live returns 409: use update_popi_receipt. Audited under signed-in operator actor. Requires backroom:write.',
       inputSchema: upsertPopiCapabilityInputSchema,
       annotations: toolAnnotations('write', false),
     },
@@ -4365,11 +4371,36 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Mint PoPI / PoBI receipt',
       description:
-        'Mint a verifiable PoPI/PoBI/mac_runner_security receipt. An agent receipt needs a current impact record for the same submission_id, source_sha256 and feature_slug (record_popi_impact): a gain, or a neutral result with a clear blind preference. Anything else returns 409. To mint anyway, give impact_override_reason (shown publicly) and impact_override_confirmation "OVERRIDE POPI IMPACT <feature_slug>". Generator and security receipts have no impact rule. Takes blog_post_url + opaque private_merge_attestation_sha + sanitized council_verdict + optional generator_semver, and auto-upserts the Public Shipped-Capabilities Catalog. Requires exact confirmation "MINT POPI RECEIPT <feature_slug>" and backroom:write.',
+        'Mint a verifiable PoPI/PoBI/mac_runner_security receipt. An agent receipt needs a current impact record for the same submission_id, source_sha256 and feature_slug (record_popi_impact): a gain, or a neutral result with a clear blind preference. Anything else returns 409. To mint anyway, give impact_override_reason (shown publicly) and impact_override_confirmation "OVERRIDE POPI IMPACT <feature_slug>". Generator and security receipts have no impact rule. blog_post_url, private_merge_attestation_sha (sha256 of the merge commit) and shipped_at are optional: omit them until they are real and add them later with update_popi_receipt. Placeholders return 422. Payout starts at mint. Without shipped_at the feature is not listed as shipped, but the council still rejects copies. Writes a public log entry with reason (default: the impact result or override). Requires exact confirmation "MINT POPI RECEIPT <feature_slug>" and backroom:write.',
       inputSchema: mintPopiReceiptInputSchema,
       annotations: toolAnnotations('write', true),
     },
     async (input) => write(() => mintPopiReceipt(input, props.session.email)),
+  )
+
+  registerTool(
+    'update_popi_receipt',
+    {
+      title: 'Update PoPI receipt shipping details',
+      description:
+        'Set, correct or clear only blog_post_url, private_merge_attestation_sha (sha256 of the merge commit) and shipped_at on a receipt. A field left out is kept; null clears it. The state follows: shipped_at = live, merge proof only = merged, neither = improvement confirmed. Never changes the miner, tier, payout clock or any weight. Needs expectedVersion (version from list_popi_receipts), reason (>=8 chars, shown publicly), exact confirmation "UPDATE POPI RECEIPT <receiptId>" and backroom:write. Each change is added to the public receipt log.',
+      inputSchema: updatePopiReceiptInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) => write(() => updatePopiReceipt(input, props.session.email)),
+  )
+
+  registerTool(
+    'list_popi_receipt_audit',
+    {
+      title: 'List PoPI receipt log',
+      description:
+        'List the append-only receipt log newest first, optionally for one receiptId: each mint, update and revocation with time, changed fields (old and new), reason, role and operator. backfilled marks starting entries built from existing receipts. The public endpoint shows the same log without the operator. Requires backroom:read.',
+      inputSchema: listPopiReceiptAuditInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) =>
+      result(compacted(await listPopiReceiptAudit(input), { items: { pin: ['id'] } })),
   )
 
   registerTool(

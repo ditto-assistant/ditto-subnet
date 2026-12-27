@@ -8,8 +8,9 @@ Implements:
    innovation-scaled utilization and burn.
 3. Multi-Model Council consensus resolution (unanimous accept/reject, split-vote
    tiebreaker escalation, conservative/median tier selection).
-4. CAS-guarded settings updates, receipt minting (+ automatic capability catalog
-   upsert), receipt revocation, evaluation recording, and live-vs-shadow diff.
+4. CAS-guarded settings updates, receipt mint, update and revocation (each logged
+   in public, with the capability catalog kept in step), evaluation recording, and
+   live-vs-shadow diff.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -24,7 +26,7 @@ from typing import Final
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -36,6 +38,8 @@ from ditto.api_models.popi import (
     MAC_RUNNER_SECURITY_TARGET_REPO,
     POPI_TRACKS,
     PRIVATE_DISCLOSURE_CHANNEL,
+    RECEIPT_STATE_LABELS,
+    RECEIPT_UPDATE_FIELDS,
     PopiBucketUtilization,
     PopiCapabilityRow,
     PopiCapabilityUpsertRequest,
@@ -54,9 +58,15 @@ from ditto.api_models.popi import (
     PopiMinerWeightRow,
     PopiPublicTrackManifest,
     PopiPublicTracksResponse,
+    PopiReceiptAuditAction,
+    PopiReceiptAuditPage,
+    PopiReceiptAuditRow,
+    PopiReceiptChange,
     PopiReceiptMintRequest,
     PopiReceiptRevokeRequest,
     PopiReceiptRow,
+    PopiReceiptState,
+    PopiReceiptUpdateRequest,
     PopiSettingsAuditRow,
     PopiSettingsUpdate,
     PopiSettingsValues,
@@ -78,6 +88,7 @@ from ditto.db.models import (
     PopiEvaluation,
     PopiImpactRecord,
     PopiReceipt,
+    PopiReceiptAudit,
     PopiSettings,
     PopiSettingsAudit,
 )
@@ -85,6 +96,8 @@ from ditto.db.models import (
 logger = logging.getLogger(__name__)
 
 SETTINGS_ID: Final = 1
+RECEIPT_STATES: Final[tuple[str, ...]] = ("confirmed", "merged", "live")
+_CLOCK_SKEW: Final = timedelta(minutes=5)
 TIER_ORDER: Final[tuple[PopiImpactTier, ...]] = ("T1", "T2", "T3")
 _RETRYABLE_COUNCIL_TRACKS: Final[frozenset[str]] = frozenset({"agent", "generator"})
 DEFAULT_SETTINGS: Final = PopiSettingsValues()
@@ -224,7 +237,7 @@ def compute_popi_weights(
 ) -> PopiWeightComputation:
     """Deterministic, Sybil-proof lifetime PoPI/PoBI + Gate Slice weight fold.
 
-    Each non-revoked receipt contributes ``TierCredit_i * Taper(as_of - shipped_at_i)``
+    Each non-revoked receipt contributes ``TierCredit_i * Taper(as_of - clock_start_i)``
     linearly to its miner hotkey inside its track bucket (``agent``, ``generator``,
     or ``mac_runner_security``).
     Gate-slice-eligible evaluations inside the rolling ``gate_window_days`` window
@@ -256,12 +269,8 @@ def compute_popi_weights(
     for receipt in receipts:
         if receipt.revoked_at is not None:
             continue
-        shipped = (
-            receipt.shipped_at.astimezone(UTC)
-            if receipt.shipped_at.tzinfo
-            else receipt.shipped_at.replace(tzinfo=UTC)
-        )
-        age_days = max(0.0, (now_utc - shipped).total_seconds() / 86400.0)
+        started = receipt_clock_start(receipt)
+        age_days = max(0.0, (now_utc - started).total_seconds() / 86400.0)
         tier: PopiImpactTier = receipt.impact_tier  # type: ignore[assignment]
         credit = float(settings.tier_credits.get(tier, DEFAULT_TIER_CREDITS["T1"]))
         effective = credit * compute_taper(age_days, settings)
@@ -648,25 +657,52 @@ async def apply_settings(
     return settings_view(s, row)
 
 
+def receipt_state(
+    shipped_at: datetime | None, private_merge_attestation_sha: str | None
+) -> PopiReceiptState:
+    """Public state of a receipt. Merged code can still be switched off."""
+    if shipped_at is not None:
+        return "live"
+    if private_merge_attestation_sha is not None:
+        return "merged"
+    return "confirmed"
+
+
+def receipt_clock_start(receipt: PopiReceipt) -> datetime:
+    """When a receipt's taper started, in UTC. Fixed at mint, never moved."""
+    return _utc(receipt.taper_started_at)
+
+
+def _utc(value: datetime) -> datetime:
+    return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def _withhold_details(receipt: PopiReceipt) -> bool:
+    """A security fix that has not landed must not be described in public."""
+    return (
+        receipt.track == "mac_runner_security"
+        and receipt_state(receipt.shipped_at, receipt.private_merge_attestation_sha)
+        == "confirmed"
+    )
+
+
 def receipt_to_row(
     receipt: PopiReceipt,
     *,
     settings: PopiSettingsValues,
     as_of: datetime,
     impact: Mapping[popi_impact.FeatureKey, PopiImpactRecord],
+    public_view: bool = False,
 ) -> PopiReceiptRow:
     """Render a receipt with the current impact label from ``impact``."""
-    now_utc = as_of.astimezone(UTC) if as_of.tzinfo else as_of.replace(tzinfo=UTC)
-    shipped = (
-        receipt.shipped_at.astimezone(UTC)
-        if receipt.shipped_at.tzinfo
-        else receipt.shipped_at.replace(tzinfo=UTC)
+    age_days = max(
+        0.0, (_utc(as_of) - receipt_clock_start(receipt)).total_seconds() / 86400.0
     )
-    age_days = max(0.0, (now_utc - shipped).total_seconds() / 86400.0)
     tier: PopiImpactTier = receipt.impact_tier  # type: ignore[assignment]
     credit = float(settings.tier_credits.get(tier, DEFAULT_TIER_CREDITS["T1"]))
     taper = 0.0 if receipt.revoked_at is not None else compute_taper(age_days, settings)
-    return PopiReceiptRow(
+    state = receipt_state(receipt.shipped_at, receipt.private_merge_attestation_sha)
+    row = PopiReceiptRow(
         receipt_id=receipt.receipt_id,
         track=receipt.track,  # type: ignore[arg-type]
         miner_coldkey=receipt.miner_coldkey,
@@ -680,10 +716,14 @@ def receipt_to_row(
         tier_credit=credit,
         current_taper=taper,
         current_effective_credit=credit * taper,
+        state=state,
+        state_label=RECEIPT_STATE_LABELS[state],
         blog_post_url=receipt.blog_post_url,
         private_merge_attestation_sha=receipt.private_merge_attestation_sha,
         council_verdict_json=dict(receipt.council_verdict_json or {}),
         shipped_at=receipt.shipped_at,
+        taper_started_at=receipt.taper_started_at,
+        version=receipt.version,
         revoked_at=receipt.revoked_at,
         revocation_reason=receipt.revocation_reason,
         disclosure_channel=receipt.disclosure_channel,  # type: ignore[arg-type]
@@ -699,6 +739,162 @@ def receipt_to_row(
         impact_override_reason=receipt.impact_override_reason,
         minted_by=receipt.minted_by,
         created_at=receipt.created_at,
+    )
+    if not public_view:
+        return row
+    updates: dict[str, object] = {
+        "minted_by": operator_role(receipt.minted_by),
+        "impact_override_reason": _public_reason(receipt.impact_override_reason),
+        "revocation_reason": _public_reason(receipt.revocation_reason),
+    }
+    if _withhold_details(receipt):
+        updates |= {
+            "feature_slug": _WITHHELD,
+            "feature_title": "Security fix under responsible disclosure",
+            "feature_summary": (
+                "Technical details stay withheld until the fix is merged."
+            ),
+            "council_verdict_json": {},
+            "blog_post_url": None,
+            "redacted_for_responsible_disclosure": True,
+        }
+    return row.model_copy(update=updates)
+
+
+# --- Receipt audit log ------------------------------------------------------
+
+_WITHHELD: Final = "withheld"
+_AUDITED_MINT_FIELDS: Final = (
+    "track",
+    "feature_slug",
+    "impact_tier",
+    "miner_hotkey",
+    "taper_started_at",
+    *RECEIPT_UPDATE_FIELDS,
+)
+# Operator reasons are free text, so anything private is scrubbed when shown.
+_PRIVATE_REASON_RE: Final = re.compile(
+    r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"  # email addresses
+    r"|\bditto-assistant/(?!(?:ditto-subnet|mac-runner)(?![\w.-]))[\w.-]+\S*"
+    r"|\bheyditto-stack\b\S*"
+    r"|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,64}\b",  # commit hashes
+    re.IGNORECASE,
+)
+
+
+def operator_role(actor: str) -> str:
+    """Public stand-in for who acted. Never the operator's email."""
+    return "system" if actor.startswith(("system:", "seed:")) else "operator"
+
+
+def _public_reason(reason: str | None) -> str | None:
+    return reason and _PRIVATE_REASON_RE.sub("[redacted]", reason)
+
+
+def _audit_value(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return _utc(value).isoformat()
+    return str(value)
+
+
+def mint_changes(receipt: PopiReceipt) -> list[PopiReceiptChange]:
+    """The recorded starting values of a new receipt."""
+    return [
+        PopiReceiptChange(field=field, old=None, new=_audit_value(value))
+        for field in _AUDITED_MINT_FIELDS
+        if (value := getattr(receipt, field)) is not None
+    ]
+
+
+async def append_receipt_audit(
+    session: AsyncSession,
+    receipt: PopiReceipt,
+    *,
+    action: PopiReceiptAuditAction,
+    changes: Sequence[PopiReceiptChange],
+    reason: str,
+    actor: str,
+    now: datetime,
+) -> PopiReceiptAudit:
+    """Append one log entry inside the caller's transaction."""
+    entry = PopiReceiptAudit(
+        receipt_id=receipt.receipt_id,
+        receipt_version=receipt.version,
+        action=action,
+        changes=[c.model_dump(mode="json") for c in changes],
+        reason=reason,
+        operator=actor,
+        operator_role=operator_role(actor),
+        backfilled=False,
+        created_at=now,
+    )
+    session.add(entry)
+    await session.flush()
+    return entry
+
+
+def _audit_to_row(
+    entry: PopiReceiptAudit, receipt: PopiReceipt, *, public_view: bool
+) -> PopiReceiptAuditRow:
+    changes = [PopiReceiptChange.model_validate(c) for c in entry.changes]
+    reason = entry.reason
+    if public_view:
+        reason = _public_reason(reason) or ""
+        if _withhold_details(receipt):
+            reason = "Withheld under responsible disclosure until the fix is merged."
+            changes = [
+                c.model_copy(
+                    update={
+                        "old": c.old and _WITHHELD,
+                        "new": c.new and _WITHHELD,
+                    }
+                )
+                if c.field in ("feature_slug", "blog_post_url")
+                else c
+                for c in changes
+            ]
+    return PopiReceiptAuditRow(
+        id=entry.id,
+        receipt_id=entry.receipt_id,
+        receipt_version=entry.receipt_version,
+        action=entry.action,  # type: ignore[arg-type]
+        changes=changes,
+        reason=reason,
+        operator_role=entry.operator_role,
+        operator=None if public_view else entry.operator,
+        backfilled=entry.backfilled,
+        created_at=entry.created_at,
+    )
+
+
+async def list_receipt_audit(
+    session: AsyncSession,
+    *,
+    receipt_id: UUID | None,
+    limit: int,
+    offset: int,
+    public_view: bool,
+) -> PopiReceiptAuditPage:
+    """Receipt log newest first, including entries of revoked receipts."""
+    stmt = select(PopiReceiptAudit, PopiReceipt).join(
+        PopiReceipt, PopiReceipt.receipt_id == PopiReceiptAudit.receipt_id
+    )
+    count_stmt = select(func.count()).select_from(PopiReceiptAudit)
+    if receipt_id is not None:
+        stmt = stmt.where(PopiReceiptAudit.receipt_id == receipt_id)
+        count_stmt = count_stmt.where(PopiReceiptAudit.receipt_id == receipt_id)
+    rows = (
+        await session.execute(
+            stmt.order_by(PopiReceiptAudit.id.desc()).limit(limit).offset(offset)
+        )
+    ).all()
+    return PopiReceiptAuditPage(
+        items=[_audit_to_row(e, r, public_view=public_view) for e, r in rows],
+        count=int(await session.scalar(count_stmt) or 0),
+        limit=limit,
+        offset=offset,
     )
 
 
@@ -767,10 +963,14 @@ def evaluation_to_row(
         target_repo=ev.target_repo,
         fix_merged=bool(ev.fix_merged),
         redacted_for_responsible_disclosure=redact,
-        recorded_by=ev.recorded_by,
+        recorded_by=operator_role(ev.recorded_by) if public_view else ev.recorded_by,
         evaluated_at=ev.evaluated_at,
         superseded_at=ev.superseded_at,
-        superseded_by=ev.superseded_by,
+        superseded_by=(
+            operator_role(ev.superseded_by)
+            if public_view and ev.superseded_by is not None
+            else ev.superseded_by
+        ),
         superseded_reason=ev.superseded_reason,
         council_prompt_tokens=int(ev.council_prompt_tokens or 0),
         council_completion_tokens=int(ev.council_completion_tokens or 0),
@@ -814,7 +1014,10 @@ async def record_impact(
     )
 
 
-def capability_to_row(cap: PopiCapability) -> PopiCapabilityRow:
+def capability_to_row(
+    cap: PopiCapability, *, public_view: bool = False
+) -> PopiCapabilityRow:
+    state: PopiReceiptState = cap.state  # type: ignore[assignment]
     return PopiCapabilityRow(
         slug=cap.slug,
         title=cap.title,
@@ -822,9 +1025,20 @@ def capability_to_row(cap: PopiCapability) -> PopiCapabilityRow:
         blog_post_url=cap.blog_post_url,
         track=cap.track,  # type: ignore[arg-type]
         generator_semver=cap.generator_semver,
+        state=state,
+        state_label=RECEIPT_STATE_LABELS[state],
         shipped_at=cap.shipped_at,
-        created_by=cap.created_by,
+        receipt_id=cap.receipt_id,
+        created_by=operator_role(cap.created_by) if public_view else cap.created_by,
         created_at=cap.created_at,
+    )
+
+
+def describable_capability() -> ColumnElement[bool]:
+    """Leaves out rewarded security fixes that have not landed yet."""
+    return or_(
+        PopiCapability.track != "mac_runner_security",
+        PopiCapability.state != "confirmed",
     )
 
 
@@ -834,9 +1048,15 @@ async def upsert_capability(
     *,
     now: datetime | None = None,
 ) -> PopiCapabilityRow:
+    """Seed or edit a shipped capability by hand."""
     ts = now or datetime.now(UTC)
-    existing = await session.get(PopiCapability, payload.slug)
+    existing = await session.get(PopiCapability, payload.slug, with_for_update=True)
     if existing is None:
+        if payload.shipped_at is None:
+            raise HTTPException(
+                status_code=422,
+                detail="shipped_at is required for a new shipped capability",
+            )
         cap = PopiCapability(
             slug=payload.slug,
             title=payload.title,
@@ -844,12 +1064,22 @@ async def upsert_capability(
             blog_post_url=payload.blog_post_url,
             track=payload.track,
             generator_semver=payload.generator_semver,
-            shipped_at=payload.shipped_at or ts,
+            state="live",
+            shipped_at=payload.shipped_at,
             created_by=payload.actor,
             created_at=ts,
         )
         session.add(cap)
     else:
+        if existing.state != "live":
+            # Only the receipt, and so its public log, can say a feature shipped.
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "this feature is rewarded but not live; set the shipped date "
+                    f"on receipt {existing.receipt_id}"
+                ),
+            )
         existing.title = payload.title
         existing.summary = payload.summary
         existing.blog_post_url = payload.blog_post_url
@@ -863,13 +1093,93 @@ async def upsert_capability(
     return capability_to_row(cap)
 
 
+async def sync_receipt_capability(
+    session: AsyncSession, receipt: PopiReceipt, *, actor: str, now: datetime
+) -> None:
+    """Make the catalog entry for a receipt's feature follow the receipt.
+
+    The entry exists from mint so the council can reject copies. A receipt never
+    takes over an entry that is further along for another reason.
+    """
+    state = receipt_state(receipt.shipped_at, receipt.private_merge_attestation_sha)
+    cap = await session.get(PopiCapability, receipt.feature_slug, with_for_update=True)
+    if cap is None:
+        cap = PopiCapability(
+            slug=receipt.feature_slug, created_by=actor, created_at=now
+        )
+        session.add(cap)
+    elif cap.receipt_id != receipt.receipt_id and (
+        RECEIPT_STATES.index(state) < RECEIPT_STATES.index(cap.state)
+    ):
+        return
+    if cap.receipt_id != receipt.receipt_id:
+        cap.title = receipt.feature_title
+        cap.summary = receipt.feature_summary
+        cap.track = receipt.track
+        if receipt.generator_semver is not None:
+            cap.generator_semver = receipt.generator_semver
+        cap.receipt_id = receipt.receipt_id
+    cap.blog_post_url = receipt.blog_post_url
+    cap.state = state
+    cap.shipped_at = receipt.shipped_at
+    await session.flush()
+
+
+async def _release_receipt_capability(
+    session: AsyncSession, receipt: PopiReceipt, *, now: datetime
+) -> None:
+    """Stop an unmerged feature from blocking others once its receipt is revoked.
+
+    Merged and live features stay in the catalog: the product has them.
+    """
+    cap = await session.get(PopiCapability, receipt.feature_slug, with_for_update=True)
+    if cap is None or cap.receipt_id != receipt.receipt_id or cap.state != "confirmed":
+        return
+    await session.delete(cap)
+    await session.flush()
+    others = (
+        await session.scalars(
+            select(PopiReceipt).where(
+                PopiReceipt.feature_slug == receipt.feature_slug,
+                PopiReceipt.revoked_at.is_(None),
+            )
+        )
+    ).all()
+    for other in others:
+        await sync_receipt_capability(session, other, actor=other.minted_by, now=now)
+
+
+def _check_shipping_details(
+    *,
+    shipped_at: datetime | None,
+    private_merge_attestation_sha: str | None,
+    source_sha256: str,
+    now: datetime,
+) -> None:
+    if shipped_at is not None and _utc(shipped_at) > now + _CLOCK_SKEW:
+        raise HTTPException(
+            status_code=422,
+            detail="shipped_at is in the future; add it once the feature is live",
+        )
+    if private_merge_attestation_sha == source_sha256:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "private_merge_attestation_sha must be the merge proof, not the "
+                "miner's source_sha256"
+            ),
+        )
+
+
 async def mint_receipt(
     session: AsyncSession,
     payload: PopiReceiptMintRequest,
     *,
     now: datetime | None = None,
 ) -> PopiReceiptRow:
-    """Mint a PoPI / PoBI receipt and automatically upsert ``popi_capabilities``.
+    """Mint a PoPI / PoBI receipt, log it, and enter its feature in the catalog.
+
+    The payout clock starts now, whatever shipping details are given.
 
     Agent receipts need a qualifying impact record or an explicit public override.
     The council's ``human_override`` consensus does not satisfy the impact rule.
@@ -896,7 +1206,12 @@ async def mint_receipt(
             thresholds=values.impact_thresholds,
         )
     ts = now or datetime.now(UTC)
-    shipped_at = payload.shipped_at or ts
+    _check_shipping_details(
+        shipped_at=payload.shipped_at,
+        private_merge_attestation_sha=payload.private_merge_attestation_sha,
+        source_sha256=payload.source_sha256,
+        now=ts,
+    )
     receipt = PopiReceipt(
         receipt_id=uuid4(),
         track=payload.track,
@@ -911,7 +1226,9 @@ async def mint_receipt(
         blog_post_url=payload.blog_post_url,
         private_merge_attestation_sha=payload.private_merge_attestation_sha,
         council_verdict_json=payload.council_verdict.model_dump(mode="json"),
-        shipped_at=shipped_at,
+        shipped_at=payload.shipped_at,
+        taper_started_at=ts,
+        version=1,
         disclosure_channel=payload.disclosure_channel,
         target_repo=target_repo,
         generator_semver=payload.generator_semver,
@@ -935,23 +1252,98 @@ async def mint_receipt(
             ),
         ) from exc
 
-    # Auto-update Public Shipped-Capabilities Catalog so miners & council know
-    # what is already live in HeyDitto / DittoBench.
-    await upsert_capability(
+    if payload.impact_override_reason is not None:
+        basis = f"Impact override: {payload.impact_override_reason}"
+    elif impact_record is not None:
+        label = popi_impact.impact_summary(impact_record).label
+        basis = f"Improvement confirmed by an on/off test: {label}"
+    else:
+        basis = "Receipt minted after operator review"
+    await append_receipt_audit(
         session,
-        PopiCapabilityUpsertRequest(
-            slug=payload.feature_slug,
-            title=payload.feature_title,
-            summary=payload.feature_summary,
-            blog_post_url=payload.blog_post_url,
-            track=payload.track,
-            generator_semver=payload.generator_semver,
-            shipped_at=shipped_at,
-            actor=payload.actor,
-        ),
+        receipt,
+        action="mint",
+        changes=mint_changes(receipt),
+        reason=payload.reason or basis,
+        actor=payload.actor,
         now=ts,
     )
+    await sync_receipt_capability(session, receipt, actor=payload.actor, now=ts)
 
+    return receipt_to_row(
+        receipt,
+        settings=values,
+        as_of=ts,
+        impact=await load_current_impact(session, [receipt]),
+    )
+
+
+async def update_receipt(
+    session: AsyncSession,
+    receipt_id: UUID,
+    payload: PopiReceiptUpdateRequest,
+    *,
+    now: datetime | None = None,
+) -> PopiReceiptRow:
+    """Set, correct or clear a receipt's blog post, merge proof or shipped date.
+
+    Payouts do not read these fields, so an update never changes a weight.
+    """
+    expected_phrase = f"UPDATE POPI RECEIPT {receipt_id}"
+    if payload.confirmation != expected_phrase:
+        raise HTTPException(
+            status_code=400,
+            detail=f"confirmation must match exact phrase: {expected_phrase!r}",
+        )
+    receipt = await session.get(PopiReceipt, receipt_id, with_for_update=True)
+    if receipt is None:
+        raise HTTPException(status_code=404, detail="PoPI receipt not found")
+    if receipt.revoked_at is not None:
+        raise HTTPException(status_code=409, detail="PoPI receipt is revoked")
+    if receipt.version != payload.expected_version:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"stale receipt version: expected {payload.expected_version}, "
+                f"current is {receipt.version}"
+            ),
+        )
+    ts = now or datetime.now(UTC)
+    values, _ = await load_settings(session)
+    requested = {
+        field: getattr(payload, field)
+        for field in RECEIPT_UPDATE_FIELDS
+        if field in payload.model_fields_set
+    }
+    _check_shipping_details(
+        shipped_at=requested.get("shipped_at"),
+        private_merge_attestation_sha=requested.get("private_merge_attestation_sha"),
+        source_sha256=receipt.source_sha256,
+        now=ts,
+    )
+    changes = [
+        PopiReceiptChange(field=field, old=old, new=new)
+        for field, value in requested.items()
+        if (old := _audit_value(getattr(receipt, field)))
+        != (new := _audit_value(value))
+    ]
+    if not changes:
+        raise HTTPException(
+            status_code=409, detail="the receipt already has these values"
+        )
+    for change in changes:
+        setattr(receipt, change.field, requested[change.field])
+    receipt.version += 1
+    await append_receipt_audit(
+        session,
+        receipt,
+        action="update",
+        changes=changes,
+        reason=payload.reason,
+        actor=payload.actor,
+        now=ts,
+    )
+    await sync_receipt_capability(session, receipt, actor=payload.actor, now=ts)
     return receipt_to_row(
         receipt,
         settings=values,
@@ -981,7 +1373,17 @@ async def revoke_receipt(
     ts = now or datetime.now(UTC)
     receipt.revoked_at = ts
     receipt.revocation_reason = payload.reason
-    await session.flush()
+    receipt.version += 1
+    await append_receipt_audit(
+        session,
+        receipt,
+        action="revoke",
+        changes=[PopiReceiptChange(field="revoked_at", old=None, new=_audit_value(ts))],
+        reason=payload.reason,
+        actor=payload.actor,
+        now=ts,
+    )
+    await _release_receipt_capability(session, receipt, now=ts)
     values, _ = await load_settings(session)
     return receipt_to_row(
         receipt,
@@ -1425,7 +1827,12 @@ async def build_status(
     )
 
     cap_count = int(
-        await session.scalar(select(func.count()).select_from(PopiCapability)) or 0
+        await session.scalar(
+            select(func.count())
+            .select_from(PopiCapability)
+            .where(PopiCapability.state == "live")
+        )
+        or 0
     )
     pending_tiebreaker = int(
         await session.scalar(
@@ -1789,8 +2196,8 @@ def render_track_skill_markdown(
             "## Quick API Commands",
             "",
             "```bash",
-            "# Check already-shipped capabilities for this track before building",
-            f"curl -fsSL '{caps_ep}' | jq .",
+            "# Check shipped and already rewarded features before building",
+            f"curl -fsSL '{caps_ep}&include_unshipped=true' | jq .",
             "",
             "# Inspect live track manifest (JSON)",
             f"curl -fsSL '{tracks_ep}' | jq '{jq_track_filter}'",

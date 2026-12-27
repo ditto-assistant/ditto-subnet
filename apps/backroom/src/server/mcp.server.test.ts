@@ -981,6 +981,8 @@ describe('Backroom MCP tools', () => {
         'list_popi_impact',
         'record_popi_impact',
         'mint_popi_receipt',
+        'update_popi_receipt',
+        'list_popi_receipt_audit',
         'get_mac_compute_status',
         'get_mac_compute_settings',
         'list_mac_compute_nodes',
@@ -1277,8 +1279,10 @@ describe('Backroom MCP tools', () => {
     // on set_popi_settings, and the override fields on mint_popi_receipt) brings it
     // to 270,455 bytes.
     // The dueling slice archive trio (one read, two guarded writes) brings it to
-    // 272,464 bytes; keep ~1 KB headroom.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(273_500)
+    // 272,464 bytes.
+    // Optional receipt shipping details (update_popi_receipt and
+    // list_popi_receipt_audit) bring it to 274,555 bytes; keep ~1 KB headroom.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(275_500)
     const retiredTools = [
       'get_l2_report_canary',
       'get_l2_report_canary_preflight',

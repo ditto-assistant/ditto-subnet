@@ -3,11 +3,12 @@
 Exposes:
 - ``GET /public/popi/leaderboard``: time-tapered lifetime PoPI/PoBI + gate slice
   weights so miners and stakers can audit every emission share.
-- ``GET /public/popi/capabilities``: Public Shipped-Capabilities Catalog so
-  miners know what is already live in HeyDitto / DittoBench.
-- ``GET /public/popi/receipts``: verifiable PoPI/PoBI receipt ledger (public
-  blog post URL, miner source SHA-256, opaque private merge attestation SHA,
-  sanitized council rubric votes — zero private backend internals).
+- ``GET /public/popi/capabilities``: catalog of what is live in HeyDitto and
+  DittoBench, and on request the rewarded features that are not live yet.
+- ``GET /public/popi/receipts``: PoPI/PoBI receipt ledger with each receipt's
+  state (improvement confirmed, merged, live), miner source SHA-256, sanitized
+  council votes, and the blog post and opaque merge attestation once they exist.
+- ``GET /public/popi/receipt-audit``: append-only log of every receipt change.
 - ``GET /public/popi/evaluations/{submission_id}``: structured public rejection
   reason / council verdict for a miner's submission.
 """
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query
 from fastapi.responses import PlainTextResponse
@@ -27,6 +29,7 @@ from ditto.api_models.popi import (
     PopiEvaluationPage,
     PopiPublicLeaderboardResponse,
     PopiPublicTracksResponse,
+    PopiReceiptAuditPage,
     PopiReceiptPage,
     PopiSecurityTrackPolicy,
     PopiTrack,
@@ -65,7 +68,12 @@ async def public_popi_leaderboard(
         as_of=now,
     )
     cap_count = int(
-        await session.scalar(select(func.count()).select_from(PopiCapability)) or 0
+        await session.scalar(
+            select(func.count())
+            .select_from(PopiCapability)
+            .where(PopiCapability.state == "live")
+        )
+        or 0
     )
     return PopiPublicLeaderboardResponse(
         mode=values.mode,
@@ -96,11 +104,22 @@ async def public_popi_leaderboard(
 async def public_popi_capabilities(
     session: SessionDep,
     track: PopiTrack | None = None,
+    include_unshipped: bool = False,
     limit: LimitQuery = 100,
     offset: OffsetQuery = 0,
 ) -> PopiCapabilityPage:
-    stmt = select(PopiCapability)
-    count_stmt = select(func.count()).select_from(PopiCapability)
+    """Shipped capabilities.
+
+    ``include_unshipped`` adds rewarded features that are not live yet. Both kinds
+    count as prior art when the council reviews a submission.
+    """
+    shown = (
+        lane.describable_capability()
+        if include_unshipped
+        else PopiCapability.state == "live"
+    )
+    stmt = select(PopiCapability).where(shown)
+    count_stmt = select(func.count()).select_from(PopiCapability).where(shown)
     if track is not None:
         stmt = stmt.where(PopiCapability.track == track)
         count_stmt = count_stmt.where(PopiCapability.track == track)
@@ -113,7 +132,7 @@ async def public_popi_capabilities(
     ).all()
     count = int(await session.scalar(count_stmt) or 0)
     return PopiCapabilityPage(
-        items=[lane.capability_to_row(c) for c in rows],
+        items=[lane.capability_to_row(c, public_view=True) for c in rows],
         count=count,
         limit=limit,
         offset=offset,
@@ -142,7 +161,9 @@ async def public_popi_receipts(
         count_stmt = count_stmt.where(PopiReceipt.miner_coldkey == miner_coldkey)
     rows = (
         await session.scalars(
-            stmt.order_by(PopiReceipt.shipped_at.desc(), PopiReceipt.receipt_id.desc())
+            stmt.order_by(
+                PopiReceipt.taper_started_at.desc(), PopiReceipt.receipt_id.desc()
+            )
             .limit(limit)
             .offset(offset)
         )
@@ -153,12 +174,27 @@ async def public_popi_receipts(
     impact = await lane.load_current_impact(session, rows)
     return PopiReceiptPage(
         items=[
-            lane.receipt_to_row(r, settings=values, as_of=now, impact=impact)
+            lane.receipt_to_row(
+                r, settings=values, as_of=now, impact=impact, public_view=True
+            )
             for r in rows
         ],
         count=count,
         limit=limit,
         offset=offset,
+    )
+
+
+@router.get("/receipt-audit", response_model=PopiReceiptAuditPage)
+async def public_popi_receipt_audit(
+    session: SessionDep,
+    receipt_id: UUID | None = None,
+    limit: LimitQuery = 50,
+    offset: OffsetQuery = 0,
+) -> PopiReceiptAuditPage:
+    """Every mint, update and revocation, newest first. Revoked receipts included."""
+    return await lane.list_receipt_audit(
+        session, receipt_id=receipt_id, limit=limit, offset=offset, public_view=True
     )
 
 

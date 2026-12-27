@@ -182,6 +182,7 @@ export const WRITE_TOOL_NAMES = new Set([
   'retry_popi_evaluation',
   'record_popi_impact',
   'mint_popi_receipt',
+  'update_popi_receipt',
   'set_mac_compute_settings',
   'authorize_confirmation_bundle_retest',
 ])

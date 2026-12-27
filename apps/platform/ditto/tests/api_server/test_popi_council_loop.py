@@ -552,6 +552,7 @@ async def test_loop_selects_gate_passing_generator_and_persists_rejection(
                 summary="Already shipped temporal distractor generator.",
                 blog_post_url="https://heyditto.ai/blog/temporal-distractor-pack",
                 track="generator",
+                shipped_at=NOW - timedelta(days=5),
                 actor="operator@heyditto.ai",
             ),
             now=NOW - timedelta(days=5),

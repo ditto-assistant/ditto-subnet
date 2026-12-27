@@ -3,9 +3,10 @@
 All routes require the Platform admin bearer token (called server-side by
 Backroom). Settings updates require optimistic concurrency (``expected_version``),
 an operator ``reason`` (>= 8 chars), ``actor``, and the exact confirmation phrase
-``APPLY POPI <MODE>``. Receipt minting requires ``MINT POPI RECEIPT <slug>`` and
-automatically upserts the Public Shipped-Capabilities Catalog. Agent receipts also
-need a qualifying impact record (``popi_impact``) or a public override.
+``APPLY POPI <MODE>``. Receipt minting requires ``MINT POPI RECEIPT <slug>``. Agent
+receipts also need a qualifying impact record (``popi_impact``) or a public override.
+The blog post, merge proof and shipped date are optional at mint and are set later
+with ``UPDATE POPI RECEIPT <receipt_id>``. Every receipt change is logged in public.
 """
 
 from __future__ import annotations
@@ -33,10 +34,12 @@ from ditto.api_models.popi import (
     PopiImpactRecordRow,
     PopiPendingCandidatePage,
     PopiPublicTracksResponse,
+    PopiReceiptAuditPage,
     PopiReceiptMintRequest,
     PopiReceiptPage,
     PopiReceiptRevokeRequest,
     PopiReceiptRow,
+    PopiReceiptUpdateRequest,
     PopiSettingsUpdate,
     PopiSettingsView,
     PopiStatusResponse,
@@ -206,7 +209,9 @@ async def list_popi_receipts(
 
     rows = (
         await session.scalars(
-            stmt.order_by(PopiReceipt.shipped_at.desc(), PopiReceipt.receipt_id.desc())
+            stmt.order_by(
+                PopiReceipt.taper_started_at.desc(), PopiReceipt.receipt_id.desc()
+            )
             .limit(limit)
             .offset(offset)
         )
@@ -234,6 +239,31 @@ async def mint_popi_receipt(
 ) -> PopiReceiptRow:
     async with session.begin():
         return await lane.mint_receipt(session, payload)
+
+
+@router.get("/receipt-audit", response_model=PopiReceiptAuditPage)
+async def list_popi_receipt_audit(
+    _admin: AdminDep,
+    session: SessionDep,
+    receipt_id: UUID | None = None,
+    limit: LimitQuery = 50,
+    offset: OffsetQuery = 0,
+) -> PopiReceiptAuditPage:
+    """Receipt log newest first, with the operator behind each entry."""
+    return await lane.list_receipt_audit(
+        session, receipt_id=receipt_id, limit=limit, offset=offset, public_view=False
+    )
+
+
+@router.post("/receipts/{receipt_id}/update", response_model=PopiReceiptRow)
+async def update_popi_receipt(
+    receipt_id: UUID,
+    payload: PopiReceiptUpdateRequest,
+    _admin: AdminDep,
+    session: SessionDep,
+) -> PopiReceiptRow:
+    async with session.begin():
+        return await lane.update_receipt(session, receipt_id, payload)
 
 
 @router.post("/receipts/{receipt_id}/revoke", response_model=PopiReceiptRow)

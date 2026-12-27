@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from uuid import uuid4
 
 import pytest
@@ -29,8 +30,8 @@ ADMIN_HEADERS = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
 SHA_A = "a" * 64
 SHA_B = "b" * 64
 SHA_C = "c" * 64
-ATT_A = "1" * 64
-ATT_B = "2" * 64
+ATT_A = sha256(b"merge-a").hexdigest()
+ATT_B = sha256(b"merge-b").hexdigest()
 
 
 def _make_vote(
@@ -75,6 +76,8 @@ def _make_receipt(
         private_merge_attestation_sha=ATT_A,
         council_verdict_json={"consensus": "unanimous_accept", "votes": []},
         shipped_at=shipped_at,
+        taper_started_at=shipped_at,
+        version=1,
         revoked_at=revoked_at,
         minted_by="peyton@heyditto.ai",
         created_at=shipped_at,
@@ -762,7 +765,7 @@ async def test_popi_end_to_end_lifecycle(
         assert ev_rej.json()["rejection_code"] == "ALREADY_SHIPPED_IN_PRODUCT"
         assert ev_rej.json()["gate_slice_eligible"] is False
 
-        # 6. Mint a PoPI receipt -> auto-upserts popi_capabilities
+        # 6. Mint a PoPI receipt for a live feature -> enters popi_capabilities
         mint = await client.post(
             "/api/v1/admin/popi/receipts",
             headers=ADMIN_HEADERS,
@@ -788,6 +791,7 @@ async def test_popi_end_to_end_lifecycle(
                     ],
                 },
                 "actor": "peyton@heyditto.ai",
+                "shipped_at": "2026-12-20T00:00:00Z",
                 "confirmation": "MINT POPI RECEIPT temporal-graph-recall",
                 "impact_override_reason": "Lifecycle test without a measurement",
                 "impact_override_confirmation": (
@@ -1071,6 +1075,7 @@ async def test_popi_mac_runner_security_track_tiers_and_private_disclosure_guard
                     ],
                 },
                 "actor": "peyton@heyditto.ai",
+                "shipped_at": "2026-12-20T00:00:00Z",
                 "confirmation": f"MINT POPI RECEIPT {slug}",
             },
         )
@@ -1135,7 +1140,7 @@ async def test_baseline_capabilities_seeded_by_migration(
     by_track: dict[str, int] = {}
     for item in body["items"]:
         by_track[item["track"]] = by_track.get(item["track"], 0) + 1
-        assert item["created_by"] == "seed:popi-baseline"
+        assert item["created_by"] == "system"
     assert by_track == {"agent": 14, "generator": 1, "mac_runner_security": 1}
 
 
@@ -1514,6 +1519,7 @@ async def test_popi_generator_semver_receipts_and_capabilities(
             },
             "generator_semver": "20.1.0",
             "actor": "peyton@heyditto.ai",
+            "shipped_at": "2026-12-20T00:00:00Z",
             "confirmation": "MINT POPI RECEIPT calendar-conflict-simulator",
         },
     )
@@ -1590,6 +1596,7 @@ async def test_popi_generator_semver_receipts_and_capabilities(
                 ],
             },
             "actor": "peyton@heyditto.ai",
+            "shipped_at": "2026-12-20T00:00:00Z",
             "confirmation": "MINT POPI RECEIPT agent-no-semver",
             "impact_override_reason": "Semver test without a measurement",
             "impact_override_confirmation": "OVERRIDE POPI IMPACT agent-no-semver",
@@ -1973,7 +1980,7 @@ async def test_popi_public_tracks_skills_and_configurable_security_repos(
             "feature_summary": "Hardens Electron IPC channel validation.",
             "impact_tier": "T2",
             "blog_post_url": "https://heyditto.ai/security/ditto-app-ipc-hardening",
-            "private_merge_attestation_sha": SHA_B,
+            "private_merge_attestation_sha": ATT_B,
             "council_verdict": {
                 "consensus": "human_override",
                 "votes": [],
@@ -2001,7 +2008,7 @@ async def test_popi_public_tracks_skills_and_configurable_security_repos(
             "feature_summary": "Should be rejected by allowlist.",
             "impact_tier": "T1",
             "blog_post_url": "https://heyditto.ai/security/unknown",
-            "private_merge_attestation_sha": SHA_B,
+            "private_merge_attestation_sha": ATT_B,
             "council_verdict": {"consensus": "human_override", "votes": []},
             "target_repo": "ditto-assistant/not-allowlisted",
             "actor": "peyton@heyditto.ai",

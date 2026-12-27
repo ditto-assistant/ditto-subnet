@@ -189,7 +189,7 @@ const MODE_COPY: Record<PopiMode, string> = {
   hybrid:
     "PoPI is running in hybrid mode. Emissions blend PoPI receipts and researchability gates with the existing competition vector.",
   enforce:
-    "PoPI is enforcing live. Emissions follow time-tapered shipped receipts, the researchability gate slice, and dynamic innovation-scaled burn.",
+    "PoPI is enforcing live. Emissions follow time-tapered receipts, the researchability gate slice, and dynamic innovation-scaled burn.",
 };
 
 const REJECTION_DESCRIPTIONS: Record<PopiRejectionCode, string> = {
@@ -511,7 +511,7 @@ export function PopiPage(): JSX.Element {
       <section class="popi-section" aria-label="Lifetime PoPI leaderboard">
         <div class="popi-section-title">
           <h3>Lifetime PoPI Leaderboard</h3>
-          <span>Ranked by time-tapered shipped receipts &amp; gate eligibility</span>
+          <span>Ranked by time-tapered receipts &amp; gate eligibility</span>
         </div>
         <Show
           when={(boardData()?.entries.length ?? 0) > 0}
@@ -532,7 +532,7 @@ export function PopiPage(): JSX.Element {
                   <th class="num">Active Credits</th>
                   <th class="num">Emission Share</th>
                   <th class="num">Receipts</th>
-                  <th>Shipped Receipts</th>
+                  <th>Receipts</th>
                 </tr>
               </thead>
               <tbody>
@@ -610,10 +610,10 @@ export function PopiPage(): JSX.Element {
                                     {receiptsData.error
                                       ? "Receipt ledger could not be loaded; credit sums for this hotkey are unavailable."
                                       : receiptsData.loading
-                                        ? "Loading shipped receipts…"
+                                        ? "Loading receipts…"
                                         : receiptsTruncated()
                                           ? "Receipt ledger exceeded the 20-page fetch cap; older receipts for this hotkey may not be loaded."
-                                          : "No active shipped receipts linked to this hotkey yet (weight may come from the researchability gate slice)."}
+                                          : "No active receipts linked to this hotkey yet (weight may come from the researchability gate slice)."}
                                   </span>
                                 }
                               >
@@ -640,6 +640,20 @@ export function PopiPage(): JSX.Element {
                                             <span class="popi-badge status-neutral">
                                               {TRACK_LABELS[receipt.track] ?? receipt.track}
                                             </span>
+                                            <Show when={receipt.state_label}>
+                                              {(label) => (
+                                                <span
+                                                  class="popi-badge"
+                                                  classList={{
+                                                    "status-good": receipt.state === "live",
+                                                    "status-neutral": receipt.state !== "live",
+                                                  }}
+                                                  data-testid="popi-receipt-state"
+                                                >
+                                                  {label()}
+                                                </span>
+                                              )}
+                                            </Show>
                                             <Show when={receipt.generator_semver}>
                                               {(semver) => (
                                                 <span
@@ -686,9 +700,16 @@ export function PopiPage(): JSX.Element {
                                             <span class="popi-mono" title={receipt.source_sha256}>
                                               sha256 {shortHash(receipt.source_sha256, 12, 8)}
                                             </span>
-                                            <span title={receipt.shipped_at}>
-                                              Shipped {relTime(receipt.shipped_at)}
+                                            <span title={receipt.created_at}>
+                                              Rewarded {relTime(receipt.created_at)}
                                             </span>
+                                            <Show when={receipt.shipped_at}>
+                                              {(shippedAt) => (
+                                                <span title={shippedAt()}>
+                                                  Live {relTime(shippedAt())}
+                                                </span>
+                                              )}
+                                            </Show>
                                             <Show when={blogHref}>
                                               {(href) => (
                                                 <a
@@ -982,7 +1003,11 @@ export function PopiPage(): JSX.Element {
                     </div>
                     <p class="popi-cap-summary">{cap.summary}</p>
                     <div class="popi-cap-foot">
-                      <span title={cap.shipped_at}>Shipped {relTime(cap.shipped_at)}</span>
+                      <Show when={cap.shipped_at}>
+                        {(shippedAt) => (
+                          <span title={shippedAt()}>Shipped {relTime(shippedAt())}</span>
+                        )}
+                      </Show>
                       <Show when={blogHref}>
                         {(href) => (
                           <a href={href()} target="_blank" rel="noopener noreferrer">
