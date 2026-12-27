@@ -51,7 +51,7 @@ def test_one_issue_speaks_again_only_when_the_problems_change() -> None:
     sent: list[str] = []
 
     def run(health: dict[str, Any] | None) -> str:
-        return monitor.report(monitor.describe(health), github, sent.append)
+        return monitor.run(monitor.describe(health), github, sent.append)
 
     assert run(_health(0)) == "clear" and github.issues == []
     assert run(_health(1)) == "opened"
@@ -68,12 +68,37 @@ def test_one_issue_speaks_again_only_when_the_problems_change() -> None:
     assert "could not be rechecked" in github.issues[1]["body"]
 
 
+def test_a_reopened_older_alert_is_closed_not_left_stale() -> None:
+    github = Github()
+    for digest in ("a" * 64, "c" * 64):
+        github(
+            "POST",
+            "issues",
+            {"title": monitor.TITLE, "body": monitor.body(digest, "x")},
+        )
+    outcome = monitor.run(monitor.describe(_health(1)), github, lambda _text: None)
+    assert outcome == "unchanged"
+    assert [i["state"] for i in github.issues] == ["open", "closed"]
+
+
+def test_a_working_run_closes_the_failure_issue() -> None:
+    workflow = (ROOT / ".github/workflows/popi-contribution-monitor.yml").read_text()
+    assert f"FAILED_TITLE: {monitor.FAILED_TITLE}\n" in workflow
+    github = Github()
+    github("POST", "issues", {"title": monitor.FAILED_TITLE, "body": "failed"})
+    # Even while there is a problem to report: the monitor itself worked.
+    assert (
+        monitor.run(monitor.describe(_health(1)), github, lambda _t: None) == "opened"
+    )
+    assert [i["state"] for i in github.issues] == ["closed", "open"]
+
+
 def test_an_issue_someone_else_opened_is_left_alone() -> None:
     github = Github()
     github.issues.append(
         {"number": 1, "state": "open", "title": monitor.TITLE, "body": "mine"}
     )
-    assert monitor.report(None, github, lambda _text: None) == "clear"
+    assert monitor.run(None, github, lambda _text: None) == "clear"
     assert github.issues[0]["state"] == "open"
 
 

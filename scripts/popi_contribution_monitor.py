@@ -20,6 +20,8 @@ OWNER = "Peyton-Spencer"
 BOT = "github-actions[bot]"
 HEALTH = "https://platform-api.heyditto.ai/api/v1/public/popi/contributions/health"
 TITLE = "Merged contributions in PoPI need a look"
+# Opened by the workflow when this script fails. Must equal its FAILED_TITLE.
+FAILED_TITLE = "PoPI contribution monitor failed"
 MARKER = re.compile(r"<!-- popi-contribution-alert digest=([0-9a-z]+) -->")
 UNREADABLE = "unreadable"
 
@@ -55,17 +57,27 @@ def body(digest, message):
     )
 
 
-def report(problem, api, send):
+def run(problem, api, send):
+    """Report, then close the workflow's failure issue, since this run worked."""
+    opened = api(
+        "GET",
+        f"issues?state=open&creator={BOT}&per_page=100".replace("[", "%5B").replace(
+            "]", "%5D"
+        ),
+        None,
+    )
+    outcome = report(problem, opened, api, send)
+    for issue in opened:
+        if issue["title"] == FAILED_TITLE:
+            api("PATCH", f"issues/{issue['number']}", {"state": "closed"})
+    return outcome
+
+
+def report(problem, opened, api, send):
     """Bring the one open issue in line with the current problem."""
     issues = [
         issue
-        for issue in api(
-            "GET",
-            f"issues?state=open&creator={BOT}&per_page=100".replace("[", "%5B").replace(
-                "]", "%5D"
-            ),
-            None,
-        )
+        for issue in opened
         if issue["title"] == TITLE and MARKER.search(issue["body"] or "")
     ]
     if problem is None:
@@ -83,7 +95,10 @@ def report(problem, api, send):
         )
         send(message)
         return "opened"
-    issue = issues[0]
+    # Someone may have reopened an older one, which would keep stale counts.
+    issue, *duplicates = issues
+    for duplicate in duplicates:
+        api("PATCH", f"issues/{duplicate['number']}", {"state": "closed"})
     if MARKER.search(issue["body"])[1] == digest:
         return "unchanged"
     # The comment comes first: if it fails, the old digest makes the next run retry.
@@ -144,4 +159,9 @@ def slack(message):
 
 
 if __name__ == "__main__":
-    print(report(describe(read_health()), github, slack))
+    try:
+        print(run(describe(read_health()), github, slack))
+    except Exception:
+        # GitHub may be what failed, so tell the other channel before giving up.
+        slack("The monitor itself failed, so nothing was checked.")
+        raise
