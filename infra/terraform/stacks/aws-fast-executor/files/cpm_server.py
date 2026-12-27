@@ -59,10 +59,10 @@ MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_WAITING = 8
 TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 HEAD_FILE = "span_head.safetensors"
-# recall.py's rule for r48, as recorded in the recall-r48-m4-t6 revision
-# (gate "count", top_m 4, extra 0, tau -6.0, budget 200, no widening). It was
-# picked on calibration seed 108 only and belongs to the checkpoint named in
-# it, whose files prepare.py pins by SHA-256. Do not tune these here.
+# Unified recall.py rule for v2-r16-warm (gate "count", top_m 3, extra 0,
+# margin -4.0, budget 600, no widening), calibrated on seed 108 (short + 4-8k)
+# and st-calib. Belongs to the checkpoint named in it, whose files prepare.py
+# pins by SHA-256. Do not tune these here.
 #
 # The rule is one literal so that prepare.py can read it without importing
 # this file. Before anything is served it refuses to start unless
@@ -70,11 +70,11 @@ HEAD_FILE = "span_head.safetensors"
 # variables.tf cpm_rule_sha256, a pin reviewed beside cpm_revision: changing
 # the revision or this rule alone fails closed.
 RECALL_RULE: dict[str, str | int | float] = {
-    "checkpoint": "ditto/qwen35-cpm-span:recall-r48-m4-t6",
-    "top_m": 4,  # proposals per slot
+    "checkpoint": "ditto/qwen35-cpm-span:v2-r16-warm",
+    "top_m": 3,  # proposals per slot
     "extra": 0,  # proposals kept past the count head's n
-    "margin": -6.0,  # also keep every proposal whose margin is above this
-    "budget": 200,  # packet tokens; a span that would overflow is skipped
+    "margin": -4.0,  # also keep every proposal whose margin is above this
+    "budget": 600,  # packet tokens; a span that would overflow is skipped
 }
 RECALL_TOP_M = int(RECALL_RULE["top_m"])
 RECALL_EXTRA = int(RECALL_RULE["extra"])
@@ -415,6 +415,50 @@ def merge_lora(net, adapter_dir: Path) -> int:
     return merged
 
 
+def _install_triton_gdn_kernel(mq) -> bool:
+    """Wire vLLM's bundled Triton chunk_gated_delta_rule into Qwen3.5 if present.
+
+    The pinned vLLM image ships Triton + vllm.third_party.flash_linear_attention
+    without the standalone `fla` package, so transformers otherwise falls back
+    to its slow pure-PyTorch loop (~11x slower at 5k tokens on an L4).
+    """
+    try:
+        from vllm.third_party.flash_linear_attention.ops.chunk import (
+            chunk_gated_delta_rule,
+        )
+    except Exception:
+        return False
+
+    def _triton_chunk_gated_delta_rule(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        chunk_size=64,
+        initial_state=None,
+        output_final_state=False,
+        use_qk_l2norm_in_kernel=False,
+        cu_seqlens=None,
+        **_ignored,
+    ):
+        del chunk_size  # Triton kernel fixes chunk_size=64 internally
+        return chunk_gated_delta_rule(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+
+    mq.torch_chunk_gated_delta_rule = _triton_chunk_gated_delta_rule
+    return True
+
+
 class Engine:
     def __init__(self, base: Path, adapter: Path, dtype: str, memory_gib: float):
         import torch
@@ -429,6 +473,7 @@ class Engine:
                 min(1.0, memory_gib * 2**30 / total)
             )
         mq.causal_conv1d_fn = shift_causal_conv1d
+        self.triton_gdn = _install_triton_gdn_kernel(mq)
         meta = json.loads((adapter / "head_meta.json").read_text())
         if meta.get("head") != "slots" or not meta.get("count"):
             raise RuntimeError("adapter is not a slots head with a count head")
@@ -614,8 +659,13 @@ def main(argv: list[str] | None = None) -> int:
     service = Service(engine, args.model_name, api_key, args.queue_timeout)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(service))
     server.daemon_threads = True
-    serving = {"status": "serving", "port": args.port}
-    print(json.dumps(serving | {"rule_sha256": rule_sha256(RECALL_RULE)}), flush=True)
+    serving = {
+        "status": "serving",
+        "port": args.port,
+        "rule_sha256": rule_sha256(RECALL_RULE),
+        "triton_gdn": engine.triton_gdn,
+    }
+    print(json.dumps(serving), flush=True)
     server.serve_forever()
     return 0
 

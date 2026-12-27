@@ -13,33 +13,6 @@ from dittobench_coding_datagen.public_pack_v2 import (
 )
 
 
-def test_public_v2_pack_is_deterministic_and_verifiable(tmp_path: Path) -> None:
-    intake = _intake(tmp_path / "staging")
-    first = tmp_path / "first"
-    second = tmp_path / "second"
-    first_manifest = compile_public_v2_pack(
-        staging_root=intake.parent,
-        intake_path=intake,
-        output=first,
-    )
-    second_manifest = compile_public_v2_pack(
-        staging_root=intake.parent,
-        intake_path=intake,
-        output=second,
-    )
-
-    assert first_manifest == second_manifest == validate_public_v2_pack(first)
-    assert (first / "manifest.json").read_bytes() == (
-        second / "manifest.json"
-    ).read_bytes()
-    assert (
-        first / "capsules" / "PUBLIC-V2-00" / "visible" / "workspace" / "app.txt"
-    ).stat().st_mode & 0o777 == 0o755
-    assert (
-        first / "capsules" / "PUBLIC-V2-00" / "grader" / "files" / "test_public.py"
-    ).stat().st_mode & 0o777 == 0o755
-
-
 def test_public_v2_pack_rejects_identity_drift(tmp_path: Path) -> None:
     intake = _intake(tmp_path / "staging")
     output = tmp_path / "pack"

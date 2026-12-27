@@ -25,7 +25,7 @@ from ditto.miner_cli.miner_session import (
 )
 from ditto.miner_cli.network import resolve_network
 from ditto.miner_cli.preferences import clear_miner_session, save_miner_session
-from ditto.miner_cli.wallet import load_wallet, resolve_wallet_names
+from ditto.miner_cli.wallet import add_wallet_flags, load_wallet, resolve_wallet_names
 
 if TYPE_CHECKING:
     from ditto.miner_cli.miner_session import KeyKind
@@ -39,6 +39,7 @@ def add_subparser(
     *,
     parents: list[argparse.ArgumentParser] | None = None,
 ) -> argparse.ArgumentParser:
+    sub_parents = parents or []
     parser = subparsers.add_parser(
         "login",
         help="Sign in to the public miner dashboard or MCP.",
@@ -47,7 +48,7 @@ def add_subparser(
             "Signing does not transfer TAO. The resulting session can update "
             "your profile picture and socials without re-signing."
         ),
-        parents=parents or [],
+        parents=sub_parents,
     )
     login_subs = parser.add_subparsers(dest="login_command")
     parser.set_defaults(func=run, login_command="approve")
@@ -70,27 +71,21 @@ def add_subparser(
         help="Comma-separated scopes when starting a CLI session.",
     )
     _wallet_flags(parser)
-    status = login_subs.add_parser("status", help="Show the saved local session.")
+    status = login_subs.add_parser(
+        "status", help="Show the saved local session.", parents=sub_parents
+    )
     status.set_defaults(func=run, login_command="status")
-    logout = login_subs.add_parser("logout", help="Forget the saved local session.")
+    logout = login_subs.add_parser(
+        "logout", help="Forget the saved local session.", parents=sub_parents
+    )
     logout.set_defaults(func=run, login_command="logout")
     return parser
 
 
 def _wallet_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--wallet.name",
-        "--coldkey",
-        dest="coldkey_name",
-        default=os.environ.get("WALLET_NAME"),
-        help="Coldkey wallet name. Flag or WALLET_NAME env.",
-    )
-    parser.add_argument(
-        "--wallet.hotkey",
-        "--hotkey",
-        dest="hotkey_name",
-        default=os.environ.get("HOTKEY_NAME"),
-        help=(
+    add_wallet_flags(
+        parser,
+        hotkey_help=(
             "Hotkey name. Flag or HOTKEY_NAME env. Omit both wallet flags "
             "to search ~/.bittensor/wallets (fzf if installed)."
         ),

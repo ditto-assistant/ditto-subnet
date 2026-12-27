@@ -103,6 +103,13 @@ HF_ALLOW_PATTERNS = ["*.json", "*.safetensors", "merges.txt", "*.jinja"]
 # Qwen3-Embedding checkpoints served by docpointer_server.py: the files it
 # loads, every one of which must be pinned.
 QWEN3_EMBEDDING_ARCHITECTURES = frozenset({"Qwen3ForCausalLM", "Qwen3Model"})
+EMBEDDING_BASE_FILES = (
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.json",
+    "merges.txt",
+)
 EMBEDDING_FILES = (
     "config.json",
     "model.safetensors",
@@ -140,13 +147,25 @@ def docpointer_matcher(names: list[str]) -> str:
     )
 
 
-def caddyfile(hostname: str, api_key: str, docpointer_models: list[str]) -> str:
+def caddyfile(
+    hostname: str,
+    api_key: str,
+    docpointer_models: list[str],
+    *,
+    enable_tools_head_v1: bool = True,
+) -> str:
     """Render the edge config: TLS on 443 only, bearer first, exact routes."""
     if not HOSTNAME_RE.fullmatch(hostname):
         raise PrepareError("config hostname is not a lowercase DNS name")
     if not API_KEY_RE.fullmatch(api_key):
         raise PrepareError("api key is not 32-256 characters of [A-Za-z0-9._~-]")
     body_match = docpointer_matcher(docpointer_models)
+    upstreams = dict(UPSTREAMS)
+    if not enable_tools_head_v1:
+        # When the retired v1 embed container is disabled, Tools Head v2 lives
+        # inside docpointer_server, so both /v1/embeddings and /health/embeddings
+        # target docpointer:8000.
+        upstreams["embeddings"] = UPSTREAMS["docpointer"]
     proxy = (
         "\t\treverse_proxy {upstream} {{\n"
         "\t\t\thealth_uri /health\n"
@@ -169,7 +188,7 @@ def caddyfile(hostname: str, api_key: str, docpointer_models: list[str]) -> str:
         "\t@docpointer {\n\t\tmethod POST\n\t\tpath /v1/embeddings\n"
         + body_match
         + "\t}\n\thandle @docpointer {\n"
-        + proxy.format(upstream=UPSTREAMS["docpointer"], timeout="60s")
+        + proxy.format(upstream=upstreams["docpointer"], timeout="60s")
         + "\t}\n\n"
     )
     for index, (method, path, name) in enumerate(ROUTES):
@@ -177,7 +196,7 @@ def caddyfile(hostname: str, api_key: str, docpointer_models: list[str]) -> str:
         routes += (
             f"\t@route{index} {{\n\t\tmethod {method}\n\t\tpath {path}\n\t}}\n"
             f"\thandle @route{index} {{\n"
-            + proxy.format(upstream=UPSTREAMS[name], timeout=timeout)
+            + proxy.format(upstream=upstreams[name], timeout=timeout)
             + "\t}\n\n"
         )
     for name in HEALTH:
@@ -185,7 +204,7 @@ def caddyfile(hostname: str, api_key: str, docpointer_models: list[str]) -> str:
             f"\t@health_{name} {{\n\t\tmethod GET\n\t\tpath /health/{name}\n\t}}\n"
             f"\thandle @health_{name} {{\n"
             "\t\trewrite * /health\n"
-            f"\t\treverse_proxy {UPSTREAMS[name]}\n"
+            f"\t\treverse_proxy {upstreams[name]}\n"
             "\t}\n\n"
         )
     return (
@@ -242,7 +261,9 @@ def check_checkpoint(model_dir: Path) -> None:
         raise PrepareError("pulled revision has no .safetensors weights")
 
 
-def check_embedding_checkpoint(model_dir: Path) -> None:
+def check_embedding_checkpoint(
+    model_dir: Path, pinned: dict[str, str] | None = None
+) -> None:
     """Refuse a doc pointer pull that is not a Qwen3 (embedding) checkpoint."""
     try:
         config = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
@@ -255,6 +276,33 @@ def check_embedding_checkpoint(model_dir: Path) -> None:
         or config.get("model_type") != "qwen3"
     ):
         raise PrepareError("pulled revision is not a Qwen3 embedding checkpoint")
+    index_path = model_dir / "model.safetensors.index.json"
+    has_single = (model_dir / "model.safetensors").is_file()
+    if has_single and index_path.is_file():
+        raise PrepareError(
+            "pulled revision mixes model.safetensors with model.safetensors.index.json"
+        )
+    if not has_single and index_path.is_file():
+        try:
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+            weight_map = index.get("weight_map") if isinstance(index, dict) else None
+            shards = (
+                set(weight_map.values())
+                if isinstance(weight_map, dict) and weight_map
+                else set()
+            )
+        except (OSError, ValueError):
+            raise PrepareError(
+                "pulled revision has an unreadable model.safetensors.index.json"
+            ) from None
+        if not shards or not all(isinstance(s, str) for s in shards):
+            raise PrepareError(
+                "pulled revision has an invalid model.safetensors.index.json"
+            )
+        if pinned is not None and not shards <= set(pinned):
+            raise PrepareError(
+                "doc pointer revision shards are not all pinned by sha256"
+            )
 
 
 def check_span_adapter(model_dir: Path, base_revision: str) -> None:
@@ -534,12 +582,18 @@ def check_for(spec: dict, config: dict) -> Callable[[Path], None]:
     if kind == "qwen35_pinned":
         return lambda path: (check_checkpoint(path), check_hashes(path, pinned))
     if kind == "qwen3_embedding":
-        if not set(EMBEDDING_FILES) <= set(pinned):
+        has_single = "model.safetensors" in pinned
+        has_sharded = "model.safetensors.index.json" in pinned and any(
+            name.endswith(".safetensors") for name in pinned
+        )
+        if not (
+            set(EMBEDDING_BASE_FILES) <= set(pinned) and (has_single or has_sharded)
+        ):
             raise PrepareError(
                 "doc pointer revision files are not all pinned by sha256"
             )
         return lambda path: (
-            check_embedding_checkpoint(path),
+            check_embedding_checkpoint(path, pinned),
             check_hashes(path, pinned),
         )
     raise PrepareError("model has an unknown kind")
@@ -640,7 +694,12 @@ def main() -> int:
     (RUN_DIR / "ready").unlink(missing_ok=True)
 
     api_key = _secret(client, config["api_key_secret_id"], "api key").strip()
-    rendered = caddyfile(config["hostname"], api_key, config["docpointer_models"])
+    rendered = caddyfile(
+        config["hostname"],
+        api_key,
+        config["docpointer_models"],
+        enable_tools_head_v1=config.get("enable_tools_head_v1", True),
+    )
     write_private(RUN_DIR / "api-key", api_key)
     write_private(RUN_DIR / "Caddyfile", rendered)
 

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from pydantic import ValidationError
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -24,7 +24,9 @@ from ditto.api_models.benchmark_progress import (
 )
 from ditto.api_models.ticket_status import TicketStatus
 from ditto.api_models.validator_capabilities import ValidatorCapabilities
+from ditto.db.builtin_oracle import is_submission
 from ditto.db.models import (
+    BUILTIN_ORACLE_HOTKEY,
     Agent,
     ScreenerHeartbeat,
     ValidatorHeartbeat,
@@ -262,6 +264,7 @@ async def upsert_validator_heartbeat(
     claimed_slots: list[dict] | None = None,
     weights_fold: dict | None = None,
     host_specs: dict | None = None,
+    cathedral_verifier: dict | None = None,
 ) -> tuple[ValidatorHeartbeat, bool]:
     """Persist only a strictly newer heartbeat; return ``(row, accepted)``."""
     row = await session.scalar(
@@ -291,6 +294,7 @@ async def upsert_validator_heartbeat(
             "updater_status": updater_status,
             "weights_fold": weights_fold,
             "host_specs": host_specs,
+            "cathedral_verifier": cathedral_verifier,
             "benchmark_capacity": benchmark_capacity,
             "confirmation_progress": confirmation_progress,
             "claimed_slots": claimed_slots,
@@ -375,6 +379,7 @@ async def upsert_validator_heartbeat(
     row.confirmation_progress = confirmation_progress
     row.updater_status = updater_status
     row.weights_fold = weights_fold
+    row.cathedral_verifier = cathedral_verifier
     if host_specs is not None:
         # Fixed hardware: a later failed probe keeps the last announcement.
         row.host_specs = host_specs
@@ -577,7 +582,7 @@ async def list_active_validator_work(
                 ValidatorTicket.validator_hotkey.in_(hotkeys),
                 ValidatorTicket.status == TicketStatus.ISSUED,
                 ValidatorTicket.deadline > now,
-                Agent.status.in_(SCOREABLE_AGENT_STATUSES),
+                or_(Agent.status.in_(SCOREABLE_AGENT_STATUSES), ~is_submission()),
             )
         )
         if agent_id is not None:
@@ -596,7 +601,10 @@ async def list_active_validator_work(
             if assignment.ticket.validator_hotkey in hotkey_set
             and assignment.ticket.status == TicketStatus.ISSUED
             and _aware(assignment.ticket.deadline) > now
-            and assignment.agent.status in SCOREABLE_AGENT_STATUSES
+            and (
+                assignment.agent.status in SCOREABLE_AGENT_STATUSES
+                or assignment.agent.miner_hotkey == BUILTIN_ORACLE_HOTKEY
+            )
             and (agent_id is None or assignment.agent.agent_id == agent_id)
         ]
     assignments_by_identity = {

@@ -38,7 +38,9 @@ from ditto.api_server.unreleased_copy import (
     IndexedAgent,
     canonical_owners,
 )
+from ditto.db.builtin_oracle import is_submission
 from ditto.db.models import (
+    BUILTIN_ORACLE_HOTKEY,
     Agent,
     AgentDistinctiveItems,
     AgentKingship,
@@ -50,7 +52,6 @@ from ditto.db.models import (
     UnreleasedCopySignal,
 )
 from ditto.db.queries.artifact_release import list_public_source_releases
-from ditto.db.queries.artifact_release_settings import artifact_release_policy_as_of
 from ditto.db.queries.attestation import list_linked_hotkeys
 from ditto.db.queries.benchmark_rollout import preserve_desired_authority
 from ditto.db.queries.first_seen_log import load_first_seen_seq_map
@@ -122,7 +123,7 @@ async def agents_missing_items(session: AsyncSession, *, limit: int) -> list[Age
                 AgentDistinctiveItems.items_version == ITEMS_VERSION,
             ),
         )
-        .where(AgentDistinctiveItems.agent_id.is_(None))
+        .where(AgentDistinctiveItems.agent_id.is_(None), is_submission())
         .order_by(Agent.created_at.asc(), Agent.agent_id.asc())
         .limit(limit)
     )
@@ -153,7 +154,7 @@ async def pending_candidates(
                 AgentDistinctiveItems.items_version == ITEMS_VERSION,
             ),
         )
-        .where(AgentDistinctiveItems.agent_id.is_(None))
+        .where(AgentDistinctiveItems.agent_id.is_(None), is_submission())
     )
     statement = (
         select(Agent)
@@ -349,9 +350,8 @@ async def load_context(
     owners = canonical_owners(
         ((a.agent_id, a.miner_hotkey, coldkeys.get(a.agent_id)) for a in rows), links
     )
-    policy = await artifact_release_policy_as_of(session, at=uploaded_at)
     released = await list_public_source_releases(
-        session, agent_ids=list(shared), quorum=SCORING_QUORUM, policy=policy
+        session, agent_ids=list(shared), quorum=SCORING_QUORUM
     )
     first_seen_seqs: dict[UUID, int] = {}
     if use_first_seen_authority:
@@ -387,11 +387,10 @@ async def load_context(
 
 
 async def released_agent_ids(session: AsyncSession, *, at: datetime) -> list[UUID]:
-    """Released kings (the fuzzy-pass corpus) as of ``at``, under that policy."""
-    policy = await artifact_release_policy_as_of(session, at=at)
+    """Released kings (the fuzzy-pass corpus) released before ``at``."""
     kings = list((await session.scalars(select(AgentKingship.agent_id))).all())
     released = await list_public_source_releases(
-        session, agent_ids=kings, quorum=SCORING_QUORUM, policy=policy
+        session, agent_ids=kings, quorum=SCORING_QUORUM
     )
     return sorted((a for a, t in released.items() if t < at), key=str)
 
@@ -539,7 +538,8 @@ async def index_coverage(
             text(
                 """
                 SELECT
-                  (SELECT count(*) FROM agents) AS agents,
+                  (SELECT count(*) FROM agents
+                    WHERE miner_hotkey <> :builtin) AS agents,
                   (SELECT count(*) FROM agent_distinctive_items
                     WHERE items_version = :iv) AS indexed,
                   (SELECT count(*) FROM agent_distinctive_items
@@ -547,14 +547,19 @@ async def index_coverage(
                   (SELECT min(a.created_at) FROM agents a
                     LEFT JOIN agent_distinctive_items d
                       ON d.agent_id = a.agent_id AND d.items_version = :iv
-                    WHERE d.agent_id IS NULL) AS oldest_unindexed_at,
+                    WHERE d.agent_id IS NULL
+                      AND a.miner_hotkey <> :builtin) AS oldest_unindexed_at,
                   (SELECT count(*) FROM unreleased_copy_signals
                     WHERE signal_version = :sv) AS evaluated,
                   (SELECT count(*) FROM unreleased_copy_signals
                     WHERE signal_version = :sv AND flagged) AS flagged
                 """
             ),
-            {"iv": ITEMS_VERSION, "sv": signal_version},
+            {
+                "iv": ITEMS_VERSION,
+                "sv": signal_version,
+                "builtin": BUILTIN_ORACLE_HOTKEY,
+            },
         )
     ).one()
     return dict(row._mapping)

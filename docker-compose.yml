@@ -162,8 +162,11 @@ services:
       # build arguments above, so they can never disagree with the pin.
       DITTOBENCH_SOFTWARE_VERSION: *dittobench-software-version
       DITTOBENCH_SOURCE_SHA: *dittobench-revision
-      DITTOBENCH_SANDBOX_SECCOMP_PROFILE: ${DITTOBENCH_SANDBOX_SECCOMP_PROFILE:-}
-      DITTOBENCH_SANDBOX_APPARMOR_PROFILE: ${DITTOBENCH_SANDBOX_APPARMOR_PROFILE:-}
+      # Default-deny seccomp profile baked into the dittobench-api sandbox
+      # image; the docker CLI reads this file client-side and sends the JSON
+      # inline in HostConfig.SecurityOpt to sandbox-docker.
+      DITTOBENCH_SANDBOX_SECCOMP_PROFILE: ${DITTOBENCH_SANDBOX_SECCOMP_PROFILE:-/opt/ditto/sandbox/seccomp-miner.json}
+      DITTOBENCH_SANDBOX_APPARMOR_PROFILE: ${DITTOBENCH_SANDBOX_APPARMOR_PROFILE:-auto}
       # Scorer-side run capacity. Rides the same variable as the validator's
       # advertised slot count so the two agree once the stack is recreated
       # together. If the scorer advertises fewer full-run slots than the worker
@@ -222,13 +225,20 @@ services:
       DITTOBENCH_CODING_RUNTIME_IMAGE_REPOSITORY: ${DITTOBENCH_CODING_RUNTIME_IMAGE_REPOSITORY:-}
       # Authorizes the validator's control-plane calls (everything but
       # /health). Same anchor as VALIDATOR_DITTOBENCH_CONTROL_TOKEN on the
-      # validator.
+      # validator. Under enforce, must be a per-host secret >= 32 bytes.
       DITTOBENCH_BROKER_CONTROL_TOKEN: *broker-control-token
+      # Optional retiring control token (>= 32 bytes) accepted alongside the
+      # primary token during zero-downtime secret rotation.
+      DITTOBENCH_CONTROL_TOKEN_PREVIOUS: ${DITTOBENCH_CONTROL_TOKEN_PREVIOUS:-}
+      # Optional bind IP (empty binds all interfaces inside sandbox-docker's
+      # private network namespace; host-systemd deployments use 127.0.0.1).
+      DITTOBENCH_BIND_ADDR: ${DITTOBENCH_BIND_ADDR:-}
       # Control-plane auth posture: `shadow` (default) logs what enforcement
-      # would reject and serves the call; `enforce` returns 401 instead. Under
-      # enforce the published default token above counts as unset, so set a
-      # per-host DITTOBENCH_BROKER_CONTROL_TOKEN first or the scorer refuses to
-      # start.
+      # would reject and serves the call; `enforce` returns 401 instead (with
+      # no loopback bypass on either control or inference-broker routes). Under
+      # enforce the published default token and tokens < 32 bytes count as
+      # unset, so set a per-host DITTOBENCH_BROKER_CONTROL_TOKEN (>= 32 bytes)
+      # first or the scorer refuses to start.
       DITTOBENCH_CONTROL_AUTH_MODE: ${DITTOBENCH_CONTROL_AUTH_MODE:-shadow}
       # The broker refuses an activation whose proxy_url does not byte-match
       # this value, and treats an unset/malformed value as "refuse everything"
@@ -287,7 +297,7 @@ services:
       args:
         DITTO_REVISION: ${DITTO_SOURCE_REVISION:-local}
         VALIDATOR_COMPATIBILITY_EPOCH: "2"
-        VALIDATOR_HEARTBEAT_PROTOCOL: "36"
+        VALIDATOR_HEARTBEAT_PROTOCOL: "38"
     restart: unless-stopped
     # Longest live ticket plus five minutes for a signed final report:
     # 4h confirmation outlives the canonical scoring lease (Backroom
@@ -355,6 +365,11 @@ services:
       # legacy unbound family; "enforce" defers the lane until a pin lands.
       # A consensus knob: keep the fleet on one value.
       VALIDATOR_CRN_BLOCK_BINDING_POSTURE: "${VALIDATOR_CRN_BLOCK_BINDING_POSTURE:-observe}"
+      # Protocol 38 Cathedral eval verifier (docs/VALIDATOR.md, "Cathedral eval
+      # attestations"): off | shadow | enforce. "shadow" verifies every bundle
+      # Platform ingested and reports verdicts but never changes the weight
+      # fold. Switch to "enforce" only at the announced cutover.
+      VALIDATOR_CATHEDRAL_VERIFY_MODE: "${VALIDATOR_CATHEDRAL_VERIFY_MODE:-shadow}"
       VALIDATOR_SWEEP_SECONDS: "30"
       VALIDATOR_EPOCH_SECONDS: "3600"
       VALIDATOR_QUEUE_LIMIT: "50"
@@ -436,6 +451,7 @@ services:
       WANDB_ENTITY: ${WANDB_ENTITY:-}
       WANDB_RUN_NAME: ${WANDB_RUN_NAME:-}
       WANDB_API_KEY: ${WANDB_API_KEY:-}
+      WANDB_API_KEY_FILE: ${WANDB_API_KEY_FILE:-}
       WANDB_DIR: /tmp/wandb
       WANDB_DATA_DIR: /tmp/wandb-data
       WANDB_CACHE_DIR: /tmp/wandb-cache
@@ -463,6 +479,9 @@ services:
       - source: treasury-emission-approval
         target: treasury-emission-approval.json
         mode: 0444
+      - source: validator-wandb-key
+        target: validator-wandb-key
+        mode: 0400
       - source: coding-executor-validator-ca
         target: coding-executor-validator-ca.pem
         mode: 0400
@@ -499,6 +518,12 @@ secrets:
   # install only the public emission_approval object, never custody packets.
   treasury-emission-approval:
     file: ${DITTO_TREASURY_APPROVAL_HOST_PATH:-/dev/null}
+  # Optional dedicated per-validator W&B API key file (mode 0600 on host,
+  # mounted read-only mode 0400 at /run/secrets/validator-wandb-key). Set
+  # WANDB_API_KEY_HOST_PATH and WANDB_API_KEY_FILE=/run/secrets/validator-wandb-key
+  # to keep key material out of process environment variables.
+  validator-wandb-key:
+    file: ${WANDB_API_KEY_HOST_PATH:-/dev/null}
   coding-executor-validator-ca:
     file: ${VALIDATOR_CODING_EXECUTOR_CA_HOST_PATH:-/dev/null}
   coding-executor-validator-client-cert:

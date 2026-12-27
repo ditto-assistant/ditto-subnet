@@ -1,0 +1,1755 @@
+"""Tests for SN118 Shadow-Mode Mac Compute Sub-IM attestation, weights, and API."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+from collections.abc import AsyncIterator
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from fastapi import FastAPI
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ditto.api_models.mac_compute import (
+    DEFAULT_EXPECTED_TEAM_ID,
+    DEFAULT_V126_BINARY_SHA256,
+    DEFAULT_V1261_BINARY_SHA256,
+    MacComputeAttestationReportWire,
+    MacComputeSettingsValues,
+    mac_compute_settings_confirmation,
+)
+from ditto.api_server import mac_compute as mac_lane
+from ditto.api_server.dependencies import get_session
+
+ADMIN_TOKEN = "test-mac-compute-admin-token-at-least-32-chars"
+ADMIN_HEADERS = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+
+
+def _make_signed_v126_report(
+    *,
+    private_key: ec.EllipticCurvePrivateKey | None = None,
+    challenge: str,
+    timestamp: datetime | None = None,
+    key_backing: str = "secure-enclave",
+    dev_override: bool = False,
+    sip_enabled: bool = True,
+    sip_raw_config: int = 0,
+    sip_relaxed_flags: list[str] | None = None,
+    ssv_auth_root: bool = True,
+    ssv_sealed: bool = True,
+    boot_security: str = "full-security",
+    sig_valid: bool = True,
+    hardened_runtime: bool = True,
+    has_get_task_allow: bool = False,
+    is_ad_hoc: bool = False,
+    team_id: str | None = DEFAULT_EXPECTED_TEAM_ID,
+    binary_sha256: str | None = DEFAULT_V126_BINARY_SHA256,
+    posture_binary_sha256: str | None = None,
+    debugger_attached: bool = False,
+    se_posture_backed: bool = True,
+    vm_lockdown_compliant: bool = True,
+    mdm_enrolled: bool = False,
+    mdm_ade: bool = False,
+    mdm_cert_valid: bool = False,
+    hardware_fingerprint: str = "hw-apple-m4-max-001",
+    escape_slashes: bool = True,
+    posture_key: str = "hostSecurityPosture",
+) -> tuple[dict[str, Any], ec.EllipticCurvePrivateKey, str]:
+    """Generate a real P-256 ECDSA-SHA256 signed mac-runner v1.26.0 report."""
+    key = private_key or ec.generate_private_key(ec.SECP256R1())
+    pub = key.public_key()
+    x963 = pub.public_bytes(
+        serialization.Encoding.X962,
+        serialization.PublicFormat.UncompressedPoint,
+    )
+    pem = pub.public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("utf-8")
+    node_id = "node-" + hashlib.sha256(x963).hexdigest()[:32]
+    ts_str = (
+        (timestamp or datetime.now(UTC))
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    eff_posture_sha = (
+        posture_binary_sha256 if posture_binary_sha256 is not None else binary_sha256
+    )
+
+    posture: dict[str, Any] = {
+        "collectedAt": ts_str,
+        "sip": {
+            "isEnabled": sip_enabled,
+            "rawConfig": sip_raw_config,
+            "relaxedFlags": sip_relaxed_flags or [],
+            "csrutilOutput": "System Integrity Protection status: enabled.",
+            "source": "csr_get_active_config+csrutil",
+        },
+        "ssv": {
+            "authenticatedRootEnabled": ssv_auth_root,
+            "rootMountedFromSealedSnapshot": ssv_sealed,
+            "rootMountSource": "/dev/disk3s1s1",
+            "statusOutput": "Authenticated Root status: enabled",
+        },
+        "bootSecurity": boot_security,
+        "bootSecuritySource": "IODeviceTree:/chosen",
+        "codeSignature": {
+            "isValid": sig_valid,
+            "isHardenedRuntime": hardened_runtime,
+            "hasGetTaskAllow": has_get_task_allow,
+            "isAdHocSigned": is_ad_hoc,
+            "teamIdentifier": team_id,
+            "signingIdentifier": "com.omniaura.mac-runner",
+            "binarySHA256": eff_posture_sha,
+            "executablePath": "/usr/local/bin/mac-runner",
+        },
+        "debuggerAttached": debugger_attached,
+        "denyAttachResult": "enforced",
+        "mdm": {
+            "isEnrolled": mdm_enrolled,
+            "isADESupervised": mdm_ade,
+            "attestationCertificateChainValid": mdm_cert_valid,
+        },
+        "secureEnclaveAvailable": True,
+        "secureEnclaveKeyBacked": se_posture_backed,
+        "vmLockdownCompliant": vm_lockdown_compliant,
+        "highestEligibleTier": "tier2-mdm"
+        if mdm_enrolled and mdm_ade and mdm_cert_valid
+        else "tier2",
+        "tier2Eligible": True,
+        "tier2StrictMDMEligible": bool(mdm_enrolled and mdm_ade and mdm_cert_valid),
+        "blockingReasons": [],
+        "strictMDMBlockingReasons": [],
+    }
+    payload: dict[str, Any] = {
+        "schemaVersion": 2,
+        "nodeId": node_id,
+        "timestamp": ts_str,
+        "challengeNonce": challenge,
+        "hardwareFingerprint": hardware_fingerprint,
+        "capabilitiesDigest": "c" * 64,
+        "keyBacking": key_backing,
+        "securityTier": "tier2",
+        "tier2Eligible": True,
+        "runnerBinarySHA256": binary_sha256,
+        "blockingReasons": [],
+        posture_key: posture,
+        "devOverride": dev_override,
+    }
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    if escape_slashes:
+        canonical = canonical.replace("/", "\\/")
+    der_sig = key.sign(canonical.encode("utf-8"), ec.ECDSA(hashes.SHA256()))
+    report = {
+        "payload": payload,
+        "publicKeyPEM": pem,
+        "publicKeyBase64": base64.b64encode(x963).decode("ascii"),
+        "signatureAlgorithm": "ECDSA-P256-SHA256",
+        "signatureBase64": base64.b64encode(der_sig).decode("ascii"),
+    }
+    return report, key, node_id
+
+
+# ---------------------------------------------------------------------------
+# Pure Cryptographic & Posture Gate Unit Tests
+# ---------------------------------------------------------------------------
+
+
+def test_verify_v126_tier2_valid_escaped_and_unescaped_slashes() -> None:
+    settings = MacComputeSettingsValues()
+    challenge = "a" * 64
+
+    # 1. Apple JSONEncoder escaped slashes (`\/` in /dev/disk3s1s1, mac-runner path)
+    raw_escaped, _, node_id = _make_signed_v126_report(
+        challenge=challenge, escape_slashes=True
+    )
+    res1 = mac_lane.verify_mac_runner_attestation(
+        MacComputeAttestationReportWire.model_validate(raw_escaped),
+        expected_challenge=challenge,
+        settings=settings,
+    )
+    assert res1.is_valid is True
+    assert res1.crypto_valid is True
+    assert res1.tier2_eligible is True
+    assert res1.tier2_strict_mdm_eligible is False
+    assert res1.security_tier == "tier2"
+    assert res1.node_id == node_id
+    assert res1.team_identifier == DEFAULT_EXPECTED_TEAM_ID
+    assert res1.runner_binary_sha256 == DEFAULT_V126_BINARY_SHA256
+    assert res1.blocking_reasons == ()
+
+    # 2. Unescaped slashes + securityPosture alias also verifies cleanly
+    raw_unescaped, _, _ = _make_signed_v126_report(
+        challenge=challenge, escape_slashes=False, posture_key="securityPosture"
+    )
+    res2 = mac_lane.verify_mac_runner_attestation(
+        MacComputeAttestationReportWire.model_validate(raw_unescaped),
+        expected_challenge=challenge,
+        settings=settings,
+    )
+    assert res2.is_valid is True
+    assert res2.tier2_eligible is True
+
+
+def test_verify_rejects_tampered_signature_and_key_confusion() -> None:
+    settings = MacComputeSettingsValues()
+    challenge = "b" * 64
+    raw, _, _ = _make_signed_v126_report(challenge=challenge)
+
+    # Tamper payload after signing -> ECDSA signature fails
+    tampered = json.loads(json.dumps(raw))
+    tampered["payload"]["hardwareFingerprint"] = "spoofed-fingerprint"
+    res = mac_lane.verify_mac_runner_attestation(
+        MacComputeAttestationReportWire.model_validate(tampered),
+        expected_challenge=challenge,
+        settings=settings,
+    )
+    assert res.is_valid is False
+    assert res.crypto_valid is False
+    assert "invalid-attestation-signature" in res.failure_reasons
+
+    # Mismatched PEM vs x963 base64 key -> rejected
+    other_key = ec.generate_private_key(ec.SECP256R1())
+    other_pem = (
+        other_key.public_key()
+        .public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("utf-8")
+    )
+    confused = json.loads(json.dumps(raw))
+    confused["publicKeyPEM"] = other_pem
+    res_conf = mac_lane.verify_mac_runner_attestation(
+        MacComputeAttestationReportWire.model_validate(confused),
+        expected_challenge=challenge,
+        settings=settings,
+    )
+    assert res_conf.is_valid is False
+    assert "public-key-pem-base64-mismatch" in res_conf.failure_reasons
+
+
+def test_verify_rejects_dev_override_sip_off_get_task_allow_and_debugger() -> None:
+    settings = MacComputeSettingsValues()
+    challenge = "c" * 64
+
+    # devOverride: true
+    raw_dev, _, _ = _make_signed_v126_report(challenge=challenge, dev_override=True)
+    r_dev = mac_lane.verify_mac_runner_attestation(
+        MacComputeAttestationReportWire.model_validate(raw_dev),
+        expected_challenge=challenge,
+        settings=settings,
+    )
+    assert r_dev.is_valid is False
+    assert "dev-override-rejected" in r_dev.failure_reasons
+
+    # SIP disabled / relaxed CSR bits
+    raw_sip, _, _ = _make_signed_v126_report(
+        challenge=challenge,
+        sip_enabled=True,
+        sip_raw_config=0x0004,
+        sip_relaxed_flags=["CSR_ALLOW_TASK_FOR_PID"],
+    )
+    r_sip = mac_lane.verify_mac_runner_attestation(
+        MacComputeAttestationReportWire.model_validate(raw_sip),
+        expected_challenge=challenge,
+        settings=settings,
+    )
+    assert r_sip.is_valid is False
+    assert r_sip.tier2_eligible is False
+    assert any("sip-relaxed-flags" in x for x in r_sip.failure_reasons)
+
+    # get-task-allow entitlement present
+    raw_gta, _, _ = _make_signed_v126_report(
+        challenge=challenge, has_get_task_allow=True
+    )
+    r_gta = mac_lane.verify_mac_runner_attestation(
+        MacComputeAttestationReportWire.model_validate(raw_gta),
+        expected_challenge=challenge,
+        settings=settings,
+    )
+    assert r_gta.is_valid is False
+    assert "get-task-allow-entitlement-present" in r_gta.failure_reasons
+
+    # Reduced boot security & debugger attached
+    raw_boot, _, _ = _make_signed_v126_report(
+        challenge=challenge,
+        boot_security="reduced-security",
+        debugger_attached=True,
+    )
+    r_boot = mac_lane.verify_mac_runner_attestation(
+        MacComputeAttestationReportWire.model_validate(raw_boot),
+        expected_challenge=challenge,
+        settings=settings,
+    )
+    assert r_boot.is_valid is False
+    assert "boot-security-not-verified-full:reduced-security" in r_boot.failure_reasons
+    assert "debugger-attached-p-traced" in r_boot.failure_reasons
+
+
+def test_verify_rejects_wrong_team_id_unpinned_binary_and_enforces_strict_mdm() -> None:
+    challenge = "d" * 64
+    default_settings = MacComputeSettingsValues()
+
+    # Wrong Team ID
+    raw_team, _, _ = _make_signed_v126_report(challenge=challenge, team_id="BADTEAM999")
+    r_team = mac_lane.verify_mac_runner_attestation(
+        MacComputeAttestationReportWire.model_validate(raw_team),
+        expected_challenge=challenge,
+        settings=default_settings,
+    )
+    assert r_team.is_valid is False
+    assert any(x.startswith("team-id-mismatch:") for x in r_team.failure_reasons)
+
+    # Unpinned binary SHA-256
+    raw_bin, _, _ = _make_signed_v126_report(
+        challenge=challenge, binary_sha256="f" * 64
+    )
+    r_bin = mac_lane.verify_mac_runner_attestation(
+        MacComputeAttestationReportWire.model_validate(raw_bin),
+        expected_challenge=challenge,
+        settings=default_settings,
+    )
+    assert r_bin.is_valid is False
+    assert "binary-sha256-not-allowlisted" in r_bin.failure_reasons
+
+    # Strict MDM required: unenrolled fails, ADE + valid MDA cert passes
+    strict_settings = MacComputeSettingsValues(require_strict_mdm=True)
+    raw_no_mdm, _, _ = _make_signed_v126_report(challenge=challenge)
+    r_no_mdm = mac_lane.verify_mac_runner_attestation(
+        MacComputeAttestationReportWire.model_validate(raw_no_mdm),
+        expected_challenge=challenge,
+        settings=strict_settings,
+    )
+    assert r_no_mdm.is_valid is False
+    assert r_no_mdm.tier2_eligible is True
+    assert r_no_mdm.tier2_strict_mdm_eligible is False
+    assert "mdm-not-enrolled" in r_no_mdm.failure_reasons
+    assert "mdm-not-ade-supervised" in r_no_mdm.failure_reasons
+
+    raw_mdm, _, _ = _make_signed_v126_report(
+        challenge=challenge,
+        mdm_enrolled=True,
+        mdm_ade=True,
+        mdm_cert_valid=True,
+    )
+    r_mdm = mac_lane.verify_mac_runner_attestation(
+        MacComputeAttestationReportWire.model_validate(raw_mdm),
+        expected_challenge=challenge,
+        settings=strict_settings,
+    )
+    assert r_mdm.is_valid is True
+    assert r_mdm.tier2_strict_mdm_eligible is True
+    assert r_mdm.security_tier == "tier2-mdm"
+
+
+# ---------------------------------------------------------------------------
+# End-to-End Postgres + FastAPI Shadow-Mode Flow
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def mac_compute_client(
+    app: FastAPI,
+    client: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> AsyncClient:
+    app.state.config = replace(app.state.config, admin_api_token=ADMIN_TOKEN)
+    app.state.session_maker = session_maker
+
+    async def _session() -> AsyncIterator[AsyncSession]:
+        async with session_maker() as session:
+            yield session
+
+    app.dependency_overrides[get_session] = _session
+    return client
+
+
+@pytest.mark.asyncio
+async def test_mac_compute_shadow_mode_e2e_flow(
+    mac_compute_client: AsyncClient,
+) -> None:
+    client = mac_compute_client
+
+    # 0. Initial status defaults to shadow mode with 0% live emissions
+    st0 = await client.get("/api/v1/mac-compute/status")
+    assert st0.status_code == 200
+    st0_body = st0.json()
+    assert st0_body["mode"] == "shadow"
+    assert st0_body["live_emissions_active"] is False
+    assert st0_body["shadow_emission_share_bps"] == 1000
+    assert st0_body["live_emission_share_bps"] == 0
+    assert st0_body["expected_team_id"] == DEFAULT_EXPECTED_TEAM_ID
+    assert DEFAULT_V126_BINARY_SHA256 in st0_body["allowed_binary_sha256s"]
+    assert DEFAULT_V1261_BINARY_SHA256 in st0_body["allowed_binary_sha256s"]
+    assert st0_body["require_strict_mdm"] is False
+
+    # 1. Mint challenge & register Peyton's MacBook via Ditto Desktop sidecar
+    ch1_resp = await client.post(
+        "/api/v1/mac-compute/challenge",
+        json={"miner_hotkey": "hk_peyton_macbook"},
+    )
+    assert ch1_resp.status_code == 201
+    ch1 = ch1_resp.json()["challenge"]
+    assert len(ch1) == 64
+
+    report1, key1, node1_id = _make_signed_v126_report(
+        challenge=ch1, hardware_fingerprint="fp-macbook-m4-max"
+    )
+    reg1 = await client.post(
+        "/api/v1/mac-compute/register",
+        json={
+            "miner_hotkey": "hk_peyton_macbook",
+            "challenge": ch1,
+            "source": "ditto_desktop_sidecar",
+            "attestation_report": report1,
+            "capabilities": {
+                "chip_model": "Apple M4 Max",
+                "hardware_model": "Mac16,5",
+                "unified_memory_bytes": 128 * 1024**3,
+                "total_physical_cores": 16,
+                "metal_gflops": 18200.0,
+                "max_vm_slots": 2,
+                "available_vm_slots": 2,
+            },
+        },
+    )
+    assert reg1.status_code == 201
+    reg1_body = reg1.json()
+    assert reg1_body["node_id"] == node1_id
+    assert reg1_body["tier2_eligible"] is True
+    assert reg1_body["source"] == "ditto_desktop_sidecar"
+    assert reg1_body["shadow_score"] > 0.0
+    assert reg1_body["shadow_weight_bps"] == 1000
+    assert reg1_body["live_weight_bps"] == 0
+
+    # 2. Replaying the exact same challenge must fail closed with 409
+    replay = await client.post(
+        "/api/v1/mac-compute/register",
+        json={
+            "miner_hotkey": "hk_peyton_macbook",
+            "challenge": ch1,
+            "source": "ditto_desktop_sidecar",
+            "attestation_report": report1,
+            "capabilities": {
+                "chip_model": "Apple M4 Max",
+                "hardware_model": "Mac16,5",
+                "unified_memory_bytes": 128 * 1024**3,
+                "total_physical_cores": 16,
+                "metal_gflops": 18200.0,
+                "max_vm_slots": 2,
+                "available_vm_slots": 2,
+            },
+        },
+    )
+    assert replay.status_code == 409
+
+    # 3. Non-compliant node (SIP off) rejected on register
+    ch_bad = (
+        await client.post(
+            "/api/v1/mac-compute/challenge",
+            json={"miner_hotkey": "hk_bad_node"},
+        )
+    ).json()["challenge"]
+    bad_report, _, _ = _make_signed_v126_report(
+        challenge=ch_bad,
+        sip_enabled=False,
+        sip_raw_config=0x77,
+        hardware_fingerprint="fp-bad-node",
+    )
+    reg_bad = await client.post(
+        "/api/v1/mac-compute/register",
+        json={
+            "miner_hotkey": "hk_bad_node",
+            "challenge": ch_bad,
+            "source": "standalone_miner",
+            "attestation_report": bad_report,
+        },
+    )
+    assert reg_bad.status_code == 403
+    assert "sip-disabled-or-unverified" in reg_bad.text
+
+    # 4. Register a second standalone miner node (Mac Mini M4 Pro)
+    ch2 = (
+        await client.post(
+            "/api/v1/mac-compute/challenge",
+            json={"miner_hotkey": "hk_ext_miner"},
+        )
+    ).json()["challenge"]
+    report2, _, node2_id = _make_signed_v126_report(
+        challenge=ch2, hardware_fingerprint="fp-mac-mini-m4-pro"
+    )
+    reg2 = await client.post(
+        "/api/v1/mac-compute/register",
+        json={
+            "miner_hotkey": "hk_ext_miner",
+            "challenge": ch2,
+            "source": "standalone_miner",
+            "attestation_report": report2,
+            "capabilities": {
+                "chip_model": "Apple M4 Pro",
+                "hardware_model": "Mac16,11",
+                "unified_memory_bytes": 64 * 1024**3,
+                "total_physical_cores": 14,
+                "metal_gflops": 9100.0,
+                "max_vm_slots": 2,
+                "available_vm_slots": 2,
+            },
+        },
+    )
+    assert reg2.status_code == 201
+
+    # 5. Heartbeat updates slot availability & uptime; probe receipt lifts score
+    hb1 = await client.post(
+        "/api/v1/mac-compute/heartbeat",
+        json={
+            "node_id": node1_id,
+            "miner_hotkey": "hk_peyton_macbook",
+            "available_vm_slots": 1,
+            "paused": False,
+            "uptime_seconds_24h": 43200,
+        },
+    )
+    assert hb1.status_code == 200
+    assert hb1.json()["available_vm_slots"] == 1
+    assert hb1.json()["uptime_seconds_24h"] == 43200
+    assert hb1.json()["live_weight_bps"] == 0
+
+    probe_resp = await client.post(
+        "/api/v1/admin/mac-compute/probe-receipt",
+        headers=ADMIN_HEADERS,
+        json={
+            "node_id": node1_id,
+            "probe_type": "benchmark",
+            "passed": True,
+            "metal_gflops": 19000.0,
+            "latency_ms": 42.5,
+            "details": {"kernel": "metal-gemm-fp32"},
+            "actor": "peyton@heyditto.ai",
+        },
+    )
+    assert probe_resp.status_code == 201
+
+    # 6. Public leaderboard & status confirm shadow > 0 and live == 0 bps
+    lb = await client.get("/api/v1/mac-compute/leaderboard")
+    assert lb.status_code == 200
+    lb_body = lb.json()
+    assert lb_body["mode"] == "shadow"
+    assert lb_body["live_emissions_active"] is False
+    assert lb_body["active_tier2_nodes"] == 2
+    assert lb_body["total_vm_slots"] == 4
+    assert lb_body["available_vm_slots"] == 3
+    assert sum(n["shadow_weight_bps"] for n in lb_body["nodes"]) == 1000
+    assert all(n["shadow_weight_bps"] > 0 for n in lb_body["nodes"])
+    assert all(n["live_weight_bps"] == 0 for n in lb_body["nodes"])
+    assert sum(h["shadow_weight_bps"] for h in lb_body["hotkeys"]) == 1000
+    assert all(h["live_weight_bps"] == 0 for h in lb_body["hotkeys"])
+
+    st = await client.get("/api/v1/mac-compute/status")
+    assert st.status_code == 200
+    st_body = st.json()
+    assert st_body["total_shadow_weight_bps"] == 1000
+    assert st_body["total_live_weight_bps"] == 0
+    assert st_body["ditto_desktop_nodes"] == 1
+    assert st_body["standalone_miner_nodes"] == 1
+    assert st_body["passed_probe_receipts"] == 1
+
+    # 7. Admin settings CAS update with confirmation guard
+    # (require_strict_mdm=True zeroes non-MDM shadow weights)
+    cur_settings_resp = await client.get(
+        "/api/v1/admin/mac-compute/settings",
+        headers=ADMIN_HEADERS,
+    )
+    assert cur_settings_resp.status_code == 200
+    initial_version = cur_settings_resp.json()["version"]
+
+    bad_conf = await client.post(
+        "/api/v1/admin/mac-compute/settings",
+        headers=ADMIN_HEADERS,
+        json={
+            "expected_version": initial_version,
+            "settings": {
+                "mode": "shadow",
+                "shadow_emission_share_bps": 1000,
+                "expected_team_id": DEFAULT_EXPECTED_TEAM_ID,
+                "allowed_binary_sha256s": [
+                    DEFAULT_V1261_BINARY_SHA256,
+                    DEFAULT_V126_BINARY_SHA256,
+                ],
+                "require_strict_mdm": True,
+                "min_tier": "tier2",
+            },
+            "reason": "Toggle strict MDM for colo fleet verification",
+            "actor": "peyton@heyditto.ai",
+            "confirmation": "WRONG PHRASE",
+        },
+    )
+    assert bad_conf.status_code == 400
+
+    ok_mdm = await client.post(
+        "/api/v1/admin/mac-compute/settings",
+        headers=ADMIN_HEADERS,
+        json={
+            "expected_version": initial_version,
+            "settings": {
+                "mode": "shadow",
+                "shadow_emission_share_bps": 1000,
+                "expected_team_id": DEFAULT_EXPECTED_TEAM_ID,
+                "allowed_binary_sha256s": [
+                    DEFAULT_V1261_BINARY_SHA256,
+                    DEFAULT_V126_BINARY_SHA256,
+                ],
+                "require_strict_mdm": True,
+                "min_tier": "tier2",
+            },
+            "reason": "Toggle strict MDM for colo fleet verification",
+            "actor": "peyton@heyditto.ai",
+            "confirmation": mac_compute_settings_confirmation("shadow"),
+        },
+    )
+    assert ok_mdm.status_code == 200
+    assert ok_mdm.json()["version"] == initial_version + 1
+    assert ok_mdm.json()["settings"]["require_strict_mdm"] is True
+    assert ok_mdm.json()["live_emissions_active"] is False
+
+    # Re-attesting node1 via heartbeat with MDM posture keeps it active under strict MDM
+    ch_hb = (
+        await client.post(
+            "/api/v1/mac-compute/challenge",
+            json={"miner_hotkey": "hk_peyton_macbook"},
+        )
+    ).json()["challenge"]
+    report1_mdm, _, _ = _make_signed_v126_report(
+        private_key=key1,
+        challenge=ch_hb,
+        hardware_fingerprint="fp-macbook-m4-max",
+        mdm_enrolled=True,
+        mdm_ade=True,
+        mdm_cert_valid=True,
+    )
+    hb_mdm = await client.post(
+        "/api/v1/mac-compute/heartbeat",
+        json={
+            "node_id": node1_id,
+            "miner_hotkey": "hk_peyton_macbook",
+            "available_vm_slots": 2,
+            "paused": False,
+            "challenge": ch_hb,
+            "attestation_report": report1_mdm,
+        },
+    )
+    assert hb_mdm.status_code == 200
+    assert hb_mdm.json()["tier2_strict_mdm_eligible"] is True
+    assert hb_mdm.json()["shadow_weight_bps"] == 1000
+    assert hb_mdm.json()["live_weight_bps"] == 0
+
+    # Admin nodes listing filter
+    nodes_page = await client.get(
+        "/api/v1/admin/mac-compute/nodes",
+        headers=ADMIN_HEADERS,
+        params={"source": "ditto_desktop_sidecar", "tier2_only": "true"},
+    )
+    assert nodes_page.status_code == 200
+    assert nodes_page.json()["count"] == 1
+    assert nodes_page.json()["items"][0]["node_id"] == node1_id
+
+    # Stale timestamp fails closed
+    expired_report, _, _ = _make_signed_v126_report(
+        challenge=ch_hb,
+        timestamp=datetime.now(UTC) - timedelta(seconds=600),
+    )
+    res_expired = mac_lane.verify_mac_runner_attestation(
+        MacComputeAttestationReportWire.model_validate(expired_report),
+        expected_challenge=ch_hb,
+        settings=MacComputeSettingsValues(),
+    )
+    assert res_expired.is_valid is False
+    assert "attestation-expired" in res_expired.failure_reasons
+
+
+# ---------------------------------------------------------------------------
+# IM v2 Multi-Factor Scoring Unit Tests
+# ---------------------------------------------------------------------------
+
+
+def _make_node(**overrides: Any) -> Any:
+    """Build an in-memory ``MacComputeNode`` fixture for deterministic IM v2 tests."""
+    from ditto.db.models import MacComputeNode
+
+    now = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+    defaults: dict[str, Any] = {
+        "node_id": "node-00000000000000000000000000000001",
+        "node_fingerprint": "fp-m4-pro-001",
+        "owner_hotkey": "hk_operator_1",
+        "source": "standalone_miner",
+        "public_key_pem": "pem",
+        "public_key_base64": "b64",
+        "key_backing": "secure-enclave",
+        "chip_model": "Apple M4 Pro",
+        "hardware_model": "Mac16,11",
+        "unified_memory_bytes": 64 * 1024**3,
+        "total_physical_cores": 14,
+        "metal_gflops": 9100.0,
+        "max_vm_slots": 2,
+        "available_vm_slots": 2,
+        "security_tier": "tier2",
+        "tier2_eligible": True,
+        "tier2_strict_mdm_eligible": False,
+        "runner_binary_sha256": DEFAULT_V1261_BINARY_SHA256,
+        "team_identifier": DEFAULT_EXPECTED_TEAM_ID,
+        "blocking_reasons": [],
+        "status": "active",
+        "last_attestation_at": now,
+        "last_heartbeat_at": now,
+        "uptime_seconds_24h": 86_400,
+        "uptime_seconds_7d": 604_800,
+        "consecutive_uptime_seconds": 604_800,
+        "unscheduled_restarts_7d": 0,
+        "network_latency_ewma_ms": 12.0,
+        "network_latency_p95_ms": 18.0,
+        "network_jitter_ms": 2.0,
+        "network_upload_mbps": 900.0,
+        "network_download_mbps": 950.0,
+        "last_network_probe_at": now,
+        "lease_completed_count": 20,
+        "lease_failed_start_count": 0,
+        "lease_node_lost_count": 0,
+        "lease_graceful_drain_count": 0,
+        "last_node_lost_at": None,
+        "verified_probe_passes": 10,
+        "score_breakdown_json": {},
+        "shadow_score": 0.0,
+        "shadow_weight_bps": 0,
+        "created_at": now,
+        "updated_at": now,
+    }
+    defaults.update(overrides)
+    return MacComputeNode(**defaults)
+
+
+def test_im_v2_fiber_m4_pro_strongly_beats_flaky_wifi_m4_pro() -> None:
+    """Identical Apple M4 Pro hardware: rock-solid fiber vs flaky Wi-Fi."""
+    settings = MacComputeSettingsValues()
+    now = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+
+    fiber_node = _make_node(
+        node_id="node-fiber-m4-pro",
+        uptime_seconds_24h=86_400,
+        uptime_seconds_7d=604_800,
+        consecutive_uptime_seconds=604_800,
+        unscheduled_restarts_7d=0,
+        network_latency_ewma_ms=12.0,
+        network_latency_p95_ms=18.0,
+        network_jitter_ms=2.0,
+        network_upload_mbps=900.0,
+        network_download_mbps=950.0,
+        lease_completed_count=20,
+        lease_node_lost_count=0,
+    )
+    wifi_flaky_node = _make_node(
+        node_id="node-wifi-flaky-m4-pro",
+        uptime_seconds_24h=50_000,
+        uptime_seconds_7d=240_000,
+        consecutive_uptime_seconds=3 * 3600,
+        unscheduled_restarts_7d=4,
+        network_latency_ewma_ms=180.0,
+        network_latency_p95_ms=310.0,
+        network_jitter_ms=55.0,
+        network_upload_mbps=20.0,
+        network_download_mbps=60.0,
+        lease_completed_count=5,
+        lease_failed_start_count=1,
+        lease_node_lost_count=1,
+        last_node_lost_at=now - timedelta(hours=2),
+    )
+
+    bd_fiber = mac_lane.compute_node_score_breakdown(
+        fiber_node, settings=settings, probe_total=10, probe_passed=10, now=now
+    )
+    bd_wifi = mac_lane.compute_node_score_breakdown(
+        wifi_flaky_node, settings=settings, probe_total=10, probe_passed=7, now=now
+    )
+
+    assert bd_fiber.capacity_factor == pytest.approx(bd_wifi.capacity_factor)
+    assert bd_fiber.uptime_factor == 1.0
+    assert bd_fiber.network_factor == 1.0
+    assert bd_fiber.reliability_factor == pytest.approx(1.10)
+    assert bd_wifi.uptime_factor < 0.25
+    assert bd_wifi.network_factor < 0.35
+    assert bd_wifi.reliability_factor < 0.60
+    # Clear >20x separation on identical hardware
+    assert bd_fiber.composite_score > bd_wifi.composite_score * 20.0
+
+    # Largest-remainder allocation in shadow mode gives fiber >95% of shadow pool
+    weights = mac_lane.allocate_bps_largest_remainder(
+        {
+            fiber_node.node_id: bd_fiber.composite_score,
+            wifi_flaky_node.node_id: bd_wifi.composite_score,
+        },
+        settings.shadow_emission_share_bps,
+    )
+    assert sum(weights.values()) == settings.shadow_emission_share_bps
+    assert weights[fiber_node.node_id] > 950
+    assert weights[wifi_flaky_node.node_id] < 50
+
+
+def test_im_v2_node_lost_slash_vs_graceful_drain_and_time_decay_recovery() -> None:
+    """Abrupt node_lost slashes & decays over time; graceful drain does not."""
+    from ditto.db.models import MacComputeLeaseOutcome
+
+    settings = MacComputeSettingsValues()
+    t0 = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+
+    clean_node = _make_node(lease_completed_count=10, lease_graceful_drain_count=0)
+    drained_node = _make_node(lease_completed_count=10, lease_graceful_drain_count=8)
+
+    bd_clean = mac_lane.compute_node_score_breakdown(
+        clean_node, settings=settings, now=t0, lease_outcomes=[]
+    )
+    drain_events = [
+        MacComputeLeaseOutcome(
+            event_id=f"drain-{i}",
+            node_id=drained_node.node_id,
+            lease_id=f"lease-{i}",
+            outcome="lease_graceful_drain",
+            recorded_by="compute_router",
+            occurred_at=t0 - timedelta(minutes=i),
+            recorded_at=t0,
+        )
+        for i in range(8)
+    ]
+    bd_drained = mac_lane.compute_node_score_breakdown(
+        drained_node, settings=settings, now=t0, lease_outcomes=drain_events
+    )
+    # Graceful drain must suffer ZERO reliability slash
+    assert bd_drained.reliability_factor == bd_clean.reliability_factor
+    assert bd_drained.composite_score == bd_clean.composite_score
+    assert bd_drained.decayed_node_lost_faults == 0.0
+
+    # 1 abrupt mid-lease node_lost event slashes ~45% immediately
+    lost_event = MacComputeLeaseOutcome(
+        event_id="lost-1",
+        node_id=clean_node.node_id,
+        lease_id="lease-lost-1",
+        outcome="lease_node_lost",
+        recorded_by="compute_router",
+        occurred_at=t0,
+        recorded_at=t0,
+    )
+    bd_t0 = mac_lane.compute_node_score_breakdown(
+        clean_node, settings=settings, now=t0, lease_outcomes=[lost_event]
+    )
+    assert bd_t0.decayed_node_lost_faults == pytest.approx(1.0)
+    assert bd_t0.reliability_factor == pytest.approx(1.05 * 0.55, rel=1e-4)
+
+    # Time-decay recovery over 72h (1 half-life), 144h (2 half-lives), 336h (2 weeks)
+    def still_reporting_after(hours: int) -> Any:
+        at = t0 + timedelta(hours=hours)
+        return mac_lane.compute_node_score_breakdown(
+            _make_node(
+                lease_completed_count=10,
+                lease_graceful_drain_count=0,
+                last_heartbeat_at=at,
+            ),
+            settings=settings,
+            now=at,
+            lease_outcomes=[lost_event],
+        )
+
+    bd_72h = still_reporting_after(72)
+    bd_144h = still_reporting_after(144)
+    bd_336h = still_reporting_after(336)
+
+    assert bd_72h.decayed_node_lost_faults == pytest.approx(0.5, rel=1e-4)
+    assert bd_144h.decayed_node_lost_faults == pytest.approx(0.25, rel=1e-4)
+    assert (
+        bd_t0.reliability_factor
+        < bd_72h.reliability_factor
+        < bd_144h.reliability_factor
+        < bd_336h.reliability_factor
+        < bd_clean.reliability_factor
+    )
+    assert bd_336h.reliability_factor > 1.0
+
+    # Repeated abrupt drops hit reliability floor cleanly
+    many_lost = [
+        MacComputeLeaseOutcome(
+            event_id=f"lost-many-{i}",
+            node_id=clean_node.node_id,
+            lease_id=f"lease-many-{i}",
+            outcome="lease_node_lost",
+            recorded_by="compute_router",
+            occurred_at=t0,
+            recorded_at=t0,
+        )
+        for i in range(10)
+    ]
+    bd_floor = mac_lane.compute_node_score_breakdown(
+        clean_node, settings=settings, now=t0, lease_outcomes=many_lost
+    )
+    assert bd_floor.reliability_factor == settings.scoring_params.reliability_floor
+
+
+def test_im_v2_multi_day_uptime_ramp_and_restart_penalty() -> None:
+    """Freshly rebooted node cannot match a 7-day rock-solid node."""
+    settings = MacComputeSettingsValues()
+    now = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+
+    rock_solid = _make_node(
+        uptime_seconds_24h=86_400,
+        uptime_seconds_7d=604_800,
+        consecutive_uptime_seconds=168 * 3600,
+        unscheduled_restarts_7d=0,
+    )
+    ramping_24h = _make_node(
+        uptime_seconds_24h=86_400,
+        uptime_seconds_7d=86_400,
+        consecutive_uptime_seconds=24 * 3600,
+        unscheduled_restarts_7d=0,
+    )
+    freshly_rebooted = _make_node(
+        uptime_seconds_24h=86_400,
+        uptime_seconds_7d=86_400,
+        consecutive_uptime_seconds=1800,
+        unscheduled_restarts_7d=3,
+    )
+    chronic_crasher = _make_node(
+        uptime_seconds_24h=86_400,
+        uptime_seconds_7d=86_400,
+        consecutive_uptime_seconds=600,
+        unscheduled_restarts_7d=12,
+    )
+
+    bd_solid = mac_lane.compute_node_score_breakdown(
+        rock_solid, settings=settings, now=now
+    )
+    bd_24h = mac_lane.compute_node_score_breakdown(
+        ramping_24h, settings=settings, now=now
+    )
+    bd_reboot = mac_lane.compute_node_score_breakdown(
+        freshly_rebooted, settings=settings, now=now
+    )
+    bd_crash = mac_lane.compute_node_score_breakdown(
+        chronic_crasher, settings=settings, now=now
+    )
+
+    assert bd_solid.uptime_factor == 1.0
+    assert bd_solid.uptime_streak_multiplier == 1.0
+    assert bd_solid.uptime_restart_multiplier == 1.0
+    assert (
+        bd_solid.uptime_factor
+        > bd_24h.uptime_factor
+        > bd_reboot.uptime_factor
+        > bd_crash.uptime_factor
+    )
+    assert bd_solid.uptime_factor > bd_reboot.uptime_factor * 4.0
+
+
+def test_im_v2_network_edge_cases_and_anti_gaming_bounds() -> None:
+    """Handle 0, missing, extreme outliers, NaN/Inf, hardware caps, and anti-Sybil."""
+    import math
+
+    settings = MacComputeSettingsValues()
+    now = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+
+    # 1. Missing telemetry -> network_unprobed_factor (0.65)
+    unprobed = _make_node(
+        network_latency_ewma_ms=None,
+        network_latency_p95_ms=None,
+        network_jitter_ms=None,
+        network_upload_mbps=None,
+        network_download_mbps=None,
+    )
+    bd_unprobed = mac_lane.compute_node_score_breakdown(
+        unprobed, settings=settings, now=now
+    )
+    assert bd_unprobed.network_probed is False
+    assert bd_unprobed.network_factor == settings.scoring_params.network_unprobed_factor
+
+    # 2. Zero bandwidth + extreme latency/jitter -> clamped at network_floor
+    awful_net = _make_node(
+        network_latency_ewma_ms=10_000.0,
+        network_latency_p95_ms=50_000.0,
+        network_jitter_ms=5_000.0,
+        network_upload_mbps=0.0,
+        network_download_mbps=0.0,
+    )
+    bd_awful = mac_lane.compute_node_score_breakdown(
+        awful_net, settings=settings, now=now
+    )
+    assert bd_awful.network_probed is True
+    assert bd_awful.network_factor == settings.scoring_params.network_floor
+
+    # 3. Zero latency/jitter + gigabit fiber -> clamped at 1.0
+    perfect_net = _make_node(
+        network_latency_ewma_ms=0.0,
+        network_latency_p95_ms=0.0,
+        network_jitter_ms=0.0,
+        network_upload_mbps=10_000.0,
+        network_download_mbps=10_000.0,
+    )
+    bd_perfect = mac_lane.compute_node_score_breakdown(
+        perfect_net, settings=settings, now=now
+    )
+    assert bd_perfect.network_factor == 1.0
+
+    # 4. NaN, +Inf, -Inf, negative values NEVER yield NaN/Inf or boost scores
+    poisoned = _make_node(
+        metal_gflops=float("nan"),
+        network_latency_ewma_ms=float("nan"),
+        network_latency_p95_ms=float("-inf"),
+        network_jitter_ms=-50.0,
+        network_upload_mbps=float("inf"),
+        network_download_mbps=float("nan"),
+    )
+    bd_poison = mac_lane.compute_node_score_breakdown(
+        poisoned, settings=settings, now=now
+    )
+    assert math.isfinite(bd_poison.composite_score)
+    assert bd_poison.composite_score >= 0.0
+    assert bd_poison.network_probed is False
+    assert bd_poison.network_factor == settings.scoring_params.network_unprobed_factor
+
+    # 5. Anti-gaming hardware caps: inflated 1e9 GFLOPS / 64 VM slots are capped
+    huge_cap = _make_node(
+        metal_gflops=1e9,
+        unified_memory_bytes=100 * 1024**4,
+        max_vm_slots=64,
+        available_vm_slots=64,
+    )
+    capped_ref = _make_node(
+        metal_gflops=60_000.0,
+        unified_memory_bytes=256 * 1024**3,
+        max_vm_slots=2,
+        available_vm_slots=2,
+    )
+    bd_huge = mac_lane.compute_node_score_breakdown(
+        huge_cap, settings=settings, now=now
+    )
+    bd_ref = mac_lane.compute_node_score_breakdown(
+        capped_ref, settings=settings, now=now
+    )
+    assert bd_huge.capacity_factor == pytest.approx(bd_ref.capacity_factor)
+
+    # 6. Anti-Sybil per-hotkey normalization above diminishing_returns_start
+    bd_hk_8 = mac_lane.compute_node_score_breakdown(
+        perfect_net, settings=settings, now=now, hotkey_active_node_count=8
+    )
+    bd_hk_20 = mac_lane.compute_node_score_breakdown(
+        perfect_net, settings=settings, now=now, hotkey_active_node_count=20
+    )
+    assert bd_hk_8.sybil_factor == 1.0
+    assert 0.0 < bd_hk_20.sybil_factor < 1.0
+    assert bd_hk_20.composite_score < bd_hk_8.composite_score
+
+
+def test_largest_remainder_bps_conservation_and_non_finite_safety() -> None:
+    """BPS allocation always sums exactly to target_bps and ignores NaN/Inf/<=0."""
+    for n in (1, 3, 7, 13):
+        scores = {f"node-{i}": 1.0 + (i * 0.137) for i in range(n)}
+        for target in (0, 1000, 10_000):
+            alloc = mac_lane.allocate_bps_largest_remainder(scores, target)
+            assert sum(alloc.values()) == target
+            assert all(v >= 0 for v in alloc.values())
+
+    dirty = {
+        "good-a": 2.0,
+        "good-b": 1.0,
+        "nan-node": float("nan"),
+        "inf-node": float("inf"),
+        "neg-node": -5.0,
+        "zero-node": 0.0,
+    }
+    alloc_dirty = mac_lane.allocate_bps_largest_remainder(dirty, 1000)
+    assert sum(alloc_dirty.values()) == 1000
+    assert alloc_dirty["good-a"] == 667
+    assert alloc_dirty["good-b"] == 333
+    assert alloc_dirty["nan-node"] == 0
+    assert alloc_dirty["inf-node"] == 0
+    assert alloc_dirty["neg-node"] == 0
+    assert alloc_dirty["zero-node"] == 0
+
+
+# ---------------------------------------------------------------------------
+# IM v2 End-to-End API Integration Tests (Network, Leases, Audit Settings)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_im_v2_e2e_network_probes_lease_outcomes_and_audit_settings(
+    mac_compute_client: AsyncClient,
+) -> None:
+    client = mac_compute_client
+
+    # Register two identical Apple M4 Pro nodes: fiber_node vs flaky_node
+    async def _register(hotkey: str, fp: str) -> str:
+        ch = (
+            await client.post(
+                "/api/v1/mac-compute/challenge", json={"miner_hotkey": hotkey}
+            )
+        ).json()["challenge"]
+        report, _, nid = _make_signed_v126_report(
+            challenge=ch,
+            hardware_fingerprint=fp,
+            binary_sha256=DEFAULT_V1261_BINARY_SHA256,
+        )
+        resp = await client.post(
+            "/api/v1/mac-compute/register",
+            json={
+                "miner_hotkey": hotkey,
+                "challenge": ch,
+                "source": "standalone_miner",
+                "attestation_report": report,
+                "capabilities": {
+                    "chip_model": "Apple M4 Pro",
+                    "hardware_model": "Mac16,11",
+                    "unified_memory_bytes": 64 * 1024**3,
+                    "total_physical_cores": 14,
+                    "metal_gflops": 9100.0,
+                    "max_vm_slots": 2,
+                    "available_vm_slots": 2,
+                },
+            },
+        )
+        assert resp.status_code == 201
+        return nid
+
+    fiber_id = await _register("hk_fiber_operator", "fp-e2e-fiber-m4")
+    flaky_id = await _register("hk_flaky_operator", "fp-e2e-flaky-m4")
+
+    # 1. Multi-window uptime heartbeats
+    hb_fiber = await client.post(
+        "/api/v1/mac-compute/heartbeat",
+        json={
+            "node_id": fiber_id,
+            "miner_hotkey": "hk_fiber_operator",
+            "available_vm_slots": 2,
+            "uptime_seconds_24h": 86_400,
+            "uptime_seconds_7d": 604_800,
+            "consecutive_uptime_seconds": 604_800,
+            "unscheduled_restarts_7d": 0,
+        },
+    )
+    assert hb_fiber.status_code == 200
+
+    hb_flaky = await client.post(
+        "/api/v1/mac-compute/heartbeat",
+        json={
+            "node_id": flaky_id,
+            "miner_hotkey": "hk_flaky_operator",
+            "available_vm_slots": 2,
+            "uptime_seconds_24h": 43_200,
+            "uptime_seconds_7d": 200_000,
+            "consecutive_uptime_seconds": 7200,
+            "unscheduled_restarts_7d": 4,
+        },
+    )
+    assert hb_flaky.status_code == 200
+
+    # 2. Active network probes: fiber vs high-latency low-bandwidth Wi-Fi
+    for lat, jit in ((10.0, 1.5), (14.0, 2.0), (12.0, 1.8)):
+        r = await client.post(
+            "/api/v1/admin/mac-compute/probe-receipt",
+            headers=ADMIN_HEADERS,
+            json={
+                "node_id": fiber_id,
+                "probe_type": "network",
+                "passed": True,
+                "latency_ms": lat,
+                "jitter_ms": jit,
+                "upload_mbps": 900.0,
+                "download_mbps": 950.0,
+                "actor": "network-prober",
+            },
+        )
+        assert r.status_code == 201
+        assert r.json()["upload_mbps"] == 900.0
+
+    for lat, jit in ((190.0, 48.0), (260.0, 58.0), (220.0, 52.0)):
+        r = await client.post(
+            "/api/v1/admin/mac-compute/probe-receipt",
+            headers=ADMIN_HEADERS,
+            json={
+                "node_id": flaky_id,
+                "probe_type": "network",
+                "passed": True,
+                "latency_ms": lat,
+                "jitter_ms": jit,
+                "upload_mbps": 25.0,
+                "download_mbps": 60.0,
+                "actor": "network-prober",
+            },
+        )
+        assert r.status_code == 201
+
+    # 3. Lease outcomes: completed + graceful drain on fiber vs node_lost on flaky
+    comp = await client.post(
+        "/api/v1/admin/mac-compute/lease-outcome",
+        headers=ADMIN_HEADERS,
+        json={
+            "event_id": "evt-fiber-complete-1",
+            "node_id": fiber_id,
+            "lease_id": "lease-f-1",
+            "outcome": "lease_completed",
+            "duration_seconds": 1800.0,
+            "actor": "compute_router",
+        },
+    )
+    assert comp.status_code == 201
+    assert comp.json()["idempotent_replay"] is False
+
+    # Replay exact event_id -> idempotent_replay=True, no double counting
+    comp_replay = await client.post(
+        "/api/v1/admin/mac-compute/lease-outcome",
+        headers=ADMIN_HEADERS,
+        json={
+            "event_id": "evt-fiber-complete-1",
+            "node_id": fiber_id,
+            "lease_id": "lease-f-1",
+            "outcome": "lease_completed",
+            "duration_seconds": 1800.0,
+            "actor": "compute_router",
+        },
+    )
+    assert comp_replay.status_code == 201
+    assert comp_replay.json()["idempotent_replay"] is True
+
+    # Conflicting payload for same event_id -> 409 Conflict
+    comp_conflict = await client.post(
+        "/api/v1/admin/mac-compute/lease-outcome",
+        headers=ADMIN_HEADERS,
+        json={
+            "event_id": "evt-fiber-complete-1",
+            "node_id": fiber_id,
+            "lease_id": "lease-f-1",
+            "outcome": "lease_node_lost",
+            "actor": "compute_router",
+        },
+    )
+    assert comp_conflict.status_code == 409
+
+    # Graceful drain on fiber -> no slash
+    before_drain = (await client.get(f"/api/v1/mac-compute/nodes/{fiber_id}")).json()
+    drain_resp = await client.post(
+        "/api/v1/admin/mac-compute/lease-outcome",
+        headers=ADMIN_HEADERS,
+        json={
+            "event_id": "evt-fiber-drain-1",
+            "node_id": fiber_id,
+            "lease_id": "lease-f-2",
+            "outcome": "lease_graceful_drain",
+            "actor": "compute_router",
+        },
+    )
+    assert drain_resp.status_code == 201
+    after_drain = (await client.get(f"/api/v1/mac-compute/nodes/{fiber_id}")).json()
+    assert after_drain["lease_completed_count"] == 1  # replay did not double-count
+    assert after_drain["lease_graceful_drain_count"] == 1
+    assert (
+        after_drain["score_breakdown"]["reliability_factor"]
+        == before_drain["score_breakdown"]["reliability_factor"]
+    )
+
+    # Abrupt mid-lease drop on flaky -> steep reliability slash
+    lost_resp = await client.post(
+        "/api/v1/admin/mac-compute/lease-outcome",
+        headers=ADMIN_HEADERS,
+        json={
+            "event_id": "evt-flaky-lost-1",
+            "node_id": flaky_id,
+            "lease_id": "lease-k-1",
+            "outcome": "lease_node_lost",
+            "actor": "compute_router",
+        },
+    )
+    assert lost_resp.status_code == 201
+    assert lost_resp.json()["node_score_breakdown"]["reliability_factor"] < 0.60
+
+    # Verify leaderboard separation, score_breakdown exposure & strict shadow safety
+    lb = (await client.get("/api/v1/mac-compute/leaderboard")).json()
+    assert lb["mode"] == "shadow"
+    assert lb["live_emissions_active"] is False
+    assert lb["live_emission_share_bps"] == 0
+    nodes_by_id = {n["node_id"]: n for n in lb["nodes"]}
+    fiber_row = nodes_by_id[fiber_id]
+    flaky_row = nodes_by_id[flaky_id]
+
+    assert fiber_row["score_breakdown"]["formula_version"] == "v2"
+    assert fiber_row["score_breakdown"]["network_probed"] is True
+    assert fiber_row["score_breakdown"]["network_factor"] == pytest.approx(1.0)
+    assert flaky_row["score_breakdown"]["network_factor"] < 0.40
+    assert fiber_row["shadow_score"] > flaky_row["shadow_score"] * 15.0
+    assert fiber_row["shadow_weight_bps"] + flaky_row["shadow_weight_bps"] == 1000
+    assert fiber_row["shadow_weight_bps"] > 900
+    assert fiber_row["live_weight_bps"] == 0
+    assert flaky_row["live_weight_bps"] == 0
+
+    # Lease outcomes listing & status totals
+    outcomes_page = (
+        await client.get(
+            "/api/v1/admin/mac-compute/lease-outcomes",
+            headers=ADMIN_HEADERS,
+            params={"outcome": "lease_node_lost"},
+        )
+    ).json()
+    assert outcomes_page["count"] == 1
+    assert outcomes_page["items"][0]["node_id"] == flaky_id
+
+    st = (await client.get("/api/v1/mac-compute/status")).json()
+    assert st["total_lease_outcomes"] == 3
+    assert st["total_lease_node_lost"] == 1
+    assert st["total_live_weight_bps"] == 0
+
+    # 4. Audit-logged configurable IM v2 weights via settings update
+    cur_cfg = (
+        await client.get("/api/v1/admin/mac-compute/settings", headers=ADMIN_HEADERS)
+    ).json()
+    ver0 = cur_cfg["version"]
+    new_settings = dict(cur_cfg["settings"])
+    new_params = dict(new_settings["scoring_params"])
+    new_params["reliability_node_lost_slash"] = 0.70
+    new_settings["scoring_params"] = new_params
+
+    upd = await client.post(
+        "/api/v1/admin/mac-compute/settings",
+        headers=ADMIN_HEADERS,
+        json={
+            "expected_version": ver0,
+            "settings": new_settings,
+            "reason": "Increase node_lost slash to 70% in IM v2 shadow calibration",
+            "actor": "peyton@omniaura.ai",
+            "confirmation": mac_compute_settings_confirmation("shadow"),
+        },
+    )
+    assert upd.status_code == 200
+    upd_body = upd.json()
+    assert upd_body["version"] == ver0 + 1
+    assert upd_body["live_emissions_active"] is False
+    assert upd_body["settings"]["mode"] == "shadow"
+    assert upd_body["settings"]["scoring_params"]["reliability_node_lost_slash"] == 0.70
+    assert len(upd_body["history"]) == 1
+    assert upd_body["history"][0]["version"] == ver0 + 1
+    assert upd_body["history"][0]["actor"] == "peyton@omniaura.ai"
+
+    # Fleet weights were immediately recomputed with the stricter 70% slash
+    flaky_after = (await client.get(f"/api/v1/mac-compute/nodes/{flaky_id}")).json()
+    assert flaky_after["score_breakdown"]["reliability_factor"] == pytest.approx(
+        0.30, rel=1e-3
+    )
+    assert flaky_after["live_weight_bps"] == 0
+
+    # 5. Wire API rejects negative & non-finite telemetry on network probe
+    bad_neg = await client.post(
+        "/api/v1/admin/mac-compute/probe-receipt",
+        headers=ADMIN_HEADERS,
+        json={
+            "node_id": fiber_id,
+            "probe_type": "network",
+            "passed": True,
+            "latency_ms": -5.0,
+        },
+    )
+    assert bad_neg.status_code == 422
+
+    bad_inf = await client.post(
+        "/api/v1/admin/mac-compute/probe-receipt",
+        headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
+        content=(
+            f'{{"node_id": "{fiber_id}", "probe_type": "network", '
+            f'"passed": true, "upload_mbps": Infinity}}'
+        ),
+    )
+    assert bad_inf.status_code == 422
+
+    # 6. Heartbeat graceful drain vs unscheduled restart tracking
+    drain_hb = await client.post(
+        "/api/v1/mac-compute/heartbeat",
+        json={
+            "node_id": fiber_id,
+            "miner_hotkey": "hk_fiber_operator",
+            "available_vm_slots": 0,
+            "draining": True,
+        },
+    )
+    assert drain_hb.status_code == 200
+    assert drain_hb.json()["status"] == "drained"
+    assert drain_hb.json()["unscheduled_restarts_7d"] == 0
+
+    crash_hb = await client.post(
+        "/api/v1/mac-compute/heartbeat",
+        json={
+            "node_id": flaky_id,
+            "miner_hotkey": "hk_flaky_operator",
+            "available_vm_slots": 2,
+            "unscheduled_restart": True,
+        },
+    )
+    assert crash_hb.status_code == 200
+    assert crash_hb.json()["unscheduled_restarts_7d"] == 5
+    assert crash_hb.json()["consecutive_uptime_seconds"] == 0
+
+
+def test_im_v2_uptime_factor_respects_configured_floor() -> None:
+    """Severe streak and restart penalties must never breach uptime_floor."""
+    from ditto.api_models.mac_compute import MacComputeScoringParams
+
+    now = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+    settings = MacComputeSettingsValues(
+        scoring_params=MacComputeScoringParams(uptime_floor=0.22)
+    )
+    worst_case_node = _make_node(
+        uptime_seconds_24h=0,
+        uptime_seconds_7d=0,
+        consecutive_uptime_seconds=0,
+        unscheduled_restarts_7d=20,
+    )
+    bd = mac_lane.compute_node_score_breakdown(
+        worst_case_node, settings=settings, now=now
+    )
+    assert bd.uptime_factor == pytest.approx(0.22)
+
+
+def test_silent_node_goes_offline_and_scores_zero() -> None:
+    """A node that stops reporting loses its score with no write to its row."""
+    settings = MacComputeSettingsValues()
+    seen = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+    node = _make_node(last_heartbeat_at=seen)
+    limit = timedelta(seconds=mac_lane.NODE_OFFLINE_AFTER_SECONDS)
+
+    def score(at: datetime) -> float:
+        return mac_lane.compute_node_shadow_score(node, settings=settings, now=at)
+
+    assert mac_lane.effective_node_status(node, now=seen + limit) == "active"
+    assert score(seen + limit) > 0.0
+
+    late = seen + limit + timedelta(seconds=1)
+    assert mac_lane.effective_node_status(node, now=late) == "offline"
+    assert score(late) == 0.0
+    assert node.status == "active"
+
+    never_reported = _make_node(last_heartbeat_at=None)
+    assert mac_lane.effective_node_status(never_reported, now=seen) == "offline"
+    # A deliberate state is kept however long the node stays silent.
+    paused = _make_node(status="paused", last_heartbeat_at=seen)
+    assert mac_lane.effective_node_status(paused, now=late) == "paused"
+
+
+@pytest.mark.asyncio
+async def test_offline_node_yields_weight_and_capacity_on_reads(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Reads drop a silent node without waiting for another node to write."""
+    now = datetime.now(UTC)
+    settings = MacComputeSettingsValues()
+    async with session_maker() as session:
+        session.add_all(
+            [
+                _make_node(
+                    node_id="node-live",
+                    node_fingerprint="fp-live",
+                    owner_hotkey="hk_live",
+                    last_heartbeat_at=now,
+                ),
+                _make_node(
+                    node_id="node-silent",
+                    node_fingerprint="fp-silent",
+                    owner_hotkey="hk_silent",
+                    last_heartbeat_at=now - timedelta(days=2),
+                    # What the last write before the silence left behind.
+                    shadow_score=0.33,
+                    shadow_weight_bps=1000,
+                ),
+            ]
+        )
+        await session.commit()
+
+        board = await mac_lane.build_leaderboard(session)
+        rows = {n.node_id: n for n in board.nodes}
+        assert rows["node-silent"].status == "offline"
+        assert rows["node-silent"].shadow_weight_bps == 0
+        assert rows["node-silent"].shadow_score == 0.0
+        assert rows["node-live"].shadow_weight_bps == settings.shadow_emission_share_bps
+        assert board.active_tier2_nodes == 1
+        assert board.available_vm_slots == 2
+        assert board.nodes[0].node_id == "node-live"
+
+        status = await mac_lane.build_status(session)
+        assert (status.total_nodes, status.active_nodes) == (2, 1)
+        assert status.total_shadow_weight_bps == settings.shadow_emission_share_bps
+
+        for wanted, expected in (("active", "node-live"), ("offline", "node-silent")):
+            page = await mac_lane.list_nodes(session, status=wanted)
+            assert [n.node_id for n in page.items] == [expected]
+            assert page.count == 1
+        assert (await mac_lane.get_node(session, "node-silent")).status == "offline"
+
+
+@pytest.mark.asyncio
+async def test_im_v2_delayed_heartbeat_not_counted_as_unscheduled_restart(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A delayed heartbeat >900s without explicit restart preserves continuity."""
+    from ditto.api_models.mac_compute import (
+        MacComputeChallengeRequest,
+        MacComputeHeartbeatRequest,
+        MacComputeRegisterRequest,
+    )
+
+    t0 = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+    async with session_maker() as session:
+        ch = await mac_lane.mint_challenge(
+            session,
+            MacComputeChallengeRequest(miner_hotkey="hk_gap_test"),
+            now=t0,
+        )
+        raw_report, _, node_id = _make_signed_v126_report(
+            challenge=ch.challenge,
+            timestamp=t0,
+            hardware_fingerprint="fp-gap-test-001",
+            binary_sha256=DEFAULT_V1261_BINARY_SHA256,
+        )
+        await mac_lane.register_node(
+            session,
+            MacComputeRegisterRequest.model_validate(
+                {
+                    "miner_hotkey": "hk_gap_test",
+                    "challenge": ch.challenge,
+                    "source": "standalone_miner",
+                    "attestation_report": raw_report,
+                }
+            ),
+            now=t0,
+        )
+        await mac_lane.heartbeat_node(
+            session,
+            MacComputeHeartbeatRequest(
+                node_id=node_id,
+                miner_hotkey="hk_gap_test",
+                available_vm_slots=2,
+                uptime_seconds_24h=7200,
+                uptime_seconds_7d=7200,
+                consecutive_uptime_seconds=7200,
+                unscheduled_restarts_7d=0,
+            ),
+            now=t0,
+        )
+
+        # Delayed heartbeat 1800s later (>900s) without explicit restart flag
+        delayed = await mac_lane.heartbeat_node(
+            session,
+            MacComputeHeartbeatRequest(
+                node_id=node_id,
+                miner_hotkey="hk_gap_test",
+                available_vm_slots=2,
+            ),
+            now=t0 + timedelta(seconds=1800),
+        )
+        assert delayed.unscheduled_restarts_7d == 0
+        assert delayed.consecutive_uptime_seconds == 7500  # 7200 + capped 300s
+
+        # Explicit unscheduled_restart still increments counter and resets streak
+        restarted = await mac_lane.heartbeat_node(
+            session,
+            MacComputeHeartbeatRequest(
+                node_id=node_id,
+                miner_hotkey="hk_gap_test",
+                available_vm_slots=2,
+                unscheduled_restart=True,
+            ),
+            now=t0 + timedelta(seconds=1860),
+        )
+        assert restarted.unscheduled_restarts_7d == 1
+        assert restarted.consecutive_uptime_seconds == 0
+        await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_im_v2_future_dated_lease_outcome_capped_at_server_time(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Future occurred_at is capped at server ts; >30d old events stay excluded."""
+    from ditto.api_models.mac_compute import (
+        MacComputeChallengeRequest,
+        MacComputeHeartbeatRequest,
+        MacComputeLeaseOutcomeRequest,
+        MacComputeRegisterRequest,
+    )
+
+    t0 = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+    async with session_maker() as session:
+        ch = await mac_lane.mint_challenge(
+            session,
+            MacComputeChallengeRequest(miner_hotkey="hk_future_evt"),
+            now=t0,
+        )
+        raw_report, _, node_id = _make_signed_v126_report(
+            challenge=ch.challenge,
+            timestamp=t0,
+            hardware_fingerprint="fp-future-evt-001",
+            binary_sha256=DEFAULT_V1261_BINARY_SHA256,
+        )
+        await mac_lane.register_node(
+            session,
+            MacComputeRegisterRequest.model_validate(
+                {
+                    "miner_hotkey": "hk_future_evt",
+                    "challenge": ch.challenge,
+                    "source": "standalone_miner",
+                    "attestation_report": raw_report,
+                }
+            ),
+            now=t0,
+        )
+
+        # 1. Event older than the 30-day lookback stays old & excluded from scoring
+        old_res = await mac_lane.record_lease_outcome(
+            session,
+            MacComputeLeaseOutcomeRequest(
+                event_id="evt-ancient-lost",
+                node_id=node_id,
+                lease_id="lease-ancient",
+                outcome="lease_node_lost",
+                occurred_at=t0 - timedelta(days=45),
+                actor="compute_router",
+            ),
+            now=t0,
+        )
+        assert old_res.occurred_at == t0 - timedelta(days=45)
+        assert old_res.node_score_breakdown is not None
+        assert old_res.node_score_breakdown.decayed_node_lost_faults == 0.0
+
+        # 2. Future-dated lease_node_lost is capped at server timestamp t0
+        future_res = await mac_lane.record_lease_outcome(
+            session,
+            MacComputeLeaseOutcomeRequest(
+                event_id="evt-future-lost",
+                node_id=node_id,
+                lease_id="lease-future",
+                outcome="lease_node_lost",
+                occurred_at=t0 + timedelta(days=10),
+                actor="compute_router",
+            ),
+            now=t0,
+        )
+        assert future_res.occurred_at == t0
+        assert future_res.node_score_breakdown is not None
+        assert (
+            future_res.node_score_breakdown.decayed_node_lost_faults
+            == pytest.approx(1.0)
+        )
+
+        # 3. After one 72h half-life, the fault decays to 0.5 instead of staying at 1.0
+        settings, _ = await mac_lane.load_settings(session)
+        later = t0 + timedelta(hours=72)
+        await mac_lane.heartbeat_node(
+            session,
+            MacComputeHeartbeatRequest(
+                node_id=node_id, miner_hotkey="hk_future_evt", available_vm_slots=2
+            ),
+            now=later,
+        )
+        fleet = await mac_lane.score_fleet(session, settings=settings, now=later)
+        assert fleet.breakdowns[node_id].decayed_node_lost_faults == pytest.approx(
+            0.5, rel=1e-3
+        )
+        await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_im_v2_concurrent_duplicate_lease_outcomes_are_idempotent(
+    mac_compute_client: AsyncClient,
+) -> None:
+    """Concurrent submissions of the same event_id never 500 or double-count."""
+    client = mac_compute_client
+
+    async def _register(hotkey: str, fp: str) -> str:
+        ch = (
+            await client.post(
+                "/api/v1/mac-compute/challenge", json={"miner_hotkey": hotkey}
+            )
+        ).json()["challenge"]
+        report, _, nid = _make_signed_v126_report(
+            challenge=ch,
+            hardware_fingerprint=fp,
+            binary_sha256=DEFAULT_V1261_BINARY_SHA256,
+        )
+        resp = await client.post(
+            "/api/v1/mac-compute/register",
+            json={
+                "miner_hotkey": hotkey,
+                "challenge": ch,
+                "source": "standalone_miner",
+                "attestation_report": report,
+            },
+        )
+        assert resp.status_code == 201
+        return nid
+
+    node_a = await _register("hk_conc_a", "fp-conc-a")
+    node_b = await _register("hk_conc_b", "fp-conc-b")
+
+    # 1. Six concurrent identical submissions -> all 201, exactly 1 non-replay
+    identical_payload = {
+        "event_id": "evt-concurrent-same-1",
+        "node_id": node_a,
+        "lease_id": "lease-conc-1",
+        "outcome": "lease_completed",
+        "duration_seconds": 300.0,
+        "actor": "compute_router",
+    }
+    responses = await asyncio.gather(
+        *[
+            client.post(
+                "/api/v1/admin/mac-compute/lease-outcome",
+                headers=ADMIN_HEADERS,
+                json=identical_payload,
+            )
+            for _ in range(6)
+        ]
+    )
+    assert all(r.status_code == 201 for r in responses)
+    replays = [r.json()["idempotent_replay"] for r in responses]
+    assert replays.count(False) == 1
+    assert replays.count(True) == 5
+
+    node_a_after = (await client.get(f"/api/v1/mac-compute/nodes/{node_a}")).json()
+    assert node_a_after["lease_completed_count"] == 1
+
+    # 2. Concurrent conflicting submissions across two nodes -> one 201, one 409
+    conflict_responses = await asyncio.gather(
+        client.post(
+            "/api/v1/admin/mac-compute/lease-outcome",
+            headers=ADMIN_HEADERS,
+            json={
+                "event_id": "evt-concurrent-conflict-1",
+                "node_id": node_a,
+                "lease_id": "lease-conc-2",
+                "outcome": "lease_completed",
+                "actor": "compute_router",
+            },
+        ),
+        client.post(
+            "/api/v1/admin/mac-compute/lease-outcome",
+            headers=ADMIN_HEADERS,
+            json={
+                "event_id": "evt-concurrent-conflict-1",
+                "node_id": node_b,
+                "lease_id": "lease-conc-2",
+                "outcome": "lease_node_lost",
+                "actor": "compute_router",
+            },
+        ),
+    )
+    statuses = sorted(r.status_code for r in conflict_responses)
+    assert statuses == [201, 409]

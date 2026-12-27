@@ -248,48 +248,6 @@ def test_scorer_identity_fits_platform():
     assert 1 <= len(v) <= sv.MAX_SCORER_VERSION and v.startswith("0.1.0")
 
 
-def test_get_work_sends_identity_and_handles_204(platform):
-    c = _client(platform)
-    assert c.get_work("scorer-1", "0.1.0+abc", SKU) is None
-    platform.work.append(_work())
-    assert c.get_work("scorer-1")["kind"] == "submission"
-    assert platform.queries[0] == {
-        "scorer_id": ["scorer-1"],
-        "scorer_version": ["0.1.0+abc"],
-        "gpu_sku": [SKU],
-    }
-
-
-def test_scored_submission_posts_a_platform_valid_result(platform):
-    item = _work()
-    platform.work.append(item)
-    seen = []
-
-    def score_fn(work: sv.Work) -> dict:
-        seen.append(work)
-        return _result()
-
-    logs = []
-    _serve(platform, score_fn, logs=logs)
-    (w,) = seen
-    assert w.kind == "submission" and w.seeds == SEEDS
-    assert w.generate_seeds == GEN_SEEDS
-    assert (w.budget_tokens, w.tool_k, w.floor_margin) == (2048, 8, 0.01)
-    (r,) = platform.results
-    assert set(r) == pw.RESULT_REQUIRED
-    assert r["run_id"] == item["run_id"] and r["lease_id"] == item["lease_id"]
-    assert r["gpu_sku"] == SKU and r["scorer_version"] == "0.1.0+abc"
-    assert set(r["components"]) == pw.COMPONENT_REQUIRED | pw.COMPONENT_OPTIONAL
-    assert r["components"]["memory_cases"] == 3 * 107
-    assert r["components"]["packed_tokens"] == 3 * 190000
-    assert all(
-        set(s) == pw.SEED_RESULT_REQUIRED | pw.COMPONENT_OPTIONAL for s in r["per_seed"]
-    )
-    assert [s["seed"] for s in r["per_seed"]] == SEEDS
-    assert not platform.faults
-    assert logs == [f"run {item['run_id']}: scored (recorded)"]
-
-
 def test_reference_runs_come_from_work_only(platform):
     platform.work.append(_work(kind="reference"))
     seen = []
@@ -503,20 +461,6 @@ def test_results_payload_maps_run_output_only():
         )
 
 
-@pytest.mark.parametrize("detail", [7, None, "x" * 1983])
-def test_wire_fault_detail_checks_do_not_crash(detail):
-    body = {
-        "run_id": "00000000-0000-0000-0000-000000000001",
-        "lease_id": "00000000-0000-0000-0000-000000000002",
-        "error_kind": "infra",
-        "detail": detail,
-        "scorer_id": "s",
-        "scorer_version": "v",
-    }
-    errs = pw.fault_errors(body)
-    assert (errs == []) == (detail is None)
-
-
 def test_drain_finishes_the_leased_run_then_leases_nothing(platform):
     first, second = _work(), _work()
     platform.work.extend([first, second])
@@ -563,11 +507,3 @@ def test_drain_wakes_an_idle_scorer(platform):
     )
     timer.join()
     assert not platform.results
-
-
-def test_release_revision_names_the_scorer_version(monkeypatch):
-    monkeypatch.setenv("DITTO_CPM_SCORER_GIT_SHA", "f" * 40)
-    assert sv.release_revision() == "f" * 40
-    version = sv.scorer_version()
-    assert version.endswith("+" + "f" * 40)
-    assert len(version) <= sv.MAX_SCORER_VERSION

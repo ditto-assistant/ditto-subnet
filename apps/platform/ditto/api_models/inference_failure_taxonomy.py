@@ -12,14 +12,18 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
-InferenceRequestKind = Literal["chat", "embedding", "decision"]
+from ditto.api_models.inference_cost_ceiling import InferenceAllowanceWallWindow
+
+InferenceRequestKind = Literal["chat", "embedding", "decision", "seed_chat"]
 
 InferenceGateway = Literal["openrouter", "reliable", "direct", "ditto-router"]
 """Which door the call went through, derived from lane + ``fallback_phase``.
 
-Chat phase 0 is the OpenRouter aggregate route and phase 1 is the reserved
-``reliable`` route; on the embedding lane phase 0 is the direct provider call
-and phase 1 is the OpenRouter fallback. ``ditto-router`` is the dogfood lane.
+Chat and platform-billed ``seed_chat`` phase 0 use the OpenRouter aggregate
+route and phase 1 uses the reserved ``reliable`` route; on the embedding lane
+phase 0 is the direct provider call and phase 1 is the OpenRouter fallback.
+``ditto-router`` is the Ditto Router lane (dogfood chat and miner-billed
+``seed_chat``).
 """
 
 InferenceRouteBasis = Literal[
@@ -227,3 +231,8 @@ class InferenceFailureTaxonomy(BaseModel):
     confirmation_window_seconds: list[int] = []
     confirmation_lanes: list[ConfirmationFailureLaneWindow] = []
     confirmation_groups: list[ConfirmationFailureGroup] = []
+
+    # Run walls are read from the grant ledger on hour/day/week windows: a run
+    # hits a wall a few times a day, not thousands of times an hour (#3271).
+    allowance_window_seconds: list[int] = []
+    allowance_walls: list[InferenceAllowanceWallWindow] = []

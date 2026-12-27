@@ -19,7 +19,6 @@ from ditto.api_models.benchmark_contract import (
     benchmark_contracts,
 )
 from ditto.api_models.inference_concurrency_settings import InferenceConcurrencySettings
-from ditto.api_models.source_disclosure import SourceDisclosure
 from ditto.api_server.benchmark_rollout import (
     admit_stranded_previous_era_agent,
     expand_rolling_qualification,
@@ -30,6 +29,7 @@ from ditto.api_server.benchmark_rollout import (
 from ditto.api_server.config import InferenceProxyConfig
 from ditto.api_server.datapipeline import DataPipelineError, DatasetGenerator
 from ditto.api_server.dependencies import get_dataset_generator, get_session
+from ditto.api_server.dueling_season_gate import dueling_season_gate, round_schedule
 from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.api_server.generator_competition import load_settings
 from ditto.api_server.inference_concurrency_settings import settings_from_row
@@ -49,7 +49,6 @@ from ditto.db.models import (
     InferenceRoutingPolicy,
     ValidatorHeartbeat,
 )
-from ditto.db.queries.artifact_release_settings import artifact_release_policy
 from ditto.db.queries.benchmark_era_stranded import stranded_previous_era_agents
 from ditto.db.queries.benchmark_rollout import (
     MIN_SCOREABLE_BENCH_VERSION,
@@ -70,10 +69,12 @@ from ditto.db.queries.benchmark_rollout import (
     select_active_bench_version,
     supersede_open_rollout,
 )
+from ditto.db.queries.heartbeats import live_validator_fleet_supports_protocol
 from ditto.db.queries.inference_concurrency_settings import (
     latest_inference_concurrency_settings_revision,
 )
 from ditto.db.queries.retry_state import classify_agent_retry_states
+from ditto.db.queries.scores import payout_receipt_coverage
 from ditto.db.queries.stranded_admission import (
     StrandedAgentNotFoundError,
     stranded_admission_confirmation,
@@ -129,6 +130,40 @@ class AdminActiveContractRequest(BaseModel):
     actor: _Actor = "admin_api"
     confirmation: str
     expected_active_version: int
+
+
+# Heartbeat protocol 37 is the first validator release that signs a payout
+# receipt with every score (#2661). Platform gates nothing on it; the console
+# reports it so an operator can tell when a bench version's scores all carry
+# receipts and the validator-side floor is safe to set.
+PAYOUT_RECEIPT_PROTOCOL = 37
+
+
+async def _payout_receipt_coverage(
+    session: AsyncSession, *, bench_version: int
+) -> dict[str, object]:
+    """Receipt coverage of one bench version's canonical scores (#2661).
+
+    ``MIN_PAYOUT_RECEIPT_BENCH_VERSION`` is a validator constant, so readiness is
+    two facts: whether every live scorer of the version signs receipts, and
+    whether its stored scores carry them. Report-only.
+    """
+    score_rows, with_receipt = await payout_receipt_coverage(
+        session, bench_version=bench_version
+    )
+    return {
+        "bench_version": bench_version,
+        "score_rows": score_rows,
+        "score_rows_with_receipt": with_receipt,
+        "score_rows_without_receipt": score_rows - with_receipt,
+        "required_protocol": PAYOUT_RECEIPT_PROTOCOL,
+        "fleet_supports_protocol": await live_validator_fleet_supports_protocol(
+            session,
+            minimum_protocol=PAYOUT_RECEIPT_PROTOCOL,
+            bench_version=bench_version,
+            now=datetime.now(UTC),
+        ),
+    }
 
 
 def _remaining(deadline: float) -> float:
@@ -408,9 +443,8 @@ async def _dueling_start_blocker(
     """A v16+ (dueling) rollout needs a dueling season to be able to open.
 
     Every v16+ ticket leases only with a ready slice from an open dueling
-    season, and a season opens only while ``dueling_enabled`` is on, the
-    competition is not off, and the source release policy is not
-    ``disclosure = never`` (``dueling_seasons.dueling_target``). Opening the
+    season, and a season opens only while ``dueling_enabled`` is on and the
+    competition is not off (``dueling_seasons.dueling_target``). Opening the
     rollout without them would admit a cohort whose every lease answers 503,
     so the start is refused. Unlike the proxy and decision-lane blockers this
     is not about inference, so it applies on every call path.
@@ -424,13 +458,6 @@ async def _dueling_start_blocker(
             f"benchmark v{desired_version} rollout requires dueling_enabled with "
             "the generator competition on (set_generator_competition_settings); "
             "its tickets lease only with a ready dueling slice"
-        )
-    policy = await artifact_release_policy(session)
-    if policy.disclosure is SourceDisclosure.NEVER:
-        return (
-            f"benchmark v{desired_version} rollout requires a source release "
-            "policy other than disclosure = never; a dueling season cannot open "
-            "without releasing every pinned generator's source"
         )
     return None
 
@@ -472,6 +499,14 @@ async def get_rollout_control(
             capability_counts = await capable_validator_counts(
                 session, versions=[contract.version for contract in contracts]
             )
+            season_gate = await dueling_season_gate(
+                session,
+                schedule=(
+                    round_schedule(request.app.state) if request is not None else None
+                ),
+                now=datetime.now(UTC),
+                active_version=int(state["active_version"]),
+            )
     except TimeoutError as exc:
         await session.invalidate()
         raise HTTPException(
@@ -483,6 +518,18 @@ async def get_rollout_control(
             ),
         ) from exc
     active = int(state["active_version"])
+    degraded: list[str] = []
+    # Bounded on its own, before the heavy qualification loop, so a slow
+    # qualification read cannot starve it; an overrun names the section.
+    payout_coverage: dict[str, object] | None = None
+    try:
+        async with asyncio.timeout(_remaining(deadline)):
+            payout_coverage = await _payout_receipt_coverage(
+                session, bench_version=active
+            )
+    except TimeoutError:
+        await session.invalidate()
+        degraded.append("payout_receipt_coverage")
     # Above the active version AND at or above the floor. The second half is
     # not redundant when the ledger has no activation on record: `active` then
     # falls back to the floor, but a console that listed every shipped contract
@@ -493,7 +540,6 @@ async def get_rollout_control(
         for contract in contracts
         if contract.version > active and contract.version >= MIN_SCOREABLE_BENCH_VERSION
     ]
-    degraded: list[str] = []
     candidates: list[dict[str, object]] = []
     start_readiness: dict[int, tuple[bool, list[str]]] = {}
     lane_settings_cache: dict[str, InferenceConcurrencySettings] = {}
@@ -553,7 +599,7 @@ async def get_rollout_control(
         await session.invalidate()
         candidates = []
         start_readiness = {}
-        degraded = ["active_contract_candidates", "start_readiness"]
+        degraded.extend(["active_contract_candidates", "start_readiness"])
     return {
         **state,
         "contracts": [
@@ -571,6 +617,22 @@ async def get_rollout_control(
         ],
         "available_target_versions": targets,
         "active_contract_candidates": candidates,
+        "dueling_season": (
+            {
+                "bench_version": season_gate.bench_version,
+                "open": season_gate.open,
+                "next_round_epoch": season_gate.next_round_epoch,
+                "next_opens_at": (
+                    season_gate.next_opens_at.isoformat()
+                    if season_gate.next_opens_at is not None
+                    else None
+                ),
+                "scheduled": season_gate.scheduled,
+            }
+            if season_gate is not None
+            else None
+        ),
+        "payout_receipt_coverage": payout_coverage,
         "degraded_sections": degraded,
     }
 

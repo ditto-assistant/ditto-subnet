@@ -143,6 +143,7 @@ def _seed_stamps(settings: InferenceConcurrencySettings) -> dict[str, Any]:
     if not lane.enabled or lane.model is None:
         return {
             "seed_model": None,
+            "seed_billing_mode": "platform",
             "seed_prompt_microusd_per_mtok": 0,
             "seed_completion_microusd_per_mtok": 0,
             "seed_cost_ceiling_microusd": 0,
@@ -151,6 +152,7 @@ def _seed_stamps(settings: InferenceConcurrencySettings) -> dict[str, Any]:
         }
     return {
         "seed_model": lane.model,
+        "seed_billing_mode": lane.billing_mode,
         "seed_prompt_microusd_per_mtok": lane.prompt_microusd_per_mtok,
         "seed_completion_microusd_per_mtok": lane.completion_microusd_per_mtok,
         "seed_cost_ceiling_microusd": lane.cost_ceiling_microusd,

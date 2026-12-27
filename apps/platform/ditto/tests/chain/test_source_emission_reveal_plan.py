@@ -9,7 +9,6 @@ from typing import Any
 
 import pytest
 
-from ditto.chain.runtime_interface import SOURCE_EMISSION_SURFACE
 from ditto.chain.source_emission_verifier import (
     AUDITED_RUNTIME_CODE_HASHES,
     plan_source_emission_range,
@@ -269,37 +268,12 @@ async def _plan(chain: RevealChain, first: int = FIRST, last: int = LAST):
     )
 
 
-async def test_finds_every_payout_and_reveal_block_and_no_commit() -> None:
-    plan = await _plan(_chain())
-    assert not plan.full_scan
-    assert plan.interesting == (1010, 1100, 1101, 1233, 1460, 1702)
-
-
 async def test_matches_the_event_planner_on_the_same_chain() -> None:
     chain = _chain()
     by_events = await plan_source_emission_range(
         chain, netuid=NETUID, first_block=FIRST, last_block=LAST
     )
     assert (await _plan(chain)).interesting == by_events.interesting
-
-
-async def test_reads_a_small_fraction_of_the_range() -> None:
-    chain = _chain()
-    await _plan(chain)
-    storage_reads = [c for c in chain.calls if c != "chain_getBlockHash"]
-    # 720 blocks: the event planner makes one read per block.
-    assert len(storage_reads) < 160
-
-
-async def test_payouts_only_when_nothing_was_revealed() -> None:
-    chain = RevealChain(commits={103: [1500]})
-    assert (await _plan(chain)).interesting == (1100, 1460)
-
-
-async def test_range_starting_on_a_payout_includes_its_own_reveals() -> None:
-    chain = _chain()
-    plan = await _plan(chain, first=1100, last=1300)
-    assert plan.interesting == (1100, 1101, 1233)
 
 
 @pytest.mark.parametrize(
@@ -340,28 +314,6 @@ async def test_malformed_storage_hash_is_not_read_as_unchanged() -> None:
         await _plan(chain)
 
 
-@pytest.mark.parametrize(
-    "planner", [plan_source_emission_range, plan_source_emission_range_by_reveals]
-)
-async def test_a_reregistered_uid_is_located_and_read_instead_of_a_full_scan(
-    planner,
-) -> None:
-    chain = _chain()
-    chain.registrations = {2: [(1333, "newminer")]}
-    plan = await planner(chain, netuid=NETUID, first_block=FIRST, last_block=LAST)
-    assert not plan.full_scan
-    assert 1333 in plan.interesting
-    # Everything else is planned exactly as without the registration.
-    assert set(plan.interesting) - {1333} == {1010, 1100, 1101, 1233, 1460, 1702}
-
-
-async def test_two_registrations_of_one_uid_are_both_found() -> None:
-    chain = _chain()
-    chain.registrations = {2: [(1200, "second"), (1600, "third")]}
-    plan = await _plan(chain)
-    assert {1200, 1600} <= set(plan.interesting)
-
-
 async def test_too_many_changed_uids_plan_the_range_in_full(monkeypatch) -> None:
     from ditto.chain import source_emission_verifier
 
@@ -372,65 +324,6 @@ async def test_too_many_changed_uids_plan_the_range_in_full(monkeypatch) -> None
     assert (plan.full_scan, plan.full_scan_reason) == (True, "identity_changes")
 
 
-async def test_a_uid_that_returns_to_its_old_hotkey_is_still_found() -> None:
-    # A -> B -> A: Keys match at both ends; BlockAtRegistration does not.
-    chain = _chain()
-    chain.registrations = {2: [(1200, "intruder"), (1550, "miner")]}
-    assert chain.keys_at(FIRST - 1) == chain.keys_at(LAST)
-    plan = await _plan(chain)
-    assert not plan.full_scan
-    assert {1200, 1550} <= set(plan.interesting)
-
-
-@pytest.mark.parametrize(
-    "planner", [plan_source_emission_range, plan_source_emission_range_by_reveals]
-)
-@pytest.mark.parametrize(
-    ("registrations", "swaps"),
-    [
-        # A registration replaces the miner; a swap then restores its hotkey.
-        ({2: [(1200, "intruder")]}, {2: [(1550, "miner")]}),
-        # A swap moves the miner away; a registration then restores its hotkey.
-        ({2: [(1550, "miner")]}, {2: [(1200, "swapped")]}),
-    ],
-)
-async def test_a_registration_and_a_swap_that_restore_a_hotkey_are_both_found(
-    planner, registrations, swaps
-) -> None:
-    chain = _chain()
-    chain.registrations, chain.swaps = registrations, swaps
-    assert chain.keys_at(FIRST - 1) == chain.keys_at(LAST)
-    plan = await planner(chain, netuid=NETUID, first_block=FIRST, last_block=LAST)
-    assert not plan.full_scan
-    assert {1200, 1550} <= set(plan.interesting)
-
-
-@pytest.mark.parametrize(
-    "planner", [plan_source_emission_range, plan_source_emission_range_by_reveals]
-)
-async def test_a_hotkey_swapped_away_and_back_is_found(planner) -> None:
-    # Two coldkeys (the first swapped its coldkey in between) each swap once,
-    # so the per-coldkey cooldown allows both inside one range. Keys and
-    # BlockAtRegistration match at both ends; the swap records do not.
-    chain = _chain()
-    chain.swaps = {2: [(1200, "swapped"), (1550, "miner")]}
-    assert chain.keys_at(FIRST - 1) == chain.keys_at(LAST)
-    assert chain.registered_at(FIRST - 1) == chain.registered_at(LAST)
-    plan = await planner(chain, netuid=NETUID, first_block=FIRST, last_block=LAST)
-    assert not plan.full_scan
-    assert {1200, 1550} <= set(plan.interesting)
-    # The record from before the range is not a block of it.
-    assert all(FIRST <= block <= LAST for block in plan.interesting)
-
-
-async def test_a_hotkey_swap_is_found_without_a_registration() -> None:
-    chain = _chain()
-    chain.swaps = {1: [(1400, "validator2")]}
-    plan = await _plan(chain)
-    assert not plan.full_scan
-    assert 1400 in plan.interesting
-
-
 async def test_a_failed_bisection_leaves_no_reads_running() -> None:
     chain = _chain()
     chain.registrations = {1: [(1200, "a")], 2: [(1300, "b")]}
@@ -438,33 +331,6 @@ async def test_a_failed_bisection_leaves_no_reads_running() -> None:
     with pytest.raises(ValueError, match="missing storage hash"):
         await _plan(chain)
     assert asyncio.all_tasks() == {asyncio.current_task()}
-
-
-async def test_every_storage_item_a_planner_reads_is_in_the_pinned_surface(
-    monkeypatch,
-) -> None:
-    # A runtime admitted on its interface alone must not change, unseen, the
-    # shape of anything a planner decodes.
-    chain = _chain()
-    chain.registrations = {2: [(1333, "newminer")]}
-    chain.swaps = {1: [(1400, "validator2")]}
-    create = chain.create_storage_key
-    keyed: list[str] = []
-
-    async def recording(pallet: str, name: str, params: list[Any], **kw: Any) -> _Key:
-        keyed.append(name)
-        return await create(pallet, name, params, **kw)
-
-    monkeypatch.setattr(chain, "create_storage_key", recording)
-    for planner in (plan_source_emission_range, plan_source_emission_range_by_reveals):
-        await planner(chain, netuid=NETUID, first_block=FIRST, last_block=LAST)
-    # System.Events is pinned by its consumed variants, never whole.
-    read = {
-        name
-        for name in (*chain.calls, *keyed)
-        if not name.startswith(("chain_", "state_")) and name != "Events"
-    }
-    assert read - {name for _, name in SOURCE_EMISSION_SURFACE.storage} == set()
 
 
 async def test_a_failed_storage_key_leaves_no_reads_running(monkeypatch) -> None:

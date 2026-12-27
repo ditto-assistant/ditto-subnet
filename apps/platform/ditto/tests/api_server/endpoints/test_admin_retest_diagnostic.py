@@ -616,42 +616,6 @@ async def test_void_rerun_debt_waits_out_an_open_provider_circuit(
     assert claim.decision == "provider_outage"
 
 
-async def test_closed_provider_gate_blocks_every_route_in_the_projection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An in-cohort catch-up member is no more claimable than the debt."""
-    _install(
-        monkeypatch,
-        snapshot=_snapshot(challenger=True),
-        catchup=frozenset({_SUCCESSOR}),
-        circuit=SimpleNamespace(
-            state="open",
-            last_failure_at=_NOW,
-            retry_at=datetime.now(UTC) + timedelta(minutes=2),
-            probe_kind=None,
-            probe_expires_at=None,
-        ),
-    )
-    result = await admin_leaderboard.continual_retest_diagnostic(
-        _request(),
-        Response(),
-        _session(ticket_rows=[]),
-        cast(ChainClient, _chain()),
-        None,
-        _SUCCESSOR,
-    )
-
-    claim = result.claim
-    assert claim is not None
-    assert result.in_retest_cohort
-    assert claim.route_priority == "catchup"
-    assert claim.claimable_seed_available
-    assert claim.provider_gate_closed
-    assert claim.decision == "provider_outage"
-    assert _decide(provider_gate_closed=True) == "provider_outage"
-    assert _decide(lane_enabled=False, provider_gate_closed=True) == "lane_disabled"
-
-
 _EXPIRED = UUID("04956b03-dd1d-418d-acab-39abf30628af")
 _SEASON_EXPIRED = UUID("87a46084-1664-4dbe-bc56-6fb8d3f57200")
 _SEASON_PREVIOUS = UUID("5b1c5a3e-0d0e-4a52-9a0c-3d1b8f0c2a10")

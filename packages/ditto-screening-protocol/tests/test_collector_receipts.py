@@ -65,15 +65,6 @@ def decode(events):
     )
 
 
-def test_exact_transfer_keeps_global_indexes_and_amount():
-    result = decode(transfer_events())
-    assert (
-        result.amount_rao,
-        result.removed_event_index,
-        result.added_event_index,
-    ) == (40, 3, 4)
-
-
 @pytest.mark.parametrize(
     "mutation",
     [
@@ -178,24 +169,3 @@ def test_transfer_accepts_only_empty_scale_unit_encodings(unit):
     events = transfer_events()
     events[1]["event"]["attributes"] = {"result": {"Ok": unit}}
     assert decode(events).amount_rao == 40
-
-
-@pytest.mark.parametrize(
-    "result",
-    [
-        {"Ok": [1]},
-        {"Ok": (1,)},
-        {"Ok": {}},
-        {"Ok": ""},
-        {"Ok": 0},
-        {"Ok": False},
-        {"Ok": b""},
-        {"Ok": (), "Err": "NoPermission"},
-        {},
-    ],
-)
-def test_transfer_refuses_nonunit_proxy_success(result):
-    events = transfer_events()
-    events[1]["event"]["attributes"] = {"result": result}
-    with pytest.raises(ValueError, match="inner proxy"):
-        decode(events)

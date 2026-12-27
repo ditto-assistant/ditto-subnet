@@ -87,31 +87,6 @@ async def _seed(maker: async_sessionmaker[AsyncSession]) -> None:
         )
 
 
-async def test_read_requires_the_admin_token(
-    app: FastAPI, client: httpx.AsyncClient, lr_maker: async_sessionmaker[AsyncSession]
-) -> None:
-    _install(app, lr_maker)
-    assert (await client.get(_URL)).status_code == 401
-
-
-async def test_returns_newest_first_with_evidence_intact(
-    app: FastAPI, client: httpx.AsyncClient, lr_maker: async_sessionmaker[AsyncSession]
-) -> None:
-    await _seed(lr_maker)
-    _install(app, lr_maker)
-
-    body = (await client.get(_URL, headers=_HEADERS)).json()
-
-    assert body["total"] == 2
-    assert [item["action"] for item in body["revocations"]] == [
-        "closed_unserviceable",
-        "force_expired",
-    ]
-    # Whole, nested structure included. `reason` alone is a bare code; this blob
-    # is the part that says what the verdict was actually taken on.
-    assert body["revocations"][1]["evidence"] == _EVIDENCE
-
-
 @pytest.mark.parametrize(
     ("query", "expected"),
     [

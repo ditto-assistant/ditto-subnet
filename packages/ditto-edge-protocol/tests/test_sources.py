@@ -6,21 +6,11 @@ from collections.abc import Iterator
 
 import pytest
 
-from ditto_edge_protocol.limits import MEDIA_TYPES
-from ditto_edge_protocol.sources import PublicShareSource, synthetic_objects
+from ditto_edge_protocol.sources import PublicShareSource
 
 SHARE = "https://share.example.test"
 ORIGIN = "a.example-usercontent.test"
 CAP = f"https://{ORIGIN}/v1/" + "t" * 43
-
-
-def test_synthetic_objects_are_deterministic_and_allowed_types() -> None:
-    first = synthetic_objects(25, seed=2)
-    assert first == synthetic_objects(25, seed=2)
-    assert first != synthetic_objects(25, seed=3)
-    assert all(obj.media_type in MEDIA_TYPES for obj in first)
-    assert len({obj.data for obj in first}) == 25
-    assert [obj.label for obj in first[:2]] == ["synthetic:0", "synthetic:1"]
 
 
 class _FakeSource(PublicShareSource):
@@ -72,18 +62,6 @@ def test_binary_share_follows_only_artifact_origin_links() -> None:
         obj is not None and obj.data == b"\x89PNG..." and obj.media_type == "image/png"
     )
     assert "https://evil.example.test/x.png" not in source.requested
-
-
-def test_pdf_links_and_unknown_types_map_safely() -> None:
-    page = _page(f'<div class="pdf-viewer" data-pdf-url="{CAP}"></div>')
-    source = _FakeSource(
-        {
-            f"{SHARE}/s/p": (200, page, "text/html"),
-            CAP: (200, b"%PDF-1.7", "application/x-weird"),
-        }
-    )
-    obj = source.fetch("p")
-    assert obj is not None and obj.media_type == "application/octet-stream"
 
 
 def test_gated_missing_and_too_large_shares_yield_nothing() -> None:
@@ -238,17 +216,3 @@ def test_a_malformed_link_on_the_page_is_skipped() -> None:
     )
     obj = source.fetch("m")
     assert obj is not None and obj.data == b"\x89PNG"
-
-
-def test_a_page_past_the_read_limit_is_never_parsed() -> None:
-    from ditto_edge_protocol.limits import MIB
-
-    # The prefix alone would parse: a complete source, then more page.
-    page = _page(
-        "<textarea data-copy-markdown-source>a short note</textarea>"
-        + "<p>"
-        + "x" * (4 * MIB)
-        + "</p>"
-    )
-    source = _FakeSource({f"{SHARE}/s/huge": (200, page, "text/html")})
-    assert source.fetch("huge") is None

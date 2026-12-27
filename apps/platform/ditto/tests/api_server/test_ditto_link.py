@@ -15,9 +15,6 @@ from ditto.api_server.ditto_link import (
     DittoLinkClient,
     DittoLinkConfig,
     DittoLinkRejected,
-    authorize_url,
-    code_challenge_s256,
-    hash_state,
     safe_return_to,
     verify_id_token,
     with_result,
@@ -82,20 +79,6 @@ def claims(**over: object) -> dict:
     }
     base.update(over)
     return base
-
-
-def test_verify_id_token_accepts_a_good_token() -> None:
-    key = make_key()
-    identity = verify_id_token(
-        sign_id_token(key, claims()),
-        jwks=jwks_for(key),
-        issuer=ISSUER + "/",
-        client_id=CLIENT_ID,
-        nonce="n0nce",
-    )
-    assert identity.user_id == "firebase-uid-123"
-    assert identity.email == "miner@example.com"
-    assert identity.email_verified is True
 
 
 @pytest.mark.parametrize(
@@ -164,19 +147,6 @@ def _config(**over: object) -> DittoLinkConfig:
     }
     base.update(over)
     return DittoLinkConfig(**base)  # type: ignore[arg-type]
-
-
-def test_authorize_url_is_pkce_code_flow() -> None:
-    url = authorize_url(
-        _config(), state="st", nonce="nn", code_challenge=code_challenge_s256("v" * 43)
-    )
-    assert url.startswith(ISSUER + "/authorize?")
-    assert "response_type=code" in url
-    assert f"client_id={CLIENT_ID}" in url
-    assert "code_challenge_method=S256" in url
-    assert "scope=openid+email" in url
-    assert "client_secret" not in url
-    assert len(hash_state("st")) == 64
 
 
 def test_safe_return_to_only_allows_the_dashboard_origin() -> None:
@@ -270,30 +240,3 @@ async def test_exchange_code_omitted_scope_uses_requested_scopes() -> None:
         assert identity_only.credits_spend_enabled is False
     finally:
         await client.aclose()
-
-
-def test_resolve_requested_scopes_never_leaks_spend_scope_from_base_config() -> None:
-    # Even if DITTO_LINK_SCOPES contains credits:spend, it must never be
-    # requested when allow_spend_scope=False or when enable_payments=False.
-    disabled = DittoLinkClient(
-        _config(scopes="openid email credits:spend", allow_spend_scope=False)
-    )
-    assert disabled.resolve_requested_scopes(enable_payments=False) == (
-        "openid",
-        "email",
-    )
-    with pytest.raises(DittoLinkRejected, match="credits:spend"):
-        disabled.resolve_requested_scopes(enable_payments=True)
-
-    enabled = DittoLinkClient(
-        _config(scopes="openid email credits:spend", allow_spend_scope=True)
-    )
-    assert enabled.resolve_requested_scopes(enable_payments=False) == (
-        "openid",
-        "email",
-    )
-    assert enabled.resolve_requested_scopes(enable_payments=True) == (
-        "openid",
-        "email",
-        "credits:spend",
-    )

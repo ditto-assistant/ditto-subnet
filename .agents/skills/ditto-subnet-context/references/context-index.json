@@ -638,7 +638,7 @@
     {
       "id": "research-adapters",
       "title": "Datagen research and third-party benchmark adapters",
-      "keywords": ["research", "datagen", "longmemeval", "openclaw", "hermes", "adapter", "calibration", "baseline", "provider study"],
+      "keywords": ["research", "datagen", "longmemeval", "hermes", "adapter", "calibration", "baseline", "provider study"],
       "summary": "Research data, calibration evidence, and third-party adapters live beside DittoBench but outside production score semantics unless deliberately promoted.",
       "skills": ["ditto-subnet-benchmark"],
       "owns": ["research/dittobench-datagen", "services/dittobench-api/integrations", "services/dittobench-api/docs"],

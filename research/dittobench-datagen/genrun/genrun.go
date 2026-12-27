@@ -30,6 +30,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ditto-assistant/dittobench-datagen/challenge"
@@ -228,14 +229,25 @@ func (l Local) Build(ctx context.Context, srcDir string) (Program, error) {
 }
 
 type localProgram struct {
+	mu            sync.Mutex
 	dir, bin, sum string
 	limits        Limits
 }
 
 func (p *localProgram) SHA256() string { return p.sum }
-func (p *localProgram) Close() error   { return os.RemoveAll(p.dir) }
+func (p *localProgram) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return os.RemoveAll(p.dir)
+}
 
 func (p *localProgram) Generate(ctx context.Context, req challenge.GenerateRequest) ([]byte, error) {
+	// Local runs share p.dir as cwd/HOME/TMPDIR (unlike Docker, which mounts a
+	// fresh tmpfs per container); serialize concurrent calls on one localProgram
+	// so two parallel columns using the same cached local binary never clobber
+	// each other's scratch files.
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	gctx, cancel := context.WithTimeout(ctx, p.limits.GenerateTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(gctx, p.bin)

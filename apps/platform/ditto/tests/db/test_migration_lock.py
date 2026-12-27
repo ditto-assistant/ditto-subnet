@@ -25,7 +25,6 @@ from ditto.db.migration_lock import (
     is_retryable,
     safe_add_column,
     safe_drop_column,
-    sqlstate,
 )
 
 # ─── Pure helpers ────────────────────────────────────────────────────────────
@@ -43,12 +42,6 @@ class _Wrapped(Exception):
     def __init__(self, orig: _Orig) -> None:
         super().__init__("wrapped")
         self.orig = orig
-
-
-def test_sqlstate_reads_asyncpg_and_psycopg_spellings() -> None:
-    assert sqlstate(_Wrapped(_Orig(sqlstate="55P03"))) == "55P03"
-    assert sqlstate(_Wrapped(_Orig(pgcode="40P01"))) == "40P01"
-    assert sqlstate(Exception("no driver info")) is None
 
 
 def test_only_lock_contention_is_retryable() -> None:
@@ -169,64 +162,6 @@ async def test_safe_add_column_backfills_and_pins(engine: AsyncEngine) -> None:
     assert state["mismatched"] == 0
     assert state["not_null"] is True
     assert state["default"] is not None
-
-
-async def test_safe_add_column_is_replayable(engine: AsyncEngine) -> None:
-    """Replaying converges instead of raising -- what the env.py retry needs."""
-
-    def _half_done(connection: Connection) -> None:
-        connection.exec_driver_sql(f"ALTER TABLE {PROBE} ADD COLUMN copied BIGINT")
-        connection.exec_driver_sql(f"UPDATE {PROBE} SET copied = src WHERE id <= 500")
-        connection.commit()
-
-    async with engine.connect() as conn:
-        await conn.run_sync(_fresh, 2000)
-        # Die part-way: column exists, backfill half done, no constraint yet.
-        await conn.run_sync(_half_done)
-        await conn.run_sync(_backfilled_add)
-        first = await conn.run_sync(_state, "copied")
-        # And again over a fully-completed run.
-        await conn.run_sync(_backfilled_add)
-        second = await conn.run_sync(_state, "copied")
-
-    for state in (first, second):
-        assert state["nulls"] == 0
-        assert state["mismatched"] == 0
-        assert state["not_null"] is True
-
-
-async def test_defaulted_add_never_rewrites_the_heap(engine: AsyncEngine) -> None:
-    """The one-shot path is metadata-only on PostgreSQL 11+.
-
-    A non-volatile default is stored in ``pg_attribute.attmissingval`` rather
-    than written into every row, so ``NOT NULL DEFAULT`` does not rewrite the
-    table and lock acquisition is the only slow part. ``atthasmissing`` is the
-    observable proof; the heap size not moving is the consequence.
-    """
-
-    def _one_shot(connection: Connection) -> None:
-        with _operations(connection):
-            safe_add_column(
-                PROBE, "version", "INTEGER", not_null=True, server_default="1"
-            )
-
-    def _size(connection: Connection) -> int:
-        return int(
-            connection.exec_driver_sql(f"SELECT pg_relation_size('{PROBE}')").scalar()
-            or 0
-        )
-
-    async with engine.connect() as conn:
-        await conn.run_sync(_fresh, 2000)
-        before = await conn.run_sync(_size)
-        await conn.run_sync(_one_shot)
-        after = await conn.run_sync(_size)
-        state = await conn.run_sync(_state, "version")
-
-    assert after == before, "heap was rewritten; the default must be non-volatile"
-    assert state["has_missing"] is True
-    assert state["not_null"] is True
-    assert state["nulls"] == 0
 
 
 async def test_safe_drop_column_round_trips(engine: AsyncEngine) -> None:

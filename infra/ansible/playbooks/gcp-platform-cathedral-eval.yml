@@ -1,0 +1,20 @@
+---
+# Cathedral eval worker on the Platform app VMs (workers/cathedral-eval).
+# Disabled by default: with cathedral_eval_enabled false this play stops the
+# unit and removes its credential files. To enable, set in host_vars:
+#   cathedral_eval_enabled: true
+#   cathedral_eval_hotel_id: <dedicated SEV-SNP hotel id>
+# after the VM identity can read CATHEDRAL_API_KEY and the worker token secret.
+#
+#   GCP_OSLOGIN_USER=... ansible-playbook -i infra/ansible/inventory/gcp.yml \
+#     infra/ansible/playbooks/gcp-platform-cathedral-eval.yml --limit ditto-platform-prod
+- ansible.builtin.import_playbook: require-hosts.yml
+  vars:
+    required_group: role_platform_app
+
+- name: Converge the Cathedral eval worker
+  hosts: role_platform_app
+  become: true
+  gather_facts: false
+  roles:
+    - cathedral_eval_worker

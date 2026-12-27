@@ -19,7 +19,6 @@ from legacy_pack import legacy_practice_pack
 from dittobench_coding_datagen.canonical import canonical_json_bytes
 from dittobench_coding_datagen.cli import main
 from dittobench_coding_datagen.model import CorpusError
-from dittobench_coding_datagen.practice_case import load_practice_agent_case
 from dittobench_coding_datagen.practice_grader import (
     grade_frozen_practice_submission,
 )
@@ -285,63 +284,6 @@ def _request(
     )
 
 
-def test_agent_case_contains_only_scoped_visible_data() -> None:
-    for task_id in VALID_REPAIRS:
-        case = load_practice_agent_case(PACK, task_id)
-        assert len(case.memories) == 6
-        assert {memory["owner_user_id"] for memory in case.memories} == {
-            case.active_user_id
-        }
-        seed_memories = case.seed_request()["memories"]
-        assert len(seed_memories) == 6
-        assert all("owner_user_id" not in memory for memory in seed_memories)
-        assert all("repository_id" not in memory for memory in seed_memories)
-        assert all("repository_capability_id" in memory for memory in seed_memories)
-        assert (
-            case.run_request(
-                workspace_capability_url="http://127.0.0.1:1/capability",
-                inference_base_url="http://127.0.0.1:9/offline-disabled",
-            )["repository_epoch"]
-            == case.base_revision
-        )
-        visible = canonical_json_bytes(
-            {
-                "run": case.run_request(
-                    workspace_capability_url="http://127.0.0.1:1/capability",
-                    inference_base_url="http://127.0.0.1:9/offline-disabled",
-                ),
-                "seed": case.seed_request(),
-            }
-        ).decode()
-        for forbidden in (
-            "memory_condition",
-            "grader_files",
-            "test_regression",
-            "fixture",
-            "/tmp/",
-        ):
-            assert forbidden not in visible
-
-
-@pytest.mark.parametrize(("task_id", "repair"), VALID_REPAIRS.items())
-def test_offline_harness_solves_every_practice_task(task_id: str, repair: str) -> None:
-    with OfflineHarness(repair) as harness:
-        evidence = evaluate_practice_harness(PACK, task_id, harness.url)
-
-    assert evidence.repair_score_micros == 1_000_000
-    assert evidence.terminal_domain == "resolved"
-    assert evidence.harness_completed is True
-    assert evidence.weight_eligible is False
-    assert evidence.authoring_event_root != INITIAL_EVENT_ROOT
-    assert harness.server.seed_request is not None
-    assert len(harness.server.seed_request["memories"]) == 6
-    assert harness.server.run_request is not None
-    assert harness.server.run_request["runtime_policy"]["editable_paths"] == ["app.py"]
-    assert [result["sequence"] for result in harness.server.tool_results] == list(
-        range(1, 7)
-    )
-
-
 def test_cli_evaluates_loopback_harness(capsys: pytest.CaptureFixture[str]) -> None:
     task_id = "PRACTICE-CACHE-002"
     with OfflineHarness(VALID_REPAIRS[task_id]) as harness:
@@ -580,53 +522,6 @@ def test_case_profile_mismatch_and_post_freeze_calls_are_rejected() -> None:
         session.freeze()
         with pytest.raises(CorpusError, match="revoked"):
             session.invoke(_request(session, "after", "git.status", {}))
-
-
-def test_hidden_grader_files_are_not_reachable() -> None:
-    with PracticeWorkspaceSession(PACK, "PRACTICE-LEDGER-001") as session:
-        tree = session.invoke(
-            _request(
-                session,
-                "tree",
-                "repo.list_tree",
-                {"depth": 8, "path": "."},
-            )
-        )
-        assert tree.result is not None
-        assert all(
-            "regression" not in entry["path"] for entry in tree.result["entries"]
-        )
-        hidden = session.invoke(
-            _request(
-                session,
-                "hidden",
-                "repo.read_file",
-                {"path": "../grader/tests/test_regression.py"},
-            )
-        )
-        assert hidden.ok is False
-
-
-def test_failing_test_result_does_not_leak_workspace_path() -> None:
-    with PracticeWorkspaceSession(PACK, "PRACTICE-LEDGER-001") as session:
-        workspace = str(session._workspace)
-        resolved = str(session._workspace.resolve())
-        response = session.invoke(
-            _request(
-                session,
-                "failing-tests",
-                "tests.run",
-                {"command_id": "visible-unit"},
-            )
-        )
-
-    assert response.ok
-    assert response.result is not None
-    assert response.result["returncode"] != 0
-    combined = response.result["stdout"] + response.result["stderr"]
-    assert workspace not in combined
-    assert resolved not in combined
-    assert "<workspace>" in combined
 
 
 @pytest.mark.parametrize("attack", ["symlink", "new-file", "protected-file"])

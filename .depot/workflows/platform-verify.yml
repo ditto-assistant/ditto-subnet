@@ -95,7 +95,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
 
@@ -115,6 +115,7 @@ jobs:
           uv sync --locked --group dev --group browser --python 3.12
           --reinstall-package ditto-screening-protocol
           --reinstall-package ditto-edge-protocol
+          --reinstall-package ditto-cathedral-attestation
 
       - name: ruff format check
         run: uv run ruff format --check .
@@ -173,7 +174,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
 
@@ -187,6 +188,7 @@ jobs:
           uv sync --locked --group dev --group browser --python 3.12
           --reinstall-package ditto-screening-protocol
           --reinstall-package ditto-edge-protocol
+          --reinstall-package ditto-cathedral-attestation
 
       - name: Install Chromium for the GitHub OAuth browser regression
         # The conftest pins the browser regression to shard 0.
@@ -273,7 +275,7 @@ jobs:
           DITTO_REQUIRE_BROWSER: "1"
           DITTO_UPLOAD_PAYMENT_ADDRESS: 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
           PYLON_URL: http://127.0.0.1:1
-          PYLON_OPEN_ACCESS_TOKEN: ci-no-chain
+          PYLON_OPEN_ACCESS_TOKEN: ci-fixture-no-chain-token-000000
           STORAGE_ENDPOINT_URL: http://localhost:9000
           STORAGE_ACCESS_KEY: minio
           STORAGE_SECRET_KEY: miniominio
@@ -293,7 +295,7 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.22.1
           cache: npm

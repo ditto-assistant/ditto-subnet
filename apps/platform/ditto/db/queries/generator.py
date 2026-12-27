@@ -344,7 +344,12 @@ async def lock_next_runnable_submission(
 ) -> GeneratorSubmission | None:
     """The unqualified active submission whose qualification is most overdue:
     unleased past ``next_run_at``, or leased with an expired lease. Row-locked
-    and skipped by concurrent callers."""
+    and skipped by concurrent callers.
+
+    The public default generator is prioritized ahead of miner submissions so
+    an operator default upgrade qualifies immediately and does not wait behind
+    slow miner runs while a dueling season is waiting on it.
+    """
     return await session.scalar(
         select(GeneratorSubmission)
         .where(
@@ -359,7 +364,11 @@ async def lock_next_runnable_submission(
                 GeneratorSubmission.lease_expires_at <= now,
             ),
         )
-        .order_by(GeneratorSubmission.next_run_at, GeneratorSubmission.submitted_at)
+        .order_by(
+            GeneratorSubmission.public_default.desc(),
+            GeneratorSubmission.next_run_at,
+            GeneratorSubmission.submitted_at,
+        )
         .limit(1)
         .with_for_update(skip_locked=True)
     )
@@ -595,7 +604,8 @@ async def claimed_fingerprints(
     fingerprints: Sequence[str],
     exclude_round_index: int | None = None,
 ) -> list[str]:
-    """Fingerprints an earlier scored round (or legacy scored run) holds."""
+    """Fingerprints an earlier scored round, single pass or legacy scored run
+    holds."""
     if not fingerprints:
         return []
     wanted = list(fingerprints)
@@ -633,8 +643,33 @@ async def claimed_fingerprints(
         rounds = rounds.where(
             GeneratorRoundCaseVerdict.round_index != exclude_round_index
         )
-    rows = await session.scalars(legacy.union(rounds))
-    return sorted(set(rows))
+    rows = set(await session.scalars(legacy.union(rounds)))
+    rows.update(await session.scalars(_SINGLE_PASS_CLAIMS, {"wanted": wanted}))
+    return sorted(rows)
+
+
+# A single-pass batch keeps its verdicts on its own row, not in a verdict table.
+# A pass that was set aside to be measured again claims nothing from its rerun.
+_SINGLE_PASS_CLAIMS = text(
+    """
+    SELECT DISTINCT kase->>'fingerprint'
+    FROM generator_prescreens batch
+    CROSS JOIN LATERAL jsonb_array_elements(batch.score->'columns') scored
+    JOIN LATERAL jsonb_array_elements(batch.columns) held
+      ON held->>'column_id' = scored->>'column_id'
+    JOIN generator_submissions sub
+      ON sub.submission_id = (held->>'submission_id')::uuid
+      AND sub.status <> 'rejected'
+      AND batch.prescreen_index
+        IN (sub.single_pass_index, sub.single_pass_first_index)
+    CROSS JOIN LATERAL jsonb_array_elements(scored->'pack'->'cases') kase
+    WHERE batch.kind = 'single_pass' AND batch.status = 'scored'
+      AND jsonb_typeof(batch.score) = 'object'
+      AND scored->'pack'->>'status' = 'scored'
+      AND kase->>'status' NOT IN ('duplicate', 'insufficient_panel')
+      AND kase->>'fingerprint' = ANY(:wanted)
+    """
+)
 
 
 # --- listings --------------------------------------------------------------

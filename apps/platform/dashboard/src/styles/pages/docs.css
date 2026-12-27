@@ -1,0 +1,515 @@
+/* Subnet documentation (/docs). Same tokens, hairlines and table cadence as
+   the PoPI page, with a section rail beside a single reading column. */
+
+.docs-page {
+  max-width: 1120px;
+}
+
+.docs-layout {
+  display: grid;
+  grid-template-columns: 216px minmax(0, 1fr);
+  gap: 48px;
+  align-items: start;
+}
+
+/* ── Rail: search, sections, and the topics of the open section ─────────── */
+.docs-rail {
+  position: sticky;
+  top: 24px;
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  /* Room for the focus ring, which a scroll container would clip. */
+  padding: 3px;
+}
+
+.docs-search {
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.docs-search:focus {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.docs-nav {
+  margin-top: 16px;
+}
+
+.docs-nav ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.docs-nav a {
+  display: block;
+  padding: 6px 0;
+  color: var(--text-dim);
+  text-decoration: none;
+  font-size: 14px;
+  line-height: 1.35;
+}
+
+.docs-nav a:hover {
+  color: var(--text);
+}
+
+.docs-nav a[aria-current="page"] {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.docs-nav .docs-toc {
+  margin: 2px 0 10px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border);
+}
+
+.docs-toc button {
+  display: block;
+  width: 100%;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+}
+
+.docs-toc button:hover {
+  color: var(--text);
+}
+
+/* ── Reading column ─────────────────────────────────────────────────────── */
+.docs-main p,
+.docs-main li {
+  max-width: 68ch;
+  line-height: 1.6;
+}
+
+.docs-main a:not(.btn) {
+  color: var(--accent);
+  text-underline-offset: 3px;
+}
+
+.docs-main code {
+  font-family: var(--mono);
+  font-size: 0.88em;
+  overflow-wrap: anywhere;
+}
+
+.docs-article-head h2,
+.docs-results-title {
+  margin: 0;
+  font: 800 26px/1.15 var(--display);
+  letter-spacing: -0.02em;
+}
+
+.docs-article-head p {
+  margin: 8px 0 24px;
+  color: var(--text-dim);
+}
+
+.docs-block {
+  border-top: 1px solid var(--border);
+  padding: 24px 0;
+}
+
+.docs-block h3 {
+  margin: 0 0 12px;
+  font-size: 19px;
+  line-height: 1.3;
+}
+
+/* Focus lands here only to move a screen reader; the scroll shows where. */
+.docs-block h3:focus {
+  outline: none;
+}
+
+.docs-block > :last-child {
+  margin-bottom: 0;
+}
+
+.docs-block ul,
+.docs-block ol {
+  margin: 12px 0;
+  padding-left: 22px;
+}
+
+.docs-block li + li {
+  margin-top: 6px;
+}
+
+.docs-questions {
+  border-top: 1px solid var(--border);
+  padding-top: 24px;
+}
+
+.docs-questions-title {
+  margin: 0 0 12px;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.docs-questions .docs-block {
+  border-top: 0;
+  padding: 0 0 20px;
+}
+
+.docs-questions .docs-block h3 {
+  margin-bottom: 6px;
+  font-size: 16px;
+}
+
+/* ── Tables ─────────────────────────────────────────────────────────────── */
+.docs-table-scroll {
+  overflow-x: auto;
+  margin: 14px 0;
+}
+
+.docs-table {
+  width: 100%;
+  /* The board's global table min-width would push columns out of this column. */
+  min-width: 0;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 14px;
+}
+
+.docs-table caption:not(.visually-hidden) {
+  padding-bottom: 6px;
+  color: var(--text-dim);
+  font-size: 12px;
+  text-align: left;
+}
+
+.docs-table th,
+.docs-table td {
+  padding: 10px 16px 10px 0;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+}
+
+.docs-table th:last-child,
+.docs-table td:last-child {
+  padding-right: 0;
+}
+
+.docs-table tbody tr:last-child > * {
+  border-bottom: 0;
+}
+
+.docs-table thead th {
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.docs-table tbody th {
+  font-weight: 600;
+}
+
+.docs-table .num {
+  text-align: right;
+}
+
+.docs-table small,
+.docs-facts small {
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.docs-table .docs-nowrap {
+  white-space: nowrap;
+}
+
+.docs-cell-note {
+  display: block;
+}
+
+.docs-cell-note::first-letter {
+  text-transform: uppercase;
+}
+
+/* ── Live readouts ──────────────────────────────────────────────────────── */
+.docs-live {
+  margin: 16px 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elev);
+}
+
+.docs-live > :first-child {
+  margin-top: 0;
+}
+
+.docs-live > :last-child {
+  margin-bottom: 0;
+}
+
+.docs-live-title {
+  font-weight: 600;
+}
+
+.docs-live summary {
+  cursor: pointer;
+}
+
+.docs-live-source,
+.docs-live-status {
+  margin: 12px 0 0;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.docs-live-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--good);
+  vertical-align: 1px;
+}
+
+.docs-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px 32px;
+  margin: 0;
+}
+
+.docs-facts dt {
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.docs-facts dd {
+  margin: 4px 0 0;
+  font-size: 17px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Callouts and code ──────────────────────────────────────────────────── */
+.docs-callout {
+  margin: 14px 0;
+  padding: 16px 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-elev);
+}
+
+.docs-callout.danger {
+  border-color: var(--danger);
+}
+
+.docs-callout strong {
+  font-size: 16px;
+}
+
+.docs-callout.danger strong {
+  color: var(--danger);
+}
+
+.docs-callout p {
+  margin: 6px 0 0;
+}
+
+.docs-callout .btn {
+  margin-top: 14px;
+}
+
+.docs-code {
+  margin: 14px 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.docs-code figcaption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 8px 6px 14px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.docs-code figcaption button {
+  flex: none;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.docs-code figcaption button:hover {
+  background: var(--bg-elev-2);
+}
+
+.docs-code pre {
+  margin: 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.docs-code pre code {
+  overflow-wrap: normal;
+}
+
+/* ── Search results and pager ───────────────────────────────────────────── */
+.docs-results {
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0;
+}
+
+.docs-results li {
+  padding: 14px 0;
+  border-top: 1px solid var(--border);
+}
+
+.docs-results a {
+  font-weight: 600;
+}
+
+.docs-results small {
+  margin-left: 10px;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.docs-results p {
+  margin: 4px 0 0;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.docs-pager {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border);
+}
+
+.docs-pager a {
+  text-decoration: none;
+}
+
+.docs-pager .next {
+  text-align: right;
+}
+
+.docs-pager small {
+  display: block;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+@media (max-width: 960px) {
+  .docs-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+  }
+
+  .docs-rail {
+    position: static;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .docs-search {
+    /* 16px stops iOS from zooming the page on focus. */
+    font-size: 16px;
+  }
+
+  .docs-nav > ul {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 16px;
+  }
+
+  .docs-nav .docs-toc {
+    display: none;
+  }
+
+  .docs-nav a {
+    padding: 9px 0;
+  }
+
+  /* Results sit right under the field instead of below the section list. */
+  .docs-page.searching .docs-nav {
+    display: none;
+  }
+
+  .docs-page .docs-table {
+    font-size: 13px;
+  }
+
+  .docs-page .docs-table th,
+  .docs-page .docs-table td {
+    padding-right: 12px;
+  }
+}
+
+@media (max-width: 640px) {
+  .docs-page .docs-table th,
+  .docs-page .docs-table td {
+    padding-right: 8px;
+  }
+
+  /* Reference tables are a name and a sentence or two; three narrow columns
+     would break every code name, so each row reads as a short entry. */
+  .docs-table.stack thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .docs-table.stack,
+  .docs-table.stack caption,
+  .docs-table.stack tbody,
+  .docs-table.stack tr,
+  .docs-table.stack tbody th,
+  .docs-table.stack td {
+    display: block;
+  }
+
+  .docs-table.stack tr {
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .docs-page .docs-table.stack tbody th,
+  .docs-page .docs-table.stack td {
+    padding: 2px 0;
+    border: 0;
+    font-size: 14px;
+  }
+}

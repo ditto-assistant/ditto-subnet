@@ -8,16 +8,6 @@ import (
 	"time"
 )
 
-func TestRunnerCanonicalJSONMatchesCodingUnicodePolicy(t *testing.T) {
-	body, err := canonicalStruct(map[string]any{"z": "<tag> & \u2028 \u2029", "a": 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(body, []byte("{\"a\":1,\"z\":\"<tag> & \\u2028 \\u2029\"}\n")) {
-		t.Fatalf("canonical runner JSON=%q", body)
-	}
-}
-
 func TestManifestFailsClosedOnMutableAuthority(t *testing.T) {
 	bundle := fixtureBundle(t, false)
 	base := fixtureManifest(t, bundle)

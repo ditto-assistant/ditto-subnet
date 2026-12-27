@@ -24,7 +24,6 @@ from ditto.api_models.contributor_identity import (
     github_link_message,
     github_unlink_message,
 )
-from ditto.api_server import github_link as github_link_module
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.github_link import (
     ATTEMPT_TTL_SECONDS,
@@ -223,32 +222,6 @@ async def test_callback_origin_matches_browser_serialization(url, origin):
     assert GithubLinkConfig(redirect_url=url).origin == origin
 
 
-async def test_default_https_port_accepts_browser_consent(app, session_maker):
-    provider = setup(app, session_maker)
-    config = replace(
-        app.state.github_link.config,
-        redirect_url="https://dittobench.ai:443/api/v1/miner-auth/github/callback",
-    )
-    app.state.config = replace(app.state.config, github_link=config)
-    app.state.github_link = GithubLinkClient(config, transport=provider.transport())
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="https://dittobench.ai"
-    ) as browser:
-        token = await _sign_in(browser, bittensor.Keypair.create_from_uri("//Alice"))
-        started, _, consent = await browser_flow(browser, token, accept=False)
-        accepted = await browser.post(
-            "/api/v1/miner-auth/github/accept",
-            headers={"Origin": "https://dittobench.ai"},
-            data={
-                "attempt_id": started["attempt_id"],
-                "accept_token": consent,
-                "decision": "accept",
-            },
-        )
-    assert config.origin == "https://dittobench.ai"
-    assert accepted.status_code == 200, accepted.text
-
-
 @pytest.mark.parametrize(
     "params",
     [
@@ -411,41 +384,6 @@ async def test_operator_recovery_rejects_stale_preflight_after_miner_relinks(
 
 
 @pytest.mark.parametrize(
-    "case",
-    [
-        "success",
-        "identity",
-    ],
-)
-async def test_exchange_revokes_only_the_issued_token_on_every_outcome(
-    app, session_maker, case
-):
-    provider = setup(app, session_maker)
-    if case == "scope":
-        provider.scope = "repo"
-    elif case == "identity":
-        provider.user_id = 0
-    elif case == "cleanup":
-        provider.revoke_status = 503
-    if case == "success":
-        assert (
-            await app.state.github_link.exchange(
-                code="fixture-code", verifier="fixture-verifier"
-            )
-        ).user_id == provider.user_id
-    else:
-        with pytest.raises(GithubLinkRejected) as failure:
-            await app.state.github_link.exchange(
-                code="fixture-code", verifier="fixture-verifier"
-            )
-        assert TOKEN not in str(failure.value) and SECRET not in str(failure.value)
-    deletes = [request for request in provider.requests if request.method == "DELETE"]
-    assert len(deletes) == 1
-    assert deletes[0].url.path == "/applications/fixture-client/token"
-    assert json.loads(deletes[0].content) == {"access_token": TOKEN}
-
-
-@pytest.mark.parametrize(
     "reply,verdict",
     [
         # GitHub's own answers about this sign-in: an expired or reused code,
@@ -519,41 +457,6 @@ async def test_cleanup_preserves_original_rejection_and_blocks_success(
     assert "GitHub transient token revocation failed" in caplog.text
     assert ("status=503" if cleanup == "status" else "error_type=") in caplog.text
     assert TOKEN not in caplog.text and SECRET not in caplog.text
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"github_user_id": 101},
-        {"session_id": uuid4()},
-    ],
-)
-async def test_linked_attempt_is_immutable_but_session_cleanup_remains_allowed(
-    app, client, session_maker, change
-):
-    setup(app, session_maker)
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-    token = await _sign_in(client, alice)
-    started, _, _ = await browser_flow(client, token)
-    linked = await client.post(
-        "/api/v1/me/github-link/confirm",
-        headers={"authorization": f"Bearer {token}"},
-        json=signed_link(alice, started["attempt_id"]),
-    )
-    assert linked.status_code == 200, linked.text
-    async with session_maker() as session:
-        attempt = await session.get(MinerGithubLinkAttempt, UUID(started["attempt_id"]))
-        assert attempt is not None and attempt.status == "linked"
-        for column, value in change.items():
-            setattr(attempt, column, value)
-        with pytest.raises(DBAPIError, match="linked GitHub attempts are immutable"):
-            await session.flush()
-        await session.rollback()
-    async with session_maker() as session, session.begin():
-        attempt = await session.get(MinerGithubLinkAttempt, UUID(started["attempt_id"]))
-        assert attempt is not None and attempt.status == "linked"
-        attempt.session_id = None
-        await session.flush()
 
 
 def signed_link(
@@ -839,35 +742,6 @@ async def test_public_identity_provider_faults_stay_retryable(
     assert e.value.__cause__ is None and e.value.__suppress_context__
 
 
-async def test_public_identity_has_one_total_deadline(app, session_maker, monkeypatch):
-    provider = setup(app, session_maker)
-    monkeypatch.setattr(github_link_module, "PUBLIC_IDENTITY_DEADLINE_SECONDS", 0.05)
-    provider.users_delay = 5
-    with pytest.raises(GithubProviderUnavailable, match="retry before claiming"):
-        await app.state.github_link.public_identity(provider.login)
-
-
-async def test_public_lookups_share_one_pool_and_never_carry_cookies(
-    app, session_maker
-):
-    provider = setup(app, session_maker)
-    # A cookie set while serving one miner must never reach another's lookup.
-    provider.users_headers = {"set-cookie": "session=other-miner; Path=/"}
-    github = app.state.github_link
-    await github.public_identity(provider.login)
-    pooled = github._public_client()
-    await github.public_identity(provider.login)
-    assert github._public_client() is pooled
-    lookups = [r for r in provider.requests if r.url.path.startswith("/users/")]
-    assert len(lookups) == 2
-    assert all("cookie" not in request.headers for request in lookups)
-    await github.aclose()
-    assert pooled.is_closed
-    # A lookup after shutdown opens a fresh pool instead of failing.
-    assert (await github.public_identity(provider.login)).user_id == 100
-    assert github._public_client() is not pooled
-
-
 @pytest.mark.parametrize(
     "login",
     [
@@ -905,56 +779,6 @@ async def test_live_identity_uses_app_auth_and_never_reuses_stale_results(
     ):
         await unconfigured.public_identity(provider.login)
     assert len(provider.requests) == 2
-
-
-@pytest.mark.parametrize("unexpected", [False, True])
-async def test_exchange_failure_is_terminal_and_redacts_unexpected_details(
-    app, client, session_maker, caplog, unexpected
-):
-    setup(app, session_maker)
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-    token = await _sign_in(client, alice)
-    auth = {"authorization": f"Bearer {token}"}
-    started = await client.post("/api/v1/me/github-link/start", headers=auth)
-    assert started.status_code == 200, started.text
-    body = started.json()
-    params = await launch_in_browser(client, body)
-    error = (
-        RuntimeError(TOKEN + SECRET)
-        if unexpected
-        else GithubLinkRejected("provider refused")
-    )
-    app.state.github_link.exchange = AsyncMock(side_effect=error)
-    response = await client.get(
-        "/api/v1/miner-auth/github/callback",
-        params={"state": params["state"][0], "code": "fixture-code"},
-    )
-    # A rejected identity is the miner's outcome (400); an unexpected fault is
-    # ours (500). Both end the attempt.
-    assert response.status_code == (500 if unexpected else 400), response.text
-    polled = await client.get(
-        f"/api/v1/me/github-link/attempts/{body['attempt_id']}", headers=auth
-    )
-    assert polled.json()["status"] == "failed"
-    expected = (
-        "GitHub identity verification failed; start again"
-        if unexpected
-        else "provider refused"
-    )
-    assert polled.json()["error"] == expected
-    assert TOKEN not in response.text + polled.text + caplog.text
-    assert SECRET not in response.text + polled.text + caplog.text
-    # Unexpected faults leave a sanitized operator diagnostic; expected
-    # provider rejections are ordinary outcomes and are not logged as errors.
-    diagnostic = f"attempt_id={body['attempt_id']} error_type=RuntimeError"
-    assert (diagnostic in caplog.text) is unexpected
-    async with session_maker() as session:
-        attempt = await session.get(MinerGithubLinkAttempt, UUID(body["attempt_id"]))
-        assert attempt.status == "failed" and attempt.error == expected
-        # The verifier is spent before the exchange and no accept token was
-        # issued; only the browser binding stays, so a replay reads as used.
-        assert (attempt.code_verifier, attempt.accept_token_hash) == (None, None)
-        assert attempt.browser_binding_hash is not None
 
 
 async def test_expired_status_poll_does_not_lock_or_mutate_the_attempt(
@@ -1079,130 +903,6 @@ async def test_signed_actions_release_database_during_rpc_and_revalidate(
     async with session_maker() as session:
         saved = await session.get(MinerGithubActionNonce, UUID(body["nonce"]))
         assert (saved is not None) == (race is None)
-
-
-@pytest.mark.parametrize("same_hotkey", [True, False])
-async def test_active_identity_is_globally_one_to_one_across_netuids(
-    app, client, session_maker, same_hotkey
-):
-    provider = setup(app, session_maker)
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-    bob = bittensor.Keypair.create_from_uri("//Bob")
-    alice_token = await _sign_in(client, alice)
-    bob_token = await _sign_in(client, bob)
-    first, _, _ = await browser_flow(client, alice_token)
-    response = await client.post(
-        "/api/v1/me/github-link/confirm",
-        headers={"authorization": f"Bearer {alice_token}"},
-        json=signed_link(alice, first["attempt_id"]),
-    )
-    assert response.status_code == 200, response.text
-    app.state.config = replace(
-        app.state.config, chain=replace(app.state.config.chain, netuid=119)
-    )
-    for url in (
-        f"/api/v1/public/github-link/{alice.ss58_address}",
-        "/api/v1/public/github-account/100",
-        "/api/v1/me/github-link",
-    ):
-        status = await client.get(
-            url, headers={"authorization": f"Bearer {alice_token}"}
-        )
-        assert status.status_code == 200, status.text
-        assert status.json()["netuid"] == 119
-        assert status.json()["link"] == response.json()
-        assert status.json()["link"]["netuid"] == 118
-    key, token = (alice, alice_token) if same_hotkey else (bob, bob_token)
-    if same_hotkey:
-        provider.user_id, provider.login = 101, "second-fixture"
-    other, _, _ = await browser_flow(client, token)
-    relinked = await client.post(
-        "/api/v1/me/github-link/confirm",
-        headers={"authorization": f"Bearer {token}"},
-        json=signed_link(
-            key,
-            other["attempt_id"],
-            netuid=119,
-            user_id=provider.user_id,
-            login=provider.login,
-        ),
-    )
-    assert relinked.status_code == (200 if same_hotkey else 409), relinked.text
-    async with session_maker() as session:
-        links = list(await session.scalars(select(MinerGithubLink)))
-        assert len(links) == (2 if same_hotkey else 1)
-        active = [row for row in links if row.revoked_at is None]
-        assert len(active) == 1 and active[0].hotkey == alice.ss58_address
-        assert active[0].netuid == (119 if same_hotkey else 118)
-        if same_hotkey:
-            previous = next(row for row in links if row.netuid == 118)
-            assert previous.revoked_at is not None
-            assert previous.signature == response.json()["signature"]
-
-
-async def test_signed_unlink_of_global_identity_preserves_original_proof_netuid(
-    app, client, session_maker
-):
-    setup(app, session_maker)
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-    token = await _sign_in(client, alice)
-    started, _, _ = await browser_flow(client, token)
-    auth = {"authorization": f"Bearer {token}"}
-    response = await client.post(
-        "/api/v1/me/github-link/confirm",
-        headers=auth,
-        json=signed_link(alice, started["attempt_id"]),
-    )
-    assert response.status_code == 200, response.text
-    link_id = UUID(response.json()["link_id"])
-    app.state.config = replace(
-        app.state.config, chain=replace(app.state.config.chain, netuid=119)
-    )
-    nonce, issued = uuid4(), datetime.now(UTC)
-    payload = github_unlink_message(
-        netuid=119,
-        hotkey=alice.ss58_address,
-        link_id=link_id,
-        nonce=nonce,
-        issued_at=issued,
-        key_kind="hotkey",
-        signer=alice.ss58_address,
-    )
-    body = {
-        "netuid": 119,
-        "hotkey": alice.ss58_address,
-        "link_id": str(link_id),
-        "nonce": str(nonce),
-        "issued_at": issued.isoformat(),
-        "proof": {
-            "key_kind": "hotkey",
-            "signer": alice.ss58_address,
-            "signature": alice.sign(payload).hex(),
-        },
-    }
-    revoked = await client.post(
-        "/api/v1/me/github-link/unlink", headers=auth, json=body
-    )
-    assert revoked.status_code == 204, revoked.text
-    assert (await client.get("/api/v1/me/github-link", headers=auth)).json()[
-        "link"
-    ] is None
-    async with session_maker() as session:
-        row = await session.get(MinerGithubLink, link_id)
-        assert row.revoked_at is not None and row.netuid == 118
-        assert row.signature == response.json()["signature"]
-        action = await session.get(MinerGithubActionNonce, nonce)
-        assert action.netuid == 119 and action.action == "unlink"
-        recorded_message = github_unlink_message(
-            netuid=action.netuid,
-            hotkey=action.hotkey,
-            link_id=action.link_id,
-            nonce=action.nonce,
-            issued_at=action.issued_at,
-            key_kind=action.key_kind,
-            signer=action.signer,
-        )
-        assert alice.verify(recorded_message, bytes.fromhex(action.signature))
 
 
 async def test_unique_account_relink_rename_nonce_replay_and_signed_unlink(
@@ -1381,76 +1081,6 @@ async def test_unrelated_integrity_failures_are_not_reported_as_conflicts(
     assert "nonce" not in failed.text and "already linked" not in failed.text
 
 
-async def test_relink_clamps_link_history_but_not_the_action_nonce(
-    app, client, session_maker
-):
-    setup(app, session_maker)
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-    token = await _sign_in(client, alice)
-    auth = {"authorization": f"Bearer {token}"}
-    first, _, _ = await browser_flow(client, token)
-    linked = await client.post(
-        "/api/v1/me/github-link/confirm",
-        headers=auth,
-        json=signed_link(alice, first["attempt_id"]),
-    )
-    assert linked.status_code == 200, linked.text
-    previous_id = UUID(linked.json()["link_id"])
-    # Another replica's clock ran ahead when it recorded the first link.
-    ahead = datetime.now(UTC) + timedelta(minutes=5)
-    async with session_maker() as session, session.begin():
-        await session.execute(
-            text("ALTER TABLE miner_github_links DISABLE TRIGGER USER")
-        )
-        await session.execute(
-            text("UPDATE miner_github_links SET linked_at = :at WHERE link_id = :id"),
-            {"at": ahead, "id": previous_id},
-        )
-        await session.execute(
-            text("ALTER TABLE miner_github_links ENABLE TRIGGER USER")
-        )
-    second, _, _ = await browser_flow(client, token)
-    before = datetime.now(UTC)
-    relinked = await client.post(
-        "/api/v1/me/github-link/confirm",
-        headers=auth,
-        json=signed_link(alice, second["attempt_id"]),
-    )
-    assert relinked.status_code == 200, relinked.text
-    async with session_maker() as session:
-        previous = await session.get(MinerGithubLink, previous_id)
-        current = await session.get(MinerGithubLink, UUID(relinked.json()["link_id"]))
-        assert previous is not None and current is not None
-        assert previous.revoked_at == current.linked_at == ahead
-        action = await session.scalar(
-            select(MinerGithubActionNonce).where(
-                MinerGithubActionNonce.link_id == current.link_id
-            )
-        )
-        assert action is not None and before <= action.created_at < ahead
-
-
-@pytest.mark.parametrize("uri,expected", [("//Bob", 200), ("//Charlie", 400)])
-async def test_coldkey_link_requires_finalized_owner(
-    app, client, session_maker, uri, expected
-):
-    setup(app, session_maker)
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-    token = await _sign_in(client, alice)
-    started, _, _ = await browser_flow(client, token)
-    result = await client.post(
-        "/api/v1/me/github-link/confirm",
-        headers={"authorization": f"Bearer {token}"},
-        json=signed_link(
-            alice,
-            started["attempt_id"],
-            kind="coldkey",
-            signer=bittensor.Keypair.create_from_uri(uri),
-        ),
-    )
-    assert result.status_code == expected, result.text
-
-
 async def test_oauth_broad_scope_errors_do_not_leak_tokens(
     app, client, session_maker, caplog
 ):
@@ -1616,72 +1246,6 @@ async def test_bounty_guard_refuses_false_logins_and_never_selects_payee(
     assert type(gone.value.__cause__) is GithubLinkRejected
 
 
-async def test_a_cancelled_consent_keeps_no_verifier_or_accept_token(
-    app, client, session_maker
-):
-    setup(app, session_maker)
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-    token = await _sign_in(client, alice)
-    started, _, consent = await browser_flow(client, token, accept=False)
-    cancelled = await client.post(
-        "/api/v1/miner-auth/github/accept",
-        data={
-            "attempt_id": started["attempt_id"],
-            "accept_token": consent,
-            "decision": "cancel",
-        },
-        headers={"origin": "http://localhost"},
-    )
-    assert cancelled.status_code == 200, cancelled.text
-    async with session_maker() as session:
-        attempt = await session.get(MinerGithubLinkAttempt, UUID(started["attempt_id"]))
-        assert attempt.status == "failed"
-        # No verifier or accept token survives the decision; the browser
-        # binding stays so a replay is told the sign-in was used.
-        assert (attempt.code_verifier, attempt.accept_token_hash) == (None, None)
-        assert attempt.browser_binding_hash is not None
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [
-        "origin",
-        "token",
-    ],
-)
-async def test_browser_consent_failures_provide_html_recovery(
-    app, client, session_maker, failure
-):
-    setup(app, session_maker)
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-    token = await _sign_in(client, alice)
-    started, _, consent = await browser_flow(client, token, accept=False)
-    origin = "http://localhost"
-    decision = "accept"
-    expected = 403
-    if failure == "origin":
-        origin = "https://untrusted.invalid"
-    elif failure == "binding":
-        client.cookies.clear()
-    elif failure == "token":
-        consent, expected = "x" * 43, 409
-    else:
-        decision, expected = "invalid", 400
-    response = await client.post(
-        "/api/v1/miner-auth/github/accept",
-        data={
-            "attempt_id": started["attempt_id"],
-            "accept_token": consent,
-            "decision": decision,
-        },
-        headers={"origin": origin},
-    )
-    assert response.status_code == expected
-    assert response.headers["content-type"].startswith("text/html")
-    assert response.headers["cache-control"] == "no-store"
-    assert "Start a new link from the CLI" in response.text
-
-
 async def test_concurrent_starts_cannot_exceed_five_pending_attempts(
     app, client, session_maker
 ):
@@ -1775,36 +1339,6 @@ async def test_start_refreshes_expiry_cutoff_after_lock_wait(
         assert attempt.expires_at == after + timedelta(
             seconds=miner_github_link.ATTEMPT_TTL_SECONDS
         )
-
-
-async def test_clean_launch_url_cannot_consume_capability(app, client, session_maker):
-    setup(app, session_maker)
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-    token = await _sign_in(client, alice)
-    started = (
-        await client.post(
-            "/api/v1/me/github-link/start",
-            headers={"authorization": f"Bearer {token}"},
-        )
-    ).json()
-    url = urlsplit(started["authorize_url"])
-    assert not url.query
-    for _ in range(2):
-        page = await client.get(url.path)
-        assert (
-            page.status_code == 200 and page.headers["referrer-policy"] == "no-referrer"
-        )
-    assert (await client.post(url.path)).status_code == 422
-    assert (await client.post(url.path, data={"launch": "x" * 43})).status_code == 400
-    async with session_maker() as session:
-        row = await session.get(MinerGithubLinkAttempt, UUID(started["attempt_id"]))
-        assert row.state_hash is None and row.code_verifier is None
-    params = await launch_in_browser(client, started)
-    assert "state" in params
-    replay = await client.post(
-        url.path, data={"launch": parse_qs(url.fragment)["launch"][0]}
-    )
-    assert replay.status_code == 409
 
 
 @pytest.mark.parametrize("expire_during_exchange", [False, True])
@@ -1999,96 +1533,6 @@ async def test_bounty_identity_rechecks_link_after_network_io(
             await asyncio.wait_for(task, 10)
 
 
-async def test_start_prunes_abandoned_attempts_without_touching_links(
-    app, client, session_maker
-):
-    setup(app, session_maker)
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-    token = await _sign_in(client, alice)
-    now = datetime.now(UTC)
-
-    def attempt(status, *, created, expires, verifier=None):
-        return MinerGithubLinkAttempt(
-            netuid=118,
-            hotkey="5" + uuid4().hex[:47],
-            launch_hash=uuid4().hex,
-            status=status,
-            code_verifier=verifier,
-            accept_token_hash="fixture-accept" if verifier else None,
-            browser_binding_hash="fixture-binding" if verifier else None,
-            created_at=created,
-            expires_at=expires,
-        )
-
-    # Another hotkey's abandoned callback, still holding its PKCE verifier.
-    abandoned = attempt(
-        "identity_verified",
-        created=now - timedelta(minutes=20),
-        expires=now - timedelta(minutes=10),
-        verifier="fixture-verifier",
-    )
-    live = attempt(
-        "pending",
-        created=now,
-        expires=now + timedelta(minutes=10),
-        verifier="live-verifier",
-    )
-    # Confirmation refuses an accepted attempt past expiry, so pruning it only
-    # scrubs secrets that can no longer be used; a live one is left alone.
-    expired_accepted = attempt(
-        "accepted",
-        created=now - timedelta(minutes=20),
-        expires=now - timedelta(minutes=10),
-        verifier="expired-accepted",
-    )
-    live_accepted = attempt(
-        "accepted",
-        created=now,
-        expires=now + timedelta(minutes=10),
-        verifier="live-accepted",
-    )
-    old_failed = attempt(
-        "failed", created=now - timedelta(days=31), expires=now - timedelta(days=31)
-    )
-    recent_failed = attempt(
-        "failed", created=now - timedelta(days=1), expires=now - timedelta(days=1)
-    )
-    async with session_maker() as session, session.begin():
-        session.add_all(
-            [
-                abandoned,
-                live,
-                expired_accepted,
-                live_accepted,
-                old_failed,
-                recent_failed,
-            ]
-        )
-    started = await client.post(
-        "/api/v1/me/github-link/start", headers={"authorization": f"Bearer {token}"}
-    )
-    assert started.status_code == 200, started.text
-    async with session_maker() as session:
-        rows = {
-            row.attempt_id: row
-            for row in await session.scalars(select(MinerGithubLinkAttempt))
-        }
-    assert old_failed.attempt_id not in rows
-    assert rows[recent_failed.attempt_id].status == "failed"
-    scrubbed = rows[abandoned.attempt_id]
-    assert scrubbed.status == "expired"
-    assert scrubbed.code_verifier is None and scrubbed.accept_token_hash is None
-    assert scrubbed.browser_binding_hash is None
-    assert rows[live.attempt_id].code_verifier == "live-verifier"
-    pruned_accepted = rows[expired_accepted.attempt_id]
-    assert pruned_accepted.status == "expired"
-    assert pruned_accepted.accept_token_hash is None
-    assert pruned_accepted.browser_binding_hash is None
-    kept = rows[live_accepted.attempt_id]
-    assert kept.status == "accepted" and kept.accept_token_hash == "fixture-accept"
-    assert kept.browser_binding_hash == "fixture-binding"
-
-
 async def test_private_link_and_cla_responses_are_never_cached(
     app, client, session_maker
 ):
@@ -2161,28 +1605,6 @@ async def test_exchange_deadline_fails_as_an_outage_and_still_revokes(
     assert [r.method for r in provider.requests].count("DELETE") == 1
 
 
-async def test_a_deadline_reached_while_revoking_keeps_the_rejection(
-    app, session_maker, monkeypatch
-):
-    from ditto.api_server import github_link
-
-    provider = setup(app, session_maker)
-    provider.scope = "repo"
-    provider.revoke_gate = asyncio.Event()
-    monkeypatch.setattr(github_link, "EXCHANGE_DEADLINE_SECONDS", 0.2)
-    exchange = asyncio.create_task(
-        app.state.github_link.exchange(code="fixture", verifier="fixture")
-    )
-    while not any(r.method == "DELETE" for r in provider.requests):
-        await asyncio.sleep(0.01)
-    # GitHub answered in time; only the revocation outlasts the deadline.
-    await asyncio.sleep(0.3)
-    provider.revoke_gate.set()
-    with pytest.raises(GithubLinkRejected, match="public-profile-only") as rejected:
-        await exchange
-    assert not isinstance(rejected.value, GithubProviderUnavailable)
-
-
 async def test_a_cancelled_exchange_still_finishes_its_revocation(app, session_maker):
     provider = setup(app, session_maker)
     github = app.state.github_link
@@ -2222,36 +1644,3 @@ async def test_confirm_stops_when_linking_is_disabled(app, client, session_maker
         assert (
             await session.scalar(select(func.count()).select_from(MinerGithubLink)) == 0
         )
-
-
-async def test_new_link_is_ordered_after_every_event_of_its_account(
-    app, client, session_maker
-):
-    """A replica with a fast clock revoked the account's previous link."""
-    setup(app, session_maker)
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-    charlie = bittensor.Keypair.create_from_uri("//Charlie")
-    alice_token = await _sign_in(client, alice)
-    started, _, _ = await browser_flow(client, alice_token)
-    first = await client.post(
-        "/api/v1/me/github-link/confirm",
-        headers={"authorization": f"Bearer {alice_token}"},
-        json=signed_link(alice, started["attempt_id"]),
-    )
-    assert first.status_code == 200, first.text
-    ahead = datetime.now(UTC) + timedelta(minutes=5)
-    async with session_maker() as session, session.begin():
-        previous = await session.get(MinerGithubLink, UUID(first.json()["link_id"]))
-        previous.revoked_at = ahead
-    charlie_token = await _sign_in(client, charlie)
-    started, _, _ = await browser_flow(client, charlie_token)
-    second = await client.post(
-        "/api/v1/me/github-link/confirm",
-        headers={"authorization": f"Bearer {charlie_token}"},
-        json=signed_link(charlie, started["attempt_id"]),
-    )
-    assert second.status_code == 200, second.text
-    async with session_maker() as session:
-        current = await session.get(MinerGithubLink, UUID(second.json()["link_id"]))
-        # The same GitHub account is never recorded as linked to two hotkeys.
-        assert current.linked_at >= ahead

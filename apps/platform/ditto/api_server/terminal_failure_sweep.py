@@ -11,6 +11,10 @@ running concurrently serializes on the agent row and writes nothing twice.
 The same loop applies the SN-485 per-agent free re-lease cap
 (:mod:`ditto.db.queries.free_retry_cap`), which does nothing until the
 readmission fee is active.
+
+It also returns agents finalized below the current score quorum to the
+validator queue (:mod:`ditto.db.queries.quorum_reopen`), in its own transaction
+so neither job can block the other.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from ditto.db.queries.free_retry_cap import sweep_free_retry_cap
+from ditto.db.queries.quorum_reopen import sweep_below_quorum_agents
 from ditto.db.queries.terminal_failure import sweep_terminal_artifact_failures
 
 if TYPE_CHECKING:
@@ -80,6 +85,10 @@ class TerminalFailureSweeper:
                 await self.sweep()
             except Exception:
                 logger.exception("terminal failure sweep failed")
+            try:
+                await sweep_below_quorum_agents(self._session_maker)
+            except Exception:
+                logger.exception("below-quorum reopen sweep failed")
             try:
                 await asyncio.wait_for(
                     self._stop.wait(), timeout=self._interval_seconds

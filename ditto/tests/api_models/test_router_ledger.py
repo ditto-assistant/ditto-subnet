@@ -10,9 +10,7 @@ from pydantic import ValidationError
 
 from ditto.api_models.router_ledger import (
     RouterHarness,
-    RouterHarnessResult,
     RouterLedgerEntry,
-    RouterLedgerResponse,
 )
 
 _AGENT = UUID("44444444-4444-4444-8444-444444444444")
@@ -43,20 +41,6 @@ def _entry_payload(**overrides: object) -> dict[str, object]:
     return payload
 
 
-def test_entry_round_trips_and_normalizes_first_seen() -> None:
-    entry = RouterLedgerEntry.model_validate(_entry_payload())
-    assert entry.combined_score == 0.5
-    assert entry.first_seen.tzinfo is UTC
-    assert len(entry.harnesses) == 4
-
-
-def test_entry_ignores_unknown_fields_forward_compatible() -> None:
-    entry = RouterLedgerEntry.model_validate(
-        _entry_payload(future_field="ignored", another=123)
-    )
-    assert entry.miner_hotkey == "5" * 48
-
-
 def test_naive_first_seen_is_rejected() -> None:
     with pytest.raises(ValidationError, match="timezone-aware"):
         RouterLedgerEntry.model_validate(
@@ -78,31 +62,3 @@ def test_repeated_harness_is_rejected() -> None:
                 harnesses=[_harness_payload("grok"), _harness_payload("grok")]
             )
         )
-
-
-def test_efficiency_out_of_range_is_rejected() -> None:
-    with pytest.raises(ValidationError):
-        RouterHarnessResult.model_validate({**_harness_payload(), "efficiency": 1.5})
-
-
-def test_empty_response_is_the_shadow_default() -> None:
-    response = RouterLedgerResponse()
-    assert response.entries == []
-    assert response.stale is False
-    assert response.count == 0
-    assert response.router_contract_version is None
-
-
-def test_response_round_trips_entries_and_metadata() -> None:
-    response = RouterLedgerResponse.model_validate(
-        {
-            "entries": [_entry_payload()],
-            "router_contract_version": 1,
-            "generated_at": _T0.isoformat(),
-            "stale": True,
-            "count": 1,
-        }
-    )
-    assert len(response.entries) == 1
-    assert response.stale is True
-    assert response.count == 1

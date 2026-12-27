@@ -66,6 +66,7 @@ so a GCP plan fails with an explicit error rather than a warning.
 | Logical size | AWS | Why not on GCP |
 |---|---|---|
 | `gpu-l4` | g6.xlarge (1x L4 24 GB, 4 vCPU, 16 GiB) | GCE's L4 class (g2-standard-4) needs `scheduling.on_host_maintenance = TERMINATE`, which `modules/compute/gcp` does not set, so a mapping would plan and then fail to create. Add GPU scheduling to that module before mapping it. |
+| `gpu-l40s` | g6e.xlarge (1x L40S 48 GB, 4 vCPU, 32 GiB) | Same GPU host-maintenance requirement as `gpu-l4`; AWS-only until `modules/compute/gcp` supports GPU scheduling. |
 
 ## Provider differences
 

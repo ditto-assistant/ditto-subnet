@@ -116,7 +116,7 @@ def make_api_server_config(**overrides: Any) -> ApiServerConfig:
         chain=ChainConfig(
             pylon_url="http://pylon:8001",
             netuid=118,
-            open_access_token="test-token",
+            open_access_token="test-pylon-token-at-least-32-chars",
         ),
         pricing=PricingConfig(
             fee_usd=Decimal("5"),

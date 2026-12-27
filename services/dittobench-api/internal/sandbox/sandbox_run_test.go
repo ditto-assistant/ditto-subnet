@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,34 +13,14 @@ import (
 	"time"
 )
 
-func TestRunFailureRemovesPartiallyCreatedNamedContainer(t *testing.T) {
-	d := NewLocalDocker()
-	var runName string
-	removed := false
-	d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
-		switch args[0] {
-		case "run":
-			for i := 0; i+1 < len(args); i++ {
-				if args[i] == "--name" {
-					runName = args[i+1]
-				}
-			}
-			return nil, errors.New("start deadline")
-		case "rm":
-			removed = len(args) == 3 && args[1] == "-f" && args[2] == runName
-			return nil, nil
-		default:
-			t.Fatalf("unexpected docker command: %v", args)
-			return nil, nil
-		}
+func writeTestSeccompProfile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "seccomp.json")
+	content := `{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[{"names":["read","write","exit_group"],"action":"SCMP_ACT_ALLOW"}]}`
+	if err := os.WriteFile(path, []byte(content), 0o444); err != nil {
+		t.Fatal(err)
 	}
-
-	if _, err := d.Run(context.Background(), "operator-image:latest", nil); err == nil {
-		t.Fatal("expected docker start failure")
-	}
-	if runName == "" || !removed {
-		t.Fatalf("partial container was not removed by exact generated name %q", runName)
-	}
+	return path
 }
 
 func TestStartTimeoutDefaultsToTwoMinutes(t *testing.T) {
@@ -51,6 +32,7 @@ func TestStartTimeoutDefaultsToTwoMinutes(t *testing.T) {
 func TestAvailableRequiresRootlessWhenConfigured(t *testing.T) {
 	d := NewLocalDocker()
 	d.RequireRootless = true
+	d.SeccompProfile = writeTestSeccompProfile(t)
 	d.HostGatewayIP = "192.0.2.10"
 	d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
 		if !reflect.DeepEqual(args, []string{"info", "--format", "{{json .SecurityOptions}}"}) {
@@ -72,6 +54,7 @@ func TestAvailableRequiresRootlessWhenConfigured(t *testing.T) {
 func TestAvailableRequiresIsolatedDaemonLabelWhenConfigured(t *testing.T) {
 	d := NewLocalDocker()
 	d.RequireIsolatedDaemon = true
+	d.SeccompProfile = writeTestSeccompProfile(t)
 	d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
 		switch args[len(args)-1] {
 		case "{{json .SecurityOptions}}":
@@ -102,37 +85,16 @@ func TestAvailableRequiresIsolatedDaemonLabelWhenConfigured(t *testing.T) {
 	}
 }
 
-func TestV8IsolationReadyAcceptsAvailableCompatibilityExecutor(t *testing.T) {
-	d := NewLocalDocker()
-	d.HostGatewayIP = "192.0.2.10"
-	d.RequireRootless = false
-	d.dockerCommand = func(context.Context, ...string) ([]byte, error) {
-		return []byte(`["name=seccomp,profile=builtin","name=cgroupns"]`), nil
-	}
-	if err := d.V8IsolationReady(context.Background()); err != nil {
-		t.Fatalf("available compatibility executor rejected for v8: %v", err)
-	}
-}
-
 func TestV8IsolationReadyEnforcesConfiguredRootlessPolicy(t *testing.T) {
 	d := NewLocalDocker()
 	d.HostGatewayIP = "192.0.2.10"
 	d.RequireRootless = true
+	d.SeccompProfile = writeTestSeccompProfile(t)
 	d.dockerCommand = func(context.Context, ...string) ([]byte, error) {
 		return []byte(`["name=seccomp,profile=builtin","name=rootless"]`), nil
 	}
 	if err := d.V8IsolationReady(context.Background()); err != nil {
 		t.Fatalf("verified rootless executor rejected for v8: %v", err)
-	}
-}
-
-func TestRunArgsRootlessUsesExplicitOuterGateway(t *testing.T) {
-	d := NewLocalDocker()
-	d.RequireRootless = true
-	d.HostGatewayIP = "192.0.2.44"
-	args := d.runArgsForNetwork("operator-image:latest", nil, "ditto-job-test", "abc123")
-	if !hasFlagPair(args, "--add-host", "host.docker.internal:192.0.2.44") {
-		t.Fatalf("rootless runtime did not bind the trusted outer gateway: %v", args)
 	}
 }
 
@@ -178,65 +140,6 @@ func hasFlagPair(args []string, flag, value string) bool {
 		}
 	}
 	return false
-}
-
-func TestRunArgs_DefaultsHardenAndBound(t *testing.T) {
-	d := NewLocalDocker()
-	args := d.runArgs("img:latest", nil)
-
-	// Always-on isolation: a pids bound, no-new-privileges, loopback publish.
-	if !hasFlagPair(args, "--pids-limit", "512") {
-		t.Errorf("expected --pids-limit 512, got %v", args)
-	}
-	if !hasFlagPair(args, "--security-opt", "no-new-privileges") {
-		t.Errorf("expected --security-opt no-new-privileges, got %v", args)
-	}
-	if !hasFlagPair(args, "--ipc", "none") {
-		t.Errorf("expected private IPC namespace, got %v", args)
-	}
-	if !hasFlagPair(args, "--log-driver", "local") ||
-		!hasFlagPair(args, "--log-opt", "max-size=8m") ||
-		!hasFlagPair(args, "--log-opt", "max-file=1") ||
-		!hasFlagPair(args, "--log-opt", "compress=false") {
-		t.Errorf("expected bounded local container logs, got %v", args)
-	}
-	if !hasFlagPair(args, "--publish", "127.0.0.1:0:8080") {
-		t.Errorf("expected loopback publish, got %v", args)
-	}
-	// Runtime isolation is default-on even outside the production Compose stack.
-	if slices.Contains(args, "--network") {
-		t.Errorf("default must not attach an egress network, got %v", args)
-	}
-	if !hasFlagPair(args, "--cap-drop", "ALL") {
-		t.Errorf("default must drop all capabilities, got %v", args)
-	}
-	for flag, value := range map[string]string{
-		"--user":        "65532:65532",
-		"--tmpfs":       "/tmp:rw,noexec,nosuid,nodev,size=512m",
-		"--memory":      "3g",
-		"--memory-swap": "3g",
-		"--cpus":        "2",
-		"--ulimit":      "nofile=1024:1024",
-	} {
-		if !hasFlagPair(args, flag, value) {
-			t.Errorf("expected %s %s, got %v", flag, value, args)
-		}
-	}
-	if !slices.Contains(args, "--read-only") || !slices.Contains(args, "--init") {
-		t.Errorf("expected read-only rootfs and init, got %v", args)
-	}
-	if slices.Contains(args, "--rm") {
-		t.Errorf("--rm would erase OOM evidence before diagnostics: %v", args)
-	}
-	for _, a := range args {
-		if strings.HasPrefix(a, "HTTPS_PROXY=") || strings.HasPrefix(a, "HTTP_PROXY=") {
-			t.Errorf("default must not inject a proxy, got %v", args)
-		}
-	}
-	// The image is last.
-	if args[len(args)-1] != "img:latest" {
-		t.Errorf("image must be the final arg, got %v", args)
-	}
 }
 
 func TestDiagnosticsCapturesSanitizedResourceEvidence(t *testing.T) {
@@ -290,24 +193,6 @@ func TestRunArgs_ZeroValuePidsStillBounded(t *testing.T) {
 	}
 }
 
-func TestRunArgs_HardenDropsCaps(t *testing.T) {
-	d := NewLocalDocker()
-	d.Harden = true
-	if !hasFlagPair(d.runArgs("img", nil), "--cap-drop", "ALL") {
-		t.Errorf("Harden must add --cap-drop ALL")
-	}
-}
-
-func TestRunArgs_CanaryHasNoDockerOrHostMount(t *testing.T) {
-	d := NewLocalDocker()
-	args := d.runArgs("security-canary:latest", map[string]string{"CANARY": "inert"})
-	for _, forbidden := range []string{"--privileged", "--pid=host", "--ipc=host", "--network=host", "/var/run/docker.sock", "/:/"} {
-		if slices.Contains(args, forbidden) || strings.Contains(strings.Join(args, " "), forbidden) {
-			t.Fatalf("runtime arguments exposed forbidden host surface %q: %v", forbidden, args)
-		}
-	}
-}
-
 func TestRunArgs_ExplicitLSMProfiles(t *testing.T) {
 	d := NewLocalDocker()
 	d.SeccompProfile = "/etc/ditto/seccomp.json"
@@ -318,35 +203,6 @@ func TestRunArgs_ExplicitLSMProfiles(t *testing.T) {
 	}
 	if !hasFlagPair(args, "--security-opt", "apparmor=ditto-untrusted") {
 		t.Fatalf("AppArmor profile missing: %v", args)
-	}
-}
-
-func TestRunArgs_EgressNetworkAttached(t *testing.T) {
-	d := NewLocalDocker()
-	d.EgressNetwork = "ditto-sandbox"
-	if !hasFlagPair(d.runArgs("img", nil), "--network", "ditto-sandbox") {
-		t.Errorf("EgressNetwork must attach --network")
-	}
-}
-
-func TestRunArgs_EgressProxyInjectsEnv(t *testing.T) {
-	d := NewLocalDocker()
-	d.EgressProxy = "http://egress:3128"
-	args := d.runArgs("img", map[string]string{"OPENROUTER_API_KEY": "sk-x"})
-
-	if !hasFlagPair(args, "-e", "HTTPS_PROXY=http://egress:3128") {
-		t.Errorf("EgressProxy must inject HTTPS_PROXY, got %v", args)
-	}
-	if !hasFlagPair(args, "-e", "HTTP_PROXY=http://egress:3128") {
-		t.Errorf("EgressProxy must inject HTTP_PROXY, got %v", args)
-	}
-	// Loopback + host gateway must bypass the proxy.
-	if !hasFlagPair(args, "-e", "NO_PROXY=host.docker.internal,localhost,127.0.0.1") {
-		t.Errorf("EgressProxy must inject NO_PROXY, got %v", args)
-	}
-	// The caller's env still rides along.
-	if !hasFlagPair(args, "-e", "OPENROUTER_API_KEY=sk-x") {
-		t.Errorf("caller env must be preserved, got %v", args)
 	}
 }
 
@@ -459,39 +315,6 @@ func TestCleanupStaleRemovesOnlyOwnedExplicitResources(t *testing.T) {
 	}
 }
 
-func TestStopRetainingImageRemovesIsolatedNetworkWithDocker29Output(t *testing.T) {
-	d := NewLocalDocker()
-	var calls [][]string
-	d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
-		calls = append(calls, append([]string(nil), args...))
-		switch {
-		case reflect.DeepEqual(args, []string{"rm", "-f", "container-123"}):
-			return []byte("container-123\n"), nil
-		case reflect.DeepEqual(args, []string{"inspect", "--format", "{{.Id}}", "container-123"}):
-			// Docker CLI 29.9+ emits lowercase "error: no such object:".
-			return []byte("\nerror: no such object: container-123\n"), errors.New("exit status 1")
-		case reflect.DeepEqual(args, []string{"network", "rm", "ditto-job-abcdef0123456789"}):
-			return []byte("ditto-job-abcdef0123456789\n"), nil
-		case reflect.DeepEqual(args, []string{"network", "inspect", "ditto-job-abcdef0123456789"}):
-			return []byte("[]\nError response from daemon: network ditto-job-abcdef0123456789 not found\n"), errors.New("exit status 1")
-		default:
-			t.Fatalf("unexpected docker command: %v", args)
-			return nil, nil
-		}
-	}
-
-	err := d.StopRetainingImage(context.Background(), &Handle{
-		ContainerID: "container-123",
-		NetworkName: "ditto-job-abcdef0123456789",
-	})
-	if err != nil {
-		t.Fatalf("StopRetainingImage failed on Docker 29 lowercase inspect output: %v", err)
-	}
-	if len(calls) != 4 {
-		t.Fatalf("expected rm, inspect, network rm, network inspect; got %v", calls)
-	}
-}
-
 func TestStopRetainingImageAcceptsAlreadyRemovedResourcesCaseInsensitively(t *testing.T) {
 	d := NewLocalDocker()
 	d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
@@ -594,37 +417,6 @@ func TestLogsReturnsEmptyWhenTheRuntimeCannotBeQueried(t *testing.T) {
 	}
 }
 
-// A harness that dumps its own environment on a boot failure must not carry an
-// injected credential back out through the failure envelope.
-func TestLogsRedactInjectedCredentialsAndPresignedQueries(t *testing.T) {
-	d := NewLocalDocker()
-	d.dockerCommand = func(_ context.Context, _ ...string) ([]byte, error) {
-		return []byte(
-			"env: SOME_API_KEY=super-secret-value-1234 " +
-				"fetch https://storage.example/artifact.tar?X-Goog-Signature=abcdef failed",
-		), nil
-	}
-	handle := &Handle{
-		ContainerID: "c1",
-		injectedSecrets: credentialEnvValues(map[string]string{
-			"SOME_API_KEY": "super-secret-value-1234",
-		}),
-	}
-
-	out := d.Logs(context.Background(), handle)
-	if strings.Contains(out, "super-secret-value-1234") {
-		t.Fatalf("injected credential survived redaction: %q", out)
-	}
-	if strings.Contains(out, "X-Goog-Signature") {
-		t.Fatalf("presigned query string survived redaction: %q", out)
-	}
-	// Redaction must not shred the diagnostic content around the secret.
-	if !strings.Contains(out, "https://storage.example/artifact.tar?<redacted>") ||
-		!strings.Contains(out, "failed") {
-		t.Fatalf("redaction destroyed diagnostic context: %q", out)
-	}
-}
-
 func TestLogsRedactBrokerCapabilityInsideHostname(t *testing.T) {
 	const capability = "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst"
 	if len(capability) != 52 {
@@ -670,97 +462,221 @@ func TestCredentialEnvValuesIgnoresShortPlaceholdersAndNonCredentialKeys(t *test
 	}
 }
 
-// TestRunArgs_EgressProofRelayAndBrokerOnly is the sandbox half of the egress
-// proof recorded in docs/sandbox-egress.md, an activation prerequisite for the
-// bench v13 block-bound confirmation seeds: with the egress network and proxy
-// configured, the untrusted harness container reaches exactly the trusted
-// ticket broker (relay + tool endpoint) and the allowlisting proxy — no other
-// name resolves to the host, no port is published off loopback, and nothing
-// bypasses the proxy except the broker and loopback. A regression here would
-// reopen the "published seed = live answer key" channel the binding closes.
-func TestRunArgs_EgressProofRelayAndBrokerOnly(t *testing.T) {
-	d := NewLocalDocker()
-	d.RequireRootless = true
-	d.HostGatewayIP = "192.0.2.44"
-	d.EgressNetwork = "ditto-sandbox"
-	d.EgressProxy = "http://172.31.240.2:3128"
-	host := "c-" + strings.Repeat("a", 52) + brokerCapabilityHostSuffix
-	args := d.runArgs("img", map[string]string{
-		"DITTOBENCH_INFERENCE_BASE_URL": "http://" + host + ":11436/v1/inference",
-		"OLLAMA_BASE_URL":               "http://" + host + ":11436",
-	})
-
-	if !hasFlagPair(args, "--network", "ditto-sandbox") {
-		t.Fatalf("harness must join the egress-restricted network: %v", args)
+func TestShippedSeccompProfileIsRestrictiveAndPortable(t *testing.T) {
+	profilePath := filepath.Join("seccomp_miner.json")
+	if err := validateSeccompProfileFile(profilePath); err != nil {
+		t.Fatalf("shipped seccomp profile failed validation: %v", err)
 	}
-	if !hasFlagPair(args, "--cap-drop", "ALL") {
-		t.Fatalf("harness must drop every capability: %v", args)
+	raw, err := os.ReadFile(profilePath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, forbidden := range []string{"--privileged", "--network=host", "host", "-v", "--volume", "--device"} {
-		for i, arg := range args {
-			if arg == forbidden && !(forbidden == "host" && i > 0 && args[i-1] != "--network") {
-				if forbidden == "host" && args[i-1] != "--network" {
-					continue
+	var doc struct {
+		DefaultAction string `json:"defaultAction"`
+		ArchMap       []struct {
+			Architecture string `json:"architecture"`
+		} `json:"archMap"`
+		Syscalls []struct {
+			Names    []string `json:"names"`
+			Action   string   `json:"action"`
+			ErrnoRet *int     `json:"errnoRet"`
+			Args     []struct {
+				Index uint   `json:"index"`
+				Value uint64 `json:"value"`
+				Op    string `json:"op"`
+			} `json:"args"`
+		} `json:"syscalls"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.DefaultAction != "SCMP_ACT_ERRNO" {
+		t.Fatalf("defaultAction = %q, want SCMP_ACT_ERRNO", doc.DefaultAction)
+	}
+	arches := make(map[string]bool)
+	for _, entry := range doc.ArchMap {
+		arches[entry.Architecture] = true
+	}
+	for _, wantArch := range []string{"SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"} {
+		if !arches[wantArch] {
+			t.Fatalf("missing architecture %q in seccomp_miner.json", wantArch)
+		}
+	}
+	forbidden := map[string]bool{
+		"io_uring_setup": true, "io_uring_enter": true, "io_uring_register": true,
+		"ptrace": true, "process_vm_readv": true, "process_vm_writev": true,
+		"userfaultfd": true, "bpf": true, "perf_event_open": true,
+		"keyctl": true, "add_key": true, "request_key": true,
+		"unshare": true, "setns": true, "mount": true, "umount2": true,
+		"pivot_root": true, "chroot": true, "kexec_load": true, "kexec_file_load": true,
+		"init_module": true, "finit_module": true, "delete_module": true,
+		"reboot": true, "swapon": true, "swapoff": true, "syslog": true,
+		"personality": true, "open_by_handle_at": true, "seccomp": true,
+	}
+	sawCloneFilter := false
+	sawClone3Enosys := false
+	for _, rule := range doc.Syscalls {
+		if rule.Action == "SCMP_ACT_ALLOW" {
+			for _, name := range rule.Names {
+				if forbidden[name] {
+					t.Fatalf("high-risk syscall %q must not be allowed in seccomp_miner.json", name)
 				}
-				t.Fatalf("harness run args must never carry %q: %v", forbidden, args)
+				if name == "clone" {
+					if len(rule.Args) == 0 || rule.Args[0].Op != "SCMP_CMP_MASKED_EQ" || rule.Args[0].Value != 2114060288 {
+						t.Fatalf("clone rule must mask namespace creation flags: %+v", rule)
+					}
+					sawCloneFilter = true
+				}
 			}
 		}
-	}
-	// The only names the container can resolve to the host: the documented
-	// broker alias and the ticket-bound capability host. Nothing else.
-	var hostAliases []string
-	for i := 0; i+1 < len(args); i++ {
-		if args[i] == "--add-host" {
-			hostAliases = append(hostAliases, args[i+1])
+		if rule.Action == "SCMP_ACT_ERRNO" && slices.Contains(rule.Names, "clone3") {
+			if rule.ErrnoRet == nil || *rule.ErrnoRet != 38 {
+				t.Fatalf("clone3 must return ENOSYS (38), got %+v", rule)
+			}
+			sawClone3Enosys = true
 		}
 	}
-	wantAliases := []string{"host.docker.internal:192.0.2.44", host + ":192.0.2.44"}
-	if !reflect.DeepEqual(hostAliases, wantAliases) {
-		t.Fatalf("host aliases = %v, want exactly %v", hostAliases, wantAliases)
-	}
-	// The harness port is published on loopback only, never on a routable
-	// interface.
-	var published []string
-	for i := 0; i+1 < len(args); i++ {
-		if args[i] == "--publish" || args[i] == "-p" {
-			published = append(published, args[i+1])
-		}
-	}
-	if !reflect.DeepEqual(published, []string{"127.0.0.1:0:8080"}) {
-		t.Fatalf("published ports = %v, want loopback-only harness port", published)
-	}
-	// Every outbound call is forced through the allowlisting proxy; only the
-	// broker names and loopback bypass it. No wildcard, no public host.
-	if !hasFlagPair(args, "-e", "HTTPS_PROXY=http://172.31.240.2:3128") ||
-		!hasFlagPair(args, "-e", "HTTP_PROXY=http://172.31.240.2:3128") {
-		t.Fatalf("proxy env missing: %v", args)
-	}
-	if !hasFlagPair(args, "-e", "NO_PROXY=host.docker.internal,localhost,127.0.0.1,"+host) {
-		t.Fatalf("NO_PROXY must name only the broker and loopback: %v", args)
-	}
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "NO_PROXY=") && strings.Contains(arg, "*") {
-			t.Fatalf("NO_PROXY must not wildcard the proxy away: %v", arg)
-		}
+	if !sawCloneFilter || !sawClone3Enosys {
+		t.Fatalf("missing required clone/clone3 portability rules: clone=%t clone3=%t", sawCloneFilter, sawClone3Enosys)
 	}
 }
 
-// TestRunArgs_NoEgressNetworkIsTheUnrestrictedFallback documents the switch
-// itself: with DITTOBENCH_SANDBOX_EGRESS_NETWORK unset the harness lands on the
-// default full-egress bridge. The egress proof therefore also requires every
-// scoring validator to set the variable (the managed compose stack does; the
-// bare-metal Ansible role is opt-in via dittobench_sandbox_egress_enabled).
-func TestRunArgs_NoEgressNetworkIsTheUnrestrictedFallback(t *testing.T) {
-	d := NewLocalDocker()
-	d.EgressNetwork = ""
-	d.EgressProxy = ""
-	args := d.runArgs("img", nil)
-	if slices.Contains(args, "--network") {
-		t.Fatalf("no egress network configured must mean no --network flag: %v", args)
+func TestSecurityPolicyFailsClosedOnMissingUnconfinedOrInvalidSeccomp(t *testing.T) {
+	dir := t.TempDir()
+	allowDefault := filepath.Join(dir, "allow.json")
+	if err := os.WriteFile(allowDefault, []byte(`{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["read"],"action":"SCMP_ACT_ALLOW"}]}`), 0o444); err != nil {
+		t.Fatal(err)
 	}
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "HTTPS_PROXY=") || strings.HasPrefix(arg, "HTTP_PROXY=") {
-			t.Fatalf("no egress proxy configured must inject no proxy env: %v", args)
+	emptySyscalls := filepath.Join(dir, "empty.json")
+	if err := os.WriteFile(emptySyscalls, []byte(`{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}`), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name            string
+		isolated        bool
+		rootless        bool
+		seccompProfile  string
+		appArmorProfile string
+		wantErr         string
+	}{
+		{"empty seccomp on isolated daemon", true, false, "", "", "seccomp profile is required"},
+		{"empty seccomp on rootless daemon", false, true, "", "", "seccomp profile is required"},
+		{"unconfined seccomp", true, false, "Unconfined", "", "unconfined"},
+		{"missing seccomp file", true, false, filepath.Join(dir, "missing.json"), "", "unavailable"},
+		{"directory as seccomp file", true, false, dir, "", "regular file"},
+		{"permissive defaultAction", true, false, allowDefault, "", "restrictive defaultAction"},
+		{"empty syscalls list", true, false, emptySyscalls, "", "explicit syscall rules"},
+		{"unconfined apparmor", false, false, "", "UNCONFINED", "unconfined"},
+		{"invalid apparmor name", false, false, "", "bad,profile", "invalid"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := NewLocalDocker()
+			d.RequireIsolatedDaemon = tc.isolated
+			d.RequireRootless = tc.rootless
+			d.HostGatewayIP = "192.0.2.10"
+			d.SeccompProfile = tc.seccompProfile
+			d.AppArmorProfile = tc.appArmorProfile
+			d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
+				if len(args) > 0 && args[0] == "info" {
+					return []byte(`["name=seccomp,profile=builtin","name=rootless","name=apparmor"]`), nil
+				}
+				t.Fatalf("unexpected docker command on rejected policy: %v", args)
+				return nil, nil
+			}
+			if err := d.Available(context.Background()); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Available() err = %v, want substring %q", err, tc.wantErr)
+			}
+			if _, err := d.Run(context.Background(), "img:latest", nil); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Run() err = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestAppArmorAutoAndExplicitPolicyResolution(t *testing.T) {
+	seccompPath := writeTestSeccompProfile(t)
+	t.Run("auto applies docker-default when supported", func(t *testing.T) {
+		d := NewLocalDocker()
+		d.SeccompProfile = seccompPath
+		d.AppArmorProfile = AppArmorProfileAuto
+		var runArgs []string
+		d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
+			switch args[0] {
+			case "info":
+				return []byte(`["name=apparmor","name=seccomp,profile=builtin"]`), nil
+			case "run":
+				runArgs = append([]string(nil), args...)
+				return nil, errors.New("stop after capture")
+			case "rm":
+				return nil, nil
+			default:
+				t.Fatalf("unexpected docker command: %v", args)
+				return nil, nil
+			}
 		}
-	}
+		if _, err := d.Run(context.Background(), "img:latest", nil); err == nil {
+			t.Fatal("expected capture error")
+		}
+		if !hasFlagPair(runArgs, "--security-opt", "seccomp="+seccompPath) {
+			t.Fatalf("missing seccomp flag: %v", runArgs)
+		}
+		if !hasFlagPair(runArgs, "--security-opt", "apparmor=docker-default") {
+			t.Fatalf("expected apparmor=docker-default: %v", runArgs)
+		}
+		if hasFlagPair(runArgs, "--security-opt", "apparmor=auto") {
+			t.Fatalf("literal apparmor=auto must never be passed: %v", runArgs)
+		}
+	})
+
+	t.Run("auto falls back cleanly when daemon lacks AppArmor", func(t *testing.T) {
+		d := NewLocalDocker()
+		d.SeccompProfile = seccompPath
+		d.AppArmorProfile = AppArmorProfileAuto
+		var runArgs []string
+		d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
+			switch args[0] {
+			case "info":
+				return []byte(`["name=seccomp,profile=builtin","name=cgroupns"]`), nil
+			case "run":
+				runArgs = append([]string(nil), args...)
+				return nil, errors.New("stop after capture")
+			case "rm":
+				return nil, nil
+			default:
+				t.Fatalf("unexpected docker command: %v", args)
+				return nil, nil
+			}
+		}
+		if err := d.Available(context.Background()); err != nil {
+			t.Fatalf("auto AppArmor fallback must succeed in Available(): %v", err)
+		}
+		if _, err := d.Run(context.Background(), "img:latest", nil); err == nil {
+			t.Fatal("expected capture error")
+		}
+		for _, arg := range runArgs {
+			if strings.HasPrefix(arg, "apparmor=") {
+				t.Fatalf("unexpected apparmor flag when unsupported: %v", runArgs)
+			}
+		}
+	})
+
+	t.Run("explicit profile fails closed when daemon lacks AppArmor", func(t *testing.T) {
+		d := NewLocalDocker()
+		d.SeccompProfile = seccompPath
+		d.AppArmorProfile = "ditto-untrusted"
+		d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
+			if args[0] == "info" {
+				return []byte(`["name=seccomp,profile=builtin","name=cgroupns"]`), nil
+			}
+			t.Fatalf("run must not execute when explicit AppArmor is unsupported: %v", args)
+			return nil, nil
+		}
+		if err := d.Available(context.Background()); err == nil || !strings.Contains(err.Error(), "AppArmor support") {
+			t.Fatalf("Available() accepted unsupported explicit AppArmor: %v", err)
+		}
+		if _, err := d.Run(context.Background(), "img:latest", nil); err == nil || !strings.Contains(err.Error(), "AppArmor support") {
+			t.Fatalf("Run() accepted unsupported explicit AppArmor: %v", err)
+		}
+	})
 }

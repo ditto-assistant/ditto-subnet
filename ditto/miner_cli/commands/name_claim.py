@@ -34,7 +34,7 @@ from ditto.miner_cli.name_claim import (
     withdraw_message,
 )
 from ditto.miner_cli.network import resolve_network
-from ditto.miner_cli.wallet import load_wallet, resolve_wallet_names
+from ditto.miner_cli.wallet import add_wallet_flags, load_wallet, resolve_wallet_names
 
 if TYPE_CHECKING:
     from ditto.miner_cli.name_claim import KeyKind
@@ -48,6 +48,7 @@ def add_subparser(
     parents: list[argparse.ArgumentParser] | None = None,
 ) -> argparse.ArgumentParser:
     """Register ``name {claim,endorse,list,withdraw}``."""
+    sub_parents = parents or []
     parser = subparsers.add_parser(
         "name",
         help="Claim or endorse a public miner handle.",
@@ -57,31 +58,18 @@ def add_subparser(
             "block later copycats from uploading under that handle. Signing "
             "does not transfer TAO."
         ),
-        parents=parents or [],
+        parents=sub_parents,
     )
     name_subs = parser.add_subparsers(dest="name_command", required=True)
-    _add_claim(name_subs)
-    _add_endorse(name_subs)
-    _add_list(name_subs)
-    _add_withdraw(name_subs)
+    _add_claim(name_subs, sub_parents)
+    _add_endorse(name_subs, sub_parents)
+    _add_list(name_subs, sub_parents)
+    _add_withdraw(name_subs, sub_parents)
     return parser
 
 
 def _wallet_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--wallet.name",
-        "--coldkey",
-        dest="coldkey_name",
-        default=os.environ.get("WALLET_NAME"),
-        help="Coldkey wallet name. Flag or WALLET_NAME env.",
-    )
-    parser.add_argument(
-        "--wallet.hotkey",
-        "--hotkey",
-        dest="hotkey_name",
-        default=os.environ.get("HOTKEY_NAME"),
-        help="Hotkey name. Flag or HOTKEY_NAME env.",
-    )
+    add_wallet_flags(parser)
     parser.add_argument(
         "--key-kind",
         dest="key_kind",
@@ -112,10 +100,14 @@ def _wallet_flags(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_claim(subparsers: argparse._SubParsersAction) -> None:
+def _add_claim(
+    subparsers: argparse._SubParsersAction,
+    parents: list[argparse.ArgumentParser],
+) -> None:
     parser = subparsers.add_parser(
         "claim",
         help="Sign a reservation for a handle you already use.",
+        parents=parents,
     )
     parser.add_argument(
         "--name",
@@ -127,10 +119,14 @@ def _add_claim(subparsers: argparse._SubParsersAction) -> None:
     parser.set_defaults(func=run)
 
 
-def _add_endorse(subparsers: argparse._SubParsersAction) -> None:
+def _add_endorse(
+    subparsers: argparse._SubParsersAction,
+    parents: list[argparse.ArgumentParser],
+) -> None:
     parser = subparsers.add_parser(
         "endorse",
         help="Endorse someone else's handle claim (entrenched families only).",
+        parents=parents,
     )
     parser.add_argument("--claim-id", dest="claim_id", required=True)
     parser.add_argument(
@@ -143,15 +139,24 @@ def _add_endorse(subparsers: argparse._SubParsersAction) -> None:
     parser.set_defaults(func=run)
 
 
-def _add_list(subparsers: argparse._SubParsersAction) -> None:
-    parser = subparsers.add_parser("list", help="List live handle claims.")
+def _add_list(
+    subparsers: argparse._SubParsersAction,
+    parents: list[argparse.ArgumentParser],
+) -> None:
+    parser = subparsers.add_parser(
+        "list", help="List live handle claims.", parents=parents
+    )
     parser.set_defaults(func=run)
 
 
-def _add_withdraw(subparsers: argparse._SubParsersAction) -> None:
+def _add_withdraw(
+    subparsers: argparse._SubParsersAction,
+    parents: list[argparse.ArgumentParser],
+) -> None:
     parser = subparsers.add_parser(
         "withdraw",
         help="Release a handle you previously claimed.",
+        parents=parents,
     )
     parser.add_argument("--claim-id", dest="claim_id", required=True)
     _wallet_flags(parser)

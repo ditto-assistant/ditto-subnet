@@ -15,7 +15,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ditto.api_models.benchmark_capacity import BenchmarkAdmission
 from ditto.api_models.benchmark_progress import BenchmarkProgressStage
-from ditto.api_models.public import BenchServiceability
+from ditto.api_models.inference_failure_taxonomy import InferenceRequestKind
+from ditto.api_models.public import (
+    BenchServiceability,
+    ValidatorRunHealth,
+)
+from ditto.api_models.public import (
+    ValidatorRunHealthReason as ValidatorRunHealthReason,
+)
 from ditto.api_models.ticket_status import TicketPurpose
 
 
@@ -239,6 +246,17 @@ class ValidatorCapacityEntry(BaseModel):
             description="Every configured slot with its state or unusable reason.",
         ),
     ]
+    run_health: Annotated[
+        ValidatorRunHealth | None,
+        Field(
+            default=None,
+            description=(
+                "Run time and dropped leases against peers on the same agents "
+                "over the summary's `run_health_window_hours`. Null when the "
+                "validator has no counted lease in the window."
+            ),
+        ),
+    ]
 
 
 class RelayLaneSaturation(BaseModel):
@@ -246,7 +264,7 @@ class RelayLaneSaturation(BaseModel):
 
     model_config = ConfigDict(extra="ignore", frozen=True)
 
-    request_kind: Literal["chat", "embedding", "decision"]
+    request_kind: InferenceRequestKind
     active_requests: Annotated[int, Field(ge=0)]
     global_limit: Annotated[int, Field(ge=1)]
     saturation: Annotated[
@@ -350,5 +368,22 @@ class ValidatorCapacitySummary(BaseModel):
         ),
     ]
     relay: list[RelayLaneSaturation]
+    run_health_window_hours: Annotated[
+        int,
+        Field(
+            ge=1,
+            description="The window every validator's `run_health` covers.",
+        ),
+    ] = 48
+    run_health_flagged_validator_count: Annotated[
+        int,
+        Field(
+            ge=0,
+            description=(
+                "Live validators whose `run_health.reasons` is not empty, "
+                "counted over every live validator, not only the listed rows."
+            ),
+        ),
+    ] = 0
     validators: list[ValidatorCapacityEntry]
     validators_truncated: bool

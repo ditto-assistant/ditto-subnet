@@ -17,17 +17,20 @@
   register: pg_version_cmd
   changed_when: false
   check_mode: false
+  tags: [postgres-disk-hygiene]
 
 - name: Set Postgres version facts
   ansible.builtin.set_fact:
     pg_version: "{{ pg_version_cmd.stdout }}"
     pg_conf_path: "/etc/postgresql/{{ pg_version_cmd.stdout }}/main/postgresql.conf"
     pg_hba_path: "/etc/postgresql/{{ pg_version_cmd.stdout }}/main/pg_hba.conf"
+  tags: [postgres-disk-hygiene]
 
 - name: Resolve the logging collector's live-file map for the discovered cluster
   ansible.builtin.set_fact:
     postgres_log_gc_current_logfiles: "/var/lib/postgresql/{{ pg_version }}/main/current_logfiles"
   when: postgres_log_gc_current_logfiles | length == 0
+  tags: [postgres-disk-hygiene]
 
 - name: Install pgvector
   ansible.builtin.apt:
@@ -204,3 +207,10 @@
 # it cannot fill the boot disk again (#1745).
 - name: Bound the logging collector directory
   ansible.builtin.import_tasks: log_gc.yml
+  tags: [postgres-disk-hygiene]
+
+# Converge only this and the retention above with --tags postgres-disk-hygiene:
+# no package, tuning, HBA or service change, so PostgreSQL never restarts.
+- name: Report host disk usage to Platform
+  ansible.builtin.import_tasks: disk_probe.yml
+  tags: [postgres-disk-hygiene]

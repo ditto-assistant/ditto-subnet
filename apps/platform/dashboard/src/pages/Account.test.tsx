@@ -722,6 +722,102 @@ describe("Ditto account link", () => {
       expect(document.body.textContent).toContain("Linking is not enabled on this deployment yet.");
     });
   });
+
+  it("shows POST /seed spend controls, 402 balance warning, and saves updated caps", async () => {
+    await signIn();
+    const seedState = {
+      billing_mode: "miner_ditto_balance",
+      seed_lane_enabled: true,
+      seed_model: "z-ai/glm-5.3-flash",
+      platform_default_per_run_cap_microusd: 500_000,
+      platform_max_per_run_cap_microusd: 500_000,
+      linked: true,
+      link_source: "hotkey",
+      ditto_user_id: "ditto-user-1",
+      ditto_email: "miner@example.com",
+      credits_spend_enabled: true,
+      paid_seeding_eligible: true,
+      ineligible_reason: null,
+      per_run_cap_microusd: 500_000,
+      daily_cap_microusd: 2_000_000,
+      spent_24h_microusd: 150_000,
+      spent_30d_microusd: 650_000,
+      runs_24h: 2,
+      runs_30d: 8,
+      balance_paused: true,
+      last_balance_exhausted_at: "2026-12-05T00:00:00Z",
+      ongoing_spend_notice:
+        "Active agents incur POST /seed inference runs across initial quorum, continual retests, and generator/dueling panel rounds.",
+      recent_runs: [
+        {
+          grant_id: "00000000-0000-4000-8000-000000000009",
+          agent_id: "00000000-0000-4000-8000-000000000010",
+          agent_name: "seed-hero",
+          bench_version: 18,
+          run_kind: "continual_retest",
+          seed_model: "z-ai/glm-5.3-flash",
+          seed_billing_mode: "miner_ditto_balance",
+          seed_requests: 14,
+          seed_prompt_tokens: 80_000,
+          seed_completion_tokens: 15_000,
+          seed_cost_microusd: 75_000,
+          seed_cost_ceiling_microusd: 500_000,
+          balance_exhausted: true,
+          balance_exhausted_at: "2026-12-05T00:00:00Z",
+          created_at: "2026-12-05T00:00:00Z",
+        },
+      ],
+    };
+    const puts: Array<unknown> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/me")) return Response.json(me);
+        if (url.endsWith("/me/ditto-link")) return Response.json({ enabled: true, link: null });
+        if (url.endsWith("/me/seed-billing") && init?.method === "PUT") {
+          const parsed = JSON.parse(String(init.body)) as {
+            per_run_cap_microusd: number;
+            daily_cap_microusd: number | null;
+          };
+          puts.push(parsed);
+          return Response.json({
+            ...seedState,
+            per_run_cap_microusd: parsed.per_run_cap_microusd,
+            daily_cap_microusd: parsed.daily_cap_microusd,
+          });
+        }
+        if (url.endsWith("/me/seed-billing")) return Response.json(seedState);
+        return new Response("[]", { status: 200 });
+      }),
+    );
+    render(() => <ReviewsPage />);
+    const card = await waitFor(() => {
+      const found = document.querySelector('[data-testid="seed-billing-card"]');
+      expect(found).toBeTruthy();
+      return found as HTMLElement;
+    });
+    expect(card.textContent).toContain("HTTP 402");
+    expect(card.textContent).toContain("seed-hero");
+    expect(card.textContent).toContain("Continual retest");
+
+    const perRunInput = card.querySelector(
+      '[data-testid="seed-per-run-cap-input"]',
+    ) as HTMLInputElement;
+    const dailyInput = card.querySelector(
+      '[data-testid="seed-daily-cap-input"]',
+    ) as HTMLInputElement;
+    fireEvent.input(perRunInput, { target: { value: "0.25" } });
+    fireEvent.input(dailyInput, { target: { value: "3.50" } });
+    const saveBtn = Array.from(card.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Save seeding caps"),
+    );
+    fireEvent.click(saveBtn!);
+    await waitFor(() => {
+      expect(card.textContent).toContain("Seeding spend caps saved.");
+    });
+    expect(puts).toEqual([{ per_run_cap_microusd: 250_000, daily_cap_microusd: 3_500_000 }]);
+  });
 });
 
 describe("submission versions and private downloads (#2867)", () => {

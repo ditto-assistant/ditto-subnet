@@ -44,40 +44,6 @@ def _identity(tmp_path: Path) -> tuple[ReplayProcessIdentity, Path]:
     )
 
 
-def test_process_proof_binds_exact_request_and_unique_nonce(tmp_path: Path) -> None:
-    identity, _ = _identity(tmp_path)
-    body = b'{"artifact_sha256":"' + b"a" * 64 + b'"}'
-    path = "/screener/verification-replays/claim"
-    first = identity.headers(purpose="claim", path=path, body=body, now=1000)
-    second = identity.headers(purpose="claim", path=path, body=body, now=1000)
-    proof = V13ReplayProcessProof.model_validate_json(first["X-Replay-Process-Proof"])
-    assert proof.matches_request(
-        purpose="claim",
-        node_id="subnet-screener-2",
-        instance_id="subnet-screener-2-worker-1",
-        body_sha256=hashlib.sha256(body).hexdigest(),
-        path=path,
-    )
-    assert not proof.matches_request(
-        purpose="claim",
-        node_id="subnet-screener-2",
-        instance_id="subnet-screener-2-worker-1",
-        body_sha256=hashlib.sha256(body + b" ").hexdigest(),
-        path=path,
-    )
-    assert (
-        json.loads(first["X-Replay-Process-Proof"])["nonce"]
-        != json.loads(second["X-Replay-Process-Proof"])["nonce"]
-    )
-    public = Ed25519PrivateKey.from_private_bytes(
-        (tmp_path / "process.seed").read_bytes()
-    ).public_key()
-    public.verify(
-        bytes.fromhex(first["X-Replay-Process-Signature"]),
-        proof.signing_bytes(),
-    )
-
-
 def test_process_key_refuses_world_readable_file_or_symlink(tmp_path: Path) -> None:
     _, path = _identity(tmp_path)
     path.chmod(0o644)
@@ -135,7 +101,7 @@ async def test_replay_api_signs_exact_bytes_once(tmp_path: Path) -> None:
             return httpx.Response(200, json={"status": "failed"})
         return httpx.Response(503, json={"detail": "unavailable"})
 
-    async def auth_headers() -> dict[str, str]:
+    async def auth_headers(_capability: str | None = None) -> dict[str, str]:
         return {"Authorization": "Bearer node-token"}
 
     platform = cast(

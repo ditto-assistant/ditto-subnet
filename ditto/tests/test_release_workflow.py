@@ -10,6 +10,9 @@ import yaml
 from ditto.validator.build_info import HEARTBEAT_PROTOCOL_VERSION
 
 RELEASE_WORKFLOW_PATH = Path(__file__).parents[2] / ".github/workflows/release.yml"
+RELEASE_PUSH_TOKEN = (
+    "${{ steps.release-app-token.outputs.token || secrets.RELEASE_TOKEN }}"
+)
 CI_WORKFLOW_PATH = Path(__file__).parents[2] / ".github/workflows/ci.yml"
 CODING_STARTER_CI_PATH = (
     Path(__file__).parents[2] / ".github/workflows/coding-starter-kit-ci.yml"
@@ -655,7 +658,7 @@ def test_release_uses_the_hash_locked_host_semantic_release_cli() -> None:
     }
     assert semantic_release["run"] == ("uv run --no-sync semantic-release -v version")
     assert semantic_release["env"] == {
-        "GH_TOKEN": "${{ secrets.RELEASE_TOKEN }}",
+        "GH_TOKEN": RELEASE_PUSH_TOKEN,
         "GIT_COMMIT_AUTHOR": ("github-actions <actions@users.noreply.github.com>"),
         "PSR_DOCKER_GITHUB_ACTION": "true",
     }
@@ -1007,7 +1010,10 @@ def test_public_screener_dependency_needs_no_private_authentication() -> None:
         "Root static and integration checks from the exact source",
     )
     assert "uv sync --locked --group dev" in static_gate["run"].splitlines()
-    assert release["env"]["GH_TOKEN"] == "${{ secrets.RELEASE_TOKEN }}"
+    assert (
+        release["env"]["GH_TOKEN"]
+        == "${{ steps.release-app-token.outputs.token || secrets.RELEASE_TOKEN }}"
+    )
     for workflow_path in (CI_WORKFLOW_PATH, RELEASE_WORKFLOW_PATH, ROOT_VERIFY_PATH):
         text = workflow_path.read_text()
         assert "DITTO_SCREENER_PROTOCOL_READ_KEY" not in text
@@ -1501,3 +1507,25 @@ def test_cpm_scorer_image_is_gated_signed_and_channelled() -> None:
     for line in dockerfile.splitlines():
         if line.startswith(("FROM ", "COPY --from=ghcr")):
             assert "@sha256:" in line, line
+
+
+def test_release_pushes_with_the_dedicated_app_token() -> None:
+    """main has no admin bypass (DITTO-1745); only the release App may push."""
+    workflow = yaml.safe_load(RELEASE_WORKFLOW_PATH.read_text())
+    steps = workflow["jobs"]["release"]["steps"]
+    mint = _step(steps, "Mint the release App token")
+    checkout = _step(steps, "Check out the merged commit")
+    release = _step(steps, "Version, tag, and create the GitHub release")
+    token = RELEASE_PUSH_TOKEN
+
+    assert steps.index(mint) < steps.index(checkout)
+    assert mint["id"] == "release-app-token"
+    assert mint["if"] == "vars.RELEASE_APP_ID != ''"
+    assert str(mint["uses"]).startswith("actions/create-github-app-token@")
+    assert mint["with"] == {
+        "app-id": "${{ vars.RELEASE_APP_ID }}",
+        "private-key": "${{ secrets.RELEASE_APP_PRIVATE_KEY }}",
+        "permission-contents": "write",
+    }
+    assert checkout["with"]["token"] == token
+    assert release["env"]["GH_TOKEN"] == token

@@ -46,6 +46,10 @@ from ditto.api_models.bounty import (
     bounty_team_digest,
     simulated_fee_block_hash,
 )
+from ditto.api_server.bounty_credits import (
+    ResolvedBountyDittoAccount,
+    resolve_bounty_ditto_accounts_batch,
+)
 from ditto.api_server.bounty_deadlines import (
     DEADLINE_STATUSES,
     apply_deadlines,
@@ -60,6 +64,7 @@ from ditto.api_server.bounty_identity import (
     require_verified_bounty_contributor,
 )
 from ditto.api_server.bounty_obligations import (
+    DITTO_ACCOUNT_LOOKUP_SKIP_STATES,
     ObligationState,
     current_policy,
     obligation_states,
@@ -239,6 +244,7 @@ async def hold_claim(
     body: BountyClaimRequest,
     netuid: int,
     live_funding_enabled: bool = False,
+    bounty_credits_enabled: bool = False,
     clock: Callable[[], datetime] | None = None,
 ) -> BountyClaimView:
     """Verify a signed claim and hold one open slot for its fee payment."""
@@ -296,7 +302,12 @@ async def hold_claim(
         if retry is not None:
             return retry
         current = await _current_revision(session, bounty_id)
-        _check_terms(current, body, live_funding_enabled=live_funding_enabled)
+        _check_terms(
+            current,
+            body,
+            live_funding_enabled=live_funding_enabled,
+            bounty_credits_enabled=bounty_credits_enabled,
+        )
         _check_not_reviewer(current, body)
         if await claims_paused(session, bounty_id):
             raise HTTPException(409, "new claims are paused for this bounty")
@@ -334,7 +345,12 @@ async def hold_claim(
             # The lock may have waited; the hold starts once it is held.
             now = (clock or utcnow)()
             revision = await _current_revision(session, bounty_id)
-            _check_terms(revision, body, live_funding_enabled=live_funding_enabled)
+            _check_terms(
+                revision,
+                body,
+                live_funding_enabled=live_funding_enabled,
+                bounty_credits_enabled=bounty_credits_enabled,
+            )
             _check_not_reviewer(revision, body)
             if await claims_paused(session, bounty_id):
                 raise HTTPException(409, "new claims are paused for this bounty")
@@ -457,6 +473,7 @@ def _check_terms(
     body: BountyClaimRequest,
     *,
     live_funding_enabled: bool = False,
+    bounty_credits_enabled: bool = False,
 ) -> None:
     if (revision.revision, revision.spec_digest) != (body.revision, body.spec_digest):
         raise HTTPException(
@@ -466,6 +483,12 @@ def _check_terms(
         )
     if revision.funding_mode != "rehearsal" and not live_funding_enabled:
         raise HTTPException(409, "live bounty funding is not enabled")
+    if (
+        revision.funding_mode != "rehearsal"
+        and revision.payout_asset == "ditto_credits"
+        and not bounty_credits_enabled
+    ):
+        raise HTTPException(409, "live Ditto credits bounty payouts are not enabled")
 
 
 def _check_not_reviewer(revision: BountyRevision, body: BountyClaimRequest) -> None:
@@ -660,13 +683,20 @@ async def claim_view(
     *,
     now: datetime,
     for_signer: bool = False,
+    include_private: bool = False,
 ) -> BountyClaimView:
     """The claim as anyone may read it; ``for_signer`` adds its rehearsal receipt.
 
     Only the hold's response, which goes to whoever sent the signed claim,
-    passes ``for_signer``.
+    passes ``for_signer``. Admin/Backroom views pass ``include_private=True``.
     """
-    [view] = await claim_views(session, [claim], now=now, for_signer=for_signer)
+    [view] = await claim_views(
+        session,
+        [claim],
+        now=now,
+        for_signer=for_signer,
+        include_private=include_private,
+    )
     return view
 
 
@@ -676,11 +706,13 @@ async def claim_views(
     *,
     now: datetime,
     for_signer: bool = False,
+    include_private: bool = False,
 ) -> list[BountyClaimView]:
     """Each claim's view, in a fixed number of reads however many claims there are."""
     if not claims:
         return []
     ids = [claim.claim_id for claim in claims]
+    claims_by_id = {claim.claim_id: claim for claim in claims}
     bounties = {
         bounty.bounty_id: bounty
         for bounty in await session.scalars(
@@ -712,6 +744,15 @@ async def claim_views(
     owed_by_all = [owed for listed in obligations.values() for owed in listed]
     policy = await current_policy(session) if owed_by_all else None
     states = await obligation_states(session, owed_by_all, policy)
+    credit_pairs = [
+        (owed.payee_coldkey, claims_by_id[owed.claim_id].hotkey)
+        for owed in owed_by_all
+        if owed.asset == "ditto_credits"
+        and states[owed.obligation_id].state not in DITTO_ACCOUNT_LOOKUP_SKIP_STATES
+    ]
+    ditto_accounts = await resolve_bounty_ditto_accounts_batch(
+        session, pairs=credit_pairs
+    )
     facts: dict[UUID, list[BountyDeliveryFact]] = {}
     for fact in await session.scalars(
         select(BountyDeliveryFact)
@@ -777,12 +818,14 @@ async def claim_views(
             obligations=obligations.get(claim.claim_id, []),
             policy=policy,
             states=states,
+            ditto_accounts=ditto_accounts,
             facts=facts.get(claim.claim_id, []),
             submissions=submissions.get(claim.claim_id, []),
             appeals=appeals.get(claim.claim_id, []),
             reopened_from=reopened.get(claim.claim_id),
             now=now,
             for_signer=for_signer,
+            include_private=include_private,
         )
         for claim in claims
     ]
@@ -798,12 +841,14 @@ async def _claim_view(
     obligations: list[BountyObligation],
     policy: BountyPayoutPolicy | None,
     states: dict[UUID, ObligationState],
+    ditto_accounts: dict[tuple[str, str], ResolvedBountyDittoAccount],
     facts: list[BountyDeliveryFact],
     submissions: list[tuple[BountySubmission, BountyReview | None]],
     appeals: list[tuple[BountyAppeal, BountyAppealDecision | None]],
     reopened_from: str | None,
     now: datetime,
     for_signer: bool,
+    include_private: bool = False,
 ) -> BountyClaimView:
     refunds = [o for o in obligations if o.kind == "fee_refund"]
     allocated = next((p for p in payments if p.outcome == "allocated"), None)
@@ -917,7 +962,19 @@ async def _claim_view(
         ],
         obligations=[
             await obligation_view(
-                session, obligation, policy, state=states[obligation.obligation_id]
+                session,
+                obligation,
+                policy,
+                state=states[obligation.obligation_id],
+                include_private=include_private,
+                ditto_account=ditto_accounts.get(
+                    (obligation.payee_coldkey, claim.hotkey)
+                ),
+                ditto_account_resolved=(
+                    obligation.asset != "ditto_credits"
+                    or states[obligation.obligation_id].state
+                    not in DITTO_ACCOUNT_LOOKUP_SKIP_STATES
+                ),
             )
             for obligation in obligations
         ],

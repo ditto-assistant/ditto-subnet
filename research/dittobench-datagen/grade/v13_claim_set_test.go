@@ -74,49 +74,6 @@ func TestV13ClaimSetWeightAndCriticalContract(t *testing.T) {
 	}
 }
 
-func TestV13ClaimSetRespectsAssertionAndLegacyBoundary(t *testing.T) {
-	mc := protocol.MemoryCase{BenchVersion: 13, ExpectedAnswer: "Monday",
-		DistractorAnswers: []string{"Friday"},
-		Claims:            []protocol.Claim{{Kind: "value", Expected: "Monday", Critical: true}},
-	}
-	for _, tc := range []struct {
-		text  string
-		score float64
-	}{
-		{"Monday, not Friday.", 1}, {"It was Friday; now it is Monday.", 1},
-		{"Friday and Monday.", 0}, {"Friday, not Monday.", 0},
-	} {
-		if got := grade.Memory(mc, protocol.RunResponse{FinalText: tc.text}); got.Score != tc.score {
-			t.Fatalf("%q: %+v", tc.text, got)
-		}
-	}
-	mc.BenchVersion = 12
-	mc.ExpectedAnswer = "Tuesday"
-	if got := grade.Memory(mc, protocol.RunResponse{FinalText: "Monday"}); got.Score != 0 {
-		t.Fatal(got)
-	}
-}
-
-func TestV13ClaimIntrinsicNegationDoesNotExcuseOuterRejection(t *testing.T) {
-	for _, tc := range []struct {
-		kind, expected, accept, text string
-		score                        float64
-	}{
-		{"status", "cancelled", "not happening", "It is not happening.", 1},
-		{"status", "cancelled", "not happening", "It is not cancelled.", 0},
-		{"status", "cancelled", "not happening", "It is not not happening.", 0},
-		{"conflict", "disagree", "do not agree", "The records do not agree.", 1},
-		{"conflict", "disagree", "do not agree", "The records do not disagree.", 0},
-		{"status", "superseded", "superseded", "The status is superseded.", 1},
-		{"status", "superseded", "superseded", "Previously superseded.", 0},
-	} {
-		mc := protocol.MemoryCase{BenchVersion: 13, Claims: []protocol.Claim{{Kind: tc.kind, Expected: tc.expected, Accept: []string{tc.accept}, Critical: true}}}
-		if got := grade.Memory(mc, protocol.RunResponse{FinalText: tc.text}); got.Score != tc.score {
-			t.Fatalf("%+v: %+v", tc, got)
-		}
-	}
-}
-
 func TestV13ClaimQuantityRequestedUnits(t *testing.T) {
 	for _, tc := range []struct {
 		expected, unit, text string

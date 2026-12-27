@@ -7,6 +7,13 @@
 // toolexec fixtures, answers memory tools from the seeded haystack with BM25,
 // and grades an episode with the production tool-case grader.
 //
+// -bench picks the DittoBench contract the cases are generated and graded
+// under (18, the default, keeps every earlier result reproducible; 19 is the
+// v19 contract). -memory also serves the seed's memory cases (the half v19
+// changed), each with a haystack scoped to its user and wave, graded with the
+// production memory grader. POST /priced-cost prices a run's chat tokens with
+// the bench's priced-cost contract (priced-cost-v3 at v19).
+//
 // It imports dittobench-api internals, so it builds only inside that module:
 // copy it to services/dittobench-api/cmd/cmsim and build with an alternate
 // modfile so the tracked go.mod is untouched (see ../README.md, Reproduce).
@@ -36,6 +43,7 @@ import (
 	"github.com/dop251/goja"
 	toolscript "github.com/omniaura/go-toolscript"
 
+	"github.com/ditto-assistant/dittobench-api/internal/scoregates"
 	"github.com/ditto-assistant/dittobench-api/internal/scorer"
 	"github.com/ditto-assistant/dittobench-datagen/datagen"
 	"github.com/ditto-assistant/dittobench-datagen/gen"
@@ -44,7 +52,8 @@ import (
 	"github.com/ditto-assistant/dittobench-datagen/toolexec"
 )
 
-const benchVersion = 18
+// benchVersion is set once from -bench before any seed is generated.
+var benchVersion = 18
 
 type seedEnv struct {
 	seed     int64
@@ -54,11 +63,21 @@ type seedEnv struct {
 	catalog  []protocol.ToolDefinition
 	names    map[string]bool
 	mem      *memStore
+	// Memory cases (-memory only), in dataset order, and their haystacks
+	// keyed by user and last wave.
+	art      gen.DatasetArtifact
+	memCases map[string]gen.ArtifactCase
+	memOrder []string
+	memMu    sync.Mutex
+	scoped   map[string]*memStore
 }
 
 type episode struct {
 	env *seedEnv
 	tc  protocol.ToolCase
+	// mc is set for a memory case; tc then carries only its id.
+	mc  *gen.ArtifactCase
+	mem *memStore
 	srv *toolexec.Server
 	// execMu serialises /exec on one episode, as a single agent turn would:
 	// each run's call count and call limit then cover only its own calls.
@@ -93,10 +112,16 @@ func main() {
 	port := flag.Int("port", 8765, "listen port (127.0.0.1)")
 	runSize := flag.String("run-size", "full", "profile")
 	dittoSchemas := flag.Bool("ditto-schemas", false, "serve Ditto's production memory tool schemas and result shapes instead of the bench's")
+	bench := flag.Int("bench", 18, "DittoBench bench_version to generate and grade (18 or 19)")
+	withMemory := flag.Bool("memory", false, "also serve the seed's memory cases (kind \"memory\" in /cases)")
 	flag.Parse()
+	if *bench != protocol.BenchVersionV18 && *bench != protocol.BenchVersionV19 {
+		log.Fatalf("-bench %d: cmsim supports 18 and 19", *bench)
+	}
+	benchVersion = *bench
 	prof, ok := gen.ProfileForVersion(*runSize, benchVersion)
 	if !ok {
-		log.Fatalf("unknown run size %q", *runSize)
+		log.Fatalf("unknown run size %q for bench %d", *runSize, benchVersion)
 	}
 	for _, s := range strings.Split(*seedsFlag, ",") {
 		seed, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
@@ -122,8 +147,17 @@ func main() {
 		}
 		env.mem = newMemStore(art)
 		env.mem.ditto = *dittoSchemas
+		if *withMemory {
+			env.art = art
+			env.memCases = map[string]gen.ArtifactCase{}
+			env.scoped = map[string]*memStore{}
+			for _, c := range art.MemoryCases {
+				env.memCases[c.ID] = c
+				env.memOrder = append(env.memOrder, c.ID)
+			}
+		}
 		envs[seed] = env
-		log.Printf("seed %d: %d tool cases, %d catalog tools, %d memory pairs, %d subjects", seed, len(env.order), len(env.catalog), len(env.mem.pairs), len(env.mem.subjects))
+		log.Printf("bench %d seed %d: %d tool cases, %d memory cases served, %d catalog tools, %d memory pairs, %d subjects", benchVersion, seed, len(env.order), len(env.memOrder), len(env.catalog), len(env.mem.pairs), len(env.mem.subjects))
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /cases", handleCases)
@@ -131,6 +165,16 @@ func main() {
 	mux.HandleFunc("POST /begin", handleBegin)
 	mux.HandleFunc("POST /exec", handleExec)
 	mux.HandleFunc("POST /score", handleScore)
+	mux.HandleFunc("POST /priced-cost", handlePricedCost)
+	mux.HandleFunc("GET /info", func(w http.ResponseWriter, _ *http.Request) {
+		seeds := []int64{}
+		for _, s := range strings.Split(*seedsFlag, ",") {
+			if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
+				seeds = append(seeds, n)
+			}
+		}
+		writeJSON(w, map[string]any{"bench": benchVersion, "memory": *withMemory, "run_size": *runSize, "seeds": seeds})
+	})
 	addr := fmt.Sprintf("127.0.0.1:%d", *port)
 	log.Printf("cmsim listening on %s", addr)
 	log.Fatal(http.ListenAndServe(addr, localOnly(mux, *port)))
@@ -188,6 +232,9 @@ func handleCases(w http.ResponseWriter, r *http.Request) {
 		Prompt       string   `json:"prompt"`
 		Expected     []string `json:"expected"`
 		MaxToolCalls int      `json:"max_tool_calls"`
+		// Kind is "memory" for a memory case and omitted for a tool case, so
+		// the v18 tool-only listing keeps its exact shape.
+		Kind string `json:"kind,omitempty"`
 	}
 	out := []pub{}
 	for _, id := range env.order {
@@ -197,6 +244,10 @@ func handleCases(w http.ResponseWriter, r *http.Request) {
 			p.Expected = append(p.Expected, e.Name)
 		}
 		out = append(out, p)
+	}
+	for _, id := range env.memOrder {
+		c := env.memCases[id]
+		out = append(out, pub{ID: c.ID, Category: c.QuestionType, Prompt: c.Question, Kind: "memory"})
 	}
 	writeJSON(w, out)
 }
@@ -224,15 +275,43 @@ func handleBegin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "seed not loaded", 400)
 		return
 	}
-	tc, ok := env.cases[req.CaseID]
+	srv := toolexec.NewServer()
+	if tc, ok := env.cases[req.CaseID]; ok {
+		srv.Register(tc.ID, env.fixtures[tc.ID])
+		id := addEpisode(&episode{env: env, tc: tc, srv: srv}, time.Now())
+		writeJSON(w, map[string]string{"episode": id})
+		return
+	}
+	mc, ok := env.memCases[req.CaseID]
 	if !ok {
 		http.Error(w, "unknown case", 400)
 		return
 	}
-	srv := toolexec.NewServer()
-	srv.Register(tc.ID, env.fixtures[tc.ID])
-	id := addEpisode(&episode{env: env, tc: tc, srv: srv}, time.Now())
+	// As the scored memory path does: the connector tools a memory case can
+	// reach serve the id-only fixture (cmd/dittobench-api main.go).
+	srv.Register(mc.ID, toolexec.BuildFixtureForVersion(env.seed, protocol.ToolCase{ID: mc.ID}, benchVersion))
+	ep := &episode{env: env, tc: protocol.ToolCase{ID: mc.ID}, mc: &mc, mem: env.memFor(mc), srv: srv}
+	id := addEpisode(ep, time.Now())
 	writeJSON(w, map[string]string{"episode": id})
+}
+
+// memFor is a memory case's haystack: its user's pairs from every wave up to
+// the one it runs after, as a harness would hold them when the case is asked.
+func (env *seedEnv) memFor(mc gen.ArtifactCase) *memStore {
+	user := mc.UserID
+	if user == "" {
+		user = "miner"
+	}
+	key := fmt.Sprintf("%s/%d", user, mc.RunAfterWave)
+	env.memMu.Lock()
+	defer env.memMu.Unlock()
+	if m := env.scoped[key]; m != nil {
+		return m
+	}
+	m := newScopedMemStore(env.art, user, mc.RunAfterWave)
+	m.ditto = env.mem.ditto
+	env.scoped[key] = m
+	return m
 }
 
 // addEpisode registers e after dropping expired episodes and, at capacity,
@@ -341,8 +420,12 @@ func (e *episode) dispatch(name string, arg any) (any, error) {
 
 func (e *episode) serve(name string, raw json.RawMessage, hop int) any {
 	if !toolexec.Serves(name) {
+		mem := e.env.mem
+		if e.mem != nil {
+			mem = e.mem
+		}
 		var v any
-		b, _ := json.Marshal(e.env.mem.call(name, raw))
+		b, _ := json.Marshal(mem.call(name, raw))
 		_ = json.Unmarshal(b, &v)
 		return v
 	}
@@ -563,6 +646,18 @@ func handleScore(w http.ResponseWriter, r *http.Request) {
 	e.execMu.Unlock()
 	resp := protocol.RunResponse{FinalText: req.FinalText, ToolCalls: calls, Answer: req.Answer, Abstain: req.Abstain}
 	observed := e.srv.Observed(e.tc.ID)
+	if e.mc != nil {
+		// Mirrors the scored memory path: the graded trajectory is the
+		// observed one when any connector call was observed, and the
+		// production memory grader decides the case. The relay-provenance,
+		// claim-provenance and inference-cost gates need a live broker.
+		if len(observed) > 0 {
+			resp.ToolCalls = observed
+		}
+		cs := scorer.GradeMemory(e.mc.MemoryCase, resp)
+		writeJSON(w, map[string]any{"score": cs, "calls": calls, "observed": len(observed), "kind": "memory"})
+		return
+	}
 	// Mirrors the scored run path (cmd/dittobench-api/main.go) minus the relay-
 	// and catalog-provenance gates, which need a live inference broker.
 	cs := scorer.ScoreToolCaseObservedForVersion(e.tc, resp, true, observed, scorer.ScopePractice, benchVersion)
@@ -579,6 +674,27 @@ func handleScore(w http.ResponseWriter, r *http.Request) {
 		cs = scorer.CapUnobservedForVersion(cs, scorer.ScopePractice, benchVersion)
 	}
 	writeJSON(w, map[string]any{"score": cs, "calls": calls, "observed": len(observed)})
+}
+
+// handlePricedCost prices a run's chat tokens with the bench's published
+// priced-cost contract (scoregates.BuildPricedCost, enforce posture). The
+// tokens are whatever the caller metered; the contract prices them at its own
+// locked chat rates (z-ai/glm-5.3-flash from v19), so the factor is what the
+// run would carry only when the executor IS the priced chat model. Embedding
+// and decision-lane spend is not simulated.
+func handlePricedCost(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Cases            int    `json:"cases"`
+		PromptTokens     uint64 `json:"prompt_tokens"`
+		CompletionTokens uint64 `json:"completion_tokens"`
+	}
+	if json.NewDecoder(r.Body).Decode(&req) != nil {
+		http.Error(w, "bad body", 400)
+		return
+	}
+	writeJSON(w, scoregates.BuildPricedCost(benchVersion, scoregates.PricedCostEnforce, req.Cases, scoregates.PricedCostUsage{
+		ChatComplete: true, Source: "cmsim", PromptTokens: req.PromptTokens, CompletionTokens: req.CompletionTokens,
+	}))
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -604,32 +720,61 @@ var tokRe = regexp.MustCompile(`[a-z0-9]+`)
 
 func tokens(s string) []string { return tokRe.FindAllString(strings.ToLower(s), -1) }
 
+// newMemStore is the tool cases' haystack: every miner wave plus every tool
+// case's prerequisite pairs (unchanged since v18, so old runs reproduce).
 func newMemStore(art gen.DatasetArtifact) *memStore {
 	m := &memStore{byID: map[string]int{}, df: map[string]int{}, subjPair: map[string][]string{}}
-	add := func(p protocol.MemoryPair) {
-		if _, dup := m.byID[p.PairID]; dup {
-			return
-		}
-		m.byID[p.PairID] = len(m.pairs)
-		m.pairs = append(m.pairs, p)
-	}
 	for _, w := range art.MemoryWaves {
 		if w.UserID != "" && w.UserID != "miner" {
 			continue
 		}
-		for _, p := range w.Pairs {
-			add(p)
-		}
-		m.subjects = append(m.subjects, w.Subjects...)
-		for _, l := range w.Links {
-			m.subjPair[l.SubjectID] = append(m.subjPair[l.SubjectID], l.PairID)
-		}
+		m.addWave(w)
 	}
 	for _, c := range art.ToolCases {
 		for _, p := range c.PrerequisitePairs {
-			add(p)
+			m.add(p)
 		}
 	}
+	m.index()
+	return m
+}
+
+// newScopedMemStore is one user's haystack through wave maxWave.
+func newScopedMemStore(art gen.DatasetArtifact, user string, maxWave int) *memStore {
+	m := &memStore{byID: map[string]int{}, df: map[string]int{}, subjPair: map[string][]string{}}
+	for _, w := range art.MemoryWaves {
+		u := w.UserID
+		if u == "" {
+			u = "miner"
+		}
+		if u != user || w.Wave > maxWave {
+			continue
+		}
+		m.addWave(w)
+	}
+	m.index()
+	return m
+}
+
+func (m *memStore) add(p protocol.MemoryPair) {
+	if _, dup := m.byID[p.PairID]; dup {
+		return
+	}
+	m.byID[p.PairID] = len(m.pairs)
+	m.pairs = append(m.pairs, p)
+}
+
+func (m *memStore) addWave(w protocol.SeedRequest) {
+	for _, p := range w.Pairs {
+		m.add(p)
+	}
+	m.subjects = append(m.subjects, w.Subjects...)
+	for _, l := range w.Links {
+		m.subjPair[l.SubjectID] = append(m.subjPair[l.SubjectID], l.PairID)
+	}
+}
+
+func (m *memStore) index() {
 	total := 0
 	for _, p := range m.pairs {
 		tf := map[string]int{}
@@ -647,7 +792,6 @@ func newMemStore(art gen.DatasetArtifact) *memStore {
 	if len(m.pairs) > 0 {
 		m.avg = float64(total) / float64(len(m.pairs))
 	}
-	return m
 }
 
 func (m *memStore) rank(q string, allowed map[string]bool) []int {

@@ -1472,7 +1472,8 @@
               16,
               17,
               18,
-              19
+              19,
+              20
             ],
             "type": "integer"
           },
@@ -1834,6 +1835,16 @@
             "maxLength": 256,
             "type": "string"
           },
+          "rx_discounted": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rx_weight_sum": {
+            "default": 0.0,
+            "minimum": 0,
+            "type": "number"
+          },
           "submission_id": {
             "anyOf": [
               {
@@ -1864,6 +1875,54 @@
           "n",
           "sum",
           "sum_sq"
+        ],
+        "type": "object"
+      },
+      "DuelingRealizationDetails": {
+        "properties": {
+          "decoy_records": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dropped_cases": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fallback_records": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "posture": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+            "type": "string"
+          },
+          "realized_columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rx_discounted": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "posture",
+          "realized_columns",
+          "fallback_records",
+          "decoy_records",
+          "dropped_cases",
+          "rx_discounted"
         ],
         "type": "object"
       },
@@ -1910,6 +1969,17 @@
           "owner_key": {
             "maxLength": 256,
             "type": "string"
+          },
+          "realization": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DuelingRealizationDetails"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "season_id": {
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
@@ -1979,6 +2049,30 @@
             "maximum": 1.0,
             "minimum": 0.0,
             "type": "number"
+          },
+          "n": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "payout_signature": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-fA-F]{128}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "run_id": {
             "type": "string"
@@ -2148,7 +2242,8 @@
               16,
               17,
               18,
-              19
+              19,
+              20
             ],
             "type": "integer"
           },
@@ -2775,7 +2870,8 @@
               16,
               17,
               18,
-              19
+              19,
+              20
             ],
             "type": "integer"
           },
@@ -2913,7 +3009,8 @@
               16,
               17,
               18,
-              19
+              19,
+              20
             ],
             "type": "integer"
           },
@@ -3284,7 +3381,8 @@
               16,
               17,
               18,
-              19
+              19,
+              20
             ],
             "type": "integer"
           },
@@ -3377,6 +3475,22 @@
           {
             "minimum": 1,
             "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "cathedral_bundle_sha256s": {
+        "anyOf": [
+          {
+            "items": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array"
           },
           {
             "type": "null"
@@ -3807,7 +3921,8 @@
               16,
               17,
               18,
-              19
+              19,
+              20
             ],
             "type": "integer"
           },
@@ -4228,6 +4343,16 @@
             "maxLength": 256,
             "type": "string"
           },
+          "rx_discounted": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rx_weight_sum": {
+            "default": 0.0,
+            "minimum": 0,
+            "type": "number"
+          },
           "submission_id": {
             "anyOf": [
               {
@@ -4258,6 +4383,54 @@
           "n",
           "sum",
           "sum_sq"
+        ],
+        "type": "object"
+      },
+      "DuelingRealizationDetails": {
+        "properties": {
+          "decoy_records": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dropped_cases": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fallback_records": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "posture": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+            "type": "string"
+          },
+          "realized_columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rx_discounted": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "posture",
+          "realized_columns",
+          "fallback_records",
+          "decoy_records",
+          "dropped_cases",
+          "rx_discounted"
         ],
         "type": "object"
       },
@@ -4304,6 +4477,17 @@
           "owner_key": {
             "maxLength": 256,
             "type": "string"
+          },
+          "realization": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DuelingRealizationDetails"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "season_id": {
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
@@ -4422,6 +4606,22 @@
               {
                 "minimum": 1,
                 "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "cathedral_bundle_sha256s": {
+            "anyOf": [
+              {
+                "items": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
               },
               {
                 "type": "null"
@@ -4710,6 +4910,30 @@
             "minimum": 0.0,
             "type": "number"
           },
+          "n": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "payout_signature": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-fA-F]{128}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "run_id": {
             "type": "string"
           },
@@ -4878,7 +5102,8 @@
               16,
               17,
               18,
-              19
+              19,
+              20
             ],
             "type": "integer"
           },
@@ -5056,6 +5281,122 @@
           "case_count",
           "per_capability"
         ],
+        "type": "object"
+      },
+      "PopiBucketUtilization": {
+        "properties": {
+          "active_load": {
+            "default": 0.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "burned_bps": {
+            "default": 0,
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "paid_bps": {
+            "default": 0,
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target": {
+            "default": 1.0,
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          },
+          "utilization": {
+            "default": 0.0,
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "PopiWeightEnvelope": {
+        "properties": {
+          "agent_stage1_quorum": {
+            "default": 3,
+            "maximum": 3,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "as_of": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "bucket_utilization": {
+            "additionalProperties": {
+              "$ref": "#/$defs/PopiBucketUtilization"
+            },
+            "type": "object"
+          },
+          "burn_fraction": {
+            "default": 0.0,
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "disable_continual_retests": {
+            "default": false,
+            "type": "boolean"
+          },
+          "disable_dueling_seasons": {
+            "default": false,
+            "type": "boolean"
+          },
+          "disable_top5_confirmations": {
+            "default": false,
+            "type": "boolean"
+          },
+          "effective_burn_bps": {
+            "default": 0,
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hybrid_popi_share_bps": {
+            "default": 5000,
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "default": "off",
+            "enum": [
+              "off",
+              "shadow",
+              "hybrid",
+              "enforce"
+            ],
+            "type": "string"
+          },
+          "settings_version": {
+            "default": 0,
+            "type": "integer"
+          },
+          "single_pass_generator_gate": {
+            "default": false,
+            "type": "boolean"
+          },
+          "weights": {
+            "additionalProperties": {
+              "type": "number"
+            },
+            "type": "object"
+          }
+        },
         "type": "object"
       },
       "TreasuryBucketAllocation": {
@@ -5759,7 +6100,8 @@
               16,
               17,
               18,
-              19
+              19,
+              20
             ],
             "type": "integer"
           },
@@ -5897,7 +6239,8 @@
               16,
               17,
               18,
-              19
+              19,
+              20
             ],
             "type": "integer"
           },
@@ -6268,7 +6611,8 @@
               16,
               17,
               18,
-              19
+              19,
+              20
             ],
             "type": "integer"
           },
@@ -6508,6 +6852,17 @@
           {
             "minimum": 0,
             "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "popi_weight_envelope": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/PopiWeightEnvelope"
           },
           {
             "type": "null"
@@ -8132,6 +8487,18 @@
         ],
         "default": null
       },
+      "payout_signature": {
+        "anyOf": [
+          {
+            "pattern": "^[0-9a-fA-F]{128}$",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
       "report": {
         "$ref": "#/$defs/ScoreReport"
       },
@@ -8337,6 +8704,59 @@
         "required": [
           "stage",
           "ticket_deadline"
+        ],
+        "type": "object"
+      },
+      "CathedralVerifierStatus": {
+        "properties": {
+          "last_bundle_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "mode": {
+            "enum": [
+              "off",
+              "shadow",
+              "enforce"
+            ],
+            "type": "string"
+          },
+          "rejected_by_code": {
+            "maxProperties": 64,
+            "patternProperties": {
+              "^[a-z][a-z0-9_]{0,63}$": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "verified": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warned_by_code": {
+            "maxProperties": 64,
+            "patternProperties": {
+              "^[a-z][a-z0-9_]{0,63}$": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "mode"
         ],
         "type": "object"
       },
@@ -8603,6 +9023,23 @@
             "default": null
           },
           "generator_frontier_oracle": {
+            "default": false,
+            "type": "boolean"
+          },
+          "generator_frontier_oracle_builtin": {
+            "anyOf": [
+              {
+                "maximum": 1000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "generator_frontier_oracle_full_memory": {
             "default": false,
             "type": "boolean"
           },
@@ -9697,6 +10134,17 @@
         ],
         "default": null
       },
+      "cathedral_verifier": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/CathedralVerifierStatus"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
       "code_digest": {
         "pattern": "^[0-9a-f]{64}$",
         "type": "string"
@@ -9720,6 +10168,18 @@
         "anyOf": [
           {
             "$ref": "#/$defs/HostSpecs"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "nonce": {
+        "anyOf": [
+          {
+            "format": "uuid",
+            "type": "string"
           },
           {
             "type": "null"

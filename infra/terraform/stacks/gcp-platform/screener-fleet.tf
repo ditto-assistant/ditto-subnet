@@ -201,8 +201,17 @@ resource "google_compute_instance_template" "screener_fleet" {
 
   # ssh_target_tag: IAP-SSH. screener_fleet_tag: targeted by the health-check
   # firewall so the MIG can probe the worker's readiness port.
-  tags   = [module.network.ssh_target_tag, local.screener_fleet_tag]
-  labels = { env = "prod", role = "screener-fleet", managed = "terraform" }
+  tags = [module.network.ssh_target_tag, local.screener_fleet_tag]
+  labels = {
+    env                = "prod"
+    role               = "screener-fleet"
+    managed            = "terraform"
+    environment        = "prod"
+    owner              = "peyton"
+    project            = "ditto-subnet"
+    dataclassification = "internal"
+    application        = "sn118-screener-fleet"
+  }
 
   metadata = {
     enable-oslogin = "TRUE"

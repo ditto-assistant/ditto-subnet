@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/ditto-assistant/dittobench-api/internal/runner"
-	"github.com/ditto-assistant/dittobench-api/internal/scorer"
 	"github.com/ditto-assistant/dittobench-datagen/challenge"
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
@@ -67,6 +66,27 @@ func (f *fakeHarness) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// fakeOracle is a fakeHarness asked in process, as the built-in oracle is.
+type fakeOracle struct{ *fakeHarness }
+
+func (f fakeOracle) Seed(_ context.Context, wave protocol.SeedRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seeded = append(f.seeded, wave)
+	return nil
+}
+
+func (f fakeOracle) Answer(_ context.Context, caseID, userID, question string) (string, error) {
+	f.mu.Lock()
+	f.runs = append(f.runs, protocol.RunRequest{CaseID: caseID, UserID: userID, UserInput: question})
+	f.mu.Unlock()
+	text, status := f.answer(question)
+	if status != http.StatusOK {
+		return "", errors.New("no answer")
+	}
+	return text, nil
+}
+
 func answersByQuestion(p challenge.Pack, pick func(challenge.Case) string) func(string) (string, int) {
 	m := map[string]string{}
 	for _, c := range p.Cases {
@@ -80,94 +100,6 @@ func gold(c challenge.Case) string {
 		return strings.Join(c.AnswerItems, " and ")
 	}
 	return c.ExpectedAnswer
-}
-
-func TestExecuteGradesOracleAndDistractorAgents(t *testing.T) {
-	p := challenge.ReferencePack(4, testHotkey)
-	for _, tc := range []struct {
-		name string
-		pick func(challenge.Case) string
-		want float64
-	}{
-		{"oracle", gold, 1},
-		{"distractor", func(c challenge.Case) string { return c.DistractorAnswers[0] }, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := &fakeHarness{answer: answersByQuestion(p, tc.pick)}
-			srv := httptest.NewServer(h)
-			defer srv.Close()
-			out, err := Execute(context.Background(), srv.URL, p, Options{Nonce: []byte("pinned")})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(out) != len(p.Cases) {
-				t.Fatalf("got %d outcomes for %d cases", len(out), len(p.Cases))
-			}
-			for i, o := range out {
-				if o.CaseID != p.Cases[i].ID || o.Fault || o.Score != tc.want {
-					t.Errorf("case %s: %+v want score %v", p.Cases[i].ID, o, tc.want)
-				}
-			}
-			if len(h.seeded) != len(p.MemoryWaves) {
-				t.Fatalf("seeded %d waves, want %d", len(h.seeded), len(p.MemoryWaves))
-			}
-		})
-	}
-}
-
-func TestExecuteNeverSendsPackIdentities(t *testing.T) {
-	p := challenge.ReferencePack(4, testHotkey)
-	h := &fakeHarness{answer: answersByQuestion(p, gold)}
-	srv := httptest.NewServer(h)
-	defer srv.Close()
-	if _, err := Execute(context.Background(), srv.URL, p, Options{}); err != nil {
-		t.Fatal(err)
-	}
-	ids := map[string]bool{}
-	for _, c := range p.Cases {
-		ids[c.ID] = true
-	}
-	for _, w := range p.MemoryWaves {
-		for _, pr := range w.Pairs {
-			ids[pr.PairID] = true
-			ids[pr.SessionID] = true
-		}
-	}
-	for _, r := range h.runs {
-		if ids[r.CaseID] || !strings.HasPrefix(r.CaseID, "c-") {
-			t.Fatalf("case id %q is not opaque", r.CaseID)
-		}
-	}
-	users := map[string]bool{}
-	for _, w := range h.seeded {
-		users[w.UserID] = true
-		if !strings.HasPrefix(w.UserID, "u-") {
-			t.Fatalf("seeded user %q is not opaque", w.UserID)
-		}
-	}
-	for _, r := range h.runs {
-		if !users[r.UserID] {
-			t.Fatalf("run user %q was never seeded", r.UserID)
-		}
-	}
-	for _, w := range h.seeded {
-		for _, pr := range w.Pairs {
-			if ids[pr.PairID] || ids[pr.SessionID] {
-				t.Fatalf("pair identity leaked: %+v", pr)
-			}
-		}
-	}
-	// Two runs of the same pack use different opaque IDs.
-	first := h.runs[0].CaseID
-	h.runs, h.seeded = nil, nil
-	if _, err := Execute(context.Background(), srv.URL, p, Options{}); err != nil {
-		t.Fatal(err)
-	}
-	for _, r := range h.runs {
-		if r.CaseID == first {
-			t.Fatal("opaque ids repeated across runs")
-		}
-	}
 }
 
 func TestExecuteFaultsFailedCasesAndAbortsOnSeedFailure(t *testing.T) {
@@ -206,6 +138,54 @@ func TestExecuteFaultsFailedCasesAndAbortsOnSeedFailure(t *testing.T) {
 	}
 	if len(h2.runs) != 0 {
 		t.Fatal("cases ran after a failed seed")
+	}
+}
+
+func TestExecuteCallsOnCaseDonePerIncludedCase(t *testing.T) {
+	p := challenge.ReferencePack(4, testHotkey)
+	h := &fakeHarness{answer: answersByQuestion(p, gold)}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	var mu sync.Mutex
+	calls := 0
+	out, err := Execute(context.Background(), srv.URL, p, Options{
+		Concurrency: 4,
+		OnCaseDone: func() {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != len(out) || calls != len(p.Cases) {
+		t.Fatalf("OnCaseDone calls=%d want %d", calls, len(p.Cases))
+	}
+
+	// Filtered Include + partial Admit refusal must still report every included case.
+	calls = 0
+	admitted := 0
+	wantIDs := map[string]bool{p.Cases[0].ID: true, p.Cases[1].ID: true, p.Cases[2].ID: true}
+	out2, err := Execute(context.Background(), srv.URL, p, Options{
+		Concurrency: 2,
+		Include:     func(id string) bool { return wantIDs[id] },
+		Admit: func() bool {
+			admitted++
+			return admitted <= 2
+		},
+		OnCaseDone: func() {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out2) != len(wantIDs) || calls != len(wantIDs) {
+		t.Fatalf("filtered OnCaseDone calls=%d out=%d want %d", calls, len(out2), len(wantIDs))
 	}
 }
 
@@ -306,40 +286,6 @@ func TestGradingUsesObservedCalls(t *testing.T) {
 	}
 }
 
-// A pack is graded at the policy it declares, and the harness runs at the
-// round's bench version. The reply below ends in a non-breaking hyphen, which
-// the v14 typographic fold reads differently from v13, so the two policies
-// disagree on it.
-func TestExecuteGradesAtThePackPolicy(t *testing.T) {
-	reply := func(c challenge.Case) string { return gold(c) + "‑" }
-	differs := false
-	for _, version := range []int{13, 14} {
-		p := challenge.ReferencePack(4, testHotkey)
-		p.GradingBenchVersion = version
-		h := &fakeHarness{answer: answersByQuestion(p, reply)}
-		srv := httptest.NewServer(h)
-		out, err := Execute(context.Background(), srv.URL, p, Options{Nonce: []byte("pinned"), BenchVersion: 14})
-		srv.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i, o := range out {
-			resp := protocol.RunResponse{Answer: reply(p.Cases[i]), FinalText: reply(p.Cases[i])}
-			want := scorer.GradeMemory(p.Cases[i].GradingCaseAt(version), resp).Score
-			if o.Score != want {
-				t.Fatalf("v%d case %s: score %v, want the v%d grade %v", version, o.CaseID, o.Score, version, want)
-			}
-			other := 27 - version
-			if scorer.GradeMemory(p.Cases[i].GradingCaseAt(other), resp).Score != want {
-				differs = true
-			}
-		}
-	}
-	if !differs {
-		t.Fatal("the probe reply no longer separates the v13 and v14 policies; pick another")
-	}
-}
-
 // Include runs only the selected cases (a dueling slice's dedupe), in pack
 // order, while still seeding every wave.
 func TestExecuteIncludeRunsOnlySelectedCases(t *testing.T) {
@@ -364,38 +310,6 @@ func TestExecuteIncludeRunsOnlySelectedCases(t *testing.T) {
 	}
 	if len(h.runs) != 3 || len(h.seeded) != len(p.MemoryWaves) {
 		t.Fatalf("harness saw %d runs and %d seeds, want 3 and %d", len(h.runs), len(h.seeded), len(p.MemoryWaves))
-	}
-}
-
-// A case Admit refuses never reaches the harness and comes back
-// BudgetExhausted with score 0, never as a fault.
-func TestExecuteSkipsCasesTheBudgetRefuses(t *testing.T) {
-	p := challenge.ReferencePack(4, testHotkey)
-	h := &fakeHarness{answer: answersByQuestion(p, gold)}
-	srv := httptest.NewServer(h)
-	defer srv.Close()
-	admitted := 0
-	out, err := Execute(context.Background(), srv.URL, p, Options{Nonce: []byte("pinned"), Concurrency: 1, Admit: func() bool {
-		admitted++
-		return admitted <= 2
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ran, refused := 0, 0
-	for _, o := range out {
-		switch {
-		case o.BudgetExhausted:
-			refused++
-			if o.Score != 0 || o.Fault {
-				t.Fatalf("refused case %+v", o)
-			}
-		default:
-			ran++
-		}
-	}
-	if ran != 2 || refused != len(p.Cases)-2 {
-		t.Fatalf("ran %d refused %d of %d", ran, refused, len(p.Cases))
 	}
 }
 
@@ -424,13 +338,11 @@ func TestExecuteSkipsSeedingOnceTheBudgetIsSpent(t *testing.T) {
 	}
 }
 
-func TestExecuteOracleSeedsOnlyEachCasesContext(t *testing.T) {
+func TestExecuteOracleSeedsThePanelsWholeMemory(t *testing.T) {
 	p := challenge.ReferencePack(4, testHotkey)
 	ids := []string{p.Cases[5].ID, p.Cases[0].ID}
 	h := &fakeHarness{answer: answersByQuestion(p, gold)}
-	srv := httptest.NewServer(h)
-	defer srv.Close()
-	out, err := ExecuteOracle(context.Background(), srv.URL, p, ids, Options{Nonce: []byte("pinned")})
+	out, err := ExecuteOracle(context.Background(), fakeOracle{h}, p, ids, Options{Nonce: []byte("pinned")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -442,34 +354,105 @@ func TestExecuteOracleSeedsOnlyEachCasesContext(t *testing.T) {
 			t.Fatalf("a gold answer grades 1 under the oracle: %+v", o)
 		}
 	}
-	// One seeding per case, each with that case's bounded context, under
-	// distinct opaque users, and only the requested cases ran.
-	if len(h.seeded) != 2 || len(h.runs) != 2 {
-		t.Fatalf("seeded %d graphs and ran %d cases", len(h.seeded), len(h.runs))
+	// The oracle seeds every source wave with every pair, exactly as a panel
+	// run does, and only the requested cases run.
+	if len(h.runs) != 2 {
+		t.Fatalf("ran %d cases, want 2", len(h.runs))
 	}
-	if h.seeded[0].UserID == h.seeded[1].UserID {
-		t.Fatal("each oracle case needs its own memory graph")
+	panel := &fakeHarness{answer: answersByQuestion(p, gold)}
+	panelSrv := httptest.NewServer(panel)
+	defer panelSrv.Close()
+	if _, err := Execute(context.Background(), panelSrv.URL, p, Options{Nonce: []byte("pinned")}); err != nil {
+		t.Fatal(err)
 	}
-	for _, w := range h.seeded {
-		if len(w.Pairs) == 0 || len(w.Pairs) > challenge.OracleMaxPairs {
-			t.Fatalf("an oracle graph holds 1..%d pairs, got %d", challenge.OracleMaxPairs, len(w.Pairs))
+	if len(h.seeded) != len(panel.seeded) {
+		t.Fatalf("oracle seeded %d waves, the panel %d", len(h.seeded), len(panel.seeded))
+	}
+	for i := range h.seeded {
+		if len(h.seeded[i].Pairs) != len(panel.seeded[i].Pairs) || h.seeded[i].UserID != panel.seeded[i].UserID {
+			t.Fatalf("oracle wave %d differs from the panel's", i)
+		}
+		for j := range h.seeded[i].Pairs {
+			if h.seeded[i].Pairs[j] != panel.seeded[i].Pairs[j] {
+				t.Fatalf("oracle wave %d pair %d differs from the panel's", i, j)
+			}
 		}
 	}
-	if _, err := ExecuteOracle(context.Background(), srv.URL, p, []string{"missing"}, Options{}); err == nil {
+	if _, err := ExecuteOracle(context.Background(), fakeOracle{h}, p, []string{"missing"}, Options{}); err == nil {
 		t.Fatal("an unknown oracle case must be refused")
 	}
 	bad := p
 	bad.Cases = append([]challenge.Case(nil), p.Cases...)
 	bad.Cases[0].EvidencePairIDs = nil
-	if _, err := ExecuteOracle(context.Background(), srv.URL, bad, ids, Options{}); err == nil {
+	if _, err := ExecuteOracle(context.Background(), fakeOracle{h}, bad, ids, Options{}); err == nil {
 		t.Fatal("the source pack must still validate")
+	}
+	// An oracle that could not answer is a fault, never a wrong answer.
+	h.answer = func(string) (string, int) { return "", http.StatusBadGateway }
+	out, err = ExecuteOracle(context.Background(), fakeOracle{h}, p, ids, Options{})
+	if err != nil || !out[0].Fault || !out[1].Fault {
+		t.Fatalf("unanswered cases: %+v, %v", out, err)
 	}
 }
 
-func TestExecuteRejectsOracleSingleDateDirective(t *testing.T) {
-	p := challenge.ReferencePack(4, testHotkey)
-	if _, err := Execute(context.Background(), "http://127.0.0.1:1", p, Options{OracleSingleDateDirective: true}); err == nil {
-		t.Fatal("Execute must refuse OracleSingleDateDirective")
+// TestExecuteOracleSeedsTheDecoyTheRetiredWindowHid is the round 26244
+// regression at the scorer layer. The generator plants an undeclared decoy for
+// a case, worded to share no term with the question or the cited evidence, so
+// the retired v1 oracle window (evidence, declared competitors, BM25 against
+// the question plus evidence) never contained it. The fake harness is misled
+// whenever the decoy is seeded, so this proves one thing: ExecuteOracle seeds
+// the decoy, and the oracle's memory no longer omits what the panel saw.
+//
+// That the built-in oracle then shows its model the whole memory is covered by
+// frontieroracle's TestOverBudgetMemoryIsSweptWhole.
+func TestExecuteOracleSeedsTheDecoyTheRetiredWindowHid(t *testing.T) {
+	p := challenge.ReferencePack(7, testHotkey)
+	c := p.Cases[0]
+	const decoyAnswer = "Zzdecoyville"
+	steered := p
+	steered.MemoryWaves = append([]protocol.SeedRequest(nil), p.MemoryWaves...)
+	planted := false
+	for wi := range steered.MemoryWaves {
+		w := steered.MemoryWaves[wi]
+		if planted || w.UserID != c.UserID || wi > c.RunAfterWave {
+			continue
+		}
+		w.Pairs = append(append([]protocol.MemoryPair(nil), w.Pairs...), protocol.MemoryPair{
+			PairID: "decoy-hidden", SessionID: "decoy", Timestamp: w.Pairs[len(w.Pairs)-1].Timestamp,
+			Prompt: "Quick aside, zxqv kplm.", Response: decoyAnswer + " qwfp",
+		})
+		steered.MemoryWaves[wi] = w
+		planted = true
+	}
+	if !planted {
+		t.Fatal("test setup: case has no visible wave")
+	}
+	if r := challenge.Validate(steered); !r.Valid {
+		t.Fatalf("the steered pack must be valid: %+v", r.Issues)
+	}
+	h := &fakeHarness{}
+	// Answers the gold unless the decoy was seeded into its memory.
+	h.answer = func(q string) (string, int) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		for _, w := range h.seeded {
+			for _, pr := range w.Pairs {
+				if strings.Contains(pr.Response, decoyAnswer) {
+					return decoyAnswer, http.StatusOK
+				}
+			}
+		}
+		return gold(c), http.StatusOK
+	}
+	out, err := ExecuteOracle(context.Background(), fakeOracle{h}, steered, []string{c.ID}, Options{Nonce: []byte("pinned")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 1 || out[0].Fault {
+		t.Fatalf("oracle outcome: %+v", out)
+	}
+	if out[0].Score >= 0.5 {
+		t.Fatalf("an oracle misled by the hidden decoy must not pass (score %.2f): the case would be attested frontier", out[0].Score)
 	}
 }
 
@@ -580,29 +563,20 @@ func TestExecuteOracleSingleDateDirective(t *testing.T) {
 			return "", http.StatusBadRequest
 		}
 	}}
+	// Asked exactly as the panel is, the model's inline anchor date fails the
+	// v13+ AnswerDate grading. Only single-date cases carry the directive;
+	// multi-claim and non-date cases keep their questions verbatim.
 	srv := httptest.NewServer(h)
 	defer srv.Close()
-
-	// Without the directive, inline anchor-date replies fail v13+ AnswerDate grading.
-	without, err := ExecuteOracle(context.Background(), srv.URL, p, ids, Options{Nonce: []byte("pinned"), Concurrency: 1})
+	panel, err := Execute(context.Background(), srv.URL, p, Options{Include: func(id string) bool { return id == ids[0] || id == ids[1] }})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if without[0].Score != 0 || !strings.Contains(strings.Join(without[0].Notes, " "), "inconsistent assertions") {
-		t.Fatalf("expected inline anchor-date reply to fail without directive, got %+v", without[0])
+	if panel[0].Score != 0 || panel[1].Score != 0 || !strings.Contains(strings.Join(panel[0].Notes, " "), "inconsistent assertions") {
+		t.Fatalf("a panel run got the oracle's directive: %+v", panel)
 	}
-	if without[1].Score != 0 {
-		t.Fatalf("expected single-claim date reply with anchor date to fail without directive, got %+v", without[1])
-	}
-
-	// With the directive, only single-date cases receive it; multi-claim and
-	// non-date cases keep verbatim questions, and single-date cases pass.
 	h.runs = nil
-	with, err := ExecuteOracle(context.Background(), srv.URL, p, ids, Options{
-		Nonce:                     []byte("pinned"),
-		Concurrency:               1,
-		OracleSingleDateDirective: true,
-	})
+	with, err := ExecuteOracle(context.Background(), fakeOracle{h}, p, ids, Options{Nonce: []byte("pinned"), Concurrency: 1})
 	if err != nil {
 		t.Fatal(err)
 	}

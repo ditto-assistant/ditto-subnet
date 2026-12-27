@@ -1,17 +1,19 @@
 [Unit]
 Description=Ditto SN118 screener worker (queue -> build gate -> verdict)
 Documentation=https://github.com/ditto-assistant/ditto-subnet
-After=network-online.target docker.service
+After=network-online.target ditto-screener-egress-guard.service
 Wants=network-online.target
-Requires=docker.service
+Requires=ditto-screener-egress-guard.service
 
 [Service]
 Type=simple
 User=deploy
 Group=ditto
+SupplementaryGroups=ditto-builder
 WorkingDirectory=/opt/ditto/screener/src/workers/screener
 EnvironmentFile=/opt/ditto/screener/screener.env
 Environment=HOME=/opt/ditto/screener
+Environment=DOCKER_CONFIG=/opt/ditto/screener/state/docker
 ExecStart=/opt/ditto/screener/src/workers/screener/.venv/bin/ditto-screener
 Restart=always
 RestartSec=15
@@ -24,7 +26,24 @@ TimeoutStopSec=15min
 StandardOutput=append:/opt/ditto/logs/ditto-screener.log
 StandardError=append:/opt/ditto/logs/ditto-screener.log
 LimitNOFILE=65536
+
+# The worker can control only the empty ditto-builder rootless daemon identity.
+# Its own platform/signing credentials stay outside that identity.
 NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/ditto/screener/state /opt/ditto/logs -/opt/ditto/screener/.bittensor /tmp
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+CapabilityBoundingSet=
+DevicePolicy=closed
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

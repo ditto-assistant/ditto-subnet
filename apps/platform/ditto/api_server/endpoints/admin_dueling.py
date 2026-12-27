@@ -54,6 +54,7 @@ from ditto.api_models.dueling import (
     DuelingSliceStatus,
     DuelingSliceView,
     DuelingTargetView,
+    GeneratorPaymentReplayView,
     GeneratorSourceReleaseStatus,
     GeneratorSourceReleaseView,
     retry_dueling_slice_confirmation,
@@ -74,12 +75,14 @@ from ditto.api_server.dueling_seasons import (
 )
 from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.api_server.generator_competition import load_settings
+from ditto.api_server.generator_source_releases import release_basis
 from ditto.db.models import (
     ConfirmationScore,
     DuelingSeason,
     DuelingSeasonBattery,
     DuelingSeasonCommitmentPublication,
     DuelingSlicePreparation,
+    GeneratorPaymentReplayState,
     GeneratorSourceRelease,
     Score,
     ScoreAuditEntry,
@@ -105,7 +108,9 @@ SessionDep = Annotated[AsyncSession, Depends(get_session)]
 AdminDep = Annotated[None, Depends(require_admin)]
 
 _RECENT = 10
-_PRIVATE_DETAIL_KEYS = frozenset({"fallback"})
+_PRIVATE_DETAIL_KEYS = frozenset(
+    {"fallback", "realization_bank", "realization_attempts"}
+)
 
 
 async def _column_means(
@@ -492,18 +497,24 @@ async def admin_dueling_season(
 
 
 def release_status(row: GeneratorSourceRelease, *, now: datetime) -> str:
-    """Where a pinned generator's source release stands."""
+    """Where a paid or pinned generator's source release stands."""
     if row.released_at is not None:
         return "released"
-    if row.first_closed_at is None:
-        return "waiting_close"
-    if row.last_revealed_at is None:
-        return "waiting_reveal"
-    if row.release_at is not None and row.release_at <= now:
-        # Due: released on the next season tick while the policy publishes.
-        if row.disclosure == SourceDisclosure.PUBLIC.value:
-            return "due"
+    if row.disclosure == SourceDisclosure.NEVER.value:
+        # No clock leads to a release under this policy.
         return "withheld"
+    if row.release_at is None:
+        if row.first_season_id is None:
+            # Paid only, and its paid clock is held (rejected or copy-held).
+            return "held"
+        if row.first_closed_at is None:
+            return "waiting_close"
+        if row.first_paid_at is not None:
+            # Pinned season unrevealed and the paid clock is held.
+            return "held"
+        return "waiting_reveal"
+    if row.release_at <= now:
+        return "due"  # Released on the next season tick.
     return "embargoed"
 
 
@@ -516,7 +527,8 @@ async def admin_generator_source_releases(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> AdminGeneratorSourceReleasesResponse:
-    """Every pinned generator's source release: due time and status."""
+    """Every paid or pinned generator's source release: why it exists, both
+    clocks, due time and status."""
     now = datetime.now(UTC)
     rows = list(
         await session.scalars(
@@ -527,7 +539,7 @@ async def admin_generator_source_releases(
         )
     )
     counts: dict[str, int] = {}
-    items: list[GeneratorSourceReleaseView] = []
+    selected: list[tuple[GeneratorSourceRelease, str]] = []
     skipped = 0
     for row in rows:
         row_status = release_status(row, now=now)
@@ -539,31 +551,79 @@ async def admin_generator_source_releases(
         if skipped < offset:
             skipped += 1
             continue
-        if len(items) >= limit:
+        if len(selected) >= limit:
             continue
-        items.append(
-            GeneratorSourceReleaseView(
-                submission_id=row.submission_id,
-                miner_hotkey=row.miner_hotkey,
-                owner_key=row.owner_key,
-                tree_sha256=row.tree_sha256,
-                source_sha256=row.source_sha256,
-                bench_version=row.bench_version,
-                first_season_id=row.first_season_id,
-                last_season_id=row.last_season_id,
-                seasons=row.seasons,
-                first_closed_at=row.first_closed_at,
-                last_revealed_at=row.last_revealed_at,
-                embargo_hours=row.embargo_hours,
-                disclosure=row.disclosure,
-                release_at=row.release_at,
-                released_at=row.released_at,
-                scorer_version=row.scorer_version,
-                status=row_status,  # type: ignore[arg-type]
-                updated_at=row.updated_at,
+        selected.append((row, row_status))
+    first_season_ids = {
+        row.first_season_id for row, _ in selected if row.first_season_id is not None
+    }
+    first_revealed: dict[UUID, datetime | None] = {}
+    if first_season_ids:
+        for sid, revealed_at in (
+            await session.execute(
+                select(DuelingSeason.id, DuelingSeason.revealed_at).where(
+                    DuelingSeason.id.in_(first_season_ids)
+                )
             )
+        ).all():
+            first_revealed[sid] = revealed_at
+    items = [
+        GeneratorSourceReleaseView(
+            submission_id=row.submission_id,
+            miner_hotkey=row.miner_hotkey,
+            owner_key=row.owner_key,
+            tree_sha256=row.tree_sha256,
+            source_sha256=row.source_sha256,
+            release_reason=row.release_reason,  # type: ignore[arg-type]
+            release_basis=release_basis(row),
+            bench_version=row.bench_version,
+            first_season_id=row.first_season_id,
+            last_season_id=row.last_season_id,
+            seasons=row.seasons,
+            first_closed_at=row.first_closed_at,
+            first_revealed_at=(
+                None
+                if row.first_season_id is None
+                else first_revealed.get(row.first_season_id)
+            ),
+            last_revealed_at=row.last_revealed_at,
+            first_paid_at=row.first_paid_at,
+            first_paid_round_index=row.first_paid_round_index,
+            pinned_release_at=row.pinned_release_at,
+            paid_release_at=row.paid_release_at,
+            notice_release_at=row.notice_release_at,
+            created_at=row.created_at,
+            embargo_hours=row.embargo_hours,
+            disclosure=row.disclosure,
+            release_at=row.release_at,
+            released_at=row.released_at,
+            scorer_version=row.scorer_version,
+            status=row_status,  # type: ignore[arg-type]
+            updated_at=row.updated_at,
         )
-    return AdminGeneratorSourceReleasesResponse(items=items, counts=counts)
+        for row, row_status in selected
+    ]
+    replay = await session.get(GeneratorPaymentReplayState, 1)
+    return AdminGeneratorSourceReleasesResponse(
+        items=items,
+        counts=counts,
+        payment_replay=(
+            None
+            if replay is None
+            else GeneratorPaymentReplayView(
+                processed_through=replay.processed_through,
+                paying_pins=replay.paying_pins,
+                full_replays=replay.full_replays,
+                last_full_replay_at=replay.last_full_replay_at,
+                last_full_replay_reason=replay.last_full_replay_reason,  # type: ignore[arg-type]
+                last_full_replay_pins=replay.last_full_replay_pins,
+                last_full_replay_ms=replay.last_full_replay_ms,
+                last_advanced_at=replay.last_advanced_at,
+                last_advance_pins=replay.last_advance_pins,
+                last_advance_ms=replay.last_advance_ms,
+            )
+        ),
+    )
 
 
 @router.get("/slices", response_model=AdminDuelingSlicesResponse)
@@ -594,13 +654,20 @@ async def admin_dueling_slices(
                 DuelingSlicePreparation.status,
                 DuelingSlicePreparation.attempts,
                 DuelingSlicePreparation.slice_sha256,
-                func.octet_length(DuelingSlicePreparation.slice_bytes).label("size"),
+                func.coalesce(
+                    func.octet_length(DuelingSlicePreparation.slice_bytes),
+                    DuelingSlicePreparation.archive_raw_bytes,
+                ).label("size"),
                 DuelingSlicePreparation.bytes_pruned_at,
+                DuelingSlicePreparation.bytes_archived_at,
+                DuelingSlicePreparation.archive_verified_at,
                 DuelingSlicePreparation.columns,
                 DuelingSlicePreparation.error,
                 DuelingSlicePreparation.scorer_version,
+                DuelingSlicePreparation.requested_by,
                 DuelingSlicePreparation.created_at,
                 DuelingSlicePreparation.first_leased_at,
+                DuelingSlicePreparation.lease_expires_at,
                 DuelingSlicePreparation.ready_at,
                 DuelingSlicePreparation.failed_at,
                 DuelingSlicePreparation.retries,
@@ -652,11 +719,15 @@ async def admin_dueling_slices(
                 slice_sha256=row.slice_sha256,
                 size_bytes=row.size,
                 bytes_pruned=row.bytes_pruned_at is not None,
+                bytes_archived=row.bytes_archived_at is not None,
+                archive_verified_at=row.archive_verified_at,
                 columns=row.columns,
                 error=row.error,
                 scorer_version=row.scorer_version,
+                requested_by=row.requested_by,
                 created_at=row.created_at,
                 first_leased_at=row.first_leased_at,
+                lease_expires_at=row.lease_expires_at,
                 ready_at=row.ready_at,
                 failed_at=row.failed_at,
                 latency_seconds=latency,

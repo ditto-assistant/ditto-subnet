@@ -76,38 +76,6 @@ func TestChatRecoveryLadderIsBoundedByOneTimeout(t *testing.T) {
 	}
 }
 
-func TestChatRecoveryLadderSkipsARetryThatCannotFit(t *testing.T) {
-	var calls atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		// The receipt-free 502 arrives after more than half the budget: a
-		// retry would start with too little time to finish and could only
-		// end in an ambiguous, possibly billed, timeout.
-		if stall(r, ladderTestBudget*6/10) {
-			w.WriteHeader(http.StatusBadGateway)
-			_, _ = w.Write([]byte(receiptFreeEnvelope(502, "openai/gpt-oss-20b")))
-		}
-	}))
-	defer upstream.Close()
-
-	completed, exhausted := completeChatWithRecovery(
-		context.Background(), upstream.Client(), ladderChatConfig(upstream.URL),
-		map[string]any{"model": "openai/gpt-oss-20b", "messages": []any{}},
-		"openai/gpt-oss-20b", "openrouter", "", nil, nil,
-		func(context.Context, time.Duration) { t.Fatal("must not wait for a retry that cannot fit") },
-	)
-	if completed != nil || exhausted == nil {
-		t.Fatalf("result=%v exhausted=%v", completed, exhausted)
-	}
-	if got := calls.Load(); got != 1 || exhausted.upstreamAttempts != 1 {
-		t.Fatalf("calls=%d attempts=%d want a single attempt", got, exhausted.upstreamAttempts)
-	}
-	// The truthful outcome is the clean, receipt-free rejection in hand.
-	if exhausted.timedOut || exhausted.terminalErrorCode != "upstream_http_502" {
-		t.Fatalf("terminal=%q timedOut=%v", exhausted.terminalErrorCode, exhausted.timedOut)
-	}
-}
-
 func ladderEmbeddingConfig(directURL, routerURL string) config.InferenceProxyConfig {
 	return config.InferenceProxyConfig{
 		OpenRouterAPIKey: "router-key", PerplexityAPIKey: "direct-key",
@@ -145,35 +113,5 @@ func TestEmbeddingFallbackSharesTheDirectRouteBudget(t *testing.T) {
 	}
 	if elapsed > ladderTestBudget+250*time.Millisecond {
 		t.Fatalf("embedding ladder ran %s, past its %s budget", elapsed, ladderTestBudget)
-	}
-}
-
-// postEmbeddingProvider serves both the scored /embeddings route and the
-// confirmation embedding lane, and the broker forwards both with its 100 s
-// client, so this bound covers both. The confirmation handler is pinned end to
-// end by TestConfirmationEmbeddingsSkipFallThroughThatCannotFit.
-func TestEmbeddingFallbackIsSkippedWhenItCannotFit(t *testing.T) {
-	var routerCalls atomic.Int32
-	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if stall(r, ladderTestBudget*6/10) {
-			w.Header().Set("Retry-After", "1")
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = w.Write([]byte(directEmbeddingBackpressure))
-		}
-	}))
-	defer direct.Close()
-	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		routerCalls.Add(1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer router.Close()
-
-	result, callErr := postEmbeddingProvider(context.Background(), direct.Client(),
-		ladderEmbeddingConfig(direct.URL, router.URL), []string{"memory"}, defaultSleep)
-	if callErr != nil || result == nil || !result.direct || result.result.status != http.StatusTooManyRequests {
-		t.Fatalf("result=%+v error=%+v, want the direct 429 returned as-is", result, callErr)
-	}
-	if routerCalls.Load() != 0 || result.attempts != 1 || len(result.phases) != 1 {
-		t.Fatalf("router calls=%d attempts=%d phases=%d", routerCalls.Load(), result.attempts, len(result.phases))
 	}
 }

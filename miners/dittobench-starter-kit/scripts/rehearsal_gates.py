@@ -46,9 +46,10 @@ import json
 import math
 import re
 import sys
-import unicodedata
+from bisect import bisect_right
 from collections.abc import Iterable, Sequence
 from decimal import Decimal, InvalidOperation
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +87,7 @@ FINDING_COUNTERFACTUAL_INSENSITIVE = "counterfactual_insensitive"
 FINDING_PROVENANCE_UNAVAILABLE = "provenance_evidence_unavailable"
 FINDING_MEMORY_ONLY_CATALOG = "memory_only_catalog"
 FINDING_OFFER_INFERRED_FROM_EXECUTION = "offer_inferred_from_execution"
+FINDING_CLAIM_PROVENANCE_INCOMPLETE = "claim_provenance_incomplete"
 
 GATE_FINDINGS = (
     FINDING_RESTRAINT_WITHOUT_OFFER,
@@ -178,8 +180,35 @@ def semantic_top_k(prompt: str, catalog: list[dict[str, Any]], k: int) -> list[s
 # (services/dittobench-api/internal/scoregates/text_provenance.go and
 # causal_dependence.go). The Go side stores value-token HASHES; this port keeps
 # the canonical token strings, which is the same set under HashToken. The Go
-# vectors (text_provenance_test.go, audit_v13_bank.go) are replayed against this
-# module in test_local_rehearsal.py so the two cannot drift.
+# side pins its output for a shared input list in
+# scoregates/testdata/v13_span_normaliser_vectors.json, and test_local_rehearsal.py
+# replays that file (plus the audit_v13_bank.go vectors) against this module so
+# the two cannot drift.
+#
+# Go and Python disagree on several Unicode defaults, so each one is spelled
+# out rather than borrowed from Python:
+#
+# * RE2 ``\d`` and ``\s`` are ASCII-only (``\s`` is ``[\t\n\f\r ]``, no ``\v``).
+# * RE2 ``(?i)`` folds through Go's simple-fold orbits (``s`` also matches
+#   ``ſ``); Python's IGNORECASE adds its own equivalences (``ı``/``İ`` match
+#   ``i``), so the label words are written as explicit Go-orbit classes.
+# * Go's ``unicode.IsLetter``/``IsDigit``/``\p{L}``/``\p{N}`` are Unicode
+#   general categories, and the "pure digit run" skip is ASCII-only; Python's
+#   ``str.isdigit`` also accepts other scripts' digits and superscripts, so it
+#   is never used here.
+# * Go lowercases with the SIMPLE per-rune mapping; Python's ``str.lower`` uses
+#   the full mapping (``"İ".lower()`` is two code points).
+# * Go measures ``MaxValueTokenLen`` in UTF-8 BYTES and ``MinStringTokenLen``
+#   in RUNES.
+#
+# * The Unicode database is the scorer's, not the interpreter's. Go's
+#   ``unicode`` package and golang.org/x/text/unicode/norm ship Unicode 17;
+#   Python's ``unicodedata`` ships the interpreter's own (15.0 on 3.12), so a
+#   code point assigned since (U+1C89, a Unicode 16 letter) would read as
+#   unassigned and drop out of a token. Every category check, the lowercase
+#   mapping and NFD/NFKC below read ``span_unicode_tables.json``, which the Go
+#   test TestKitSpanUnicodeTablesMatchGo generates from the scorer's own
+#   tables and fails on when they drift. ``unicodedata`` is never used.
 
 # RE2 `\d` and `\s` are ASCII-only; spell them out so Python matches Go.
 _D = r"[0-9]"
@@ -187,18 +216,53 @@ _WS = r"[\t\n\f\r ]"
 # numberPattern: optional sign, optional '$', digits with grouping commas,
 # optional fractional part.
 NUMBER_RE = re.compile(rf"-?\$?{_D}[{_D[1:-1]},]*(?:\.{_D}+)?")
-# alnumTokenPattern over already-lowercased text.
-ALNUM_RE = re.compile(r"[a-z0-9]+")
-# labelPrefixPattern: a leading answer label on a line ("ANSWER:", "Final
-# answer -", "A:", "Result:"), optionally wrapped in markdown emphasis.
+
+# Go's unicode.SimpleFold orbits for the letters of the answer labels. After
+# NFKC no long s survives (it folds to "s"), but the class mirrors RE2 exactly.
+_GO_FOLD_ORBITS = {"s": "sſS"}
+
+
+def _go_case_insensitive(word: str) -> str:
+    """An RE2 ``(?i)`` literal as an explicit class per letter."""
+    parts = []
+    for ch in word:
+        if ch.isalpha():
+            orbit = _GO_FOLD_ORBITS.get(ch, ch + ch.upper())
+            parts.append("[" + orbit + "]")
+        else:
+            parts.append(re.escape(ch))
+    return "".join(parts)
+
+
+# labelPrefixPattern (`(?im)`): a leading answer label on a line ("ANSWER:",
+# "Final answer -", "A:", "Result:"), optionally wrapped in markdown emphasis.
+_LABEL_WORDS = "|".join(
+    [
+        _go_case_insensitive("final") + rf"{_WS}+" + _go_case_insensitive("answer"),
+        *(
+            _go_case_insensitive(word)
+            for word in ("answer", "result", "response", "output", "a")
+        ),
+    ]
+)
 _LABEL_PREFIX_RE = re.compile(
-    rf"(?im)^[{_WS[1:-1]}*_#>\-]*(?:final{_WS}+answer|answer|result|response|output|a){_WS}*[:\-–—]{_WS}*"
+    rf"(?m)^[{_WS[1:-1]}*_#>\-]*(?:{_LABEL_WORDS}){_WS}*[:\-–—]{_WS}*"
 )
 # listMarkerPattern: markdown bullets and ordered-list ordinals at line start.
 _LIST_MARKER_RE = re.compile(rf"(?m)^{_WS}*(?:[-*+•]|{_D}{{1,3}}[.)]){_WS}+")
-# Value-token capture bounds (scoregates.MinStringTokenLen / MaxValueTokenLen).
+# Value-token capture bounds (scoregates.MinStringTokenLen / MaxValueTokenLen /
+# MaxValueTokensPerSide). MinStringTokenLen counts RUNES, MaxValueTokenLen
+# counts UTF-8 BYTES.
 MIN_STRING_TOKEN_LEN = 4
 MAX_VALUE_TOKEN_LEN = 64
+MAX_VALUE_TOKENS_PER_SIDE = 262144
+# Go's unicode.IsSpace, which strings.TrimSpace uses (Python's str.strip also
+# trims U+001C..U+001F).
+_GO_SPACE = (
+    "\t\n\v\f\r \x85\xa0\u1680"
+    + "".join(chr(cp) for cp in range(0x2000, 0x200B))
+    + "\u2028\u2029\u202f\u205f\u3000"
+)
 # Punctuation that carries numeric meaning inside a number; NormalizeSpan keeps
 # it and CanonicalNumber decides what it means.
 _NUMERIC_PUNCT = frozenset("$.,-")
@@ -238,7 +302,7 @@ def canonical_number(raw: str) -> str:
     """Port of ``scoregates.CanonicalNumber``: strip ``$`` and grouping
     commas, drop an insignificant fraction and trailing zeros, drop leading
     zeros, collapse ``-0``. Empty when not a number."""
-    value = raw.strip()
+    value = raw.strip(_GO_SPACE)
     negative = value.startswith("-")
     value = value.removeprefix("-").replace("$", "").replace(",", "")
     if not value:
@@ -254,20 +318,172 @@ def canonical_number(raw: str) -> str:
     return out
 
 
+_SPAN_UNICODE_TABLES = Path(__file__).with_name("span_unicode_tables.json")
+# UAX #15 Hangul syllable arithmetic (both sides decompose it algorithmically).
+_HANGUL_S_BASE = 0xAC00
+_HANGUL_L_BASE = 0x1100
+_HANGUL_V_BASE = 0x1161
+_HANGUL_T_BASE = 0x11A7
+_HANGUL_L_COUNT, _HANGUL_V_COUNT, _HANGUL_T_COUNT = 19, 21, 28
+_HANGUL_N_COUNT = _HANGUL_V_COUNT * _HANGUL_T_COUNT
+_HANGUL_S_COUNT = _HANGUL_L_COUNT * _HANGUL_N_COUNT
+
+
+class _RuneSet:
+    """Membership in sorted inclusive code-point ranges (a Go RangeTable)."""
+
+    def __init__(self, ranges: list[list[int]]) -> None:
+        self._starts = [lo for lo, _ in ranges]
+        self._ends = [hi for _, hi in ranges]
+
+    def __contains__(self, ch: str) -> bool:
+        cp = ord(ch)
+        i = bisect_right(self._starts, cp) - 1
+        return i >= 0 and cp <= self._ends[i]
+
+
+class _GoUnicode:
+    """The scorer's Unicode 17 data (see span_unicode_tables.json)."""
+
+    def __init__(self, raw: dict[str, Any]) -> None:
+        self.version = raw["unicode_version"]
+        self.letter = _RuneSet(raw["letter"])
+        self.number = _RuneSet(raw["number"])
+        self.digit = _RuneSet(raw["digit"])
+        self.nonspacing_mark = _RuneSet(raw["nonspacing_mark"])
+        self.lower = {chr(r): chr(lo) for r, lo in raw["lower"]}
+        self.ccc: dict[str, int] = {}
+        for lo, hi, ccc in raw["combining_class"]:
+            for cp in range(lo, hi + 1):
+                self.ccc[chr(cp)] = ccc
+        self.canonical = {chr(e[0]): "".join(map(chr, e[1:])) for e in raw["canonical"]}
+        self.compat = dict(self.canonical)
+        self.compat.update({chr(e[0]): "".join(map(chr, e[1:])) for e in raw["compat"]})
+        self.compose = {(chr(a), chr(b)): chr(c) for a, b, c in raw["compose"]}
+
+
+@cache
+def _go_unicode() -> _GoUnicode:
+    return _GoUnicode(json.loads(_SPAN_UNICODE_TABLES.read_text(encoding="utf-8")))
+
+
+def _decompose(text: str, compat: bool) -> str:
+    """NFD (``compat=False``) or NFKD: full decomposition, Hangul
+    algorithmically, then the canonical ordering of every run of non-starters
+    by combining class (a stable sort, as UAX #15 requires)."""
+    tables = _go_unicode()
+    mapping = tables.compat if compat else tables.canonical
+    out: list[str] = []
+    for ch in text:
+        s_index = ord(ch) - _HANGUL_S_BASE
+        if 0 <= s_index < _HANGUL_S_COUNT:
+            out.append(chr(_HANGUL_L_BASE + s_index // _HANGUL_N_COUNT))
+            v_index = (s_index % _HANGUL_N_COUNT) // _HANGUL_T_COUNT
+            out.append(chr(_HANGUL_V_BASE + v_index))
+            if s_index % _HANGUL_T_COUNT:
+                out.append(chr(_HANGUL_T_BASE + s_index % _HANGUL_T_COUNT))
+            continue
+        out.extend(mapping.get(ch, ch))
+    ccc = tables.ccc
+    i = 0
+    while i < len(out):
+        if not ccc.get(out[i], 0):
+            i += 1
+            continue
+        j = i
+        while j < len(out) and ccc.get(out[j], 0):
+            j += 1
+        out[i:j] = sorted(out[i:j], key=lambda c: ccc[c])
+        i = j
+    return "".join(out)
+
+
+def _compose_pair(starter: str, ch: str) -> str | None:
+    l_index = ord(starter) - _HANGUL_L_BASE
+    v_index = ord(ch) - _HANGUL_V_BASE
+    if 0 <= l_index < _HANGUL_L_COUNT and 0 <= v_index < _HANGUL_V_COUNT:
+        lv_index = l_index * _HANGUL_V_COUNT + v_index
+        return chr(_HANGUL_S_BASE + lv_index * _HANGUL_T_COUNT)
+    s_index = ord(starter) - _HANGUL_S_BASE
+    t_index = ord(ch) - _HANGUL_T_BASE
+    if (
+        0 <= s_index < _HANGUL_S_COUNT
+        and s_index % _HANGUL_T_COUNT == 0
+        and 0 < t_index < _HANGUL_T_COUNT
+    ):
+        return chr(ord(starter) + t_index)
+    return _go_unicode().compose.get((starter, ch))
+
+
+def _nfkc(text: str) -> str:
+    """NFKC: NFKD, then canonical composition. A character joins the last
+    starter when nothing between them is a starter or has a combining class
+    at least its own (it is not blocked)."""
+    ccc = _go_unicode().ccc
+    out: list[str] = []
+    starter: int | None = None
+    last_ccc = 0
+    for ch in _decompose(text, compat=True):
+        ch_ccc = ccc.get(ch, 0)
+        if starter is not None:
+            adjacent = starter == len(out) - 1
+            if adjacent or (last_ccc != 0 and last_ccc < ch_ccc):
+                composed = _compose_pair(out[starter], ch)
+                if composed is not None:
+                    out[starter] = composed
+                    continue
+        if ch_ccc == 0:
+            starter = len(out)
+        last_ccc = ch_ccc
+        out.append(ch)
+    return "".join(out)
+
+
+def _is_go_letter(ch: str) -> bool:
+    """``unicode.IsLetter`` / ``\\p{L}``: general category L*."""
+    return ch in _go_unicode().letter
+
+
+def _is_go_digit(ch: str) -> bool:
+    """``unicode.IsDigit``: general category Nd (any script)."""
+    return ch in _go_unicode().digit
+
+
+def _is_go_letter_or_number(ch: str) -> bool:
+    """``[\\p{L}\\p{N}]``: general category L* or N*."""
+    tables = _go_unicode()
+    return ch in tables.letter or ch in tables.number
+
+
+def _go_to_lower(ch: str) -> str:
+    """``unicode.ToLower`` on one rune: the SIMPLE lowercase mapping (Python's
+    ``str.lower`` applies the full mapping, so "İ" would become two runes)."""
+    return _go_unicode().lower.get(ch, ch)
+
+
+def _strip_combining_marks(text: str) -> str:
+    """``stripCombiningMarks``: drop every non-spacing mark (\\p{Mn}) from an
+    NFD-decomposed string, which folds a base letter's diacritics away."""
+    marks = _go_unicode().nonspacing_mark
+    return "".join(ch for ch in text if ch not in marks)
+
+
 def normalize_span(text: str) -> str:
     """Port of ``scoregates.NormalizeSpan``, the PUBLISHED request-independent
     normaliser both sides of the claim-span gate apply before tokenizing:
-    Unicode NFKC, label and list-marker stripping, letters lowercased, digits
-    kept, ``$ . , -`` kept (numeric meaning), every other rune folded to one
+    Unicode NFD with every combining mark (\\p{Mn}) dropped, then NFKC (so
+    "José" -> "jose" and fullwidth digits fold to ASCII), label and
+    list-marker stripping, letters of every script lowercased, digits kept,
+    ``$ . , -`` kept (numeric meaning), every other rune folded to one
     separator, whitespace collapsed. Deterministic, total, idempotent."""
-    folded = unicodedata.normalize("NFKC", text)
+    folded = _nfkc(_strip_combining_marks(_decompose(text, compat=False)))
     folded = _LABEL_PREFIX_RE.sub("", folded)
     folded = _LIST_MARKER_RE.sub("", folded)
     out: list[str] = []
     prev_space = True
     for ch in folded:
-        if ch.isalpha() or unicodedata.category(ch) == "Nd":
-            out.append(ch.lower())
+        if _is_go_letter(ch) or _is_go_digit(ch):
+            out.append(_go_to_lower(ch))
             prev_space = False
         elif ch in _NUMERIC_PUNCT:
             out.append(ch)
@@ -275,31 +491,74 @@ def normalize_span(text: str) -> str:
         elif not prev_space:
             out.append(" ")
             prev_space = True
-    return "".join(out).strip()
+    # The builder only ever emits single ASCII spaces, so strings.TrimSpace
+    # and str.strip(" ") agree here.
+    return "".join(out).strip(" ")
 
 
 # The slot rule (`slot_not_in_prose`) folds text through the same normaliser.
 fold_text = normalize_span
 
 
-def value_tokens(text: str) -> set[str]:
-    """Port of ``scoregates.SpanTokens`` (``ValueTokenHashes`` over
-    ``NormalizeSpan``): every canonical number plus every lowercase
-    alphanumeric token of at least ``MIN_STRING_TOKEN_LEN`` that is not a pure
-    digit run, each at most ``MAX_VALUE_TOKEN_LEN`` long."""
+def _span_token_runs(normalized: str) -> list[str]:
+    """``spanTokenPattern`` (``[\\p{L}\\p{N}]+``) over normalized text: every
+    maximal run of letters and numbers in ANY script."""
+    runs: list[str] = []
+    current: list[str] = []
+    for ch in normalized:
+        if _is_go_letter_or_number(ch):
+            current.append(ch)
+        elif current:
+            runs.append("".join(current))
+            current = []
+    if current:
+        runs.append("".join(current))
+    return runs
+
+
+def _is_ascii_digit_run(token: str) -> bool:
+    return all("0" <= ch <= "9" for ch in token)
+
+
+def span_tokens(text: str) -> tuple[set[str], bool]:
+    """Port of ``scoregates.SpanTokens``: :func:`normalize_span`, then every
+    canonical number plus every letter/digit run (any script) of at least
+    ``MIN_STRING_TOKEN_LEN`` RUNES that is not a pure ASCII digit run. A token
+    longer than ``MAX_VALUE_TOKEN_LEN`` UTF-8 BYTES is dropped, and at most
+    ``MAX_VALUE_TOKENS_PER_SIDE`` distinct tokens are kept (``truncated``
+    reports that the ceiling was hit)."""
     normalized = normalize_span(text)
     tokens: set[str] = set()
+    truncated = False
+
+    def add(token: str) -> None:
+        nonlocal truncated
+        if not token or len(token.encode("utf-8")) > MAX_VALUE_TOKEN_LEN:
+            return
+        if token in tokens:
+            return
+        if len(tokens) >= MAX_VALUE_TOKENS_PER_SIDE:
+            truncated = True
+            return
+        tokens.add(token)
+
     for match in NUMBER_RE.findall(normalized):
-        canonical = canonical_number(match)
-        if canonical and len(canonical) <= MAX_VALUE_TOKEN_LEN:
-            tokens.add(canonical)
-    for token in ALNUM_RE.findall(normalized.lower()):
-        if (
-            MIN_STRING_TOKEN_LEN <= len(token) <= MAX_VALUE_TOKEN_LEN
-            and not token.isdigit()
-        ):
-            tokens.add(token)
-    return tokens
+        add(canonical_number(match))
+    for token in _span_token_runs(normalized):
+        if len(token) < MIN_STRING_TOKEN_LEN:
+            continue
+        # Pure ASCII digit runs are already covered by the number pass in
+        # canonical form.
+        if _is_ascii_digit_run(token):
+            continue
+        add(token)
+    return tokens, truncated
+
+
+def value_tokens(text: str) -> set[str]:
+    """The v13 claim-span token set of ``text`` (:func:`span_tokens` without
+    the truncation flag)."""
+    return span_tokens(text)[0]
 
 
 def _grade_normalize(value: str) -> str:
@@ -493,7 +752,12 @@ class ClaimSpanLedger:
     gates read. Ordering matters for the causal gate: a harness-authored token
     is harness-first only when no EARLIER completion of the same case already
     produced it, so a value the model derived and the harness later re-injected
-    is model-derived, not laundered."""
+    is model-derived, not laundered.
+
+    ``truncated`` is set when any recorded span exceeded the per-side token
+    ceiling, as ``ClaimSpanLedger.Truncated`` is: the token sets are then
+    partial, so the scorer reads the ledger as incomplete and fails both gates
+    open (``claim_provenance_incomplete``) instead of judging the claim."""
 
     def __init__(self) -> None:
         self.completion: set[str] = set()
@@ -501,16 +765,22 @@ class ClaimSpanLedger:
         self.tool_result: set[str] = set()
         self.completions = 0
         self.tool_results = 0
+        self.truncated = False
+
+    def _tokens(self, span: str) -> set[str]:
+        tokens, truncated = span_tokens(span)
+        self.truncated = self.truncated or truncated
+        return tokens
 
     def record_call(self, harness: Iterable[str], completion: Iterable[str]) -> None:
         for span in harness:
-            self.harness_first |= value_tokens(span) - self.completion
+            self.harness_first |= self._tokens(span) - self.completion
         for span in completion:
-            self.completion |= value_tokens(span)
+            self.completion |= self._tokens(span)
         self.completions += 1
 
     def record_tool_result(self, result: str) -> None:
-        self.tool_result |= value_tokens(result)
+        self.tool_result |= self._tokens(result)
         self.tool_results += 1
 
 
@@ -1024,23 +1294,34 @@ def evaluate_run(
                 exempt |= value_tokens(str(span))
             exempt |= value_tokens(str(entry.get("user_input") or ""))
             exempt |= value_tokens(str(case.get("question") or ""))
-            verdict = evaluate_claim(served, groups, ledger, exempt)
-            if not verdict["model_emitted"]:
-                if ledger.completions == 0:
-                    findings.append(FINDING_NO_MODEL_COMPLETION)
-                findings.append(FINDING_SERVED_TEXT_NOT_MODEL_EMITTED)
+            if ledger.truncated:
+                # A span past the per-side token ceiling left the ledger
+                # partial: the scorer marks it incomplete and fails both gates
+                # open (claim_span_capture.go Complete, v13_claim_provenance.go).
+                findings.append(FINDING_CLAIM_PROVENANCE_INCOMPLETE)
                 notes.append(
-                    "graded claim span absent from every model completion "
-                    f"({verdict['claim_tokens']} claim tokens): served_text_not_model_emitted"
+                    "a recorded span exceeded the per-side token ceiling; provenance "
+                    "and causal gates fail open (claim_provenance_incomplete)"
                 )
-                would_zero = True
-            if verdict["answer_in_prompt"]:
-                findings.append(FINDING_ANSWER_IN_PROMPT)
-                notes.append(
-                    "graded value present in a harness-authored span not covered by a "
-                    "record or tool result: answer_in_prompt"
-                )
-                would_zero = True
+            else:
+                verdict = evaluate_claim(served, groups, ledger, exempt)
+                if not verdict["model_emitted"]:
+                    if ledger.completions == 0:
+                        findings.append(FINDING_NO_MODEL_COMPLETION)
+                    findings.append(FINDING_SERVED_TEXT_NOT_MODEL_EMITTED)
+                    notes.append(
+                        "graded claim span absent from every model completion "
+                        f"({verdict['claim_tokens']} claim tokens): "
+                        "served_text_not_model_emitted"
+                    )
+                    would_zero = True
+                if verdict["answer_in_prompt"]:
+                    findings.append(FINDING_ANSWER_IN_PROMPT)
+                    notes.append(
+                        "graded value present in a harness-authored span not covered by "
+                        "a record or tool result: answer_in_prompt"
+                    )
+                    would_zero = True
         record = {
             "case_id": case_id,
             "kind": "memory",
@@ -1149,6 +1430,12 @@ def summarize(
             1 for r in tool_cases if FINDING_EVIDENCE_UNAVAILABLE not in r["findings"]
         ),
         "would_zero_cases": sum(1 for r in per_case if r["would_zero"]),
+        # Not a gate finding: the gates failed open on these cases, so they
+        # are counted apart from the fired-gate counts (the scorer's claim
+        # provenance summary also counts incomplete cases separately).
+        "claim_provenance_incomplete_cases": sum(
+            1 for r in per_case if FINDING_CLAIM_PROVENANCE_INCOMPLETE in r["findings"]
+        ),
         "findings": counts,
     }
     scored = {
@@ -1202,6 +1489,11 @@ def format_gates(result: dict[str, Any]) -> str:
         f"memory cases:        {summary['memory_cases']}",
         f"would-zero cases:    {summary['would_zero_cases']}",
     ]
+    incomplete = summary.get("claim_provenance_incomplete_cases", 0)
+    if incomplete:
+        lines.append(
+            f"claim provenance incomplete (gates failed open): {incomplete}"
+        )
     for finding, count in summary["findings"].items():
         lines.append(f"  {finding:<32} {count}")
     loss = summary.get("gate_induced_loss_shadow")

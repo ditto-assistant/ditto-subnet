@@ -58,9 +58,10 @@ from ditto.api_server.canonical_starter_control import (
 from ditto.api_server.dependencies import get_session, get_storage_client
 from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.api_server.endpoints.screener import (
+    ScreenerQueueDep,
+    ScreenerVerdictDep,
     _artifact_key,
     _resolve_effective_review_settings,
-    require_screener,
 )
 from ditto.api_server.operator_proof import (
     operator_proof_configured,
@@ -94,7 +95,6 @@ admin_router = APIRouter(prefix="/admin/screener-l2-report-canaries", tags=["adm
 screener_router = APIRouter(prefix="/screener/l2-report-canaries", tags=["screener"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 AdminDep = Annotated[None, Depends(require_admin)]
-ScreenerDep = Annotated[str, Depends(require_screener)]
 _MIN_LEASE = timedelta(minutes=45)
 # L1 and L2 each have their own aggregate deadline in the report-only lane.
 # Source-only replays also need time to download, validate, and submit the report.
@@ -1501,7 +1501,7 @@ async def claim_l2_report_canary(
     payload: L2CanaryClaimRequest,
     request: Request,
     response: Response,
-    _screener: ScreenerDep,
+    _screener: ScreenerQueueDep,
     session: SessionDep,
     storage: Annotated[S3StorageClient, Depends(get_storage_client)],
 ) -> L2CanaryClaimResponse | None:
@@ -1741,7 +1741,7 @@ async def complete_l2_report_canary(
     canary_id: UUID,
     payload: L2CanaryCompleteRequest,
     request: Request,
-    _screener: ScreenerDep,
+    _screener: ScreenerVerdictDep,
     session: SessionDep,
     storage: Annotated[S3StorageClient | None, Depends(get_storage_client)] = None,
 ) -> L2CanaryCompleteResponse:

@@ -172,7 +172,7 @@ export function ArtifactReleaseControlPanel({
       setState(next)
       setSuccess(
         goingDark
-          ? 'Submitted source is no longer published. Anything already released stays public.'
+          ? 'Submitted source is no longer published or served, including source released earlier.'
           : withheld
             ? `Source release resumed on a ${hours}-hour window.`
             : wasShortening
@@ -255,8 +255,10 @@ export function ArtifactReleaseControlPanel({
               <p>
                 Shortening is retroactive. If the time since confirmed winner earnings exceeds the
                 new window, its source becomes downloadable immediately, and that cannot be reversed
-                because released source cannot be made private again. Extending the window only holds
-                the king&rsquo;s source private for longer; anything already released stays public.
+                because released source cannot be made private again. Extending the window holds
+                the king&rsquo;s source private for longer. A king already released stops being
+                served until the new window has passed, but copy checks still treat it as
+                released.
               </p>
             </div>
           </div>
@@ -402,8 +404,10 @@ export function ArtifactReleaseControlPanel({
                 <p>
                   The champion&rsquo;s source being inspectable is what lets anyone outside
                   SN118 check a crown is not a repackaged copy. Under this policy that check
-                  is ours alone &mdash; the anti-copy gate and operator review. Source
-                  already released stays public; this is not a recall.
+                  is ours alone &mdash; the anti-copy gate and operator review. Nor can the
+                  public rebuild a dueling slice that has a miner column. Source
+                  already released is no longer served, but downloaded copies cannot
+                  be recalled, and copy checks still treat it as released.
                 </p>
               </div>
             </div>

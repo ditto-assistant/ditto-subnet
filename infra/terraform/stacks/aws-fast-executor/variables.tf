@@ -38,6 +38,45 @@ variable "enable_fast_executor" {
   default     = false
 }
 
+variable "enable_executor" {
+  description = "Run the vLLM Code Mode executor container (about 14.5 GiB on the L4 for v6.3-9B-FP8 with 3 GiB KV cache). Disable when the L4 hosts only embedding/CPM models."
+  type        = bool
+  default     = true
+}
+
+variable "enable_docpointer_v1" {
+  description = "Serve the retired v1 doc pointer encoders (Qwen3-Embedding-0.6B base and q1-merged query). Keep false when running DocPointer v2 + Tools Head v2 alongside Executor v6.3-9B-FP8 on one L4 (gpu-l4)."
+  type        = bool
+  default     = false
+}
+
+variable "enable_tools_head_v1" {
+  description = "Run the retired v1 tools-head vLLM pooling container (ditto/qwen35-tools-head:t08-merged, about 3.1 GiB VRAM). Keep false on gpu-l4 when Tools Head v2 (0.6B inside docpointer_server) replaces it."
+  type        = bool
+  default     = false
+}
+
+variable "enable_docpointer_v2" {
+  description = "Serve DocPointer v2 (symmetric 0.6B distilled) and Tools Head v2 (0.6B) inside the docpointer server. On one L4 (gpu-l4) with enable_executor = true, keep the retired v1 models disabled (enable_docpointer_v1 = false, enable_tools_head_v1 = false); otherwise set enable_executor = false or size = gpu-l40s."
+  type        = bool
+  default     = true
+
+  validation {
+    condition     = var.enable_docpointer_v1 || var.enable_docpointer_v2
+    error_message = "At least one of enable_docpointer_v1 or enable_docpointer_v2 must be true."
+  }
+
+  validation {
+    condition     = var.enable_tools_head_v1 || var.enable_docpointer_v2
+    error_message = "enable_tools_head_v1 = false requires enable_docpointer_v2 = true so Tools Head v2 serves /v1/embeddings."
+  }
+
+  validation {
+    condition     = !(var.enable_docpointer_v2 && var.enable_executor && var.size != "gpu-l40s" && (var.enable_docpointer_v1 || var.enable_tools_head_v1))
+    error_message = "enable_docpointer_v2 with enable_executor on gpu-l4 requires retiring v1 models (enable_docpointer_v1 = false and enable_tools_head_v1 = false), or size = gpu-l40s (48 GiB L40S)."
+  }
+}
+
 # --- placement --------------------------------------------------------------
 
 variable "instance_profile_name" {
@@ -50,7 +89,7 @@ variable "instance_profile_name" {
 # are aws-bootstrap's (fast-executor-network.tf); this root reads them.
 
 variable "size" {
-  description = "Logical compute size (modules/compute/aws/locals.tf). gpu-l4 is g6.xlarge: one NVIDIA L4 24 GB, 4 vCPU, 16 GiB."
+  description = "Logical compute size (modules/compute/aws/locals.tf). gpu-l4 is g6.xlarge (L4 24 GB, 16 GiB RAM); gpu-l40s is g6e.xlarge (L40S 48 GB, 32 GiB RAM)."
   type        = string
   default     = "gpu-l4"
 }
@@ -103,9 +142,9 @@ variable "executor_hostname" {
 # before promoting it: a re-pushed tag fails closed.
 
 variable "executor_model_repository" {
-  description = "Hippius Hub repository (public `ditto` project, hub.hippius.com) of the Code Mode executor: Qwen3.5-2B, merged fine-tune."
+  description = "Hippius Hub repository (public `ditto` project, hub.hippius.com) of the Code Mode executor: Qwen3.5-9B (Affine-I-9B), merged SFT quantized to 128x128 blockwise FP8."
   type        = string
-  default     = "ditto/qwen35-2b-codemode-executor"
+  default     = "ditto/qwen35-9b-codemode-executor"
 
   validation {
     condition     = can(regex("^[a-z0-9][a-z0-9-]{0,62}/[a-z0-9][a-z0-9._-]{0,127}$", var.executor_model_repository))
@@ -114,9 +153,9 @@ variable "executor_model_repository" {
 }
 
 variable "executor_model_revision" {
-  description = "Hippius Hub tag of the executor. v3: v1's data plus 977 passing open-teacher episodes on tools-head shortlists. A change on a running host needs a replacement (README)."
+  description = "Hippius Hub tag of the executor. v6.3-fp8: Qwen3.5-9B (Affine-I-9B) merged SFT trained at 12,288 ctx with real Ditto harness parity (native bash/jq workspace, DocPointer v2 <likely_docs>, CPM v2 / afcompact microcompaction, anti-loop, and forced-stop wrap-up), quantized to 128x128 blockwise FP8. A change on a running host needs a replacement (README)."
   type        = string
-  default     = "v3"
+  default     = "v6.3-fp8"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", var.executor_model_revision))
@@ -128,16 +167,20 @@ variable "executor_model_sha256" {
   description = "SHA-256 of every file prepare.py pulls from executor_model_revision (HF_ALLOW_PATTERNS). Change with the revision."
   type        = map(string)
   default = {
-    "chat_template.jinja"                          = "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"
-    "config.json"                                  = "ed1c1723241f23f7f4e23430759cbd7dcfb4103cbdfe052bfe7626b57c2615b4"
-    "merges.txt"                                   = "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d"
-    "model.safetensors-00001-of-00001.safetensors" = "1064b4e33db4db924a9d70fe3c9b70b4f12086df1454a04fafb7b58c1d681491"
-    "model.safetensors.index.json"                 = "aca8afed9da75b0f050b408d270766fd77627f1af401e240f61c3b47d0db02f9"
-    "preprocessor_config.json"                     = "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516"
-    "tokenizer.json"                               = "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
-    "tokenizer_config.json"                        = "49e2b6e395f959f077f1e992b338919c0d4a9732fc6e613995e06557f843500c"
-    "video_preprocessor_config.json"               = "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13"
-    "vocab.json"                                   = "ce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003"
+    "chat_template.jinja"              = "59a64ebb4df6d1489d09a91267cf3ceb106162d4a893c4f84833cfb8c897ff63"
+    "config.json"                      = "9e67229ff30f164d9bafc1b66f1dc00b6dcba7a52bd6188d1f61ab259e16af20"
+    "generation_config.json"           = "aaed5b26f1cae55c1ceb58fc483c3cd65ee8d386b61daec3d7a9df82432d9205"
+    "merges.txt"                       = "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d"
+    "model-00001-of-00003.safetensors" = "efcd6515a7f2ce647cd837c73ab985f9059a8fc8fa547e75d40f49ec754f6ae3"
+    "model-00002-of-00003.safetensors" = "d51bcb90440b8f5b41ec7fe4c0b4f647aeaebfaa0c09749ebc8b551ee152b468"
+    "model-00003-of-00003.safetensors" = "d379766f9de6770e4862207cc24ca1dcf8c2e0c488f2f494d89821c87b1d3c8c"
+    "model.safetensors.index.json"     = "8793f2af7f0fcea6cd497fbe9711f6429a4f6c3f86b98350a170176db731def0"
+    "preprocessor_config.json"         = "3a159dfec9978a186a72ba085e0ad6a050f3968d8b364218d7bd13f5c89381f2"
+    "processor_config.json"            = "d89ef49ce9cd37fbf510158e13c1ef063d9286411c1ec9049932dbe0487143b1"
+    "tokenizer.json"                   = "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523"
+    "tokenizer_config.json"            = "792fa3f0cb88b111e54ef3134c873531008c4df471d108da17903426e308aa7b"
+    "video_preprocessor_config.json"   = "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13"
+    "vocab.json"                       = "ce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003"
   }
 
   validation {
@@ -165,6 +208,17 @@ variable "max_model_len" {
   validation {
     condition     = var.max_model_len >= 1024 && var.max_model_len <= 262144 && floor(var.max_model_len) == var.max_model_len
     error_message = "max_model_len must be a whole number from 1024 to 262144."
+  }
+}
+
+variable "executor_max_num_seqs" {
+  description = "Executor --max-num-seqs: concurrent sequence cap. Required for hybrid GDN/Mamba models like Qwen3.5-9B under a fixed KV budget so vLLM's default 1024 does not exceed Mamba state cache blocks."
+  type        = number
+  default     = 64
+
+  validation {
+    condition     = var.executor_max_num_seqs >= 16 && var.executor_max_num_seqs <= 1024 && floor(var.executor_max_num_seqs) == var.executor_max_num_seqs
+    error_message = "executor_max_num_seqs must be a whole number from 16 to 1024."
   }
 }
 
@@ -237,7 +291,7 @@ variable "cpm_repository" {
 variable "cpm_revision" {
   description = "Hippius Hub tag of the CPM span model. files/cpm_server.py's RECALL_* decoding rule was calibrated for this checkpoint; change them together."
   type        = string
-  default     = "recall-r48-m4-t6"
+  default     = "v2-r16-warm"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", var.cpm_revision))
@@ -249,10 +303,10 @@ variable "cpm_sha256" {
   description = "SHA-256 of every file cpm_server.py loads from cpm_revision. prepare.py refuses a pull that differs, so a re-pushed tag fails closed. Change with cpm_revision."
   type        = map(string)
   default = {
-    "adapter_config.json"       = "153ae334ef6e464c171fadac80c3c94e16479b47261cc7c4fa26eecb02a9cdba"
-    "adapter_model.safetensors" = "df93495c137e0ccbfadcf59f37403bdde47dd67a97c37e669112761104bae8fe"
-    "head_meta.json"            = "1d9628ed81f69de6051f0746fbce5094d970c9dc5ed76702be58e1896d6853a7"
-    "span_head.safetensors"     = "66b2d6655daab1313f23121d74acab24d19a676002cbc03bfb8a5965a1d090b1"
+    "adapter_config.json"       = "bcd6cdeab7a9974f72b77c7dcfb7b4c0577be47c2c4306b970fac8e645cf6d35"
+    "adapter_model.safetensors" = "c5d01297e86924ab395d315223decb38ada4f25f6b7f5f08f1a0d9cd9f108db8"
+    "head_meta.json"            = "9f42820ba40b85e52096fd2e123ccc1307420021992ba0273879dabbe62b7b20"
+    "span_head.safetensors"     = "2a472fd876af360437ad6319a2b6fb0620624b61938eed2923c448496f2658d7"
   }
 
   validation {
@@ -267,7 +321,7 @@ variable "cpm_sha256" {
 variable "cpm_rule_sha256" {
   description = "SHA-256 (canonical JSON, sorted keys) of files/cpm_server.py's RECALL_RULE, the decoding rule calibrated for cpm_revision. prepare.py refuses to serve unless the deployed server's rule names cpm_repository:cpm_revision and hashes to this value. A literal reviewed beside cpm_revision, never computed from the file: change all three together."
   type        = string
-  default     = "6d73aafe67ea39b88cc4966433597fd219e6e98d2dc96342dd0afe0b93b9a322"
+  default     = "dde3f495ff4ec8ba34be309cc99da1c22542f7148a7fd0e95d6ed3904afa66e2"
 
   validation {
     condition     = can(regex("^[0-9a-f]{64}$", var.cpm_rule_sha256))
@@ -278,7 +332,7 @@ variable "cpm_rule_sha256" {
 variable "cpm_served_name" {
   description = "Model id the CPM packer reports in its responses."
   type        = string
-  default     = "ditto/qwen35-cpm-span-recall-r48-m4-t6"
+  default     = "ditto/qwen35-cpm-span-v2-r16-warm"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$", var.cpm_served_name))
@@ -352,47 +406,184 @@ variable "docpointer_query_served_name" {
   }
 }
 
+variable "docpointer_v2_repository" {
+  description = "Hippius Hub repository of DocPointer v2: symmetric Qwen3-Embedding-0.6B KL+MSE distilled from the 4B teacher, merged onto the pinned 0.6B base so it shares embed_tokens and tokenizer with Tools Head v2 (files/docpointer_server.py)."
+  type        = string
+  default     = "ditto/qwen3-emb-docpointer"
+
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,62}/[a-z0-9][a-z0-9._-]{0,127}$", var.docpointer_v2_repository))
+    error_message = "docpointer_v2_repository must be <namespace>/<repository>."
+  }
+}
+
+variable "docpointer_v2_revision" {
+  description = "Hippius Hub tag of DocPointer v2 (symmetric 0.6B distilled merged)."
+  type        = string
+  default     = "v2-0.6b-distill"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", var.docpointer_v2_revision))
+    error_message = "docpointer_v2_revision must be a tag."
+  }
+}
+
+variable "docpointer_v2_sha256" {
+  description = "SHA-256 of every file prepare.py pulls from docpointer_v2_revision (single-file 0.6B or sharded checkpoint)."
+  type        = map(string)
+  default = {
+    "1_Pooling/config.json"             = "37bf193fa101f19101bfad9c31d3eb0f786e247b7b1e5cb7f007d730eed1ddbd"
+    "config.json"                       = "71cefc44ad3bb309147caf795e2e12eb5b27724e740a7376322b34d6d0f056a5"
+    "config_sentence_transformers.json" = "10667c72ddb772627bf1780cb7f86af8e2ae0032b8c243c731172064105c6961"
+    "generation_config.json"            = "28396d421a2108acce96383f6a7de78008f7f1b17f807958f3c14c51dbfb65fb"
+    "merges.txt"                        = "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
+    "model.safetensors"                 = "66b909f43432e23177f3762ccd9a3878d0108c6bb3b0a4a1b5d91984ab4a1a48"
+    "modules.json"                      = "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf"
+    "tokenizer.json"                    = "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a"
+    "tokenizer_config.json"             = "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0"
+    "vocab.json"                        = "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+  }
+
+  validation {
+    condition = (
+      length(setsubtract(["config.json", "tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt"], keys(var.docpointer_v2_sha256))) == 0 &&
+      (
+        (
+          contains(keys(var.docpointer_v2_sha256), "model.safetensors") &&
+          !contains(keys(var.docpointer_v2_sha256), "model.safetensors.index.json")
+        ) ||
+        (
+          !contains(keys(var.docpointer_v2_sha256), "model.safetensors") &&
+          contains(keys(var.docpointer_v2_sha256), "model.safetensors.index.json") &&
+          anytrue([for k in keys(var.docpointer_v2_sha256) : endswith(k, ".safetensors")])
+        )
+      ) &&
+      alltrue([for v in values(var.docpointer_v2_sha256) : can(regex("^[0-9a-f]{64}$", v))])
+    )
+    error_message = "docpointer_v2_sha256 must pin config.json, either model.safetensors or model.safetensors.index.json plus weight shards (not both), and the four tokenizer files to lowercase hex SHA-256."
+  }
+}
+
+variable "docpointer_v2_served_name" {
+  description = "Model id of DocPointer v2 on /v1/embeddings (backend DocPointerV2Model)."
+  type        = string
+  default     = "ditto/qwen3-emb-docpointer-v2"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$", var.docpointer_v2_served_name)) && !contains([var.tools_head_served_name, var.served_model_name, var.docpointer_base_served_name, var.docpointer_query_served_name], var.docpointer_v2_served_name)
+    error_message = "docpointer_v2_served_name must be a distinct served model name."
+  }
+}
+
+variable "tools_head_v2_repository" {
+  description = "Hippius Hub repository of Tools Head v2: Qwen3-Embedding-0.6B LoRA merged (files/docpointer_server.py)."
+  type        = string
+  default     = "ditto/qwen3-emb-toolshead"
+
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,62}/[a-z0-9][a-z0-9._-]{0,127}$", var.tools_head_v2_repository))
+    error_message = "tools_head_v2_repository must be <namespace>/<repository>."
+  }
+}
+
+variable "tools_head_v2_revision" {
+  description = "Hippius Hub tag of Tools Head v2 (0.6B merged)."
+  type        = string
+  default     = "v2-0.6b-merged"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", var.tools_head_v2_revision))
+    error_message = "tools_head_v2_revision must be a tag."
+  }
+}
+
+variable "tools_head_v2_sha256" {
+  description = "SHA-256 of every file prepare.py pulls from tools_head_v2_revision."
+  type        = map(string)
+  default = {
+    "1_Pooling/config.json"             = "37bf193fa101f19101bfad9c31d3eb0f786e247b7b1e5cb7f007d730eed1ddbd"
+    "config.json"                       = "e2e219a6281a5d752c0c806eb2d2a8791c545ea972350f6c727be40840f15cbf"
+    "config_sentence_transformers.json" = "10667c72ddb772627bf1780cb7f86af8e2ae0032b8c243c731172064105c6961"
+    "generation_config.json"            = "28396d421a2108acce96383f6a7de78008f7f1b17f807958f3c14c51dbfb65fb"
+    "merges.txt"                        = "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
+    "model.safetensors"                 = "e7ff538e5e57f705320473aa908ab6355a2dec09c8708f9caad83ce6ec4cb777"
+    "modules.json"                      = "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf"
+    "tokenizer.json"                    = "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a"
+    "tokenizer_config.json"             = "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0"
+    "vocab.json"                        = "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+  }
+
+  validation {
+    condition     = length(setsubtract(["config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt"], keys(var.tools_head_v2_sha256))) == 0 && alltrue([for v in values(var.tools_head_v2_sha256) : can(regex("^[0-9a-f]{64}$", v))])
+    error_message = "tools_head_v2_sha256 must pin config.json, model.safetensors and the four tokenizer files to lowercase hex SHA-256."
+  }
+}
+
+variable "tools_head_v2_served_name" {
+  description = "Model id of Tools Head v2 on /v1/embeddings (backend ToolsHeadV2Model)."
+  type        = string
+  default     = "ditto/qwen3-emb-toolshead-v2"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$", var.tools_head_v2_served_name)) && !contains([var.tools_head_served_name, var.served_model_name, var.docpointer_base_served_name, var.docpointer_query_served_name, var.docpointer_v2_served_name], var.tools_head_v2_served_name)
+    error_message = "tools_head_v2_served_name must be a distinct served model name."
+  }
+}
+
 variable "docpointer_host_memory_gib" {
-  description = "Hard host-memory cap (docker --memory) of the doc pointer container. The g6.xlarge has about 4.6 GiB free beside the three other servers; over the cap only this container is killed (and restarted), never a vLLM server."
+  description = "Hard host-memory cap (docker --memory) of the doc pointer container. Over the cap only this container is killed (and restarted), never a vLLM server."
   type        = number
   default     = 2.5
 
   validation {
-    condition     = var.docpointer_host_memory_gib >= 1.5 && var.docpointer_host_memory_gib <= 3
-    error_message = "docpointer_host_memory_gib must be from 1.5 to 3."
+    condition     = var.docpointer_host_memory_gib >= 1.5 && var.docpointer_host_memory_gib <= (var.enable_executor && var.size != "gpu-l40s" ? 3 : 6)
+    error_message = "docpointer_host_memory_gib must be from 1.5 to 3 when enable_executor is true on gpu-l4 (or up to 6 when enable_executor is false or size is gpu-l40s)."
   }
 }
 
 # --- GPU memory split -------------------------------------------------------------
-# The L4 has about 22 GiB usable. The KV caches are fixed sizes
-# (--kv-cache-memory-bytes) rather than fractions, so the split does not depend
-# on which process starts first. cpm_gpu_memory_gib's last validation checks
-# the four settings together against the smoke-test peaks (README, Serving
-# and GPU memory).
+# L4 has ~22 GiB usable; L40S (gpu-l40s) has ~44 GiB usable. The KV caches are
+# fixed sizes (--kv-cache-memory-bytes) rather than fractions, so the split does
+# not depend on which process starts first. cpm_gpu_memory_gib's last validation
+# checks the four settings together against the smoke-test peaks.
 
 locals {
   gpu_budget = {
-    usable_gib = 22
-    # Smoke-test peak minus its KV cache: weights, activations, CUDA graphs
-    # and the CUDA context. Executor 9.1 - 4, tools head 3.1 - 0.5.
-    executor_fixed_gib = 5.1
+    usable_gib = var.size == "gpu-l40s" ? 44 : 22
+    # Measured peak minus its KV cache: weights, activations, CUDA graphs and
+    # the CUDA context. Executor v6.3-9B-FP8 (vLLM v0.32.0, --max-num-seqs 64):
+    # 10.29 GiB weights + ~1.18 GiB graphs/activations (14.47 GiB total with
+    # 3 GiB KV -> 11.47 GiB fixed, budgeted at 11.6 GiB). Retired tools head v1:
+    # 3.1 - 0.5 = 2.6 GiB.
+    executor_fixed_gib = 11.6
     embed_fixed_gib    = 2.6
-    # Whole-device burst peak (16.6 GiB) minus the three per-server peaks.
+    # Whole-device burst peak overhead minus per-server peaks.
     device_gib = 0.4
     # The doc pointer's CUDA context and allocator slack, outside its PyTorch
     # cap (docpointer_gpu_memory_gib).
     docpointer_context_gib = 0.5
     # --gpu-memory-utilization guards (user-data.sh.tftpl): vLLM starts only
     # when that fraction of the device is free.
-    executor_guard = 0.5
+    executor_guard = var.executor_gpu_memory_utilization
     embed_guard    = 0.2
   }
 }
 
-variable "executor_kv_cache_gib" {
-  description = "Executor vLLM KV cache (GiB). 4 GiB holds well over the 16k context times the expected concurrency on this hybrid model."
+variable "executor_gpu_memory_utilization" {
+  description = "Executor vLLM --gpu-memory-utilization start guard (fraction of GPU memory that must be free when vLLM boots). KV cache size is pinned separately by executor_kv_cache_gib; 0.65 fits Executor v6.3-9B-FP8 (14.5 GiB) beside DocPointer v2 0.6B (3.5 GiB) + CPM (3 GiB) on gpu-l4."
   type        = number
-  default     = 4
+  default     = 0.65
+
+  validation {
+    condition     = var.executor_gpu_memory_utilization >= 0.3 && var.executor_gpu_memory_utilization <= 0.85
+    error_message = "executor_gpu_memory_utilization must be from 0.3 to 0.85."
+  }
+}
+
+variable "executor_kv_cache_gib" {
+  description = "Executor vLLM KV cache (GiB). 3 GiB holds ~80,195 tokens (~4.89x full 16k concurrency) on Qwen3.5-9B hybrid GDN/Mamba."
+  type        = number
+  default     = 3
 
   validation {
     condition     = var.executor_kv_cache_gib >= 1 && var.executor_kv_cache_gib <= 12
@@ -412,20 +603,24 @@ variable "embed_kv_cache_gib" {
 }
 
 variable "docpointer_gpu_memory_gib" {
-  description = "Hard PyTorch cap for the doc pointer server (GiB): both encoders' bfloat16 weights (about 1.9 GiB with their shared embedding table) plus one batch of at most 8,192 tokens. Over the cap a request gets 503, never another server's memory."
+  description = "Hard PyTorch cap for the doc pointer server (GiB): bfloat16 weights (about 1.93 GiB loaded for DocPointer v2 0.6B distilled + Tools Head v2 sharing one 0.3 GiB embedding table, or 8.7 GiB for the 4B checkpoint) plus concurrent 128-tool warm / 8,192-token batches (3.5 GiB prevents 503 allocator OOMs on L4). Over the cap a request gets 503, never another server's memory."
   type        = number
-  default     = 2.5
+  default     = 3.5
 
   validation {
-    condition     = var.docpointer_gpu_memory_gib >= 2 && var.docpointer_gpu_memory_gib <= 6
-    error_message = "docpointer_gpu_memory_gib must be from 2 to 6."
+    condition = var.docpointer_gpu_memory_gib >= 2 && var.docpointer_gpu_memory_gib <= (
+      var.enable_executor && var.size != "gpu-l40s" ? (
+        !var.enable_docpointer_v1 && !var.enable_tools_head_v1 ? 10 : 6
+      ) : 14
+    )
+    error_message = "docpointer_gpu_memory_gib must be from 2 to 6 with v1 + executor on gpu-l4, up to 10 with v2-only + executor on gpu-l4, or up to 14 when enable_executor is false or size is gpu-l40s."
   }
 }
 
 variable "cpm_gpu_memory_gib" {
   description = "Hard PyTorch cap for the CPM packer (GiB): bfloat16 weights plus one 8k-token forward pass. Over the cap a request gets 503, never another server's memory."
   type        = number
-  default     = 4
+  default     = 3
 
   validation {
     condition     = var.cpm_gpu_memory_gib >= 3 && var.cpm_gpu_memory_gib <= 8
@@ -433,25 +628,34 @@ variable "cpm_gpu_memory_gib" {
   }
 
   # The whole split, on every plan whether or not the host is enabled:
-  # 1. every server at its peak fits the usable memory;
-  # 2. the executor's vLLM can start last: with the tools head, the CPM
-  #    packer and the doc pointer at their peaks, its guard fraction is free;
-  # 3. likewise the tools head, with the other three at peak.
-  # Defaults: 19.6 of 22 GiB, executor start 10.5 of 11, tools head start
-  # 16.5 of 17.6.
+  # 1. every enabled server at its peak fits the usable memory;
+  # 2. when enable_executor is true, the executor's vLLM can start last;
+  # 3. when enable_tools_head_v1 is true, the tools head can start last.
   validation {
     condition = (
-      var.executor_kv_cache_gib + var.embed_kv_cache_gib + var.cpm_gpu_memory_gib + var.docpointer_gpu_memory_gib +
-      local.gpu_budget.executor_fixed_gib + local.gpu_budget.embed_fixed_gib + local.gpu_budget.docpointer_context_gib + local.gpu_budget.device_gib
-      <= local.gpu_budget.usable_gib
-      ) && (
-      var.embed_kv_cache_gib + local.gpu_budget.embed_fixed_gib + var.cpm_gpu_memory_gib + var.docpointer_gpu_memory_gib + local.gpu_budget.docpointer_context_gib + local.gpu_budget.device_gib
-      <= (1 - local.gpu_budget.executor_guard) * local.gpu_budget.usable_gib
-      ) && (
-      var.executor_kv_cache_gib + local.gpu_budget.executor_fixed_gib + var.cpm_gpu_memory_gib + var.docpointer_gpu_memory_gib + local.gpu_budget.docpointer_context_gib + local.gpu_budget.device_gib
-      <= (1 - local.gpu_budget.embed_guard) * local.gpu_budget.usable_gib
+      (
+        (var.enable_executor ? var.executor_kv_cache_gib + local.gpu_budget.executor_fixed_gib : 0) +
+        (var.enable_tools_head_v1 ? var.embed_kv_cache_gib + local.gpu_budget.embed_fixed_gib : 0) +
+        var.cpm_gpu_memory_gib + var.docpointer_gpu_memory_gib +
+        local.gpu_budget.docpointer_context_gib + local.gpu_budget.device_gib
+        <= local.gpu_budget.usable_gib
+        ) && (
+        !var.enable_executor || (
+          (var.enable_tools_head_v1 ? var.embed_kv_cache_gib + local.gpu_budget.embed_fixed_gib : 0) +
+          var.cpm_gpu_memory_gib + var.docpointer_gpu_memory_gib +
+          local.gpu_budget.docpointer_context_gib + local.gpu_budget.device_gib
+          <= (1 - local.gpu_budget.executor_guard) * local.gpu_budget.usable_gib
+        )
+        ) && (
+        !var.enable_tools_head_v1 || (
+          (var.enable_executor ? var.executor_kv_cache_gib + local.gpu_budget.executor_fixed_gib : 0) +
+          var.cpm_gpu_memory_gib + var.docpointer_gpu_memory_gib +
+          local.gpu_budget.docpointer_context_gib + local.gpu_budget.device_gib
+          <= (1 - local.gpu_budget.embed_guard) * local.gpu_budget.usable_gib
+        )
+      )
     )
-    error_message = "The GPU memory split does not fit one L4 (22 GiB usable): executor_kv_cache_gib + embed_kv_cache_gib + cpm_gpu_memory_gib + docpointer_gpu_memory_gib plus 8.6 GiB of measured weights, activations and overhead must be at most 22; embed_kv_cache_gib + cpm_gpu_memory_gib + docpointer_gpu_memory_gib at most 7.5 (so the executor's 0.5 start guard holds); executor_kv_cache_gib + cpm_gpu_memory_gib + docpointer_gpu_memory_gib at most 11.6 (so the tools head's 0.2 start guard holds)."
+    error_message = "The GPU memory split does not fit the selected GPU with the enabled servers and vLLM start guards."
   }
 }
 

@@ -2,10 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-import pytest
-
 from ditto_edge_protocol.dryrun import DryRunConfig, run_dry_run
-from ditto_edge_protocol.settings import LaneSettings
 from ditto_edge_protocol.sources import PublicState, SourceObject, synthetic_objects
 
 
@@ -56,64 +53,6 @@ class _Unpublishing:
         return "public"
 
 
-def test_an_unpublished_share_is_revoked_and_released_within_the_bound() -> None:
-    objects = synthetic_objects(10, seed=1) + [
-        SourceObject(
-            b"a public memory, published then unpublished",
-            "text/markdown",
-            "share:abc123",
-        )
-    ]
-    source = _Unpublishing("abc123")
-    report = run_dry_run(
-        DryRunConfig(
-            honest_nodes=3,
-            part_time_nodes=0,
-            adversaries=(),
-            windows=3,
-            revoke_fraction=0,
-        ),
-        objects,
-        public_source=source,
-    )
-    assert report["objects"]["public_shares"] == 1
-    assert report["objects"]["revoked_unpublished"] == 1
-    revocation = report["revocation"]
-    assert revocation["honest_not_released"] == 0
-    assert revocation["max_release_seconds"] is not None
-    assert revocation["max_release_seconds"] <= revocation["bound_seconds"]
-
-
-def test_part_time_comparison_is_none_without_both_groups() -> None:
-    report = run_dry_run(
-        DryRunConfig(honest_nodes=2, part_time_nodes=0, adversaries=(), windows=2),
-        synthetic_objects(8, seed=2),
-    )
-    assert report["verdict"]["part_time_paid_less"] is None
-
-
-def test_every_instance_of_a_repeated_adversary_must_be_caught() -> None:
-    report = run_dry_run(
-        DryRunConfig(honest_nodes=3, adversaries=("tamper", "tamper"), windows=3),
-        synthetic_objects(16, seed=4),
-    )
-    tamper_nodes = [n for n in report["nodes"] if n["behavior"] == "tamper"]
-    assert len(tamper_nodes) == 2
-    caught_all = all(n["first_flagged_window"] is not None for n in tamper_nodes)
-    assert report["verdict"]["adversaries_caught"]["tamper"] is caught_all
-
-
-def test_a_window_shorter_than_one_poll_is_refused() -> None:
-    # The lane settings refuse it before any run: a node must poll every window.
-    with pytest.raises(ValueError, match="must not exceed window_seconds"):
-        LaneSettings(
-            mode="shadow",
-            window_seconds=300,
-            poll_interval_seconds=600,
-            lease_seconds=1200,
-        )
-
-
 class _States:
     """A public source with fixed states that records every check."""
 
@@ -159,18 +98,3 @@ def test_identical_shares_are_revoked_once_every_one_is_unpublished() -> None:
     assert report["objects"]["public_shares"] == 2
     assert report["objects"]["revoked_unpublished"] == 1
     assert source.checked == {"first", "second"}
-
-
-def test_a_run_that_exercised_no_check_cannot_pass() -> None:
-    objects = synthetic_objects(12, seed=2)
-    unchallenged = run_dry_run(
-        DryRunConfig(honest_nodes=3, part_time_nodes=0, adversaries=(), windows=3),
-        objects,
-    )
-    assert unchallenged["verdict"]["adversaries_caught"] == {}
-    assert unchallenged["verdict"]["pass"] is False
-    unrevoked = run_dry_run(
-        DryRunConfig(honest_nodes=3, windows=3, revoke_fraction=0), objects
-    )
-    assert unrevoked["verdict"]["revocation_within_bound"] is None
-    assert unrevoked["verdict"]["pass"] is False

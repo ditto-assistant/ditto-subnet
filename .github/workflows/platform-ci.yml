@@ -12,6 +12,8 @@ on:
       - packages/ditto-screening-protocol/**
       # The Ditto Edge shadow lane (SN-481) imports this contract.
       - packages/ditto-edge-protocol/**
+      # Platform verifies Cathedral eval bundles on ingest with this package.
+      - packages/ditto-cathedral-attestation/**
       # The static job checks the generated confirmation release assets
       # against this generator's constants, so a generator-only change must
       # reach that job.

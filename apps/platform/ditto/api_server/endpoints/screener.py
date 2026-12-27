@@ -31,7 +31,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import contextlib
+import functools
 import hashlib
 import hmac
 import json
@@ -39,7 +41,7 @@ import logging
 import re
 import secrets
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -255,6 +257,11 @@ from ditto.db.queries.screening import (
 )
 from ditto.db.queries.screening_infra_retry import INFRA_AUTO_RETRY_REASON_CODES
 from ditto.db.queries.screening_review_events import append_automated_review_event
+from ditto.db.queries.validator_auth import (
+    ValidatorRequestReplayError,
+    consume_validator_nonce,
+    nonce_expires_at,
+)
 from ditto_screening_protocol import (
     SCREENING_POLICY_VERSION,
     AdjudicationCompletionReceipt,
@@ -712,6 +719,231 @@ async def require_screener(
 
 ScreenerDep = Annotated[str, Depends(require_screener)]
 
+SCREENER_CAPABILITY_SCOPES: Final[tuple[str, ...]] = (
+    "queue",
+    "download",
+    "verdict",
+    "image_upload",
+    "heartbeat",
+)
+SCREENER_CAPABILITY_TOKEN_PREFIX: Final[str] = "ditto-scr-cap-v1."
+_UNSCOPED_BEARER_WARN_INTERVAL_SECONDS: Final[float] = 60.0
+_UNSCOPED_BEARER_WARN_LAST_SEEN: dict[tuple[str, str], float] = {}
+
+
+def _warn_unscoped_screener_bearer(
+    *,
+    node_id: str | None,
+    hotkey: str,
+    required_capability: str,
+    path: str,
+) -> None:
+    principal = node_id or f"hotkey:{hotkey}"
+    key = (principal, required_capability)
+    now = time.monotonic()
+    last = _UNSCOPED_BEARER_WARN_LAST_SEEN.get(key)
+    if last is not None and now - last < _UNSCOPED_BEARER_WARN_INTERVAL_SECONDS:
+        return
+    if len(_UNSCOPED_BEARER_WARN_LAST_SEEN) >= 1024:
+        _UNSCOPED_BEARER_WARN_LAST_SEEN.clear()
+    _UNSCOPED_BEARER_WARN_LAST_SEEN[key] = now
+    logger.warning(
+        "unscoped screener bearer used in compat mode "
+        "principal=%s capability=%s path=%s",
+        principal,
+        required_capability,
+        path,
+    )
+
+
+def _mint_screener_capability_tokens(
+    *,
+    signing_key: str,
+    node_id: str,
+    screener_hotkey: str,
+    token_hash: str,
+    expires_at: datetime,
+) -> dict[str, str]:
+    """Mint short-lived HMAC-SHA256 capability tokens bound to an enrolled node."""
+    aware_exp = (
+        expires_at if expires_at.tzinfo is not None else expires_at.replace(tzinfo=UTC)
+    )
+    exp_ts = int(aware_exp.timestamp())
+    th_prefix = token_hash[:16]
+    tokens: dict[str, str] = {}
+    for capability in SCREENER_CAPABILITY_SCOPES:
+        payload = {
+            "v": 1,
+            "nid": node_id,
+            "hk": screener_hotkey,
+            "cap": capability,
+            "th": th_prefix,
+            "exp": exp_ts,
+        }
+        payload_bytes = json.dumps(
+            payload, separators=(",", ":"), sort_keys=True
+        ).encode("utf-8")
+        payload_b64 = (
+            base64.urlsafe_b64encode(payload_bytes).rstrip(b"=").decode("ascii")
+        )
+        signing_input = f"{SCREENER_CAPABILITY_TOKEN_PREFIX}{payload_b64}".encode(
+            "ascii"
+        )
+        mac = hmac.new(
+            signing_key.encode("utf-8"), signing_input, hashlib.sha256
+        ).digest()
+        mac_b64 = base64.urlsafe_b64encode(mac).rstrip(b"=").decode("ascii")
+        tokens[capability] = (
+            f"{SCREENER_CAPABILITY_TOKEN_PREFIX}{payload_b64}.{mac_b64}"
+        )
+    return tokens
+
+
+@functools.cache
+def require_screener_capability(
+    required_capability: str,
+) -> Callable[..., Coroutine[Any, Any, str]]:
+    """Build a FastAPI dependency enforcing a specific screener capability scope."""
+    if required_capability not in SCREENER_CAPABILITY_SCOPES:
+        raise ValueError(f"unknown screener capability: {required_capability!r}")
+
+    async def _require_capability(
+        request: Request,
+        session: SessionDep,
+        x_screener_hotkey: Annotated[str | None, Header()] = None,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> str:
+        auth = request.app.state.config.screener_auth
+        prefix = "Bearer "
+        if authorization is None or not authorization.startswith(prefix):
+            raise ScreenerAuthError("missing screener bearer token")
+        presented_token = authorization[len(prefix) :]
+        if presented_token.startswith(SCREENER_CAPABILITY_TOKEN_PREFIX):
+            if x_screener_hotkey is None:
+                raise ScreenerAuthError("X-Screener-Hotkey is not authorized")
+            signing_key = auth.effective_capability_signing_key
+            if signing_key is None:
+                raise ScreenerAuthError(
+                    "screener capability signing key is not configured"
+                )
+            rest = presented_token[len(SCREENER_CAPABILITY_TOKEN_PREFIX) :]
+            parts = rest.split(".")
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                raise ScreenerAuthError("invalid screener capability token")
+            payload_b64, mac_b64 = parts
+            try:
+                signing_input = (
+                    f"{SCREENER_CAPABILITY_TOKEN_PREFIX}{payload_b64}".encode("ascii")
+                )
+                mac_bytes = mac_b64.encode("ascii")
+            except UnicodeEncodeError as error:
+                raise ScreenerAuthError("invalid screener capability token") from error
+            expected_mac = hmac.new(
+                signing_key.encode("utf-8"), signing_input, hashlib.sha256
+            ).digest()
+            expected_mac_b64 = (
+                base64.urlsafe_b64encode(expected_mac).rstrip(b"=").decode("ascii")
+            )
+            if not secrets.compare_digest(mac_bytes, expected_mac_b64.encode("ascii")):
+                raise ScreenerAuthError("invalid screener capability token")
+            try:
+                padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+                payload = json.loads(
+                    base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+                )
+            except (ValueError, binascii.Error, UnicodeDecodeError) as error:
+                raise ScreenerAuthError("invalid screener capability token") from error
+            if not isinstance(payload, dict):
+                raise ScreenerAuthError("invalid screener capability token")
+            version = payload.get("v")
+            nid = payload.get("nid")
+            hk = payload.get("hk")
+            cap = payload.get("cap")
+            th = payload.get("th")
+            exp = payload.get("exp")
+            if (
+                type(version) is not int
+                or version != 1
+                or not isinstance(nid, str)
+                or not nid
+                or not isinstance(hk, str)
+                or not isinstance(cap, str)
+                or cap not in SCREENER_CAPABILITY_SCOPES
+                or not isinstance(th, str)
+                or len(th) != 16
+                or type(exp) is not int
+            ):
+                raise ScreenerAuthError("invalid screener capability token")
+            if not secrets.compare_digest(
+                hk.encode("utf-8"), x_screener_hotkey.encode("utf-8")
+            ):
+                raise ScreenerAuthError("X-Screener-Hotkey is not authorized")
+            now = datetime.now(UTC)
+            if now.timestamp() >= exp:
+                raise ScreenerAuthError("screener capability token has expired")
+            node = await session.scalar(
+                select(ScreenerNode).where(
+                    ScreenerNode.node_id == nid,
+                    ScreenerNode.screener_hotkey == x_screener_hotkey,
+                )
+            )
+            if node is None or node.status == "revoked":
+                await session.rollback()
+                raise ScreenerAuthError("X-Screener-Hotkey is not authorized")
+            node_expires_at = node.token_expires_at
+            if node_expires_at.tzinfo is None:
+                node_expires_at = node_expires_at.replace(tzinfo=UTC)
+            if now >= node_expires_at:
+                await session.rollback()
+                raise ScreenerAuthError("screener bearer token has expired")
+            if not secrets.compare_digest(node.token_hash[:16], th):
+                await session.rollback()
+                raise ScreenerAuthError("screener capability token has been superseded")
+            if cap != required_capability:
+                await session.rollback()
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"screener token lacks {required_capability} capability",
+                )
+            node_id = node.node_id
+            provider = node.provider
+            status = node.status
+            hotkey = node.screener_hotkey
+            await session.rollback()
+            request.state.screener_node_id = node_id
+            request.state.screener_provider = provider
+            request.state.screener_node_status = status
+            request.state.screener_capability = required_capability
+            return hotkey
+        if auth.capability_auth_mode == "enforce":
+            raise ScreenerAuthError("capability-scoped screener token is required")
+        hotkey = await require_screener(
+            request,
+            session,
+            x_screener_hotkey=x_screener_hotkey,
+            authorization=authorization,
+        )
+        request.state.screener_capability = None
+        _warn_unscoped_screener_bearer(
+            node_id=getattr(request.state, "screener_node_id", None),
+            hotkey=hotkey,
+            required_capability=required_capability,
+            path=request.url.path,
+        )
+        return hotkey
+
+    _require_capability.__name__ = f"require_screener_capability_{required_capability}"
+    return _require_capability
+
+
+ScreenerQueueDep = Annotated[str, Depends(require_screener_capability("queue"))]
+ScreenerDownloadDep = Annotated[str, Depends(require_screener_capability("download"))]
+ScreenerVerdictDep = Annotated[str, Depends(require_screener_capability("verdict"))]
+ScreenerImageUploadDep = Annotated[
+    str, Depends(require_screener_capability("image_upload"))
+]
+ScreenerHeartbeatDep = Annotated[str, Depends(require_screener_capability("heartbeat"))]
+
 
 @router.post(
     "/agent/{agent_id}/verification-receipts",
@@ -721,7 +953,7 @@ ScreenerDep = Annotated[str, Depends(require_screener)]
 async def record_screening_verification_receipt(
     agent_id: UUID,
     payload: ScreeningVerificationReceiptRequest,
-    screener_hotkey: ScreenerDep,
+    screener_hotkey: ScreenerVerdictDep,
     session: SessionDep,
 ) -> None:
     """Append one check digest under the active v13 lease.
@@ -1181,12 +1413,25 @@ async def register_screener_node(
                     rotated_at=now,
                 )
             )
+    api_token_hash = hashlib.sha256(api_token.encode()).hexdigest()
+    signing_key = (
+        request.app.state.config.screener_auth.effective_capability_signing_key
+    )
+    assert signing_key is not None  # controller_secret above is non-None
+    capability_tokens = _mint_screener_capability_tokens(
+        signing_key=signing_key,
+        node_id=payload.node_id,
+        screener_hotkey=payload.screener_hotkey,
+        token_hash=api_token_hash,
+        expires_at=expires_at,
+    )
     return ScreenerNodeCredentialResponse(
         environment=payload.environment,
         node_id=payload.node_id,
         screener_hotkey=payload.screener_hotkey,
         api_token=api_token,
         expires_at=expires_at,
+        capability_tokens=capability_tokens,
     )
 
 
@@ -1307,12 +1552,26 @@ async def refresh_screener_node(
             node.token_expires_at = expires_at
             node.last_refresh_id = payload.refresh_id
             node.rotated_at = now
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    signing_key = (
+        request.app.state.config.screener_auth.effective_capability_signing_key
+    )
+    assert signing_key is not None  # controller_secret above is non-None
+    capability_tokens = _mint_screener_capability_tokens(
+        signing_key=signing_key,
+        node_id=payload.node_id,
+        screener_hotkey=payload.screener_hotkey,
+        token_hash=derived_hash,
+        expires_at=expires_at,
+    )
     return ScreenerNodeCredentialResponse(
         environment=node.environment,
         node_id=payload.node_id,
         screener_hotkey=payload.screener_hotkey,
         api_token=api_token,
         expires_at=expires_at,
+        capability_tokens=capability_tokens,
     )
 
 
@@ -1711,7 +1970,7 @@ async def _node_sandbox_usage(session: AsyncSession, *, node_id: str) -> int:
 )
 async def get_effective_node_channel_settings(
     request: Request,
-    _screener: ScreenerDep,
+    _screener: ScreenerQueueDep,
     session: SessionDep,
 ) -> EffectiveScreenerNodeChannelSettings:
     node_id = getattr(request.state, "screener_node_id", None)
@@ -1738,7 +1997,7 @@ async def get_effective_node_channel_settings(
 async def claim_node_submission_image_build(
     payload: ScreenerNodeJobClaimRequest,
     request: Request,
-    _screener: ScreenerDep,
+    _screener: ScreenerQueueDep,
     session: SessionDep,
 ) -> SubmissionImageBuildClaimResponse:
     """Atomically enforce node and shared-VM limits before minting a job token."""
@@ -1844,7 +2103,7 @@ async def update_node_submission_image_build(
     build_id: UUID,
     payload: ScreenerNodeJobUpdateRequest,
     request: Request,
-    _screener: ScreenerDep,
+    _screener: ScreenerQueueDep,
     session: SessionDep,
 ) -> None:
     now = datetime.now(UTC)
@@ -1903,7 +2162,7 @@ async def update_node_submission_image_build(
 async def get_node_submission_image_build(
     build_id: UUID,
     request: Request,
-    _screener: ScreenerDep,
+    _screener: ScreenerQueueDep,
     session: SessionDep,
 ) -> SubmissionImageBuildControllerStatusResponse:
     node_id = getattr(request.state, "screener_node_id", None)
@@ -1922,7 +2181,7 @@ async def get_node_submission_image_build(
 async def claim_node_submission_runtime_smoke(
     payload: ScreenerNodeJobClaimRequest,
     request: Request,
-    _screener: ScreenerDep,
+    _screener: ScreenerDownloadDep,
     session: SessionDep,
     storage: StorageDep,
 ) -> SubmissionRuntimeArtifactClaimResponse:
@@ -2023,7 +2282,7 @@ async def complete_node_submission_runtime_smoke(
     build_id: UUID,
     payload: ScreenerNodeRuntimeResultRequest,
     request: Request,
-    _screener: ScreenerDep,
+    _screener: ScreenerVerdictDep,
     session: SessionDep,
     storage: StorageDep,
 ) -> None:
@@ -2088,7 +2347,7 @@ async def complete_node_submission_runtime_smoke(
 async def claim_node_submission_source_review(
     payload: ScreenerNodeJobClaimRequest,
     request: Request,
-    _screener: ScreenerDep,
+    _screener: ScreenerQueueDep,
     session: SessionDep,
 ) -> SubmissionSourceReviewClaimResponse:
     now = datetime.now(UTC)
@@ -2216,7 +2475,7 @@ async def update_node_submission_source_review(
     review_id: UUID,
     payload: ScreenerNodeJobUpdateRequest,
     request: Request,
-    _screener: ScreenerDep,
+    _screener: ScreenerQueueDep,
     session: SessionDep,
 ) -> None:
     now = datetime.now(UTC)
@@ -2253,7 +2512,7 @@ async def update_node_submission_source_review(
 async def get_node_submission_source_review(
     review_id: UUID,
     request: Request,
-    _screener: ScreenerDep,
+    _screener: ScreenerQueueDep,
     session: SessionDep,
 ) -> SubmissionSourceReviewControllerStatusResponse:
     node_id = getattr(request.state, "screener_node_id", None)
@@ -2446,7 +2705,13 @@ async def update_screener_node_status(
             raise HTTPException(status_code=409, detail="revoked node is terminal")
         node.status = payload.status
         node.status_reason = payload.reason
-        node.revoked_at = now if payload.status == "revoked" else None
+        if payload.status == "revoked":
+            node.revoked_at = node.revoked_at or now
+            node.previous_token_hash = None
+            node.previous_token_expires_at = None
+            node.verification_replay_capacity = 0
+        else:
+            node.revoked_at = None
 
 
 @router.get("/controller/nodes", response_model=ScreenerControllerNodesResponse)
@@ -2633,7 +2898,7 @@ async def _resolve_effective_review_settings(
 async def effective_review_settings(
     request: Request,
     response: Response,
-    _screener_hotkey: ScreenerDep,
+    _screener_hotkey: ScreenerQueueDep,
     session: SessionDep,
     instance_id: Annotated[str, Query(pattern=_INSTANCE_ID_PATTERN)],
 ) -> EffectiveScreenerReviewSettings:
@@ -2660,7 +2925,7 @@ async def effective_review_settings(
 async def review_settings_revision(
     revision: Annotated[int, Path(ge=1)],
     response: Response,
-    _screener_hotkey: ScreenerDep,
+    _screener_hotkey: ScreenerQueueDep,
     session: SessionDep,
 ) -> EffectiveScreenerReviewSettings:
     """Return one immutable review posture bound into a claimed canary."""
@@ -2686,7 +2951,7 @@ async def review_settings_revision(
 async def submit_probe_battery(
     agent_id: UUID,
     payload: ProbeBatteryObservationRequest,
-    screener_hotkey: ScreenerDep,
+    screener_hotkey: ScreenerVerdictDep,
     session: SessionDep,
 ) -> ShadowReviewObservationResponse:
     """Persist report-only probe battery leads without mutating submission state.
@@ -2789,7 +3054,7 @@ async def submit_probe_battery(
 async def submit_shadow_review(
     agent_id: UUID,
     payload: ShadowReviewObservationRequest,
-    screener_hotkey: ScreenerDep,
+    screener_hotkey: ScreenerVerdictDep,
     session: SessionDep,
 ) -> ShadowReviewObservationResponse:
     """Persist attempt-owned telemetry without mutating submission state."""
@@ -2868,7 +3133,7 @@ async def submit_shadow_review(
 async def submit_review_usage(
     agent_id: UUID,
     payload: ScreeningReviewUsageRequest,
-    screener_hotkey: ScreenerDep,
+    screener_hotkey: ScreenerVerdictDep,
     session: SessionDep,
 ) -> ScreeningReviewUsageResponse:
     """Persist one attempt's review model usage without mutating its state.
@@ -3403,8 +3668,20 @@ def _fanout_response_model_matches(
     }
 
 
-def _heartbeat_signing_message(payload: ScreenerHeartbeatRequest) -> bytes:
+def _heartbeat_signing_message(
+    payload: ScreenerHeartbeatRequest,
+    *,
+    nonce: UUID | None = None,
+) -> bytes:
     """Canonical versioned heartbeat bytes mirrored by ``ditto-screener``."""
+    base = _heartbeat_signing_message_base(payload)
+    effective_nonce = nonce if nonce is not None else payload.nonce
+    if effective_nonce is not None:
+        return base + f":nonce={effective_nonce}".encode()
+    return base
+
+
+def _heartbeat_signing_message_base(payload: ScreenerHeartbeatRequest) -> bytes:
     if payload.protocol_version == 1:
         return (
             "ditto-screener-heartbeat:v1:"
@@ -3506,13 +3783,14 @@ async def _screening_attempt_lifetime_cap(
     response_model=ScreenerHeartbeatResponse,
     responses={
         401: {"description": "Invalid screener credentials, signature, or timestamp."},
+        409: {"description": "Heartbeat nonce has already been used."},
         413: {"description": "Heartbeat payload exceeds the bounded contract."},
     },
 )
 async def heartbeat(
     request: Request,
     request_body: ScreenerHeartbeatRequest,
-    screener_hotkey: ScreenerDep,
+    screener_hotkey: ScreenerHeartbeatDep,
     session: SessionDep,
 ) -> ScreenerHeartbeatResponse:
     """Record a fresh report signed by the dedicated screener identity."""
@@ -3528,6 +3806,8 @@ async def heartbeat(
         raise HTTPException(status_code=413, detail="heartbeat payload too large")
     if request_body.screener_hotkey != screener_hotkey:
         raise ScreenerAuthError("heartbeat body hotkey does not match header")
+    if request.app.state.config.heartbeat_require_nonce and request_body.nonce is None:
+        raise ScreenerAuthError("heartbeat nonce is required")
     enrolled_node_id = getattr(request.state, "screener_node_id", None)
     if enrolled_node_id is not None and not _is_enrolled_node_heartbeat_instance(
         node_id=enrolled_node_id, instance_id=request_body.instance_id
@@ -3557,6 +3837,23 @@ async def heartbeat(
     instance_id = request_body.instance_id or _LEGACY_INSTANCE_ID
     renewed_lease_deadline: datetime | None = None
     async with session.begin():
+        if request_body.nonce is not None:
+            try:
+                await consume_validator_nonce(
+                    session,
+                    nonce=request_body.nonce,
+                    validator_hotkey=screener_hotkey,
+                    now=now,
+                    expires_at=nonce_expires_at(
+                        now=now,
+                        requested_at=reported_at,
+                        max_age=timedelta(seconds=_HEARTBEAT_MAX_SKEW_SECONDS),
+                    ),
+                )
+            except ValidatorRequestReplayError as exc:
+                raise HTTPException(
+                    status_code=409, detail="heartbeat nonce has already been used"
+                ) from exc
         replay_process: dict | None = None
         if enrolled_node_id == "subnet-screener-2" and request.headers.get(
             "x-replay-process-proof"
@@ -3781,7 +4078,7 @@ async def heartbeat(
 )
 async def queue(
     response: Response,
-    screener_hotkey: ScreenerDep,
+    screener_hotkey: ScreenerQueueDep,
     session: SessionDep,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     policy_only: Annotated[bool, Query()] = False,
@@ -4038,7 +4335,7 @@ async def _claim_admission(
 async def claim(
     request: Request,
     response: Response,
-    screener_hotkey: ScreenerDep,
+    screener_hotkey: ScreenerQueueDep,
     session: SessionDep,
     policy_version: Annotated[int, Query(ge=1)],
     # Accepted for wire compatibility with workers that still send it. Policy
@@ -4288,7 +4585,7 @@ async def agent_artifact(
     agent_id: UUID,
     request: Request,
     response: Response,
-    screener_hotkey: ScreenerDep,
+    screener_hotkey: ScreenerDownloadDep,
     session: SessionDep,
     storage: StorageDep,
     attempt_id: Annotated[UUID | None, Query()] = None,
@@ -4390,7 +4687,7 @@ async def agent_review_lineage(
     agent_id: UUID,
     request: Request,
     response: Response,
-    screener_hotkey: ScreenerDep,
+    screener_hotkey: ScreenerDownloadDep,
     session: SessionDep,
     storage: StorageDep,
     attempt_id: Annotated[UUID, Query()],
@@ -4607,7 +4904,7 @@ async def screened_image_upload(
     agent_id: UUID,
     payload: ScreenedImageUploadRequest,
     response: Response,
-    screener_hotkey: ScreenerDep,
+    screener_hotkey: ScreenerImageUploadDep,
     session: SessionDep,
     storage: StorageDep,
 ) -> ScreenedImageUploadResponse:
@@ -4797,7 +5094,7 @@ async def screened_image_upload_part(
     image_upload_id: UUID,
     payload: ScreenedImagePartRequest,
     response: Response,
-    screener_hotkey: ScreenerDep,
+    screener_hotkey: ScreenerImageUploadDep,
     session: SessionDep,
     storage: StorageDep,
 ) -> ScreenedImagePartResponse:
@@ -4862,7 +5159,7 @@ async def screened_image_upload_complete(
     image_upload_id: UUID,
     payload: ScreenedImageCompleteRequest,
     response: Response,
-    screener_hotkey: ScreenerDep,
+    screener_hotkey: ScreenerImageUploadDep,
     session: SessionDep,
     storage: StorageDep,
 ) -> ScreenedImageCompleteResponse:
@@ -4965,7 +5262,7 @@ async def screened_image_upload_abort(
     image_upload_id: UUID,
     payload: ScreenedImageAbortRequest,
     response: Response,
-    screener_hotkey: ScreenerDep,
+    screener_hotkey: ScreenerImageUploadDep,
     session: SessionDep,
     storage: StorageDep,
 ) -> ScreenedImageAbortResponse:
@@ -5724,7 +6021,7 @@ async def submit_result(
     agent_id: UUID,
     payload: ScreenResultRequest,
     request: Request,
-    screener_hotkey: ScreenerDep,
+    screener_hotkey: ScreenerVerdictDep,
     response: Response,
     chain: ChainDep,
     session: SessionDep,

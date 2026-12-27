@@ -9,19 +9,9 @@ from __future__ import annotations
 
 from ditto.api_models.router_ledger import RouterLedgerResponse
 from ditto.validator.worker import (
-    EmptyRouterLedgerSource,
     PlatformRouterLedgerSource,
     RouterLedgerSource,
 )
-
-
-async def test_empty_source_folds_an_empty_ledger() -> None:
-    source = EmptyRouterLedgerSource()
-    ledger = await source.fetch()
-    assert isinstance(ledger, RouterLedgerResponse)
-    assert list(ledger.entries) == []
-    # Structural typing: the default source satisfies the seam protocol.
-    assert isinstance(source, RouterLedgerSource)
 
 
 async def test_platform_source_reads_the_published_ledger() -> None:

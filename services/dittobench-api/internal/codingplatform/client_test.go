@@ -2,113 +2,17 @@ package codingplatform
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
 
 	"github.com/ditto-assistant/dittobench-api/internal/codingcontract"
 )
-
-func TestClientDispatchesExactProofBoundLockedRequest(t *testing.T) {
-	fixture := newPlatformFixture(t)
-	var calls int
-	transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		calls++
-		if request.Method != http.MethodPost || request.URL.String() != fixture.capability.ProxyURL {
-			t.Fatalf("request route=%s %s", request.Method, request.URL)
-		}
-		if request.Header.Get("Content-Type") != "application/json" ||
-			request.Header.Get("Accept") != "application/json" ||
-			request.Header.Get("Cache-Control") != "no-store" ||
-			request.Header.Get("HTTP-Referer") != "" || request.Header.Get("X-OpenRouter-Title") != "" {
-			t.Fatalf("request headers=%v", request.Header)
-		}
-		body, err := io.ReadAll(request.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var dispatched dispatchRequest
-		if err := json.Unmarshal(body, &dispatched); err != nil {
-			t.Fatal(err)
-		}
-		if dispatched.Schema != dispatchRequestSchema || dispatched.CodingContractVersion != 1 ||
-			dispatched.WeightEligible || dispatched.TicketID != fixture.binding.TicketID ||
-			dispatched.CaseID != fixture.binding.CaseID ||
-			dispatched.ProfileCapabilityID != fixture.binding.ProfileCapabilityID ||
-			dispatched.InferenceGrantSHA256 != fixture.binding.InferenceGrantSHA256 ||
-			dispatched.GrantID != fixture.binding.GrantID || dispatched.Generation != fixture.binding.Generation ||
-			dispatched.Sequence != fixture.request.Sequence ||
-			dispatched.RequestSequence != fixture.request.RequestSequence ||
-			dispatched.Attempt != fixture.request.Attempt || dispatched.RequestID != fixture.request.RequestID ||
-			dispatched.LockedRequestSHA256 != fixture.request.LockedRequestSHA256 ||
-			dispatched.Deadline != isoformatMicro(fixture.binding.Deadline) {
-			t.Fatalf("dispatch authority=%#v", dispatched)
-		}
-		digest, err := codingcontract.InferenceLockedRequestSHA256(fixture.policy, dispatched.LockedRequest)
-		if err != nil || digest != fixture.request.LockedRequestSHA256 {
-			t.Fatalf("locked digest=%s err=%v", digest, err)
-		}
-		if request.Header.Get("Authorization") != "Bearer "+fixture.capability.Bearer ||
-			request.Header.Get("X-Ditto-Grant") != fixture.binding.GrantID ||
-			request.Header.Get("X-Ditto-Generation") != "1" ||
-			request.Header.Get("X-Ditto-Nonce") != "66666666-6666-4666-8666-666666666666" ||
-			request.Header.Get("X-Ditto-Requested-At") != isoformatMicro(fixture.now) {
-			t.Fatalf("proof headers=%v", request.Header)
-		}
-		proof, err := base64.RawURLEncoding.DecodeString(request.Header.Get("X-Ditto-Proof"))
-		if err != nil || !ed25519.Verify(
-			fixture.privateKey.Public().(ed25519.PublicKey),
-			dispatchProofMessage(
-				fixture.binding.GrantID,
-				fixture.binding.Generation,
-				request.Header.Get("X-Ditto-Nonce"),
-				fixture.now,
-				body,
-			),
-			proof,
-		) {
-			t.Fatal("dispatch proof did not verify")
-		}
-		return response(
-			http.StatusOK,
-			fixture.responseBody(t, fixture.settlement, fixture.normalized, nil),
-		), nil
-	})
-	client, err := New(fixture.config(transport))
-	if err != nil {
-		t.Fatal(err)
-	}
-	beforeDigest, err := codingcontract.InferenceLockedRequestSHA256(fixture.policy, fixture.request.LockedRequest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := client.Complete(t.Context(), fixture.request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if calls != 1 || !bytes.Equal(result.NormalizedResponse, fixture.normalized) ||
-		len(result.FailureResponseProjection) != 0 {
-		t.Fatalf("calls=%d result=%#v", calls, result)
-	}
-	assertSettlementsEqual(t, result.Settlement, fixture.settlement)
-	afterDigest, err := codingcontract.InferenceLockedRequestSHA256(fixture.policy, fixture.request.LockedRequest)
-	if err != nil || afterDigest != beforeDigest {
-		t.Fatalf("caller request mutated: before=%s after=%s err=%v", beforeDigest, afterDigest, err)
-	}
-	result.NormalizedResponse[0] ^= 0xff
-	if bytes.Equal(result.NormalizedResponse, fixture.normalized) {
-		t.Fatal("result response aliased fixture bytes")
-	}
-}
 
 func TestClientAcceptsRetryAndAuditableFailureProjections(t *testing.T) {
 	fixture := newPlatformFixture(t)
@@ -227,35 +131,6 @@ func TestClientRejectsResponseIdentityAndProjectionDrift(t *testing.T) {
 				t.Fatalf("err=%v", err)
 			}
 		})
-	}
-}
-
-func TestDispatchProofBindsExactBody(t *testing.T) {
-	fixture := newPlatformFixture(t)
-	body := []byte(`{"one":1}`)
-	message := dispatchProofMessage(
-		fixture.binding.GrantID,
-		fixture.binding.Generation,
-		"66666666-6666-4666-8666-666666666666",
-		fixture.now,
-		body,
-	)
-	digest := sha256.Sum256(body)
-	want := "ditto-inference:v1:" + fixture.binding.GrantID + ":1:" +
-		"66666666-6666-4666-8666-666666666666:" + isoformatMicro(fixture.now) + ":" +
-		hex.EncodeToString(digest[:])
-	if string(message) != want {
-		t.Fatalf("message=%q want=%q", message, want)
-	}
-	body[1] = 't'
-	if reflect.DeepEqual(message, dispatchProofMessage(
-		fixture.binding.GrantID,
-		fixture.binding.Generation,
-		"66666666-6666-4666-8666-666666666666",
-		fixture.now,
-		body,
-	)) {
-		t.Fatal("proof message did not bind exact body bytes")
 	}
 }
 

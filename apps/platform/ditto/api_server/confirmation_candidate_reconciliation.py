@@ -29,6 +29,7 @@ from ditto.api_models.confirmation_bundles import (
     supports_confirmation,
 )
 from ditto.api_models.validator import V9BaseEvidence
+from ditto.api_server import popi as popi_lane
 from ditto.api_server.confirmation_bundles import (
     ConfirmationCandidate,
     ConfirmationEligibilityMode,
@@ -331,10 +332,12 @@ async def reconcile_confirmation_candidates(
         revision=settings.profile_revision,
         checksum=settings.profile_checksum,
     )
+    popi_settings, _ = await popi_lane.load_settings(session)
     issuance_active = (
         settings_row is not None
         and settings.mode != ConfirmationBundleMode.OFF
         and profile is not None
+        and not popi_settings.disable_top5_confirmations
     )
 
     # Rank confirmation follows the live board's owner representative

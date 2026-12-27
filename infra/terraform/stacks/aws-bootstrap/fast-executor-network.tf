@@ -76,6 +76,29 @@ resource "aws_vpc" "fast_executor" {
   tags                 = { Name = "ditto-fast-executor-vpc" }
 }
 
+# SOC 2 / Vanta: deliver ALL VPC flow logs to the account's shared security
+# CloudWatch log group using the existing ditto-vpc-flow-log-delivery role.
+data "aws_cloudwatch_log_group" "vpc_flow_logs" {
+  count = local.fast_executor_network_count
+  name  = "/ditto/security/vpc-flow-logs"
+}
+
+data "aws_iam_role" "vpc_flow_log_delivery" {
+  count = local.fast_executor_network_count
+  name  = "ditto-vpc-flow-log-delivery"
+}
+
+resource "aws_flow_log" "fast_executor" {
+  count                    = local.fast_executor_network_count
+  vpc_id                   = aws_vpc.fast_executor[0].id
+  traffic_type             = "ALL"
+  log_destination_type     = "cloud-watch-logs"
+  log_destination          = data.aws_cloudwatch_log_group.vpc_flow_logs[0].arn
+  iam_role_arn             = data.aws_iam_role.vpc_flow_log_delivery[0].arn
+  max_aggregation_interval = 600
+  tags                     = { Name = "ditto-fast-executor-vpc-flow-logs" }
+}
+
 # The VPC's AWS-created default security group is left as AWS made it; the
 # instance uses only the group below.
 

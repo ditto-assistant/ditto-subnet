@@ -7,6 +7,29 @@ starter kit **byte-for-byte**.
 
 All payloads are JSON over HTTP.
 
+## Bench v20 scoring floor (scorer-only, no contract yet)
+
+`scorer.V20ScoringFloor` gates scorer fixes that would change the telemetry or
+gate values of a contract that has already scored. No version at or above it
+is advertised or supported, so every v2–v19 report is unchanged; a future v20
+contract inherits both rules.
+
+- **A timed-out tool case is undelivered** (#2960). When the harness call
+  fails or times out, the tool loop marks the case `undelivered` with the
+  note `no response from harness (error or timeout)`, as the memory loop has
+  since #506. The case still scores 0. The twin post-pass, the group metrics
+  and the model population drop it, so a timed-out decision-twin member is no
+  longer a delivered `answer` that makes the group concordant (observe) or
+  zeroes the sibling that answered (enforce). Through v19 a tool case is never
+  `undelivered`.
+- **The invalid-identity placeholder is not an over-call** (#2961). A memory
+  case zeroed for an invalid v9 identity carries only the placeholder
+  `invalid_v9_identity_capability` in `called`. It now sits outside the memory
+  over-call rate (neither numerator nor denominator), because the projection
+  replaced its calls and it carries no evidence either way; the case's own
+  zero is its penalty. A real non-memory name beside the placeholder still
+  counts. Through v19 the placeholder counts as a non-memory over-call.
+
 ## Bench v18 per-run cost budget
 
 From bench_version 18 a canonical scoring run has a **cost budget**
@@ -385,18 +408,37 @@ Its report goes to Platform's round endpoint and never enters the agent score
 ledger.
 
 `generator-frontier-oracle-v1` is the frontier oracle's run on the same round
-dataset, advertised and admitted alongside the round mode. It carries
+dataset, advertised and admitted alongside the round mode. The oracle is built
+into this scorer (`internal/frontieroracle`) and answers in its process, on the
+ticket's inference session: the request carries `builtin_oracle_version` and no
+harness source, and no sandbox starts. The scorer advertises its version as
+`generator-frontier-oracle-builtin-<n>`, forwarded as
+`scorer_benchmarks.generator_frontier_oracle_builtin`, and refuses a request
+that names another. The request also carries
 `oracle_case_ids` (1 to 640 distinct `column/case` ids, the round's unsolved
 cases), which every other mode refuses. For each listed case the scorer runs
-`challengerun.ExecuteOracle`: it validates the source pack, seeds one memory
-graph per case with only that case's `challenge.OracleContext` (at most 32
-pairs: cited evidence, pairs stating the declared distractors, and BM25
-competitors, with nothing marking which is which), and grades the reply like a
-panel case at the pack's declared policy. The report lists exactly the oracle
-cases. The validator forwards the feature as
+`challengerun.ExecuteOracle`: it validates the source pack, derives
+`challenge.OraclePack` (oracle contract v2: the pack's memory waves unchanged,
+only the listed cases), seeds those waves exactly as a panel run does, runs
+each listed case after its wave, and grades the reply like a panel case at the
+pack's declared policy. The oracle therefore searches the same memory every
+panel agent did; nothing narrows it to a window a generator could predict. The
+report lists exactly the oracle cases. The validator forwards the feature as
 `scorer_benchmarks.generator_frontier_oracle` and refuses to post a report
-naming any other case set. See `research/dittobench-datagen/docs/generator-competition.md`,
+naming any other case set.
+
+Scorers that run oracle contract v2 also advertise
+`generator-frontier-oracle-full-memory-v1`, forwarded as
+`scorer_benchmarks.generator_frontier_oracle_full_memory`. Platform leases
+oracle jobs only to validators that forward it, so a scorer
+still on the retired v1 per-case window (at most 32 pairs: cited evidence,
+declared competitors, and BM25 neighbours ranked against the question and
+evidence text) never answers an oracle job. Round 26244 showed that window
+could be reimplemented by a generator and steered. See `research/dittobench-datagen/docs/generator-competition.md`,
 "Frontier cases".
+
+Calls still open five minutes before the ticket's deadline are given up. Their
+cases come back as faults, and the answers already given are reported.
 
 Alongside it the scorer advertises `generator-round-max-cases-<n>`, the
 largest column (cases per pack) it runs: the pack contract's
@@ -1529,7 +1571,8 @@ evidence of a default:
   capped at 0.5 of the group and one honest miss recovers 0.5
   (`TestTwinPostPassCounterfactualZeroesOnlyThePair` (#1835)).
 - Groups with an undelivered member or a mixed relation are skipped, exactly
-  as `MetamorphicConsistency` skips them. `TwinRelation` pairs are never read
+  as `MetamorphicConsistency` skips them. A tool case is marked undelivered
+  only from the v20 scoring floor (#2960). `TwinRelation` pairs are never read
   by the metamorphic-consistency fold.
 - `DITTOBENCH_V13_TWIN_POSTURE` defaults to **observe**: cases receive the
   exact marker notes `twin_concordant` / `counterfactual_insensitive` plus a

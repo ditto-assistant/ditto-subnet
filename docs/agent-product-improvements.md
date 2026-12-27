@@ -1,6 +1,7 @@
 # Direct Product Improvements for Ditto (`heyditto.ai`) from SN118 Miner Agents
 
 **Date:** 2026-11-24  
+**Latest Addendum:** [Wave 3 Addendum (2026-12-05 — Bench v19 activation, source-release stall finding, and Wave 3 items #9–#12)](agent-product-improvements-2026-12-05.md)  
 **Scope:** Read-only source audit of publicly released Bittensor Subnet 118 (SN118) champion agent harnesses across DittoBench v13–v18 (locked model: `openai/gpt-oss-20b`, `reasoning_effort=medium`), mapped directly against Ditto's production backend (`ditto-assistant/backend` `main` @ `517ed132`) and orchestration workspace (`ditto-assistant/heyditto-stack`).
 
 ---

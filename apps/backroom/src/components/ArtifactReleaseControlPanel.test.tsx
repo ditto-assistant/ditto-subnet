@@ -255,7 +255,7 @@ describe('ArtifactReleaseControlPanel', () => {
       },
     })
     expect(
-      await screen.findByText(/no longer published. Anything already released stays public/),
+      await screen.findByText(/no longer published or served, including source released earlier/),
     ).toBeTruthy()
   })
 
@@ -284,7 +284,7 @@ describe('ArtifactReleaseControlPanel', () => {
     // The honest cost, on screen at the moment of choosing rather than in a
     // doc nobody opens: external verification of the crown stops.
     expect(screen.getByText(/repackaged copy/)).toBeTruthy()
-    expect(screen.getAllByText(/already released stays public/).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(/already released is no longer served/).length).toBeGreaterThan(0)
   })
 
   it('shows a withheld policy as withheld, with no stage marked current', () => {

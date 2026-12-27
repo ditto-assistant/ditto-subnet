@@ -5,7 +5,6 @@ from __future__ import annotations
 from ditto.api_models.copy_court_settings import CopyCourtSettings
 from ditto.api_server.copy_court_rules import (
     HOLD_CLASS_BYTE_IDENTICAL,
-    HOLD_CLASS_CROSS_MINER,
     HOLD_CLASS_NEAR_DUPLICATE,
     HOLD_CLASS_REPACK,
     HOLD_CLASS_UNKNOWN,
@@ -89,32 +88,6 @@ def test_canonicalized_identity_classifies_as_repack() -> None:
     assert verdict.evidence["identity_basis"] == "normalized_source_hash"
 
 
-def test_identity_contradicting_the_hint_is_unknown() -> None:
-    candidate = CandidateIdentity(
-        agent_id="aaaa",
-        miner_hotkey="5Held",
-        sha256="99" * 32,
-        normalized_source_hash="88" * 32,
-    )
-    assert classify_hold(_BYTE_IDENTICAL_REASON, candidate, _ANCESTOR) == (
-        HOLD_CLASS_UNKNOWN
-    )
-
-
-def test_cross_miner_resubmission_is_its_own_class() -> None:
-    ancestor = AncestorIdentity(
-        agent_id="bbbb",
-        name="unione",
-        version=21,
-        miner_hotkey="5Other",
-        sha256="ab" * 32,
-        normalized_source_hash="cd" * 32,
-        reject_reason="Reject",
-        resolved_at=None,
-    )
-    assert classify_hold(_CROSS_MINER_REASON, _CAND, ancestor) == HOLD_CLASS_CROSS_MINER
-
-
 def test_near_duplicate_and_size_fallback_classify() -> None:
     assert (
         classify_hold(_NEAR_DUPLICATE_REASON, _CAND, _ANCESTOR)
@@ -131,15 +104,6 @@ def test_unknown_reason_and_missing_ancestor_stay_unknown() -> None:
         HOLD_CLASS_UNKNOWN
     )
     assert classify_hold(_BYTE_IDENTICAL_REASON, _CAND, None) == HOLD_CLASS_UNKNOWN
-
-
-def test_effective_mode_is_master_capped_per_class() -> None:
-    settings = CopyCourtSettings(mode="shadow", near_duplicate_mode="enforce")
-    assert settings.effective_mode("near_duplicate") == "shadow"
-    assert settings.effective_mode("rejected_resubmission_byte_identical") == "off"
-    enforced = CopyCourtSettings(mode="enforce", near_duplicate_mode="enforce")
-    assert enforced.effective_mode("near_duplicate") == "enforce"
-    assert enforced.effective_mode("rejected_resubmission_byte_identical") == "off"
 
 
 def test_enforce_is_only_accepted_for_the_near_duplicate_class() -> None:

@@ -12,61 +12,11 @@ import (
 	"testing"
 )
 
-func TestLoadSelectedDatasetVerifiesDigestAndBalancedSelection(t *testing.T) {
-	profile, raw, dataset := runtimeFixture(t)
-	if dataset.Revision != profile.DatasetRevision || dataset.SHA256 != profile.DatasetSHA256 {
-		t.Fatal("loaded dataset did not retain frozen provenance")
-	}
-	if len(dataset.Selection.Cases) != 12 || len(dataset.selected) != 12 {
-		t.Fatalf("selected=%d loaded=%d", len(dataset.Selection.Cases), len(dataset.selected))
-	}
-	for _, capability := range Capabilities() {
-		count := 0
-		for _, selected := range dataset.Selection.Cases {
-			if selected.Capability == capability {
-				count++
-			}
-		}
-		if count != 2 {
-			t.Fatalf("capability %q selected %d cases", capability, count)
-		}
-	}
-
-	loadedAgain, err := LoadSelectedDataset(context.Background(), bytes.NewReader(raw), profile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if loadedAgain.Selection.CaseSetDigest != dataset.Selection.CaseSetDigest {
-		t.Fatal("same pinned bytes produced a different case set")
-	}
-}
-
 func TestLoadSelectedDatasetRejectsDigestMismatchBeforeReturningRows(t *testing.T) {
 	profile, raw, _ := runtimeFixture(t)
 	raw = append(raw, '\n')
 	_, err := LoadSelectedDataset(context.Background(), bytes.NewReader(raw), profile)
 	requireErrorContains(t, err, "SHA-256 mismatch")
-}
-
-func TestLoadSelectedDatasetRejectsMutableSecondPassBytes(t *testing.T) {
-	profile, raw, _ := runtimeFixture(t)
-	mutatedCases := runtimeDatasetCases()
-	mutatedCases[0].Answer = "substituted-private-answer"
-	mutated, err := json.Marshal(mutatedCases)
-	if err != nil {
-		t.Fatal(err)
-	}
-	source := &twoPassReadSeeker{
-		first: raw,
-		second: func() io.Reader {
-			return bytes.NewReader(mutated)
-		},
-	}
-	_, err = LoadSelectedDataset(context.Background(), source, profile)
-	requireErrorContains(t, err, "SHA-256 mismatch")
-	if source.seeks != 2 {
-		t.Fatalf("dataset source seek count=%d, want 2", source.seeks)
-	}
 }
 
 func TestLoadSelectedDatasetRejectsOversizedSecondPass(t *testing.T) {

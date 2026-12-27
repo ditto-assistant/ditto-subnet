@@ -21,9 +21,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ditto.api_models.submission_settings import ReadmissionActivationState
 
-CompetitionId = Literal["memory", "generator", "model_context"]
+CompetitionId = Literal["memory", "generator", "model_context", "model_training"]
 ArtifactKind = Literal[
-    "agent_harness_tarball", "generator_source_archive", "model_weights_repo"
+    "agent_harness_tarball",
+    "generator_source_archive",
+    "model_weights_repo",
+    "model_training_bundle",
 ]
 LimitSource = Literal["code", "environment", "setting"]
 """``code``: a constant in the named module, changed only by a release.
@@ -138,6 +141,8 @@ class CompetitionSubmissionTerms(BaseModel):
 
     competition: CompetitionId
     accepting: bool
+    closed_reason: str | None = None
+    """Why uploads are closed, in plain words, when the lane says."""
     deliverable: ArtifactContract
     cooldown: SubmissionCooldownTerms
     fee: SubmissionFeeTerms

@@ -39,6 +39,7 @@ from ditto.validator.weights import (
     CrownGate,
     compute_generator_weights,
     compute_model_context_weights,
+    compute_model_training_weights,
     compute_router_weights,
     compute_weights,
     reassign_unclaimed_shares,
@@ -47,6 +48,7 @@ from ditto.validator.weights import (
 if TYPE_CHECKING:
     from ditto.api_models.generator_ledger import GeneratorLedgerEntry
     from ditto.api_models.model_context_ledger import ModelContextLedgerEntry
+    from ditto.api_models.model_training_ledger import ModelTrainingLedgerEntry
     from ditto.api_models.router_ledger import RouterLedgerEntry
     from ditto.api_models.validator import LedgerEntry
 
@@ -63,6 +65,7 @@ TRACK_CODING = "coding"
 TRACK_ROUTER = "router"
 TRACK_GENERATOR = "generator"
 TRACK_MODEL_CONTEXT = "model_context"
+TRACK_MODEL_TRAINING = "model_training"
 
 
 class TrackState(StrEnum):
@@ -114,6 +117,8 @@ class TrackFoldInputs:
     generator_rank_shares: tuple[float, ...] = ()
     model_context_entries: Sequence[ModelContextLedgerEntry] = ()
     model_context_rank_shares: tuple[float, ...] = ()
+    model_training_entries: Sequence[ModelTrainingLedgerEntry] = ()
+    model_training_rank_shares: tuple[float, ...] = ()
 
 
 TrackFold = Callable[[TrackFoldInputs], dict[str, float]]
@@ -163,6 +168,13 @@ def model_context_fold(inputs: TrackFoldInputs) -> dict[str, float]:
     season score, then by commitment block (earlier first)."""
     return compute_model_context_weights(
         inputs.model_context_entries, rank_shares=inputs.model_context_rank_shares
+    )
+
+
+def model_training_fold(inputs: TrackFoldInputs) -> dict[str, float]:
+    """Fold the model_training (Data + Methodology + Weights) track."""
+    return compute_model_training_weights(
+        inputs.model_training_entries, rank_shares=inputs.model_training_rank_shares
     )
 
 
@@ -281,6 +293,8 @@ def _build_registry(
     generator_weight_eligible: bool,
     model_context_state: TrackState,
     model_context_weight_eligible: bool,
+    model_training_state: TrackState = TrackState.SHADOW,
+    model_training_weight_eligible: bool = False,
 ) -> TrackRegistry:
     return TrackRegistry(
         (
@@ -328,6 +342,15 @@ def _build_registry(
                 fold=model_context_fold,
                 unclaimed_share_to=TRACK_MEMORY,
             ),
+            Track(
+                track_id=TRACK_MODEL_TRAINING,
+                name="Model training",
+                state=model_training_state,
+                emission_share_bps=track_shares_bps.get(TRACK_MODEL_TRAINING, 0),
+                weight_eligible=model_training_weight_eligible,
+                fold=model_training_fold,
+                unclaimed_share_to=TRACK_MEMORY,
+            ),
         )
     )
 
@@ -341,6 +364,7 @@ _SAFE_TRACK_SHARES_BPS = {
     TRACK_ROUTER: 0,
     TRACK_GENERATOR: 0,
     TRACK_MODEL_CONTEXT: 0,
+    TRACK_MODEL_TRAINING: 0,
 }
 
 
@@ -355,6 +379,8 @@ def build_default_registry(
     generator_weight_eligible: bool = False,
     model_context_state: TrackState = TrackState.SHADOW,
     model_context_weight_eligible: bool = False,
+    model_training_state: TrackState = TrackState.SHADOW,
+    model_training_weight_eligible: bool = False,
 ) -> TrackRegistry:
     """The shipped five-track registry.
 
@@ -389,6 +415,8 @@ def build_default_registry(
             generator_weight_eligible=generator_weight_eligible,
             model_context_state=model_context_state,
             model_context_weight_eligible=model_context_weight_eligible,
+            model_training_state=model_training_state,
+            model_training_weight_eligible=model_training_weight_eligible,
         )
     except ValueError:
         logger.warning(
@@ -407,6 +435,8 @@ def build_default_registry(
             generator_weight_eligible=generator_weight_eligible,
             model_context_state=model_context_state,
             model_context_weight_eligible=model_context_weight_eligible,
+            model_training_state=model_training_state,
+            model_training_weight_eligible=model_training_weight_eligible,
         )
 
 
@@ -416,6 +446,7 @@ __all__ = [
     "TRACK_GENERATOR",
     "TRACK_MEMORY",
     "TRACK_MODEL_CONTEXT",
+    "TRACK_MODEL_TRAINING",
     "TRACK_ROUTER",
     "MemoryFoldParams",
     "Track",
@@ -426,6 +457,7 @@ __all__ = [
     "generator_fold",
     "memory_fold",
     "model_context_fold",
+    "model_training_fold",
     "reserved_fold",
     "router_fold",
 ]

@@ -28,9 +28,11 @@ class SourceReleaseEvidence(BaseModel):
     absence_proves_nonpublication: Literal[False] = False
     limitations: str = (
         "Public fetch auditing is fail-open. Missing rows do not prove no public "
-        "handoff. Eligibility uses the policy at the reference time and current "
-        "source status; an earlier shorter release window may be omitted. "
-        "Derived eligibility is not historical availability proof: emission "
-        "confirmation may arrive late with an earlier payout-block time. "
+        "handoff. policy_revision, disclosure and embargo_hours are the policy at "
+        "the reference time. derived_eligibility_at is when the source first "
+        "became downloadable under any policy revision, so an earlier release "
+        "stands after a longer embargo or disclosure = never. It is never before "
+        "the winner-emission proof was recorded, uses the current source status, "
+        "and can lie after the reference time. "
         "Private operator, miner, screener and validator reads are not publication."
     )

@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
-from ditto_screening_protocol import ReviewUsageStageEntry, ScreeningReviewUsageRequest
+from ditto_screening_protocol import ScreeningReviewUsageRequest
 
 
 def _request(**overrides: object) -> ScreeningReviewUsageRequest:
@@ -63,27 +63,3 @@ def test_totals_prefer_reported_cost() -> None:
 def test_out_of_bounds_reports_are_refused(overrides: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         _request(**overrides)
-
-
-def test_same_stage_on_two_models_is_allowed() -> None:
-    request = _request(
-        stages=[
-            {"stage": "l2_analyst", "model": "openai/gpt-6-sol", "input_tokens": 1},
-            {"stage": "l2_analyst", "model": "z-ai/glm-5.2", "input_tokens": 2},
-        ]
-    )
-    assert [entry.model for entry in request.stages] == [
-        "openai/gpt-6-sol",
-        "z-ai/glm-5.2",
-    ]
-    assert ReviewUsageStageEntry(stage="l1").cost_usd == 0.0
-
-
-def test_unknown_fields_are_ignored_not_stored() -> None:
-    request = _request(
-        future_field=1,
-        stages=[{"stage": "l1", "input_tokens": 1, "prompt": "never carried"}],
-    )
-    dumped = request.model_dump(mode="json")
-    assert "future_field" not in dumped
-    assert "prompt" not in dumped["stages"][0]

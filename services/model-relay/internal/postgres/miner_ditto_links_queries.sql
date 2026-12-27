@@ -12,14 +12,24 @@ SELECT
     COALESCE(hl.linked_via, cl.linked_via)::text AS linked_via,
     COALESCE(hl.credits_spend_enabled, cl.credits_spend_enabled, false)::boolean AS credits_spend_enabled
 FROM agents a
+LEFT JOIN evaluation_payments ep
+    ON ep.agent_id = a.agent_id
 LEFT JOIN miner_ditto_links hl
     ON hl.miner_hotkey = a.miner_hotkey
    AND hl.revoked_at IS NULL
-LEFT JOIN evaluation_payments ep
-    ON ep.agent_id = a.agent_id
-   AND hl.miner_hotkey IS NULL
+   AND (
+       hl.miner_coldkey IS NULL
+       OR ep.miner_coldkey IS NULL
+       OR hl.miner_coldkey = ep.miner_coldkey
+   )
 LEFT JOIN coldkey_ditto_links cl
     ON cl.miner_coldkey = ep.miner_coldkey
    AND cl.revoked_at IS NULL
+   AND hl.miner_hotkey IS NULL
 WHERE a.agent_id = sqlc.arg(agent_id)::uuid
   AND (hl.ditto_user_id IS NOT NULL OR cl.ditto_user_id IS NOT NULL);
+
+-- name: GetMinerSeedBillingSettings :one
+SELECT ditto_user_id, per_run_cap_microusd, daily_cap_microusd
+FROM miner_seed_billing_settings
+WHERE ditto_user_id = sqlc.arg(ditto_user_id)::text;

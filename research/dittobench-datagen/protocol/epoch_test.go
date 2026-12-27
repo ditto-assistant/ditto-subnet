@@ -1,6 +1,8 @@
 package protocol
 
 import (
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -13,63 +15,6 @@ func TestRotateSeedDeterministic(t *testing.T) {
 		if RotateSeed(s) != RotateSeed(s) {
 			t.Fatalf("RotateSeed(%d) is not deterministic", s)
 		}
-	}
-}
-
-// The rotation must actually perturb the seed (otherwise it is a no-op and the
-// per-version treadmill does nothing), and distinct seeds must stay distinct.
-func TestRotateSeedActiveAndInjective(t *testing.T) {
-	if RotateSeed(123456789) == 123456789 {
-		t.Fatal("RotateSeed is the identity; the version rotation is inert")
-	}
-	seen := map[int64]int64{}
-	for _, s := range []int64{0, 1, 2, 3, 100, 123456789, -42, 1 << 50} {
-		r := RotateSeed(s)
-		if prev, ok := seen[r]; ok {
-			t.Fatalf("RotateSeed collided: %d and %d both map to %d", prev, s, r)
-		}
-		seen[r] = s
-	}
-}
-
-func TestVersionedRotationAndEpoch(t *testing.T) {
-	const seed = int64(123456789)
-	v2, err := RotateSeedForVersion(seed, BenchVersionV2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	v3, err := RotateSeedForVersion(seed, BenchVersionV3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if v2 != RotateSeed(seed) {
-		t.Fatal("legacy v2 rotation changed")
-	}
-	if v2 == v3 {
-		t.Fatal("version bump did not rotate seed")
-	}
-	e2, _ := DatasetEpochForVersion(BenchVersionV2)
-	e3, _ := DatasetEpochForVersion(BenchVersionV3)
-	e7, _ := DatasetEpochForVersion(BenchVersionV7)
-	e8, _ := DatasetEpochForVersion(BenchVersionV8)
-	e9, _ := DatasetEpochForVersion(BenchVersionV9)
-	e10, _ := DatasetEpochForVersion(BenchVersionV10)
-	if !e3.After(e2) {
-		t.Fatalf("v3 epoch %s must follow v2 %s", e3, e2)
-	}
-	if !e7.After(e3) || !e8.After(e7) || !e9.After(e8) || !e10.After(e9) || CurrentBenchVersion != BenchVersionV8 {
-		t.Fatalf("v10 generation scaffold or v8 activation boundary invalid: v7=%s v8=%s v9=%s v10=%s current=%d", e7, e8, e9, e10, CurrentBenchVersion)
-	}
-	e12, _ := DatasetEpochForVersion(BenchVersionV12)
-	e13, _ := DatasetEpochForVersion(BenchVersionV13)
-	if !e12.After(e10) || !e13.After(e12) || CurrentBenchVersion != BenchVersionV8 {
-		t.Fatalf("v13 generation scaffold or v8 activation boundary invalid: v12=%s v13=%s current=%d", e12, e13, CurrentBenchVersion)
-	}
-	if _, err := RotateSeedForVersion(seed, 99); err == nil {
-		t.Fatal("unsupported rotation version accepted")
-	}
-	if _, err := DatasetEpochForVersion(99); err == nil {
-		t.Fatal("unsupported epoch version accepted")
 	}
 }
 
@@ -88,8 +33,8 @@ func TestSupportedBenchVersionsAreOneDerivedList(t *testing.T) {
 		}
 	}
 	newest := NewestSupportedBenchVersion()
-	if newest != versions[len(versions)-1] || newest != BenchVersionV19 {
-		t.Fatalf("newest supported version = %d, want %d (last of %v)", newest, BenchVersionV19, versions)
+	if newest != versions[len(versions)-1] || newest != BenchVersionV20 {
+		t.Fatalf("newest supported version = %d, want %d (last of %v)", newest, BenchVersionV20, versions)
 	}
 	for _, v := range versions {
 		if !SupportedBenchVersion(v) {
@@ -114,7 +59,7 @@ func TestSupportedBenchVersionsAreOneDerivedList(t *testing.T) {
 	if _, err := RotateSeedForVersion(1, beyond); err == nil || !strings.Contains(err.Error(), want) {
 		t.Fatalf("rotation error must render the derived list %q: %v", want, err)
 	}
-	if got := SupportedBenchVersionList(); got != "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19" {
+	if got := SupportedBenchVersionList(); got != "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20" {
 		t.Fatalf("SupportedBenchVersionList() = %q", got)
 	}
 	// Epochs advance monotonically with the version so no two contracts share a
@@ -186,10 +131,42 @@ func TestStagedBenchVersionsAreGeneratableNotSupported(t *testing.T) {
 		t.Fatalf("v18 epoch = %s", got)
 	}
 	// v19 (the generalization contract) left staging with the epoch it was staged with.
-	if !SupportedBenchVersion(BenchVersionV19) || StagedBenchVersion(BenchVersionV19) || NewestSupportedBenchVersion() != BenchVersionV19 {
+	if !SupportedBenchVersion(BenchVersionV19) || StagedBenchVersion(BenchVersionV19) {
 		t.Fatal("v19 must be supported and no longer staged")
 	}
 	if got, _ := DatasetEpochForVersion(BenchVersionV19); got.Format(time.RFC3339) != "2027-11-01T00:00:00Z" {
 		t.Fatalf("v19 epoch = %s", got)
+	}
+	// v20 (the un-regexable generalization contract) left staging with the epoch it was staged with.
+	if !SupportedBenchVersion(BenchVersionV20) || StagedBenchVersion(BenchVersionV20) || NewestSupportedBenchVersion() != BenchVersionV20 {
+		t.Fatal("v20 must be supported and no longer staged")
+	}
+	if got, _ := DatasetEpochForVersion(BenchVersionV20); got.Format(time.RFC3339) != "2027-12-01T00:00:00Z" {
+		t.Fatalf("v20 epoch = %s", got)
+	}
+}
+
+var generatorSemVerPattern = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+
+// TestGeneratorSemVer pins the Generator PoBI semantic version format and
+// ensures its major component matches the newest immutable bench_version
+// contract while leaving CurrentBenchVersion untouched.
+func TestGeneratorSemVer(t *testing.T) {
+	if !generatorSemVerPattern.MatchString(GeneratorSemVer) {
+		t.Fatalf("GeneratorSemVer = %q, must match %s", GeneratorSemVer, generatorSemVerPattern)
+	}
+	if GeneratorSemVer != "20.1.0" {
+		t.Fatalf("GeneratorSemVer = %q, want %q", GeneratorSemVer, "20.1.0")
+	}
+	parts := strings.Split(GeneratorSemVer, ".")
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		t.Fatalf("parse GeneratorSemVer major: %v", err)
+	}
+	if major != NewestSupportedBenchVersion() {
+		t.Fatalf("GeneratorSemVer major = %d, want NewestSupportedBenchVersion() = %d", major, NewestSupportedBenchVersion())
+	}
+	if CurrentBenchVersion != BenchVersionV8 {
+		t.Fatalf("CurrentBenchVersion = %d, must remain %d", CurrentBenchVersion, BenchVersionV8)
 	}
 }

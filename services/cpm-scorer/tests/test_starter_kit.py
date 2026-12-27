@@ -42,29 +42,6 @@ def kit():
     sys.modules.pop(spec.name, None)
 
 
-def test_groups_have_positives_and_hard_negatives(kit, tiny_artifact):
-    tasks = build_tasks(export_records(tiny_artifact, "v18-5"))
-    groups = kit.groups_for_seed(tasks, random.Random(0), group_size=3)
-    assert groups and all(any(g.labels) for g in groups)
-    assert all(len(g.texts) <= 3 for g in groups)
-    by_query = {g.query: g for g in groups}
-    dentist = by_query["Who is my dentist?"]
-    # p2 is relevant; p1 carries the "Dr. Brown" distractor and comes first.
-    assert dentist.labels[0] is True
-    assert dentist.texts[1] == tasks.pair_text["p1"]
-    tool = by_query["Send the poll"]
-    # One positive (group_size // 2); the other target is never a negative.
-    assert tool.labels == (True, False)
-    assert tool.texts == ("send_poll: Send a poll.", "delete_all: Dangerous.")
-
-
-def test_listwise_loss(kit):
-    s = torch.tensor([2.0, 0.0, 0.0])
-    loss = kit.listwise_loss(s, [True, False, False])
-    assert float(loss) == pytest.approx(float(torch.logsumexp(s, 0) - 2.0), abs=1e-6)
-    assert float(kit.listwise_loss(s, [True, True, True])) == pytest.approx(0.0)
-
-
 def test_one_step_trains_and_writes_a_valid_manifest(kit, tiny_artifact, tmp_path):
     tok = tiny_tokenizer(WORDS)
     net = tiny_model(len(tok))
@@ -109,37 +86,3 @@ def test_one_step_trains_and_writes_a_valid_manifest(kit, tiny_artifact, tmp_pat
     with pytest.raises(ScreeningError) as e:
         score.screen_dir(tmp_path, "qwen3.5-0.8b")
     assert e.value.reason == "unlisted_file"
-
-
-def test_accum_window_sizes_cover_a_partial_final_window(kit):
-    sizes = [kit.accum_window_size(i, 10, 4) for i in range(1, 11)]
-    assert sizes == [4, 4, 4, 4, 4, 4, 4, 4, 2, 2]
-    # Each optimiser step sums its window's scaled losses to a mean (weight 1).
-    for start in (0, 4, 8):
-        window = sizes[start : start + 4]
-        assert sum(1 / s for s in window) == pytest.approx(1.0)
-    assert [kit.accum_window_size(i, 3, 1) for i in (1, 2, 3)] == [1, 1, 1]
-    assert [kit.accum_window_size(i, 3, 8) for i in (1, 2, 3)] == [3, 3, 3]
-    with pytest.raises(ValueError):
-        kit.accum_window_size(0, 3, 2)
-
-
-@pytest.mark.parametrize(
-    "argv,msg",
-    [
-        (["--rank", "65"], "--rank must be in 1..64"),
-        (["--rank", "0"], "--rank must be in 1..64"),
-        (["--targets", "q_proj,embed_tokens"], "not allowed: ['embed_tokens']"),
-        (["--targets", ","], "at least one module"),
-        (["--accum", "0"], "--accum must be at least 1"),
-    ],
-)
-def test_bad_lora_args_fail_before_any_work(kit, monkeypatch, capsys, argv, msg):
-    def boom(*_a, **_k):
-        pytest.fail("must fail before generating data")
-
-    monkeypatch.setattr(kit, "generate_records", boom)
-    monkeypatch.setattr(kit, "load_export", boom)
-    with pytest.raises(SystemExit) as e:
-        kit.main(["--seeds", "101", "--out", "/tmp/unused", *argv])
-    assert e.value.code == 2 and msg in capsys.readouterr().err

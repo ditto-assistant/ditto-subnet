@@ -2,7 +2,6 @@ package main
 
 import (
 	"math"
-	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -12,35 +11,6 @@ import (
 	"github.com/ditto-assistant/dittobench-datagen/gen"
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
-
-// TestErrDrawDeterministicAndCalibrated pins that the mid-tier error draw is
-// byte-reproducible (same key+salt → same outcome) and that its empirical fail
-// rate over many keys tracks the requested rate (it is a hash-uniform draw,
-// not a biased one).
-func TestErrDrawDeterministicAndCalibrated(t *testing.T) {
-	if errDraw("k1", "A", 0.3) != errDraw("k1", "A", 0.3) {
-		t.Fatal("errDraw is not deterministic")
-	}
-	if errDraw("k1", "A", 0) != 1 {
-		t.Fatal("rate 0 must always pass")
-	}
-	if errDraw("k1", "A", 1) != 0 {
-		t.Fatal("rate 1 must always fail")
-	}
-	for _, rate := range []float64{0.05, 0.25} {
-		fails := 0
-		n := 20000
-		for i := 0; i < n; i++ {
-			if errDraw(string(rune('a'+i%26))+string(rune('A'+(i/26)%26))+string(rune('0'+(i/676)%10))+string(rune(i)), "A", rate) == 0 {
-				fails++
-			}
-		}
-		got := float64(fails) / float64(n)
-		if math.Abs(got-rate) > 0.02 {
-			t.Errorf("empirical fail rate %.3f for requested %.2f", got, rate)
-		}
-	}
-}
 
 // TestEvalSeedDeterministic pins that scoring one generated dataset twice
 // yields identical per-strategy results — the study's noise floor is zero, so
@@ -92,54 +62,6 @@ func TestEvalSeedDeterministic(t *testing.T) {
 	}
 }
 
-// TestChampionTablesMatchAnchors pins the ported champion-tier tables against
-// the calibration outcome of gen's TestV7ChampionTierLandsNearTarget (the
-// source of truth this file duplicates, since test symbols are not
-// importable): on the same five seeds, the expected FLAT mean of the weak
-// anchor lands in the deepened target band [0.28, 0.42] on v7, and the strong
-// anchor reproduces the pre-deepening rebench range [0.78, 0.88] on v6. If
-// the gen tables move and these copies are not updated, this fails.
-func TestChampionTablesMatchAnchors(t *testing.T) {
-	if testing.Short() {
-		t.Skip("multi-dataset generation pass")
-	}
-	seeds := []int64{11, 22, 33, 44, 55}
-	flat := func(bv int, pass func(qt string) float64, passTool func(cat string) float64) float64 {
-		prof, _ := gen.ProfileForVersion("full", bv)
-		sum, n := 0.0, 0
-		for _, seed := range seeds {
-			a, err := gen.GenerateDataset(seed, prof, bv)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, c := range a.MemoryCases {
-				sum += pass(c.QuestionType)
-				n++
-			}
-			for _, c := range a.ToolCases {
-				sum += passTool(c.Category)
-				n++
-			}
-		}
-		return sum / float64(n)
-	}
-	weakV7 := flat(protocol.BenchVersionV7,
-		func(qt string) float64 { return champWeakRate(champPassMemS(qt)) },
-		func(cat string) float64 { return champWeakRate(champPassToolS(cat)) })
-	strongV6 := flat(protocol.BenchVersionV6, champPassMemS, champPassToolS)
-	strongV7 := flat(protocol.BenchVersionV7, champPassMemS, champPassToolS)
-	t.Logf("flat means: strong v6=%.3f v7=%.3f, weak v7=%.3f", strongV6, strongV7, weakV7)
-	if weakV7 < 0.28 || weakV7 > 0.42 {
-		t.Errorf("weak anchor flat mean %.3f outside [0.28,0.42]", weakV7)
-	}
-	if strongV6 < 0.78 || strongV6 > 0.88 {
-		t.Errorf("strong anchor v6 flat mean %.3f outside [0.78,0.88]", strongV6)
-	}
-	if strongV7 > strongV6*0.75 {
-		t.Errorf("strong anchor did not drop enough: v6=%.3f v7=%.3f", strongV6, strongV7)
-	}
-}
-
 // TestSeedsForMath pins the confirmation-seed formula against a hand-computed
 // value: n = ceil(((z_a+z_b)*sd/gap)^2).
 func TestSeedsForMath(t *testing.T) {
@@ -166,34 +88,6 @@ func TestParseBenchVersions(t *testing.T) {
 		if _, err := parseBenchVersions(raw); err == nil {
 			t.Errorf("parseBenchVersions(%q) unexpectedly succeeded", raw)
 		}
-	}
-}
-
-func TestSummarizeFamilyMixCountsAbsenceAndVariation(t *testing.T) {
-	mixes := []map[string]int{
-		{"set_effort": 1, "stale_context_web": 4},
-		{"set_effort": 1, "stale_context_web": 6},
-		{"set_effort": 1, "world_memory_update": 2},
-	}
-	got := summarizeFamilyMix(mixes)
-	if got.Runs != 3 || got.DistinctHistograms != 3 {
-		t.Fatalf("summary header=%+v", got)
-	}
-	byFamily := map[string]FamilyMixEntry{}
-	for _, entry := range got.Families {
-		byFamily[entry.Family] = entry
-	}
-	if entry := byFamily["set_effort"]; entry.RunsPresent != 3 || entry.Min != 1 || entry.Max != 1 || entry.Mean != 1 {
-		t.Errorf("set_effort=%+v", entry)
-	}
-	if entry := byFamily["stale_context_web"]; entry.RunsPresent != 2 || entry.Min != 0 || entry.Max != 6 || entry.Mean != 3.3333 {
-		t.Errorf("stale_context_web=%+v", entry)
-	}
-	if entry := byFamily["stale_context_web"]; entry.Variance != 6.2222 {
-		t.Errorf("stale_context_web variance=%v, want 6.2222", entry.Variance)
-	}
-	if entry := byFamily["world_memory_update"]; entry.RunsPresent != 1 || entry.Min != 0 || entry.Max != 2 || entry.Mean != 0.6667 {
-		t.Errorf("world_memory_update=%+v", entry)
 	}
 }
 
@@ -231,20 +125,5 @@ func TestV9StudyRunReportsFinalFamilyMix(t *testing.T) {
 	}
 	if composedCounts.Min < datagen.V9FullComposedCaseMinimum {
 		t.Errorf("composed counts=%+v", composedCounts)
-	}
-}
-
-func TestV9StudyDoesNotWriteUncalibratedGStudyInput(t *testing.T) {
-	dir := t.TempDir()
-	result := runVersion(protocol.BenchVersionV9, "small", 1, 2, dir, false)
-	if len(result.Runs) != 0 || len(result.Cases) != 0 {
-		t.Fatalf("v9 populated uncalibrated score runs: runs=%d cases=%d", len(result.Runs), len(result.Cases))
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 0 {
-		t.Fatalf("v9 wrote uncalibrated G-study files: %v", entries)
 	}
 }

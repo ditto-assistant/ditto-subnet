@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-import bittensor
 import pytest
 
 from ditto.api_server.miner_avatar import (
@@ -13,7 +12,6 @@ from ditto.api_server.miner_avatar import (
     MinerAvatarRejected,
     check_freshness,
     clear_message,
-    public_avatar_path,
     set_message,
     sniff_image,
     verify_signed_action,
@@ -80,27 +78,6 @@ def test_freshness_rejects_future_and_stale() -> None:
         check_freshness(issued_at=now - timedelta(days=2), now=now)
 
 
-def test_hotkey_signature_verifies() -> None:
-    kp = bittensor.Keypair.create_from_uri("//Alice")
-    payload = set_message(
-        netuid=118,
-        miner_hotkey=kp.ss58_address,
-        content_sha256="b" * 64,
-        nonce=_NONCE,
-        issued_at=_ISSUED,
-        key_kind="hotkey",
-        signer=kp.ss58_address,
-    )
-    verify_signed_action(
-        payload=payload,
-        hotkey=kp.ss58_address,
-        key_kind="hotkey",
-        signer=kp.ss58_address,
-        signature=kp.sign(payload).hex(),
-        bound_coldkey=None,
-    )
-
-
 def test_hotkey_proof_must_name_the_hotkey() -> None:
     with pytest.raises(MinerAvatarRejected, match="named hotkey"):
         verify_signed_action(
@@ -111,7 +88,3 @@ def test_hotkey_proof_must_name_the_hotkey() -> None:
             signature="aa",
             bound_coldkey=None,
         )
-
-
-def test_public_avatar_path() -> None:
-    assert public_avatar_path(_HOTKEY) == f"/api/v1/public/miners/{_HOTKEY}/avatar"

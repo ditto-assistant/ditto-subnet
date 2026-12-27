@@ -42,6 +42,41 @@ owner bootstrap documented in
 containers and the restore identity then use protected `gcp-subnet-recovery`
 plan/apply. The owner bootstrap is not a public workflow root choice.
 
+## Privileged changes in ditto-app-dev and sn118-gamma-custody
+
+For gcp-platform, gcp-preview, gcp-collector-custody and gcp-gamma-custody
+the routine job rejects
+the whole saved plan if it changes a Google IAM binding, service account,
+custom role or federation resource. This includes mixed plans. CI can inspect
+roles, accounts and pools and attach the specific ditto-app-dev runtime accounts managed in
+the infra repository under terraform/envs/gcp-apply-identity. Add new runtimes
+there before using them. Do not restore project-wide administrator grants.
+
+Gamma uses its own operator and bootstrap state. For existing registration
+and transfer signers, first apply only google_service_account_iam_member.apply_signer
+and the two new viewer bindings in gcp-gamma-custody-bootstrap. Verify both
+account policies before removing the three project grants with a fresh plan.
+For a new environment, provision the signer identities with an authorized
+custody operator before adding attachment bindings. Remove bindings before
+retiring a signer. Run the existing --gamma-project custody scope check on
+every Gamma workload plan, including operator plans. Never mix state buckets.
+Compute, IAP, mailbox and secret policy administration remain sensitive powers.
+
+For privileged changes have another reviewer check the proposed access and
+record approval on the PR. An authorized operator uses their own audited
+identity on a trusted host with the matching Terraform platform and version.
+Verify current main, protected plan run, root and checksum as in the apply job.
+Review the exact private binary locally and run all applicable workflow checks
+including custody and snapshot checks. Stop on stale state or a failed check.
+Apply only that reviewed binary with the operator identity. Verify the resulting
+policies, run a follow-up plan, record the commit, approver, operator, plan run
+and audit event in the change record, and remove the consumed plan and checksum
+as in CI. Never post raw plans or state. For rollback use a fresh reviewed plan.
+
+This split does not remove workload-specific admin privileges such as Secret
+Manager and Storage Admin. Resource policy changes are screened in CI, while
+project IAM, role, service account and pool writes are also restricted in GCP.
+
 ## `infra-apply`
 
 - deployment branches: protected `main` only

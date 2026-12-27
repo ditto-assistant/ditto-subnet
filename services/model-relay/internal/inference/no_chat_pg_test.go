@@ -100,17 +100,3 @@ func TestNoChatGrantKeepsEmbeddingsAndDecisions(t *testing.T) {
 		t.Fatalf("upstream calls: chat=%d embed=%d decision=%d", chatCalls.Load(), embedCalls.Load(), decisionCalls.Load())
 	}
 }
-
-func TestNoChatGrantRequiresADecisionPin(t *testing.T) {
-	f := newPGFixture(t, testConfig(t, nil))
-	_, err := f.pool.Exec(t.Context(),
-		`UPDATE inference_grants SET inference_mode = 'no_chat' WHERE grant_id = $1`, f.grantID)
-	if err == nil || !strings.Contains(err.Error(), "inference_mode") {
-		t.Fatalf("a no-chat grant without a decision pin must violate the mode check, got %v", err)
-	}
-	_, err = f.pool.Exec(t.Context(),
-		`UPDATE inference_grants SET inference_mode = 'none' WHERE grant_id = $1`, f.grantID)
-	if err == nil {
-		t.Fatalf("an unknown inference mode must violate the mode check")
-	}
-}

@@ -51,6 +51,7 @@ from ditto.api_models.confirmation_bundles import (
     confirmation_capable,
     supports_confirmation,
 )
+from ditto.db.builtin_oracle import is_submission
 from ditto.db.errors import IntegrityError as DbIntegrityError
 from ditto.db.models import (
     Agent,
@@ -293,6 +294,8 @@ class LedgerScoreProofRow:
     bench_version: int
     signature: str | None
     details: dict | None
+    n: int | None = None
+    payout_signature: str | None = None
 
 
 @dataclass(frozen=True)
@@ -885,7 +888,9 @@ async def get_public_health(session: AsyncSession, *, now: datetime) -> HealthRo
     row per agent per validator).
     """
     total_miners = (
-        await session.execute(select(func.count(func.distinct(Agent.miner_hotkey))))
+        await session.execute(
+            select(func.count(func.distinct(Agent.miner_hotkey))).where(is_submission())
+        )
     ).scalar_one()
 
     # Scored counts require an actual ``scores`` row (INNER JOIN), so they can
@@ -938,6 +943,7 @@ async def upsert_score(
     n: int,
     generated_at: datetime,
     signature: str | None = None,
+    payout_signature: str | None = None,
     details: dict | None = None,
     model_usage: LeaseModelUsage | None = None,
     gate_evidence: dict | None = None,
@@ -966,6 +972,10 @@ async def upsert_score(
     signed ``details.dueling`` aggregates of *this* run, overwritten on every
     report like ``gate_evidence``.
 
+    ``payout_signature`` is *this* run's payout receipt (#2661), overwritten on
+    every report, ``None`` included: it binds the run's ``run_id`` and ``n``, so
+    a re-score without one must not keep serving the previous run's receipt.
+
     Raises:
         DbIntegrityError: Any constraint violation on ``scores`` (the FK to
             ``agents`` when ``agent_id`` is unknown, or a CHECK on a value
@@ -989,6 +999,7 @@ async def upsert_score(
                 n=n,
                 generated_at=generated_at,
                 signature=signature,
+                payout_signature=payout_signature,
                 details=details,
                 gate_evidence=gate_evidence,
                 dueling_season_id=dueling_season_id,
@@ -1012,6 +1023,7 @@ async def upsert_score(
         existing.n = n
         existing.generated_at = generated_at
         existing.signature = signature
+        existing.payout_signature = payout_signature
         existing.details = details
         existing.gate_evidence = gate_evidence
         existing.dueling_season_id = dueling_season_id
@@ -1054,16 +1066,26 @@ async def get_score_for_validator(
     *,
     agent_id: UUID,
     validator_hotkey: str,
+    run_id: str | None = None,
 ) -> Score | None:
     """One validator's recorded score row for an agent, or ``None``.
 
     Backs the transcript upload path: the declared ``transcript_sha256`` in
     this row's details is what an uploaded artifact's bytes must hash to.
+    When an agent has been scored across multiple benchmark eras by the same
+    validator (e.g. a rollout cohort member scored on both v18 and v19),
+    ``run_id`` selects the exact score row whose transcript is being uploaded.
     """
     stmt = select(Score).where(
         Score.agent_id == agent_id,
         Score.validator_hotkey == validator_hotkey,
     )
+    if run_id is not None:
+        stmt = (
+            stmt.where(Score.run_id == run_id)
+            .order_by(Score.bench_version.desc())
+            .limit(1)
+        )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
 
@@ -2112,7 +2134,8 @@ async def list_eligible_ledger(
     the right call for every consumer except the scoring gate, which is the
     only reader that compares them. The public leaderboard, validator ledger
     read, and ticket-eligibility paths were paying that serialization cost on
-    every poll for data they never used.
+    every poll for data they never used. ``normalized_source_hash`` is one short
+    string, so every row carries it whatever this flag says.
 
     ``details_keys=(...)`` is the middle setting between the two: the row still
     carries a ``details`` dict, but Postgres builds it from only those keys, so
@@ -2336,10 +2359,12 @@ async def list_eligible_ledger(
                 if diagnostic_excluded_agent_ids
                 else literal(True)
             ),
-            or_(
-                agent_best.c.srn * 2 == agent_best.c.cnt,
-                agent_best.c.srn * 2 == agent_best.c.cnt + 1,
-            ),
+            # Spelled as a range, not two equalities: PostgreSQL has no statistics
+            # on a window output and guesses one match in 200 for ``=``. Stacked
+            # with ``version_rn`` that estimated this relation at one row, so
+            # every join above it became a nested loop over the whole pool.
+            agent_best.c.srn * 2 >= agent_best.c.cnt,
+            agent_best.c.srn * 2 <= agent_best.c.cnt + 1,
         )
         .subquery()
     )
@@ -2428,7 +2453,8 @@ async def list_eligible_ledger(
     # agents). This is the small scalar boundary both aggregates share.
     authoritative = (
         select(selected_version)
-        .where(selected_version.c.version_rn == 1)
+        # ``<= 1`` for the same planner reason as the median range above.
+        .where(selected_version.c.version_rn <= 1)
         .cte("authoritative")
         .prefix_with("MATERIALIZED")
     )
@@ -2722,42 +2748,59 @@ async def list_eligible_ledger(
     # ancestor's 3.5-hour head start, defending a score its own lineage had
     # already beaten and lost. Narrowing the band cannot reach that case,
     # because the offending ancestor *is* the reference the band is measured
-    # from. A correlated minimum can, at the cost of one indexed probe per
-    # candidate row.
+    # from. A minimum taken separately for each surviving row can.
     #
     # Two-sided, and asymmetric. Above the defended score is a reign the owner
     # has regressed out of, and it should stop counting at once. Below it is an
     # ancestor the owner improved past, which must keep counting out to the
     # dethrone margin -- charging an owner for a sub-hysteresis improvement is
     # the failure this anchor exists to prevent.
-    ancestors = rooted.alias("crown_ancestors")
-    crown_first_seen = (
-        select(func.min(ancestors.c.first_seen))
-        .where(
-            ancestors.c.owner_root == owner_ranked.c.owner_root,
-            ancestors.c.eligible,
-            ancestors.c.bench_version == owner_ranked.c.bench_version,
-            ancestors.c.official_score
-            >= owner_ranked.c.official_score
-            - _crown_anchor_floor(
-                owner_ranked.c.official_score, owner_ranked.c.bench_version
-            ),
-            ancestors.c.official_score
-            <= owner_ranked.c.official_score
-            + _crown_band(owner_ranked.c.official_score, owner_ranked.c.bench_version),
-        )
-        .scalar_subquery()
-        .label("crown_first_seen")
-    )
-    owner_provenance = select(owner_ranked, crown_first_seen).cte("owner_provenance")
-    winner_select = select(owner_provenance)
+    #
+    # Joined on the owner root and aggregated, not a correlated subquery: a
+    # correlated probe of a CTE has no index, so it rescanned the whole pool for
+    # every surviving row.
     if dedupe_owners:
-        winner_select = winner_select.where(owner_provenance.c.owner_rank == 1)
+        kept = (
+            select(owner_ranked).where(owner_ranked.c.owner_rank == 1).cte("owner_kept")
+        )
     elif include_family_members:
         raise ValueError(
             "include_family_members cannot be combined with dedupe_owners=False"
         )
-    winners = winner_select.cte("ledger_winners")
+    else:
+        kept = owner_ranked
+    ancestors = rooted.alias("crown_ancestors")
+    crown_anchors = (
+        select(
+            kept.c.agent_id,
+            func.min(ancestors.c.first_seen).label("crown_first_seen"),
+        )
+        .join(
+            ancestors,
+            and_(
+                ancestors.c.owner_root == kept.c.owner_root,
+                ancestors.c.bench_version == kept.c.bench_version,
+            ),
+        )
+        .where(
+            ancestors.c.eligible,
+            ancestors.c.official_score
+            >= kept.c.official_score
+            - _crown_anchor_floor(kept.c.official_score, kept.c.bench_version),
+            ancestors.c.official_score
+            <= kept.c.official_score
+            + _crown_band(kept.c.official_score, kept.c.bench_version),
+        )
+        .group_by(kept.c.agent_id)
+        .cte("crown_anchors")
+    )
+    # ``agent_id`` is unique here (one version per agent survives above), and a
+    # row with no qualifying ancestor keeps a NULL anchor.
+    winners = (
+        select(kept, crown_anchors.c.crown_first_seen)
+        .outerjoin(crown_anchors, crown_anchors.c.agent_id == kept.c.agent_id)
+        .cte("ledger_winners")
+    )
 
     details_evidence = None
     if details_keys is not None:
@@ -2919,7 +2962,6 @@ async def list_eligible_ledger(
             Agent.structural_fingerprint.label("structural_fingerprint"),
             Agent.prompt_fingerprint.label("prompt_fingerprint"),
             Agent.code_embedding.label("code_embedding"),
-            Agent.normalized_source_hash.label("normalized_source_hash"),
             Agent.code_embed_model.label("code_embed_model"),
         )
     else:
@@ -2928,7 +2970,6 @@ async def list_eligible_ledger(
             null().label("structural_fingerprint"),
             null().label("prompt_fingerprint"),
             null().label("code_embedding"),
-            null().label("normalized_source_hash"),
             null().label("code_embed_model"),
         )
     family_agent = Agent.__table__.alias("family_agent")
@@ -3023,6 +3064,7 @@ async def list_eligible_ledger(
             EvaluationPayment.miner_coldkey,
             Agent.sha256,
             Agent.size_bytes,
+            Agent.normalized_source_hash.label("normalized_source_hash"),
             *sketch_columns,
             Agent.created_at.label("first_seen"),
             winners.c.status,
@@ -3370,6 +3412,27 @@ async def quorum_score_rows(
     return out
 
 
+async def payout_receipt_coverage(
+    session: AsyncSession, *, bench_version: int
+) -> tuple[int, int]:
+    """Count ``(score rows, rows with a payout receipt)`` at one bench version.
+
+    Every ``scores`` row is one validator's canonical-quorum receipt (top-5
+    confirmations live in their own tables), and each is served as a ledger
+    proof once its agent reaches quorum. A payout receipt (#2661) is stored only
+    after it verified at submit, so the second count is the receipts a reader
+    would find. Read-only; backs Backroom's rollout console.
+    """
+    total, with_receipt = (
+        await session.execute(
+            select(func.count(), func.count(Score.payout_signature)).where(
+                Score.bench_version == bench_version
+            )
+        )
+    ).one()
+    return int(total), int(with_receipt)
+
+
 async def quorum_ledger_proof_rows(
     session: AsyncSession,
     agent_ids: Sequence[UUID],
@@ -3428,6 +3491,8 @@ async def quorum_ledger_proof_rows(
             Score.seed,
             Score.bench_version,
             Score.signature,
+            Score.n,
+            Score.payout_signature,
             projected_details,
         )
         .select_from(Score)
@@ -3449,6 +3514,8 @@ async def quorum_ledger_proof_rows(
                 bench_version=row.bench_version,
                 signature=row.signature,
                 details=row.details,
+                n=row.n,
+                payout_signature=row.payout_signature,
             )
         )
     return out

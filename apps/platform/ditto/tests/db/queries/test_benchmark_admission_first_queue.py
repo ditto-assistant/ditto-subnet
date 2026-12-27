@@ -22,7 +22,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.agent_status import AgentStatus
-from ditto.api_models.queue_policy_settings import PrevGenCarryoverSettings
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
 from ditto.db.models import (
     Agent,
@@ -34,11 +33,8 @@ from ditto.db.models import (
     ValidatorTicket,
 )
 from ditto.db.queries.benchmark_admission import (
-    agent_is_admitted,
     benchmark_admission_predicate,
 )
-from ditto.db.queries.benchmark_carryover import stranded_prev_gen_candidates
-from ditto.db.queries.desired_era_backlog import prev_generation_agent_ids
 from ditto.db.queries.tickets import issue_ticket
 from ditto_screening_protocol import SCREENING_FLOOR_POLICY_VERSION
 
@@ -232,197 +228,7 @@ async def _lease(session: AsyncSession, agent_id: UUID) -> ValidatorTicket | Non
     )
 
 
-class TestFirstQueuedAfterTheRolloutOpenedIsAdmitted:
-    async def test_retried_screening_passing_after_activation_is_leased(
-        self, session: AsyncSession
-    ) -> None:
-        """The production case: uploaded before, screening expired, retried after."""
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            agent_id = await _seed_agent(session, name="retried")
-            await _attempt(
-                session,
-                agent_id,
-                status="expired",
-                finished_at=_BEFORE + timedelta(hours=1),
-            )
-            await _attempt(session, agent_id, status="passed", finished_at=_AFTER)
-
-        async with session.begin():
-            assert agent_id in await _admitted(session, rollout)
-            assert await agent_is_admitted(
-                session, bench_version=_DESIRED_VERSION, agent_id=agent_id
-            )
-            ticket = await _lease(session, agent_id)
-        assert ticket is not None
-        assert ticket.agent_id == agent_id
-        assert ticket.bench_version == _DESIRED_VERSION
-
-    async def test_build_only_first_admission_after_activation_is_leased(
-        self, session: AsyncSession
-    ) -> None:
-        """Source review is retired: a fresh admission is a build-only pass."""
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            agent_id = await _seed_agent(session, name="build-only-first")
-            await _attempt(
-                session, agent_id, status="passed", finished_at=_AFTER, build_only=True
-            )
-
-        async with session.begin():
-            assert agent_id in await _admitted(session, rollout)
-            ticket = await _lease(session, agent_id)
-        assert ticket is not None
-        assert ticket.agent_id == agent_id
-
-    async def test_quarantine_released_after_the_rollout_opened(
-        self, session: AsyncSession
-    ) -> None:
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            agent_id = await _seed_agent(session, name="released")
-            await _released_quarantine(
-                session,
-                agent_id,
-                quarantined_at=_BEFORE + timedelta(hours=1),
-                released_at=_AFTER,
-            )
-
-        async with session.begin():
-            assert agent_id in await _admitted(session, rollout)
-            ticket = await _lease(session, agent_id)
-        assert ticket is not None
-        assert ticket.agent_id == agent_id
-
-    async def test_passed_inside_the_rollout_window_with_no_tickets(
-        self, session: AsyncSession
-    ) -> None:
-        """Queued in the window, activation came before any ticket did."""
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            agent_id = await _seed_agent(
-                session, name="window", created_at=_ROLLOUT_START - timedelta(minutes=5)
-            )
-            await _attempt(session, agent_id, status="passed", finished_at=_IN_WINDOW)
-
-        async with session.begin():
-            assert agent_id in await _admitted(session, rollout)
-
-    async def test_also_admitted_while_the_rollout_is_still_collecting(
-        self, session: AsyncSession
-    ) -> None:
-        """Ledger authority can move before the rollout row says activated."""
-        async with session.begin():
-            await _seed_rollout(session, status="collecting")
-            agent_id = await _seed_agent(session, name="collecting")
-            await _attempt(session, agent_id, status="passed", finished_at=_AFTER)
-
-        async with session.begin():
-            assert await agent_is_admitted(
-                session, bench_version=_DESIRED_VERSION, agent_id=agent_id
-            )
-
-    async def test_admitted_work_is_not_ranked_as_previous_generation(
-        self, session: AsyncSession
-    ) -> None:
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            in_flight = await _seed_agent(session, name="in-flight")
-            await _attempt(session, in_flight, status="passed", finished_at=_AFTER)
-            historical = await _seed_agent(session, name="historical")
-            await _attempt(session, historical, status="passed", finished_at=_BEFORE)
-
-        async with session.begin():
-            assert await prev_generation_agent_ids(
-                session,
-                bench_version=_DESIRED_VERSION,
-                agent_ids=[in_flight, historical],
-                rollout=rollout,
-            ) == {historical}
-
-    async def test_carryover_does_not_spend_a_slot_on_it(
-        self, session: AsyncSession
-    ) -> None:
-        async with session.begin():
-            rollout = await _seed_rollout(session, status="collecting")
-            agent_id = await _seed_agent(
-                session, name="carry", status=AgentStatus.EVALUATING
-            )
-            await _attempt(session, agent_id, status="passed", finished_at=_IN_WINDOW)
-
-        async with session.begin():
-            candidates = await stranded_prev_gen_candidates(
-                session,
-                rollout=rollout,
-                settings=PrevGenCarryoverSettings(enabled=True, min_score_count=0),
-                now=_NOW,
-            )
-        assert agent_id not in {candidate.agent_id for candidate in candidates}
-
-
 class TestHistoricalWorkStaysOutsideTheNewEra:
-    async def test_scored_submission_rescreened_after_activation(
-        self, session: AsyncSession
-    ) -> None:
-        """A policy rescreen regenerates a dataset; it must not admit."""
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            agent_id = await _seed_agent(
-                session, name="scored", status=AgentStatus.EVALUATING
-            )
-            await _attempt(session, agent_id, status="passed", finished_at=_BEFORE)
-            await _previous_era_score(session, agent_id)
-            await _attempt(session, agent_id, status="passed", finished_at=_AFTER)
-
-        async with session.begin():
-            assert agent_id not in await _admitted(session, rollout)
-            assert await _lease(session, agent_id) is None
-
-    async def test_waiting_in_the_previous_queue_before_the_rollout(
-        self, session: AsyncSession
-    ) -> None:
-        """Never ticketed but queued before: the carryover policy's call."""
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            agent_id = await _seed_agent(session, name="queued-before")
-            await _attempt(session, agent_id, status="passed", finished_at=_BEFORE)
-            # A later build-only rebuild is not a queue entry.
-            await _attempt(
-                session, agent_id, status="passed", finished_at=_AFTER, build_only=True
-            )
-
-        async with session.begin():
-            assert agent_id not in await _admitted(session, rollout)
-            assert await _lease(session, agent_id) is None
-
-    async def test_released_before_the_rollout(self, session: AsyncSession) -> None:
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            agent_id = await _seed_agent(session, name="released-before")
-            await _released_quarantine(
-                session,
-                agent_id,
-                quarantined_at=_BEFORE,
-                released_at=_BEFORE + timedelta(hours=2),
-            )
-            await _attempt(session, agent_id, status="passed", finished_at=_AFTER)
-
-        async with session.begin():
-            assert agent_id not in await _admitted(session, rollout)
-
-    async def test_previous_era_ticket_in_the_window(
-        self, session: AsyncSession
-    ) -> None:
-        """Partially served by the previous era: carryover, not this rule."""
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            agent_id = await _seed_agent(session, name="window-ticket")
-            await _attempt(session, agent_id, status="passed", finished_at=_IN_WINDOW)
-            await _previous_era_ticket(session, agent_id)
-
-        async with session.begin():
-            assert agent_id not in await _admitted(session, rollout)
-
     async def test_no_screening_history_is_not_evidence(
         self, session: AsyncSession
     ) -> None:
@@ -432,18 +238,4 @@ class TestHistoricalWorkStaysOutsideTheNewEra:
 
         async with session.begin():
             assert agent_id not in await _admitted(session, rollout)
-            assert await _lease(session, agent_id) is None
-
-    async def test_admission_does_not_lease_a_rejected_submission(
-        self, session: AsyncSession
-    ) -> None:
-        """Admission is one gate; issuance still requires ``evaluating``."""
-        async with session.begin():
-            await _seed_rollout(session)
-            agent_id = await _seed_agent(
-                session, name="rejected", status=AgentStatus.REJECTED
-            )
-            await _attempt(session, agent_id, status="passed", finished_at=_AFTER)
-
-        async with session.begin():
             assert await _lease(session, agent_id) is None

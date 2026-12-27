@@ -241,23 +241,26 @@ Useful commands:
 
 ### Stale scorer image
 
-`docker compose up` reuses an image whenever one already exists. When the
-reviewed `dittobench-api` pin in `docker-compose.yml` moves, a plain `up`
-therefore recreates the scorer container with the **new** pin's environment on
-top of the **old** binary. The scorer then reports a source revision it was
+`docker compose up` reuses an image whenever one already exists. On a
+source-built stack, when the checked-out monorepo revision of in-tree
+`services/dittobench-api` (or `research/dittobench-datagen`) moves, a plain `up`
+therefore recreates the scorer container with the **new** revision's environment
+on top of the **old** binary. The scorer then reports a source revision it was
 never built from, the validator's identity check passes, and the validator
 silently serves an outdated benchmark set — it stops advertising the active
 benchmark version, so submissions needing k=3 quorum hang instead of failing.
 
 Two things prevent that now.
 
-1. `scripts/validator-compose.sh` records the revision it last built. When a
-   command that can start containers runs against a **different** pin, it forces
+1. `scripts/validator-compose.sh` records the in-tree component revision it last
+   built (`git log -1 --format=%H -- services/dittobench-api
+   research/dittobench-datagen`). When a command that can start containers runs
+   against a **different** component revision, it forces
    `docker compose build --pull dittobench-api` and replaces that container
    before running your command. If the source-built stack is live, the wrapper
    first asks the validator to drain and waits for every active benchmark and
    weight update to finish; it resumes only after the rebuilt scorer is serving.
-   An unchanged pin does nothing, so
+   An unchanged component revision does nothing, so
    restarts stay fast and work without network access. A failed rebuild stops
    the command instead of starting the previous image.
 2. The validator refuses to call a scorer verified unless its identity is
@@ -265,8 +268,8 @@ Two things prevent that now.
    time and reports where the value came from (`source_revision_origin`), plus
    whether the binary and the environment disagreed
    (`source_revision_mismatch`). With
-   `VALIDATOR_SCORER_REQUIRE_BINARY_PROVENANCE=1` — committed next to the pin,
-   because only a pin whose scorer stamps itself can satisfy it — a revision
+   `VALIDATOR_SCORER_REQUIRE_BINARY_PROVENANCE=1` — set in `docker-compose.yml`
+   alongside the build-time stamping args — a revision
    that is merely asserted by the environment is treated as an unrebuilt image.
    That is exactly the evidence that lied during the incident.
 
@@ -276,10 +279,12 @@ A validator in that state logs `scorer_image_stale`, reports
 no benchmark versions. It keeps heartbeating and never crash-loops, so the fault is
 visible on the dashboard rather than hidden behind a green validator.
 
-On a managed stack the next stack update replaces the scorer from the signed
-descriptor, so no manual rebuild is needed. On a source-built install, rebuild
-the scorer from the pin during a supervised window with no live lease. The
-Compose wrapper detects the moved pin and rebuilds before it runs your command:
+On a managed stack the next stack update replaces the scorer with the released
+GHCR digest from the signed descriptor, so no manual rebuild is needed. On a
+source-built install, rebuild in-tree `services/dittobench-api` from the
+checked-out monorepo revision during a supervised window with no live lease. The
+Compose wrapper detects the moved component revision and rebuilds before it runs
+your command:
 
 ```sh
 git pull --ff-only
@@ -342,28 +347,43 @@ to be visible.
   `capabilities.scorer_benchmarks.probe`: `connect_error` means nothing is
   listening, `timeout` means the scorer is wedged, and an `http_error` with
   `404` means the container is up but never mounted the route (check that the
-  `dittobench-api` image matches the pin rather than restarting the validator).
-  See [Scorer liveness](#scorer-liveness).
+  `dittobench-api` image matches the released GHCR digest or the checked-out
+  in-tree `services/dittobench-api` revision rather than restarting the
+  validator). See [Scorer liveness](#scorer-liveness).
 - **Logs show `scorer_image_stale` or `scorer_revision_mismatch`:** the running
-  scorer is not the pinned `dittobench-api` revision. See
+  scorer does not match the released GHCR digest (managed stack) or the
+  checked-out in-tree `services/dittobench-api` revision (source build). See
   [Stale scorer image](#stale-scorer-image). Restarting the validator does not
-  help — the scorer image itself must be rebuilt from the pin.
+  help — on a source-built stack the scorer image itself must be rebuilt from
+  the checked-out monorepo revision, and on a managed stack the updater must
+  deploy the released GHCR digest.
 - **The fleet view shows `pylon: unreachable`:** scoring can continue, but
   weight requests cannot. Current releases healthcheck the Pylon listener and
   the managed updater drains active work before recreating only that sidecar
   from the installed immutable digest. Restarting only the validator does not
   repair a failed Pylon service.
 - **v7 tickets fail immediately with `reason=infrastructure`, scorer logs show
-  `inference control plane unavailable` (401):** the scorer and the validator
-  disagree about the inference control token. The scorer joins
-  `sandbox-docker`'s network namespace while the validator stays on the Compose
-  bridge, so the validator is never a loopback peer and must present
-  `DITTOBENCH_BROKER_CONTROL_TOKEN` as a bearer. Both values come from one
-  Compose anchor and have a working default, so this only appears when the two
-  services run from different Compose revisions — recreate `dittobench-api`
-  and `ditto-subnet` from the same checkout/release. If you set
-  `DITTOBENCH_BROKER_CONTROL_TOKEN` yourself, both services must be recreated
-  after changing it.
+  `inference control plane unavailable` (401), or scorer fails to start under
+  `enforce`:** the scorer and the validator disagree about the control-plane
+  bearer token, or the configured token does not meet the `enforce` policy.
+  Every control-plane route (except `GET /health`) and every inference-broker
+  control route requires `Authorization: Bearer <token>` with **no loopback
+  bypass** under `DITTOBENCH_CONTROL_AUTH_MODE=enforce`.
+  - Managed Ansible validator stacks generate a 64-hex-char host-local
+    `DITTOBENCH_BROKER_CONTROL_TOKEN` and default to
+    `DITTOBENCH_CONTROL_AUTH_MODE=enforce`.
+  - Self-hosted Compose operators should generate a per-host secret of at least
+    32 bytes (for example `openssl rand -hex 32`), set
+    `DITTOBENCH_BROKER_CONTROL_TOKEN` in `.env`, recreate BOTH
+    `dittobench-api` and `ditto-subnet`, confirm `(shadow, would reject)` logs
+    have stopped, and then set `DITTOBENCH_CONTROL_AUTH_MODE=enforce` and
+    recreate `dittobench-api`.
+  - For zero-downtime token rotation, set `DITTOBENCH_CONTROL_TOKEN_PREVIOUS`
+    to the retiring 32+ byte token while updating `DITTOBENCH_BROKER_CONTROL_TOKEN`
+    and recreating both services, then unset `DITTOBENCH_CONTROL_TOKEN_PREVIOUS`.
+  - Non-containerized / host-systemd scorer deployments should also set
+    `DITTOBENCH_BIND_ADDR=127.0.0.1` (or `-bind 127.0.0.1`) so the control
+    plane binds strictly to loopback or a private interface IP.
 - **Updater reports a transaction:** keep the timer disabled, verify the
   validator and all sidecars, then use `recover`.
 - **The validator is running but its heartbeat is stale or logs stopped:**
@@ -547,9 +567,14 @@ median signed score. Each ticket pins the workload and deadline; expired work
 reopens automatically, and every benchmark run must originate from a live
 platform ticket. Each scored run starts with a reachability preflight that
 requires the miner harness to call the mock tool endpoint; if the probe is
-never observed the run fails and the ticket reopens — a zeroed report is never
-signed. After the platform accepts a score, the worker publishes the run's
-graded transcript for public verification.
+never observed the run fails and the ticket reopens; a zeroed report is never
+signed. After the platform accepts a score, the worker uploads the run's graded
+transcript to the platform. By default (`transcript_mirror_enabled` is `false`,
+so `public_transcript_url_template` is `null`), only signed scores, dataset
+seeds, sanitized transcript telemetry at
+`/api/v1/public/bench/transcript/{sha256}/telemetry`, and owner-visible per-case
+gate notes are published; full transcripts are mirrored publicly only if an
+operator enables transcript mirroring.
 
 The validator computes the deterministic weight vector from the public
 finalized ledger, and Pylon handles UID resolution, commit-reveal, retries, and
@@ -581,10 +606,33 @@ identical weights across asynchronous validator upgrades.
 
 W&B telemetry is optional and defaults to `WANDB_MODE=disabled`. Enable it only
 after obtaining a dedicated, independently revocable write credential for this
-validator. Set that validator's `WANDB_API_KEY` locally and switch
-`WANDB_MODE=online`; never commit the key or reuse a team-wide key. Operators
-must revoke or rotate the dedicated credential when a validator leaves the
-fleet. Scoring does not depend on W&B telemetry.
+validator (for example, a dedicated W&B service account or per-validator API
+key scoped to the target project). Never commit the key or reuse a team-wide
+key across validators.
+
+Preferred credential delivery uses a mode-`0600` host file mounted read-only
+into the validator container so key material stays out of process environments:
+
+1. Write the single-line W&B key to a host-local file owned by the validator
+   user with mode `0600` (group and world permissions must be `0`).
+2. In `.env`, set:
+   - `WANDB_MODE=online`
+   - `WANDB_API_KEY_HOST_PATH=/path/to/wandb-api-key`
+   - `WANDB_API_KEY_FILE=/run/secrets/validator-wandb-key`
+   - Leave `WANDB_API_KEY=` empty.
+3. For standalone (non-Compose) processes, point `WANDB_API_KEY_FILE` directly
+   at the mode-`0600` key file. `WANDB_API_KEY` remains supported as a rolling
+   fallback when `WANDB_API_KEY_FILE` is unset.
+
+The validator refuses overly permissive, empty, or multiline key files and
+fails open (keeping telemetry disabled with a warning, without logging key
+material). Scoring and weight setting never depend on W&B telemetry.
+
+To rotate a validator's key, issue a new per-validator key in W&B, update that
+validator's host file (or Secret Manager container) and restart the validator,
+then revoke the superseded key in W&B. When a validator leaves the fleet,
+revoke its dedicated W&B credential immediately and remove or disable its
+Secret Manager version without affecting other validators.
 
 The validator also sends a signed public heartbeat with its version, source
 digest, phase, and coarse health; the platform uses it to route compatible
@@ -878,6 +926,126 @@ The map is all-or-nothing. A key that is not a ledger entry, or a value outside
 `(0, 1]`, makes every validator ignore it and pay every slot in full. Platform
 serves it only after every recently-live weight setter reports protocol 36, and
 an empty map folds exactly as protocol 35.
+
+### Score payout receipts (protocol 37)
+
+A score signature binds the agent, lease, run, composite and seed, but not the
+hotkey the score pays or the number of cases it scored; the ledger serves
+`miner_hotkey` and `n` unsigned (#2661). From protocol 37 the validator signs a
+second, domain-separated receipt with every score and sends it as
+`SubmitScoreRequest.payout_signature`:
+
+    ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:{lease}:{run_id}:{miner_hotkey}:{n}
+
+`lease` is the ticket deadline formatted exactly as in the score signature. The
+score signature and its bytes do not change, so every deployed reader keeps
+verifying it. Platform verifies a receipt against the agent's miner hotkey, the
+report's `n` and its own netuid, refuses a mismatch with a 401, and serves the
+receipt on each ledger `score_proofs[]` entry together with that proof's `n`.
+A submission without a receipt (an older validator) is accepted as before.
+
+Readers enforce receipts only from `MIN_PAYOUT_RECEIPT_BENCH_VERSION` in
+`ditto/validator/signing.py`, which ships unset. It is a code constant, not a
+served marker, so Platform cannot switch it off. A later release sets it to the
+first bench version whose canonical scores all carry receipts; from then on a
+row verifies only when every quorum proof carries a valid receipt for the served
+`miner_hotkey` and its own `n`, and the lower-median proof's `n` equals the
+served `n`. Proofs are never compared with each other on `n`. Until then the
+validator logs how many quorum proofs carry a valid receipt. Backroom's
+`get_benchmark_rollout_control` reports `payout_receipt_coverage` for the active
+bench version and whether every live scorer of it reports protocol 37.
+
+### Cathedral eval attestations (protocol 38)
+
+Platform is moving scored evals off validators into Cathedral (SN94) AMD
+SEV-SNP rooms (`docs/design/cathedral-eval-offload.md`). Each room run returns
+an attestation bundle: the AMD report and certificate chain, the hotel's
+signed guest receipts for every room action, and the score statement. A
+protocol-38 validator verifies every bundle itself, offline, and in `enforce`
+folds a Cathedral-scored ledger entry only when every bundle it names verified
+locally.
+
+`VALIDATOR_CATHEDRAL_VERIFY_MODE`:
+
+| Mode | Reads the feed | Reports verdicts | Changes the fold |
+| --- | --- | --- | --- |
+| `off` (code default) | no | no | no |
+| `shadow` (Compose default) | yes | yes | no |
+| `enforce` | yes | yes | an entry with `cathedral_bundle_sha256s` folds only if every named bundle verified here for that agent; otherwise it is dropped |
+
+The validator pulls `GET /api/v1/validator/cathedral-eval/attestations`
+incrementally (hotkey-signed like the ledger reads), verifies each bundle with
+`ditto_cathedral_attestation.verify_bundle`, and posts its verdicts to
+`POST /api/v1/validator/cathedral-eval/verdicts`. Platform's own verdict is
+never trusted. The roots are pinned in the release, in
+`ditto/validator/cathedral_trust.py`, and are never taken from Platform: the
+AMD ARK, the TCB floor, the room image, the accepted guest measurements, and
+the runner and scorer images. A served runner policy is used only if its ARK,
+TCB floor and room image equal those pins, and a bundle counts only if its
+reported measurement is pinned too. In `shadow` a runner or scorer image
+outside the local allowlist still verifies and is counted under
+`warned_by_code`; in `enforce` it is rejected. A Cathedral measurement
+rotation, a raised TCB floor or a new scorer image therefore needs a validator
+release before it can carry weight (fail closed).
+
+Verdicts are cached in memory by bundle hash. The validator stays stateless: a
+restart re-reads the feed from the start and re-verifies, at a few
+milliseconds per bundle. In `enforce` the weight loop first reads the feed to
+its head. If the feed cannot be read and the ledger names a bundle this
+process has no verdict for, the validator keeps its last weight vector for
+that epoch rather than dropping the entry on its own network luck. A bundle
+that is missing from a readable feed, or that was rejected, drops the entry,
+deterministically: every honest validator verifies the same bytes and drops
+the same rows. Entries without `cathedral_bundle_sha256s` fold exactly as in
+protocol 37 in every mode.
+
+The heartbeat reports the verifier as `cathedral_verifier`
+(`{mode, verified, rejected_by_code, warned_by_code, last_bundle_sha256}`),
+outside the signed heartbeat bytes. Platform gates Cathedral canary and
+cutover on every recently-live weight setter reporting protocol 38.
+
+**Upgrading for the cutover.** Platform announces the cutover epoch in #118 at
+least 72 hours ahead. Before it:
+
+1. Run a release that reports heartbeat protocol 38 or later. The managed
+   updater installs it; check with `./scripts/validator-stack-auto-update.sh
+   status`.
+2. Add `VALIDATOR_CATHEDRAL_VERIFY_MODE=enforce` to the stack's `.env`.
+   Changing `.env` alone does not reach the running container. If you set it
+   before the update in step 1, that update applies it. If the release is
+   already current, apply it from the installed signed release:
+
+   ```sh
+   sudo systemctl disable --now \
+     ditto-validator-stack-prefetch.timer \
+     ditto-validator-stack-auto-update.timer \
+     ditto-validator-stack-updater-refresh.timer
+   ./scripts/validator-stack-auto-update.sh reconfigure
+   sudo systemctl enable --now \
+     ditto-validator-stack-prefetch.timer \
+     ditto-validator-stack-auto-update.timer \
+     ditto-validator-stack-updater-refresh.timer
+   ```
+
+   `reconfigure` drains, recreates every service with the new environment and
+   resumes. A source (self-managed) Compose stack recreates the validator the
+   way it applies any `.env` change. Before the cutover, `shadow` (the Compose
+   default) is correct and changes no weight.
+3. Check it works:
+   `./scripts/validator-compose.sh logs --since 10m ditto-subnet | grep -i cathedral`
+   shows `cathedral verifier running in enforce mode`, then per batch
+   `cathedral verifier (enforce): N new bundle(s), V verified, R rejected`.
+   Every local rejection logs `cathedral bundle <sha> REJECTED locally: <code>`,
+   and an epoch that drops a row logs `weight fold dropped N Cathedral-scored
+   ledger row(s) without locally verified bundles`. Platform's fleet view shows
+   your heartbeat's `cathedral_verifier.mode` as `enforce` with a rising
+   `verified` count. A lasting `cathedral attestation feed unavailable` warning
+   means the validator cannot read the feed; in `enforce` it then keeps its
+   last weight vector until the feed returns.
+
+Rolling back is setting the mode back to `shadow` (Platform rolls back the
+cutover itself by returning to `mode = shadow`, which stops serving
+Cathedral-scored entries).
 
 ### Continual retest seed budget
 

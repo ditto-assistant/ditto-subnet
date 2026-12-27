@@ -44,7 +44,7 @@ docker volume create ds_gocache >/dev/null 2>&1 || true; docker volume create ds
 log "building linux binaries (dittobench-api[cgo], refharness, modelharness)"
 docker run --rm -v "$ROOT":/src -w /src/services/dittobench-api \
   -v ds_gocache:/root/.cache/go-build -v ds_gomod:/go/pkg/mod -e GOOS=linux \
-  golang:1.27.3-alpine sh -c "apk add --no-cache build-base >/dev/null 2>&1 && \
+  golang:1.27.3-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c sh -c "apk add --no-cache build-base >/dev/null 2>&1 && \
     CGO_ENABLED=1 go build -ldflags=\"-s -w -extldflags '-static'\" -o /src/localstack/.run/phase1/bin/dittobench-api.linux ./cmd/dittobench-api && \
     CGO_ENABLED=0 go build -o /src/localstack/.run/phase1/bin/refharness.linux ./cmd/refharness && \
     CGO_ENABLED=0 go build -o /src/localstack/.run/phase1/bin/modelharness.linux ./cmd/localstack-modelharness"
@@ -117,6 +117,6 @@ docker run -d --name ds-broker --add-host=host.docker.internal:host-gateway -p 8
   -e DITTOBENCH_PLATFORM_INFERENCE_PROXY_URL=https://host.docker.internal:8443/api/v1/inference/chat/completions \
   -e HARNESS_BIN="$HARNESS_BIN" -e OPENROUTER_BASE_URL=http://127.0.0.1:11436/v1/inference \
   -e DITTOBENCH_MODEL=openai/gpt-oss-20b ${CONSTANT_ANSWER:+-e CONSTANT_ANSWER="$CONSTANT_ANSWER"} \
-  alpine:latest /entrypoint.sh >/dev/null 2>&1
+  alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc /entrypoint.sh >/dev/null 2>&1
 for _ in $(seq 1 50); do curl -sf http://localhost:8010/health >/dev/null 2>&1 && break; sleep 0.3; done
 log "UP. run:  ./localstack/phase1/handshake.sh   (fresh broker => run ONE handshake per 'up')"

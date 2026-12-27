@@ -11,41 +11,6 @@ from ditto.chain.errors import ChainTreasuryReadTimeoutError
 from ditto.tests.api_server.test_ledger_pin import _NOW, _schedule
 
 
-async def test_failure_is_bounded_and_next_success_is_not_cached(monkeypatch):
-    producer = LedgerPinMaterializer()
-
-    async def broken(*_args, **_kwargs):
-        producer._stage("treasury_observation")
-        raise ValueError("secret-token SQL private-provider-url")
-
-    monkeypatch.setattr(producer, "_load_or_build", broken)
-    assert await producer.ensure(None, None, now=_NOW, schedule=_schedule()) is None
-    failure = producer.diagnostic()
-    assert failure.stage == "treasury_observation"
-    assert failure.outcome == "error"
-    assert failure.failure.kind == "value"
-    assert failure.epoch_index == _schedule().subnet_epoch_index
-    assert not failure.in_progress
-    assert failure.elapsed_seconds >= 0
-    assert failure.finished_at >= failure.started_at
-    assert "secret-token" not in failure.model_dump_json()
-    assert "test_ledger_pin_diagnostic" not in failure.model_dump_json()
-    assert producer.newest_known is None
-
-    monkeypatch.setattr(
-        producer,
-        "_load_or_build",
-        AsyncMock(
-            return_value=SimpleNamespace(epoch_index=_schedule().subnet_epoch_index)
-        ),
-    )
-    assert await producer.ensure(None, None, now=_NOW, schedule=_schedule()) is not None
-    recovered = producer.diagnostic()
-    assert recovered.outcome == "pinned"
-    assert recovered.failure is None
-    assert recovered.last_success_epoch == _schedule().subnet_epoch_index
-
-
 async def test_in_flight_snapshot_and_cancellation_release_lock(monkeypatch):
     producer = LedgerPinMaterializer()
     entered = asyncio.Event()

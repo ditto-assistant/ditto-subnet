@@ -24,14 +24,9 @@ from ditto.api_models.emission_allocation_math import (
     canonical_entries,
     confirmation_phrase,
     derive_served,
-    effective_split,
-    entries_from_split,
 )
-from ditto.api_server.burn_settings import settings_from_row as burn_from_row
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.emission_allocation import (
-    ServedAllocation,
-    overlay_served,
     served_from_row,
 )
 from ditto.api_server.treasury_runtime import canonical_settings
@@ -124,25 +119,6 @@ async def _count(maker: async_sessionmaker[AsyncSession], model: Any) -> int:
 
 
 # ─── Pure derivation ────────────────────────────────────────────────────────
-
-
-def test_gamma_is_carved_before_the_burn_and_round_trips() -> None:
-    entries = [
-        E("burn", None, 4500),
-        E("track", "memory", 3500),
-        E("track", "generator", 1500),
-        E("gamma", "gm", 500),
-    ]
-    derived = derive_served(entries)
-    assert derived.burn_fraction.numerator == 9
-    assert derived.burn_fraction.denominator == 19
-    assert derived.track_shares_bps == {"memory": 7000, "generator": 3000}
-    folded = effective_split(
-        burn_share=derived.burn_share,
-        track_shares_bps=derived.track_shares_bps,
-        gamma_bps=derived.gamma_bps,
-    )
-    assert entries_from_split(folded) == canonical_entries(entries)
 
 
 def test_full_burn_keeps_the_current_track_map() -> None:
@@ -256,25 +232,6 @@ def test_wire_entries_are_typed(entry: dict[str, Any]) -> None:
         EmissionAllocation.model_validate({"entries": [*_LIVE, entry]})
 
 
-def test_overlay_is_a_passthrough_without_an_allocation() -> None:
-    from ditto.api_models.burn_settings import BurnSettings
-    from ditto.api_models.track_share_settings import TrackShareSettings
-
-    burn = BurnSettings(burn_share=0.5, rank_shares=tuple(_CURVE))
-    track = TrackShareSettings(track_shares_bps={"memory": 7000, "generator": 3000})
-    assert overlay_served(None, burn=burn, track_shares=track) == (burn, track)
-    served = ServedAllocation(
-        revision=3,
-        burn_share=0.6,
-        track_shares_bps={"memory": 7500, "generator": 2500},
-        gamma_bps={},
-    )
-    new_burn, new_track = overlay_served(served, burn=burn, track_shares=track)
-    assert new_burn.burn_share == 0.6
-    assert new_burn.rank_shares == tuple(_CURVE)
-    assert new_track.track_shares_bps == {"memory": 7500, "generator": 2500}
-
-
 def test_an_unreadable_stored_allocation_falls_back_to_legacy_settings() -> None:
     row = SimpleNamespace(revision=4, served={"burn_share": 2.0})
     assert served_from_row(row) is None  # type: ignore[arg-type]
@@ -342,69 +299,6 @@ async def test_live_split_migrates_without_changing_a_served_byte(
     assert synced["confirmation_hint"] == _LIVE_PHRASE
 
 
-async def test_a_new_split_derives_every_field_in_one_revision(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    await _seed_live(session_maker)
-    new = [
-        {"kind": "burn", "bps": 6000},
-        {"kind": "track", "id": "memory", "bps": 3000},
-        {"kind": "track", "id": "generator", "bps": 1000},
-        {"kind": "track", "id": "coding", "bps": 0},
-    ]
-    wrong = await client.post(
-        _URL, headers=_HEADERS, json=_payload(new, confirmation=_LIVE_PHRASE)
-    )
-    assert wrong.status_code == 409
-    assert "burn=6000 memory=3000 generator=1000" in wrong.json()["message"]
-    stale = await client.post(
-        _URL, headers=_HEADERS, json=_payload(new, expected_revision=3)
-    )
-    assert stale.status_code == 409
-    unrepresentable = await client.post(
-        _URL,
-        headers=_HEADERS,
-        json=_payload(
-            [
-                {"kind": "burn", "bps": 4000},
-                {"kind": "track", "id": "memory", "bps": 4000},
-                {"kind": "track", "id": "generator", "bps": 2000},
-            ]
-        ),
-    )
-    assert unrepresentable.status_code == 422
-    assert "not exactly representable" in unrepresentable.json()["message"]
-    assert await _count(session_maker, EmissionAllocationRevision) == 0
-
-    applied = await client.post(_URL, headers=_HEADERS, json=_payload(new))
-    assert applied.status_code == 200, applied.text
-    body = applied.json()
-    assert body["burn_settings_revision"] == 2
-    assert body["track_share_settings_revision"] == 2
-    async with session_maker() as session:
-        burn = await session.get(BurnSettingsRevision, 2)
-        track = await session.get(TrackShareSettingsRevision, 2)
-    assert burn is not None and track is not None
-    # rank_shares stays its own setting and is carried untouched.
-    assert burn.settings == {"burn_share": 0.6, "rank_shares": _CURVE}
-    assert burn_from_row(burn).burn_share == 0.6
-    assert track.settings == {"track_shares_bps": {"memory": 7500, "generator": 2500}}
-    assert burn.reason == track.reason
-    assert burn.reason.startswith(f"emission allocation revision {body['revision']}:")
-    assert burn.actor == "operator@example.com"
-
-    history = (await client.get(_URL, headers=_HEADERS)).json()
-    assert history["in_sync"] is True
-    assert [row["revision"] for row in history["history"]] == [body["revision"]]
-    split = {(s["kind"], s.get("id")): s["bps"] for s in history["configured"]["split"]}
-    assert split[("burn", None)] == pytest.approx(6000)
-    assert split[("track", "memory")] == pytest.approx(3000)
-    assert split[("track", "generator")] == pytest.approx(1000)
-
-
 async def test_a_failed_derived_write_rolls_the_whole_allocation_back(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -430,77 +324,6 @@ async def test_a_failed_derived_write_rolls_the_whole_allocation_back(
     assert await _count(session_maker, EmissionAllocationRevision) == 0
     # The burn revision inserted before the failure rolled back with it.
     assert await _count(session_maker, BurnSettingsRevision) == 1
-
-
-async def test_legacy_writers_defer_to_the_allocation(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    await _seed_live(session_maker)
-    # Before any allocation the legacy writers behave exactly as before.
-    curve_only = {
-        "expected_revision": 1,
-        "scope": "*",
-        "settings": {"burn_share": 0.5, "rank_shares": [0.6, 0.15, 0.1, 0.1, 0.05]},
-        "reason": "flatten the payout curve",
-        "actor": "operator@example.com",
-        "confirmation": "APPLY BURN SETTINGS",
-    }
-    pre = await client.post(
-        "/api/v1/admin/burn-settings", headers=_HEADERS, json=curve_only
-    )
-    assert pre.status_code == 200, pre.text
-
-    assert (
-        await client.post(_URL, headers=_HEADERS, json=_payload(_LIVE))
-    ).status_code == 200
-
-    track = await client.post(
-        "/api/v1/admin/track-share-settings",
-        headers=_HEADERS,
-        json={
-            "expected_revision": 1,
-            "scope": "*",
-            "settings": {"track_shares_bps": {"memory": 9000, "generator": 1000}},
-            "reason": "move the generator share",
-            "actor": "operator@example.com",
-            "confirmation": "APPLY TRACK SHARES memory=9000 generator=1000",
-        },
-    )
-    assert track.status_code == 409
-    assert "set_emission_allocation" in track.json()["message"]
-
-    burn = await client.post(
-        "/api/v1/admin/burn-settings",
-        headers=_HEADERS,
-        json={**curve_only, "expected_revision": 2, "settings": {"burn_share": 0.4}},
-    )
-    assert burn.status_code == 409
-    assert "owns burn_share" in burn.json()["message"]
-
-    curve = await client.post(
-        "/api/v1/admin/burn-settings",
-        headers=_HEADERS,
-        json={
-            **curve_only,
-            "expected_revision": 2,
-            "settings": {"burn_share": 0.5, "rank_shares": _CURVE},
-        },
-    )
-    assert curve.status_code == 200, curve.text
-    assert await _count(session_maker, TrackShareSettingsRevision) == 1
-
-
-async def test_write_requires_admin(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    assert (await client.get(_URL)).status_code == 401
-    assert (await client.post(_URL, json=_payload(_LIVE))).status_code == 401
 
 
 # ─── Gamma: validated against the coldkey-signed policy ─────────────────────

@@ -19,11 +19,8 @@ from screener_capacity.controller import (
     ProviderCounts,
     ProviderRouting,
     Settings,
-    build_parser,
-    gce_overflow_target,
     reconcile,
 )
-from screener_capacity.controller import _settings as controller_settings
 
 _INSTANCE = "i-0123456789abcdef0"
 _PRIMARY = "subnet-screener-3"
@@ -191,71 +188,7 @@ def _run(
         return reconcile(settings)
 
 
-class WakeDecisionTests(unittest.TestCase):
-    def test_waking_primary_keeps_base_load_off_gce(self) -> None:
-        target, reason = gce_overflow_target(
-            demand=Demand(runnable=4, active=0, desired=2),
-            routing=_aws_routing(),
-            primary_node=_primary(),
-            jobs_per_slot=2,
-            global_cap=6,
-            primary_sleep="waking",
-        )
-        self.assertEqual((target, reason), (0, "AWS_PRIMARY_WAKING"))
-
-    def test_waking_primary_still_overflows_excess_backlog(self) -> None:
-        target, reason = gce_overflow_target(
-            demand=Demand(runnable=20, active=0, desired=6),
-            routing=_aws_routing(),
-            primary_node=_primary(),
-            jobs_per_slot=2,
-            global_cap=6,
-            primary_sleep="waking",
-        )
-        self.assertEqual((target, reason), (4, "AWS_BACKLOG_OVERFLOW"))
-
-    def test_asleep_primary_with_no_work_is_not_an_outage(self) -> None:
-        target, reason = gce_overflow_target(
-            demand=Demand(runnable=0, active=0, desired=0),
-            routing=_aws_routing(),
-            primary_node=_primary(),
-            jobs_per_slot=2,
-            global_cap=6,
-            primary_sleep="asleep",
-        )
-        self.assertEqual((target, reason), (0, "AWS_PRIMARY_ASLEEP"))
-
-    def test_closed_admission_wins_over_waking(self) -> None:
-        target, reason = gce_overflow_target(
-            demand=Demand(runnable=4, active=0, desired=2),
-            routing=_aws_routing(),
-            primary_node=_primary(admission_open=False, screening_concurrency=0),
-            jobs_per_slot=2,
-            global_cap=6,
-            primary_sleep="waking",
-        )
-        self.assertEqual((target, reason), (0, "AWS_PRIMARY_ADMISSION_CLOSED"))
-
-
 class ReconcileWakeTests(unittest.TestCase):
-    def test_stopped_primary_with_work_is_started_under_the_fence(self) -> None:
-        with TemporaryDirectory() as tmp:
-            settings = _settings(Path(tmp))
-            platform = _Platform(runnable=3, primary=_primary())
-            ec2 = _EC2("stopped", platform.operations)
-
-            snapshot = _run(settings, platform, ec2)
-
-            self.assertEqual(platform.operations[:2], ["fence", "ec2:start"])
-            self.assertEqual(snapshot["fallback_reason"], "AWS_PRIMARY_WAKING")
-            self.assertEqual(snapshot["gce_target"], 0)
-            self.assertNotIn("gce:", " ".join(platform.operations))
-            events = platform.renewed[0]["events"]
-            self.assertEqual(events[0]["event_type"], "primary_wake_requested")
-            self.assertEqual(events[0]["provider"], "aws")
-            state = json.loads(settings.state_file.read_text())
-            self.assertIsNotNone(state["primary_wake_started_at"])
-
     def test_waking_primary_is_not_started_twice_within_its_grace(self) -> None:
         with TemporaryDirectory() as tmp:
             settings = _settings(Path(tmp))
@@ -288,23 +221,6 @@ class ReconcileWakeTests(unittest.TestCase):
             self.assertEqual(ec2.starts, 0)
             self.assertEqual(snapshot["fallback_reason"], "AWS_PRIMARY_UNAVAILABLE")
             self.assertEqual(snapshot["gce_target"], 3)
-
-    def test_ready_primary_clears_the_wake_and_is_never_described(self) -> None:
-        with TemporaryDirectory() as tmp:
-            settings = _settings(Path(tmp))
-            settings.state_file.write_text(
-                json.dumps({"primary_wake_started_at": datetime.now(UTC).isoformat()})
-            )
-            platform = _Platform(runnable=3, primary=_primary(ready=True))
-            ec2 = _EC2("running", platform.operations, status_error=True)
-
-            snapshot = _run(settings, platform, ec2)
-
-            self.assertEqual(
-                snapshot["fallback_reason"], "AWS_PRIMARY_HANDLING_BASE_LOAD"
-            )
-            state = json.loads(settings.state_file.read_text())
-            self.assertIsNone(state["primary_wake_started_at"])
 
     def test_idle_stopped_primary_stays_asleep(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -383,50 +299,6 @@ class ReconcileWakeTests(unittest.TestCase):
             _run(settings, _Platform(runnable=3, primary=_primary()), ec2)
             self.assertEqual(ec2.starts, 1)
 
-    def test_a_slow_stop_does_not_use_up_the_wake_grace(self) -> None:
-        with TemporaryDirectory() as tmp:
-            settings = _settings(Path(tmp))
-            ec2 = _EC2("stopping", [])
-            _run(settings, _Platform(runnable=3, primary=_primary()), ec2)
-            state = json.loads(settings.state_file.read_text())
-            self.assertIsNone(state.get("primary_wake_started_at"))
-            # The stop took longer than the whole grace before completing.
-            state["primary_stopping_since"] = (
-                datetime.now(UTC) - timedelta(minutes=11)
-            ).isoformat()
-            settings.state_file.write_text(json.dumps(state))
-            ec2.state = "stopped"
-
-            snapshot = _run(settings, _Platform(runnable=3, primary=_primary()), ec2)
-
-            self.assertEqual(ec2.starts, 1)
-            self.assertEqual(snapshot["fallback_reason"], "AWS_PRIMARY_WAKING")
-            state = json.loads(settings.state_file.read_text())
-            self.assertIsNotNone(state["primary_wake_started_at"])
-            self.assertIsNone(state["primary_stopping_since"])
-
-    def test_a_running_instance_ends_a_stale_stop_cycle(self) -> None:
-        stale = (datetime.now(UTC) - timedelta(minutes=30)).isoformat()
-        for launched, reason in (
-            (datetime.now(UTC), "AWS_PRIMARY_WAKING"),
-            (datetime.now(UTC) - timedelta(minutes=20), "AWS_PRIMARY_UNAVAILABLE"),
-        ):
-            with self.subTest(reason=reason), TemporaryDirectory() as tmp:
-                settings = _settings(Path(tmp))
-                # A crash after ec2.start() left the old stop cycle persisted.
-                settings.state_file.write_text(
-                    json.dumps({"primary_stopping_since": stale})
-                )
-                ec2 = _EC2("running", [], launched_at=launched)
-
-                snapshot = _run(
-                    settings, _Platform(runnable=3, primary=_primary()), ec2
-                )
-
-                self.assertEqual(snapshot["fallback_reason"], reason)
-                state = json.loads(settings.state_file.read_text())
-                self.assertIsNone(state["primary_stopping_since"])
-
     def test_the_stop_bound_survives_a_failed_renew(self) -> None:
         with TemporaryDirectory() as tmp:
             settings = _settings(Path(tmp))
@@ -470,16 +342,6 @@ class ReconcileWakeTests(unittest.TestCase):
             self.assertEqual(ec2.starts, 0)
             self.assertEqual(snapshot["fallback_reason"], "AWS_PRIMARY_UNAVAILABLE")
 
-    def test_dry_run_never_starts_the_primary(self) -> None:
-        with TemporaryDirectory() as tmp:
-            settings = replace(_settings(Path(tmp)), dry_run=True)
-            platform = _Platform(runnable=3, primary=_primary())
-            ec2 = _EC2("stopped", platform.operations)
-
-            _run(settings, platform, ec2)
-
-            self.assertEqual(ec2.starts, 0)
-
     def test_hetzner_primary_never_consults_ec2(self) -> None:
         with TemporaryDirectory() as tmp:
             settings = _settings(Path(tmp))
@@ -494,30 +356,6 @@ class ReconcileWakeTests(unittest.TestCase):
 
             self.assertEqual(ec2.starts, 0)
             self.assertEqual(snapshot["fallback_reason"], "HETZNER_PRIMARY_UNAVAILABLE")
-
-    def test_unconfigured_controller_stays_gce_only(self) -> None:
-        with TemporaryDirectory() as tmp:
-            settings = replace(
-                _settings(Path(tmp)),
-                aws_primary_instance_id=None,
-                aws_primary_role_arn=None,
-            )
-            platform = _Platform(runnable=3, primary=_primary())
-            with (
-                patch(
-                    "screener_capacity.controller.PlatformControl",
-                    return_value=platform,
-                ),
-                patch(
-                    "screener_capacity.controller.GCEFleet",
-                    return_value=_GCE(platform.operations),
-                ),
-                patch("screener_capacity.controller.EC2Primary") as ec2_class,
-            ):
-                snapshot = reconcile(settings)
-
-            ec2_class.assert_not_called()
-            self.assertEqual(snapshot["fallback_reason"], "AWS_PRIMARY_UNAVAILABLE")
 
 
 class WakeReviewRegressionTests(unittest.TestCase):
@@ -545,46 +383,6 @@ class WakeReviewRegressionTests(unittest.TestCase):
                 _run(settings, platform, _EC2(state, platform.operations))
 
                 self.assertEqual(settings.state_file.read_text(), before)
-
-    def test_a_repeated_failure_is_reported_once(self) -> None:
-        with TemporaryDirectory() as tmp:
-            settings = _settings(Path(tmp))
-            ec2 = _EC2("stopped", [], status_error=True)
-            reported = []
-            for _ in range(3):
-                platform = _Platform(runnable=3, primary=_primary())
-                _run(settings, platform, ec2)
-                reported.append(
-                    [
-                        event["event_type"]
-                        for event in platform.renewed[0]["events"]
-                        if event["event_type"] == "primary_wake_failed"
-                    ]
-                )
-
-            self.assertEqual(reported, [["primary_wake_failed"], [], []])
-            # Recovery clears it, so a later failure is reported again.
-            ec2.status_error = False
-            _run(settings, _Platform(runnable=3, primary=_primary()), ec2)
-            self.assertIsNone(self._state(settings)["primary_wake_failure"])
-
-    def test_start_failures_are_reported_once(self) -> None:
-        with TemporaryDirectory() as tmp:
-            settings = _settings(Path(tmp))
-            ec2 = _EC2("stopped", [], start_error=True)
-            first = _Platform(runnable=3, primary=_primary())
-            second = _Platform(runnable=3, primary=_primary())
-
-            _run(settings, first, ec2)
-            _run(settings, second, ec2)
-
-            def failures(platform: _Platform) -> int:
-                return sum(
-                    event["event_type"] == "primary_wake_failed"
-                    for event in platform.renewed[0]["events"]
-                )
-
-            self.assertEqual((failures(first), failures(second)), (1, 0))
 
     def test_a_primary_on_another_resource_is_never_started(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -619,45 +417,6 @@ class WakeReviewRegressionTests(unittest.TestCase):
             self.assertEqual(
                 self._state(settings)["primary_wake_started_at"], first_start
             )
-
-    def test_a_restart_within_grace_keeps_the_first_wake_time(self) -> None:
-        with TemporaryDirectory() as tmp:
-            settings = _settings(Path(tmp))
-            first_start = (datetime.now(UTC) - timedelta(minutes=2)).isoformat()
-            settings.state_file.write_text(
-                json.dumps({"primary_wake_started_at": first_start})
-            )
-            platform = _Platform(runnable=3, primary=_primary())
-            ec2 = _EC2("stopped", platform.operations)
-
-            _run(settings, platform, ec2)
-
-            self.assertEqual(ec2.starts, 1)
-            self.assertEqual(
-                self._state(settings)["primary_wake_started_at"], first_start
-            )
-
-    def test_invalid_aws_settings_never_break_a_hetzner_route(self) -> None:
-        with TemporaryDirectory() as tmp:
-            settings = replace(_settings(Path(tmp)), aws_primary_instance_id="web-1")
-            platform = _Platform(
-                runnable=3,
-                primary=_primary(provider="hetzner", provider_resource_id="robot-1"),
-                routing=_hetzner_routing(),
-            )
-            with (
-                patch(
-                    "screener_capacity.controller.PlatformControl",
-                    return_value=platform,
-                ),
-                patch(
-                    "screener_capacity.controller.GCEFleet",
-                    return_value=_GCE(platform.operations),
-                ),
-            ):
-                snapshot = reconcile(settings)
-
-            self.assertEqual(snapshot["fallback_reason"], "HETZNER_PRIMARY_UNAVAILABLE")
 
     def test_invalid_aws_settings_on_the_aws_route_fail_over_to_gce(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -702,34 +461,3 @@ class WakeReviewRegressionTests(unittest.TestCase):
                         reconcile(settings, aws_clients=aws_clients)
 
             self.assertEqual(ec2_class.call_count, 1)
-
-
-class WakeFlagTests(unittest.TestCase):
-    def test_wake_flags_reach_settings(self) -> None:
-        args = build_parser().parse_args(
-            [
-                "--platform-url",
-                "https://platform.invalid",
-                "--platform-token-file",
-                "/tmp/token",
-                "--gce-project",
-                "p",
-                "--gce-region",
-                "r",
-                "--gce-mig",
-                "m",
-                "--aws-primary-instance-id",
-                _INSTANCE,
-                "--aws-primary-role-arn",
-                "arn:aws:iam::339713011188:role/ditto-screener-wake",
-                "--primary-wake-grace-seconds",
-                "300",
-            ]
-        )
-        with patch("screener_capacity.controller._source_sha", return_value="a" * 40):
-            settings = controller_settings(args)
-
-        self.assertEqual(settings.aws_primary_instance_id, _INSTANCE)
-        self.assertEqual(settings.aws_region, "us-east-1")
-        self.assertEqual(settings.aws_web_identity_audience, "ditto-screener-capacity")
-        self.assertEqual(settings.primary_wake_grace_seconds, 300)

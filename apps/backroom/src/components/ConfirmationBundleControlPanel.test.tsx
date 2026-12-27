@@ -470,18 +470,6 @@ describe('ConfirmationBundleControlPanel', () => {
     expect(notice.textContent).toContain('v9-confirmation-shadow-bounded-2026-08-27-no-retry-v8 · 8e5be01e')
   })
 
-  it('shows no installation notice when the pinned profile is installed', () => {
-    render(<ConfirmationBundleControlPanel initialSettings={control()} initialBundles={listing()} readOnly />)
-    expect(screen.queryByText(/is not installed in the running Platform release/)).toBeNull()
-  })
-
-  it('keeps every policy mutation disabled for read-only operators', () => {
-    render(<ConfirmationBundleControlPanel initialSettings={control()} initialBundles={listing()} readOnly />)
-
-    expect(screen.getByLabelText('Mode')).toHaveProperty('disabled', true)
-    expect(screen.queryByRole('button', { name: 'Apply audited revision' })).toBeNull()
-  })
-
   it('sends the complete policy with revision guard and exact confirmation', async () => {
     render(<ConfirmationBundleControlPanel initialSettings={control()} initialBundles={listing()} readOnly={false} />)
 

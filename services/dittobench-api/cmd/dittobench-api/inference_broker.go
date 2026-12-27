@@ -668,6 +668,7 @@ type inferenceBroker struct {
 	client                *http.Client
 	maxSessions           int
 	controlToken          string
+	previousControlToken  string
 	platformProxyURL      string
 	platformTransportURL  string
 	embeddingURL          string
@@ -682,10 +683,11 @@ type inferenceBroker struct {
 	terminalAgentFailure func(string, allowanceWall)
 
 	// controlAuthMode mirrors the control plane's DITTOBENCH_CONTROL_AUTH_MODE
-	// so the broker's own check and controlAuth.wrap agree on whether the
-	// published Compose default token still counts as a credential.
+	// so the broker's own check and controlAuth.wrap agree on credential
+	// strength, rotation, and loopback rejection under enforce.
 	controlAuthMode       controlAuthMode
 	publicDefaultTokenLog sync.Once
+	weakTokenLog          sync.Once
 }
 
 // embeddingBackpressureGate is a validator-wide circuit breaker for the
@@ -1477,11 +1479,12 @@ func newInferenceBroker(maxSessions int, embeddingCapacity ...int) *inferenceBro
 				return http.ErrUseLastResponse
 			},
 		},
-		maxSessions:      maxSessions * 2,
-		embeddingSlots:   make(chan struct{}, capacity),
-		controlToken:     strings.TrimSpace(os.Getenv("DITTOBENCH_BROKER_CONTROL_TOKEN")),
-		controlAuthMode:  controlAuthModeFromEnv(os.Getenv("DITTOBENCH_CONTROL_AUTH_MODE")),
-		platformProxyURL: platformProxyURL,
+		maxSessions:          maxSessions * 2,
+		embeddingSlots:       make(chan struct{}, capacity),
+		controlToken:         rawEnvToken("DITTOBENCH_CONTROL_TOKEN", "DITTOBENCH_BROKER_CONTROL_TOKEN"),
+		previousControlToken: rawEnvToken("DITTOBENCH_CONTROL_TOKEN_PREVIOUS", "DITTOBENCH_BROKER_CONTROL_TOKEN_PREVIOUS"),
+		controlAuthMode:      controlAuthModeFromEnv(os.Getenv("DITTOBENCH_CONTROL_AUTH_MODE")),
+		platformProxyURL:     platformProxyURL,
 		platformTransportURL: configuredPlatformTransportURL(
 			os.Getenv("DITTOBENCH_PLATFORM_INFERENCE_TRANSPORT_URL"), platformProxyURL,
 		),
@@ -1584,54 +1587,90 @@ func configuredPlatformTransportURL(raw, canonical string) string {
 // controlAuthorized admits a caller of the inference-session control routes
 // (prepare, activate, activate-confirmation, cancel).
 //
-// Loopback admission is unchanged here: those peers share the scorer's own
-// network namespace, while the validator always arrives from the Compose
-// bridge and must present the bearer. Retiring source-IP trust is a separate
-// rollout decision (see verifyControlCredential in control_auth.go).
+// Bearer credentials are always evaluated first against controlToken and
+// optional previousControlToken (for zero-downtime rotation), requiring at
+// least minControlTokenLen bytes with no whitespace or control characters and
+// never accepting insecureDefaultControlToken under enforce.
 //
-// The published Compose default (insecureDefaultControlToken) is a literal in
-// a public repository, so it is not a secret. It follows the same staged
-// rollout as the control plane: under shadow it is still accepted, because
-// every validator that never set DITTOBENCH_BROKER_CONTROL_TOKEN depends on it,
-// and the first acceptance is logged as a would-reject; under enforce it is
-// treated as "no token configured" and every non-loopback call is refused.
+// Under enforce there is NO loopback or source-IP bypass: every caller,
+// including 127.0.0.1 / ::1, must present a valid high-entropy Bearer token.
+// Under shadow (rolling compatibility), unauthenticated loopback calls and
+// matching default/weak tokens are logged as would-reject and still admitted
+// so operators can observe and migrate before flipping to enforce.
 func (b *inferenceBroker) controlAuthorized(r *http.Request) bool {
+	provided, hasBearer := parseBearerToken(r)
+	primary, primaryReason := validateControlToken(b.controlToken)
+	previous, _ := validateControlToken(b.previousControlToken)
+
+	if primary != "" && hasBearer && constantTimeTokenMatch(provided, primary, previous) {
+		return true
+	}
+
 	ip := net.ParseIP(sourceIP(r.RemoteAddr))
-	if ip != nil && ip.IsLoopback() {
-		return true
-	}
-	if b.controlToken == "" {
-		return false
-	}
-	provided, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || subtle.ConstantTimeCompare([]byte(provided), []byte(b.controlToken)) != 1 {
-		return false
-	}
-	if b.controlToken != insecureDefaultControlToken {
-		return true
-	}
+	isLoopback := ip != nil && ip.IsLoopback()
+
 	if b.controlAuthMode == controlAuthEnforce {
-		log.Printf(
-			"inference control auth rejected: %s %s from %s: the published Compose "+
-				"default token is not a credential; set DITTOBENCH_BROKER_CONTROL_TOKEN "+
-				"to a per-host secret",
-			r.Method, r.URL.Path, clientIP(r),
-		)
+		if isLoopback {
+			if primary == "" {
+				log.Printf(
+					"inference control auth rejected: %s %s from %s: %s (loopback bypass disabled under enforce); "+
+						"set DITTOBENCH_BROKER_CONTROL_TOKEN to a per-host secret of at least %d bytes",
+					r.Method, r.URL.Path, clientIP(r), primaryReason, minControlTokenLen,
+				)
+			} else {
+				log.Printf(
+					"inference control auth rejected: %s %s from %s: loopback without valid bearer credential",
+					r.Method, r.URL.Path, clientIP(r),
+				)
+			}
+			return false
+		}
+		if primary == "" {
+			log.Printf(
+				"inference control auth rejected: %s %s from %s: %s; "+
+					"set DITTOBENCH_BROKER_CONTROL_TOKEN to a per-host secret of at least %d bytes",
+				r.Method, r.URL.Path, clientIP(r), primaryReason, minControlTokenLen,
+			)
+		}
 		return false
 	}
-	// Once per process: in shadow, controlAuth.wrap already logs every
-	// would-reject verdict for these routes (it treats this same literal as no
-	// credential), so repeating it per request here would only double the noise.
-	b.publicDefaultTokenLog.Do(func() {
+
+	// Shadow mode: preserve rolling compatibility for existing deployments while
+	// warning on default/weak tokens and unauthenticated loopback callers.
+	if b.controlToken != "" && primary == "" && hasBearer &&
+		subtle.ConstantTimeCompare([]byte(provided), []byte(b.controlToken)) == 1 {
+		if b.controlToken == insecureDefaultControlToken {
+			b.publicDefaultTokenLog.Do(func() {
+				log.Printf(
+					"inference control auth (shadow, would reject): %s %s from %s: the "+
+						"published Compose default token is not a credential; set "+
+						"DITTOBENCH_BROKER_CONTROL_TOKEN to a per-host secret of at least %d bytes "+
+						"before DITTOBENCH_CONTROL_AUTH_MODE=enforce",
+					r.Method, r.URL.Path, clientIP(r), minControlTokenLen,
+				)
+			})
+		} else {
+			b.weakTokenLog.Do(func() {
+				log.Printf(
+					"inference control auth (shadow, would reject): %s %s from %s: %s; "+
+						"replace DITTOBENCH_BROKER_CONTROL_TOKEN with a per-host secret of at least %d bytes "+
+						"before DITTOBENCH_CONTROL_AUTH_MODE=enforce",
+					r.Method, r.URL.Path, clientIP(r), primaryReason, minControlTokenLen,
+				)
+			})
+		}
+		return true
+	}
+
+	if isLoopback {
 		log.Printf(
-			"inference control auth (shadow, would reject): %s %s from %s: the "+
-				"published Compose default token is not a credential; set "+
-				"DITTOBENCH_BROKER_CONTROL_TOKEN to a per-host secret before "+
-				"DITTOBENCH_CONTROL_AUTH_MODE=enforce",
+			"inference control auth (shadow, would reject): %s %s from %s: loopback without valid bearer",
 			r.Method, r.URL.Path, clientIP(r),
 		)
-	})
-	return true
+		return true
+	}
+
+	return false
 }
 
 func (b *inferenceBroker) requireControl(w http.ResponseWriter, r *http.Request) bool {

@@ -243,6 +243,7 @@ type server struct {
 
 func main() {
 	port := flag.Int("port", 8000, "HTTP listen port (ditto-subnet API convention)")
+	bind := flag.String("bind", "", "HTTP listen bind IP (default all interfaces; also DITTOBENCH_BIND_ADDR)")
 	printVersion := flag.Bool("version", false, "print this binary's release identity and exit")
 	flag.Parse()
 
@@ -274,6 +275,10 @@ func main() {
 		if v, err := strconv.Atoi(p); err == nil {
 			*port = v
 		}
+	}
+	addr, err := listenAddress(resolveBindAddr(*bind), *port)
+	if err != nil {
+		log.Fatalf("invalid listen address: %v", err)
 	}
 	pprofserver.Start(context.Background(), "dittobench-api", *port)
 
@@ -399,7 +404,6 @@ func main() {
 		log.Printf("OpenRouter compatibility shim listening on :%d", openRouterShimPort)
 	}
 
-	addr := ":" + strconv.Itoa(*port)
 	// Everything on this mux except the allowlisted liveness route requires a
 	// validator credential. See control_auth.go for the route classification
 	// and the shadow/enforce rollout.
@@ -410,6 +414,32 @@ func main() {
 	if err := http.ListenAndServe(addr, logging(controlAuth.wrap(mux))); err != nil {
 		log.Fatalf("server error: %v", err)
 	}
+}
+
+func resolveBindAddr(flagVal string) string {
+	if trimmed := strings.TrimSpace(flagVal); trimmed != "" {
+		return trimmed
+	}
+	return strings.TrimSpace(os.Getenv("DITTOBENCH_BIND_ADDR"))
+}
+
+// listenAddress validates bindAddr (when non-empty) and port and formats the
+// listen address via net.JoinHostPort. An empty bindAddr preserves all-interface
+// binding (":<port>") for Compose and Cloud Run; a non-empty bindAddr must be a
+// valid IPv4 or IPv6 address (e.g. "127.0.0.1", "::1", or a private host IP).
+func listenAddress(bindAddr string, port int) (string, error) {
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("invalid port %d: must be in [1, 65535]", port)
+	}
+	trimmed := strings.TrimSpace(bindAddr)
+	if trimmed == "" {
+		return net.JoinHostPort("", strconv.Itoa(port)), nil
+	}
+	parsed, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid bind address %q: must be an IPv4 or IPv6 address (%w)", bindAddr, err)
+	}
+	return net.JoinHostPort(parsed.String(), strconv.Itoa(port)), nil
 }
 
 // ---- middleware & helpers ----
@@ -469,6 +499,7 @@ type capabilitiesResponse struct {
 	V17ScoredRuntimeEnv *scoredRuntimeEnvEvidence `json:"v17_scored_runtime_env,omitempty"`
 	V18ScoredRuntimeEnv *scoredRuntimeEnvEvidence `json:"v18_scored_runtime_env,omitempty"`
 	V19ScoredRuntimeEnv *scoredRuntimeEnvEvidence `json:"v19_scored_runtime_env,omitempty"`
+	V20ScoredRuntimeEnv *scoredRuntimeEnvEvidence `json:"v20_scored_runtime_env,omitempty"`
 }
 
 type scoredRuntimeEnvEvidence struct {
@@ -504,7 +535,7 @@ func (s *server) scoredRuntimeEnvEvidenceForVersion(version int) *scoredRuntimeE
 // Platform's reviewed rollout and exact scorer packet govern scheduling.
 const (
 	advertisedMinBenchVersion = protocol.BenchVersionV8
-	advertisedMaxBenchVersion = protocol.BenchVersionV19
+	advertisedMaxBenchVersion = protocol.BenchVersionV20
 )
 
 // supportedBenchVersions is the capability set this build can administer. It is
@@ -598,6 +629,7 @@ func (s *server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		V17ScoredRuntimeEnv:    s.scoredRuntimeEnvEvidenceForVersion(protocol.BenchVersionV17),
 		V18ScoredRuntimeEnv:    s.scoredRuntimeEnvEvidenceForVersion(protocol.BenchVersionV18),
 		V19ScoredRuntimeEnv:    s.scoredRuntimeEnvEvidenceForVersion(protocol.BenchVersionV19),
+		V20ScoredRuntimeEnv:    s.scoredRuntimeEnvEvidenceForVersion(protocol.BenchVersionV20),
 	})
 }
 
@@ -809,6 +841,11 @@ type submitRequest struct {
 	// generator-frontier-oracle-v1 run answers; required in that mode and
 	// refused in every other.
 	OracleCaseIDs []string `json:"oracle_case_ids,omitempty"`
+	// BuiltinOracleVersion is the version of the scorer's built-in frontier
+	// oracle the caller expects (frontieroracle.Version). Required in the
+	// generator-frontier-oracle-v1 mode, which takes no harness source, and
+	// refused in every other.
+	BuiltinOracleVersion int `json:"builtin_oracle_version,omitempty"`
 	// Bench >= 16 (dueling) generator slice, dueling-slice-v1. A canonical run
 	// at a dueling version must carry all four; any other request must carry
 	// none (validateDuelingSliceRequest). The bytes are base64 on this trusted
@@ -936,6 +973,10 @@ func (r *benchmarkRuntimeSettings) delayConfig() delayFingerprintConfig {
 		minMS: r.RelayDelayFingerprintMinMS,
 		maxMS: r.RelayDelayFingerprintMaxMS,
 	}
+}
+
+func (req submitRequest) hasHarnessSource() bool {
+	return req.HarnessURL != "" || req.GitURL != "" || req.TarballURL != "" || req.ScreenedImageURL != ""
 }
 
 func inferenceTicketIdentity(req submitRequest) brokerTicketIdentity {
@@ -1330,6 +1371,12 @@ func (s *server) handleScoreRequest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "run_size is required (small|medium|full) for canonical scoring")
 		return
 	}
+	if req.PrivateDatasetMode == generatorFrontierOracleMode {
+		// The oracle is built into this scorer: there is no harness source
+		// (validateGeneratorRoundRequest refused one).
+		s.submitRunSize(w, r, req)
+		return
+	}
 	// Exactly one harness source; SSRF-guard any caller-supplied URL (same rules
 	// as /v1/submit).
 	sources := 0
@@ -1452,7 +1499,7 @@ func (s *server) submitRunSize(w http.ResponseWriter, r *http.Request, req submi
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if req.GitURL == "" && req.HarnessURL == "" && req.TarballURL == "" && req.ScreenedImageURL == "" {
+	if !req.hasHarnessSource() && req.PrivateDatasetMode != generatorFrontierOracleMode {
 		writeError(w, http.StatusBadRequest, "run_size requires git_url / tarball_url (build in Docker) or harness_url (point at an already-running harness, for local dev)")
 		return
 	}
@@ -2330,6 +2377,10 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 			}
 			cs.CaseID = transcriptID
 		}
+		// From the v20 scoring floor a harness error or timeout marks the case
+		// Undelivered, as the memory loop does, so the twin post-pass and the
+		// group metrics never read a transport failure as a decision (#2960).
+		cs = scorer.MarkToolUndeliveredForVersion(req.BenchVersion, cs, runErr == nil)
 		toolTranscripts[i] = transcriptCase{CaseID: transcriptID, Kind: protocol.KindTool, Response: transcriptResponse, Observed: transcriptObserved, Execution: execution}
 		toolResults[i] = cs
 		s.store.AppendPartial(runID, cs) // store append is mutex-guarded
@@ -2498,9 +2549,10 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 				// The case still scores 0 on its own accuracy (an empty response
 				// grades 0); this only tells the group metrics to drop it, so a
 				// timeout is never read as phrasing brittleness or a failed audit
-				// pair. The tool loop has captured runErr all along; memory did not.
+				// pair. The tool loop marks it too from the v20 scoring floor
+				// (scorer.MarkToolUndeliveredForVersion, #2960).
 				cs.Undelivered = true
-				cs.Notes = append(cs.Notes, "no response from harness (error or timeout)")
+				cs.Notes = append(cs.Notes, scorer.UndeliveredNote)
 			}
 			if len(observedCalls) > 0 {
 				// The graded response's ToolCalls (and thus cs.Called) are the

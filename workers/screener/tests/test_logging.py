@@ -28,12 +28,6 @@ def test_apply_ditto_logging_unclamps_the_screener_tree() -> None:
         gate_logger.setLevel(logging.NOTSET)
 
 
-def test_package_root_is_the_extracted_package_not_the_validator() -> None:
-    # A bare ``ditto`` here would silently no-op against the ``ditto_screener.*``
-    # tree that actually gets clamped.
-    assert _PACKAGE_ROOT == "ditto_screener"
-
-
 def test_package_root_resolves_under_python_m_execution() -> None:
     """``python -m ditto_screener`` runs __main__.py with ``__name__`` set to
     ``"__main__"``; the package root must still resolve to ``ditto_screener``

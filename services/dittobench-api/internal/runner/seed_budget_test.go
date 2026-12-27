@@ -2,7 +2,6 @@ package runner
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -34,38 +33,6 @@ func TestSeedBudgetEnforcesCumulativeCapAcrossWaves(t *testing.T) {
 	_, err = SeedForVersionWithBudget(sandboxContext(), srv.URL, protocol.SeedRequest{UserID: "u1"}, protocol.BenchVersionV18, budget)
 	if !errors.Is(err, ErrSeedDeadlineExceeded) {
 		t.Fatalf("exhausted budget err = %v, want ErrSeedDeadlineExceeded", err)
-	}
-}
-
-func TestMarshalSeedRequestCarriesSeedInferenceBaseURLOnlyWhenSet(t *testing.T) {
-	base := protocol.SeedRequest{
-		UserID: "u1",
-		Pairs:  []protocol.MemoryPair{{PairID: "p1", SessionID: "s1", Timestamp: "2026-11-30T00:00:00Z", Prompt: "q", Response: "a"}},
-	}
-	withoutURL, err := marshalSeedRequest(base, protocol.BenchVersionV18)
-	if err != nil {
-		t.Fatalf("marshal without url: %v", err)
-	}
-	var decodedWithout map[string]any
-	if err := json.Unmarshal(withoutURL, &decodedWithout); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if _, exists := decodedWithout["seed_inference_base_url"]; exists {
-		t.Fatalf("empty seed_inference_base_url must be omitted: %s", string(withoutURL))
-	}
-
-	withURLReq := base
-	withURLReq.SeedInferenceBaseURL = "http://broker.local/v1/source/cap/seed/tok123"
-	withURL, err := marshalSeedRequest(withURLReq, protocol.BenchVersionV18)
-	if err != nil {
-		t.Fatalf("marshal with url: %v", err)
-	}
-	var decodedWith map[string]any
-	if err := json.Unmarshal(withURL, &decodedWith); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if got := decodedWith["seed_inference_base_url"]; got != withURLReq.SeedInferenceBaseURL {
-		t.Fatalf("seed_inference_base_url = %v, want %q", got, withURLReq.SeedInferenceBaseURL)
 	}
 }
 

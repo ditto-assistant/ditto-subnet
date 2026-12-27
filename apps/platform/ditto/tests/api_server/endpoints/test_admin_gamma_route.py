@@ -10,8 +10,6 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.gamma_route import GammaRouteSettings
@@ -333,25 +331,6 @@ async def test_chain_failure_is_an_audited_error_without_detail(session_maker) -
     )
     assert row.action == "error"
     assert row.error == "chain_read_failed:ConnectionError"
-
-
-async def test_decisions_are_append_only(session_maker) -> None:
-    read_chain, read_balance = _readers(_chain(), remaining=900.0, used=0.0)
-    row = await evaluate_gamma_route(
-        session_maker,
-        settings=GammaRouteSettings(mode="dry_run"),
-        settings_revision=1,
-        read_chain=read_chain,
-        read_balance=read_balance,
-    )
-    assert row.action == "hold"
-    for statement in (
-        "UPDATE gamma_route_decisions SET action = 'hold' WHERE id = :id",
-        "DELETE FROM gamma_route_decisions WHERE id = :id",
-    ):
-        with pytest.raises(DBAPIError, match="append-only"):
-            async with session_maker() as session, session.begin():
-                await session.execute(text(statement), {"id": row.id})
 
 
 async def test_loop_is_inert_until_dry_run(

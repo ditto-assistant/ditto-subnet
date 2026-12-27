@@ -5,6 +5,9 @@
 # Only the keys below are written; the model, tool list, approvals, provider
 # keys and spend cap stay as configured in the console. No credentials here:
 # launches mint a short-lived session key from your own Ditto login.
+# Ditto Code cloud jobs do not use this endpoint yet: they get the job owner's
+# personal MCP connections, so a watcher job needs its owner's own
+# `sn118_backroom` connection (docs/backroom-gaps.md, "Ditto Code access").
 managed = true
 name = "subnet"
 slug = "subnet"

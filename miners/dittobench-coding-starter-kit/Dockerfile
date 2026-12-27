@@ -27,7 +27,7 @@ RUN apt-get update \
     && printf 'dittobench:x:65532:\n' >> /etc/group
 WORKDIR /app
 COPY --from=builder /app/target/release/dittobench-coding-miner /usr/local/bin/dittobench-coding-miner
-USER dittobench:dittobench
+USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["dittobench-coding-miner"]
 CMD ["--port", "8080"]

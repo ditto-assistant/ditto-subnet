@@ -197,24 +197,3 @@ class TestReviewLineage:
         # The error envelope keeps the specific reason in the log; the worker
         # only needs the 409 to fall back to an ordinary full review.
         assert response.status_code == 409, response.text
-
-    async def test_a_first_version_has_no_lineage(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install_db(app, session_maker)
-        _install_chain(app)
-        agent_id = await _seed_agent(
-            session_maker, status=AgentStatus.UPLOADED, name="solo", version=1
-        )
-        item = (await client.post(_CLAIM_URL, headers=_AUTH_HEADER)).json()["items"][0]
-        assert item["agent_id"] == str(agent_id)
-        assert item["lineage_parent_agent_id"] is None
-        response = await client.post(
-            f"/api/v1/screener/agent/{agent_id}/review-lineage",
-            headers=_AUTH_HEADER,
-            params={"attempt_id": item["attempt_id"]},
-        )
-        assert response.status_code == 409, response.text

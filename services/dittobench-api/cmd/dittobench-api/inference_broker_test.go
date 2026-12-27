@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1775,15 +1776,16 @@ func TestInferenceControlPlaneShadowStillAdmitsPublicDefaultToken(t *testing.T) 
 	}
 }
 
-// A real per-host secret behaves identically in both modes.
+// A real per-host secret (>= 32 bytes) behaves identically in both modes.
 func TestInferenceControlPlaneEnforceAdmitsPerHostToken(t *testing.T) {
-	t.Setenv("DITTOBENCH_BROKER_CONTROL_TOKEN", "per-host-control-secret")
+	perHostToken := "per-host-control-secret-at-least-32-bytes"
+	t.Setenv("DITTOBENCH_BROKER_CONTROL_TOKEN", perHostToken)
 	t.Setenv("DITTOBENCH_CONTROL_AUTH_MODE", "enforce")
 	broker := newInferenceBroker(1)
 
 	request := httptest.NewRequest(http.MethodPost, "/v1/inference/session", nil)
 	request.RemoteAddr = "172.18.0.4:4321"
-	request.Header.Set("Authorization", "Bearer per-host-control-secret")
+	request.Header.Set("Authorization", "Bearer "+perHostToken)
 	recorder := httptest.NewRecorder()
 	broker.prepare(recorder, request)
 	if recorder.Code != http.StatusCreated || len(broker.sessions) != 1 {
@@ -1795,6 +1797,144 @@ func TestInferenceControlPlaneEnforceAdmitsPerHostToken(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer "+insecureDefaultControlToken)
 	if broker.controlAuthorized(request) {
 		t.Fatal("a broker configured with a per-host secret admitted the public default")
+	}
+}
+
+func TestInferenceControlPlaneEnforceRejectsLoopbackWithoutValidBearer(t *testing.T) {
+	perHostToken := "per-host-control-secret-at-least-32-bytes"
+	prevToken := "previous-broker-control-secret-32-bytes-ok"
+	t.Setenv("DITTOBENCH_BROKER_CONTROL_TOKEN", perHostToken)
+	t.Setenv("DITTOBENCH_CONTROL_TOKEN_PREVIOUS", prevToken)
+	t.Setenv("DITTOBENCH_CONTROL_AUTH_MODE", "enforce")
+	broker := newInferenceBroker(4)
+
+	loopbackAddrs := []string{"127.0.0.1:4321", "[::1]:4321"}
+	routes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/v1/inference/session"},
+		{http.MethodPost, "/v1/inference/session/id/activate"},
+		{http.MethodPost, "/v1/inference/session/id/activate-confirmation"},
+		{http.MethodDelete, "/v1/inference/session/id"},
+	}
+
+	for _, addr := range loopbackAddrs {
+		for _, route := range routes {
+			for _, badAuth := range []string{"", "Bearer ", "Bearer wrong-token", "Bearer " + insecureDefaultControlToken} {
+				req := httptest.NewRequest(route.method, route.path, nil)
+				req.RemoteAddr = addr
+				if badAuth != "" {
+					req.Header.Set("Authorization", badAuth)
+				}
+				if broker.controlAuthorized(req) {
+					t.Fatalf("enforce admitted loopback %s on %s %s with Authorization=%q", addr, route.method, route.path, badAuth)
+				}
+			}
+		}
+
+		// Loopback WITH valid primary or previous bearer is accepted under enforce.
+		for _, goodToken := range []string{perHostToken, prevToken} {
+			req := httptest.NewRequest(http.MethodPost, "/v1/inference/session", nil)
+			req.RemoteAddr = addr
+			req.Header.Set("Authorization", "Bearer "+goodToken)
+			rec := httptest.NewRecorder()
+			broker.prepare(rec, req)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("enforce rejected loopback %s with valid bearer: status=%d", addr, rec.Code)
+			}
+		}
+	}
+}
+
+func TestInferenceControlPlaneShadowAdmitsLoopbackWithWarning(t *testing.T) {
+	perHostToken := "per-host-control-secret-at-least-32-bytes"
+	t.Setenv("DITTOBENCH_BROKER_CONTROL_TOKEN", perHostToken)
+	t.Setenv("DITTOBENCH_CONTROL_AUTH_MODE", "shadow")
+	broker := newInferenceBroker(1)
+
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/inference/session", nil)
+	req.RemoteAddr = "127.0.0.1:4321"
+	rec := httptest.NewRecorder()
+	broker.prepare(rec, req)
+	if rec.Code != http.StatusCreated || len(broker.sessions) != 1 {
+		t.Fatalf("shadow loopback prepare status=%d sessions=%d", rec.Code, len(broker.sessions))
+	}
+	if !strings.Contains(buf.String(), "would reject") || !strings.Contains(buf.String(), "loopback without valid bearer") {
+		t.Fatalf("shadow loopback did not log would-reject warning: %q", buf.String())
+	}
+}
+
+func TestInferenceControlPlaneRejectsWeakTokenUnderEnforce(t *testing.T) {
+	weakToken := "too-short-token"
+	t.Setenv("DITTOBENCH_BROKER_CONTROL_TOKEN", weakToken)
+	t.Setenv("DITTOBENCH_CONTROL_AUTH_MODE", "enforce")
+	broker := newInferenceBroker(1)
+
+	for _, addr := range []string{"172.18.0.4:4321", "127.0.0.1:4321"} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/inference/session", nil)
+		req.RemoteAddr = addr
+		req.Header.Set("Authorization", "Bearer "+weakToken)
+		rec := httptest.NewRecorder()
+		broker.prepare(rec, req)
+		if rec.Code != http.StatusUnauthorized || len(broker.sessions) != 0 {
+			t.Fatalf("enforce admitted weak token from %s: status=%d sessions=%d", addr, rec.Code, len(broker.sessions))
+		}
+	}
+
+	// Under shadow, weak token still works with a warning for rolling compatibility.
+	t.Setenv("DITTOBENCH_CONTROL_AUTH_MODE", "shadow")
+	shadowBroker := newInferenceBroker(1)
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/inference/session", nil)
+	req.RemoteAddr = "172.18.0.4:4321"
+	req.Header.Set("Authorization", "Bearer "+weakToken)
+	rec := httptest.NewRecorder()
+	shadowBroker.prepare(rec, req)
+	if rec.Code != http.StatusCreated || len(shadowBroker.sessions) != 1 {
+		t.Fatalf("shadow weak token prepare status=%d sessions=%d", rec.Code, len(shadowBroker.sessions))
+	}
+	if !strings.Contains(buf.String(), "would reject") {
+		t.Fatalf("shadow weak token did not log warning: %q", buf.String())
+	}
+}
+
+func TestInferenceControlPlanePreviousTokenRotationAndWeakPreviousIgnored(t *testing.T) {
+	primary := "primary-broker-control-secret-at-least-32b"
+	previous := "previous-broker-control-secret-at-least-32"
+	t.Setenv("DITTOBENCH_BROKER_CONTROL_TOKEN", primary)
+	t.Setenv("DITTOBENCH_BROKER_CONTROL_TOKEN_PREVIOUS", previous)
+	t.Setenv("DITTOBENCH_CONTROL_AUTH_MODE", "enforce")
+	broker := newInferenceBroker(2)
+
+	for _, token := range []string{primary, previous} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/inference/session", nil)
+		req.RemoteAddr = "172.18.0.4:4321"
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		broker.prepare(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("rotation token rejected on broker: status=%d", rec.Code)
+		}
+	}
+
+	// Weak previous token must be ignored under enforce.
+	t.Setenv("DITTOBENCH_BROKER_CONTROL_TOKEN_PREVIOUS", "weak-prev")
+	brokerWeakPrev := newInferenceBroker(1)
+	req := httptest.NewRequest(http.MethodPost, "/v1/inference/session", nil)
+	req.RemoteAddr = "172.18.0.4:4321"
+	req.Header.Set("Authorization", "Bearer weak-prev")
+	if brokerWeakPrev.controlAuthorized(req) {
+		t.Fatal("broker admitted weak previous token under enforce")
 	}
 }
 

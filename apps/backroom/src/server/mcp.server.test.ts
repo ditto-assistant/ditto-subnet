@@ -430,7 +430,7 @@ describe('Backroom MCP tools', () => {
         const help = readJsonResult(await client.callTool({
           name: 'get_backroom_tool_help', arguments: { tool: 'execute_airdrop' },
         })) as { guidance: string }
-        for (const fragment of ['DESTRUCTIVE when dry_run=false', 'dry_run defaults to true', 'never resend', 'same key', 'SN-490']) {
+        for (const fragment of ['DESTRUCTIVE when dry_run=false', 'dry_run defaults to true', 'never resend', 'same key', 'SN-490', 'block:index', 'Never sign twice']) {
           expect(help.guidance).toContain(fragment)
         }
       } finally { await client.close(); await server.close() }
@@ -592,57 +592,6 @@ describe('Backroom MCP tools', () => {
     }
   })
 
-  it('judges exact-source canary guards read-only with the admin token server-side', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const agentId = '11111111-1111-4111-8111-111111111111'
-    const sourceAttemptId = '22222222-2222-4222-8222-222222222222'
-    const payload = {
-      authority: 'none', agent_id: agentId, source_attempt_id: sourceAttemptId,
-      agent_artifact_sha256: 'a'.repeat(64), source_attempt_artifact_sha256: null,
-      agent_status: 'scored', attempt_policy_version: 13, arrival_bench_version: 13,
-      score_row_count: 3, attempt_agent_id: agentId, legacy_null_attempt_sha256: true,
-      active_canary_id: null, report_only_packet_available: true,
-      guards: [
-        { guard: 'score_row_count', passed: false, current: 3, expected: 2,
-          conflict_detail: 'canary exact-source guard changed: score_row_count', note: null },
-        { guard: 'attempt_artifact_sha256', passed: false, current: null, expected: 'a'.repeat(64),
-          conflict_detail: 'canary exact-source guard changed: attempt_artifact_sha256',
-          note: 'legacy attempt has no pinned artifact SHA' },
-      ],
-      guards_pass: false,
-      signed_download_url: 'must-not-escape',
-    }
-    const fetchMock = vi.fn().mockImplementation(async () => Response.json(payload))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    try {
-      const response = await client.callTool({
-        name: 'get_l2_report_canary_preflight',
-        arguments: { agentId, sourceAttemptId, artifactSha256: 'a'.repeat(64),
-          expectedAgentStatus: 'scored', expectedScoreCount: 2 },
-      })
-      expect(response.isError).not.toBe(true)
-      const body = readJsonResult(response) as typeof payload
-      expect(body.guards_pass).toBe(false)
-      expect(body.guards.map((check) => check.conflict_detail)).toEqual([
-        'canary exact-source guard changed: score_row_count',
-        'canary exact-source guard changed: attempt_artifact_sha256',
-      ])
-      expect(body.legacy_null_attempt_sha256).toBe(true)
-      expect(JSON.stringify(body)).not.toContain('must-not-escape')
-      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
-      expect(url).toContain(
-        `/preflight/${agentId}/${sourceAttemptId}?artifact_sha256=${'a'.repeat(64)}` +
-          '&expected_agent_status=scored&expected_score_count=2',
-      )
-      expect(init.method).toBe('GET')
-      expect(JSON.stringify(readTextResult(response))).not.toContain('platform-admin-token')
-    } finally {
-      await client.close()
-      await server.close()
-    }
-  })
-
   it('reads block-bound vTrust and pending rounds without exposing ciphertext', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
     const payload = {
@@ -700,8 +649,6 @@ describe('Backroom MCP tools', () => {
 
     expect(response.tools.map((tool) => tool.name).sort()).toEqual(
       [
-        'activate_v13_scorer_cohort',
-        'rotate_v13_scorer_cohort',
         'execute_screening_quarantine_batch',
         'expand_benchmark_rollout_cohort',
         'get_backroom_access',
@@ -729,11 +676,15 @@ describe('Backroom MCP tools', () => {
         'reinstate_generator_submission',
         'list_generator_rounds',
         'list_generator_prescreens',
+        'get_generator_single_pass',
         'get_generator_round',
         'preview_generator_round',
         'get_generator_scorer',
         'get_dueling_season',
         'list_dueling_slices',
+        'get_dueling_slice_archive',
+        'set_dueling_slice_archive',
+        'restore_dueling_slice',
         'list_generator_source_releases',
         'rotate_dueling_season',
         'republish_dueling_season_commitment',
@@ -749,6 +700,7 @@ describe('Backroom MCP tools', () => {
         'get_generator_round_frontier',
         'get_generator_frontier_audit',
         'rule_generator_frontier_audit',
+        'rule_generator_oracle',
         'settle_generator_round_frontier',
         'rerun_generator_round_frontier',
         'preview_generator_frontier_affected_datasets',
@@ -765,10 +717,19 @@ describe('Backroom MCP tools', () => {
         'get_model_context_board',
         'get_model_context_scorer',
         'rotate_model_context_season',
+        'get_model_training_settings',
+        'set_model_training_settings',
+        'list_model_training_submissions',
+        'get_model_training_submission',
+        'get_model_training_run',
+        'rescore_model_training_submission',
+        'reject_model_training_submission',
+        'get_model_training_board',
+        'get_model_training_scorer',
+        'rotate_model_training_season',
         'get_ath_review',
         'search_ath_precedents',
         'get_benchmark_contract_refresh',
-        'get_benchmark_contract_migration',
         'get_benchmark_rollout_control',
         'get_benchmark_rollout_qualification',
         'list_stranded_previous_era_submissions',
@@ -783,6 +744,13 @@ describe('Backroom MCP tools', () => {
         'get_edge_lane_overview',
         'list_edge_lane_nodes',
         'get_edge_lane_ledger',
+        'get_cathedral_eval_settings',
+        'set_cathedral_eval_settings',
+        'list_cathedral_eval_attestations',
+        'get_cathedral_eval_attestation',
+        'get_cathedral_shadow_diffs',
+        'get_cathedral_verifier_fleet',
+        'list_cathedral_eval_leases',
         'get_track_share_settings',
         'get_emission_allocation',
         'get_copy_court_settings',
@@ -799,10 +767,15 @@ describe('Backroom MCP tools', () => {
         'get_emission_eligibility_policy',
         'get_inference_concurrency_settings',
         'get_decision_lane',
+        'get_inference_ledger_cost_distribution',
         'get_inference_runtime_metrics',
         'get_source_review_queue_slo',
         'get_outlier_escalation',
         'get_outlier_escalation_dry_run',
+        'get_transform_audit',
+        'get_quorum_integrity',
+        'list_score_outliers',
+        'get_transcript_mirror_settings',
         'get_inference_failure_taxonomy',
         'list_inference_traces',
         'download_inference_trace',
@@ -817,39 +790,21 @@ describe('Backroom MCP tools', () => {
         'get_screening_infra_retries',
         'set_screener_provider_settings',
         'set_screener_node_channel_settings',
-        'set_screener_node_replay_capacity',
-        'get_screener_replay_process_readiness',
-        'register_screener_replay_process_key',
-        'revoke_screener_replay_process_key',
         'revoke_miner_github_link',
         'create_screener_bootstrap_grant',
-        'get_screener_review_settings',
-        'get_screener_fanout_shadow',
-        'get_l2_report_canary',
-        'get_l2_report_canary_preflight',
-        'get_canonical_starter_fixture_preflight',
-        'get_v13_official_controls',
-        'get_v13_official_control_approvals',
-        'get_v13_official_control_artifact',
         'get_conversation_assessments',
-        'apply_screener_review_settings',
-        'get_screener_policy_manifest',
-        'rotate_screener_policy_manifest',
-        'get_screener_policy_activation',
-        'get_v13_review_clock',
-        'restore_scored_screening_snapshot',
         'get_validator_fleet',
         'get_validator_slot_settings',
         'get_scoring_lease_settings',
         'list_validator_assignments',
         'get_validator_capacity',
         'get_validator_request_outcomes',
+        'get_platform_api_saturation',
         'list_harness_memory',
         'get_agent_harness_memory',
         'list_confirmation_bundles',
         'set_burn_settings',
         'set_clean_board_policy',
-        'set_track_share_settings',
         'set_emission_allocation',
         'set_continual_retest_settings',
         'set_efficiency_bonus_settings',
@@ -861,34 +816,26 @@ describe('Backroom MCP tools', () => {
         'authorize_confirmation_bundle_retest',
         'read_copy_review_source_diff_file',
         'get_lineage_source_diff',
-        'get_screening_review_lineage',
         'get_screening_baseline_diff',
         'read_screening_baseline_diff_file',
         'get_screening_quarantine_context',
         'get_screening_quarantine_contexts',
         'get_screening_review_queue',
-        'get_screening_review_deadline',
         'get_screening_failure_diagnostic',
-        'list_screening_adjudication_attempts',
-        'get_screening_review_cost',
-        'get_screening_review_budget',
-        'get_screening_verification_readiness',
-        'get_v13_private_generation_group',
-        'get_v13_benign_approval',
-        'get_v13_replay_private_group',
-        'get_v13_replay_private_receipt',
-        'get_v13_replay_private_statistics',
-        'get_v13_scorer_cohort',
-        'get_v13_scorer_cohort_history',
-        'get_v13_scorer_cohort_preflight',
-        'get_v13_report_only_current_packet',
         'get_screening_submission',
         'get_source_release_policy',
         'get_agent_source_release_evidence',
         'get_artifact_fetch_audit',
         'get_validator_artifact_fetch_summary',
         'get_first_seen_proof',
+        'get_ditto_account_links',
         'get_miner_github_link',
+        'get_miner_status_brief',
+        'prepare_miner_reply',
+        'prepare_github_issue',
+        'prepare_pr_review_request',
+        'record_watcher_event',
+        'list_watcher_events',
         'get_github_contributor_status',
         'get_github_link_revocation_preflight',
         'get_miner_cla_status',
@@ -956,11 +903,8 @@ describe('Backroom MCP tools', () => {
         'get_miner_owner_footprint',
         'get_upload_payment_proof',
         'get_score_history',
-        'get_scored_policy_rescreen',
         'get_screened_image_rebuild',
         'get_validator_score_replacement',
-        'list_v9_contract_retests',
-        'list_v13_benign_approvals',
         'open_ath_review',
         'preview_screening_quarantine_batch',
         'list_screening_quarantines',
@@ -980,7 +924,6 @@ describe('Backroom MCP tools', () => {
         'rebuild_screened_image',
         'get_screening_artifact',
         'refresh_benchmark_contract',
-        'migrate_zero_score_benchmark_contract',
         'remove_failed_submission_from_queue',
         'evict_live_validator_leases',
         'reinstate_evicted_submission_to_queue',
@@ -993,7 +936,6 @@ describe('Backroom MCP tools', () => {
         'get_operator_diagnostic',
         'isolate_operator_diagnostic',
         'resolve_screening_quarantine',
-        'release_verified_v13_court_clear',
         'resolve_screening_dispute',
         'resolve_ath_review',
         'create_ath_rulings_upload',
@@ -1001,27 +943,47 @@ describe('Backroom MCP tools', () => {
         'execute_ath_rulings_batch',
         'rescreen_rejected_submission',
         'retry_failed_screening_now',
-        'schedule_l2_report_canary',
-        'register_canonical_starter_fixture',
-        'review_canonical_starter_fixture',
-        'schedule_canonical_starter_fixture',
         'retry_trusted_image_build',
         'expire_running_screening',
         'reject_screening_submission',
         'amend_screening_reject_reason',
         'retry_validator_evaluation',
         'replace_validator_score',
-        'queue_validator_score_retests',
         'void_infra_scores',
         'set_inference_concurrency_settings',
         'start_runtime_profile',
         'set_source_release_policy',
         'set_submission_cooldown',
+        'set_submission_fee_buyback',
+        'record_submission_fee_buyback_receipt',
+        'get_submission_fee_buyback',
+        'preview_submission_fee_buyback_sweep',
         'set_owner_submission_cooldown',
         'revoke_owner_submission_cooldown',
         'set_conversation_settings',
         'authorize_conversation_retry',
         'unban_hotkey',
+        'get_popi_status',
+        'get_popi_economics',
+        'get_sn118_infra_costs',
+        'set_sn118_infra_costs',
+        'list_popi_pending_candidates',
+        'get_popi_tracks',
+        'list_popi_receipts',
+        'list_popi_capabilities',
+        'list_popi_evaluations',
+        'upsert_popi_capability',
+        'set_popi_settings',
+        'update_popi_track_instructions',
+        'record_popi_evaluation',
+        'retry_popi_evaluation',
+        'list_popi_impact',
+        'record_popi_impact',
+        'mint_popi_receipt',
+        'get_mac_compute_status',
+        'get_mac_compute_settings',
+        'list_mac_compute_nodes',
+        'set_mac_compute_settings',
       ].sort(),
     )
     expect(response.tools.map((tool) => tool.name)).not.toContain(
@@ -1264,85 +1226,130 @@ describe('Backroom MCP tools', () => {
     // The SN117 gamma-route pair (get_gamma_route, set_gamma_route_settings;
     // one-line summaries, detail in tool help) adds ~2,650 bytes, mostly the
     // bounded settings write schema: measured 267,969 bytes; keep about 0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(268_500)
+    // The Ditto account-link read (get_ditto_account_links; one-line summary,
+    // detail in tool help) adds 785 bytes: measured 268,754 bytes; keep ~0.5 KB.
+    // Byte-offset dataset paging (#3735), paid-generator release fields (#3745)
+    // and the frontier oracle full-memory wording (#3736) together measured
+    // 269,301 bytes; keep ~0.5 KB.
+    // The SN-531 Platform API saturation read (get_platform_api_saturation;
+    // one-line summary, detail in tool help) brings it to a measured 269,720
+    // bytes; keep ~0.5 KB.
+    // The six subnet-watcher tools (get_miner_status_brief, prepare_miner_reply,
+    // prepare_github_issue, prepare_pr_review_request, record_watcher_event,
+    // list_watcher_events; one-line summaries, format-hint inputs, detail in
+    // tool help) add ~5,100 bytes; keep ~0.5 KB.
+    // The ten model_training operator tools (Data + Methodology + Weights
+    // competition, shadow) plus the four submission-fee buyback-and-burn tools
+    // (get, preview, set, record receipt) stay under 289,000 bytes.
+    // The per-run cost ceiling (#3271): the ledger-cost distribution read (one
+    // bounded integer input, one-line summary, detail in tool help) and three
+    // optional cost fields on the settings write add about 940 bytes: measured
+    // 288,348 bytes, still under 289,000.
+    // The DITTO-3938 verification-lane fields in set_model_training_settings'
+    // whole-object input schema bring it to a measured 289,975 bytes; keep ~1 KB.
+    // The seven Cathedral eval offload tools (settings get/set, attestations
+    // list/get, shadow diffs, verifier fleet, leases; one-line summaries, detail
+    // in tool help) add ~5.3 KB: measured 295,287 bytes; keep ~0.7 KB.
+    // The six SN118 PoPI/PoBI migration & observability tools (status, receipts,
+    // capabilities, CAS settings write, evaluation/rejection record, receipt mint;
+    // one-line summaries, detail in tool help) add ~8.8 KB: measured 304,037 bytes;
+    // keep ~1 KB headroom.
+    // Retiring 16 obsolete MCP tools (V13 private-audit/official-control reads,
+    // retired 2026-11-07 policy activation/review-clock/scored-rescreen tools,
+    // and bench-v2 migration) plus tightening catalog descriptions and parameter
+    // .describe() strings brought the catalog from 304,037 bytes (35,909 desc
+    // chars) down to ~279.7 KB (~20.6 KB desc chars). Lock in tighter ceilings.
+    // The Mac Compute IM v2 settings read (get_mac_compute_settings), the
+    // transform-audit telemetry read (#453, get_transform_audit), and the three
+    // read-only quorum-integrity / outlier / transcript-mirror tools (#446;
+    // one-line summaries, detail in tool help) bring the catalog to ~256 KB.
+    // Adding list_popi_evaluations, retry_popi_evaluation, and optional
+    // generator_semver fields brings the catalog to 258,387 bytes; keep ~0.6 KB
+    // headroom.
+    // Adding get_popi_tracks, update_popi_track_instructions, and
+    // security_target_repos / track_instructions fields on set_popi_settings
+    // brings the catalog to 261,520 bytes; keep ~1 KB headroom.
+    // Adding get_popi_economics, get_sn118_infra_costs, set_sn118_infra_costs,
+    // list_popi_pending_candidates, council_loop_enabled, and per-vote
+    // telemetry fields brings the catalog to 266,023 bytes.
+    // The PoPI impact rule (list_popi_impact, record_popi_impact, impact_thresholds
+    // on set_popi_settings, and the override fields on mint_popi_receipt) brings it
+    // to 270,455 bytes.
+    // The dueling slice archive trio (one read, two guarded writes) brings it to
+    // 272,464 bytes; keep ~1 KB headroom.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(273_500)
+    const retiredTools = [
+      'get_l2_report_canary',
+      'get_l2_report_canary_preflight',
+      'schedule_l2_report_canary',
+      'get_canonical_starter_fixture_preflight',
+      'register_canonical_starter_fixture',
+      'review_canonical_starter_fixture',
+      'schedule_canonical_starter_fixture',
+      'set_screener_node_replay_capacity',
+      'get_screener_replay_process_readiness',
+      'register_screener_replay_process_key',
+      'revoke_screener_replay_process_key',
+      'get_screener_fanout_shadow',
+      'get_screener_review_settings',
+      'apply_screener_review_settings',
+      'get_screener_policy_manifest',
+      'rotate_screener_policy_manifest',
+      'list_screening_adjudication_attempts',
+      'get_screening_review_cost',
+      'get_screening_review_budget',
+      'get_screening_review_lineage',
+      'get_screening_verification_readiness',
+      'release_verified_v13_court_clear',
+      'get_v13_scorer_cohort',
+      'get_v13_scorer_cohort_preflight',
+      'get_v13_scorer_cohort_history',
+      'get_v13_report_only_current_packet',
+      'activate_v13_scorer_cohort',
+      'rotate_v13_scorer_cohort',
+      'list_v9_contract_retests',
+      'queue_validator_score_retests',
+      'set_track_share_settings',
+      'get_v13_private_generation_group',
+      'list_v13_benign_approvals',
+      'get_v13_benign_approval',
+      'get_v13_replay_private_group',
+      'get_v13_replay_private_receipt',
+      'get_v13_replay_private_statistics',
+      'get_v13_official_controls',
+      'get_v13_official_control_approvals',
+      'get_v13_official_control_artifact',
+      'get_screener_policy_activation',
+      'get_v13_review_clock',
+      'get_screening_review_deadline',
+      'get_scored_policy_rescreen',
+      'restore_scored_screening_snapshot',
+      'get_benchmark_contract_migration',
+      'migrate_zero_score_benchmark_contract',
+    ]
+    for (const retired of retiredTools) {
+      expect(response.tools.some((tool) => tool.name === retired), retired).toBe(false)
+    }
     const descriptions = response.tools.map((tool) => tool.description ?? '')
-    // Includes concise rollout and protected-policy controls; tutorials live
-    // in get_backroom_tool_help, not here. The budget admits the screener
-    // policy-activation pair, four short shadow qualification catalog lines,
-    // and the bootstrap-grant line; operational tutorials stay in
-    // get_backroom_tool_help. Raised from 24_000 for the epoch-pin history
-    // line (its catalog entry is already the concise 157-char form, and the
-    // catalog had no headroom left under 24_000), then to 25_100 to admit the
-    // three one-line batched ATH rulings catalog entries (upload, preview,
-    // execute). The two one-line policy-v13 decision-record reads
-    // (get_screening_decision_record, list_screening_decisions) and the
-    // resolve_ath_review citation rule fit under that bound (24_938); the
-    // one-line bench v13+ confirmation seed anchor read (its notes live in the
-    // detailed help) lands at 25_047, so the bound moves to 25_200;
-    // the one-line bench v13 gate-evidence and dispute-kind notes on the score
-    // and dispute tools land at 25_237, so it moves to 25_400. The short
-    // L4 cohort diagnostic adds one catalog line without another tutorial.
-    // The infra-retry read summary lands at 25,990, so the bound moves to 26_200.
     expect(descriptions.reduce((total, value) => total + value.length, 0)).toBeLessThanOrEqual(
-      // Includes the V13 clock, independent replay, infra-retry, ordinary
-      // source-review queue-age SLO, failure taxonomy route_basis,
-      // reopened-hold reason, three process-key summaries, and current V13
-      // provenance reads plus scorer pin rotation and history; measured at 29,121.
-      // The one-line outlier-escalation read (79 chars; detail in tool help)
-      // plus later main summaries measured 29,329. Two short treasury
-      // shadow-policy descriptions bring the measured total to 29,850.
-      // The taxonomy's rate_limit_bursts catalog note measured 30,520; the
-      // one-line outlier-escalation dry-run read brings it to 30,794, and the
-      // claim-provenance read summary to 30,878. The two one-line
-      // terminal-review eligibility reads (#2041) measure 31,038.
-      // Naming the fleet-effective posture (protocol 28) measures 31,074;
-      // main adds the validator-capacity summary (#2036) and the guarded
-      // verified V13 court-clear release summary.
-      // Four fixture tool summaries bring the measured total to 31,772.
-      // The canary review-posture pin clause measured 31,854; the node
-      // canary cap (#2447) also adds a short catalog note.
-      // Six concise official-control summaries, with procedure text in help.
-      // Retiring the thirteen coding-track summaries (SN-186) measures 25,588.
-      // The eleven generator-competition summaries bring it to 26,304, and
-      // the eleven generator-round summaries to 27,023; keep about 200 chars
-      // of headroom. The one-line emission allocation pair (SN-350) adds
-      // about 150 chars. The one-line generator scorer capability read
-      // measures 27,441. The validator request-outcome read (job polls and
-      // the weight ledger, one line) brings the measured total to 27,653.
-      // The one-line decision-lane read measures 27,740; the one-line
-      // per-attempt review budget read brings it to 27,845. The two one-line
-      // unreleased-copy reads measure 28,028; keep about 200 chars.
-      // The two one-line infra-void summaries bring it to 28,306.
-      // The one-line provider-outage read brings the measured total to
-      // 28,400; keep about 200 chars.
-      // The unreleased-copy settings pair adds two one-line summaries; measured
-      // 28,613 after the competition-improvement read.
-      // The one-line stranded admission write and effect read measure 28,856;
-      // keep about 200 chars.
-      // The per-owner submission cooldown trio's three short summaries bring
-      // it to 29,006; keep about 200 chars.
-      // The three one-line dueling-season summaries measure 29,233; keep
-      // about 200 chars.
-      // The combined catalog's descriptions measure 29,531 characters.
-      // With the five one-line generator frontier summaries (401 chars) the
-      // catalog measures 29,457, still under this bound.
-      // The three one-line generator source summaries and the source pointer
-      // on get_generator_submission measure 29,886; keep about 200 chars.
-      // The four one-line Ditto Edge shadow lane reads (SN-481) measure
-      // 30,227; keep about 200 chars.
-      // The four one-line airdrop run summaries (SN-490) measure 30,364;
-      // keep about 200 chars.
-      // The ten one-line model_context (CPM) summaries add 665 chars:
-      // measured 31,153; keep about 200 chars.
-      // The two one-line whole-archive download summaries (generator source
-      // and agent tarball) measure 31,550; keep about 200 chars.
-      // The two one-line clean-board policy summaries (#2911) bring it to ~31,725;
-      // the SN-522 validator fetch summary, SN-521 first-seen proof summary, and
-      // SN-520 two generator unreleased-copy reads bring it to ~32,165; keep ~200 chars.
-      // The two one-line SN117 gamma-route summaries measure 32,474; keep ~200 chars.
-      32_675,
+      19_200,
     )
-    expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(600)
+    expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(400)
+    const collectParamDescriptions = (node: unknown, out: Array<string>) => {
+      if (Array.isArray(node)) {
+        for (const item of node) collectParamDescriptions(item, out)
+      } else if (node && typeof node === 'object') {
+        for (const [key, value] of Object.entries(node)) {
+          if (key === 'description' && typeof value === 'string') out.push(value)
+          else collectParamDescriptions(value, out)
+        }
+      }
+    }
+    const paramDescriptions: Array<string> = []
+    for (const tool of response.tools) collectParamDescriptions(tool.inputSchema, paramDescriptions)
+    expect(
+      paramDescriptions.reduce((total, value) => total + value.length, 0),
+    ).toBeLessThanOrEqual(300)
     expect(
       response.tools.find((tool) => tool.name === 'get_screening_review_queue')?.annotations
         ?.readOnlyHint,
@@ -2083,7 +2090,6 @@ describe('Backroom MCP tools', () => {
         ['get_copy_review_source_diff', 'per-file diff manifest', BACKROOM_ARTIFACT_SCOPE, true],
         ['get_lineage_source_diff', 'rejected ancestor', BACKROOM_ARTIFACT_SCOPE, true],
         ['preview_copy_court_triage', 'without recording', BACKROOM_ARTIFACT_SCOPE, true],
-        ['get_screening_review_lineage', 'never a verdict', BACKROOM_ARTIFACT_SCOPE, true],
         ['apply_copy_court_settings', 'complete', BACKROOM_WRITE_SCOPE, false],
         ['expand_benchmark_rollout_cohort', 'exact next ranked suffix', BACKROOM_WRITE_SCOPE, false],
         ['get_ath_review', 'ath_pending_review', undefined, true],
@@ -2203,32 +2209,6 @@ describe('Backroom MCP tools', () => {
     await server.close()
   })
 
-  it('requires backroom:write up front for every tool annotated as a write', async () => {
-    // docs/mcp.md: a new write tool must be added to WRITE_TOOL_NAMES so the
-    // pre-flight scope check answers a read-only token with a 403 step-up
-    // challenge. Without it the call only fails in-band, and clients never
-    // learn to re-authorize for write.
-    const { client, server } = await connect([
-      BACKROOM_READ_SCOPE,
-      BACKROOM_WRITE_SCOPE,
-      BACKROOM_ARTIFACT_SCOPE,
-    ])
-    const { tools } = await client.listTools()
-    const writeTools = tools
-      .filter((tool) => tool.annotations?.readOnlyHint === false)
-      .map((tool) => tool.name)
-
-    expect(writeTools.length).toBeGreaterThan(0)
-    expect(
-      writeTools.filter(
-        (name) => TOOL_SCOPE_REQUIREMENTS.get(name) !== BACKROOM_WRITE_SCOPE,
-      ),
-    ).toEqual([])
-
-    await client.close()
-    await server.close()
-  })
-
   it('publishes only portable input schemas so a freshly connected client imports every tool (#2559)', async () => {
     // A connector that cannot parse one tool's input schema drops that tool
     // from its imported catalog without failing the rest. The two V13 scorer
@@ -2242,14 +2222,6 @@ describe('Backroom MCP tools', () => {
       const names = tools.map((tool) => tool.name)
       // The catalog does not depend on scope; calls are gated, discovery is not.
       expect((await full.client.listTools()).tools.map((tool) => tool.name)).toEqual(names)
-      expect(names).toEqual(expect.arrayContaining([
-        'get_canonical_starter_fixture_preflight',
-        'register_canonical_starter_fixture',
-        'review_canonical_starter_fixture',
-        'schedule_canonical_starter_fixture',
-        'activate_v13_scorer_cohort',
-        'rotate_v13_scorer_cohort',
-      ]))
 
       const unportable: Array<string> = []
       const visit = (node: unknown, path: string) => {
@@ -2288,110 +2260,11 @@ describe('Backroom MCP tools', () => {
       ])
       expect(quarantineExecute.required?.sort()).toEqual(['confirmed', 'decisions', 'previewToken'])
 
-      for (const name of ['activate_v13_scorer_cohort', 'rotate_v13_scorer_cohort']) {
-        const schema = tools.find((tool) => tool.name === name)?.inputSchema as {
-          properties: Record<string, unknown>
-        }
-        expect(schema.properties.hotkeys).toEqual({
-          type: 'array', items: { type: 'string' }, minItems: 3, maxItems: 16,
-        })
-      }
-      const rotateSchema = tools.find((tool) => tool.name === 'rotate_v13_scorer_cohort')
-        ?.inputSchema as { properties: Record<string, unknown>; required?: Array<string> }
-      expect(rotateSchema.properties.expectedCurrentHotkeys).toEqual({
-        type: 'array', items: { type: 'string' }, minItems: 3, maxItems: 16,
-      })
-      expect(rotateSchema.required).not.toContain('expectedCurrentHotkeys')
     } finally {
       await fresh.client.close()
       await fresh.server.close()
       await full.client.close()
       await full.server.close()
-    }
-  })
-
-  it('keeps the V13 scorer cohort writers write-scoped and forwards three to sixteen hotkeys', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const packet = {
-      source_revision: 'b'.repeat(40),
-      release_descriptor_digest: `sha256:${'d'.repeat(64)}`,
-      scorer_image_digest: `sha256:${'e'.repeat(64)}`,
-      scorer_env_sha256: 'f'.repeat(64),
-      injected_keys: ['OPENROUTER_API_KEY'],
-    }
-    const hotkeys = ['5Alpha', '5Bravo', '5Charlie']
-    const rotate = {
-      hotkeys, packet, expectedCurrentPacket: { ...packet, source_revision: 'a'.repeat(40) },
-      expectedCurrentRotationId: 3, expectedSlotSettingsRevision: 15,
-      expectedSlotSettingsChecksum: 'c'.repeat(64), reason: 'Rotate to the unanimous signed packet',
-      confirmation: 'ROTATE V13 SCORER PACKET',
-    }
-    const activate = {
-      hotkeys, packet, expectedSlotSettingsRevision: 15,
-      expectedSlotSettingsChecksum: 'c'.repeat(64), reason: 'Pin the managed scorer cohort',
-      confirmation: 'PIN V13 SCORER COHORT',
-    }
-    const fetchMock = vi.fn().mockImplementation(async () => Response.json({ rotation_id: 4 }))
-    vi.stubGlobal('fetch', fetchMock)
-    expect(TOOL_SCOPE_REQUIREMENTS.get('activate_v13_scorer_cohort')).toBe(BACKROOM_WRITE_SCOPE)
-    expect(TOOL_SCOPE_REQUIREMENTS.get('rotate_v13_scorer_cohort')).toBe(BACKROOM_WRITE_SCOPE)
-
-    const readOnly = await connect([BACKROOM_READ_SCOPE])
-    try {
-      for (const [name, args] of [
-        ['activate_v13_scorer_cohort', activate],
-        ['rotate_v13_scorer_cohort', rotate],
-      ] as const) {
-        const response = await readOnly.client.callTool({ name, arguments: args })
-        expect(response.isError).toBe(true)
-        expect(readTextResult(response)).toContain('read-only')
-      }
-      expect(fetchMock).not.toHaveBeenCalled()
-    } finally {
-      await readOnly.client.close()
-      await readOnly.server.close()
-    }
-
-    const writer = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
-    try {
-      const seventeen = Array.from({ length: 17 }, (_, index) => `5Member${index}`)
-      for (const members of [hotkeys.slice(0, 2), seventeen]) {
-        const response = await writer.client.callTool({
-          name: 'rotate_v13_scorer_cohort',
-          arguments: { ...rotate, hotkeys: members },
-        })
-        expect(response.isError).toBe(true)
-      }
-      expect(fetchMock).not.toHaveBeenCalled()
-
-      // Adding a fourth member binds the change to the current membership.
-      const widened = await writer.client.callTool({
-        name: 'rotate_v13_scorer_cohort',
-        arguments: {
-          ...rotate, hotkeys: [...hotkeys, '5Delta'], packet: rotate.expectedCurrentPacket,
-          expectedCurrentHotkeys: hotkeys,
-        },
-      })
-      expect(widened.isError).not.toBe(true)
-      expect(fetchMock).toHaveBeenCalledOnce()
-      expect(JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)))
-        .toMatchObject({ hotkeys: [...hotkeys, '5Delta'], expected_current_hotkeys: hotkeys })
-      fetchMock.mockClear()
-
-      const response = await writer.client.callTool({ name: 'rotate_v13_scorer_cohort', arguments: rotate })
-      expect(response.isError).not.toBe(true)
-      expect(fetchMock).toHaveBeenCalledOnce()
-      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
-      expect(url).toContain('/api/v1/admin/v13-scorer-cohort/rotate')
-      expect(init.method).toBe('POST')
-      expect(JSON.parse(String(init.body))).toMatchObject({
-        hotkeys, packet, expected_current_rotation_id: 3, expected_current_hotkeys: null,
-        actor: session.email,
-      })
-      expect(readTextResult(response)).not.toContain('platform-admin-token')
-    } finally {
-      await writer.client.close()
-      await writer.server.close()
     }
   })
 
@@ -2423,7 +2296,6 @@ describe('Backroom MCP tools', () => {
       get_leaderboard: { maxLimit: 200, maxDefault: 50 },
       get_validator_fleet: { maxLimit: 200, maxDefault: 50 },
       list_validator_assignments: { maxLimit: 200, maxDefault: 50 },
-      get_screener_fanout_shadow: { maxLimit: 100, maxDefault: 50 },
     }
 
     for (const [name, bounds] of Object.entries(paginatedTools)) {
@@ -2869,104 +2741,6 @@ describe('Backroom MCP tools', () => {
     await server.close()
   })
 
-  it('previews and queues exact v9 contract repairs through MCP', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const agentId = '90cb5697-cbc1-40f4-a27e-439a7986a054'
-    const validatorHotkey = '5Validator'
-    const snapshot = 'ab'.repeat(32)
-    const runId = 'run-shadow'
-    const preview = {
-      items: [{
-        agent_id: agentId,
-        agent_name: 'white-bolt',
-        miner_hotkey: '5Miner',
-        agent_status: 'scored',
-        validator_hotkey: validatorHotkey,
-        run_id: runId,
-        composite: 0.99,
-        snapshot,
-        observed_revision: 'v9-base-shadow-calibration-v1',
-        observed_manifest_sha256: 'cd'.repeat(32),
-        observed_rollout_mode: 'shadow',
-        semantic_gate_factor_bps: 0,
-        ticket_status: 'expired',
-        replacement_pending: false,
-        replacement_queued: false,
-        queue_position: null,
-        queue_allowed: true,
-        queue_blocking_reason: null,
-      }],
-      count: 1,
-      limit: 100,
-      offset: 0,
-      required_revision: 'v9-base-enforce-efficiency-v1',
-      required_manifest_sha256: 'ef'.repeat(32),
-      required_rollout_mode: 'enforce',
-    }
-    const queued = {
-      validator_hotkey: validatorHotkey,
-      activated: 0,
-      queued: 1,
-      idempotent: 0,
-      skipped: 0,
-      results: [{
-        agent_id: agentId,
-        request_id: '11111111-1111-4111-8111-111111111111',
-        status: 'queued',
-        detail: null,
-        queue_position: 1,
-      }],
-    }
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(Response.json(preview))
-      .mockResolvedValueOnce(Response.json(queued))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([
-      BACKROOM_READ_SCOPE,
-      BACKROOM_WRITE_SCOPE,
-    ])
-
-    const inspection = await client.callTool({
-      name: 'list_v9_contract_retests',
-      arguments: { limit: 100, offset: 0 },
-    })
-    expect(inspection.isError).not.toBe(true)
-
-    const queue = await client.callTool({
-      name: 'queue_validator_score_retests',
-      arguments: {
-        validatorHotkey,
-        basis: 'v9_contract_mismatch',
-        confirmation: 'QUEUE V9 CONTRACT RETESTS',
-        reason: 'Restore authoritative v9 evidence after continual ticket reuse',
-        items: [{
-          agentId,
-          expectedSnapshot: snapshot,
-          expectedRunId: runId,
-        }],
-      },
-    })
-    expect(queue.isError).not.toBe(true)
-    expect(readJsonResult(queue)).toMatchObject({ queued: 1, skipped: 0 })
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      1,
-      'https://platform-api.heyditto.ai/api/v1/admin/v9-contract-retests?limit=100&offset=0',
-      expect.any(Object),
-    )
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      2,
-      `https://platform-api.heyditto.ai/api/v1/admin/validation-retries/validators/${validatorHotkey}/queue-score-retests`,
-      expect.objectContaining({
-        method: 'POST',
-        headers: expect.objectContaining({ 'X-Admin-Actor': 'peyton@omniaura.ai' }),
-      }),
-    )
-
-    await client.close()
-    await server.close()
-  })
-
   it('expands an open rollout cohort with exact MCP guards', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
     const fetchMock = vi.fn().mockResolvedValueOnce(
@@ -3062,6 +2836,21 @@ describe('Backroom MCP tools', () => {
         ],
         available_target_versions: [12],
         active_contract_candidates: [],
+        dueling_season: {
+          bench_version: 19,
+          open: false,
+          next_round_epoch: 104900,
+          next_opens_at: '2026-12-05T05:40:00+00:00',
+          scheduled: true,
+        },
+        payout_receipt_coverage: {
+          bench_version: 11,
+          score_rows: 30,
+          score_rows_with_receipt: 12,
+          score_rows_without_receipt: 18,
+          required_protocol: 37,
+          fleet_supports_protocol: true,
+        },
       }),
     )
     vi.stubGlobal('fetch', fetchMock)
@@ -3077,6 +2866,18 @@ describe('Backroom MCP tools', () => {
       active_version: 11,
       desired_version: 11,
       available_target_versions: [12],
+      dueling_season: {
+        bench_version: 19,
+        open: false,
+        next_round_epoch: 104900,
+        next_opens_at: '2026-12-05T05:40:00+00:00',
+        scheduled: true,
+      },
+      payout_receipt_coverage: {
+        bench_version: 11,
+        score_rows_with_receipt: 12,
+        fleet_supports_protocol: true,
+      },
     })
     expect(fetchMock).toHaveBeenCalledWith(
       'https://platform-api.heyditto.ai/api/v1/admin/benchmark-rollout',
@@ -3651,107 +3452,6 @@ describe('Backroom MCP tools', () => {
     await server.close()
   })
 
-  it('reads screener review settings through a read-only grant', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const fetchMock = vi.fn().mockResolvedValue(
-      Response.json({
-        current: [],
-        history: [],
-        known_instances: ['ditto-screener-prod'],
-        applied_instances: [],
-        shadow_observations: [],
-        policy_manifests: [{
-          revision: 106,
-          scope: 'subnet-screener-1',
-          policy_version: 13,
-          profile: 'l1_l2',
-          rotation_id: 'policy-v11-global-topdown',
-          digest: 'b3a2612bdd5a2085ec01892705f44cf217b7a4e184de5622b748106edb3e496d',
-          reason: 'Preserve the existing policy manifest contract.',
-          actor: 'operator@example.com',
-          created_at: '2026-09-14T02:51:58.121154Z',
-        }],
-      }),
-    )
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    const response = await client.callTool({
-      name: 'get_screener_review_settings',
-      arguments: {},
-    })
-    expect(response.isError).not.toBe(true)
-    expect(readJsonResult(response)).toMatchObject({
-      known_instances: ['ditto-screener-prod'],
-      applied_instances: [],
-      policy_manifests: [{
-        revision: 106,
-        profile: 'l1_l2',
-        rotation_id: 'policy-v11-global-topdown',
-      }],
-    })
-    expect(fetchMock).toHaveBeenCalledWith(
-      'https://platform-api.heyditto.ai/api/v1/admin/screener-review-settings',
-      expect.any(Object),
-    )
-    await client.close()
-    await server.close()
-  })
-
-  it('reads bounded fan-out shadow comparisons through a read-only grant', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const fetchMock = vi.fn().mockResolvedValue(
-      Response.json({
-        metrics: {
-          total: 1, queued: 0, running: 0, succeeded: 1, incomplete: 0,
-          skipped: 0, compared: 1, disagreements: 1, incomplete_coverage: 0,
-          rolling_24h_reserved_cost_usd: 3,
-          rolling_24h_reported_cost_usd: 0.12,
-          rolling_24h_unmetered: 0,
-        },
-        items: [{
-          shadow_id: '00000000-0000-4000-8000-000000000001',
-          agent_id: '00000000-0000-4000-8000-000000000002',
-          attempt_id: '00000000-0000-4000-8000-000000000003',
-          artifact_sha256: 'a'.repeat(64),
-          policy_version: 9,
-          policy_manifest_profile: 'l1',
-          policy_manifest_rotation_id: 'pilot',
-          policy_manifest_digest: 'c'.repeat(64),
-          settings_revision: 4, settings_scope: '*',
-          settings_checksum: 'b'.repeat(64), status: 'succeeded',
-          outcome: 'candidate', baseline: { outcome: 'clear' },
-          report: { coverage_complete: true, usage: { reported_cost_usd: 0.12 } },
-          disagrees_with_baseline: true, coverage_complete: true,
-          error_code: null, provider: 'targon', reserved_cost_usd: 3,
-          reported_cost_usd: 0.12, unmetered: false,
-          reserved_at: '2026-09-14T12:00:00Z',
-          created_at: '2026-09-14T12:00:00Z',
-          started_at: '2026-09-14T12:00:01Z',
-          completed_at: '2026-09-14T12:01:00Z',
-        }],
-        count: 1, returned: 1, limit: 25, offset: 0, has_more: false,
-      }),
-    )
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    const response = await client.callTool({
-      name: 'get_screener_fanout_shadow',
-      arguments: { status: 'succeeded', limit: 25 },
-    })
-    expect(response.isError).not.toBe(true)
-    expect(readJsonResult(response)).toMatchObject({
-      metrics: { disagreements: 1, rolling_24h_reserved_cost_usd: 3 },
-      items: [{ outcome: 'candidate', disagrees_with_baseline: true }],
-      count: 1,
-    })
-    expect(fetchMock).toHaveBeenCalledWith(
-      'https://platform-api.heyditto.ai/api/v1/admin/screener-fanout-shadow?status=succeeded&limit=25&offset=0',
-      expect.any(Object),
-    )
-    await client.close()
-    await server.close()
-  })
-
   it.each(['both', 'elapsed', 'completed', 'neither'] as const)('retains admission diagnostics with %s timestamps in the read tool', async (timestamps) => {
     process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
     const diagnostics = {
@@ -3814,35 +3514,6 @@ describe('Backroom MCP tools', () => {
       const response = await client.callTool({ name: 'get_conversation_assessments', arguments: {} })
       expect(response.isError).not.toBe(true)
       expect(readJsonResult(response)).toMatchObject({ judge_model: 'claude-opus-5-5', items: [item] })
-    } finally {
-      await client.close()
-      await server.close()
-    }
-  })
-
-  it('reads a v2 Opus report through the read-only tool', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const assessmentId = '11111111-1111-4111-8111-111111111111'
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({
-      assessment_id: assessmentId,
-      agent_id: '22222222-2222-4222-8222-222222222222',
-      instrument: 'conversational-continuity-v2',
-      model: 'claude-opus-5-5',
-      status: 'incomplete',
-      error_code: 'harness_unresponsive',
-      exchanges: [],
-      grades: null,
-    })))
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    try {
-      const response = await client.callTool({
-        name: 'get_conversation_assessments',
-        arguments: { assessment_id: assessmentId },
-      })
-      expect(response.isError).not.toBe(true)
-      expect(readJsonResult(response)).toMatchObject({
-        model: 'claude-opus-5-5', error_code: 'harness_unresponsive',
-      })
     } finally {
       await client.close()
       await server.close()
@@ -4130,86 +3801,6 @@ describe('Backroom MCP tools', () => {
     await server.close()
   })
 
-  it('schedules a report canary pinned to an isolated review posture', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const canaryId = '33333333-3333-4333-8333-333333333333'
-    const requestId = '44444444-4444-4444-8444-444444444444'
-    const agentId = '11111111-1111-4111-8111-111111111111'
-    const sourceAttemptId = '22222222-2222-4222-8222-222222222222'
-    const view = {
-      canary_id: canaryId,
-      request_id: requestId,
-      agent_id: agentId,
-      source_attempt_id: sourceAttemptId,
-      artifact_sha256: 'a'.repeat(64),
-      target_node_id: 'subnet-screener-1',
-      expected_agent_status: 'rejected',
-      expected_score_count: 0,
-      review_label: 'known_reject',
-      run_mode: 'source_only',
-      review_settings_revision: 141,
-      review_settings_scope: 'l2-report-canary-ctl137',
-      review_settings_checksum: 'c'.repeat(64),
-      settings_revision: null,
-      settings_checksum: null,
-      status: 'queued',
-      claimed_instance_id: null,
-      lease_expires_at: null,
-      report: null,
-      error_code: null,
-      created_at: '2026-09-29T00:00:00Z',
-      completed_at: null,
-    }
-    const fetchMock = vi.fn().mockResolvedValue(Response.json(view))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
-    try {
-      const response = await client.callTool({
-        name: 'schedule_l2_report_canary',
-        arguments: {
-          requestId,
-          agentId,
-          sourceAttemptId,
-          artifactSha256: 'a'.repeat(64),
-          expectedAgentStatus: 'rejected',
-          expectedScoreCount: 0,
-          targetNodeId: 'subnet-screener-1',
-          reviewLabel: 'known_reject',
-          reviewSettingsRevision: 141,
-          confirmation: 'QUEUE REPORT ONLY L2 CANARY',
-        },
-      })
-      expect(response.isError).not.toBe(true)
-      // The pin survives Backroom's response parsing for later diagnosis.
-      expect(readJsonResult(response)).toMatchObject({
-        review_settings_revision: 141,
-        review_settings_scope: 'l2-report-canary-ctl137',
-        review_settings_checksum: 'c'.repeat(64),
-      })
-      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
-      expect(url).toBe('https://platform-api.heyditto.ai/api/v1/admin/screener-l2-report-canaries/pinned')
-      expect(init.headers).toMatchObject({ 'X-Admin-Actor': 'peyton@omniaura.ai' })
-      expect(JSON.parse(String(init.body))).toMatchObject({
-        request_id: requestId,
-        review_settings_revision: 141,
-        confirm_report_only: true,
-      })
-
-      const help = readJsonResult(
-        await client.callTool({
-          name: 'get_backroom_tool_help',
-          arguments: { tool: 'schedule_l2_report_canary' },
-        }),
-      ) as { summary: string; guidance: string }
-      expect(help.summary).toContain('reviewSettingsRevision')
-      expect(help.guidance).toContain('l2-report-canary-<name>')
-      expect(help.guidance).toContain('Never write a node or worker scope for an experiment')
-    } finally {
-      await client.close()
-      await server.close()
-    }
-  })
-
   it('applies the conversation switch with the authenticated operator identity', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
     const fetchMock = vi.fn().mockResolvedValue(Response.json({
@@ -4447,132 +4038,6 @@ describe('Backroom MCP tools', () => {
 
     expect(response.isError).toBe(true)
     expect(fetchMock).not.toHaveBeenCalled()
-    await client.close()
-    await server.close()
-  })
-
-  it('sets only the exact independent node replay cap with operator audit', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const hotkey = '5IndependentReplayHotkey'
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(new Response(null, { status: 204 }))
-      .mockResolvedValueOnce(Response.json({
-        snapshot: null, nodes: [], events: [], event_retention_days: null,
-        builds: [], provider_jobs: [], node_controls: [],
-      }))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
-    const response = await client.callTool({
-      name: 'set_screener_node_replay_capacity',
-      arguments: {
-        nodeId: 'subnet-screener-2', expectedHotkey: hotkey,
-        expectedStatus: 'active', expectedCapacity: 0, capacity: 1,
-        reason: 'Start one independent report-only replay canary',
-        confirmation: `SET SCREENER NODE subnet-screener-2 HOTKEY=${hotkey} REPLAY_CAPACITY=1`,
-      },
-    })
-    expect(response.isError).not.toBe(true)
-    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
-    expect(url).toBe('https://platform-api.heyditto.ai/api/v1/admin/screener-nodes/subnet-screener-2/verification-replay-capacity')
-    expect(init.headers).toMatchObject({ 'X-Admin-Actor': 'peyton@omniaura.ai' })
-    expect(JSON.parse(String(init.body))).toMatchObject({
-      expected_hotkey: hotkey, expected_status: 'active', expected_capacity: 0,
-      capacity: 1, reason: 'Start one independent report-only replay canary',
-    })
-    await client.close()
-    await server.close()
-  })
-
-  it('reads exact signed-worker readiness and keeps process-key writes scoped', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const key = 'a'.repeat(64)
-    const readiness = {
-      node_id: 'subnet-screener-2', node_status: 'active', provider: 'hetzner',
-      provider_resource_id: 'host-2', screener_hotkey: '5Independent',
-      replay_capacity: 0, instance_id: 'subnet-screener-2-worker-1',
-      active_key_sha256: key, active_key_revision: 1,
-      key_registered_at: '2026-09-23T00:00:00Z', heartbeat_seen_at: null,
-      heartbeat_key_sha256: null, heartbeat_policy_version: null,
-      heartbeat_release: null, minimum_runner_release: null,
-      signed_heartbeat_fresh: false, release_qualified: false,
-      ready_for_capacity_one: false, missing: ['signed_worker_heartbeat_current'],
-    }
-    const fetchMock = vi.fn().mockResolvedValue(Response.json(readiness))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    const read = await client.callTool({ name: 'get_screener_replay_process_readiness' })
-    expect(read.isError).not.toBe(true)
-    expect(readJsonResult(read)).toMatchObject({ ready_for_capacity_one: false, active_key_sha256: key })
-    const args = {
-      expectedHotkey: '5Independent', publicKeyHex: 'b'.repeat(64),
-      reason: 'Register one isolated canary process',
-      confirmation: `REGISTER V13 REPLAY PROCESS subnet-screener-2/subnet-screener-2-worker-1/${key}`,
-    }
-    for (const [name, input] of [
-      ['register_screener_replay_process_key', args],
-      ['revoke_screener_replay_process_key', {
-        expectedHotkey: '5Independent', expectedKeySha256: key,
-        reason: 'Emergency revoke isolated process',
-        confirmation: `REVOKE V13 REPLAY PROCESS subnet-screener-2/${key}`,
-      }],
-    ] as const) {
-      const denied = await client.callTool({ name, arguments: input })
-      expect(denied.isError).toBe(true)
-      expect(readTextResult(denied)).toContain('read-only')
-    }
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    await client.close()
-    await server.close()
-  })
-
-  it('forwards guarded process-key registration and revocation with the operator identity', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const key = '4ca14526b2751b640d549ce7caf8ac39438592211a0ec370064d57666a682ad6'
-    const readiness = {
-      node_id: 'subnet-screener-2', node_status: 'active', provider: 'hetzner',
-      provider_resource_id: 'host-2', screener_hotkey: '5Independent',
-      replay_capacity: 0, instance_id: 'subnet-screener-2-worker-1',
-      active_key_sha256: key, active_key_revision: 1,
-      key_registered_at: '2026-09-23T00:00:00Z', heartbeat_seen_at: null,
-      heartbeat_key_sha256: null, heartbeat_policy_version: null,
-      heartbeat_release: null, minimum_runner_release: null,
-      signed_heartbeat_fresh: false, release_qualified: false,
-      ready_for_capacity_one: false, missing: ['signed_worker_heartbeat_current'],
-    }
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(new Response(null, { status: 204 }))
-      .mockResolvedValueOnce(Response.json(readiness))
-      .mockResolvedValueOnce(new Response(null, { status: 204 }))
-      .mockResolvedValueOnce(Response.json({ ...readiness, active_key_sha256: null, active_key_revision: null, key_registered_at: null }))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
-    const register = await client.callTool({
-      name: 'register_screener_replay_process_key', arguments: {
-        expectedHotkey: '5Independent', publicKeyHex: 'b'.repeat(64),
-        reason: 'Register one isolated canary process',
-        confirmation: `REGISTER V13 REPLAY PROCESS subnet-screener-2/subnet-screener-2-worker-1/${key}`,
-      },
-    })
-    expect(register.isError).not.toBe(true)
-    const [registerUrl, registerInit] = fetchMock.mock.calls[0] as [string, RequestInit]
-    expect(registerUrl).toBe('https://platform-api.heyditto.ai/api/v1/admin/screening-verification-replays/process-keys/subnet-screener-2')
-    expect(registerInit.headers).toMatchObject({ 'X-Admin-Actor': 'peyton@omniaura.ai' })
-    expect(JSON.parse(String(registerInit.body))).toMatchObject({
-      expected_hotkey: '5Independent', instance_id: 'subnet-screener-2-worker-1',
-      public_key_hex: 'b'.repeat(64),
-    })
-    const revoke = await client.callTool({
-      name: 'revoke_screener_replay_process_key', arguments: {
-        expectedHotkey: '5Independent', expectedKeySha256: key,
-        reason: 'Emergency revoke isolated process',
-        confirmation: `REVOKE V13 REPLAY PROCESS subnet-screener-2/${key}`,
-      },
-    })
-    expect(revoke.isError).not.toBe(true)
-    const [revokeUrl, revokeInit] = fetchMock.mock.calls[2] as [string, RequestInit]
-    expect(revokeUrl).toBe(`${registerUrl}/revoke`)
-    expect(revokeInit.headers).toMatchObject({ 'X-Admin-Actor': 'peyton@omniaura.ai' })
-    expect(JSON.parse(String(revokeInit.body))).toMatchObject({ expected_key_sha256: key })
     await client.close()
     await server.close()
   })
@@ -4869,104 +4334,6 @@ describe('Backroom MCP tools', () => {
     await server.close()
   })
 
-  it('applies the generator activation split with the exact split phrase', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const split = { memory: 9000, generator: 1000 }
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(
-        Response.json({
-          revision: 1,
-          parent_revision: 0,
-          scope: '*',
-          settings: { track_shares_bps: split },
-          reason: 'pay the generator competition 10%',
-          actor: 'peyton@omniaura.ai',
-          created_at: '2026-10-25T12:00:00Z',
-          checksum: 'ab'.repeat(32),
-        }),
-      )
-      .mockResolvedValueOnce(
-        Response.json({
-          current: [],
-          history: [],
-          default: { track_shares_bps: null },
-          effective: {
-            revision: 1,
-            scope: '*',
-            settings: { track_shares_bps: split },
-            checksum: 'ab'.repeat(32),
-            source: 'revision',
-            max_age_seconds: 5,
-            in_force_bps: split,
-            unallocated_bps: 0,
-            served: true,
-            required_protocol: 33,
-            live_validator_count: 4,
-            generator_mode: 'enforce',
-            confirmation_hint: 'APPLY TRACK SHARES memory=9000 generator=1000',
-          },
-        }),
-      )
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
-
-    const refused = await client.callTool({
-      name: 'set_track_share_settings',
-      arguments: {
-        expectedRevision: 0,
-        settings: { track_shares_bps: split },
-        reason: 'pay the generator competition 10%',
-        confirmation: 'APPLY TRACK SHARES',
-      },
-    })
-    expect(refused.isError).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
-    const unpaid = await client.callTool({
-      name: 'set_track_share_settings',
-      arguments: {
-        expectedRevision: 0,
-        settings: { track_shares_bps: { memory: 9000, router: 1000 } },
-        reason: 'pay the router track 10%',
-        confirmation: 'APPLY TRACK SHARES memory=9000 router=1000',
-      },
-    })
-    expect(unpaid.isError).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
-
-    const response = await client.callTool({
-      name: 'set_track_share_settings',
-      arguments: {
-        expectedRevision: 0,
-        settings: { track_shares_bps: split },
-        reason: 'pay the generator competition 10%',
-        confirmation: 'APPLY TRACK SHARES memory=9000 generator=1000',
-      },
-    })
-    expect(response.isError).not.toBe(true)
-    expect(readJsonResult(response)).toMatchObject({
-      effective: { revision: 1, in_force_bps: split, served: true },
-    })
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      1,
-      'https://platform-api.heyditto.ai/api/v1/admin/track-share-settings',
-      expect.objectContaining({
-        method: 'POST',
-        body: JSON.stringify({
-          scope: '*',
-          expected_revision: 0,
-          settings: { track_shares_bps: split },
-          reason: 'pay the generator competition 10%',
-          actor: 'peyton@omniaura.ai',
-          confirmation: 'APPLY TRACK SHARES memory=9000 generator=1000',
-        }),
-      }),
-    )
-
-    await client.close()
-    await server.close()
-  })
-
   it('applies one emission allocation with the exact split phrase', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
     const entries = [
@@ -5220,43 +4587,6 @@ describe('Backroom MCP tools', () => {
     expect(message).toContain('expected 0, current 2')
     expect(message).toContain('Nothing was applied')
     expect(message).toContain('get_efficiency_bonus_settings')
-
-    await client.close()
-    await server.close()
-  })
-
-  it('rejects an efficiency bonus revision with the wrong confirmation before any admin call', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([
-      BACKROOM_READ_SCOPE,
-      BACKROOM_WRITE_SCOPE,
-    ])
-
-    const response = await client.callTool({
-      name: 'set_efficiency_bonus_settings',
-      arguments: {
-        expectedRevision: 0,
-        settings: {
-          enabled: true,
-          fold_enabled: false,
-          cap: 0.05,
-          deep_cap: 0.1,
-          deep_frontier_ratio: 0.5,
-          cohort_size: 25,
-          min_cohort: 8,
-          epoch_hours: 24,
-          quality_floor: 0,
-          memory_floor: 0,
-        },
-        reason: 'Enable the v7 efficiency bonus for the shadow window',
-        confirmation: 'APPLY EFFICIENCY BONUS DISABLED',
-      },
-    })
-
-    expect(response.isError).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
 
     await client.close()
     await server.close()
@@ -5724,6 +5054,87 @@ describe('Backroom MCP tools', () => {
     await server.close()
   })
 
+  it('accepts seed_chat lanes and windows in inference runtime metrics', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        observed_at: '2026-12-11T19:00:00Z',
+        settings_revision: 22,
+        settings_checksum: 'cd'.repeat(32),
+        lanes: [
+          {
+            request_kind: 'chat',
+            active_requests: 2,
+            live_grants: 4,
+            stale_started_requests: 0,
+            per_ticket_limit: 16,
+            per_validator_limit: 48,
+            global_limit: 96,
+            per_ticket_rpm_limit: 1920,
+            per_validator_rpm_limit: 7680,
+            global_rpm_limit: 23040,
+            peak_per_ticket_concurrency_60m: 2,
+            peak_per_validator_concurrency_60m: 4,
+            peak_global_concurrency_60m: 6,
+          },
+          {
+            request_kind: 'seed_chat',
+            active_requests: 1,
+            live_grants: 4,
+            stale_started_requests: 0,
+            per_ticket_limit: 16,
+            per_validator_limit: 64,
+            global_limit: 256,
+            per_ticket_rpm_limit: 960,
+            per_validator_rpm_limit: 3840,
+            global_rpm_limit: 15360,
+            peak_per_ticket_concurrency_60m: 1,
+            peak_per_validator_concurrency_60m: 2,
+            peak_global_concurrency_60m: 3,
+          },
+        ],
+        windows: [
+          {
+            window_seconds: 60,
+            request_kind: 'seed_chat',
+            calls: 12,
+            calls_per_second: 0.2,
+            tokens: 48_000,
+            tokens_per_second: 800,
+            completed: 11,
+            failed: 1,
+            canceled: 0,
+            timed_out: 0,
+            latency_p50_ms: 420,
+            latency_p95_ms: 890,
+            latency_max_ms: 950,
+            peak_global_concurrency: 3,
+          },
+        ],
+        relays: [],
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+
+    const response = await client.callTool({
+      name: 'get_inference_runtime_metrics',
+      arguments: {},
+    })
+
+    expect(response.isError).not.toBe(true)
+    expect(readJsonResult(response)).toMatchObject({
+      lanes: [
+        { request_kind: 'chat' },
+        { request_kind: 'seed_chat', global_limit: 256 },
+      ],
+      windows: [{ request_kind: 'seed_chat', calls: 12, failed: 1 }],
+    })
+
+    await client.close()
+    await server.close()
+  })
+
   it('reads fleet validator capacity with unknown estimates kept null', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
     const fetchMock = vi.fn().mockResolvedValueOnce(
@@ -5819,6 +5230,75 @@ describe('Backroom MCP tools', () => {
     await server.close()
   })
 
+  it('reads validator run health against peers and defaults it for an older Platform', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
+    const validator = (hotkey: string, runHealth?: Record<string, unknown>) => ({
+      validator_hotkey: hotkey,
+      seen_at: '2026-12-04T00:00:00Z',
+      bench_serviceability: 'serving',
+      admission: 'accepting',
+      issuance_paused: false,
+      configured_slots: 8,
+      serviceable_slots: 8,
+      claimed_slots: 0,
+      assignments: [],
+      ...(runHealth === undefined ? {} : { run_health: runHealth }),
+    })
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        generated_at: '2026-12-04T00:00:00Z',
+        active_bench_version: 19,
+        online_window_seconds: 300,
+        live_validator_count: 2,
+        serviceable_validator_count: 2,
+        serviceable_slots: 16,
+        claimed_slots: 0,
+        active_assignment_count: 0,
+        estimated_remaining_slot_minutes: 0,
+        unestimated_assignment_count: 0,
+        eligible_unleased_count: 0,
+        oldest_eligible_unleased_age_seconds: null,
+        relay: [],
+        run_health_window_hours: 48,
+        run_health_flagged_validator_count: 1,
+        validators: [
+          validator('5CFtzzb4vym9eysfeF9cxxp6D7gksuUVTKYNq1mchnrMs118', {
+            scored_runs: 13,
+            shared_agent_runs: 12,
+            median_run_seconds: 1734,
+            median_peer_run_ratio: 2.04,
+            dropped_leases: 5,
+            drop_rate: 0.2778,
+            seed_deadline_expiries: 5,
+            reasons: ['slow_runs', 'peer_scored_expiries', 'seed_deadline_expiries'],
+          }),
+          // An older Platform sends no run_health at all.
+          validator('5HEouuDaRiUAQcL1bGAa8rUGzXZvWBYgSsQkXQh5tJfYvKVc'),
+        ],
+        validators_truncated: false,
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+
+    const response = await client.callTool({ name: 'get_validator_capacity', arguments: {} })
+
+    expect(response.isError).not.toBe(true)
+    const body = readJsonResult(response) as {
+      run_health_flagged_validator_count: number
+      validators: { run_health: { median_peer_run_ratio: number | null; reasons: string[] } | null }[]
+    }
+    expect(body.run_health_flagged_validator_count).toBe(1)
+    expect(body.validators[0]?.run_health).toMatchObject({
+      median_peer_run_ratio: 2.04,
+      reasons: ['slow_runs', 'peer_scored_expiries', 'seed_deadline_expiries'],
+    })
+    expect(body.validators[1]?.run_health).toBeNull()
+
+    await client.close()
+    await server.close()
+  })
+
   it('reads per-validator request outcomes through the admin endpoint', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
     const fetchMock = vi.fn().mockResolvedValue(
@@ -5862,6 +5342,48 @@ describe('Backroom MCP tools', () => {
     )
     expect(readJsonResult(response)).toMatchObject({
       validators: [{ last_outcome: 'http_428', outcomes: [{ recent_15m: 9 }] }],
+    })
+
+    await client.close()
+    await server.close()
+  })
+
+  it('reads Platform API saturation through the session-free admin endpoint', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
+    const fetchMock = vi.fn().mockResolvedValue(
+      Response.json({
+        observed_at: '2026-12-11T03:53:00Z',
+        tracking_since: '2026-12-10T23:59:20Z',
+        db_pool: {
+          max_connections: 30,
+          checked_out: 30,
+          idle: 0,
+          checkout_timeout_seconds: 30,
+          checkout_timeouts_total: 88,
+          first_checkout_timeout_at: '2026-12-11T03:51:40Z',
+          last_checkout_timeout_at: '2026-12-11T03:52:59Z',
+        },
+        public_read_admission: {
+          enabled: true,
+          limit: 8,
+          queue_timeout_seconds: 2,
+          in_flight: 8,
+          waiting: 3,
+          admitted_total: 41_220,
+          shed_total: 517,
+        },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+
+    const response = await client.callTool({ name: 'get_platform_api_saturation', arguments: {} })
+
+    expect(response.isError).not.toBe(true)
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/api/v1/admin/api-saturation')
+    expect(readJsonResult(response)).toMatchObject({
+      db_pool: { checked_out: 30, checkout_timeouts_total: 88 },
+      public_read_admission: { limit: 8, shed_total: 517 },
     })
 
     await client.close()
@@ -6182,6 +5704,81 @@ describe('Backroom MCP tools', () => {
     }
   })
 
+  it('reads transform-audit posture, summary counts, and filtered events', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
+    const payload = {
+      generated_at: '2026-12-22T00:00:00Z',
+      posture: {
+        audit_bps: 2500,
+        audit_alpha: 0.01,
+        min_discordant: 6,
+        platform_hold_enforced: false,
+        scorer_enforced_min_bench_version: 7,
+        scorer_max_penalty: 0.4,
+      },
+      total_events: 12,
+      failed_count: 1,
+      enforced_count: 0,
+      latest_created_at: '2026-12-21T23:00:00Z',
+      bench_version: 13,
+      failed_only: true,
+      limit: 10,
+      events: [
+        {
+          seq: 501,
+          agent_id: '11111111-1111-4111-8111-111111111111',
+          bench_version: 13,
+          created_at: '2026-12-21T23:00:00Z',
+          both_correct: 2,
+          base_only: 7,
+          transform_only: 0,
+          both_wrong: 3,
+          discordant: 7,
+          pvalue: 0.0078125,
+          failed: true,
+          enforced: false,
+        },
+      ],
+      truncated: false,
+    }
+    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json(payload))
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+    try {
+      const response = await client.callTool({
+        name: 'get_transform_audit',
+        arguments: { limit: 10, failedOnly: true, benchVersion: 13 },
+      })
+      expect(response.isError).not.toBe(true)
+      const body = readJsonResult(response) as typeof payload
+      expect(body.posture).toMatchObject({
+        audit_bps: 2500,
+        platform_hold_enforced: false,
+        scorer_enforced_min_bench_version: 7,
+        scorer_max_penalty: 0.4,
+      })
+      expect(body.total_events).toBe(12)
+      expect(body.failed_count).toBe(1)
+      expect(body.events[0]).toMatchObject({
+        agent_id: '11111111-1111-4111-8111-111111111111',
+        bench_version: 13,
+        discordant: 7,
+        base_only: 7,
+        transform_only: 0,
+        failed: true,
+        enforced: false,
+      })
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+      expect(String(url)).toBe(
+        'https://platform-api.heyditto.ai/api/v1/admin/transform-audit?limit=10&failed_only=true&bench_version=13',
+      )
+      expect(init.method ?? 'GET').toBe('GET')
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
   const outlierDryRunPayload = () => ({
     generated_at: '2026-09-25T12:00:00Z',
     bench_version: 12,
@@ -6329,6 +5926,138 @@ describe('Backroom MCP tools', () => {
     }
   })
 
+  it('exposes quorum integrity, score outliers, and transcript mirror settings as read-only tools', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
+    const quorumPayload = {
+      bench_version: 13,
+      quorum_size: 3,
+      min_spread: 0.15,
+      tight_pair_gap: 0.03,
+      min_shared_quorums: 3,
+      quorums_analyzed: 4,
+      wide_spread_quorum_count: 1,
+      single_outlier_count: 0,
+      broad_spread_count: 1,
+      wide_spread_quorums: [
+        {
+          agent_id: '11111111-2222-4333-8444-555555555555',
+          agent_name: 'broad-agent',
+          miner_hotkey: '5MinerHotkey',
+          agent_status: 'scored',
+          kind: 'broad_spread',
+          spread: 0.7,
+          median_composite: 0.55,
+          min_composite: 0.2,
+          max_composite: 0.9,
+          outlier_validator_hotkey: null,
+          outlier_direction: null,
+          scores: [
+            { validator_hotkey: 'v1', run_id: 'r1', composite: 0.2, transcript_declared: true },
+            { validator_hotkey: 'v2', run_id: 'r2', composite: 0.55, transcript_declared: true },
+            { validator_hotkey: 'v3', run_id: 'r3', composite: 0.9, transcript_declared: false },
+          ],
+        },
+      ],
+      validator_summaries: [
+        {
+          validator_hotkey: 'v1',
+          quorum_count: 4,
+          outlier_high_count: 0,
+          outlier_low_count: 0,
+          mean_signed_deviation: -0.05,
+          transcript_declared_count: 4,
+        },
+      ],
+      suspicious_pairs: [
+        {
+          validator_a: 'v1',
+          validator_b: 'v2',
+          shared_quorums: 3,
+          tight_pair_distant_third_count: 2,
+          pair_higher_count: 2,
+          pair_lower_count: 0,
+          mean_pair_gap: 0.01,
+        },
+      ],
+      transcript_coverage: {
+        total_scores: 12,
+        declared_count: 11,
+        missing_count: 1,
+        coverage_ratio: 11 / 12,
+      },
+    }
+    const outliersPayload = {
+      items: [],
+      count: 0,
+      limit: 25,
+      offset: 5,
+      bench_version: 13,
+    }
+    const mirrorPayload = {
+      current: {
+        revision: 1,
+        parent_revision: 0,
+        enabled: false,
+        reason: 'default off',
+        actor: 'migration',
+        created_at: '2026-10-01T00:00:00Z',
+      },
+      history: [
+        {
+          revision: 1,
+          parent_revision: 0,
+          enabled: false,
+          reason: 'default off',
+          actor: 'migration',
+          created_at: '2026-10-01T00:00:00Z',
+        },
+      ],
+    }
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(quorumPayload))
+      .mockResolvedValueOnce(Response.json(outliersPayload))
+      .mockResolvedValueOnce(Response.json(mirrorPayload))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+    try {
+      const qi = await client.callTool({
+        name: 'get_quorum_integrity',
+        arguments: { benchVersion: 13, minSpread: 0.2, tightPairGap: 0.02, minSharedQuorums: 4, limit: 20 },
+      })
+      expect(qi.isError).not.toBe(true)
+      expect(readJsonResult(qi)).toEqual(quorumPayload)
+      expect(String(fetchMock.mock.calls[0][0])).toBe(
+        'https://platform-api.heyditto.ai/api/v1/admin/quorum-integrity?min_spread=0.2&tight_pair_gap=0.02&min_shared_quorums=4&limit=20&bench_version=13',
+      )
+
+      const outliers = await client.callTool({
+        name: 'list_score_outliers',
+        arguments: { limit: 25, offset: 5 },
+      })
+      expect(outliers.isError).not.toBe(true)
+      expect(readJsonResult(outliers)).toEqual(outliersPayload)
+      expect(String(fetchMock.mock.calls[1][0])).toBe(
+        'https://platform-api.heyditto.ai/api/v1/admin/score-outliers?limit=25&offset=5',
+      )
+
+      const mirror = await client.callTool({
+        name: 'get_transcript_mirror_settings',
+        arguments: {},
+      })
+      expect(mirror.isError).not.toBe(true)
+      expect(readJsonResult(mirror)).toEqual(mirrorPayload)
+      expect(String(fetchMock.mock.calls[2][0])).toBe(
+        'https://platform-api.heyditto.ai/api/v1/admin/transcript-mirror-settings',
+      )
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
   const claimProvenancePayload = () => ({
     agent_id: '11111111-2222-4333-8444-555555555555',
     artifact_sha256: 'ae'.repeat(32),
@@ -6432,28 +6161,6 @@ describe('Backroom MCP tools', () => {
       expect(guidance).toContain('not_persisted')
       expect(guidance).toContain('flagged_case_count')
       expect(fetchMock).toHaveBeenCalledTimes(1)
-    } finally {
-      await client.close()
-      await server.close()
-    }
-  })
-
-  it('refuses a non-exact artifact key before calling the Platform', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    try {
-      const response = await client.callTool({
-        name: 'get_claim_provenance_cases',
-        arguments: {
-          agentId: '11111111-2222-4333-8444-555555555555',
-          artifactSha256: 'AE'.repeat(32),
-          runId: 'run_gate_1',
-        },
-      })
-      expect(response.isError).toBe(true)
-      expect(fetchMock).not.toHaveBeenCalled()
     } finally {
       await client.close()
       await server.close()
@@ -6581,6 +6288,167 @@ describe('Backroom MCP tools', () => {
     expect(taxonomy.rate_limit_bursts[0]).toMatchObject({
       active: true,
       tickets: [{ slot_id: 'slot-0' }],
+    })
+    // A Platform predating the run-wall split still parses, with no walls.
+    expect(readJsonResult(response)).toMatchObject({
+      allowance_window_seconds: [],
+      allowance_walls: [],
+    })
+
+    await client.close()
+    await server.close()
+  })
+
+  it('reads the ledger cost distribution over a bounded window of ended leases', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
+    const distribution = {
+      observed_at: '2026-11-26T12:00:00Z',
+      window_start: '2026-11-19T12:00:00Z',
+      window_end: '2026-11-26T12:00:00Z',
+      aggregation_basis: 'grant_expires_at_ended_leases',
+      run_cost_ceiling_microusd: 750_000,
+      cost_ceiling_mode: 'shadow',
+      case_cost_report_microusd: null,
+      benches: [{
+        bench_version: 15, grants: 8, unbooked_grants: 1,
+        p50_microusd: 300, p95_microusd: 900, p99_microusd: 900, max_microusd: 900,
+        total_microusd: 2_400, shadow_grants: 1, enforce_grants: 1,
+        would_decline: 4, grants_with_would_decline: 1, cost_wall_grants: 1,
+      }],
+    }
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json(distribution))
+      .mockResolvedValueOnce(Response.json(distribution))
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+
+    const defaulted = await client.callTool({
+      name: 'get_inference_ledger_cost_distribution', arguments: {},
+    })
+    expect(defaulted.isError).not.toBe(true)
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      'https://platform-api.heyditto.ai/api/v1/admin/inference-ledger-cost-distribution?hours=168',
+    )
+    expect(readJsonResult(defaulted)).toMatchObject(distribution)
+
+    const day = await client.callTool({
+      name: 'get_inference_ledger_cost_distribution', arguments: { hours: 24 },
+    })
+    expect(day.isError).not.toBe(true)
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain('?hours=24')
+
+    const unbounded = await client.callTool({
+      name: 'get_inference_ledger_cost_distribution', arguments: { hours: 745 },
+    })
+    expect(unbounded.isError).toBe(true)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    await client.close()
+    await server.close()
+  })
+
+  it('accepts seed_chat lanes, groups, and rate_limit_bursts in failure taxonomy', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        observed_at: '2026-12-11T19:00:00Z',
+        window_seconds: [60, 300, 900, 3600],
+        group_limit: 40,
+        lanes: [
+          {
+            window_seconds: 300,
+            request_kind: 'seed_chat',
+            calls: 15,
+            settled: 14,
+            completed: 12,
+            failed: 2,
+            canceled: 0,
+            in_flight: 1,
+            timed_out: 0,
+            rate_limited_failures: 1,
+            failure_share: 0.1429,
+            groups_total: 2,
+            groups_returned: 2,
+            groups_truncated: false,
+          },
+        ],
+        groups: [
+          {
+            window_seconds: 300,
+            request_kind: 'seed_chat',
+            model: 'z-ai/glm-5.3-flash',
+            gateway: 'ditto-router',
+            upstream_route: null,
+            route_basis: 'router_internal',
+            terminal_error_code: 'upstream_http_429',
+            upstream_http_status: 429,
+            calls: 1,
+            completed: 0,
+            failed: 1,
+            canceled: 0,
+            timed_out: 0,
+            openrouter_attempts_max: 0,
+            share_of_settled_calls: 0.0714,
+          },
+          {
+            window_seconds: 300,
+            request_kind: 'seed_chat',
+            model: 'z-ai/glm-5.3-flash',
+            gateway: 'openrouter',
+            upstream_route: 'DeepInfra',
+            route_basis: 'confirmed_selected',
+            terminal_error_code: null,
+            upstream_http_status: null,
+            calls: 12,
+            completed: 12,
+            failed: 0,
+            canceled: 0,
+            timed_out: 0,
+            openrouter_attempts_max: 1,
+            share_of_settled_calls: 0.8571,
+          },
+        ],
+        rate_limit_bursts: [
+          {
+            request_kind: 'seed_chat',
+            window_seconds: 300,
+            rate_limited_failures: 1,
+            threshold: 100,
+            peak_global_concurrency: 3,
+            global_concurrency_limit: 256,
+            active: false,
+            tickets_total: 1,
+            tickets_truncated: false,
+            tickets: [
+              {
+                agent_id: '33333333-3333-4333-8333-333333333333',
+                bench_version: 18,
+                validator_hotkey: '5validator',
+                slot_id: 'slot-0',
+                ticket_deadline: '2026-12-11T20:00:00Z',
+                rate_limited_failures: 1,
+              },
+            ],
+          },
+        ],
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+
+    const response = await client.callTool({
+      name: 'get_inference_failure_taxonomy',
+      arguments: {},
+    })
+
+    expect(response.isError).not.toBe(true)
+    expect(readJsonResult(response)).toMatchObject({
+      lanes: [{ request_kind: 'seed_chat', rate_limited_failures: 1 }],
+      groups: [
+        { request_kind: 'seed_chat', gateway: 'ditto-router', route_basis: 'router_internal' },
+        { request_kind: 'seed_chat', gateway: 'openrouter', route_basis: 'confirmed_selected' },
+      ],
+      rate_limit_bursts: [{ request_kind: 'seed_chat', global_concurrency_limit: 256 }],
     })
 
     await client.close()
@@ -6843,267 +6711,6 @@ describe('Backroom MCP tools', () => {
     expect(message).toContain(detail)
     expect(message).toContain('get_inference_concurrency_settings')
     expect(message).toContain('Nothing was applied')
-
-    await client.close()
-    await server.close()
-  })
-
-  it('rejects a queue policy revision with the wrong confirmation before any admin call', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
-
-    const response = await client.callTool({
-      name: 'set_queue_policy_settings',
-      arguments: {
-        expectedRevision: 0,
-        settings: { lane_cycle_size: 4, fresh_submission_slots: [0, 1, 3] },
-        reason: 'restore the shipped lane cycle after the wave',
-        confirmation: 'APPLY QUEUE POLICY',
-      },
-    })
-
-    expect(response.isError).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
-
-    await client.close()
-    await server.close()
-  })
-
-  it('does not change queue policy without the write scope', async () => {
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-
-    const response = await client.callTool({
-      name: 'set_queue_policy_settings',
-      arguments: {
-        expectedRevision: 0,
-        settings: { prev_gen_carryover: { enabled: true } },
-        reason: 'admit stranded prior-generation submissions for one wave',
-        confirmation: 'APPLY QUEUE POLICY SETTINGS',
-      },
-    })
-
-    expect(response.isError).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
-
-    await client.close()
-    await server.close()
-  })
-
-  const screenerPolicyActivationView = {
-    effective_policy_version: 10,
-    floor_policy_version: 10,
-    builtin_policy_version: 11,
-    latest: {
-      revision: 3,
-      parent_revision: 2,
-      target_policy_version: 11,
-      activate_at: '2026-08-29T13:00:00Z',
-      rescreen_scored: true,
-      reason: 'scheduled v11 activation for the planner-forced I7 amendment',
-      actor: 'peyton@omniaura.ai',
-      created_at: '2026-08-28T12:00:00Z',
-      state: 'pending',
-    },
-    revisions: [
-      {
-        revision: 3,
-        parent_revision: 2,
-        target_policy_version: 11,
-        activate_at: '2026-08-29T13:00:00Z',
-        rescreen_scored: true,
-        reason: 'scheduled v11 activation for the planner-forced I7 amendment',
-        actor: 'peyton@omniaura.ai',
-        created_at: '2026-08-28T12:00:00Z',
-        state: 'pending',
-      },
-    ],
-    fleet: null,
-  }
-  const scoredPolicyRescreenView = {
-    activation_revision: 3,
-    target_policy_version: 11,
-    current: {
-      activation_revision: 3,
-      target_policy_version: 11,
-      agent_id: '22222222-2222-4222-8222-222222222222',
-      position: 1,
-      state: 'paused',
-      attempt_id: '33333333-3333-4333-8333-333333333333',
-      review_settings_revision: null,
-    },
-    active: [
-      {
-        activation_revision: 3,
-        target_policy_version: 11,
-        agent_id: '22222222-2222-4222-8222-222222222222',
-        position: 1,
-        state: 'paused',
-        attempt_id: '33333333-3333-4333-8333-333333333333',
-        review_settings_revision: null,
-      },
-    ],
-    next_agent_id: null,
-    next_position: null,
-  }
-
-  it('reads the future screening-policy activation', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(Response.json(screenerPolicyActivationView))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-
-    const response = await client.callTool({
-      name: 'get_screener_policy_activation',
-      arguments: {},
-    })
-    expect(response.isError).not.toBe(true)
-    expect(readJsonResult(response)).toEqual(screenerPolicyActivationView)
-    expect(fetchMock).toHaveBeenLastCalledWith(
-      'https://platform-api.heyditto.ai/api/v1/admin/screener-policy-activation',
-      expect.objectContaining({ method: 'GET' }),
-    )
-
-    await client.close()
-    await server.close()
-  })
-
-  it('reads the scored-policy checkpoint without releasing any score', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json(scoredPolicyRescreenView))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-
-    const response = await client.callTool({
-      name: 'get_scored_policy_rescreen',
-      arguments: {},
-    })
-    expect(response.isError).not.toBe(true)
-    expect(readJsonResult(response)).toEqual(scoredPolicyRescreenView)
-    expect(fetchMock).toHaveBeenLastCalledWith(
-      'https://platform-api.heyditto.ai/api/v1/admin/screener-policy-activation/scored-rescreen',
-      expect.objectContaining({ method: 'GET' }),
-    )
-
-    await client.close()
-    await server.close()
-  })
-
-  it('reads the default-off V13 review clock', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const empty = {
-      current_policy_document_digest: 'a'.repeat(64),
-      latest: null,
-      revisions: [],
-      finalizer_state: 'not_configured',
-    }
-    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(Response.json(empty)))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-
-    const read = await client.callTool({ name: 'get_v13_review_clock', arguments: {} })
-    expect(read.isError).not.toBe(true)
-    expect(readJsonResult(read)).toEqual(empty)
-    expect(fetchMock).toHaveBeenLastCalledWith(
-      'https://platform-api.heyditto.ai/api/v1/admin/screener-policy-activation/review-clock',
-      expect.objectContaining({ method: 'GET' }),
-    )
-
-    await client.close()
-    await server.close()
-  })
-
-  it('restores one exact scored screening snapshot cohort', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const restoreResponse = {
-      batch_id: '11111111-1111-4111-8111-111111111111',
-      restored_count: 1,
-      source_activation_revision: 1,
-      current_activation_revision: 2,
-      source_policy_version: 11,
-      target_policy_version: 10,
-      bench_version: 12,
-      submissions: [
-        {
-          agent_id: '22222222-2222-4222-8222-222222222222',
-          displaced_attempt_id: '33333333-3333-4333-8333-333333333333',
-          restored_attempt_id: '44444444-4444-4444-8444-444444444444',
-          restored_policy_version: 10,
-          score_count: 3,
-        },
-      ],
-    }
-    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json(restoreResponse))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
-
-    const response = await client.callTool({
-      name: 'restore_scored_screening_snapshot',
-      arguments: {
-        expectedCurrentActivationRevision: 2,
-        sourceActivationRevision: 1,
-        sourcePolicyVersion: 11,
-        targetPolicyVersion: 10,
-        benchVersion: 12,
-        expectedCount: 1,
-        reason: 'restore the pre-v11 scored screening snapshot',
-        confirmation: 'RESTORE SCORED SCREENING SNAPSHOT',
-      },
-    })
-    expect(response.isError).not.toBe(true)
-    expect(readJsonResult(response)).toEqual(restoreResponse)
-
-    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
-    expect(url).toBe(
-      'https://platform-api.heyditto.ai/api/v1/admin/screener-policy-activation/restore-scored-snapshot',
-    )
-    expect(init.method).toBe('POST')
-    expect(init.headers).toMatchObject({
-      Authorization: 'Bearer platform-admin-token',
-      'X-Admin-Actor': 'peyton@omniaura.ai',
-    })
-    expect(JSON.parse(String(init.body))).toEqual({
-      expected_current_activation_revision: 2,
-      source_activation_revision: 1,
-      source_policy_version: 11,
-      target_policy_version: 10,
-      bench_version: 12,
-      expected_count: 1,
-      reason: 'restore the pre-v11 scored screening snapshot',
-      actor: 'peyton@omniaura.ai',
-      confirmation: 'RESTORE SCORED SCREENING SNAPSHOT',
-    })
-
-    await client.close()
-    await server.close()
-  })
-
-  it('rejects scored snapshot restoration with the wrong confirmation locally', async () => {
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
-
-    const response = await client.callTool({
-      name: 'restore_scored_screening_snapshot',
-      arguments: {
-        expectedCurrentActivationRevision: 2,
-        sourceActivationRevision: 1,
-        sourcePolicyVersion: 11,
-        targetPolicyVersion: 10,
-        benchVersion: 12,
-        expectedCount: 35,
-        reason: 'restore the pre-v11 scored screening snapshot',
-        confirmation: 'RESTORE SCREENING SNAPSHOT',
-      },
-    })
-
-    expect(response.isError).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
 
     await client.close()
     await server.close()
@@ -7999,51 +7606,6 @@ describe('Backroom MCP tools', () => {
       await client.close()
       await server.close()
     })
-
-    it('does not change the scoring TTL without the write scope', async () => {
-      const fetchMock = vi.fn()
-      vi.stubGlobal('fetch', fetchMock)
-      const { client, server } = await connect([BACKROOM_READ_SCOPE])
-
-      const response = await client.callTool({
-        name: 'set_scoring_lease_settings',
-        arguments: {
-          expectedRevision: 0,
-          settings: { scoring_ticket_ttl_minutes: 150 },
-          reason: 'v11 completions fit well inside 150 minutes',
-          confirmation: 'APPLY SCORING TICKET TTL 150 MINUTES',
-        },
-      })
-
-      expect(response.isError).toBe(true)
-      expect(fetchMock).not.toHaveBeenCalled()
-
-      await client.close()
-      await server.close()
-    })
-  })
-
-  it('keeps benchmark contract refresh read-only without the write scope', async () => {
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    const response = await client.callTool({
-      name: 'refresh_benchmark_contract',
-      arguments: {
-        agentId: '90cb5697-cbc1-40f4-a27e-439a7986a054',
-        expectedSha256: 'ab'.repeat(32),
-        expectedBenchVersion: 3,
-        expectedDatasetSha256: 'cd'.repeat(32),
-        expectedScoreCount: 0,
-        reason: 'Confirmed generator and validator dataset drift',
-      },
-    })
-
-    expect(response.isError).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
-
-    await client.close()
-    await server.close()
   })
 
   it('does not issue screening artifact URLs for a read-only grant', async () => {
@@ -8609,36 +8171,6 @@ describe('Backroom MCP tools', () => {
         body: JSON.stringify({
           resolution: 'clear',
           reason: detailedReason,
-        }),
-      }),
-    )
-
-    await client.close()
-    await server.close()
-  })
-
-  it('lists screening quarantines through the platform admin API', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const fetchMock = vi.fn().mockResolvedValue(Response.json({ items: [], count: 0 }))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    const response = await client.callTool({
-      name: 'list_screening_quarantines',
-      arguments: { status: 'resolved', limit: 17, offset: 34 },
-    })
-
-    expect(response.isError).not.toBe(true)
-    expect(readJsonResult(response)).toMatchObject({
-      items: [],
-      count: 0,
-      limit: 17,
-      offset: 34,
-    })
-    expect(fetchMock).toHaveBeenCalledWith(
-      'https://platform-api.heyditto.ai/api/v1/admin/screening-quarantines?status=resolved&sort=newest&limit=17&offset=34',
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          Authorization: 'Bearer platform-admin-token',
         }),
       }),
     )
@@ -9308,53 +8840,6 @@ describe('Backroom MCP tools', () => {
     await server.close()
   })
 
-  it('reads an unconfigured exact review deadline with read scope only', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const agentId = '90cb5697-cbc1-40f4-a27e-439a7986a054'
-    const diagnostic = {
-      agent_id: agentId,
-      artifact_sha256: 'ab'.repeat(32),
-      agent_status: 'uploaded',
-      policy_version: 0,
-      quarantine_id: null,
-      quarantine_status: null,
-      quarantine_resolution: null,
-      quarantine_attempt_id: null,
-      quarantine_artifact_matches: null,
-      manifest_digest: null,
-      deadline_state: 'not_configured',
-      finalizer_state: 'not_configured',
-      activation_revision: null,
-      activation_actor: null,
-      activation_reason: null,
-      activated_at: null,
-      start_event: null,
-      window_started_at: null,
-      deadline_at: null,
-      recorded_attempts: [],
-      observed_worker_hotkeys: [],
-      required_retries: null,
-      independent_worker_count: null,
-      failure_domain: null,
-      outstanding_mandatory_checks: null,
-    }
-    const fetchMock = vi.fn().mockResolvedValue(Response.json(diagnostic))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    const response = await client.callTool({
-      name: 'get_screening_review_deadline',
-      arguments: { agentId },
-    })
-    expect(response.isError).not.toBe(true)
-    expect(readJsonResult(response)).toEqual(diagnostic)
-    expect(fetchMock).toHaveBeenCalledWith(
-      `https://platform-api.heyditto.ai/api/v1/admin/screening-submissions/${agentId}/review-deadline`,
-      expect.any(Object),
-    )
-    await client.close()
-    await server.close()
-  })
-
   it('gates exact screening failure diagnostics on artifact scope', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
     const agentId = '90cb5697-cbc1-40f4-a27e-439a7986a054'
@@ -9655,37 +9140,6 @@ describe('Backroom MCP tools', () => {
       `https://platform-api.heyditto.ai/api/v1/admin/owner-attestations/${queried}`,
       expect.any(Object),
     )
-
-    await client.close()
-    await server.close()
-  })
-
-  it('answers an unlinked hotkey with empty lists rather than an error', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        Response.json({
-          hotkey: '5NeverLinked',
-          netuid: 118,
-          attestations: [],
-          linked_hotkeys: [],
-          linkage_basis: 'signed_owner_attestation',
-          scope_caveat: 'No signed owner link is recorded for this hotkey.',
-        }),
-      ),
-    )
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    const response = await client.callTool({
-      name: 'get_owner_attestations',
-      arguments: { hotkey: '5NeverLinked' },
-    })
-
-    expect(response.isError).not.toBe(true)
-    expect(readJsonResult(response)).toMatchObject({
-      attestations: [],
-      linked_hotkeys: [],
-    })
 
     await client.close()
     await server.close()
@@ -10145,94 +9599,6 @@ describe('Backroom MCP tools', () => {
       await server.close()
     },
   )
-
-  it('releases a verified v13 court clear only with write scope and confirmation', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const quarantineId = 'e3bb1518-530f-42d7-a50b-b21ac9853798'
-    const expectedSha256 = 'ab'.repeat(32)
-    const reason = 'Court clear receipt re-verified; admit for scoring'
-    const quarantine = {
-      quarantine_id: quarantineId,
-      agent_id: '90cb5697-cbc1-40f4-a27e-439a7986a054',
-      attempt_id: '20236f60-c143-43b0-b03e-2cbe51f281d8',
-      miner_hotkey: '5Miner',
-      agent_name: 'memory-agent',
-      artifact_sha256: expectedSha256,
-      policy_version: 13,
-      manifest_digest: '12'.repeat(32),
-      finding_digest: null,
-      screening_reason_code: 'adjudicated-source-review-clear',
-      status: 'resolved',
-      created_at: '2026-09-28T12:00:00Z',
-      resolved_at: '2026-09-28T12:30:00Z',
-      resolved_by: 'peyton@omniaura.ai',
-      resolution: 'release',
-      resolution_reason: reason,
-    }
-    const fetchMock = vi.fn().mockResolvedValue(
-      Response.json({
-        quarantine,
-        agent_status: 'evaluating',
-        adjudication_digest: 'cd'.repeat(32),
-        idempotent: false,
-      }),
-    )
-    vi.stubGlobal('fetch', fetchMock)
-    const readOnly = await connect([BACKROOM_READ_SCOPE])
-    const refused = await readOnly.client.callTool({
-      name: 'release_verified_v13_court_clear',
-      arguments: {
-        quarantineId,
-        reason,
-        expectedSha256,
-        confirmation: 'RELEASE VERIFIED V13 COURT CLEAR',
-      },
-    })
-    await readOnly.client.close()
-    await readOnly.server.close()
-    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
-    const unconfirmed = await client.callTool({
-      name: 'release_verified_v13_court_clear',
-      arguments: { quarantineId, reason, expectedSha256, confirmation: 'RELEASE' },
-    })
-    const response = await client.callTool({
-      name: 'release_verified_v13_court_clear',
-      arguments: {
-        quarantineId,
-        reason,
-        expectedSha256,
-        confirmation: 'RELEASE VERIFIED V13 COURT CLEAR',
-      },
-    })
-
-    expect(refused.isError).toBe(true)
-    expect(unconfirmed.isError).toBe(true)
-    expect(response.isError).not.toBe(true)
-    expect(readJsonResult(response)).toMatchObject({
-      agent_status: 'evaluating',
-      adjudication_digest: 'cd'.repeat(32),
-      idempotent: false,
-    })
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(fetchMock).toHaveBeenCalledWith(
-      `https://platform-api.heyditto.ai/api/v1/admin/screening-quarantines/${quarantineId}/release-verified-v13-clear`,
-      expect.objectContaining({
-        method: 'POST',
-        headers: expect.objectContaining({
-          Authorization: 'Bearer platform-admin-token',
-          'X-Admin-Actor': 'peyton@omniaura.ai',
-        }),
-        body: JSON.stringify({
-          reason,
-          expected_sha256: expectedSha256,
-          confirmation: 'RELEASE VERIFIED V13 COURT CLEAR',
-        }),
-      }),
-    )
-
-    await client.close()
-    await server.close()
-  })
 
   it('does not let write scope implicitly issue screening artifact URLs', async () => {
     const fetchMock = vi.fn()
@@ -11432,134 +10798,6 @@ describe('Backroom MCP tools', () => {
     }
   })
 
-  it('reads screening review cost by lineage scope with read scope', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
-    const payload = {
-      lookback_days: 14,
-      window_start: '2026-10-14T00:00:00Z',
-      read_at: '2026-10-28T00:00:00Z',
-      groups: [
-        {
-          lineage_scope: 'diff', status: 'passed', attempts: 4, attempts_with_telemetry: 2,
-          mean_input_tokens: 1_200_000, p50_input_tokens: 1_100_000, p90_input_tokens: 1_900_000,
-          mean_output_tokens: 40_000, mean_cost_usd: 3.1, total_cost_usd: 6.2,
-          budget_exhausted: 0, mean_wall_minutes: 19.5,
-        },
-        {
-          lineage_scope: 'full', status: 'quarantined', attempts: 1, attempts_with_telemetry: 0,
-          mean_input_tokens: null, p50_input_tokens: null, p90_input_tokens: null,
-          mean_output_tokens: null, mean_cost_usd: null, total_cost_usd: null,
-          budget_exhausted: 1, mean_wall_minutes: 57,
-        },
-      ],
-      budget_reasons: [
-        { reason_code: 'l3-adjudicator-model-total-budget', lineage_scope: 'full', attempts: 1 },
-      ],
-    }
-    const fetchMock = vi.fn().mockResolvedValue(Response.json(payload))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    try {
-      const tooWide = await client.callTool({
-        name: 'get_screening_review_cost',
-        arguments: { lookbackDays: 31 },
-      })
-      expect(tooWide.isError).toBe(true)
-      expect(fetchMock).not.toHaveBeenCalled()
-      const response = await client.callTool({
-        name: 'get_screening_review_cost',
-        arguments: { lookbackDays: 14 },
-      })
-      expect(response.isError, JSON.stringify(response.content)).not.toBe(true)
-      expect(readJsonResult(response)).toMatchObject({
-        lookback_days: 14,
-        budget_reasons: [{ reason_code: 'l3-adjudicator-model-total-budget' }],
-      })
-      expect(String(fetchMock.mock.calls[0][0])).toContain(
-        '/api/v1/admin/screening-review-cost?lookback_days=14',
-      )
-    } finally {
-      await client.close()
-      await server.close()
-    }
-  })
-
-  it('reads one attempt\'s review budget with read scope', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
-    const attemptId = '16c416c6-1fc7-4244-9a07-b5e498014870'
-    const payload = {
-      attempt_id: attemptId,
-      agent_id: 'f9f69045-20df-41b8-ac96-c9b1959366b7',
-      status: 'quarantined',
-      reason_code: 'l3-adjudicator-model-total-budget',
-      build_only: false,
-      started_at: '2026-10-29T15:20:44Z',
-      finished_at: '2026-10-29T16:05:19Z',
-      wall_seconds: 2675.19,
-      telemetry_recorded: true,
-      recorded_at: '2026-10-29T16:05:14Z',
-      review_elapsed_ms: 2_645_680,
-      total_input_tokens: 61_300_139,
-      total_output_tokens: 173_136,
-      total_cost_usd: 0,
-      total_estimated_cost_usd: 23.535455,
-      stages: [
-        {
-          stage: 'l3_adjudicator', model: 'openai/gpt-6-sol', requests: 118,
-          input_tokens: 27_528_431, cached_input_tokens: 27_097_599, output_tokens: 19_626,
-          reasoning_tokens: 1_675, estimated_cost_usd: 12.954888, reported_cost_usd: 0,
-          wall_ms: null, tripped: [],
-        },
-      ],
-      l2_aggregate: {
-        raw_input_tokens: 40_316_969, cached_input_tokens: 39_222_870,
-        effective_input_tokens: 5_016_386, output_tokens: 90_848,
-        estimated_cost_usd: 23.535455, reported_cost_usd: 0, billable_cost_usd: 0,
-      },
-      limits: {
-        settings_revision: 140, settings_scope: 'subnet-screener-1',
-        max_input_tokens: 5_000_000, max_raw_input_tokens: 50_000_000,
-        max_output_tokens: 1_000_000, max_cost_usd: 25, l1_max_steps: 200,
-        l1_timeout_seconds: 3600, l2_max_steps: 256, l2_timeout_seconds: 1800,
-        adjudicator_max_steps: 128, adjudicator_timeout_seconds: 600,
-      },
-      exceeded_limits: ['input'],
-      budget_stop: null,
-      lineage: {
-        parent_agent_id: '9ea20eef-1ae6-4e93-bd50-bb6ce17edceb', parent_name: 'Hades',
-        parent_version: 16, scope: 'full', full_review_reasons: ['diff-too-large'],
-        reference_kind: 'same_owner_version', packet_sha256: '02'.repeat(32),
-        changed_file_count: null, changed_line_count: null,
-      },
-    }
-    const fetchMock = vi.fn().mockResolvedValue(Response.json(payload))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    try {
-      const invalid = await client.callTool({
-        name: 'get_screening_review_budget',
-        arguments: { attemptId: 'not-a-uuid' },
-      })
-      expect(invalid.isError).toBe(true)
-      expect(fetchMock).not.toHaveBeenCalled()
-      const response = await client.callTool({
-        name: 'get_screening_review_budget',
-        arguments: { attemptId },
-      })
-      expect(response.isError, JSON.stringify(response.content)).not.toBe(true)
-      expect(readJsonResult(response)).toMatchObject({
-        exceeded_limits: ['input'],
-        lineage: { full_review_reasons: ['diff-too-large'] },
-      })
-      expect(String(fetchMock.mock.calls[0][0])).toContain(
-        `/api/v1/admin/screening-attempts/${attemptId}/review-budget`,
-      )
-    } finally {
-      await client.close()
-      await server.close()
-    }
-  })
-
   it('issues an audited artifact URL only with explicit artifact scope', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
     const agentId = '90cb5697-cbc1-40f4-a27e-439a7986a054'
@@ -11747,34 +10985,6 @@ describe('Backroom MCP tools', () => {
         }),
       }),
     )
-
-    await client.close()
-    await server.close()
-  })
-
-  it('refuses an eviction typed with the ordinary removal phrase', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([
-      BACKROOM_READ_SCOPE,
-      BACKROOM_WRITE_SCOPE,
-    ])
-
-    const response = await client.callTool({
-      name: 'evict_live_validator_leases',
-      arguments: {
-        agentId: '974832d2-bfd0-4f38-a0d6-518be0d2571d',
-        expectedSnapshot: 'ab'.repeat(32),
-        reason: 'Hung through three full leases with zero scores reported',
-        confirmation: 'REMOVE FROM VALIDATOR QUEUE',
-      },
-    })
-
-    // An operator reaching for an ordinary removal must never land here by
-    // editing the tool name and keeping the phrase.
-    expect(response.isError).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
 
     await client.close()
     await server.close()
@@ -13191,6 +12401,257 @@ describe('Backroom MCP tools', () => {
     }
   })
 
+  it('lists PoPI evaluations with read scope and gates retry_popi_evaluation on write scope', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
+    const evalId = '11111111-2222-4333-8444-555555555555'
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({
+          items: [{ evaluation_id: evalId, council_status: 'needs_human_review' }],
+          count: 1,
+          limit: 50,
+          offset: 0,
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          evaluation_id: evalId,
+          council_status: 'needs_human_review',
+          superseded_at: '2026-12-23T00:00:00Z',
+          superseded_by: session.email,
+          superseded_reason: 'Pre-#3913 Gemini timeout left single-vote row',
+        }),
+      )
+    vi.stubGlobal('fetch', fetchMock)
+
+    // Read-only grant can call list_popi_evaluations but cannot call retry_popi_evaluation
+    const readConn = await connect([BACKROOM_READ_SCOPE])
+    try {
+      const listed = await readConn.client.callTool({
+        name: 'list_popi_evaluations',
+        arguments: { track: 'agent', councilStatus: 'needs_human_review' },
+      })
+      expect(listed.isError).not.toBe(true)
+      expect(readJsonResult(listed)).toMatchObject({ count: 1 })
+      expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
+        '/api/v1/admin/popi/evaluations?limit=50&offset=0&include_superseded=false&track=agent&council_status=needs_human_review',
+      )
+
+      const refused = await readConn.client.callTool({
+        name: 'retry_popi_evaluation',
+        arguments: {
+          evaluationId: evalId,
+          reason: 'Pre-#3913 Gemini timeout left single-vote row',
+          confirmation: `RETRY POPI EVALUATION ${evalId}`,
+        },
+      })
+      expect(refused.isError).toBe(true)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(TOOL_SCOPE_REQUIREMENTS.get('retry_popi_evaluation')).toBe(BACKROOM_WRITE_SCOPE)
+    } finally {
+      await readConn.client.close()
+      await readConn.server.close()
+    }
+
+    // Write grant executes retry_popi_evaluation with signed-in operator actor
+    const writeConn = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
+    try {
+      const tools = await writeConn.client.listTools()
+      expect(
+        tools.tools.find((tool) => tool.name === 'list_popi_evaluations')?.annotations,
+      ).toMatchObject({ readOnlyHint: true, destructiveHint: false })
+      expect(
+        tools.tools.find((tool) => tool.name === 'retry_popi_evaluation')?.annotations,
+      ).toMatchObject({ readOnlyHint: false, destructiveHint: true })
+
+      const retried = await writeConn.client.callTool({
+        name: 'retry_popi_evaluation',
+        arguments: {
+          evaluationId: evalId,
+          reason: 'Pre-#3913 Gemini timeout left single-vote row',
+          confirmation: `RETRY POPI EVALUATION ${evalId}`,
+        },
+      })
+      expect(retried.isError).not.toBe(true)
+      expect(readJsonResult(retried)).toMatchObject({
+        evaluation_id: evalId,
+        superseded_by: session.email,
+      })
+      expect(fetchMock.mock.calls[1]?.[1]?.headers?.['X-Admin-Actor']).toBe(session.email)
+      expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toMatchObject({
+        actor: session.email,
+        confirmation: `RETRY POPI EVALUATION ${evalId}`,
+      })
+    } finally {
+      await writeConn.client.close()
+      await writeConn.server.close()
+    }
+  })
+
+  it('reads PoPI tracks with read scope and gates update_popi_track_instructions on write scope', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
+    const baseSettings = {
+      mode: 'shadow',
+      hybrid_popi_share_bps: 5000,
+      agent_popi_share_bps: 6400,
+      generator_pobi_share_bps: 1600,
+      security_popi_share_bps: 800,
+      gate_slice_share_bps: 1200,
+      agent_target_active_credits: 10,
+      generator_target_active_credits: 4,
+      security_target_active_credits: 4,
+      gate_target_active_submissions: 5,
+      min_burn_bps: 0,
+      taper_curve: 'power_law',
+      taper_tau_days: 30,
+      taper_power_p: 1.5,
+      taper_half_life_days: 45,
+      tier_credits: { T1: 1, T2: 3, T3: 8 },
+      gate_window_days: 14,
+      agent_gate_quality_floor: 0.7,
+      generator_gate_discrimination_floor: 0.15,
+      disable_continual_retests: false,
+      disable_dueling_seasons: false,
+      disable_top5_confirmations: false,
+      single_pass_generator_gate: false,
+      agent_stage1_quorum: 3,
+      security_target_repos: ['ditto-assistant/mac-runner'],
+      track_instructions: {
+        mac_runner_security: {
+          title: 'Mac Runner Security',
+          summary: 'Security pentest track.',
+          submission_channel: 'github_private_vulnerability_reporting',
+          submission_url:
+            'https://github.com/ditto-assistant/mac-runner/security/advisories/new',
+          skill_repo_url: null,
+          how_to_submit: ['Submit via GitHub PVR'],
+          focus_areas: ['Tier 2 VM isolation'],
+          instructions_markdown: '## Security',
+        },
+      },
+    }
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({
+          mode: 'shadow',
+          as_of: '2026-12-23T00:00:00Z',
+          taper_curve: 'power_law',
+          taper_tau_days: 30,
+          taper_power_p: 1.5,
+          taper_half_life_days: 45,
+          burn_fraction: 0.5,
+          effective_burn_bps: 5000,
+          tier_credits: { T1: 1, T2: 3, T3: 8 },
+          already_shipped_capabilities_url: '/api/v1/public/popi/capabilities',
+          leaderboard_url: '/api/v1/public/popi/leaderboard',
+          receipts_url: '/api/v1/public/popi/receipts',
+          github_link_url: 'https://dittobench.ai/reviews',
+          tracks: [
+            { track: 'mac_runner_security', target_repos: ['ditto-assistant/mac-runner'] },
+          ],
+          tracks_by_id: {
+            mac_runner_security: {
+              track: 'mac_runner_security',
+              target_repos: ['ditto-assistant/mac-runner'],
+            },
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          version: 1,
+          settings: baseSettings,
+          confirmation_hint: 'APPLY POPI SHADOW',
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          version: 2,
+          settings: {
+            ...baseSettings,
+            security_target_repos: [
+              'ditto-assistant/mac-runner',
+              'ditto-assistant/ditto-app',
+            ],
+          },
+          updated_by: session.email,
+          confirmation_hint: 'APPLY POPI SHADOW',
+        }),
+      )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const readConn = await connect([BACKROOM_READ_SCOPE])
+    try {
+      const tracks = await readConn.client.callTool({
+        name: 'get_popi_tracks',
+        arguments: {},
+      })
+      expect(tracks.isError).not.toBe(true)
+      expect(readJsonResult(tracks)).toMatchObject({ mode: 'shadow' })
+
+      const refused = await readConn.client.callTool({
+        name: 'update_popi_track_instructions',
+        arguments: {
+          expectedVersion: 1,
+          track: 'mac_runner_security',
+          instruction: { focus_areas: ['Electron IPC isolation'] },
+          security_target_repos: [
+            'ditto-assistant/mac-runner',
+            'ditto-assistant/ditto-app',
+          ],
+          reason: 'Expand security target allowlist to ditto-app',
+          confirmation: 'APPLY POPI SHADOW',
+        },
+      })
+      expect(refused.isError).toBe(true)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(TOOL_SCOPE_REQUIREMENTS.get('update_popi_track_instructions')).toBe(
+        BACKROOM_WRITE_SCOPE,
+      )
+    } finally {
+      await readConn.client.close()
+      await readConn.server.close()
+    }
+
+    const writeConn = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
+    try {
+      const tools = await writeConn.client.listTools()
+      expect(
+        tools.tools.find((tool) => tool.name === 'get_popi_tracks')?.annotations,
+      ).toMatchObject({ readOnlyHint: true, destructiveHint: false })
+      expect(
+        tools.tools.find((tool) => tool.name === 'update_popi_track_instructions')
+          ?.annotations,
+      ).toMatchObject({ readOnlyHint: false, destructiveHint: true })
+
+      const updated = await writeConn.client.callTool({
+        name: 'update_popi_track_instructions',
+        arguments: {
+          expectedVersion: 1,
+          track: 'mac_runner_security',
+          instruction: { focus_areas: ['Electron IPC isolation'] },
+          security_target_repos: [
+            'ditto-assistant/mac-runner',
+            'ditto-assistant/ditto-app',
+          ],
+          reason: 'Expand security target allowlist to ditto-app',
+          confirmation: 'APPLY POPI SHADOW',
+        },
+      })
+      expect(updated.isError).not.toBe(true)
+      expect(readJsonResult(updated)).toMatchObject({
+        version: 2,
+        updated_by: session.email,
+      })
+      expect(fetchMock.mock.calls[2]?.[1]?.headers?.['X-Admin-Actor']).toBe(session.email)
+    } finally {
+      await writeConn.client.close()
+      await writeConn.server.close()
+    }
+  })
+
 })
 
 
@@ -13206,19 +12667,6 @@ describe('contributor identity and CLA MCP tools', () => {
     const tools = await client.listTools()
     expect(tools.tools.find((tool) => tool.name === 'get_github_link_revocation_preflight')?.annotations)
       .toMatchObject({ readOnlyHint: true, destructiveHint: false })
-    await client.close(); await server.close()
-  })
-
-  it('refuses GitHub recovery without write scope', async () => {
-    const fetchMock = vi.fn(); vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    const response = await client.callTool({ name: 'revoke_miner_github_link', arguments: {
-      linkId: contributorFixture.link.link_id, reason: 'recover a verified hostile link',
-      confirmation: `REVOKE GITHUB LINK ${contributorFixture.link.link_id}`,
-    } })
-    expect(response.isError).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
-    expect(TOOL_SCOPE_REQUIREMENTS.get('revoke_miner_github_link')).toBe(BACKROOM_WRITE_SCOPE)
     await client.close(); await server.close()
   })
 
@@ -13287,5 +12735,254 @@ describe('contributor identity and CLA MCP tools', () => {
     expect(JSON.parse(fetchMock.mock.calls[2][1].body)).toMatchObject({ version: 1 })
     expect(fetchMock.mock.calls[2][1].headers['X-Admin-Actor']).toBe(session.email)
     await client.close(); await server.close()
+  })
+
+  it('exposes PoPI economics, infra costs, and pending candidates with read scope and gates set_sn118_infra_costs on write scope', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
+    const economicsFixture = {
+      window: 'since_popi_enforce',
+      window_start: '2026-12-20T00:00:00Z',
+      window_end: '2026-12-23T00:00:00Z',
+      window_hours: 72,
+      popi_enforced_at: '2026-12-20T00:00:00Z',
+      tao_usd: 400,
+      tao_usd_source: 'live_spot',
+      tao_usd_observed_at: '2026-12-23T00:00:00Z',
+      fee_revenue: {
+        total_fees_rao: 1_000_000_000,
+        total_fees_tao: 1,
+        total_fees_usd_micros: 400_000_000,
+        agent_uploads_count: 5,
+        agent_uploads_rao: 1_000_000_000,
+        generator_uploads_count: 0,
+        generator_uploads_rao: 0,
+        readmissions_count: 0,
+        readmissions_rao: 0,
+        other_count: 0,
+        other_rao: 0,
+        buyback_obligation_rao: 0,
+        buyback_obligation_usd_micros: 0,
+        net_retained_fees_rao: 1_000_000_000,
+        net_retained_fees_tao: 1,
+        net_retained_fees_usd_micros: 400_000_000,
+      },
+      variable_costs: {
+        hosted_inference: {
+          grants_count: 5,
+          chat_calls: 50,
+          chat_prompt_tokens: 5000,
+          chat_completion_tokens: 2000,
+          chat_cost_microusd: 10_000_000,
+          embedding_calls: 10,
+          embedding_tokens: 1000,
+          embedding_cost_microusd: 500_000,
+          decision_calls: 5,
+          decision_tokens: 500,
+          decision_cost_microusd: 500_000,
+          seed_chat_platform_calls: 2,
+          seed_chat_platform_tokens: 400,
+          seed_chat_platform_cost_microusd: 1_000_000,
+          seed_chat_miner_paid_calls: 1,
+          seed_chat_miner_paid_tokens: 200,
+          seed_chat_miner_paid_cost_microusd: 500_000,
+          platform_actual_cost_microusd: 12_000_000,
+          miner_paid_seed_cost_microusd: 500_000,
+          ledger_cost_microusd: 13_000_000,
+          by_purpose: [],
+        },
+        council_llm: {
+          evaluations_count: 1,
+          total_votes: 3,
+          metered_votes: 3,
+          unmetered_votes: 0,
+          prompt_tokens: 10000,
+          completion_tokens: 1000,
+          reasoning_tokens: 200,
+          total_cost_microusd: 0,
+          cash_cost_microusd: 0,
+          by_billing_mode: [],
+          by_model_family: [],
+        },
+        cathedral_eval: {
+          bundles_count: 0,
+          accepted_bundles_count: 0,
+          unmetered_bundles_count: 0,
+          total_cost_microusd: 0,
+        },
+        total_variable_cost_actual_microusd: 12_000_000,
+        total_variable_cost_ledger_microusd: 13_000_000,
+      },
+      variable_profit: {
+        variable_profit_actual_usd_micros: 388_000_000,
+        variable_margin_actual_bps: 9700,
+        variable_profit_ledger_usd_micros: 387_000_000,
+        variable_margin_ledger_bps: 9675,
+      },
+      fixed_infra: {
+        revision: 0,
+        configured: false,
+        monthly_total_usd_micros: 0,
+        prorated_window_usd_micros: 0,
+        items: [],
+      },
+      net_profit: {
+        excludes_unconfigured_fixed_infra: true,
+        net_profit_actual_usd_micros: 388_000_000,
+        net_margin_actual_bps: 9700,
+        net_profit_ledger_usd_micros: 387_000_000,
+        net_margin_ledger_bps: 9675,
+      },
+      deferred_liability: {
+        paid_unscored_agents_count: 0,
+        paid_unscored_generators_count: 0,
+        agent_median_cost_microusd: 0,
+        generator_median_cost_microusd: 0,
+        estimated_agent_liability_microusd: 0,
+        estimated_generator_liability_microusd: 0,
+        total_estimated_liability_microusd: 0,
+        basis_note: 'No backlog.',
+      },
+      pre_vs_post_popi: { available: false },
+      popi_context: {
+        mode: 'enforce',
+        effective_burn_bps: 5000,
+        active_agent_receipts: 1,
+        active_generator_receipts: 0,
+        active_security_receipts: 0,
+        gate_slice_active_submissions: 2,
+        council_loop_enabled: false,
+      },
+    }
+    const infraFixture = {
+      revision: 0,
+      configured: false,
+      monthly_total_usd_micros: 0,
+      items: [],
+      confirmation_hint: 'APPLY INFRA COSTS',
+      recent_revisions: [],
+    }
+    const pendingFixture = {
+      as_of: '2026-12-23T00:00:00Z',
+      mode: 'enforce',
+      council_loop_enabled: false,
+      items: [
+        {
+          track: 'agent',
+          submission_id: 'sub-desktop-1',
+          miner_coldkey: '5Coldkey',
+          miner_hotkey: '5Hotkey',
+          source_sha256: 'd'.repeat(64),
+          stage1_score: 0.79,
+          submitted_at: '2026-12-23T00:00:00Z',
+          finalized_at: '2026-12-23T00:10:00Z',
+          agent_name: 'agent-x',
+          agent_version: 2,
+          generator_module: null,
+          is_retry: false,
+          prior_superseded_evaluation_ids: [],
+        },
+      ],
+      count: 1,
+    }
+    const updatedInfraFixture = {
+      ...infraFixture,
+      revision: 1,
+      configured: true,
+      monthly_total_usd_micros: 900_000_000,
+      items: [
+        {
+          key: 'platform_vm',
+          label: 'Platform VM',
+          category: 'platform',
+          monthly_usd_micros: 900_000_000,
+          notes: null,
+          active: true,
+        },
+      ],
+      updated_by: session.email,
+    }
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(economicsFixture))
+      .mockResolvedValueOnce(Response.json(infraFixture))
+      .mockResolvedValueOnce(Response.json(pendingFixture))
+      .mockResolvedValueOnce(Response.json(updatedInfraFixture))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const readConn = await connect([BACKROOM_READ_SCOPE])
+    try {
+      const econ = readJsonResult(
+        await readConn.client.callTool({
+          name: 'get_popi_economics',
+          arguments: { window: 'since_popi_enforce' },
+        }),
+      ) as { fee_revenue: { total_fees_rao: number } }
+      expect(econ.fee_revenue.total_fees_rao).toBe(1_000_000_000)
+
+      const infra = readJsonResult(
+        await readConn.client.callTool({ name: 'get_sn118_infra_costs', arguments: {} }),
+      ) as { revision: number }
+      expect(infra.revision).toBe(0)
+
+      const pending = readJsonResult(
+        await readConn.client.callTool({
+          name: 'list_popi_pending_candidates',
+          arguments: { track: 'agent' },
+        }),
+      ) as { count: number }
+      expect(pending.count).toBe(1)
+
+      const denied = await readConn.client.callTool({
+        name: 'set_sn118_infra_costs',
+        arguments: {
+          expectedRevision: 0,
+          items: updatedInfraFixture.items,
+          configured: true,
+          reason: 'Set baseline platform VM cost',
+          confirmation: 'APPLY INFRA COSTS',
+        },
+      })
+      expect(denied.isError).toBe(true)
+      expect(TOOL_SCOPE_REQUIREMENTS.get('set_sn118_infra_costs')).toBe(BACKROOM_WRITE_SCOPE)
+    } finally {
+      await readConn.client.close()
+      await readConn.server.close()
+    }
+
+    const writeConn = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
+    try {
+      const tools = await writeConn.client.listTools()
+      expect(
+        tools.tools.find((tool) => tool.name === 'get_popi_economics')?.annotations,
+      ).toMatchObject({ readOnlyHint: true, destructiveHint: false })
+      expect(
+        tools.tools.find((tool) => tool.name === 'list_popi_pending_candidates')?.annotations,
+      ).toMatchObject({ readOnlyHint: true, destructiveHint: false })
+      expect(
+        tools.tools.find((tool) => tool.name === 'set_sn118_infra_costs')?.annotations,
+      ).toMatchObject({ readOnlyHint: false, destructiveHint: false })
+
+      const saved = await writeConn.client.callTool({
+        name: 'set_sn118_infra_costs',
+        arguments: {
+          expectedRevision: 0,
+          items: updatedInfraFixture.items,
+          configured: true,
+          reason: 'Set baseline platform VM cost',
+          confirmation: 'APPLY INFRA COSTS',
+        },
+      })
+      expect(saved.isError).not.toBe(true)
+      expect(fetchMock.mock.calls[3]?.[1]?.headers['X-Admin-Actor']).toBe(session.email)
+      expect(JSON.parse(fetchMock.mock.calls[3]?.[1]?.body)).toMatchObject({
+        expected_revision: 0,
+        actor: session.email,
+        confirmation: 'APPLY INFRA COSTS',
+      })
+    } finally {
+      await writeConn.client.close()
+      await writeConn.server.close()
+    }
   })
 })

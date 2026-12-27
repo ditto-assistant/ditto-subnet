@@ -327,7 +327,9 @@ export function GeneratorPanel(props: {
                           />
                           <span class="gen-versions-meta">
                             {version.round_score != null
-                              ? "last round " + fx(version.round_score)
+                              ? (version.round_scored_index != null
+                                  ? "last round "
+                                  : "single pass ") + fx(version.round_score)
                               : "no round yet"}{" "}
                             · uploaded {relTime(version.submitted_at)}
                           </span>

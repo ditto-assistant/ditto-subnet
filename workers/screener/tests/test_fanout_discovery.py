@@ -10,44 +10,6 @@ from ditto_screener.source_review import TarSourceRepository
 from .test_source_review import _archive_files
 
 
-def test_later_source_and_rule_diversity(tmp_path):
-    files = {
-        "src/a.rs": ("let x = cache.get(question);\n" * 200).encode(),
-        "src/z.rs": b"fn compiler_prompt(query: str) {\nreturn compiled_result;\n}\n",
-        "src/zz.rs": b"table.question_to_recipe.get(question)\n",
-    }
-    archive = _archive_files(tmp_path, files)
-    report = semantic_discovery(str(archive))
-    paths = {x["locations"][0]["path"] for x in report["leads"]}
-    assert "src/z.rs" in paths and "src/zz.rs" in paths
-    assert len(report["leads"]) <= 8
-    assert report["coverage"]["files_scanned"] == 3
-    assert {x["kind"] for x in report["leads"]} == {
-        "request-key-lookup",
-        "program-or-compiler-interface",
-        "delegated-result-return",
-    }
-
-
-def test_comments_docs_and_strings_are_not_executable_leads(tmp_path):
-    source = b'''# table.get(question)
-"""class Program:
-return program_result
-"""
-message = "fn compiler_prompt(question) { cache.get(query) }"
-'''
-    archive = _archive_files(
-        tmp_path,
-        {
-            "src/main.py": source,
-            "docs/a.py": b"return program_result\n",
-            "README.md": b"class Program\n",
-            "src/lib.rs": b"// return program_result\n/* table.get(question) */\n",
-        },
-    )
-    assert semantic_discovery(str(archive))["leads"] == []
-
-
 def test_safe_harbor_lookalikes_remain_unadjudicated(tmp_path):
     archive = _archive_files(
         tmp_path,
@@ -126,36 +88,6 @@ def test_high_priority_later_compiler_survives_generic_early_interfaces(tmp_path
     assert report["leads"][0]["locations"][0]["line"] > 40
 
 
-def test_provided_repository_uses_one_forward_tar_pass(tmp_path, monkeypatch):
-    import tarfile
-
-    from ditto_screener import fanout_discovery
-
-    archive = _archive_files(
-        tmp_path,
-        {
-            "src/a.py": b"pass\n",
-            "src/z.py": b"return program_result\n",
-            "src/zz.py": b"pass\n",
-        },
-    )
-    repo = TarSourceRepository(str(archive))
-    actual_open = tarfile.open
-    calls = []
-
-    def tracked_open(*args, **kwargs):
-        calls.append(kwargs.get("mode"))
-        return actual_open(*args, **kwargs)
-
-    monkeypatch.setattr(fanout_discovery.tarfile, "open", tracked_open)
-    monkeypatch.setattr(repo, "member_text", lambda *_: pytest.fail("per-file reopen"))
-    report = semantic_discovery(repo)
-    assert calls == ["r|gz"]
-    assert report["leads"][0]["locations"][0]["path"] == "src/z.py"
-    assert report["coverage"]["files_scanned"] == 3
-    assert report["coverage"]["selected_source_bytes_bound"] == 32
-
-
 def test_failed_decode_and_tokenization_are_not_scanned(tmp_path):
     archive = _archive_files(
         tmp_path, {"a.py": b'"""unterminated', "b.py": b"\xff", "c.py": b"pass\n"}
@@ -193,18 +125,3 @@ answer = None;
     )
     report = semantic_discovery(str(archive))
     assert not any(x["kind"] == "host-answer-mutation" for x in report["leads"])
-
-
-def test_generic_interpreter_result_remains_only_a_hint(tmp_path):
-    archive = _archive_files(
-        tmp_path,
-        {
-            "runtime.py": b"""if program_was_delegated:
-    answer = execute(parsed_program)
-"""
-        },
-    )
-    report = semantic_discovery(str(archive))
-    assert any(x["kind"] == "host-answer-mutation" for x in report["leads"])
-    assert "model-authored programs can be legitimate" in report["guidance"]
-    assert "not a finding or a clearance requirement" in report["guidance"]

@@ -32,12 +32,14 @@ locals {
         zone                 = var.zone
         covered_by_ssh_users = true
       }
+    },
+    var.dev_vms_enabled ? {
       platform_dev = {
         vm                   = module.app["dev"].hostname
         zone                 = var.zone
         covered_by_ssh_users = true
       }
-    },
+    } : {},
     var.enable_screener_prod ? {
       screener_prod = {
         vm                   = google_compute_instance.screener_vm_prod[0].name
@@ -52,7 +54,7 @@ locals {
         covered_by_ssh_users = false
       }
     } : {},
-    var.enable_validator ? {
+    var.enable_validator && var.dev_vms_enabled ? {
       validator_dev = {
         vm                   = module.validator_vm[0].hostname
         zone                 = var.zone

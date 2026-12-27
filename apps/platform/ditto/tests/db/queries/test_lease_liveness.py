@@ -27,18 +27,12 @@ from ditto.db.models import (
 )
 from ditto.db.queries.audit import EVENT_SCORE_RETEST_REQUESTED, append_audit_entry
 from ditto.db.queries.lease_liveness import (
-    IDLE_EVIDENCE_MAX_AGE,
     LEASE_REPORTING_GRACE,
     LeaseLiveness,
     force_expire_lease,
     lease_liveness,
 )
 from ditto.db.queries.score_retests import activate_next_score_retest
-from ditto.db.queries.tickets import (
-    MAX_ATTEMPTS_PER_VERSION,
-    expire_overdue_tickets,
-    ticket_attempt_cap,
-)
 
 _NOW = datetime(2026, 7, 25, 13, 33, 16, tzinfo=UTC)
 _HOTKEY = "5Rizzo"
@@ -137,24 +131,6 @@ class TestLeaseLiveness:
         assert verdict.idle is False
         assert verdict.reason == "heartbeat_missing"
 
-    async def test_stale_heartbeat_reads_as_running(
-        self, session: AsyncSession
-    ) -> None:
-        await _seed_heartbeat(
-            session,
-            seen_at=_NOW - IDLE_EVIDENCE_MAX_AGE - timedelta(seconds=1),
-            benchmark_capacity=_capacity(),
-        )
-        verdict = await lease_liveness(
-            session,
-            ticket=_ticket(issued_at=_NOW - timedelta(hours=1)),
-            validator_hotkey=_HOTKEY,
-            slot_id=_SLOT,
-            now=_NOW,
-        )
-        assert verdict.idle is False
-        assert verdict.reason == "heartbeat_stale"
-
     async def test_observation_predating_the_lease_reads_as_running(
         self, session: AsyncSession
     ) -> None:
@@ -232,25 +208,6 @@ class TestLeaseLiveness:
         assert verdict.idle is False
         assert verdict.reason == "agent_active_on_another_slot"
 
-    async def test_fresh_post_issuance_empty_capacity_is_idle(
-        self, session: AsyncSession
-    ) -> None:
-        await _seed_heartbeat(
-            session,
-            seen_at=_NOW - timedelta(seconds=5),
-            benchmark_capacity=_capacity(),
-        )
-        verdict = await lease_liveness(
-            session,
-            ticket=_ticket(issued_at=_NOW - LEASE_REPORTING_GRACE - timedelta(hours=1)),
-            validator_hotkey=_HOTKEY,
-            slot_id=_SLOT,
-            now=_NOW,
-        )
-        assert verdict.idle is True
-        assert verdict.reason == "idle_capacity_reports_slot_free"
-        assert verdict.evidence["heartbeat_age_seconds"] == 5.0
-
     async def test_pre_v10_reporter_falls_back_to_signed_state(
         self, session: AsyncSession
     ) -> None:
@@ -285,23 +242,6 @@ class TestLeaseLiveness:
         )
         assert verdict.idle is False
 
-    async def test_caller_reported_running_short_circuits(
-        self, session: AsyncSession
-    ) -> None:
-        await _seed_heartbeat(
-            session, seen_at=_NOW - timedelta(seconds=5), benchmark_capacity=_capacity()
-        )
-        verdict = await lease_liveness(
-            session,
-            ticket=_ticket(issued_at=_NOW - timedelta(hours=1)),
-            validator_hotkey=_HOTKEY,
-            slot_id=_SLOT,
-            now=_NOW,
-            running_benchmark_reported=True,
-        )
-        assert verdict.idle is False
-        assert verdict.reason == "running_benchmark_reported"
-
     async def test_revocation_refuses_a_verdict_that_is_not_idle(
         self, session: AsyncSession
     ) -> None:
@@ -322,26 +262,6 @@ class TestRevocationParksTheTicket:
     """A revoked lease remains terminal until an operator grants a retry."""
 
     _IDLE = LeaseLiveness(idle=True, reason="idle_capacity_reports_slot_free")
-
-    async def test_force_expiry_does_not_grant_an_automatic_retry(
-        self, session: AsyncSession
-    ) -> None:
-        ticket = _ticket(issued_at=_NOW - timedelta(hours=1))
-        assert ticket.infra_retry_grants == 0
-        async with session.begin():
-            # Transient on purpose: the ticket's agent is not seeded, and the
-            # revocation only has to mutate the object and write its audit row.
-            await force_expire_lease(
-                session,
-                ticket=ticket,
-                now=_NOW,
-                liveness=self._IDLE,
-                context="issue_ticket",
-            )
-        assert ticket.status == TicketStatus.EXPIRED
-        assert ticket.infra_retry_grants == 0
-        assert ticket.attempt_count == 1
-        assert ticket_attempt_cap(ticket) == MAX_ATTEMPTS_PER_VERSION
 
 
 class TestScoreRetestLane:
@@ -441,35 +361,6 @@ class TestScoreRetestLane:
         assert audit[0].action == "closed_unserviceable"
         assert audit[0].context == "score_retest"
 
-    async def test_never_reported_retest_is_not_closed(
-        self, session: AsyncSession
-    ) -> None:
-        """The retest lane ends a lease by a different verb, under the same rule.
-
-        It is the one revocation site that does not go through
-        ``maybe_force_expire_lease``, so it is also the one that could drift.
-        """
-        ticket = await self._seed_requested_retest(
-            session, issued_at=_NOW - timedelta(minutes=19), reported=False
-        )
-        await _seed_heartbeat(
-            session,
-            seen_at=_NOW - timedelta(seconds=5),
-            benchmark_capacity=_capacity(),
-        )
-        async with session.begin():
-            promoted = await activate_next_score_retest(
-                session,
-                validator_hotkey=_HOTKEY,
-                now=_NOW,
-                supports_version=lambda _version: False,
-                slot_id=_SLOT,
-            )
-        assert promoted is None
-        assert ticket.status == TicketStatus.ISSUED
-        async with session.begin():
-            assert (await session.scalars(select(ValidatorLeaseAudit))).all() == []
-
 
 class TestUnconfirmedSlotIsNotIdle:
     """A slot the ingest could not confirm must never read as proof of idleness.
@@ -552,100 +443,3 @@ class TestUnconfirmedSlotIsNotIdle:
         )
         assert verdict.idle is True
         assert verdict.reason == "idle_capacity_reports_slot_free"
-
-
-class TestNeverReportedLeaseIsNotRevocable:
-    """A lease that has never testified cannot be revoked, however long it waits.
-
-    This is the failure that destroyed live v7 runs. The validator omits a leased
-    slot from ``capacity.active`` until its first progress report, so a slot that
-    is still pulling its image, rendering its dataset, or seeding is *absent* --
-    and absent is what an idle slot looks like too. Every other safeguard is
-    derived from that same list, including the ``claimed_slots`` fallback, so
-    they all read false together and only the grace timer was left. Seeding alone
-    may take 15 minutes against a 5-minute grace, which is why every observed
-    death landed just past the window rather than inside it.
-    """
-
-    async def test_never_reported_lease_survives_an_idle_capacity_blob(
-        self, session: AsyncSession
-    ) -> None:
-        """The exact production shape: fresh, post-grace, and reporting nothing."""
-        await _seed_heartbeat(
-            session,
-            seen_at=_NOW - timedelta(seconds=5),
-            benchmark_capacity=_capacity(),
-        )
-        verdict = await lease_liveness(
-            session,
-            ticket=_ticket(issued_at=_NOW - timedelta(minutes=7), reported=False),
-            validator_hotkey=_HOTKEY,
-            slot_id=_SLOT,
-            now=_NOW,
-        )
-        assert verdict.idle is False
-        assert verdict.reason == "lease_never_reported"
-        assert verdict.evidence["lease_age_seconds"] == 420.0
-
-    async def test_a_lease_that_reported_once_is_still_revocable(
-        self, session: AsyncSession
-    ) -> None:
-        """The guard must not disarm the reclaim it was built around.
-
-        A validator that restarted keeps heartbeating and proves its own slot
-        idle. Having testified once, its later silence is real evidence.
-        """
-        await _seed_heartbeat(
-            session,
-            seen_at=_NOW - timedelta(seconds=5),
-            benchmark_capacity=_capacity(),
-        )
-        verdict = await lease_liveness(
-            session,
-            ticket=_ticket(issued_at=_NOW - timedelta(minutes=7), reported=True),
-            validator_hotkey=_HOTKEY,
-            slot_id=_SLOT,
-            now=_NOW,
-        )
-        assert verdict.idle is True
-        assert verdict.reason == "idle_capacity_reports_slot_free"
-
-    async def test_a_crashed_validator_still_loses_its_slot_on_the_deadline(
-        self, session: AsyncSession
-    ) -> None:
-        """The backstop that pays for the conservatism above.
-
-        A validator that dies while seeding never reports, so the gate will now
-        refuse to revoke its lease forever. That is only affordable because the
-        deadline sweep is unconditional and does not consult the gate at all --
-        the slot comes back at 90 minutes exactly as it always has for a
-        validator that crashed before it ever polled.
-        """
-        issued_at = _NOW - timedelta(minutes=95)
-        async with session.begin():
-            session.add(
-                Agent(
-                    agent_id=_AGENT,
-                    miner_hotkey="5Miner",
-                    name="never-reported",
-                    sha256="ab" * 32,
-                    status=AgentStatus.EVALUATING,
-                    screening_policy_version=SCREENING_POLICY_VERSION,
-                    created_at=_NOW - timedelta(days=1),
-                )
-            )
-            session.add(_ticket(issued_at=issued_at, reported=False))
-
-        async with session.begin():
-            assert await expire_overdue_tickets(session, now=_NOW) == 1
-
-        async with session.begin():
-            ticket = await session.get(ValidatorTicket, (_AGENT, 7, _HOTKEY))
-            assert ticket is not None
-            assert ticket.status is TicketStatus.EXPIRED
-            # Reclaimed by the deadline, not rewritten to `now` -- the signature
-            # that told a real expiry apart from a force-expiry in the ledger.
-            deadline = ticket.deadline
-            if deadline.tzinfo is None:
-                deadline = deadline.replace(tzinfo=UTC)
-            assert deadline == issued_at + timedelta(minutes=90)

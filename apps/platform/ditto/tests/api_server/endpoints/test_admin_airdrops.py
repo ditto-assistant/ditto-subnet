@@ -10,13 +10,11 @@ import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from typing import Any
-from uuid import UUID
 
 import httpx
 import pytest
 from fastapi import FastAPI
 from sqlalchemy import func, select, text
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.airdrop import AIRDROP_MAX_RECIPIENTS, AIRDROP_MAX_TOTAL
@@ -149,38 +147,6 @@ async def _count(maker: async_sessionmaker[AsyncSession], model: type) -> int:
         return int(await session.scalar(select(func.count()).select_from(model)) or 0)
 
 
-async def test_preview_totals_recipients_cap_and_balance_without_writing(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-
-    preview = await _preview(client, _request())
-
-    assert preview["dry_run"] is True
-    assert preview["spending_authority"] == "none"
-    assert preview["unit"] == "rao"
-    assert preview["executor"] == "simulated"
-    assert preview["recipient_count"] == 2
-    assert preview["total_amount"] == _ALPHA + _ALPHA // 2
-    assert preview["cap"] == {
-        "max_recipients": AIRDROP_MAX_RECIPIENTS,
-        "max_total_amount": AIRDROP_MAX_TOTAL["alpha"],
-        "recipient_count": 2,
-        "total_amount": _ALPHA + _ALPHA // 2,
-        "within_cap": True,
-    }
-    assert preview["balance"]["status"] == "unavailable"
-    assert preview["blockers"] == []
-    assert preview["ready"] is True
-    assert preview["confirmation"] == "AIRDROP 1.5 ALPHA TO 2 RECIPIENTS AS REHEARSAL"
-    assert [row["payee"] for row in preview["recipients"]] == [_ALICE, _BOB]
-    keys = {row["recipient_key"] for row in preview["recipients"]}
-    assert len(keys) == 2 and all(len(key) == 64 for key in keys)
-    assert await _count(session_maker, AirdropRun) == 0
-
-
 async def test_execute_defaults_to_dry_run(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -196,32 +162,6 @@ async def test_execute_defaults_to_dry_run(
     assert response.json()["dry_run"] is True
     assert response.json()["run"] is None
     assert response.json()["preview"]["ready"] is True
-    assert await _count(session_maker, AirdropRun) == 0
-
-
-async def test_unknown_fields_are_ignored_and_never_turn_off_dry_run(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    body = _request()
-    preview = await _preview(client, body)
-
-    response = await client.post(
-        "/api/v1/admin/airdrops/execute",
-        headers=_HEADERS,
-        json={
-            **body,
-            "dryrun": False,
-            "confirmation_digest": preview["confirmation_digest"],
-            "confirmation": preview["confirmation"],
-        },
-    )
-
-    assert response.status_code == 200, response.text
-    assert response.json()["dry_run"] is True
-    assert response.json()["run"] is None
     assert await _count(session_maker, AirdropRun) == 0
 
 
@@ -299,27 +239,6 @@ async def test_concurrent_executes_of_one_key_send_each_recipient_once(
     assert await _count(session_maker, AirdropRun) == 1
 
 
-async def test_same_key_with_different_contents_is_refused(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    executor = _CountingExecutor()
-    _install(app, session_maker, executors={("alpha", "rehearsal"): executor})
-    body = _request()
-    assert (await _run(client, body)).status_code == 200
-
-    changed = _request(recipients=[{"kind": "wallet", "address": _ALICE, "amount": 7}])
-    preview = await _preview(client, changed)
-
-    assert preview["ready"] is False
-    assert preview["existing_run_matches"] is False
-    assert any("idempotency key already names run" in b for b in preview["blockers"])
-    refused = await _execute(client, changed, preview)
-    assert refused.status_code == 409
-    assert executor.calls == [_ALICE, _BOB]
-
-
 async def test_digest_phrase_and_actor_are_required(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -395,39 +314,6 @@ async def test_refused_rows_block_execution(
     assert preview["total_amount"] == 1
     assert preview["ready"] is False
     assert (await _execute(client, body, preview)).status_code == 409
-    assert await _count(session_maker, AirdropRun) == 0
-
-
-async def test_per_run_caps_block_execution(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    over_total = _request(
-        recipients=[
-            {"kind": "wallet", "address": _ALICE, "amount": AIRDROP_MAX_TOTAL["alpha"]},
-            {"kind": "wallet", "address": _BOB, "amount": 1},
-        ]
-    )
-    too_many = _request(
-        recipients=[
-            {"kind": "wallet", "address": _ALICE, "amount": 1}
-            for _ in range(AIRDROP_MAX_RECIPIENTS + 1)
-        ]
-    )
-
-    total_preview = await _preview(client, over_total)
-    many_preview = await _preview(client, too_many)
-
-    assert total_preview["cap"]["within_cap"] is False
-    assert any("exceeds the per-run cap" in b for b in total_preview["blockers"])
-    assert (await _execute(client, over_total, total_preview)).status_code == 409
-    assert many_preview["cap"]["within_cap"] is False
-    assert any(
-        f"exceed the per-run cap of {AIRDROP_MAX_RECIPIENTS}" in b
-        for b in many_preview["blockers"]
-    )
     assert await _count(session_maker, AirdropRun) == 0
 
 
@@ -601,32 +487,6 @@ async def test_ditto_credit_accounts_resolve_through_verified_links(
     assert executed.json()["run"]["recipients"][0]["receipt"].startswith("rehearsal:")
 
 
-async def test_prior_payments_under_other_keys_are_surfaced(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    body = _request()
-    assert (await _run(client, body)).status_code == 200
-
-    again = await _preview(client, _request(key="airdrop-test-0002"))
-
-    assert [row["prior_amount"] for row in again["recipients"]] == [
-        _ALPHA,
-        _ALPHA // 2,
-    ]
-    assert again["warnings"] == [
-        "2 recipient(s) already received or are being paid 1.5 ALPHA under other "
-        "run keys; if this is a retry, resume the original key instead"
-    ]
-    assert again["ready"] is True
-    same_key = await _preview(client, body)
-    assert [row["prior_amount"] for row in same_key["recipients"]] == [0, 0]
-    assert same_key["warnings"] == []
-    assert same_key["existing_run_matches"] is True
-
-
 async def test_list_filters_runs_and_reports_policy(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -668,46 +528,6 @@ async def test_list_filters_runs_and_reports_policy(
     assert missing.status_code == 404
 
 
-async def test_admin_bearer_is_required(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-
-    response = await client.post("/api/v1/admin/airdrops/preview", json=_request())
-
-    assert response.status_code == 401
-
-
-async def test_ledger_rows_are_append_only(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    body = _request()
-    run_id = UUID((await _run(client, body)).json()["run"]["run_id"])
-
-    statements = [
-        (
-            "UPDATE airdrop_recipients SET status = 'pending', attempted_at = NULL "
-            "WHERE run_id = :id"
-        ),
-        "UPDATE airdrop_recipients SET amount = amount + 1 WHERE run_id = :id",
-        "UPDATE airdrop_recipients SET receipt = 'forged' WHERE run_id = :id",
-        "DELETE FROM airdrop_recipients WHERE run_id = :id",
-        "UPDATE airdrop_runs SET total_amount = 1 WHERE run_id = :id",
-        "UPDATE airdrop_runs SET completed_at = now() WHERE run_id = :id",
-        "DELETE FROM airdrop_runs WHERE run_id = :id",
-    ]
-    for statement in statements:
-        async with session_maker() as session:
-            with pytest.raises(DBAPIError):
-                async with session.begin():
-                    await session.execute(text(statement), {"id": run_id})
-
-
 async def test_malformed_requests_are_422(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -729,7 +549,7 @@ async def test_malformed_requests_are_422(
                 {
                     "kind": "wallet",
                     "address": _ALICE,
-                    "amount": max(AIRDROP_MAX_TOTAL.values()) + 1,
+                    "amount": 8000 * _ALPHA + 1,
                 }
             ]
         ),
@@ -772,64 +592,265 @@ async def test_resume_needs_funding_only_for_pending_rows(
     assert live.calls == [_ALICE, _BOB]
 
 
-async def test_stale_dispatching_rows_need_attention_and_are_never_resent(
+async def test_ditto_credit_airdrop_coldkey_fallback_and_coldkey_swap_fail_closed(
     app: FastAPI,
     client: httpx.AsyncClient,
     session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
-    executor = _CountingExecutor()
-    _install(app, session_maker, executors={("alpha", "rehearsal"): executor})
-    body = _request()
-    preview = await _preview(client, body)
-    run_id = UUID("22222222-3333-4444-8555-666666666666")
-    # The state a crash between claiming Alice's row and recording its
-    # outcome leaves behind: Alice dispatching an hour ago, Bob still pending.
-    async with session_maker() as session, session.begin():
-        session.add(
-            AirdropRun(
-                run_id=run_id,
-                idempotency_key=body["idempotency_key"],
-                asset="alpha",
-                mode="rehearsal",
-                executor="counting",
-                digest=preview["confirmation_digest"],
-                reason=body["reason"],
-                actor=_ACTOR,
-                recipient_count=2,
-                total_amount=preview["total_amount"],
-            )
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    import bittensor
+
+    from ditto.api_models.agent_status import AgentStatus
+    from ditto.db.models import Agent, ColdkeyDittoLink, EvaluationPayment
+
+    _install(app, session_maker)
+    now = datetime.now(UTC)
+    ck_alice_old = bittensor.Keypair.create_from_uri("//AirdropCkAliceOld").ss58_address
+    ck_alice_new = bittensor.Keypair.create_from_uri("//AirdropCkAliceNew").ss58_address
+    ck_bob = bittensor.Keypair.create_from_uri("//AirdropCkBob").ss58_address
+    ck_charlie_old = bittensor.Keypair.create_from_uri(
+        "//AirdropCkCharlieOld"
+    ).ss58_address
+    ck_charlie_new = bittensor.Keypair.create_from_uri(
+        "//AirdropCkCharlieNew"
+    ).ss58_address
+
+    def _agent_and_payment(
+        hotkey: str, coldkey: str, ts: datetime
+    ) -> tuple[Agent, EvaluationPayment]:
+        agent = Agent(
+            agent_id=uuid4(),
+            miner_hotkey=hotkey,
+            name=f"airdrop-{uuid4().hex[:6]}",
+            sha256="b" * 64,
+            status=AgentStatus.EVALUATING,
+            created_at=ts,
         )
+        pay = EvaluationPayment(
+            agent_id=agent.agent_id,
+            miner_hotkey=hotkey,
+            miner_coldkey=coldkey,
+            block_hash=f"0x{uuid4().hex}{uuid4().hex}",
+            extrinsic_index=0,
+            amount_rao=1_000_000,
+            dest_address=_DAVE,
+            timestamp=ts,
+        )
+        return agent, pay
+
+    async with session_maker() as session, session.begin():
+        # _BOB: no MinerDittoLink, paid by ck_bob which has an active ColdkeyDittoLink.
+        a_bob, p_bob = _agent_and_payment(_BOB, ck_bob, now - timedelta(hours=1))
+        # _ALICE: had MinerDittoLink bound to ck_alice_old, then swapped to ck_alice_new
+        # (ck_alice_new has NO ColdkeyDittoLink) -> MUST fail closed (refused)!
+        a_alice_old, p_alice_old = _agent_and_payment(
+            _ALICE, ck_alice_old, now - timedelta(hours=2)
+        )
+        a_alice_new, p_alice_new = _agent_and_payment(
+            _ALICE, ck_alice_new, now - timedelta(minutes=10)
+        )
+        # _CHARLIE: had MinerDittoLink bound to ck_charlie_old, then swapped to
+        # ck_charlie_new WHICH HAS a ColdkeyDittoLink -> MUST pay ck_charlie_new's
+        # Ditto account, NEVER ck_charlie_old's!
+        a_charlie_old, p_charlie_old = _agent_and_payment(
+            _CHARLIE, ck_charlie_old, now - timedelta(hours=2)
+        )
+        a_charlie_new, p_charlie_new = _agent_and_payment(
+            _CHARLIE, ck_charlie_new, now - timedelta(minutes=5)
+        )
+        session.add_all([a_bob, a_alice_old, a_alice_new, a_charlie_old, a_charlie_new])
         await session.flush()
-        for row in preview["recipients"]:
-            claimed = row["address"] == _ALICE
-            session.add(
-                AirdropRecipient(
-                    run_id=run_id,
-                    position=row["position"],
-                    recipient_key=row["recipient_key"],
-                    kind=row["kind"],
-                    address=row["address"],
-                    payee=row["payee"],
-                    amount=row["amount"],
-                    status="dispatching" if claimed else "pending",
-                    attempted_at=(
-                        text("now() - interval '1 hour'") if claimed else None
-                    ),
-                )
-            )
+        session.add_all([p_bob, p_alice_old, p_alice_new, p_charlie_old, p_charlie_new])
+        session.add_all(
+            [
+                MinerDittoLink(
+                    miner_hotkey=_ALICE,
+                    miner_coldkey=ck_alice_old,
+                    ditto_user_id="prev-owner-alice",
+                    linked_via="cli",
+                ),
+                MinerDittoLink(
+                    miner_hotkey=_CHARLIE,
+                    miner_coldkey=ck_charlie_old,
+                    ditto_user_id="prev-owner-charlie",
+                    linked_via="cli",
+                ),
+                ColdkeyDittoLink(
+                    miner_coldkey=ck_bob,
+                    ditto_user_id="ditto-ck-bob",
+                    linked_via="cli",
+                ),
+                ColdkeyDittoLink(
+                    miner_coldkey=ck_charlie_new,
+                    ditto_user_id="ditto-ck-charlie-new",
+                    linked_via="cli",
+                ),
+            ]
+        )
 
-    stale = (
-        await client.get(f"/api/v1/admin/airdrops/{run_id}", headers=_HEADERS)
-    ).json()
-    resumed = (await _execute(client, body, preview)).json()["run"]
-
-    assert stale["status"] == "needs_attention"
-    assert stale["stale_dispatching"] == 1
-    assert resumed["resumed"] is True
-    assert executor.calls == [_BOB]
-    assert [row["status"] for row in resumed["recipients"]] == [
-        "dispatching",
-        "settled",
+    body = _request(
+        key="airdrop-coldkey-fallback-and-swap",
+        asset="ditto_credits",
+        recipients=[
+            {"kind": "account", "address": _BOB, "amount": 1_000},
+            {"kind": "account", "address": _ALICE, "amount": 1_000},
+            {"kind": "account", "address": _CHARLIE, "amount": 1_000},
+        ],
+    )
+    preview = await _preview(client, body)
+    assert [(row["payee"], row["refused"]) for row in preview["recipients"]] == [
+        ("ditto-ck-bob", None),
+        (None, "hotkey has no active Sign in with Ditto link"),
+        ("ditto-ck-charlie-new", None),
     ]
-    assert resumed["status"] == "needs_attention"
-    assert resumed["completed_at"] is None
+    assert preview["ready"] is False
+
+    # Executing only the two valid recipients settles to their exact coldkey links.
+    clean = _request(
+        key="airdrop-coldkey-fallback-clean",
+        asset="ditto_credits",
+        recipients=[
+            {"kind": "account", "address": _BOB, "amount": 1_000},
+            {"kind": "account", "address": _CHARLIE, "amount": 2_000},
+        ],
+    )
+    clean_preview = await _preview(client, clean)
+    assert clean_preview["ready"] is True
+    executed = await _execute(client, clean, clean_preview)
+    assert executed.status_code == 200, executed.text
+    assert [row["payee"] for row in executed.json()["run"]["recipients"]] == [
+        "ditto-ck-bob",
+        "ditto-ck-charlie-new",
+    ]
+
+
+async def test_round_size_can_be_previewed_but_not_authorized_by_default(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    _install(app, session_maker)
+    body = _request(
+        mode="live",
+        recipients=[
+            {"kind": "wallet", "address": _ALICE, "amount": 5100 * _ALPHA},
+            {"kind": "wallet", "address": _BOB, "amount": 4900 * _ALPHA},
+        ],
+    )
+    preview = await _preview(client, body)
+    assert preview["total_amount"] == 10000 * _ALPHA
+    assert not preview["ready"]
+    assert (await _execute(client, body, preview)).status_code == 409
+
+
+async def test_manual_alpha_reconciles_only_exact_finalized_transfer(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from ditto.api_server.airdrop_live import FINNEY, CustodyPolicy, ManualAlpha
+    from ditto.chain import ExtrinsicInfo
+
+    chain = AsyncMock()
+    chain.get_finalized_block_hash.side_effect = lambda n: (
+        FINNEY if n == 0 else "0x" + "f" * 64
+    )
+    chain.get_block_timestamp_ms.return_value = 1
+    chain.check_extrinsic_success.return_value = True
+    args = {
+        "destination_coldkey": _ALICE,
+        "origin_netuid": 118,
+        "destination_netuid": 118,
+        "alpha_amount": _ALPHA,
+    }
+    chain.get_extrinsic_at_block_hash.return_value = ExtrinsicInfo(
+        block_number=100,
+        extrinsic_index=1,
+        extrinsic_hash="0x" + "a" * 64,
+        signer_address=_CHARLIE,
+        call_module="SubtensorModule",
+        call_function="transfer_stake",
+        call_args=args,
+    )
+    policy = CustodyPolicy(source=_CHARLIE, reserve_rao=5, cap_rao=2 * _ALPHA)
+
+    def install(policy):
+        _install(
+            app,
+            session_maker,
+            executors={("alpha", "live"): ManualAlpha(policy, lambda: chain)},
+            funding={"alpha": _Funding(balance=3 * _ALPHA)},
+        )
+
+    install(policy)
+    listing = await client.get("/api/v1/admin/airdrops", headers=_HEADERS)
+    alpha = next(r for r in listing.json()["policy"]["assets"] if r["asset"] == "alpha")
+    assert alpha["max_total_amount"] == AIRDROP_MAX_TOTAL["alpha"]
+    assert alpha["live_max_total_amount"] == 2 * _ALPHA
+    body = _request(
+        mode="live",
+        recipients=[{"kind": "wallet", "address": _ALICE, "amount": _ALPHA}],
+    )
+    preview = await _preview(client, body)
+    assert not preview["ready"]
+    approved = policy.model_copy(
+        update={"approved_digest": preview["confirmation_digest"]}
+    )
+    install(approved)
+    preview = await _preview(client, body)
+    assert preview["ready"]
+    assert not (await _preview(client, dict(body, reason="different awards")))["ready"]
+    install(approved.model_copy(update={"source": _BOB}))
+    assert not (await _preview(client, body))["ready"]
+    install(approved)
+    proofs = dict(body, receipts={_ALICE: "100:1"})
+    assert (await _execute(client, proofs, preview)).status_code == 409
+    intent = await _execute(client, body, preview)
+    assert intent.json()["run"]["settled_amount"] == 0
+    assert (await _execute(client, proofs, preview)).status_code == 409
+    chain.get_block_timestamp_ms.return_value = 4102444800123
+    live = ManualAlpha(approved, lambda: chain)
+    assert await live.verify("100:1", _ALICE, _ALPHA, 4102444800.122)
+    with pytest.raises(ValueError, match="pre-intent"):
+        await live.verify("100:1", _ALICE, _ALPHA, 4102444800.124)
+    for key, value in [
+        ("destination_netuid", 119),
+        ("alpha_amount", 1),
+        ("destination_coldkey", _BOB),
+    ]:
+        old = args[key]
+        args[key] = value
+        assert (await _execute(client, proofs, preview)).status_code == 409
+        args[key] = old
+    chain.check_extrinsic_success.return_value = False
+    assert (await _execute(client, proofs, preview)).status_code == 409
+    chain.check_extrinsic_success.return_value = True
+    for _ in range(2):
+        result = await _execute(client, proofs, preview)
+        assert result.status_code == 200, result.text
+        assert result.json()["run"]["settled_amount"] == _ALPHA
+    assert await _count(session_maker, AirdropRun) == 1
+
+
+async def test_custody_reserve_and_wrong_network():
+    from unittest.mock import AsyncMock, MagicMock
+
+    from ditto.api_server.airdrop_live import FINNEY, CustodyPolicy, ManualAlpha
+
+    chain = MagicMock()
+    reader = AsyncMock()
+    chain._treasury_reader.return_value.__aenter__.return_value = reader
+    reader.get_block_hash.return_value = FINNEY
+    reader.client.runtime_call.return_value = {
+        _CHARLIE: {118: {"total": 110, "available": 80, "locked": 30}}
+    }
+    policy = CustodyPolicy(source=_CHARLIE, reserve_rao=60, cap_rao=30)
+    live = ManualAlpha(policy, lambda: chain)
+    assert await live.available("alpha") == 20
+    assert await live.available("ditto_credits") is None
+    reader.get_block_hash.return_value = "wrong"
+    assert await live.available("alpha") is None

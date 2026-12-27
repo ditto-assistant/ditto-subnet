@@ -177,6 +177,7 @@ func parseDecisionLane(raw json.RawMessage) (decisionLaneSettings, error) {
 // seedLaneSettings mirrors SeedLaneSettings' live fields (SN-508).
 type seedLaneSettings struct {
 	Enabled                 bool
+	BillingMode             string
 	PerTicketConcurrency    int
 	PerValidatorConcurrency int
 	GlobalConcurrency       int
@@ -188,6 +189,7 @@ type seedLaneSettings struct {
 func defaultSeedLaneSettings() seedLaneSettings {
 	return seedLaneSettings{
 		Enabled:                 true,
+		BillingMode:             seedBillingModePlatform,
 		PerTicketConcurrency:    defaultSeedPerTicketConcurrency,
 		PerValidatorConcurrency: defaultSeedPerValidatorConcurrency,
 		GlobalConcurrency:       defaultSeedGlobalConcurrency,
@@ -209,6 +211,16 @@ func parseSeedLane(raw json.RawMessage) (seedLaneSettings, error) {
 			return out, errors.New("seed_lane.enabled must be a boolean")
 		}
 		out.Enabled = enabled
+	}
+	if rawBilling, ok := fields["billing_mode"]; ok {
+		var billing string
+		if err := json.Unmarshal(rawBilling, &billing); err != nil {
+			return out, errors.New("seed_lane.billing_mode must be a string")
+		}
+		if billing != seedBillingModePlatform && billing != seedBillingModeMinerDitto {
+			return out, errors.New("seed_lane.billing_mode must be platform or miner_ditto_balance")
+		}
+		out.BillingMode = billing
 	}
 	if rawModel, ok := fields["model"]; ok && out.Enabled {
 		var model *string

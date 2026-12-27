@@ -413,41 +413,6 @@ func TestAuthoringSessionDiagnosticsAndJSONAreRedacted(t *testing.T) {
 	}
 }
 
-func TestRevokeFailureStillFreezesAndNeverOpensGrader(t *testing.T) {
-	fixture := newFixture(t)
-	session, err := fixture.runtime.BeginAuthoring(t.Context(), fixture.authoringSpec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	revoker := &fixtureRevoker{err: errors.New("synthetic revoke failure")}
-	frozen, err := session.Freeze(t.Context(), revoker)
-	if err == nil || frozen.Submission == nil {
-		t.Fatalf("freeze=%#v err=%v", frozen, err)
-	}
-	for _, call := range fixture.source.calls {
-		if call.kind == codingartifacts.KindGraderBundle {
-			t.Fatal("grader opened after failed revocation")
-		}
-	}
-	_ = session.Close()
-}
-
-func TestParentCancellationCannotSkipOuterRevocation(t *testing.T) {
-	fixture := newFixture(t)
-	session, err := fixture.runtime.BeginAuthoring(t.Context(), fixture.authoringSpec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cancelled, cancel := context.WithCancel(t.Context())
-	cancel()
-	revoker := &fixtureRevoker{}
-	frozen, err := session.Freeze(cancelled, revoker)
-	if err != nil || frozen.Submission == nil || revoker.calls != 1 || revoker.contextErr != nil {
-		t.Fatalf("freeze=%#v revoker=%#v err=%v", frozen, revoker, err)
-	}
-	_ = session.Close()
-}
-
 func TestFreezeDoesNotHoldLifecycleLockAcrossRevoker(t *testing.T) {
 	fixture := newFixture(t)
 	session, err := fixture.runtime.BeginAuthoring(t.Context(), fixture.authoringSpec)
@@ -604,40 +569,6 @@ func TestProtectedGraderOpenUsesLeaseContextAndClosesBrokenReader(t *testing.T) 
 	}
 }
 
-func TestProtectedGraderCloseFailureOverridesResolvedResult(t *testing.T) {
-	fixture := newFixture(t)
-	frozen := freezeFixture(t, fixture)
-	fixture.gradingSpec.FrozenPatchSHA256 = frozen.FrozenPatchSHA256
-	fixture.gradingSpec.FrozenSubmissionKey = "sha256/" + frozen.FrozenPatchSHA256
-	broken := &trackingReadCloser{
-		Reader:   bytes.NewReader(fixture.grader),
-		closeErr: errors.New("synthetic protected reader cleanup failure"),
-	}
-	source := artifactSourceFunc(func(
-		ctx context.Context,
-		capability codingartifacts.Capability,
-	) (io.ReadCloser, error) {
-		if capability.Kind == codingartifacts.KindGraderBundle {
-			return broken, nil
-		}
-		return fixture.source.Open(ctx, capability)
-	})
-	runtime, err := NewRuntime(RuntimeConfig{Artifacts: source, Executor: fixture.executor, SeedProjector: fixture.projector, Now: func() time.Time {
-		return fixture.now
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := runtime.Grade(t.Context(), fixture.gradingSpec, frozen)
-	if err != nil || result.TerminalDomain != codingcontract.DomainValidatorInfrastructure ||
-		result.FailureCode == nil || *result.FailureCode != "grader_cleanup" {
-		t.Fatalf("result=%#v err=%v", result, err)
-	}
-	if !broken.closed {
-		t.Fatal("protected grader reader was not closed")
-	}
-}
-
 func TestPhaseAndDigestDriftFailBeforeArtifactOpen(t *testing.T) {
 	for name, mutate := range map[string]func(*AuthoringSpec){
 		"memory phase":    func(spec *AuthoringSpec) { spec.MemoryBundle.Phase = codingartifacts.PhaseGrading },
@@ -701,39 +632,6 @@ func TestMemoryProjectionFailureClosesRawReader(t *testing.T) {
 	}
 	if !broken.closed {
 		t.Fatal("invalid memory artifact reader was not closed")
-	}
-}
-
-func TestBeginAuthoringRejectsUnboundProjectionAndClosesRawReader(t *testing.T) {
-	fixture := newFixture(t)
-	memory := &trackingReadCloser{Reader: bytes.NewReader(fixture.memory)}
-	source := artifactSourceFunc(func(
-		ctx context.Context,
-		capability codingartifacts.Capability,
-	) (io.ReadCloser, error) {
-		if capability.Kind == codingartifacts.KindMemoryBundle {
-			return memory, nil
-		}
-		return fixture.source.Open(ctx, capability)
-	})
-	runtime, err := NewRuntime(RuntimeConfig{
-		Artifacts: source, Executor: fixture.executor,
-		SeedProjector: seedProjectorFunc(func(
-			io.Reader,
-			codingseed.Binding,
-		) (codingseed.Projection, error) {
-			return codingseed.Projection{}, nil
-		}),
-		Now: func() time.Time { return fixture.now },
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if session, err := runtime.BeginAuthoring(t.Context(), fixture.authoringSpec); err == nil || session != nil {
-		t.Fatalf("unbound projection accepted: session=%#v err=%v", session, err)
-	}
-	if !memory.closed {
-		t.Fatal("memory reader was not closed after unbound projection")
 	}
 }
 

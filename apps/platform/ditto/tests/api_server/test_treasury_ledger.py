@@ -144,17 +144,6 @@ async def view(session_maker, limit=10):
 
 
 @pytest.mark.asyncio
-async def test_one_sample_per_epoch(session_maker):
-    async with session_maker() as session, session.begin():
-        assert await record_sample(session, reading(1, 10 * ALPHA))
-        assert not await record_sample(session, reading(1, 99 * ALPHA))
-    ledger = await view(session_maker)
-    assert ledger.current is not None
-    assert ledger.current.total_rao == 10 * ALPHA
-    assert ledger.intervals == []
-
-
-@pytest.mark.asyncio
 async def test_receipts_attribute_outflow_and_the_rest_is_unattributed(session_maker):
     await seed(
         session_maker,

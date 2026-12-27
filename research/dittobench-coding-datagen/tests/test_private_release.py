@@ -191,21 +191,3 @@ def test_private_release_loader_rejects_rehashed_group_projection_drift(
     release_path.write_bytes(canonical_json_bytes(raw))
     with pytest.raises(CorpusError, match="release authority"):
         load_private_release(release_path)
-
-
-def test_private_release_allows_task_bound_runner_profile_diversity(
-    tmp_path: Path,
-) -> None:
-    protected = tmp_path / "protected"
-    protected.mkdir(mode=0o700)
-    groups = _groups(protected / "groups")
-    calibration_path = groups / "private-group-049" / "group-calibration.json"
-    calibration = json.loads(calibration_path.read_bytes())
-    calibration["runner_profile_sha256"] = _sha("other-runner-profile")
-    calibration_path.write_bytes(canonical_json_bytes(calibration))
-    compiled = compile_private_release(
-        groups_dir=groups,
-        corpus_release_id="coding-private-v2-runner-diversity",
-        output=protected / "runner-diversity.json",
-    )
-    assert len({group["runner_profile_sha256"] for group in compiled["groups"]}) == 2

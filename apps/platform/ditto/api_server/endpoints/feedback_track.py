@@ -32,10 +32,10 @@ from ditto.api_server.endpoints.miner_auth import (
 from ditto.db.models import FeedbackTrackContribution
 from ditto.db.queries.feedback_track import (
     list_contributions_for_user,
-    summarize_contributions_for_hotkey,
+    summarize_contributions_for_user,
     upsert_contribution,
 )
-from ditto.db.queries.miner_ditto_links import get_active_link, get_link
+from ditto.db.queries.miner_ditto_links import resolve_ditto_account_for_hotkey
 
 router = APIRouter(tags=["feedback-track"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
@@ -94,14 +94,14 @@ async def my_contributions(
     async with session.begin():
         row, _token = await resolve_miner_session(request, session)
         require_scope(row, "read")
-        link = await get_active_link(session, hotkey=row.miner_hotkey)
+        link = await resolve_ditto_account_for_hotkey(session, row.miner_hotkey)
         if link is None:
             return FeedbackTrackMeResponse(linked=False, contributions=[], counts={})
         rows = await list_contributions_for_user(
             session, ditto_user_id=link.ditto_user_id
         )
-        counts = await summarize_contributions_for_hotkey(
-            session, hotkey=row.miner_hotkey
+        counts = await summarize_contributions_for_user(
+            session, ditto_user_id=link.ditto_user_id
         )
         views = [_view(r) for r in rows]
         user_id = link.ditto_user_id
@@ -121,11 +121,13 @@ async def public_contributions(
         raise HTTPException(status_code=404, detail="unknown miner")
     response.headers["Cache-Control"] = "public, max-age=60"
     async with session.begin():
-        link = await get_link(session, hotkey=hotkey)
-        linked = link is not None and link.revoked_at is None
+        resolved = await resolve_ditto_account_for_hotkey(session, hotkey)
+        linked = resolved is not None
         counts = (
-            await summarize_contributions_for_hotkey(session, hotkey=hotkey)
-            if linked
+            await summarize_contributions_for_user(
+                session, ditto_user_id=resolved.ditto_user_id
+            )
+            if resolved is not None
             else {}
         )
     return PublicFeedbackTrackResponse(

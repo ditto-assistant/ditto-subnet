@@ -66,6 +66,7 @@ services:
       DITTO_UPLOAD_PAYMENT_ADDRESS: 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
       PYLON_URL: http://127.0.0.1:8080
       PYLON_OPEN_ACCESS_TOKEN: preview-only
+      SUBTENSOR_NETWORK: local
       STORAGE_ENDPOINT_URL: http://minio:9000
       STORAGE_BUCKET: ditto-preview
       STORAGE_ACCESS_KEY: preview

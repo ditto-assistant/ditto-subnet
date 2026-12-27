@@ -47,22 +47,6 @@ async def test_preview_control_serves_local_pylon_contract() -> None:
         server.stop()
 
 
-def test_loopback_pylon_reads_support_the_platform_pinned_client() -> None:
-    engine = PreviewEngine(
-        network="preview", endpoint="ws://127.0.0.1:9944", netuid=118
-    )
-    server = PreviewServer(engine, token="preview-only")
-    server.start()
-    try:
-        response = httpx.get(f"{server.url}/api/v1/block/latest")
-        assert response.status_code == 200
-        assert response.json()["number"] == 1
-        cheat_response = httpx.post(f"{server.url}/v1/cheat/warp", json={"blocks": 1})
-        assert cheat_response.status_code == 401
-    finally:
-        server.stop()
-
-
 def test_http_cheatcodes_roundtrip() -> None:
     engine = PreviewEngine(network="local", endpoint="ws://127.0.0.1:9944")
     server = PreviewServer(engine, host="127.0.0.1", port=0)

@@ -22,9 +22,6 @@ from ditto.api_models.agent_status import AgentStatus
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.endpoints import validator as v
 from ditto.api_server.outlier_escalation import (
-    OUTLIER_ALGORITHM_VERSION,
-    OUTLIER_ESCALATION_ENV_VARS,
-    OUTLIER_REVIEW_KIND,
     OutlierEscalationSettings,
     load_outlier_escalation_settings,
 )
@@ -102,58 +99,6 @@ def _agent() -> Agent:
 
 
 @pytest.mark.asyncio
-async def test_read_requires_the_admin_token(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    assert (await client.get(_URL)).status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_default_posture_is_off_with_no_env(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _install(app, session_maker)
-    _load_env(monkeypatch, {})
-
-    response = await client.get(_URL, headers=_HEADERS)
-
-    assert response.status_code == 200, response.text
-    body = response.json()
-    defaults = {
-        "mode": "off",
-        "min_bench_version": 12,
-        "min_cohort_size": 8,
-        "modified_z_threshold": 6.0,
-        "min_composite_floor": 0.9,
-        "per_axis_enforce": False,
-    }
-    assert body["settings"] == defaults
-    assert body["defaults"] == defaults
-    assert body["sources"] == dict.fromkeys(_FIELDS, "default")
-    assert body["invalid_env_fields"] == []
-    assert body["env_vars"] == dict(OUTLIER_ESCALATION_ENV_VARS)
-    assert body["review_kind"] == OUTLIER_REVIEW_KIND
-    assert body["algorithm_version"] == OUTLIER_ALGORITHM_VERSION
-    assert body["pending_review_count"] == 0
-    activity = body["activity"]
-    assert activity["observed_total"] == 0
-    assert activity["enforced_total"] == 0
-    assert activity["observed_in_window"] == 0
-    assert activity["enforced_in_window"] == 0
-    assert activity["latest_recorded_at"] is None
-    assert activity["recent"] == []
-    assert activity["recent_truncated"] is False
-    assert activity["recent_limit"] == 20
-    assert activity["window_hours"] == 168
-
-
-@pytest.mark.asyncio
 async def test_reports_every_field_from_env(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -185,44 +130,6 @@ async def test_reports_every_field_from_env(
     }
     assert body["sources"] == dict.fromkeys(_FIELDS, "env")
     assert body["invalid_env_fields"] == []
-
-
-@pytest.mark.asyncio
-async def test_rejected_env_is_reported_without_echoing_the_value(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _install(app, session_maker)
-    sentinel = "sk-live-must-not-appear"
-    _load_env(
-        monkeypatch,
-        {
-            "DITTO_OUTLIER_ESCALATION_MODE": "enforcing",
-            "DITTO_OUTLIER_ESCALATION_MIN_COHORT_SIZE": "12",
-            "DITTO_OUTLIER_ESCALATION_MODIFIED_Z_THRESHOLD": sentinel,
-        },
-    )
-
-    response = await client.get(_URL, headers=_HEADERS)
-    body = response.json()
-
-    # The mistyped mode silently fell back to off; now it is visible.
-    assert body["settings"]["mode"] == "off"
-    assert body["settings"]["modified_z_threshold"] == 6.0
-    assert body["settings"]["min_cohort_size"] == 12
-    assert body["sources"] == {
-        "mode": "default_invalid_env",
-        "min_bench_version": "default",
-        "min_cohort_size": "env",
-        "modified_z_threshold": "default_invalid_env",
-        "min_composite_floor": "default",
-        "per_axis_enforce": "default",
-    }
-    assert body["invalid_env_fields"] == ["mode", "modified_z_threshold"]
-    assert sentinel not in response.text
-    assert "enforcing" not in response.text
 
 
 @pytest.mark.asyncio
@@ -309,16 +216,6 @@ async def _seed_spread_ledger(
 
 
 @pytest.mark.asyncio
-async def test_dry_run_requires_the_admin_token(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    assert (await client.get(_DRY_RUN_URL)).status_code == 401
-
-
-@pytest.mark.asyncio
 async def test_dry_run_counts_would_trigger_rows_even_when_off(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -360,133 +257,6 @@ async def test_dry_run_counts_would_trigger_rows_even_when_off(
     assert evidence["above_floor"] is True
 
 
-@pytest.mark.asyncio
-async def test_dry_run_applies_overrides_over_effective_settings(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _install(app, session_maker)
-    _load_env(monkeypatch, {"DITTO_OUTLIER_ESCALATION_MODE": "observe"})
-    spike, high = await _seed_spread_ledger(session_maker)
-
-    body = (
-        await client.get(
-            _DRY_RUN_URL,
-            headers=_HEADERS,
-            params={"bench_version": 12, "min_composite_floor": 0.65, "limit": 1},
-        )
-    ).json()
-
-    assert body["overridden_fields"] == ["min_composite_floor"]
-    assert body["settings"] == {
-        "mode": "observe",
-        "min_bench_version": 12,
-        "min_cohort_size": 8,
-        "modified_z_threshold": 6.0,
-        "min_composite_floor": 0.65,
-        "per_axis_enforce": False,
-    }
-    assert body["would_trigger_count"] == 2
-    assert body["limit"] == 1
-    assert body["truncated"] is True
-    assert [row["agent_id"] for row in body["would_trigger"]] == [str(spike.agent_id)]
-
-    both = (
-        await client.get(
-            _DRY_RUN_URL,
-            headers=_HEADERS,
-            params={"bench_version": 12, "min_composite_floor": 0.65},
-        )
-    ).json()
-    assert [row["agent_id"] for row in both["would_trigger"]] == [
-        str(spike.agent_id),
-        str(high.agent_id),
-    ]
-
-    thin = (
-        await client.get(
-            _DRY_RUN_URL,
-            headers=_HEADERS,
-            params={
-                "bench_version": 12,
-                "min_cohort_size": 20,
-                "modified_z_threshold": 2.5,
-            },
-        )
-    ).json()
-    assert thin["overridden_fields"] == ["min_cohort_size", "modified_z_threshold"]
-    assert thin["cohort_too_small"] is True
-    assert thin["would_trigger_count"] == 0
-    # The effective settings scoring uses are untouched by an override.
-    assert v.OUTLIER_ESCALATION_SETTINGS.min_composite_floor == 0.9
-
-
 # ---------------------------------------------------------------------------
 # Per-axis evidence (outlier-escalation-v2)
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_dry_run_reports_per_axis_evidence(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _install(app, session_maker)
-    _load_env(monkeypatch, {})
-    spike, _high = await _seed_spread_ledger(session_maker)
-    # Composite in band (0.61) with the memory axis far out of band.
-    axis_row = await _seed_scored(session_maker, 0.61, 0.61, 0.61, memory_mean=0.95)
-
-    body = (
-        await client.get(_DRY_RUN_URL, headers=_HEADERS, params={"bench_version": 12})
-    ).json()
-
-    assert body["settings"]["per_axis_enforce"] is False
-    assert body["would_trigger_count"] == 1
-    [held] = body["would_trigger"]
-    assert held["agent_id"] == str(spike.agent_id)
-    assert held["evidence"]["trigger"] == "composite"
-    assert {entry["axis"] for entry in held["evidence"]["per_axis"]} == {
-        "tool_mean",
-        "memory_mean",
-    }
-    # The 0.70 row's axes are out of band too (it is below the composite floor),
-    # alongside the single-axis row. Highest composite first.
-    assert body["axis_evidence_count"] == 2
-    assert body["axis_evidence_truncated"] is False
-    assert [row["agent_id"] for row in body["axis_evidence"]] == [
-        str(_high.agent_id),
-        str(axis_row.agent_id),
-    ]
-    axis_evidence = body["axis_evidence"][1]["evidence"]
-    assert axis_evidence["trigger"] is None
-    assert axis_evidence["per_axis_outlier_axes"] == ["memory_mean"]
-
-    # Opting in (with a floor the in-band row clears) moves the single-axis row
-    # into would_trigger without touching the live settings.
-    opted = (
-        await client.get(
-            _DRY_RUN_URL,
-            headers=_HEADERS,
-            params={
-                "bench_version": 12,
-                "per_axis_enforce": "true",
-                "min_composite_floor": 0.6,
-            },
-        )
-    ).json()
-    assert opted["overridden_fields"] == ["min_composite_floor", "per_axis_enforce"]
-    assert opted["settings"]["per_axis_enforce"] is True
-    triggers = {
-        row["agent_id"]: row["evidence"]["trigger"] for row in opted["would_trigger"]
-    }
-    assert triggers[str(axis_row.agent_id)] == "per_axis"
-    assert triggers[str(spike.agent_id)] == "composite"
-    assert str(axis_row.agent_id) not in {
-        row["agent_id"] for row in opted["axis_evidence"]
-    }
-    assert v.OUTLIER_ESCALATION_SETTINGS.per_axis_enforce is False

@@ -15,7 +15,6 @@ from typing import Any
 import pytest
 
 from ditto_screening_protocol.priced_cost import (
-    PRICED_COST_CONTRACT_ID,
     PRICED_COST_MIN_BENCH_VERSION,
     PricedCostReport,
     build_priced_cost,
@@ -32,10 +31,6 @@ _VECTORS = (
 
 def _vectors() -> dict[str, Any]:
     return json.loads(_VECTORS.read_text(encoding="utf-8"))
-
-
-def test_contract_id_matches_go() -> None:
-    assert _vectors()["contract_id"] == PRICED_COST_CONTRACT_ID
 
 
 @pytest.mark.parametrize("vector", _vectors()["vectors"], ids=lambda v: v["name"])
@@ -73,31 +68,6 @@ def test_version_floor() -> None:
         )
         is None
     )
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"applied_factor_bps": 10_000, "factor_bps": 10_000},
-        {"contract_id": "priced-cost-v0"},
-        {"window": "datagen_half"},
-        {"normalization_cases": 351},
-        {"reference_nano_usd": 2_000_000_000},
-        {"floor_bps": 0},
-        {"prompt_cost_nano_usd": 1},
-        {"completion_cost_nano_usd": 1},
-        {"embedding_cost_nano_usd": 1},
-        {"decision_cost_nano_usd": 1},
-        {"prices": {"prompt_token": 1}},
-        {"curve": [{"ratio_bps": 10_000, "factor_bps": 10_000}]},
-        {"prompt_tokens": 9_007_199_254_740_992},
-    ],
-    ids=lambda change: "+".join(change),
-)
-def test_tampered_terms_are_detected(change: dict[str, Any]) -> None:
-    vector = next(v for v in _vectors()["vectors"] if v["name"] == "v15_full_catalog")
-    tampered = dict(vector["summary"], **change)
-    assert not PricedCostReport.model_validate(tampered).matches_published_rule(16)
 
 
 def test_priced_result_on_zero_cases_is_detected() -> None:

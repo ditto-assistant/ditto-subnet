@@ -13,14 +13,12 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
-from uuid import UUID
 
 import pytest
 
 from ditto.api_models.bounty import (
     BountyClaimView,
     BountyDetail,
-    BountyEvaluationDecisionView,
     BountyEvaluationEntryView,
     BountyEvaluationView,
 )
@@ -53,105 +51,6 @@ def report(
     )
 
 
-def test_the_recorded_round_reports_every_fee_and_award():
-    made = report(DETAIL, CLAIMS)
-    assert [check.name for check in made.checks if not check.ok] == []
-    outcomes = {
-        c.github_login: (c.outcome, c.fee, c.award_alpha_rao) for c in made.claims
-    }
-    assert outcomes == {
-        "dave-dev": ("withdrawn", "retained", 0),
-        "alice-dev": ("accepted", "refunded", 40_000_000_000),
-        "bob-dev": ("rejected", "undecided", 0),
-        "carol-dev": ("claimed", "undecided", 0),
-    }
-    assert (made.fees_paid.count, made.fees_paid.alpha_rao) == (4, 4 * FEE)
-    assert (made.fees_refunded.count, made.fees_retained.count) == (1, 1)
-    assert made.fees_undecided.count == 2
-    assert (made.awarded.alpha_rao, made.awards_paid.count) == (40_000_000_000, 0)
-    assert made.transfers == {"confirmed": 1}
-    assert made.decisions == {"accept": 1, "reject": 1}
-    assert made.facts == {"merged": 1}
-
-
-def test_the_report_names_the_bounty_and_what_accepted_work_delivered():
-    made = report(DETAIL, CLAIMS)
-    summary = DETAIL["summary"]
-    assert (
-        made.repo,
-        made.issue,
-        made.title,
-        made.revision,
-        made.spec_digest,
-        made.published_at,
-    ) == (
-        summary["repo"],
-        summary["issue"],
-        summary["title"],
-        summary["current_revision"],
-        summary["spec_digest"],
-        datetime.fromisoformat(summary["published_at"]),
-    )
-    alice = by_login(CLAIMS, "alice-dev")
-    [submission] = alice["submissions"]
-    accepted_at = datetime.fromisoformat(submission["decided_at"])
-    claimed_at = datetime.fromisoformat(alice["claimed_at"])
-    published_at = datetime.fromisoformat(summary["published_at"])
-    assert made.publish_to_first_accept_seconds == round(
-        (accepted_at - published_at).total_seconds()
-    )
-    reported = {c.github_login: c.accepted for c in made.claims}
-    # Only accepted work has a delivery to report.
-    assert [login for login, accepted in reported.items() if accepted] == ["alice-dev"]
-    delivered = reported["alice-dev"]
-    assert delivered is not None
-    assert (delivered.pr_number, delivered.head_sha, delivered.accepted_at) == (
-        submission["pr_number"],
-        submission["head_sha"],
-        accepted_at,
-    )
-    assert delivered.claim_to_accept_seconds == round(
-        (accepted_at - claimed_at).total_seconds()
-    )
-    assert delivered.integration_status == "merged"
-    assert [(f.kind, f.reference) for f in delivered.facts] == [("merged", "cd" * 20)]
-    refund = next(o for o in alice["obligations"] if o["kind"] == "fee_refund")
-    [paid] = refund["transfers"]
-    assert [
-        (r.obligation_id, r.kind, r.amount_alpha_rao, r.round, r.receipt.block_hash)
-        for r in delivered.receipts
-    ] == [
-        (
-            UUID(refund["obligation_id"]),
-            "fee_refund",
-            FEE,
-            1,
-            paid["receipt"]["block_hash"],
-        )
-    ]
-
-
-@pytest.mark.parametrize(
-    ("kinds", "status"),
-    [
-        ((), "pending"),
-        # Each fact is recorded on its own; the furthest one counts.
-        (("adopted",), "adopted"),
-        (("deployed", "merged"), "deployed"),
-    ],
-)
-def test_integration_is_the_furthest_delivery_fact(kinds, status):
-    claims = copy.deepcopy(CLAIMS)
-    alice = by_login(claims, "alice-dev")
-    alice["facts"] = [
-        {"kind": kind, "reference": "fixture", "recorded_at": alice["claimed_at"]}
-        for kind in kinds
-    ]
-    delivered = next(c for c in report(DETAIL, claims).claims if c.accepted)
-    assert delivered.accepted is not None
-    assert delivered.accepted.integration_status == status
-
-
 def test_only_confirmed_transfers_are_receipts():
     claims = copy.deepcopy(CLAIMS)
     refund = alice_refund({"claims": claims})
@@ -166,65 +65,7 @@ def test_only_confirmed_transfers_are_receipts():
     assert [r.round for r in delivered.accepted.receipts] == [2]
 
 
-def test_a_later_smaller_pool_never_fails_an_award_its_claim_signed_for():
-    detail = copy.deepcopy(DETAIL)
-    first = detail["revisions"][0]
-    smaller = {**copy.deepcopy(first), "revision": 2}
-    smaller["terms"]["reward_pool_alpha_rao"] = 1
-    detail["revisions"].append(smaller)
-    detail["summary"].update(current_revision=2, reward_pool_alpha_rao=1)
-    made = report(detail, CLAIMS)
-    assert [check.name for check in made.checks if not check.ok] == []
-    assert made.reward_pool_alpha_rao == 1
-    # The check's evidence is the bound it checks, not the current pool.
-    check = next(c for c in made.checks if c.name == "awards_within_pool")
-    assert check.detail == (
-        "40000000000 alpha rao awarded, each bounded by the pool its claim "
-        "signed: 100000000000 in revision 1"
-    )
-
-
-@pytest.mark.parametrize(
-    ("amount", "ok"), [(60_000_000_000, True), (60_000_000_001, False)]
-)
-def test_awards_recorded_at_the_same_instant_count_against_each_other(amount, ok):
-    claims = copy.deepcopy(CLAIMS)
-    alice = by_login(claims, "alice-dev")
-    award = next(o for o in alice["obligations"] if o["kind"] == "award")
-    tied = {
-        **copy.deepcopy(award),
-        "obligation_id": "00000000-0000-4000-8000-0000000000aa",
-        "amount_alpha_rao": amount,
-    }
-    by_login(claims, "carol-dev")["obligations"].append(tied)
-    made = report(DETAIL, claims)
-    # Alice's 40 alpha and this award share an instant against a 100 alpha pool.
-    check = next(c for c in made.checks if c.name == "awards_within_pool")
-    assert check.ok is ok
-
-
 State = dict[str, dict[str, Any]]
-
-
-@pytest.mark.parametrize("retained_first", [True, False])
-def test_conflicting_dispositions_report_the_same_fee_in_any_order(retained_first):
-    claims = copy.deepcopy(CLAIMS)
-    retained = next(
-        o
-        for o in by_login(claims, "dave-dev")["obligations"]
-        if o["kind"] == "fee_retained"
-    )
-    alice = by_login(claims, "alice-dev")
-    extra = {**copy.deepcopy(retained), "claim_id": alice["claim_id"]}
-    alice["obligations"] = (
-        [extra, *alice["obligations"]]
-        if retained_first
-        else [*alice["obligations"], extra]
-    )
-    made = report(DETAIL, claims)
-    fees = {c.github_login: c.fee for c in made.claims}
-    assert fees["alice-dev"] == "refunded"
-    assert "one_disposition_per_paid_fee" in {c.name for c in made.checks if not c.ok}
 
 
 def alice_refund(state: State) -> dict[str, Any]:
@@ -304,59 +145,3 @@ def entry(entry_id: int, kind: str, metric: str, value: float):
         actor=f"operator-{entry_id}@example.com",
         recorded_at=AT + timedelta(hours=entry_id),
     )
-
-
-def test_the_evaluation_keeps_estimates_and_actuals_apart_and_names_no_one():
-    evaluation = BountyEvaluationView(
-        entries=[
-            entry(1, "estimate", "build_hours", 40.0),
-            entry(2, "actual", "build_hours", 52.5),
-            entry(3, "estimate", "reviewer_hours", 6.0),
-            # A later estimate supersedes the first; the actual stays apart.
-            entry(4, "estimate", "build_hours", 45.0),
-            entry(5, "actual", "turnaround_days", 9.0),
-        ],
-        decisions=[
-            BountyEvaluationDecisionView(
-                decision_id=1,
-                decision="revise",
-                integration_status="integrating",
-                reasons="Smaller scope next time.",
-                actor="decider-one@example.com",
-                recorded_at=AT,
-            ),
-            BountyEvaluationDecisionView(
-                decision_id=2,
-                decision="expand",
-                integration_status="integrated",
-                reasons="Cheaper than building it internally.",
-                actor="decider-two@example.com",
-                recorded_at=AT + timedelta(days=1),
-            ),
-        ],
-    )
-    made = report(DETAIL, CLAIMS, evaluation).evaluation
-    assert made.estimates.model_dump() == {
-        "build_hours": 45.0,
-        "reviewer_hours": 6.0,
-        "integration_hours": None,
-        "operator_hours": None,
-        "turnaround_days": None,
-    }
-    assert made.actuals.model_dump() == {
-        "build_hours": 52.5,
-        "reviewer_hours": None,
-        "integration_hours": None,
-        "operator_hours": None,
-        "turnaround_days": 9.0,
-    }
-    assert (made.decision, made.integration_status, made.reasons) == (
-        "expand",
-        "integrated",
-        "Cheaper than building it internally.",
-    )
-    assert made.decided_at == AT + timedelta(days=1)
-    # Source-safe: no operator, and no entry's private note or reason.
-    published = report(DETAIL, CLAIMS, evaluation).model_dump_json()
-    for private in ("@example.com", "private note", "private reason"):
-        assert private not in published

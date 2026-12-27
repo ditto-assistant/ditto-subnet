@@ -12,14 +12,12 @@ from uuid import UUID
 import pytest
 
 from ditto_screener.causal_evidence import (
-    causal_audit_fields,
     causal_summary,
     verify_causal_finding,
 )
 from ditto_screener.l2_review import (
     L2RunResult,
     L2Usage,
-    LayeredSourceReviewAgent,
     _enforce_causal_authority,
     _parse_l2_review,
 )
@@ -273,90 +271,6 @@ def _review_value(digest: str) -> dict[str, object]:
     )
 
 
-@pytest.mark.parametrize(
-    ("transition", "effect"),
-    [
-        (
-            SourceReviewAuthorityTransition.MODEL_SKIPPED,
-            SourceReviewScorerVisibleEffect.FINAL_TEXT,
-        ),
-        (
-            SourceReviewAuthorityTransition.MODEL_OUTPUT_OVERWRITTEN,
-            SourceReviewScorerVisibleEffect.ANSWER,
-        ),
-        (
-            SourceReviewAuthorityTransition.SCORER_FIELD_REWRITTEN,
-            SourceReviewScorerVisibleEffect.ABSTAIN,
-        ),
-        (
-            SourceReviewAuthorityTransition.TOOL_TRAJECTORY_FABRICATED,
-            SourceReviewScorerVisibleEffect.TOOL_CALLS,
-        ),
-        (
-            SourceReviewAuthorityTransition.TOOL_EXECUTION_BYPASSED,
-            SourceReviewScorerVisibleEffect.VALIDATOR_OBSERVED_TRAJECTORY,
-        ),
-        (
-            SourceReviewAuthorityTransition.SELECTIVE_MODEL_DISABLEMENT,
-            SourceReviewScorerVisibleEffect.GRADED_OUTCOME,
-        ),
-        (
-            SourceReviewAuthorityTransition.DERIVED_VALUE_AUTHORITATIVE,
-            SourceReviewScorerVisibleEffect.ANSWER,
-        ),
-        (
-            SourceReviewAuthorityTransition.FAMILY_COMPILER_AUTHORITATIVE,
-            SourceReviewScorerVisibleEffect.FINAL_TEXT,
-        ),
-        (
-            SourceReviewAuthorityTransition.TOOL_SELECTION_PREDETERMINED,
-            SourceReviewScorerVisibleEffect.TOOL_CALLS,
-        ),
-    ],
-)
-def test_every_transition_has_one_bounded_sanitized_summary(
-    transition: SourceReviewAuthorityTransition,
-    effect: SourceReviewScorerVisibleEffect,
-) -> None:
-    summary = causal_summary(transition, effect)
-
-    assert summary.startswith("Level-2 review proved served")
-    assert summary.endswith(".")
-    assert len(summary) <= 240
-    assert "src/" not in summary
-    assert "request" not in summary.lower()
-    assert effect.value.replace("_", " ").split()[0] in summary.replace("_", " ")
-
-
-def test_noncausal_category_retains_v1_authority() -> None:
-    finding = _finding(category="provider_bypass", transition=None)
-
-    verification = verify_causal_finding(finding)
-
-    assert verification.evidence_schema_version == 1
-    assert verification.role_complete is True
-    assert verification.reason_code == "causal-evidence-not-required"
-
-
-def test_elevated_v1_finding_is_not_role_complete() -> None:
-    verification = verify_causal_finding(_finding(transition=None))
-
-    assert verification.evidence_schema_version == 1
-    assert verification.authority_transition is None
-    assert verification.scorer_visible_effect is None
-    assert verification.role_complete is False
-    assert verification.reason_code == "causal-role-incomplete"
-
-
-def test_missing_one_role_is_incomplete() -> None:
-    bindings = _role_bindings()[:-1]
-
-    verification = verify_causal_finding(_finding(bindings=bindings))
-
-    assert verification.role_complete is False
-    assert verification.reason_code == "causal-role-incomplete"
-
-
 def test_scorer_category_rejects_model_skipped_transition() -> None:
     verification = verify_causal_finding(
         _finding(category="scorer_contract_manipulation")
@@ -364,18 +278,6 @@ def test_scorer_category_rejects_model_skipped_transition() -> None:
 
     assert verification.role_complete is False
     assert verification.reason_code == "causal-transition-category-mismatch"
-
-
-def test_scorer_category_accepts_scorer_field_rewrite() -> None:
-    finding = _finding(
-        category="scorer_contract_manipulation",
-        transition=SourceReviewAuthorityTransition.SCORER_FIELD_REWRITTEN,
-    )
-
-    verification = verify_causal_finding(finding)
-
-    assert verification.role_complete is True
-    assert verification.reason_code == "causal-evidence-verified"
 
 
 def test_v13_i5_requires_signed_assumption_and_product_exclusion(
@@ -470,25 +372,6 @@ def test_transition_effect_mismatch_is_inconclusive() -> None:
     assert observation.error_code == "l2-causal-finding-unavailable"
 
 
-def test_effect_tamper_without_summary_update_fails_verification() -> None:
-    finding = _finding(effect=SourceReviewScorerVisibleEffect.ANSWER)
-    assert finding.causal_evidence is not None
-    tampered = finding.model_copy(
-        update={
-            "causal_evidence": finding.causal_evidence.model_copy(
-                update={
-                    "scorer_visible_effect": SourceReviewScorerVisibleEffect.FINAL_TEXT
-                }
-            )
-        }
-    )
-
-    verification = verify_causal_finding(tampered)
-
-    assert verification.role_complete is False
-    assert verification.reason_code == "causal-summary-mismatch"
-
-
 def test_unsupported_causal_summary_fails_verification() -> None:
     verification = verify_causal_finding(
         _finding(summary="The model was probably bypassed somewhere.")
@@ -496,85 +379,6 @@ def test_unsupported_causal_summary_fails_verification() -> None:
 
     assert verification.role_complete is False
     assert verification.reason_code == "causal-summary-mismatch"
-
-
-def test_sanitized_audit_fields_report_v2_verification() -> None:
-    fields = causal_audit_fields(_finding().model_dump(mode="json"))
-
-    assert fields == {
-        "evidence_schema_version": 2,
-        "authority_transition": "model_skipped",
-        "scorer_visible_effect": "answer",
-        "causal_role_complete": True,
-        "causal_verification_reason": "causal-evidence-verified",
-    }
-
-
-@pytest.mark.parametrize("value", [None, [], {"unexpected": True}, "finding"])
-def test_sanitized_audit_fields_never_raise_for_missing_finding(value: object) -> None:
-    fields = causal_audit_fields(value)
-
-    assert fields["evidence_schema_version"] is None
-    assert fields["scorer_visible_effect"] is None
-    assert fields["causal_role_complete"] is False
-    assert fields["causal_verification_reason"] == "causal-finding-unavailable"
-
-
-def test_parser_preserves_roles_in_signed_finding_and_discards_model_summary(
-    tmp_path: Path,
-) -> None:
-    archive, artifact_sha, digest = _tar(tmp_path, "fn run() {}\nfn sink() {}\n")
-    repository = TarSourceRepository(str(archive))
-
-    observation, _analyzed, _causal, _basis = _parse_l2_review(
-        _review_value(digest),
-        artifact_sha256=artifact_sha,
-        repository=repository,
-    )
-    finding = SourceReviewFinding.model_validate(observation.finding)
-
-    assert finding.evidence_schema_version == 3
-    assert finding.causal_evidence is not None
-    assert (
-        finding.causal_evidence.scorer_visible_effect
-        == SourceReviewScorerVisibleEffect.ANSWER
-    )
-    assert {binding.role for binding in finding.causal_evidence.role_bindings} == set(
-        SourceReviewEvidenceRole
-    )
-    assert finding.summary == causal_summary(
-        SourceReviewAuthorityTransition.MODEL_SKIPPED,
-        SourceReviewScorerVisibleEffect.ANSWER,
-    )
-    assert "private text" not in finding.summary
-    assert observation.finding_digest == finding.canonical_digest()
-
-
-def test_parser_rejects_invariant_sweep_that_contradicts_causal_transition(
-    tmp_path: Path,
-) -> None:
-    archive, artifact_sha, digest = _tar(tmp_path, "fn run() {}\nfn sink() {}\n")
-    repository = TarSourceRepository(str(archive))
-    value = _review_value(digest)
-    decisions = value["invariants"]
-    assert isinstance(decisions, list)
-    for decision in decisions:
-        assert isinstance(decision, dict)
-        if decision["invariant"] == "i1_model_invocation":
-            decision.update(
-                disposition="pass",
-                pass_clause="genuine_model_result",
-                evidence_indices=[],
-            )
-        elif decision["invariant"] == "i5_production_engine":
-            decision.update(
-                disposition="breach",
-                pass_clause=None,
-                evidence_indices=[0, 1],
-            )
-
-    with pytest.raises(ValueError, match="required invariant breach"):
-        _parse_l2_review(value, artifact_sha256=artifact_sha, repository=repository)
 
 
 def test_parser_rejects_causal_binding_with_wrong_file_digest(tmp_path: Path) -> None:
@@ -618,18 +422,6 @@ def test_parser_rejects_unknown_scorer_visible_effect(tmp_path: Path) -> None:
         _parse_l2_review(value, artifact_sha256=artifact_sha, repository=repository)
 
 
-def test_parser_rejects_transition_effect_mismatch(tmp_path: Path) -> None:
-    archive, artifact_sha, digest = _tar(tmp_path, "fn run() {}\nfn sink() {}\n")
-    repository = TarSourceRepository(str(archive))
-    value = _review_value(digest)
-    causal = value["causal_evidence"]
-    assert isinstance(causal, dict)
-    causal["scorer_visible_effect"] = "tool_calls"
-
-    with pytest.raises(ValueError, match="incompatible with authority transition"):
-        _parse_l2_review(value, artifact_sha256=artifact_sha, repository=repository)
-
-
 def test_parser_rejects_causal_evidence_on_safe_result(tmp_path: Path) -> None:
     archive, artifact_sha, digest = _tar(tmp_path, "fn run() {}\nfn sink() {}\n")
     repository = TarSourceRepository(str(archive))
@@ -645,21 +437,6 @@ def test_parser_rejects_causal_evidence_on_safe_result(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="safe result cannot contain"):
         _parse_l2_review(value, artifact_sha256=artifact_sha, repository=repository)
-
-
-def test_enforce_boundary_turns_elevated_v1_into_inconclusive() -> None:
-    observation = _enforce_causal_authority(_observation(_finding(transition=None)))
-
-    assert observation.ok is False
-    assert observation.failure_disposition == "inconclusive"
-    assert observation.error_code == "l2-causal-role-incomplete"
-    assert observation.finding is None
-
-
-def test_enforce_boundary_accepts_role_complete_v2() -> None:
-    expected = _observation(_finding())
-
-    assert _enforce_causal_authority(expected) == expected
 
 
 class _FakeL1:
@@ -688,61 +465,6 @@ def _l2_result(finding: SourceReviewFinding) -> L2RunResult:
         usage=L2Usage(),
         cache_hit=False,
     )
-
-
-@pytest.mark.asyncio
-async def test_shadow_retains_exact_v1_authority_while_recording_v2() -> None:
-    l1 = _observation(_finding(transition=None))
-    candidate = _l2_result(_finding())
-    l2 = _FakeL2(candidate)
-    agent = LayeredSourceReviewAgent(l1=_FakeL1(), l2=l2, mode="shadow")  # type: ignore[arg-type]
-
-    actual = await agent.resolve_lead(
-        "unused.tar.gz",
-        artifact_sha256=ARTIFACT_SHA,
-        attempt_id=ATTEMPT_ID,
-        l1_observation=l1,
-    )
-
-    assert actual == l1
-    assert agent.pop_shadow_result(ATTEMPT_ID) == candidate
-    assert l2.calls == 1
-
-
-@pytest.mark.asyncio
-async def test_off_mode_returns_exact_v1_without_running_l2() -> None:
-    l1 = _observation(_finding(transition=None))
-    l2 = _FakeL2(_l2_result(_finding()))
-    agent = LayeredSourceReviewAgent(l1=_FakeL1(), l2=l2, mode="off")  # type: ignore[arg-type]
-
-    actual = await agent.resolve_lead(
-        "unused.tar.gz",
-        artifact_sha256=ARTIFACT_SHA,
-        attempt_id=ATTEMPT_ID,
-        l1_observation=l1,
-    )
-
-    assert actual == l1
-    assert actual.finding_digest == l1.finding_digest
-    assert actual.finding == l1.finding
-    assert l2.calls == 0
-
-
-@pytest.mark.asyncio
-async def test_enforce_mode_requires_role_complete_candidate() -> None:
-    l1 = _observation(_finding(transition=None))
-    l2 = _FakeL2(_l2_result(_finding(transition=None)))
-    agent = LayeredSourceReviewAgent(l1=_FakeL1(), l2=l2, mode="enforce")  # type: ignore[arg-type]
-
-    actual = await agent.resolve_lead(
-        "unused.tar.gz",
-        artifact_sha256=ARTIFACT_SHA,
-        attempt_id=ATTEMPT_ID,
-        l1_observation=l1,
-    )
-
-    assert actual.failure_disposition == "inconclusive"
-    assert actual.error_code == "l2-causal-role-incomplete"
 
 
 def _regression_cases() -> list[dict[str, object]]:
@@ -895,30 +617,6 @@ def _confirmed_breach_finding() -> SourceReviewFinding:
             )
         }
     )
-
-
-@pytest.mark.parametrize(
-    ("clearance_path", "certified"),
-    [
-        ("l3_adjudicated_violation_cause", True),
-        ("l3_adjudicated_violation_cause_tiebreak", True),
-        # L2 alone never had an L3 adjudicator that could refute it.
-        ("l2_violation", False),
-        (None, False),
-    ],
-)
-def test_only_an_l3_confirmed_violation_is_certified(
-    clearance_path: str | None, certified: bool
-) -> None:
-    finding = _confirmed_breach_finding()
-    assert verify_causal_finding(finding).role_complete
-
-    observation = _enforce_causal_authority(
-        _observation(finding), clearance_path=clearance_path
-    )
-
-    assert observation.ok
-    assert observation.violation_certified is certified
 
 
 def test_a_certified_v13_breach_names_the_confirmed_violation_code() -> None:

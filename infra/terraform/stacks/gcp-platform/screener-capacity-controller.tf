@@ -183,9 +183,14 @@ module "screener_capacity_controller_vm" {
 
   service_account_email = google_service_account.screener_capacity_controller[0].email
   labels = {
-    env     = "prod"
-    role    = "screener-capacity"
-    managed = "terraform"
+    env                = "prod"
+    role               = "screener-capacity"
+    managed            = "terraform"
+    environment        = "prod"
+    owner              = "peyton"
+    project            = "ditto-subnet"
+    dataclassification = "internal"
+    application        = "sn118-screener-capacity"
   }
 }
 

@@ -14,22 +14,28 @@ import (
 
 // finishParams are the inputs of finish_inference_request.
 type finishParams struct {
-	grantID            uuid.UUID
-	nonce              uuid.UUID
-	generation         int64
-	status             string // "completed" | "failed"
-	promptTokens       int64
-	completionTokens   int64
-	costMicrousd       int64
-	usageAvailable     bool
-	now                time.Time
-	upstreamProvider   pgtype.Text
-	timedOut           bool
-	latencyMs          int32
-	upstreamAttempts   int32
-	openrouterAttempts int32
-	fallbackPhase      int32
-	terminalErrorCode  pgtype.Text
+	grantID                  uuid.UUID
+	nonce                    uuid.UUID
+	generation               int64
+	status                   string // "completed" | "failed"
+	promptTokens             int64
+	completionTokens         int64
+	costMicrousd             int64
+	usageAvailable           bool
+	now                      time.Time
+	upstreamProvider         pgtype.Text
+	timedOut                 bool
+	latencyMs                int32
+	upstreamAttempts         int32
+	openrouterAttempts       int32
+	fallbackPhase            int32
+	terminalErrorCode        pgtype.Text
+	markSeedBalanceExhausted bool
+	// bookedLedger, when set, receives the ledger cost this call booked on
+	// the run ledger (#3271). It is written only once the request settles
+	// here, so a replayed or already-reclaimed request, and a seed call,
+	// leave it untouched.
+	bookedLedger *int64
 }
 
 // finishInferenceRequest reproduces ditto/db/queries/inference.py::
@@ -147,6 +153,12 @@ func finishInferenceRequest(ctx context.Context, q *postgres.Queries, p finishPa
 	}); err != nil {
 		return false, nil, err
 	}
+	// A seed call books into seed_cost_microusd, never the run ledger
+	// (SN-508), so it reports nothing here even though its request row
+	// stores the figure in ledger_cost_microusd.
+	if p.bookedLedger != nil && request.RequestKind != kindSeedChat {
+		*p.bookedLedger = ledgerCost
+	}
 	var updated postgres.InferenceGrant
 	if request.RequestKind == kindChat {
 		active := grant.ActiveRequests
@@ -211,6 +223,15 @@ func finishInferenceRequest(ctx context.Context, q *postgres.Queries, p finishPa
 		})
 		if err != nil {
 			return false, nil, err
+		}
+		if p.markSeedBalanceExhausted {
+			updated, err = q.MarkGrantSeedBalanceExhausted(ctx, postgres.MarkGrantSeedBalanceExhaustedParams{
+				Now:     pgTime(p.now),
+				GrantID: pgUUID(p.grantID),
+			})
+			if err != nil {
+				return false, nil, err
+			}
 		}
 	} else {
 		active := grant.EmbeddingActiveRequests

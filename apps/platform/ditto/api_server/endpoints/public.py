@@ -202,6 +202,7 @@ from ditto.api_models.public import (
     PublicScreeningReviewNote,
     ScorerLiveness,
     ValidatorAssignmentState,
+    ValidatorRunHealth,
 )
 from ditto.api_models.screener import (
     ScreenerProgress,
@@ -321,6 +322,7 @@ from ditto.api_server.koth import (
     koth_entries_from_ledger,
     ledger_row_dueling_fields,
     project_koth,
+    should_retain_incumbent_champion,
 )
 from ditto.api_server.ledger_pin import (
     classify_vector_against_pins,
@@ -352,6 +354,7 @@ from ditto.api_server.validator_slot_settings import (
 from ditto.chain import ChainError
 from ditto.chain.models import ChainWeightsSnapshot
 from ditto.db.models import (
+    BUILTIN_ORACLE_HOTKEY,
     Agent,
     AthReview,
     AthReviewAction,
@@ -484,6 +487,7 @@ from ditto.db.queries.score_ranking import (
     efficiency_tiebreak_composites,
     official_composites,
     resolve_ranking_scores,
+    retain_owner_member,
 )
 from ditto.db.queries.scores import (
     SCORING_QUORUM,
@@ -528,6 +532,9 @@ from ditto.db.queries.screening_infra_retry import (
 )
 from ditto.db.queries.screening_retry import failed_screening_retry_authorized
 from ditto.db.queries.screening_review_deadlines import POLICY_V13_DOCUMENT_DIGEST
+from ditto.db.queries.source_emission_collector import (
+    source_release_pipeline_paused_since,
+)
 from ditto.db.queries.source_review_queue_slo import (
     ORDINARY_REVIEW_ACTIONABLE_STATUSES,
     load_source_review_queue_slo_snapshot,
@@ -541,6 +548,11 @@ from ditto.db.queries.tickets import (
     score_priority_floor_rows_from_resolved_ledger,
 )
 from ditto.db.queries.transcript_mirror_settings import transcript_mirror_enabled
+from ditto.db.queries.validator_run_health import (
+    RUN_HEALTH_WINDOW,
+    ValidatorRunHealthRow,
+    load_validator_run_health,
+)
 from ditto.score_order import score_order_key
 from ditto.screener_policy_state import (
     lease_screening_policy_floor,
@@ -565,6 +577,9 @@ router = APIRouter(prefix="/public", tags=["public"])
 # short here, so a stale board is never more than a couple of minutes old.
 _CACHE_CONTROL = "public, max-age=30, stale-while-revalidate=120"
 _OPERATIONS_CACHE_CONTROL = "public, max-age=5, stale-while-revalidate=30"
+# Rebuilding the activity page takes several hundred milliseconds in production.
+# Without a stale window the first viewer after every expiry waited for it.
+_ACTIVITY_CACHE_CONTROL = "public, max-age=10, stale-while-revalidate=30"
 _SUBMISSION_BUILD_WINDOW = timedelta(hours=24)
 _SUBMISSION_BUILD_LIMIT = 8
 _TIMELINE_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=3600"
@@ -889,6 +904,7 @@ def _decorate_vectors_with_pins(
     pins: list[LedgerEpochSnapshot],
     folds: dict[str, PublicWeightsFold],
     burn_hotkey: str | None,
+    registered_hotkeys: Collection[str] | None = None,
     ignore_invalid_pins: bool = False,
 ) -> tuple[list[PublicValidatorWeightVector], PublicPinAgreement | None]:
     current = pins[0] if pins else None
@@ -900,7 +916,14 @@ def _decorate_vectors_with_pins(
         if pin is None:
             return None, False
         try:
-            return pin_expected_shares(pin), False
+            return (
+                pin_expected_shares(
+                    pin,
+                    registered_hotkeys=registered_hotkeys,
+                    burn_hotkey=burn_hotkey,
+                ),
+                False,
+            )
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             if not ignore_invalid_pins:
                 raise
@@ -995,6 +1018,7 @@ async def _refresh_chain_weights(request: Request) -> _ChainWeightsSnapshot | No
         pins=pins,
         folds=folds,
         burn_hotkey=snapshot.owner_hotkey,
+        registered_hotkeys=snapshot.registered_hotkeys,
     )
     refreshed = _ChainWeightsSnapshot(
         payload=PublicChainWeightsResponse(
@@ -1207,6 +1231,7 @@ def _public_artifact_release(
     policy: ArtifactReleasePolicy,
     king_reveal: KingReveal | None,
     now: datetime,
+    pipeline_paused_since: datetime | None = None,
 ) -> PublicArtifactRelease:
     """Project source visibility without mutating a public GET request.
 
@@ -1219,6 +1244,12 @@ def _public_artifact_release(
     does not depend on the submission: under ``never`` every submission is
     withheld identically, and checking it first means a future branch added
     above the ladder cannot accidentally publish one.
+
+    ``pipeline_paused_since`` is when the stalled emission collector last
+    advanced (None while it is current). It marks only a crowned submission
+    still awaiting confirmed winner emissions, the one stage the collector
+    gates, so that row reads as a paused pipeline rather than a broken promise
+    (#2704). It never changes the status or the unlock time.
     """
     if not policy.releases_publicly:
         return PublicArtifactRelease(status="withheld", disclosure="never")
@@ -1260,8 +1291,15 @@ def _public_artifact_release(
     else:
         release_status = "available" if now >= available_at else "embargoed"
 
+    paused = (
+        pipeline_paused_since is not None
+        and release_status == "embargoed"
+        and emission_confirmed_at is None
+    )
     return PublicArtifactRelease(
         status=release_status,
+        pipeline_paused=paused,
+        pipeline_paused_since=pipeline_paused_since if paused else None,
         bench_version=(
             score_quorum.bench_version if score_quorum is not None else None
         ),
@@ -1284,12 +1322,15 @@ async def _artifact_release_snapshot(
     statuses: dict[UUID, AgentStatus],
     now: datetime,
     policy: ArtifactReleasePolicy | None = None,
+    netuid: int | None = None,
 ) -> dict[UUID, PublicArtifactRelease]:
     """Batch-load release metadata for a public response.
 
     Takes ``agent_id -> status`` rather than ORM rows so hot public endpoints
     can keep their narrow column selects instead of hydrating full ``Agent``
-    entities (which carry embeddings and fingerprint sketches).
+    entities (which carry embeddings and fingerprint sketches). With
+    ``netuid`` it also reads, at most once, whether the emission collector has
+    stalled (``pipeline_paused``).
     """
     score_quorums = await list_first_score_quorums(
         session,
@@ -1299,17 +1340,38 @@ async def _artifact_release_snapshot(
     king_reveals = await get_king_reveal(session, agent_ids=list(statuses))
     # One policy read for the whole batch: the setting is subnet-wide, so there
     # is nothing per-agent to look up and no per-agent column to join.
-    policy = policy or await artifact_release_policy(session)
-    return {
-        agent_id: _public_artifact_release(
-            status=status,
+    effective_policy = policy or await artifact_release_policy(session)
+
+    def project(
+        agent_id: UUID, paused_since: datetime | None = None
+    ) -> PublicArtifactRelease:
+        return _public_artifact_release(
+            status=statuses[agent_id],
             score_quorum=score_quorums.get(agent_id),
-            policy=policy,
+            policy=effective_policy,
             king_reveal=king_reveals.get(agent_id),
             now=now,
+            pipeline_paused_since=paused_since,
         )
-        for agent_id, status in statuses.items()
-    }
+
+    releases = {agent_id: project(agent_id) for agent_id in statuses}
+    # Only a crowned row still awaiting winner emissions can read as paused, so
+    # the cursor is read only when one is in the batch. Under a `never` policy
+    # every row is withheld and none qualifies, which keeps hot public reads
+    # at their usual statement count.
+    awaiting = [
+        agent_id
+        for agent_id, release in releases.items()
+        if release.status == "embargoed" and release.emission_confirmed_at is None
+    ]
+    if netuid is not None and awaiting:
+        paused_since = await source_release_pipeline_paused_since(
+            session, netuid=netuid, now=now
+        )
+        if paused_since is not None:
+            for agent_id in awaiting:
+                releases[agent_id] = project(agent_id, paused_since)
+    return releases
 
 
 def _public_system_metrics(raw: dict | None) -> PublicSystemMetrics | None:
@@ -1707,6 +1769,61 @@ def _bench_serviceability_reason(
     return None
 
 
+_RUN_HEALTH_WINDOW_HOURS = int(RUN_HEALTH_WINDOW.total_seconds() // 3600)
+
+
+def _public_validator_run_health(
+    row: ValidatorRunHealthRow | None,
+) -> ValidatorRunHealth | None:
+    if row is None:
+        return None
+    return ValidatorRunHealth(
+        scored_runs=row.scored_runs,
+        shared_agent_runs=row.shared_agent_runs,
+        median_run_seconds=row.median_run_seconds,
+        median_peer_run_ratio=row.median_peer_run_ratio,
+        dropped_leases=row.dropped_leases,
+        drop_rate=row.drop_rate,
+        seed_deadline_expiries=row.seed_deadline_expiries,
+        reasons=list(row.reasons),
+    )
+
+
+def _run_health_reason_labels(
+    run_health: ValidatorRunHealth | None, *, window_hours: int
+) -> list[str]:
+    if run_health is None or not run_health.reasons:
+        return []
+    labels: list[str] = []
+    for reason in run_health.reasons:
+        if reason == "peer_scored_expiries":
+            attempts = run_health.scored_runs + run_health.dropped_leases
+            if run_health.drop_rate is not None and attempts > 0:
+                labels.append(
+                    f"{run_health.drop_rate * 100:.1f}% lease drops "
+                    f"({run_health.dropped_leases}/{attempts} in {window_hours}h)"
+                )
+            else:
+                labels.append(
+                    f"{run_health.dropped_leases} lease drops in {window_hours}h"
+                )
+        elif reason == "slow_runs":
+            if run_health.median_peer_run_ratio is not None:
+                labels.append(
+                    f"slow runs ({run_health.median_peer_run_ratio:.2f}x peer median "
+                    f"over {run_health.shared_agent_runs} shared in {window_hours}h)"
+                )
+            else:
+                labels.append(f"slow runs in {window_hours}h")
+        elif reason == "seed_deadline_expiries":
+            noun = "stall" if run_health.seed_deadline_expiries == 1 else "stalls"
+            labels.append(
+                f"{run_health.seed_deadline_expiries} /seed deadline {noun} "
+                f"in {window_hours}h"
+            )
+    return labels
+
+
 def _health_reasons(
     *,
     state: str,
@@ -1714,9 +1831,12 @@ def _health_reasons(
     active_benchmark: PublicBenchmarkProgress | None,
     stack_health: ValidatorStackHealth | None,
     scorer_reasons: list[str],
+    active_benchmarks: Sequence[PublicBenchmarkProgress] | None = None,
     bench_reason: str | None = None,
     memory_reason: str | None = None,
     source_free_reason: str | None = None,
+    run_health: ValidatorRunHealth | None = None,
+    run_health_window_hours: int = _RUN_HEALTH_WINDOW_HOURS,
 ) -> list[str]:
     """Human-readable labels explaining a non-healthy fleet badge.
 
@@ -1749,10 +1869,22 @@ def _health_reasons(
             reasons.append("docker degraded")
         elif metrics.docker_status == "unavailable":
             reasons.append("docker unavailable")
-    if active_benchmark is not None and active_benchmark.stalled:
-        reasons.append("benchmark stalled")
+    stalled_slots = (
+        [benchmark.slot_id for benchmark in active_benchmarks if benchmark.stalled]
+        if active_benchmarks is not None
+        else (
+            [active_benchmark.slot_id]
+            if active_benchmark is not None and active_benchmark.stalled
+            else []
+        )
+    )
+    if stalled_slots:
+        reasons.append(f"benchmark stalled ({', '.join(stalled_slots)})")
     reasons.extend(_stack_component_issues(stack_health))
     reasons.extend(scorer_reasons)
+    reasons.extend(
+        _run_health_reason_labels(run_health, window_hours=run_health_window_hours)
+    )
     return reasons
 
 
@@ -3001,58 +3133,23 @@ def _public_challenger(
     )
 
 
-def _public_koth_emissions(
-    rows: list[LedgerRow],
+def _build_public_fold_entries(
+    rows: Sequence[LedgerRow],
     *,
-    stderrs: dict[UUID, float | None],
-    quorum_by_agent: dict[UUID, list[float]] | None = None,
-    confirmation_by_seed: dict[UUID, dict[int, float]] | None = None,
-    confirmation_depth: dict[UUID, int] | None = None,
+    stderrs: Mapping[UUID, float | None],
+    quorum_by_agent: Mapping[UUID, Sequence[float]] | None = None,
+    confirmation_by_seed: Mapping[UUID, Mapping[int, float]] | None = None,
+    confirmation_depth: Mapping[UUID, int] | None = None,
     dueling_history: Mapping[UUID, Sequence[Any]] | None = None,
-    include_continual_scores: bool = True,
+    include_continual_scores: bool = False,
     wave_membership: WaveMembership = DEFAULT_WAVE_MEMBERSHIP,
     anchor_version: int | None = None,
-    efficiency_bonuses: dict[UUID, float] | None = None,
-    efficiency_factors: dict[UUID, float] | None = None,
-    efficiency_curve_versions: dict[UUID, int] | None = None,
-    tie_weighting_active: bool = False,
-    ceiling_band_clamp: bool = False,
-    statistical_band_cap: bool = False,
-    ledger_pin: PublicLedgerPin | None = None,
-    crown_incumbent_active: bool = False,
-    reward_eligibility: dict | None = None,
-    incumbent_agent_id: UUID | None = None,
+    efficiency_bonuses: Mapping[UUID, float] | None = None,
+    efficiency_factors: Mapping[UUID, float] | None = None,
+    efficiency_curve_versions: Mapping[UUID, int] | None = None,
     provisional_incumbent: LedgerRow | None = None,
-    rank_shares: Sequence[float] | None = None,
-    crown_gate: CrownGate | None = None,
-    crown_rules: CrownGate | None = None,
     duel_history: Mapping[UUID, Sequence[Any]] | None = None,
-    clean_board_fractions: Mapping[UUID, float] | None = None,
-    clean_board_attested: Collection[UUID] | None = None,
-    clean_board_mode: Literal["enforce", "shadow"] | None = None,
-) -> PublicKothEmissions | None:
-    """Project the caller's finalized, registration-eligible score pool.
-
-    With incumbency active the live fold opens from the current pin's champion,
-    exactly as the next pin will, so ``champion_agent_id`` is also the crown the
-    fleet will fold at the next boundary and ``next_pin_projection`` says
-    whether that moves the 65% slot.
-
-    ``incumbent_agent_id`` replaces the pin's champion when an enforcing
-    eligibility gate withholds it, resolved through its owner family exactly as
-    the next pin will. ``provisional_incumbent`` is that incumbent when only a
-    withheld generation is left (protocol 28): it folds like any row and every
-    slot it takes is published unpaid, as validators burn it.
-
-    ``dueling_history`` (bench v16+) is each agent's raw confirmation records
-    with their signed ``details.dueling``; the seeds this projection admits
-    pair-mask exactly as the pinned fold does.
-
-    ``clean_board_fractions`` are the #2911 unpaid fractions the policy computes
-    for this pool, and ``clean_board_mode`` says whether validators apply them.
-    Ranks and shares are untouched; only ``paid_fraction`` and the burned total
-    move, exactly as the protocol-36 fold reports them.
-    """
+) -> tuple[list[KothEntry], dict[UUID, dict[int, float]], dict[UUID, int]]:
     quorum_values = quorum_by_agent or {}
     bonus_values = efficiency_bonuses or {}
     factor_values = efficiency_factors or {}
@@ -3065,8 +3162,7 @@ def _public_koth_emissions(
         wave_membership=wave_membership,
         anchor_version=anchor_version,
     )
-
-    fold_entries = []
+    fold_entries: list[KothEntry] = []
     for raw_rank, row in enumerate(candidates, start=1):
         v9_confirmed = (
             supports_confirmation(row.bench_version) and row.v9_confirmation is not None
@@ -3145,6 +3241,77 @@ def _public_koth_emissions(
                 ),
             )
         )
+    return fold_entries, by_seed, depths
+
+
+def _public_koth_emissions(
+    rows: list[LedgerRow],
+    *,
+    stderrs: dict[UUID, float | None],
+    quorum_by_agent: dict[UUID, list[float]] | None = None,
+    confirmation_by_seed: dict[UUID, dict[int, float]] | None = None,
+    confirmation_depth: dict[UUID, int] | None = None,
+    dueling_history: Mapping[UUID, Sequence[Any]] | None = None,
+    include_continual_scores: bool = True,
+    wave_membership: WaveMembership = DEFAULT_WAVE_MEMBERSHIP,
+    anchor_version: int | None = None,
+    efficiency_bonuses: dict[UUID, float] | None = None,
+    efficiency_factors: dict[UUID, float] | None = None,
+    efficiency_curve_versions: dict[UUID, int] | None = None,
+    tie_weighting_active: bool = False,
+    ceiling_band_clamp: bool = False,
+    statistical_band_cap: bool = False,
+    ledger_pin: PublicLedgerPin | None = None,
+    crown_incumbent_active: bool = False,
+    reward_eligibility: dict | None = None,
+    incumbent_agent_id: UUID | None = None,
+    provisional_incumbent: LedgerRow | None = None,
+    rank_shares: Sequence[float] | None = None,
+    crown_gate: CrownGate | None = None,
+    crown_rules: CrownGate | None = None,
+    duel_history: Mapping[UUID, Sequence[Any]] | None = None,
+    clean_board_fractions: Mapping[UUID, float] | None = None,
+    clean_board_attested: Collection[UUID] | None = None,
+    clean_board_mode: Literal["enforce", "shadow"] | None = None,
+) -> PublicKothEmissions | None:
+    """Project the caller's finalized, registration-eligible score pool.
+
+    With incumbency active the live fold opens from the current pin's champion,
+    exactly as the next pin will, so ``champion_agent_id`` is also the crown the
+    fleet will fold at the next boundary and ``next_pin_projection`` says
+    whether that moves the 65% slot.
+
+    ``incumbent_agent_id`` replaces the pin's champion when an enforcing
+    eligibility gate withholds it, resolved through its owner family exactly as
+    the next pin will. ``provisional_incumbent`` is that incumbent when only a
+    withheld generation is left (protocol 28): it folds like any row and every
+    slot it takes is published unpaid, as validators burn it.
+
+    ``dueling_history`` (bench v16+) is each agent's raw confirmation records
+    with their signed ``details.dueling``; the seeds this projection admits
+    pair-mask exactly as the pinned fold does.
+
+    ``clean_board_fractions`` are the #2911 unpaid fractions the policy computes
+    for this pool, and ``clean_board_mode`` says whether validators apply them.
+    Ranks and shares are untouched; only ``paid_fraction`` and the burned total
+    move, exactly as the protocol-36 fold reports them.
+    """
+    fold_entries, by_seed, depths = _build_public_fold_entries(
+        rows,
+        stderrs=stderrs,
+        quorum_by_agent=quorum_by_agent,
+        confirmation_by_seed=confirmation_by_seed,
+        confirmation_depth=confirmation_depth,
+        dueling_history=dueling_history,
+        include_continual_scores=include_continual_scores,
+        wave_membership=wave_membership,
+        anchor_version=anchor_version,
+        efficiency_bonuses=efficiency_bonuses,
+        efficiency_factors=efficiency_factors,
+        efficiency_curve_versions=efficiency_curve_versions,
+        provisional_incumbent=provisional_incumbent,
+        duel_history=duel_history,
+    )
 
     incumbent_id = (
         (incumbent_agent_id or ledger_pin.champion_agent_id)
@@ -4746,6 +4913,127 @@ async def build_public_leaderboard(
                     if held_representatives:
                         heir = provisional_incumbent = held_representatives[0]
                 emission_incumbent_id = heir.agent_id if heir is not None else None
+    emission_duel_history: dict[UUID, list[Any]] = (
+        await duel_history_by_agent(
+            session,
+            agent_ids=[row.agent_id for row in finalized_generations],
+            bench_version=active_version,
+            seasons=CROWN_DUEL_SEASONS,
+        )
+        if crown_gate_active_rules is not None
+        and crown_gate_active_rules.duel_window is not None
+        and active_version is not None
+        else {}
+    )
+    if (
+        bench_version is None
+        and crown_incumbent_active
+        and crown_gate_active_rules is not None
+        and eligibility_pin is not None
+        and eligibility_pin.champion_agent_id is not None
+        and not any(
+            row.agent_id == eligibility_pin.champion_agent_id for row in emission_rows
+        )
+    ):
+        emission_pool = (
+            [
+                row
+                for row in finalized_generations
+                if not (
+                    (record := projected_reward_eligibility.get(row.agent_id))
+                    is not None
+                    and not record.posture_satisfied
+                )
+            ]
+            if enforcing_eligibility
+            else list(finalized_generations)
+        )
+        incumbent_row = next(
+            (
+                row
+                for row in emission_pool
+                if row.agent_id == eligibility_pin.champion_agent_id
+                and (registered_uids is None or row.miner_hotkey in registered_uids)
+            ),
+            None,
+        )
+        if incumbent_row is not None:
+            incumbent_owner = str(
+                getattr(incumbent_row, "emission_owner_root", None)
+                or f"agent:{incumbent_row.agent_id}"
+            )
+            candidate_row = next(
+                (
+                    row
+                    for row in emission_rows
+                    if str(
+                        getattr(row, "emission_owner_root", None)
+                        or f"agent:{row.agent_id}"
+                    )
+                    == incumbent_owner
+                ),
+                None,
+            )
+            if (
+                candidate_row is not None
+                and candidate_row.agent_id != incumbent_row.agent_id
+            ):
+                retained_rows = retain_owner_member(
+                    emission_rows,
+                    pool=emission_pool,
+                    retain_agent_id=incumbent_row.agent_id,
+                    scores=board_official_composites,
+                    secondary_scores=board_efficiency_tiebreaks,
+                )
+                retained_incumbent = next(
+                    row
+                    for row in retained_rows
+                    if row.agent_id == incumbent_row.agent_id
+                )
+                other_rows = [
+                    row
+                    for row in emission_rows
+                    if row.agent_id != candidate_row.agent_id
+                ]
+                check_entries, _, _ = _build_public_fold_entries(
+                    [retained_incumbent, candidate_row, *other_rows],
+                    stderrs=fold_stderrs,
+                    quorum_by_agent=quorum,
+                    confirmation_by_seed=(
+                        confirmation_by_seed if continual_mean_active else {}
+                    ),
+                    confirmation_depth=(
+                        confirmation_depth if continual_mean_active else {}
+                    ),
+                    dueling_history=dueling_history if continual_mean_active else {},
+                    include_continual_scores=continual_mean_active,
+                    wave_membership=continual_settings.wave_membership,
+                    anchor_version=active_version,
+                    efficiency_bonuses=efficiency_bonuses,
+                    efficiency_factors=efficiency_factors,
+                    efficiency_curve_versions=board_curve_versions,
+                    duel_history=emission_duel_history,
+                )
+                lifted = {entry.agent_id: entry for entry in check_entries}
+                incumbent_entry = lifted.get(retained_incumbent.agent_id)
+                candidate_entry = lifted.get(candidate_row.agent_id)
+                other_entries = [
+                    lifted[row.agent_id] for row in other_rows if row.agent_id in lifted
+                ]
+                if (
+                    incumbent_entry is not None
+                    and candidate_entry is not None
+                    and should_retain_incumbent_champion(
+                        incumbent=incumbent_entry,
+                        candidate=candidate_entry,
+                        candidate_first_seen=candidate_row.first_seen,
+                        other_entries=other_entries,
+                        crown_gate=crown_gate_active_rules,
+                        ceiling_band_clamp=ceiling_band_clamp_active,
+                        statistical_band_cap=statistical_band_cap_active,
+                    )
+                ):
+                    emission_rows = retained_rows
     if (
         crown_incumbent_active
         and emission_incumbent_id is None
@@ -5082,18 +5370,7 @@ async def build_public_leaderboard(
                     else None
                 ),
                 clean_board_mode=board_clean_board_mode,
-                duel_history=(
-                    await duel_history_by_agent(
-                        session,
-                        agent_ids=[row.agent_id for row in finalized_rows],
-                        bench_version=active_version,
-                        seasons=CROWN_DUEL_SEASONS,
-                    )
-                    if crown_gate_active_rules is not None
-                    and crown_gate_active_rules.duel_window is not None
-                    and active_version is not None
-                    else {}
-                ),
+                duel_history=emission_duel_history,
             )
         ),
         efficiency=_efficiency_status(efficiency_view),
@@ -5705,6 +5982,8 @@ def _validator_heartbeats_response(
     | None = None,
     sandbox_memory_limit_mib: int | None = None,
     require_source_free_screened_images: bool = False,
+    run_health: Mapping[str, ValidatorRunHealthRow] | None = None,
+    run_health_window_hours: int = _RUN_HEALTH_WINDOW_HOURS,
 ) -> PublicValidatorHeartbeatsResponse:
     """Reconcile platform leases and signed heartbeat claims without conflating them.
 
@@ -5961,6 +6240,15 @@ def _validator_heartbeats_response(
             if source_free_blocked
             else None
         )
+        validator_run_health = _public_validator_run_health(
+            run_health.get(row.validator_hotkey) if run_health is not None else None
+        )
+        has_stalled_benchmark = any(
+            benchmark.stalled for benchmark in active_benchmarks
+        )
+        has_run_health_warning = bool(
+            validator_run_health is not None and validator_run_health.reasons
+        )
         entries.append(
             PublicValidatorHeartbeat(
                 validator_hotkey=row.validator_hotkey,
@@ -6053,7 +6341,8 @@ def _validator_heartbeats_response(
                     else (
                         "warning"
                         if scorer_reasons
-                        or (active_benchmark is not None and active_benchmark.stalled)
+                        or has_stalled_benchmark
+                        or has_run_health_warning
                         or _stack_component_issues(stack_health)
                         else health
                     )
@@ -6065,6 +6354,7 @@ def _validator_heartbeats_response(
                     state=row.state,
                     metrics=metrics,
                     active_benchmark=active_benchmark,
+                    active_benchmarks=active_benchmarks,
                     stack_health=stack_health,
                     scorer_reasons=scorer_reasons,
                     bench_reason=_bench_serviceability_reason(
@@ -6074,6 +6364,8 @@ def _validator_heartbeats_response(
                     ),
                     memory_reason=memory_note if memory_admits_nothing else None,
                     source_free_reason=source_free_reason,
+                    run_health=validator_run_health,
+                    run_health_window_hours=run_health_window_hours,
                 ),
                 bench_serviceability=bench_serviceability,
                 source_free_screened_images=source_free_screened_images,
@@ -6085,6 +6377,7 @@ def _validator_heartbeats_response(
                 stack_health=stack_health,
                 updater_status=updater_status,
                 weights_fold=weights_fold,
+                run_health=validator_run_health,
             )
         )
     return PublicValidatorHeartbeatsResponse(
@@ -6106,6 +6399,7 @@ def _validator_heartbeats_response(
         ),
         require_source_free_screened_images=require_source_free_screened_images,
         sandbox_memory_limit_mib=sandbox_memory_limit_mib,
+        run_health_window_hours=run_health_window_hours,
         validators=entries,
     )
 
@@ -6123,26 +6417,42 @@ async def load_validator_fleet(
     now: datetime,
     lease_inference_activity: Mapping[LeaseSlotKey, LeaseInferenceActivity]
     | None = None,
+    run_health: Mapping[str, ValidatorRunHealthRow] | None = None,
 ) -> PublicValidatorHeartbeatsResponse:
     """Signed reports reconciled with the platform's current assignment truth.
 
-    ``lease_inference_activity`` lets a caller that already read the live
-    grants (the Backroom capacity view) share that read; otherwise it is loaded
-    here, so every fleet consumer judges ``stalled`` the same way.
+    ``lease_inference_activity`` and ``run_health`` let a caller that already
+    read those summaries share them without duplicate queries; otherwise they
+    are loaded here so every fleet consumer judges ``stalled`` and ``run_health``
+    the same way.
     """
-    if lease_inference_activity is None:
-        lease_inference_activity = await load_live_lease_inference_activity(
-            session, now=now
-        )
+    rows = await list_validator_heartbeats(session)
     assignments = await list_active_validator_assignments(session, now=now)
+    if lease_inference_activity is None:
+        lease_inference_activity = (
+            await load_live_lease_inference_activity(session, now=now)
+            if assignments
+            else {}
+        )
+    bench_version = await active_bench_version(session)
+    if run_health is None:
+        run_health = (
+            await load_validator_run_health(
+                session, bench_version=bench_version, now=now
+            )
+            if rows
+            else {}
+        )
     require_source_free = _require_source_free_screened_images(app_state)
     return _validator_heartbeats_response(
-        rows=await list_validator_heartbeats(session),
+        rows=rows,
         assignments=assignments,
         active_work=await list_active_validator_work(
             session,
             now=now,
             cutoff=now - _VALIDATOR_ONLINE_WINDOW,
+            heartbeat_rows=rows,
+            assignments=assignments,
             lease_inference_activity=lease_inference_activity,
         ),
         confirmation_work=await list_active_confirmation_work(session, now=now),
@@ -6150,7 +6460,7 @@ async def load_validator_fleet(
             session, now=now, live_slots=_leased_slots(assignments)
         ),
         now=now,
-        active_bench_version=await active_bench_version(session),
+        active_bench_version=bench_version,
         slot_settings=await resolve_slot_settings(app_state),
         round_reservation_active=await round_reservation_active(app_state, session),
         lease_inference_activity=lease_inference_activity,
@@ -6158,6 +6468,8 @@ async def load_validator_fleet(
             app_state, session
         ),
         require_source_free_screened_images=require_source_free,
+        run_health=run_health,
+        run_health_window_hours=_RUN_HEALTH_WINDOW_HOURS,
     )
 
 
@@ -6998,6 +7310,13 @@ async def queue_preview_for_rows(
     so a fix landed for one of them cannot miss the other -- which is exactly
     how the operations board kept ranking a stranded previous-generation
     backlog at the head of the queue after ``/activity`` had been corrected.
+
+    While a forward benchmark rollout is collecting ahead of ``bench_version``
+    (``open_rollout.desired_version > bench_version``), validators lease
+    desired-version submissions first and those submissions only hold a
+    ``desired_version`` dataset. Preview against the open rollout's target
+    version so fresh desired-era submissions are not falsely badged
+    ``not_leasable`` ("Not queued") behind pre-rollout source-backfill rows.
     """
     waiting = (
         waiting_agent_ids
@@ -7006,19 +7325,40 @@ async def queue_preview_for_rows(
     )
     if not waiting:
         return {}
+    collecting_rollout = await open_rollout(session)
+    if (
+        collecting_rollout is not None
+        and collecting_rollout.desired_version > bench_version
+    ):
+        preview_version = collecting_rollout.desired_version
+        preview_rollout: BenchmarkRollout | None = collecting_rollout
+        (
+            preview_continuation_floor,
+            preview_provisional_floor,
+        ) = await get_score_priority_floors(
+            session,
+            bench_version=preview_version,
+            now=now,
+            active_version=bench_version,
+        )
+    else:
+        preview_version = bench_version
+        preview_rollout = rollout
+        preview_continuation_floor = score_continuation_floor
+        preview_provisional_floor = provisional_contender_floor
     return await preview_queue_order(
         session,
-        bench_version=bench_version,
+        bench_version=preview_version,
         now=now,
         agent_ids=waiting,
-        score_continuation_floor=score_continuation_floor,
-        provisional_contender_floor=provisional_contender_floor,
-        rollout=rollout,
+        score_continuation_floor=preview_continuation_floor,
+        provisional_contender_floor=preview_provisional_floor,
+        rollout=preview_rollout,
         previous_generation_agent_ids=await prev_generation_agent_ids(
             session,
-            bench_version=bench_version,
+            bench_version=preview_version,
             agent_ids=waiting,
-            rollout=rollout,
+            rollout=preview_rollout,
         ),
     )
 
@@ -7963,7 +8303,7 @@ async def activity(
     summary. Artifact locations, hashes, payments, and raw build logs remain
     private.
     """
-    response.headers["Cache-Control"] = "public, max-age=10"
+    response.headers["Cache-Control"] = _ACTIVITY_CACHE_CONTROL
     efficiency_config = await request.app.state.efficiency_settings.resolve(
         getattr(request.app.state, "session_maker", None)
     )
@@ -8052,6 +8392,7 @@ async def activity(
         statuses={row.agent.agent_id: row.agent.status for row in rows},
         now=now,
         policy=release_policy,
+        netuid=request.app.state.config.chain.netuid,
     )
     ath_reviews, ath_composite = await _ath_review_public_snapshot(session, rows)
     review_inputs = await _public_review_inputs(session, rows, ath_reviews)
@@ -8270,12 +8611,23 @@ async def operations(
     benchmark_rollout = await rollout_state(session, now=now, heartbeats=heartbeat_rows)
     active_version = cast(int, benchmark_rollout["active_version"])
     assignments = await list_active_validator_assignments(session, now=now)
+    lease_inference_activity = (
+        await load_live_lease_inference_activity(session, now=now)
+        if assignments
+        else {}
+    )
     active_work = await list_active_validator_work(
         session,
         now=now,
         cutoff=now - _VALIDATOR_ONLINE_WINDOW,
         heartbeat_rows=heartbeat_rows,
         assignments=assignments,
+        lease_inference_activity=lease_inference_activity,
+    )
+    run_health = (
+        await load_validator_run_health(session, bench_version=active_version, now=now)
+        if heartbeat_rows
+        else {}
     )
     confirmation_work = await list_active_confirmation_work(session, now=now)
     (
@@ -8337,6 +8689,7 @@ async def operations(
         statuses={row.agent.agent_id: row.agent.status for row in activity_rows},
         now=now,
         policy=release_policy,
+        netuid=request.app.state.config.chain.netuid,
     )
     ath_reviews, ath_composite = await _ath_review_public_snapshot(
         session, activity_rows
@@ -8433,6 +8786,7 @@ async def operations(
         round_reservation_active=await round_reservation_active(
             request.app.state, session
         ),
+        lease_inference_activity=lease_inference_activity,
         # The dashboard reads the fleet from this snapshot, not /validators, so
         # it needs the same cap for its memory-limited slots and fix path, plus
         # the live source-free enforcement flag so blocked validators never read
@@ -8443,6 +8797,8 @@ async def operations(
         require_source_free_screened_images=_require_source_free_screened_images(
             request.app.state
         ),
+        run_health=run_health,
+        run_health_window_hours=_RUN_HEALTH_WINDOW_HOURS,
     )
     rows_by_agent = {row.agent.agent_id: row for row in activity_rows}
     desired_version = cast(int, benchmark_rollout["desired_version"])
@@ -8972,7 +9328,7 @@ async def agent_pipeline(
             request.app.state, session, efficiency_config, now=now
         )
     agent = await session.get(Agent, agent_id)
-    if agent is None:
+    if agent is None or agent.miner_hotkey == BUILTIN_ORACLE_HOTKEY:
         raise HTTPException(status_code=404, detail="submission not found")
 
     attempts = await list_screening_attempts(session, agent_id=agent_id)
@@ -9518,6 +9874,7 @@ async def agent_pipeline(
                 session,
                 statuses={agent_id: agent.status},
                 now=now,
+                netuid=request.app.state.config.chain.netuid,
             )
         )[agent_id],
         status=pipeline_status,
@@ -9778,6 +10135,7 @@ async def agent_pipeline(
 
 @router.get("/submissions", response_model=PublicSubmissionsResponse)
 async def submissions(
+    request: Request,
     response: Response,
     session: SessionDep,
     limit: int = Query(default=50, ge=1, le=200),
@@ -9798,6 +10156,7 @@ async def submissions(
         session,
         statuses={row.agent_id: row.status for row in rows},
         now=now,
+        netuid=request.app.state.config.chain.netuid,
     )
     return PublicSubmissionsResponse(
         generated_at=now,
@@ -9816,6 +10175,7 @@ async def submissions(
 
 @router.get("/agent/{agent_id}/scores", response_model=PublicSubmissionScores)
 async def agent_scores(
+    request: Request,
     response: Response,
     session: SessionDep,
     agent_id: UUID,
@@ -9835,7 +10195,10 @@ async def agent_scores(
         raise HTTPException(status_code=404, detail="no public scores for this agent")
     artifact_release = (
         await _artifact_release_snapshot(
-            session, statuses={agent_id: row.status}, now=datetime.now(UTC)
+            session,
+            statuses={agent_id: row.status},
+            now=datetime.now(UTC),
+            netuid=request.app.state.config.chain.netuid,
         )
     )[agent_id]
     v9_confirmation = (

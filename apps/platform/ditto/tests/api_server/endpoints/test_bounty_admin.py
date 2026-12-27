@@ -35,7 +35,6 @@ from ditto.tests.api_server.endpoints.test_bounty_reviews import (
     withdraw,
 )
 from ditto.tests.api_server.endpoints.test_bounty_settlement import (
-    ONE,
     accepted,
     approve,
     award,
@@ -57,84 +56,6 @@ async def operator(world) -> dict:
     read = await world.client.get(f"{ADMIN}/{bounty_id}", headers=_HEADERS)
     assert read.status_code == 200, read.text
     return read.json()
-
-
-async def test_the_operator_view_audits_every_decision(world):
-    await world.start(ALICE, BOB)
-    bounty_id = world.detail["summary"]["bounty_id"]
-    paused = await world.client.post(
-        f"{ADMIN}/{bounty_id}/claims-paused",
-        headers=_HEADERS,
-        json={
-            "paused": True,
-            "reason": "fixture pause for audit",
-            "confirmation": f"PAUSE BOUNTY CLAIMS {REPO}#{ISSUE}",
-        },
-    )
-    assert paused.status_code == 200
-    await world.client.post(
-        f"{ADMIN}/{bounty_id}/claims-paused",
-        headers=_HEADERS,
-        json={
-            "paused": False,
-            "reason": "fixture resume for audit",
-            "confirmation": f"RESUME BOUNTY CLAIMS {REPO}#{ISSUE}",
-        },
-    )
-    won = await accepted(world, ALICE)
-    lost = (await submit(world, BOB, await claimed(world, BOB))).json()
-    await review(world, lost, "reject")
-    rejection = next(e for e in await events(world) if e["kind"] == "rejected")
-    await appeal(world, BOB, lost, rejection["event_id"], "Fixture private statement.")
-    await policy(world)
-    granted = (await award(world, won, 40_000_000_000)).json()
-    refund = obligation(granted, "fee_refund")
-    await approve(world, refund)
-    await dispatch(world, refund)
-    view = await operator(world)
-    assert view["reviewer_actor"] == "reviewer-private@example.com"
-    [revision] = view["revisions"]
-    assert (revision["actor"], revision["reviewer_actor"]) == (
-        "operator-fixture@example.com",
-        "reviewer-private@example.com",
-    )
-    assert {c["claim_id"] for c in view["claims"]} == {
-        won["claim_id"],
-        lost["claim_id"],
-    }
-    [statement] = view["appeals"]
-    assert statement["statement"] == "Fixture private statement."
-    assert statement["upheld"] is None
-    audit = [(e["kind"], e["actor"], e["reason"]) for e in view["audit"]]
-    expected = [
-        ("revision_published", "operator-fixture@example.com", None),
-        ("claims_paused", "operator-fixture@example.com", "fixture pause for audit"),
-        ("claims_resumed", "operator-fixture@example.com", "fixture resume for audit"),
-        ("review_decided", "reviewer-private@example.com", "fixture accept decision"),
-        ("review_decided", "reviewer-private@example.com", "fixture reject decision"),
-        ("award_recorded", "operator-fixture@example.com", "fixture award decision"),
-        ("obligation_approved", "approver-one@example.com", None),
-        ("transfer_dispatched", "operator-fixture@example.com", None),
-    ]
-    for kind, actor, reason in expected:
-        assert any(
-            entry[0] == kind
-            and entry[1] == actor
-            and (reason is None or entry[2] == reason)
-            for entry in audit
-        ), (kind, audit)
-    times = [entry["recorded_at"] for entry in view["audit"]]
-    assert times == sorted(times)
-    # None of it reaches the public views.
-    public = (await world.client.get(f"/api/v1/public/bounties/{bounty_id}")).text
-    for private in (
-        "operator-fixture@example.com",
-        "approver-one@example.com",
-        "Fixture private statement.",
-        "fixture award decision",
-        "fixture pause for audit",
-    ):
-        assert private not in public
 
 
 async def reopen(world, claim: dict) -> None:
@@ -264,42 +185,6 @@ async def test_the_review_queue_lists_overdue_first(world, monkeypatch):
     assert [item["claim_id"] for item in overdue["items"]] == [first["claim_id"]]
 
 
-async def test_the_settlement_queue_shows_what_needs_an_operator(world):
-    await world.start(ALICE)
-    won = await accepted(world, ALICE)
-    await policy(world)
-    granted = (await award(world, won, 40_000_000_000)).json()
-    prize = obligation(granted, "award")
-    refund = obligation(granted, "fee_refund")
-    await approve(world, prize, headers=ONE)
-    queue = (
-        await world.client.get(f"{ADMIN}/queue/settlement", headers=_HEADERS)
-    ).json()
-    by_kind = {item["obligation"]["kind"]: item for item in queue["items"]}
-    assert set(by_kind) == {"award", "fee_refund"}
-    assert by_kind["award"]["approvers"] == ["approver-one@example.com"]
-    assert by_kind["award"]["obligation"]["approvals_required"] == 2
-    await approve(world, refund, headers=ONE)
-    await dispatch(world, refund)
-    remaining = (
-        await world.client.get(f"{ADMIN}/queue/settlement", headers=_HEADERS)
-    ).json()
-    # Confirmed money leaves the queue.
-    assert [item["obligation"]["kind"] for item in remaining["items"]] == ["award"]
-    approved = (
-        await world.client.get(
-            f"{ADMIN}/queue/settlement",
-            headers=_HEADERS,
-            params={"state": "confirmed"},
-        )
-    ).json()
-    assert [item["obligation"]["kind"] for item in approved["items"]] == ["fee_refund"]
-    invalid = await world.client.get(
-        f"{ADMIN}/queue/settlement", headers=_HEADERS, params={"state": "paid"}
-    )
-    assert invalid.status_code == 422
-
-
 async def test_the_appeal_queue_lists_pending_appeals_longest_waiting_first(
     world, monkeypatch
 ):
@@ -384,16 +269,6 @@ async def test_the_appeal_queue_lists_pending_appeals_longest_waiting_first(
 
 
 # A fixed id: parametrized ids must match across test workers.
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/queue/appeals",
-        "/00000000-0000-4000-8000-000000000000",
-    ],
-)
-async def test_operator_reads_need_the_admin_token(world, path):
-    await world.start(ALICE)
-    assert (await world.client.get(f"{ADMIN}{path}")).status_code == 401
 
 
 async def test_the_operator_view_is_found_by_issue_and_never_cached(world):

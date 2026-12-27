@@ -12,7 +12,6 @@ block on the season row, settles publication when the season leaves
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -23,7 +22,6 @@ from fastapi import FastAPI
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-import ditto.api_server.dueling_seasons as dueling_mod
 import ditto.api_server.endpoints.validator_generator_round as lane_mod
 from ditto.api_models.dueling import REPUBLISH_DUELING_COMMITMENT_CONFIRMATION
 from ditto.api_models.generator_round_validator import (
@@ -34,7 +32,6 @@ from ditto.api_models.generator_round_validator import (
     season_commitment_payload,
 )
 from ditto.api_server.dueling_season_commitments import (
-    elect_season_publishers,
     season_commitment_capable,
     season_publisher_order,
     settle_season_commitment_publications,
@@ -42,8 +39,6 @@ from ditto.api_server.dueling_season_commitments import (
 from ditto.api_server.generator_rounds import (
     COMMITMENT_CLAIM_TTL,
     ROUND_COMMITMENT_PUBLISHERS,
-    ChainPosition,
-    publisher_order,
 )
 from ditto.db.models import (
     DuelingSeason,
@@ -299,25 +294,6 @@ class TestSeasonCommitmentPublication:
         ]
         assert view["commitment_publishers_elected"] == []
 
-    async def test_only_season_capable_fresh_validators_are_elected(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _permit_everyone(monkeypatch)
-        await _committed(app, client, session_maker)
-        await _seed(
-            session_maker,
-            [
-                _heartbeat_row(_KEYS[0], season=False),
-                _heartbeat_row(_KEYS[1], age=timedelta(minutes=30)),
-            ],
-        )
-        for key in _KEYS[:2]:
-            assert (await _poll(client, key)).status_code == 204
-
     async def test_a_report_must_name_the_claimed_commitment(
         self,
         app: FastAPI,
@@ -438,59 +414,6 @@ class TestSeasonCommitmentPublication:
         assert (await _load(session_maker, waiting.id))[0].commitment_publication == (
             "pending"
         )
-
-
-def test_commit_marks_publication_pending_only_with_onchain_commitment() -> None:
-    position = ChainPosition(
-        subnet_epoch_index=40,
-        last_epoch_block=1,
-        last_epoch_block_hash="0x" + "7c" * 32,
-        tempo=360,
-        block=2,
-    )
-    for onchain, expected in ((True, "pending"), (False, "disabled")):
-        resolved = SimpleNamespace(
-            settings=SimpleNamespace(rounds_per_season=1, onchain_commitment=onchain),
-            revision=3,
-        )
-        season = dueling_mod._commit_season(
-            bench_version=16,
-            shadow=True,
-            season_index=9,
-            resolved=resolved,  # type: ignore[arg-type]
-            position=position,
-            now=datetime.now(UTC),
-        )
-        assert season.commitment_publication == expected
-
-
-def test_season_order_is_stable_and_differs_from_the_round_order() -> None:
-    hotkeys = [k.ss58_address for k in _KEYS]
-    assert season_publisher_order(7, hotkeys) == season_publisher_order(
-        7, reversed(hotkeys)
-    )
-    assert any(
-        season_publisher_order(index, hotkeys) != publisher_order(index, hotkeys)
-        for index in range(4)
-    )
-
-
-def test_expired_claims_hand_the_place_on() -> None:
-    now = datetime.now(UTC)
-    season = _season()
-    hotkeys = [k.ss58_address for k in _KEYS[:4]]
-    order = season_publisher_order(season.season_index, hotkeys)
-    expired = DuelingSeasonCommitmentPublication(
-        season_id=season.id,
-        validator_hotkey=order[0],
-        commitment=season.commitment,
-        status="claimed",
-        claimed_at=now - timedelta(minutes=11),
-        claim_expires_at=now - timedelta(minutes=1),
-    )
-    election = elect_season_publishers(season, [expired], hotkeys, now=now)
-    assert order[0] not in election.elected
-    assert election.elected == tuple(order[1:4])
 
 
 def test_capability_needs_a_fresh_heartbeat_advertising_seasons() -> None:

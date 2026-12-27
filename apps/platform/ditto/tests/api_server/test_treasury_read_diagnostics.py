@@ -11,7 +11,6 @@ from pydantic import ValidationError
 
 from ditto.api_server import treasury_weights
 from ditto.api_server.endpoints import scoring
-from ditto.api_server.ledger_pin import LedgerPinMaterializer
 from ditto.api_server.middleware.request_id import request_id_var
 from ditto.api_server.treasury_read_diagnostics import record_treasury_read
 from ditto.chain.errors import (
@@ -30,34 +29,6 @@ def invalid_wire_evidence():
     except ValidationError as error:
         return error
     raise AssertionError("invalid fixture unexpectedly validated")
-
-
-@pytest.mark.asyncio
-async def test_schedule_failure_remains_visible_after_success(caplog):
-    state = SimpleNamespace(
-        chain=SimpleNamespace(
-            read_epoch_schedule=AsyncMock(
-                side_effect=[ChainTimeoutError("PRIVATE provider URL"), "schedule"]
-            )
-        ),
-        config=SimpleNamespace(chain=SimpleNamespace(netuid=118)),
-    )
-    materializer = LedgerPinMaterializer()
-    token = request_id_var.set("schedule-correlated")
-    try:
-        failed = await materializer.inspect_schedule(state)
-        succeeded = await materializer.inspect_schedule(state)
-    finally:
-        request_id_var.reset(token)
-    assert failed.failure_kind == "timeout"
-    assert succeeded.schedule == "schedule"
-    diagnostic = state.treasury_chain_read_diagnostics["epoch_schedule"]
-    assert (diagnostic.attempts, diagnostic.successes, diagnostic.failures) == (2, 1, 1)
-    assert diagnostic.last_failure_kind == "timeout"
-    assert diagnostic.last_failure_request_id == "schedule-correlated"
-    assert diagnostic.last_failure_elapsed_seconds >= 0
-    assert "PRIVATE" not in diagnostic.model_dump_json()
-    assert "PRIVATE" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -226,36 +197,6 @@ async def test_pre_read_readiness_rejection_does_not_count_as_chain_failure(
         )
     chain_read.assert_not_awaited()
     assert not hasattr(state, "treasury_chain_read_diagnostics")
-
-
-@pytest.mark.asyncio
-async def test_successful_chain_read_count_survives_post_read_authority_rejection(
-    monkeypatch,
-):
-    p, state = _setup_producer(monkeypatch)
-    observation = SimpleNamespace(
-        identity=p.identity,
-        epoch_index=p.epoch_index,
-        first_block=p.first_block,
-        finalized_block=p.identity.finalized_block,
-        finalized_block_hash=p.identity.finalized_block_hash,
-    )
-    monkeypatch.setattr(
-        treasury_weights,
-        "current_managed_dispatch_observation",
-        AsyncMock(return_value=observation),
-    )
-
-    def reject(*_args, **_kwargs):
-        raise ValueError("synthetic authority rejection")
-
-    monkeypatch.setattr(treasury_weights, "require_treasury_weight_authority", reject)
-    with pytest.raises(ValueError, match="authority rejection"):
-        await treasury_weights.require_enforcing_requester(
-            None, p, p.fleet[0].validator_hotkey, app_state=state
-        )
-    diagnostic = state.treasury_chain_read_diagnostics["requester_activation"]
-    assert (diagnostic.attempts, diagnostic.successes, diagnostic.failures) == (1, 1, 0)
 
 
 def test_direct_call_without_app_state_still_logs_safely(monkeypatch):

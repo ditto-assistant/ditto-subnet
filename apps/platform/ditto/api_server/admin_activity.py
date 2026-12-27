@@ -388,9 +388,13 @@ async def begin_admin_activity(request: Request) -> None:
     action = request.scope["route"].path
     details = public_details(action, body)
     details.update(public_details(action, request.path_params))
-    actor = request.headers.get("x-admin-actor")
-    if not actor and isinstance(body, dict) and isinstance(body.get("actor"), str):
-        actor = body["actor"]
+    authenticated_actor = getattr(request.state, "authenticated_admin_actor", None)
+    if isinstance(authenticated_actor, str) and authenticated_actor.strip():
+        actor: str | None = authenticated_actor.strip()
+    else:
+        actor = request.headers.get("x-admin-actor")
+        if not actor and isinstance(body, dict) and isinstance(body.get("actor"), str):
+            actor = body["actor"]
     row = AdminActivity(
         action=action,
         method=request.method,

@@ -40,11 +40,11 @@ variable "cloudflare_zone_id" {
 variable "pg_boot_disk_gb" {
   description = "PostgreSQL VM boot disk capacity. The live cluster is on /var/lib/postgresql on this filesystem. Grow the live disk before applying this pin; never replace the VM to resize it."
   type        = number
-  default     = 100
+  default     = 200
 
   validation {
-    condition     = var.pg_boot_disk_gb >= 100
-    error_message = "PostgreSQL boot disk must be at least 100 GB."
+    condition     = var.pg_boot_disk_gb >= 200
+    error_message = "PostgreSQL boot disk must be at least 200 GB; the live disk cannot shrink."
   }
 }
 
@@ -175,6 +175,12 @@ variable "api_domain_dev" {
 
 variable "dev_environment_running" {
   description = "Run the permanent dev environment (ditto-platform-dev and ditto-validator-dev). False stops both VMs and drops the dev A record; disks, buckets, secrets and the dev hotkey are kept. Ephemeral per-PR stacks come from preview-stack.yml."
+  type        = bool
+  default     = true
+}
+
+variable "dev_vms_enabled" {
+  description = "Create the permanent dev VMs (ditto-platform-dev and ditto-validator-dev). Set false to retire both VMs and their 180 GB of idle boot disks while preserving dev buckets, secrets, and the dev hotkey."
   type        = bool
   default     = true
 }

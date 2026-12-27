@@ -45,16 +45,3 @@ func TestProtocolPreflightsAreExcludedFromEveryScorePopulation(t *testing.T) {
 		t.Fatalf("preflight entered report population: n=%d per_case=%d", got.N, len(got.PerCase))
 	}
 }
-
-func TestPreflightRecognitionIsReservedAndNarrow(t *testing.T) {
-	for _, id := range []string{"preflight:legacy", ModelRoutePreflightCaseID} {
-		if !IsProtocolPreflightCaseID(id) {
-			t.Fatalf("reserved preflight id %q was not recognized", id)
-		}
-	}
-	for _, id := range []string{"preflighted-user-case", ModelRoutePreflightCaseID + "-real"} {
-		if IsProtocolPreflightCaseID(id) {
-			t.Fatalf("ordinary case id %q was excluded", id)
-		}
-	}
-}

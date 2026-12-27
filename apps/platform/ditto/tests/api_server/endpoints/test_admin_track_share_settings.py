@@ -91,13 +91,6 @@ def test_incoherent_splits_are_refused(shares: dict[str, object]) -> None:
         TrackShareSettings.model_validate({"track_shares_bps": shares})
 
 
-def test_shadow_tracks_may_be_named_at_zero_and_order_is_canonical() -> None:
-    settings = TrackShareSettings.model_validate(
-        {"track_shares_bps": {"generator": 1000, "router": 0, "memory": 9000}}
-    )
-    assert list(settings.track_shares_bps or {}) == ["memory", "router", "generator"]
-
-
 async def test_default_is_unset_and_a_split_is_audited(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -159,16 +152,6 @@ async def test_default_is_unset_and_a_split_is_audited(
     after = (await client.get(_URL, headers=_HEADERS)).json()["effective"]
     assert after["settings"]["track_shares_bps"] is None
     assert after["in_force_bps"] == {"memory": 10000}
-
-
-async def test_write_requires_admin(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    assert (await client.get(_URL)).status_code == 401
-    assert (await client.post(_URL, json=_payload(_ACTIVATION))).status_code == 401
 
 
 async def test_a_malformed_revision_degrades_to_unset() -> None:

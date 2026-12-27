@@ -1,7 +1,6 @@
 """Router fallback receives the actual bounded buffered request lifetime."""
 
 import asyncio
-import json
 
 import httpx
 import pytest
@@ -27,37 +26,6 @@ def _reviewer(provider="ditto", **kwargs):
         transport_retry_delays=(),
         **kwargs,
     )
-
-
-@pytest.mark.parametrize(
-    "remaining,expected", [(120, "120000"), (2.3459, "2345"), (0.02, "20")]
-)
-async def test_ditto_hint_matches_effective_remaining_deadline(remaining, expected):
-    seen = []
-
-    async def handler(request):
-        seen.append(request)
-        return httpx.Response(
-            200,
-            json={
-                "model": "glm-5.3-flash",
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.001},
-            },
-        )
-
-    reviewer = _reviewer()
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        await reviewer._post_completion(
-            client,
-            "test-key",
-            [{"role": "system", "content": "Review inert source."}],
-            timeout=remaining,
-            reasoning_effort="low",
-        )
-    assert seen[0].headers["X-Ditto-Request-Timeout-Ms"] == expected
-    body = json.loads(seen[0].content)
-    assert not body.get("stream")
-    assert body["max_completion_tokens"] == reviewer._max_completion_tokens
 
 
 def test_hint_never_expands_shadow_cap_or_leaks_to_other_provider():

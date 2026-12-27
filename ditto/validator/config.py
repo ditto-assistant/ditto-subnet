@@ -108,6 +108,7 @@ GENERATOR_RANK_SHARES = (0.40, 0.25, 0.15, 0.12, 0.08)
 # ``docs/research/cpm/competition-v1.md`` section 5.2). Inert: the track ships
 # SHADOW and not weight-eligible.
 MODEL_CONTEXT_RANK_SHARES = (0.50, 0.20, 0.13, 0.10, 0.07)
+MODEL_TRAINING_RANK_SHARES = (0.50, 0.20, 0.13, 0.10, 0.07)
 _CODING_EXECUTOR_PRIVATE_NETWORKS = tuple(
     ip_network(value) for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 )
@@ -227,14 +228,14 @@ class ValidatorConfig:
     """Hard timeout for scorer runtime-capability discovery."""
 
     dittobench_control_token: str
-    """Shared secret for the scorer's inference control plane.
+    """Shared secret for the scorer's control plane and inference broker.
 
-    The scorer authorizes ``/v1/inference/session*`` for a loopback peer or a
-    matching ``Authorization: Bearer``. It joins sandbox-docker's network
-    namespace while this worker stays on the Compose bridge, so the validator
-    is never a loopback peer and the bearer is the only path that works. Empty
-    only for mock/local runs against a scorer that has no token configured.
-    Sent to ``dittobench_api_url`` and nowhere else; never logged.
+    The scorer requires a matching ``Authorization: Bearer`` on every
+    non-``/health`` control-plane route and on ``/v1/inference/session*`` (under
+    ``DITTOBENCH_CONTROL_AUTH_MODE=enforce`` there is no loopback bypass and the
+    token must be at least 32 bytes). Empty only for mock/local runs against a
+    scorer running in shadow mode. Sent to ``dittobench_api_url`` and nowhere
+    else; never logged.
     """
 
     run_size: str
@@ -601,6 +602,30 @@ class ValidatorConfig:
     changes no chain output while the track is shadow: a failed or disabled
     read folds an empty ledger."""
 
+    model_training_track_state: str = "shadow"
+    """Lifecycle state of the model_training (Data + Methodology + Weights)
+    track. Ships ``shadow`` at 0 bps."""
+
+    model_training_weight_eligible: bool = False
+    """Whether model_training may contribute emissions. ``False`` in shadow."""
+
+    model_training_rank_shares: tuple[float, ...] = MODEL_TRAINING_RANK_SHARES
+    """Fallback payout curve when the ledger serves no usable ``rank_shares``."""
+
+    model_training_ledger_read_enabled: bool = True
+    """Whether the worker reads ``GET /scoring/model-training-ledger``
+    (``VALIDATOR_MODEL_TRAINING_LEDGER_READ_ENABLED``, default on)."""
+
+    cathedral_verify_mode: str = "off"
+    """``VALIDATOR_CATHEDRAL_VERIFY_MODE`` (``off`` | ``shadow`` | ``enforce``):
+    how this validator treats Cathedral eval attestation bundles
+    (docs/design/cathedral-eval-offload.md). ``off`` reads nothing. ``shadow``
+    verifies every bundle Platform ingested and reports verdicts, without
+    changing the fold. ``enforce`` additionally folds a ledger entry that names
+    ``cathedral_bundle_sha256s`` only if every named bundle verified locally.
+    A **consensus knob** once Platform serves Cathedral-scored entries: the
+    fleet switches to ``enforce`` together at the announced cutover."""
+
     def __post_init__(self) -> None:
         """Fail loud at boot on a genuinely misconfigured router split.
 
@@ -656,6 +681,23 @@ class ValidatorConfig:
                 "model_context_ledger_read_enabled; unset "
                 "VALIDATOR_MODEL_CONTEXT_LEDGER_READ_ENABLED (default true)"
             )
+        if not self.model_training_rank_shares or any(
+            not math.isfinite(share) or share <= 0.0
+            for share in self.model_training_rank_shares
+        ):
+            raise ValidatorConfigError(
+                "model_training_rank_shares must be non-empty finite positive "
+                f"values, got {self.model_training_rank_shares!r}"
+            )
+        if (
+            self.model_training_weight_eligible
+            and not self.model_training_ledger_read_enabled
+        ):
+            raise ValidatorConfigError(
+                "model_training_weight_eligible requires "
+                "model_training_ledger_read_enabled; unset "
+                "VALIDATOR_MODEL_TRAINING_LEDGER_READ_ENABLED (default true)"
+            )
 
     def signing_source_present(self) -> bool:
         """Whether a usable signing key source is configured (wallet files)."""
@@ -684,6 +726,22 @@ def _parse_crn_block_binding_posture() -> str:
             f"{sorted(CRN_BLOCK_BINDING_POSTURES)}, got {raw!r}"
         )
     return posture
+
+
+CATHEDRAL_VERIFY_MODES: frozenset[str] = frozenset({"off", "shadow", "enforce"})
+"""Accepted ``VALIDATOR_CATHEDRAL_VERIFY_MODE`` values."""
+
+
+def _parse_cathedral_verify_mode() -> str:
+    """``off`` unless set; anything outside the three modes is a typed error."""
+    raw = os.environ.get("VALIDATOR_CATHEDRAL_VERIFY_MODE", "off")
+    mode = raw.strip().lower() or "off"
+    if mode not in CATHEDRAL_VERIFY_MODES:
+        raise ValidatorConfigError(
+            "VALIDATOR_CATHEDRAL_VERIFY_MODE must be one of "
+            f"{sorted(CATHEDRAL_VERIFY_MODES)}, got {raw!r}"
+        )
+    return mode
 
 
 def _parse_float(name: str, default: str) -> float:
@@ -990,6 +1048,13 @@ def parse_validator_config_from_env() -> ValidatorConfig:
             ).lower()
             in _truthy
         ),
+        model_training_ledger_read_enabled=(
+            os.environ.get(
+                "VALIDATOR_MODEL_TRAINING_LEDGER_READ_ENABLED", "true"
+            ).lower()
+            in _truthy
+        ),
+        cathedral_verify_mode=_parse_cathedral_verify_mode(),
     )
     if not config.signing_source_present():
         raise ValidatorConfigError(

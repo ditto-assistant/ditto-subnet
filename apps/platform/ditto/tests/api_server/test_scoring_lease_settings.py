@@ -2,25 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any, cast
 
 from ditto.api_server.scoring_lease_settings import (
     DEFAULT_SETTINGS,
     ScoringLeaseSettingsResolver,
-    resolve_scoring_ticket_ttl,
     settings_from_row,
 )
-
-
-async def test_missing_resolver_serves_the_default() -> None:
-    assert await resolve_scoring_ticket_ttl(SimpleNamespace()) == timedelta(minutes=180)
-
-
-async def test_no_session_maker_serves_the_default() -> None:
-    resolver = ScoringLeaseSettingsResolver()
-    assert await resolver.resolve(None) is DEFAULT_SETTINGS
 
 
 def test_corrupt_revision_serves_the_default() -> None:

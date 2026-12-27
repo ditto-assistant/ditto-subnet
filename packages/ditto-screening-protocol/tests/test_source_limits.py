@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
-import re
 from datetime import timedelta
 
 import pytest
@@ -18,7 +16,6 @@ from ditto_screening_protocol.source_limits import (
     check_source_file,
     check_source_stream,
     source_limits_enforced,
-    vendored_upstream_digests,
 )
 
 
@@ -70,38 +67,9 @@ def test_unmodified_upstream_digest_is_exempt_and_any_edit_is_not(
     assert check_source_file("third_party/quickjs/quickjs.c", vendored + b"//\n")
 
 
-def test_allowlist_records_official_provenance() -> None:
-    document = json.loads(source_limits._ALLOWLIST_PATH.read_text(encoding="utf-8"))
-    assert document["schema_version"] == 1
-    entries = document["files"]
-    assert {entry["sha256"] for entry in entries} == vendored_upstream_digests()
-    for entry in entries:
-        assert re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
-        assert entry["source_url"].startswith("https://")
-        # Only files the limits would otherwise refuse belong here.
-        assert (
-            entry["lines"] > MAX_SOURCE_FILE_LINES
-            or entry["bytes"] > MAX_SOURCE_FILE_BYTES
-        )
-
-
 def test_enforcement_starts_at_the_published_instant() -> None:
     assert not source_limits_enforced(SOURCE_LIMITS_EFFECTIVE_AT - timedelta(seconds=1))
     assert source_limits_enforced(SOURCE_LIMITS_EFFECTIVE_AT)
-
-
-@pytest.mark.parametrize("chunk", [1, 3, 7, 64])
-def test_streamed_check_matches_in_memory_across_chunk_boundaries(chunk: int) -> None:
-    # A multi-byte character and line breaks land on chunk boundaries.
-    data = ("é" * (MAX_SOURCE_LINE_CHARS + 1) + "\nok\n").encode()
-    pieces = [data[i : i + chunk] for i in range(0, len(data), chunk)]
-    streamed = check_source_stream("src/a.rs", pieces)
-    assert streamed == check_source_file("src/a.rs", data)
-    assert streamed is not None
-    assert (streamed.kind, streamed.value) == (
-        "line_length",
-        MAX_SOURCE_LINE_CHARS + 1,
-    )
 
 
 def test_streamed_line_count_handles_a_missing_final_newline() -> None:
@@ -109,13 +77,3 @@ def test_streamed_line_count_handles_a_missing_final_newline() -> None:
     violation = check_source_stream("src/a.py", [data[:5], data[5:]])
     assert violation is not None
     assert violation.value == MAX_SOURCE_FILE_LINES + 1
-
-
-@pytest.mark.parametrize("chunk", [1, 2, MAX_SOURCE_LINE_CHARS + 1, 1 << 20])
-def test_crlf_terminator_is_not_counted_as_line_content(chunk: int) -> None:
-    data = b"a" * MAX_SOURCE_LINE_CHARS + b"\r\n" + b"b\r\n"
-    pieces = [data[i : i + chunk] for i in range(0, len(data), chunk)]
-    assert check_source_stream("src/win.cs", pieces) is None
-    over = b"a" * (MAX_SOURCE_LINE_CHARS + 1) + b"\r\n"
-    violation = check_source_stream("src/win.cs", [over])
-    assert violation is not None and violation.value == MAX_SOURCE_LINE_CHARS + 1

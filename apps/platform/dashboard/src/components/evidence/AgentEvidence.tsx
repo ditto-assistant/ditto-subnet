@@ -57,6 +57,7 @@ import {
 } from "../pipeline/status";
 import type { ActivityStatusEntry } from "../pipeline/status";
 import { ArtifactReleaseCard } from "./ArtifactRelease";
+import { CathedralAgentRow } from "./CathedralAgentRow";
 import { CasesSection } from "./Cases";
 import { ScreeningDispute } from "./DisputeForm";
 import { ScreeningReview } from "./ScreeningReview";
@@ -1166,6 +1167,7 @@ export function AgentEvidence(props: AgentEvidenceProps): JSX.Element {
                   </div>
                 )}
               </Show>
+              <CathedralAgentRow agentId={agentId} />
               <div>
                 <dt>Submitted</dt>
                 <dd>{new Date(props.entry.submitted_at || "").toLocaleString()}</dd>

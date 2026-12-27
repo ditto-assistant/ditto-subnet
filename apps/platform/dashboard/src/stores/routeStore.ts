@@ -9,6 +9,8 @@ import {
   clearEntityParams,
   currentPageName,
   dashboardHref,
+  docsHref,
+  docsSectionFromPathname,
   entityHref,
   isPageName,
   operationsHref,
@@ -18,7 +20,7 @@ import {
   spaHref,
   spaQuery,
 } from "../lib/router";
-import type { EntityKind, EntityRoute, OperationsView, PageName } from "../lib/router";
+import type { DocsSection, EntityKind, EntityRoute, OperationsView, PageName } from "../lib/router";
 import { rememberScroll, scrollToTop } from "../lib/scroll";
 
 // URL to return to when closing an overlay opened via pushEntityRoute.
@@ -69,6 +71,8 @@ const [pageSignal, setPageSignal] = createSignal<PageName>(derivePage(null));
 const [operationsViewSignal, setOperationsViewSignal] = createSignal<OperationsView>(
   operationsViewFromPathname(),
 );
+const [docsSectionSignal, setDocsSectionSignal] =
+  createSignal<DocsSection>(docsSectionFromPathname());
 const [entitySignal, setEntitySignal] = createSignal<EntityRoute | null>(readEntityRoute(), {
   equals: sameEntityRoute,
 });
@@ -76,6 +80,7 @@ const [entitySignal, setEntitySignal] = createSignal<EntityRoute | null>(readEnt
 // Driven by the document URL; defaults to "overview".
 export const currentPage: Accessor<PageName> = pageSignal;
 export const operationsViewRoute: Accessor<OperationsView> = operationsViewSignal;
+export const docsSectionRoute: Accessor<DocsSection> = docsSectionSignal;
 export const entityRoute: Accessor<EntityRoute | null> = entitySignal;
 
 // Recompute both signals from the current location. Batched: the two writes
@@ -89,6 +94,7 @@ export function syncFromLocation(): void {
   batch(() => {
     setPageSignal((prev) => derivePage(prev));
     setOperationsViewSignal(operationsViewFromPathname());
+    setDocsSectionSignal(docsSectionFromPathname());
     setEntitySignal(readEntityRoute());
   });
 }
@@ -107,6 +113,19 @@ export function navigateToOperationsView(
   else history.pushState({}, "", target);
   if (!options.keepEntity) entityReturnUrl.value = null;
   syncFromLocation();
+}
+
+/** Documentation sections are real routes, so a section can be linked from
+ * Discord and Back returns to the section the reader came from. */
+export function navigateToDocsSection(section: DocsSection): void {
+  const target = docsHref(section);
+  if (hrefNow() !== target) {
+    rememberScroll();
+    history.pushState({}, "", target);
+    entityReturnUrl.value = null;
+    syncFromLocation();
+  }
+  scrollToTop();
 }
 
 // Sidebar navigation: route through dashboardHref so an open overlay is

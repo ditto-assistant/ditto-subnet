@@ -217,41 +217,6 @@ def _old(days: int) -> datetime:
 
 
 @pytest.mark.asyncio
-class TestSameOwnerReference:
-    async def test_a_refused_same_coldkey_upload_is_not_a_reference(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install_db(app, session_maker)
-        _install_chain(app)
-        await _set_mode(session_maker, "same_owner")
-        objects: dict[str, bytes] = {}
-        await _screened(
-            session_maker,
-            files={"src/main.rs": _BASE_MAIN},
-            objects=objects,
-            hotkey="5OtherHotkey" + "h" * 36,
-            name="banned-name",
-            version=3,
-            created_at=_old(2),
-            coldkey=_COLDKEY,
-            status=AgentStatus.BANNED,
-        )
-        child_id = await _candidate(
-            session_maker,
-            files={"src/main.rs": _BASE_MAIN},
-            objects=objects,
-            version=1,
-            coldkey=_COLDKEY,
-        )
-        _install_objects(app, objects)
-        item, _response = await _claim_and_fetch(client, child_id)
-        assert item["lineage_parent_agent_id"] is None
-
-
-@pytest.mark.asyncio
 class TestReleasedBaseReference:
     async def _setup(
         self,

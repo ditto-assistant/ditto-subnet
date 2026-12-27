@@ -36,6 +36,7 @@ from uuid import UUID
 
 import bittensor
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -50,18 +51,23 @@ from ditto.api_models.generator import (
     source_signature_payload,
 )
 from ditto.api_models.generator_rounds import (
+    ChallengerQueueStatus,
     GeneratorRoundDetail,
     GeneratorRoundListResponse,
     GeneratorRoundSchedule,
     PublicGeneratorBoardEntry,
     PublicGeneratorBoardResponse,
+    PublicGeneratorChallengerQueueEntry,
+    PublicGeneratorChallengerQueueResponse,
     PublicGeneratorSubmissionDetail,
 )
+from ditto.api_server import popi as popi_lane
 from ditto.api_server.dependencies import (
     get_chain_client,
     get_payment_verifier,
     get_session,
 )
+from ditto.api_server.generator_challenger_queue import FAMILY_POSITION_AGING_INTERVAL
 from ditto.api_server.generator_competition import (
     UploadRejected,
     build_ledger,
@@ -74,12 +80,17 @@ from ditto.api_server.generator_identity import (
     generator_identities,
 )
 from ditto.api_server.generator_rounds import (
+    CHAIN_BLOCK_SECONDS,
+    DEFAULT_SUBNET_TEMPO,
+    MAX_COLUMNS,
+    SINGLE_PASS_GENERATOR_GATE_SKIP_REASON,
     column_views,
     get_round,
     hotkey_round_points,
     list_rounds,
     round_summaries,
     round_summary,
+    select_round_columns,
     standing_views,
     submission_round_views,
 )
@@ -92,6 +103,7 @@ from ditto.api_server.payment_verifier import (
 )
 from ditto.api_server.upload_feedback import hotkey_not_registered_message
 from ditto.chain.errors import ChainError
+from ditto.db.models import GeneratorSubmission
 from ditto.db.queries.attestation import get_bound_coldkey_for_hotkey
 from ditto.db.queries.bans import is_hotkey_banned
 from ditto.db.queries.first_seen_log import append_first_seen_entry
@@ -130,7 +142,6 @@ from ditto.db.queries.submission_settings import (
 
 if TYPE_CHECKING:
     from ditto.chain.client import ChainClient
-    from ditto.db.models import GeneratorSubmission
 
 logger = logging.getLogger(__name__)
 
@@ -187,6 +198,22 @@ def _ensure_payment_fresh(verified: VerifiedPayment) -> None:
         )
 
 
+async def _accepted_response(
+    session: AsyncSession, row: GeneratorSubmission
+) -> GeneratorSubmissionUploadResponse:
+    """The upload response for a submission that is already stored."""
+    return GeneratorSubmissionUploadResponse(
+        submission_id=row.submission_id,
+        source_sha256=row.source_sha256,
+        tree_sha256=row.tree_sha256,
+        status=cast("SubmissionStatus", row.status),
+        superseded=await superseded_by(
+            session, miner_hotkey=row.miner_hotkey, keep=row.submission_id
+        ),
+        name=row.name,
+    )
+
+
 async def _replayed_or_retry(
     session: AsyncSession, payload: GeneratorSubmissionUploadRequest
 ) -> GeneratorSubmissionUploadResponse | None:
@@ -210,16 +237,7 @@ async def _replayed_or_retry(
             and row.miner_hotkey == payload.hotkey
             and row.source_sha256 == payload.source_sha256
         ):
-            return GeneratorSubmissionUploadResponse(
-                submission_id=row.submission_id,
-                source_sha256=row.source_sha256,
-                tree_sha256=row.tree_sha256,
-                status=cast("SubmissionStatus", row.status),
-                superseded=await superseded_by(
-                    session, miner_hotkey=row.miner_hotkey, keep=row.submission_id
-                ),
-                name=row.name,
-            )
+            return await _accepted_response(session, row)
         raise PaymentReplayedError("payment proof already funded another upload")
     if await get_evaluation_payment_for_proof(
         session,
@@ -268,10 +286,10 @@ async def upload_terms(
     """What an upload needs now; read it before paying any fee."""
     response.headers["Cache-Control"] = "no-store"
     settings = (await load_settings(session)).settings
-    accepting = settings.mode != "off"
+    accepting = settings.accepts_uploads
     blockers: list[str] = []
-    if not accepting:
-        blockers.append("the generator competition is not accepting submissions")
+    if settings.uploads_closed_reason is not None:
+        blockers.append(settings.uploads_closed_reason)
     payment_required = False
     amount_rao: int | None = None
     send_address: str | None = None
@@ -390,17 +408,24 @@ async def upload_submission(
     active generator."""
     resolved = await load_settings(session)
     settings = resolved.settings
-    if settings.mode == "off":
-        raise HTTPException(
-            status_code=403,
-            detail="the generator competition is not accepting submissions",
-        )
+    closed = settings.uploads_closed_reason
+    if closed is not None and settings.mode == "off":
+        raise HTTPException(status_code=403, detail=closed)
     if not _verify_signature(payload):
         raise HTTPException(
             status_code=400, detail="signature did not verify against the hotkey"
         )
     if await is_hotkey_banned(session, hotkey=payload.hotkey):
         raise HTTPException(status_code=403, detail="hotkey is banned from submitting")
+    if closed is not None:
+        # Uploads are paused. The hotkey re-sending an archive it already
+        # uploaded (a lost response) gets that submission back, paid or free.
+        # Anything else is a new upload: nothing is stored or charged, and an
+        # attached proof is not spent.
+        accepted = await get_submission_by_sha(session, payload.source_sha256)
+        if accepted is not None and accepted.miner_hotkey == payload.hotkey:
+            return await _accepted_response(session, accepted)
+        raise HTTPException(status_code=403, detail=closed)
     fee, fee_address = await _generator_fee(
         session, request, upload_fee_required=settings.upload_fee_required
     )
@@ -718,6 +743,165 @@ async def board(
         window_days=ledger.window_days,
         mode=ledger.mode,
         generated_at=ledger.generated_at,
+    )
+
+
+@router.get("/queue", response_model=PublicGeneratorChallengerQueueResponse)
+async def public_challenger_queue(
+    request: Request,
+    session: SessionDep,
+    response: Response,
+) -> PublicGeneratorChallengerQueueResponse:
+    """Public challenger queue order for never-scored qualified generators.
+
+    Reflects the exact pick order the next round opener will use, without
+    exposing coldkey ownership, cross-owner template clustering, or secret
+    probe-overlap metrics.
+    """
+    response.headers["Cache-Control"] = _PUBLIC_READ_CACHE
+    resolved = await load_settings(session)
+    settings = resolved.settings
+    now = datetime.now(UTC)
+    # No round opens while this gate is on or the competition is off, so a wait
+    # estimate would promise a seat that never comes.
+    popi_settings, _ = await popi_lane.load_settings(session)
+    rounds_paused_reason = (
+        SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
+        if popi_settings.single_pass_generator_gate
+        else ("mode_off" if settings.mode == "off" else None)
+    )
+    selection = await select_round_columns(session, settings)
+    columns = selection.columns
+    by_submission = {column["submission_id"]: column for column in columns}
+    owners = {column["owner_key"] for column in columns if not column["public_default"]}
+    identities = await generator_identities(
+        session, [entry.row.submission_id for entry in selection.queue]
+    )
+    awaiting = int(
+        await session.scalar(
+            select(func.count()).where(
+                GeneratorSubmission.status == "active",
+                GeneratorSubmission.qualified_at.is_(None),
+                GeneratorSubmission.public_default.is_(False),
+            )
+        )
+        or 0
+    )
+    loop = getattr(request.app.state, "generator_round_loop", None)
+    schedule = (
+        loop.schedule
+        if loop is not None and loop.schedule is not None
+        else GeneratorRoundSchedule(
+            mode=settings.mode,
+            epochs_per_round=settings.epochs_per_round,
+        )
+    )
+    tempo = (
+        schedule.tempo
+        if schedule.tempo is not None and schedule.tempo > 0
+        else DEFAULT_SUBNET_TEMPO
+    )
+    round_duration_seconds = (
+        max(1, schedule.epochs_per_round) * tempo * CHAIN_BLOCK_SECONDS
+    )
+    round_duration_hours = round_duration_seconds / 3600.0
+    estimated_rounds_per_day = (
+        round(86400.0 / round_duration_seconds, 2)
+        if round_duration_seconds > 0 and rounds_paused_reason is None
+        else 0.0
+    )
+    seated_challengers = sum(
+        1
+        for entry in selection.queue
+        if (column := by_submission.get(str(entry.row.submission_id))) is not None
+        and not column["counted"]
+    )
+    effective_slots_per_round = (
+        seated_challengers
+        if seated_challengers > 0
+        else (
+            max(
+                0,
+                min(
+                    settings.challenger_columns, MAX_COLUMNS - settings.counted_columns
+                ),
+            )
+            if settings.challenger_columns > 0
+            else 0
+        )
+    )
+    entries: list[PublicGeneratorChallengerQueueEntry] = []
+    position = 0
+    waiting_ahead = 0
+    in_flight_count = 0
+    for entry in selection.queue:
+        row = entry.row
+        column = by_submission.get(str(row.submission_id))
+        status: ChallengerQueueStatus
+        if column is not None:
+            status = "counted" if column["counted"] else "challenger"
+        elif entry.in_flight_round is not None:
+            status = "in_flight"
+        elif row.owner_key in owners:
+            status = "owner_has_column"
+        else:
+            status = "waiting"
+        pickable = entry.in_flight_round is None and status != "owner_has_column"
+        estimated_wait_rounds: int | None = None
+        estimated_wait_hours: float | None = None
+        if pickable:
+            position += 1
+            if rounds_paused_reason is not None:
+                pass
+            elif status in ("counted", "challenger"):
+                estimated_wait_rounds = 0
+                estimated_wait_hours = 0.0
+            elif effective_slots_per_round > 0:
+                estimated_wait_rounds = 1 + (waiting_ahead // effective_slots_per_round)
+                estimated_wait_hours = round(
+                    estimated_wait_rounds * round_duration_hours, 2
+                )
+                waiting_ahead += 1
+        elif entry.in_flight_round is not None:
+            in_flight_count += 1
+        identity = identities.get(row.submission_id)
+        entries.append(
+            PublicGeneratorChallengerQueueEntry(
+                queue_position=position if pickable else None,
+                submission_id=row.submission_id,
+                miner_hotkey=row.miner_hotkey,
+                name=identity.name if identity else row.name,
+                name_handle=identity.name_handle if identity else None,
+                avatar_url=identity.avatar_url if identity else None,
+                version=identity.version if identity else None,
+                qualified_at=row.qualified_at,
+                family_position=entry.family_position,
+                age_steps=entry.age_steps,
+                effective_position=(
+                    entry.family_position - entry.age_steps
+                    if entry.in_flight_round is None
+                    else None
+                ),
+                status=status,
+                in_flight_round=entry.in_flight_round,
+                estimated_wait_rounds=estimated_wait_rounds,
+                estimated_wait_hours=estimated_wait_hours,
+            )
+        )
+    return PublicGeneratorChallengerQueueResponse(
+        schedule=schedule.model_copy(update={"last_error": None}),
+        challenger_columns=settings.challenger_columns,
+        aging_interval_hours=int(
+            FAMILY_POSITION_AGING_INTERVAL.total_seconds() // 3600
+        ),
+        waiting_count=position,
+        in_flight_count=in_flight_count,
+        awaiting_qualification=awaiting,
+        incumbent_upgrade_count=len(selection.incumbent_upgrade_ids),
+        estimated_rounds_per_day=estimated_rounds_per_day,
+        rounds_paused_reason=rounds_paused_reason,
+        entries=entries,
+        generated_at=now,
     )
 
 

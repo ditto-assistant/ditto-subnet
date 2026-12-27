@@ -56,6 +56,7 @@ from ditto.api_models.confirmation_progress import (
 )
 from ditto.api_models.inference import InferenceGrantOffer
 from ditto.api_models.inference_concurrency_settings import BenchmarkRuntimeSettings
+from ditto.api_models.popi import PopiWeightEnvelope
 from ditto.api_models.private_dataset import (
     PrivateDatasetRequest as PrivateDatasetRequest,
 )
@@ -820,6 +821,36 @@ class FailJobResponse(BaseModel):
     ]
 
 
+CathedralVerifyMode = Literal["off", "shadow", "enforce"]
+
+
+class CathedralVerifierStatus(BaseModel):
+    """A protocol-38 validator's local Cathedral bundle verifier.
+
+    ``verified`` and ``rejected_by_code`` count distinct bundles verified since
+    the process started (the validator is stateless, so a restart re-verifies
+    from the start of the feed). ``warned_by_code`` counts shadow-only
+    acceptances that enforce would reject (an image outside the local
+    allowlist).
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    mode: CathedralVerifyMode
+    verified: Annotated[int, Field(ge=0)] = 0
+    rejected_by_code: dict[
+        Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")],
+        Annotated[int, Field(ge=0)],
+    ] = Field(default_factory=dict, max_length=64)
+    warned_by_code: dict[
+        Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")],
+        Annotated[int, Field(ge=0)],
+    ] = Field(default_factory=dict, max_length=64)
+    last_bundle_sha256: Annotated[
+        str | None, Field(default=None, pattern=_SHA256_PATTERN)
+    ] = None
+
+
 class ValidatorHeartbeatRequest(BaseModel):
     """Signed proof of the validator build currently serving a hotkey.
 
@@ -945,6 +976,24 @@ class ValidatorHeartbeatRequest(BaseModel):
             ),
         ),
     ] = None
+    cathedral_verifier: Annotated[
+        CathedralVerifierStatus | None,
+        Field(
+            default=None,
+            description=(
+                "Local Cathedral attestation verifier state under heartbeat "
+                "protocol v38. Not part of the signed heartbeat bytes. Null on "
+                "older validators."
+            ),
+        ),
+    ] = None
+    nonce: Annotated[
+        UUID | None,
+        Field(
+            default=None,
+            description="Optional one-time replay protection nonce.",
+        ),
+    ] = None
     timestamp: Annotated[
         int, Field(ge=0, description="Validator-reported Unix timestamp (UTC).")
     ]
@@ -968,6 +1017,8 @@ class ValidatorHeartbeatRequest(BaseModel):
             raise ValueError("weights fold requires heartbeat protocol v27")
         if self.host_specs is not None and self.protocol_version < 32:
             raise ValueError("host specs require heartbeat protocol v32")
+        if self.cathedral_verifier is not None and self.protocol_version < 38:
+            raise ValueError("cathedral verifier requires heartbeat protocol v38")
         return self
 
     @model_validator(mode="after")
@@ -1774,6 +1825,11 @@ class SubmitScoreRequest(BaseModel):
     ``f"{composite!r}:{seed}"`` — with the validator's hotkey keypair. The
     platform reconstructs and verifies the same bytes, so a captured signature
     cannot be replayed against a different agent or a reissued ticket.
+
+    From heartbeat protocol 37 the validator adds ``payout_signature``, a
+    separate receipt over ``ditto-score-payout:v1:{netuid}:{validator_hotkey}:``
+    ``{agent_id}:{ticket_deadline}:{run_id}:{miner_hotkey}:{n}`` (#2661). The
+    score signature's bytes are unchanged by it.
     """
 
     validator_hotkey: Annotated[
@@ -1799,6 +1855,23 @@ class SubmitScoreRequest(BaseModel):
         ),
     ]
     report: Annotated[ScoreReport, Field(description="The DittoBench score report.")]
+    payout_signature: Annotated[
+        str | None,
+        Field(
+            default=None,
+            pattern=_SIGNATURE_HEX_PATTERN,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Optional payout receipt (#2661): hex sr25519 signature over "
+                "``ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:"
+                "{ticket_deadline}:{run_id}:{miner_hotkey}:{n}``, binding the "
+                "hotkey the score pays and the case count scored. Platform "
+                "verifies it against the agent's miner hotkey, the report's n and "
+                "its configured netuid, refuses a mismatch, and serves it on the "
+                "ledger proof. Omitted by validators before heartbeat protocol 37."
+            ),
+        ),
+    ] = None
     harness_memory: Annotated[
         HarnessMemoryTelemetry | None,
         Field(
@@ -1917,6 +1990,33 @@ class LedgerScoreProof(BaseModel):
     signature: Annotated[
         str | None,
         Field(default=None, description="Hex sr25519 signature for this receipt."),
+    ] = None
+    n: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=0,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Cases this validator's run scored. Served only together with "
+                "payout_signature, which binds it; the score signature does not."
+            ),
+        ),
+    ] = None
+    payout_signature: Annotated[
+        str | None,
+        Field(
+            default=None,
+            pattern=_SIGNATURE_HEX_PATTERN,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Payout receipt (#2661) over ``ditto-score-payout:v1:{netuid}:"
+                "{validator_hotkey}:{agent_id}:{ticket_deadline}:{run_id}:"
+                "{miner_hotkey}:{n}``, binding the entry's miner_hotkey and this "
+                "proof's n. Absent for scores submitted before heartbeat "
+                "protocol 37."
+            ),
+        ),
     ] = None
 
     @model_validator(mode="after")
@@ -2140,6 +2240,22 @@ class LedgerEntry(BaseModel):
                 "with its signed details.dueling. Served only with "
                 "crown_gate.duel_window_pairs; the dethrone test pairs them "
                 "by (season, seed). Levels never read it."
+            ),
+        ),
+    ] = None
+    cathedral_bundle_sha256s: Annotated[
+        list[Annotated[str, Field(pattern=_SHA256_PATTERN)]] | None,
+        Field(
+            default=None,
+            max_length=64,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Cathedral eval offload (docs/design/cathedral-eval-offload.md): "
+                "the SHA-256 of every attestation bundle this entry's score was "
+                "computed from. Present only in canary/cutover for entries "
+                "scored in Cathedral. A protocol-38 validator in enforce folds "
+                "the entry only if it verified every listed bundle itself; "
+                "absent means the entry folds as before."
             ),
         ),
     ] = None
@@ -2548,6 +2664,19 @@ class LedgerResponse(BaseModel):
         default=None,
         description="Immutable ledger snapshot identity for commit provenance.",
     )
+    popi_weight_envelope: Annotated[
+        PopiWeightEnvelope | None,
+        Field(
+            default=None,
+            exclude_if=lambda value: value is None,
+            description=(
+                "SN118 Proof of Product Improvement (PoPI / PoBI) weight "
+                "envelope and Phase-1 cost-cut toggles. Omitted while mode is "
+                "off and no cost-cut toggle is active so the legacy ledger "
+                "wire stays byte-identical on deploy."
+            ),
+        ),
+    ] = None
     epoch_index: Annotated[
         int | None,
         Field(

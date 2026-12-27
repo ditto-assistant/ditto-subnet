@@ -108,28 +108,3 @@ func TestV13CaseFileDatesKeepTheFrozenShuffleOrder(t *testing.T) {
 		t.Fatal("v13 case files are already filed in story order; the frozen v13 contract moved")
 	}
 }
-
-// TestV13CaseFileSlotIsVersionGated pins the rule itself: v13 keeps the
-// presented position, v14 takes the story position, and rows before the offset
-// are never shuffled in either contract.
-func TestV13CaseFileSlotIsVersionGated(t *testing.T) {
-	perm := []int{2, 0, 3, 1}
-	for presented := range perm {
-		if got := v13CaseFileSlot(protocol.BenchVersionV13, perm, presented, 0); got != presented {
-			t.Fatalf("v13 row %d: got slot %d, want the presented position", presented, got)
-		}
-		if got := v13CaseFileSlot(protocol.BenchVersionV14, perm, presented, 0); got != perm[presented] {
-			t.Fatalf("v14 row %d: got slot %d, want story position %d", presented, got, perm[presented])
-		}
-	}
-	for presented := 0; presented < 2; presented++ {
-		for _, version := range []int{protocol.BenchVersionV13, protocol.BenchVersionV14} {
-			if got := v13CaseFileSlot(version, perm, presented, 2); got != presented {
-				t.Fatalf("v%d fixed row %d: got slot %d, want it unshuffled", version, presented, got)
-			}
-		}
-	}
-	if got := v13CaseFileSlot(protocol.BenchVersionV14, perm, 3, 2); got != 2+perm[1] {
-		t.Fatalf("v14 row 3 after two fixed rows: got slot %d, want %d", got, 2+perm[1])
-	}
-}

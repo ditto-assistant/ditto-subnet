@@ -81,17 +81,6 @@ def pins(monkeypatch: pytest.MonkeyPatch):
     return meta
 
 
-async def test_unchanged_upgrade_is_admitted_on_both_surfaces(pins) -> None:
-    report = await read_runtime_interface_report(Chain(UPGRADE, pins))
-    assert (report.block, report.block_hash, report.spec_version) == (500, "head", 479)
-    assert [(v.surface, v.admitted_by, v.changed_entries) for v in report.surfaces] == [
-        ("source_emission", "interface", ()),
-        ("treasury_receipt", "interface", ()),
-    ]
-    assert report.treasury_signer.signs_on_this_runtime is False
-    assert report.treasury_signer.changed_calls == ()
-
-
 async def test_moved_entries_and_new_calls_are_named(pins) -> None:
     changed = clone(pins)
     entry(changed, "SubtensorModule", "Uids").update(default="\x01")

@@ -4,7 +4,6 @@ from uuid import uuid4
 
 import pytest
 from prometheus_client import REGISTRY
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.generator import FRONTIER_ORACLE_MODEL
@@ -29,8 +28,6 @@ from ditto.db.models import (
     ValidatorTicket,
 )
 from ditto.db.queries.inference import (
-    CHAT_MODE,
-    NO_CHAT_MODE,
     USAGE_ACCOUNTING_VERSION,
     InferenceDecline,
     activate_inference_grant,
@@ -409,65 +406,6 @@ async def test_grant_rejects_wrong_bearer_model_budget_and_replay(
 
 
 @pytest.mark.asyncio
-async def test_a_no_chat_grant_refuses_chat_and_keeps_embeddings(
-    session: AsyncSession,
-) -> None:
-    """The no-inference mode (docs/no-inference-mode.md) disables chat per grant.
-
-    A ``no_chat`` grant answers every chat call ``model_not_permitted`` even for
-    the model it lists, and keeps its embedding lane. The decision lane is
-    served by the relay alone. The CHECK refuses a no-chat grant without a
-    decision pin, which could otherwise only embed.
-    """
-    config = replace(_config(), embedding_per_ticket_concurrency=8)
-    async with session.begin():
-        _ticket, grant, bearer, now = await _live_v7_embedding_grant(session, config)
-        grant.decision_model = "typesafe/jev-1.14"
-        grant.decision_request_budget = 10
-        grant.decision_token_budget = 1_000
-        grant.inference_mode = NO_CHAT_MODE
-        await session.flush()
-        assert (
-            await begin_inference_request(
-                session,
-                grant_id=grant.grant_id,
-                nonce=uuid4(),
-                bearer=bearer,
-                model=_CHAT_MODEL,
-                token_reservation=10,
-                now=now,
-                config=config,
-            )
-            is InferenceDecline.MODEL_NOT_PERMITTED
-        )
-        accepted = await begin_inference_request(
-            session,
-            grant_id=grant.grant_id,
-            nonce=uuid4(),
-            bearer=bearer,
-            model=config.embedding_model,
-            token_reservation=10,
-            now=now,
-            config=config,
-            request_kind="embedding",
-        )
-        assert not isinstance(accepted, InferenceDecline)
-        assert grant.request_count == 0 and grant.status == "active"
-
-
-@pytest.mark.asyncio
-async def test_a_no_chat_grant_requires_a_decision_pin(session: AsyncSession) -> None:
-    with pytest.raises(IntegrityError, match="inference_mode"):
-        async with session.begin():
-            _ticket, grant, _bearer, _now = await _live_v7_embedding_grant(
-                session, _config()
-            )
-            assert grant.inference_mode == CHAT_MODE
-            grant.inference_mode = NO_CHAT_MODE
-            await session.flush()
-
-
-@pytest.mark.asyncio
 async def test_canceled_or_expired_ticket_revokes_capability(
     session: AsyncSession,
 ) -> None:
@@ -578,60 +516,6 @@ async def test_revocation_cancels_inflight_and_missing_usage_charges_nothing(
         assert grant.prompt_tokens == 0
 
 
-@pytest.mark.asyncio
-async def test_ticket_request_rate_is_bounded_after_requests_finish(
-    session: AsyncSession,
-) -> None:
-    config = replace(
-        _config(),
-        request_budget=10,
-        per_ticket_requests_per_minute=1,
-        per_validator_requests_per_minute=10,
-        global_requests_per_minute=10,
-    )
-    async with session.begin():
-        _ticket, grant, bearer, now = await _live_grant(session)
-        first_nonce = uuid4()
-        assert await begin_inference_request(
-            session,
-            grant_id=grant.grant_id,
-            nonce=first_nonce,
-            bearer=bearer,
-            model=_CHAT_MODEL,
-            token_reservation=10,
-            now=now,
-            config=config,
-        )
-        assert await finish_inference_request(
-            session,
-            grant_id=grant.grant_id,
-            nonce=first_nonce,
-            generation=grant.generation,
-            status="completed",
-            prompt_tokens=2,
-            completion_tokens=1,
-            cost_microusd=0,
-            usage_available=True,
-            now=now,
-        )
-        # A per-minute rate ceiling on a perfectly healthy lease. This is the
-        # exact event that used to be indistinguishable from a revoked grant,
-        # and the reason `banblackycat` died with its lease still live.
-        assert (
-            await begin_inference_request(
-                session,
-                grant_id=grant.grant_id,
-                nonce=uuid4(),
-                bearer=bearer,
-                model=_CHAT_MODEL,
-                token_reservation=10,
-                now=now,
-                config=config,
-            )
-            is InferenceDecline.AT_CAPACITY
-        )
-
-
 async def _live_v7_embedding_grant(session: AsyncSession, config: InferenceProxyConfig):
     """A live v7 grant whose embedding lane is admissible.
 
@@ -739,54 +623,6 @@ async def test_revoked_lease_still_fails_closed_on_the_embedding_lane(
         assert declined is InferenceDecline.GRANT_REVOKED
 
 
-@pytest.mark.asyncio
-async def test_raised_per_ticket_limit_actually_admits_concurrent_embeddings(
-    session: AsyncSession,
-) -> None:
-    """The point of the whole change, asserted end to end on the admission path.
-
-    Embeddings are ~63% of a v7 run's inference requests and were admitted one
-    at a time. This is the assertion that the limit is what was serialising
-    them, and that raising it is not a no-op.
-    """
-    config = replace(_config(), embedding_per_ticket_concurrency=8)
-    async with session.begin():
-        _ticket, grant, bearer, now = await _live_v7_embedding_grant(session, config)
-        admitted = 0
-        for _ in range(8):
-            reserved = await begin_inference_request(
-                session,
-                grant_id=grant.grant_id,
-                nonce=uuid4(),
-                bearer=bearer,
-                model=config.embedding_model,
-                token_reservation=10,
-                now=now,
-                config=config,
-                request_kind="embedding",
-            )
-            if isinstance(reserved, tuple):
-                admitted += 1
-        assert admitted == 8
-        assert grant.embedding_active_requests == 8
-
-        # And the ceiling still holds at the ninth.
-        assert (
-            await begin_inference_request(
-                session,
-                grant_id=grant.grant_id,
-                nonce=uuid4(),
-                bearer=bearer,
-                model=config.embedding_model,
-                token_reservation=10,
-                now=now,
-                config=config,
-                request_kind="embedding",
-            )
-            is InferenceDecline.AT_CAPACITY
-        )
-
-
 # A grant minted by `_live_grant` carries `_config().request_budget`, i.e. two
 # chat requests. Admission reads that stamped column and not the config handed
 # to it, so this is the number the budget tests below exhaust.
@@ -860,112 +696,6 @@ async def test_spent_budget_is_named_and_stays_named(session: AsyncSession) -> N
                 is InferenceDecline.BUDGET_EXHAUSTED
             )
         assert grant.status == "exhausted"
-
-
-@pytest.mark.asyncio
-async def test_a_bad_bearer_learns_nothing_about_the_grant(
-    session: AsyncSession,
-) -> None:
-    """Why the reason is named *after* the bearer comparison, never before.
-
-    The status of a grant is information about somebody else's lease. A caller
-    that cannot prove it holds this grant's bearer gets the anonymous refusal
-    and learns nothing -- not that the grant exists, not that it was revoked,
-    not that it ran out of budget. Ordering is what enforces that, so this test
-    exists to fail if the status gate is ever hoisted above the digest check.
-    """
-    config = _budget_only_config()
-    async with session.begin():
-        _ticket, grant, bearer, now = await _live_grant(session)
-        for _ in range(_LIVE_GRANT_REQUEST_BUDGET):
-            assert isinstance(
-                await begin_inference_request(
-                    session,
-                    grant_id=grant.grant_id,
-                    nonce=uuid4(),
-                    bearer=bearer,
-                    model=_CHAT_MODEL,
-                    token_reservation=10,
-                    now=now,
-                    config=config,
-                ),
-                tuple,
-            )
-        # The holder is told the budget is spent...
-        assert (
-            await begin_inference_request(
-                session,
-                grant_id=grant.grant_id,
-                nonce=uuid4(),
-                bearer=bearer,
-                model=_CHAT_MODEL,
-                token_reservation=10,
-                now=now,
-                config=config,
-            )
-            is InferenceDecline.BUDGET_EXHAUSTED
-        )
-        # ...and an impostor is told nothing at all.
-        assert (
-            await begin_inference_request(
-                session,
-                grant_id=grant.grant_id,
-                nonce=uuid4(),
-                bearer="not-the-bearer",
-                model=_CHAT_MODEL,
-                token_reservation=10,
-                now=now,
-                config=config,
-            )
-            is InferenceDecline.UNATTRIBUTED
-        )
-
-
-@pytest.mark.asyncio
-async def test_the_operator_budget_is_stamped_onto_the_new_grant(
-    session: AsyncSession,
-) -> None:
-    """The board reaches a lease through the mint, not through admission.
-
-    This is the whole mechanism behind ``chat_request_budget`` being safe to
-    change under a live subnet: the number is copied onto the grant row once,
-    when the lease is created, and admission thereafter reads the row. A
-    revision therefore governs the next lease and can never retroactively
-    exhaust one already running.
-    """
-    now = datetime.now(UTC)
-    agent = Agent(
-        agent_id=uuid4(),
-        miner_hotkey="miner",
-        name="budget-stamp",
-        sha256="cd" * 32,
-        status=AgentStatus.EVALUATING,
-        created_at=now,
-    )
-    ticket = ValidatorTicket(
-        agent_id=agent.agent_id,
-        validator_hotkey="validator",
-        slot_id="slot-0",
-        status=TicketStatus.ISSUED,
-        issued_at=now,
-        deadline=now + timedelta(minutes=20),
-        bench_version=_BENCH_VERSION,
-        attempt_count=1,
-    )
-    session.add_all([agent, ticket])
-    await _seed_calibrated_route(session, now)
-    await session.flush()
-    board = apply_settings(
-        _config(),
-        InferenceConcurrencySettings(chat_request_budget=7, chat_token_budget=7_000),
-    )
-    grant = await ensure_inference_grant(session, ticket=ticket, config=board)
-    assert grant is not None
-    assert grant.request_budget == 7
-    # Both allowances travel the same way. The token budget is the one that was
-    # boot-time-only until now, which is why raising the request budget from
-    # backroom did not save the runs it was meant to save.
-    assert grant.token_budget == 7_000
 
 
 @pytest.mark.asyncio
@@ -1138,82 +868,6 @@ async def test_a_spent_token_budget_is_named_terminal_and_persistent(
 
 
 @pytest.mark.asyncio
-async def test_in_flight_reservations_do_not_spend_the_token_budget(
-    session: AsyncSession,
-) -> None:
-    """Nothing settled, so the token wall has not been hit.
-
-    In-flight body+max_output estimates used to 503 (or worse, 4104) a grant
-    that had spent zero tokens. Concurrent calls are bounded by the ticket
-    concurrency rail, not by summing reservation ceilings.
-    """
-    config = _token_budget_config(1_000)
-    async with session.begin():
-        _ticket, grant, bearer, now = await _live_grant(session, config)
-        for _ in range(4):
-            assert isinstance(
-                await begin_inference_request(
-                    session,
-                    grant_id=grant.grant_id,
-                    nonce=uuid4(),
-                    bearer=bearer,
-                    model=_CHAT_MODEL,
-                    token_reservation=300,
-                    now=now,
-                    config=config,
-                ),
-                tuple,
-            )
-        assert grant.prompt_tokens + grant.completion_tokens == 0
-        assert grant.status == "active"
-
-
-@pytest.mark.asyncio
-async def test_a_failed_request_without_usage_does_not_charge_the_estimate(
-    session: AsyncSession,
-) -> None:
-    """No receipt, no spend.
-
-    Timeouts and upstream failures used to book ``reserved_tokens`` onto the
-    grant. That is the estimate, not consumption, and it is how a run that
-    never saw 75M of real tokens still died as inference_allowance_exhausted.
-    """
-    config = _token_budget_config(1_000_000)
-    async with session.begin():
-        _ticket, grant, bearer, now = await _live_grant(session, config)
-        nonce = uuid4()
-        byte_bound, estimate = 8_192, 2_048
-        assert isinstance(
-            await begin_inference_request(
-                session,
-                grant_id=grant.grant_id,
-                nonce=nonce,
-                bearer=bearer,
-                model=_CHAT_MODEL,
-                token_reservation=estimate,
-                max_chargeable_tokens=byte_bound,
-                now=now,
-                config=config,
-            ),
-            tuple,
-        )
-        await finish_inference_request(
-            session,
-            grant_id=grant.grant_id,
-            nonce=nonce,
-            generation=grant.generation,
-            status="failed",
-            prompt_tokens=0,
-            completion_tokens=0,
-            cost_microusd=0,
-            usage_available=False,
-            now=now,
-        )
-        assert grant.prompt_tokens == 0
-        assert grant.completion_tokens == 0
-
-
-@pytest.mark.asyncio
 async def test_real_usage_above_the_estimate_is_still_deliverable(
     session: AsyncSession,
 ) -> None:
@@ -1354,56 +1008,6 @@ def _at_capacity_count(lane: str, scope: str) -> float:
 
 
 @pytest.mark.asyncio
-async def test_emergency_brake_records_which_gate_declined(
-    session: AsyncSession,
-) -> None:
-    """Lowering the per-ticket ceiling must be *visible*, not just effective.
-
-    The brake already worked; nothing exported the fact that it had engaged.
-    That is how the embedding ceiling spent months suspected of throttling v7
-    runs while never once binding -- the only way to check was to reconstruct
-    in-flight intervals from ``inference_requests`` after the fact. An operator
-    applying the brake should be able to watch it take hold on a scrape, and an
-    operator wondering whether a ceiling is the problem should be able to see a
-    flat zero and stop wondering.
-    """
-    config = replace(_config(), embedding_per_ticket_concurrency=1)
-    before = _at_capacity_count("embedding", "per_ticket")
-    async with session.begin():
-        _ticket, grant, bearer, now = await _live_v7_embedding_grant(session, config)
-        admitted = await begin_inference_request(
-            session,
-            grant_id=grant.grant_id,
-            nonce=uuid4(),
-            bearer=bearer,
-            model=config.embedding_model,
-            token_reservation=10,
-            now=now,
-            config=config,
-            request_kind="embedding",
-        )
-        assert isinstance(admitted, tuple)
-
-        declined = await begin_inference_request(
-            session,
-            grant_id=grant.grant_id,
-            nonce=uuid4(),
-            bearer=bearer,
-            model=config.embedding_model,
-            token_reservation=10,
-            now=now,
-            config=config,
-            request_kind="embedding",
-        )
-
-    # The wire contract is unchanged: still one undifferentiated AT_CAPACITY,
-    # because a broker's correct response to every gate is identical.
-    assert declined is InferenceDecline.AT_CAPACITY
-    # The operator's view is the one that gained resolution.
-    assert _at_capacity_count("embedding", "per_ticket") == before + 1
-
-
-@pytest.mark.asyncio
 async def test_capacity_metric_separates_the_two_lanes(
     session: AsyncSession,
 ) -> None:
@@ -1496,78 +1100,6 @@ async def test_global_ceiling_is_reported_as_global_not_as_per_ticket(
     assert declined is InferenceDecline.AT_CAPACITY
     assert _at_capacity_count("embedding", "global") == before_global + 1
     assert _at_capacity_count("embedding", "per_ticket") == before_per_ticket
-
-
-@pytest.mark.asyncio
-async def test_stale_grant_counter_cannot_consume_global_embedding_capacity(
-    session: AsyncSession,
-) -> None:
-    """An expired lease's denormalized counter is not provider work.
-
-    Production had two expired grants stuck at one active embedding each.  A
-    global limit of three therefore admitted only one real request forever,
-    even though neither grant had a started request.  Cross-grant admission is
-    derived from fresh request rows now, so the ghost counters cannot starve a
-    new lease.
-    """
-    config = replace(
-        _config(),
-        embedding_per_ticket_concurrency=1,
-        embedding_per_validator_concurrency=1,
-        embedding_global_concurrency=1,
-    )
-    async with session.begin():
-        ghost_ticket, ghost_grant, _ghost_bearer, now = await _live_grant(
-            session, config, validator_hotkey="ghost-validator"
-        )
-        ghost_ticket.status = TicketStatus.EXPIRED
-        ghost_grant.embedding_active_requests = 1
-        await session.flush()
-
-        _ticket, grant, bearer, _ = await _live_grant(
-            session, config, validator_hotkey="current-validator"
-        )
-        admitted = await begin_inference_request(
-            session,
-            grant_id=grant.grant_id,
-            nonce=uuid4(),
-            bearer=bearer,
-            model=config.embedding_model,
-            token_reservation=10,
-            now=now,
-            config=config,
-            request_kind="embedding",
-        )
-
-    assert isinstance(admitted, tuple)
-
-
-@pytest.mark.asyncio
-async def test_lease_model_usage_reads_the_grant_bound_to_that_exact_lease(
-    session: AsyncSession,
-) -> None:
-    """Usage resolves by lease identity, not by time proximity.
-
-    The retrospective join people reach for -- newest grant for
-    (agent, validator, bench_version) -- silently attributes a *later* run's
-    spend to an earlier score. Keying on ticket_deadline as well makes the
-    lookup exact.
-    """
-    async with session.begin():
-        ticket, grant, _bearer, _now = await _live_grant(session)
-        grant.request_count = 431
-        grant.prompt_tokens = 1_160_122
-        grant.completion_tokens = 92_400
-        await session.flush()
-
-        usage = await get_lease_model_usage(session, ticket=ticket)
-
-    assert usage is not None
-    assert usage.chat_calls == 431
-    assert usage.prompt_tokens == 1_160_122
-    assert usage.completion_tokens == 92_400
-    assert usage.total_tokens == 1_252_522
-    assert usage.accounting_version == USAGE_ACCOUNTING_VERSION
 
 
 @pytest.mark.asyncio

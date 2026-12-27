@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from ipaddress import IPv4Network, IPv6Network
 from pathlib import Path
+from typing import Literal
 from urllib.parse import parse_qs, urlparse
 
 from ditto.api_models.inference_concurrency_settings import (
@@ -22,10 +26,20 @@ from ditto.api_models.inference_concurrency_settings import (
     MAX_CHAT_TOKEN_BUDGET,
     MAX_EMBEDDING_GLOBAL_CONCURRENCY,
 )
+from ditto.api_server.admin_auth import (
+    DEFAULT_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS,
+    AdminOperatorToken,
+    check_admin_auth_config,
+    parse_admin_allowed_cidrs_from_env,
+    parse_admin_operator_tokens_from_env,
+    parse_admin_signed_token_max_ttl_from_env,
+    parse_admin_signing_keys_from_env,
+)
 from ditto.api_server.ath_review_queue_slo_config import (
     AthReviewQueueSloConfig,
     parse_ath_review_queue_slo_config_from_env,
 )
+from ditto.api_server.bounty_credits import DittoBountyCreditsConfig
 from ditto.api_server.datapipeline import (
     DataPipelineConfig,
     parse_data_pipeline_config_from_env,
@@ -37,6 +51,7 @@ from ditto.api_server.embedding import (
 )
 from ditto.api_server.errors import ApiServerConfigError
 from ditto.api_server.github_link import GithubLinkConfig
+from ditto.api_server.model_training_competition import DittoTrainingCreditsConfig
 from ditto.api_server.pricing import PricingConfig, parse_pricing_config_from_env
 from ditto.api_server.private_benchmark_preparation import (
     PrivatePreparationConfig,
@@ -81,6 +96,11 @@ MIN_CAPACITY_EVENT_RETENTION_DAYS = 7
 # floor keeps a typo from refusing every ordinary JSON request.
 DEFAULT_REQUEST_BODY_MAX_BYTES = 32 << 20
 MIN_REQUEST_BODY_MAX_BYTES = 1 << 20
+# Anonymous public reads admitted at once (SN-531). Normal dashboard traffic
+# runs 2-3 uncached reads at a time; the 30-connection prod pool keeps at least
+# 22 for validators, screeners, Backroom and health. Default on.
+DEFAULT_PUBLIC_READ_MAX_IN_FLIGHT = 8
+DEFAULT_PUBLIC_READ_QUEUE_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -115,6 +135,14 @@ class ScreenerAuthConfig:
     capacity_event_retention_days: int = DEFAULT_CAPACITY_EVENT_RETENTION_DAYS
     """Age past which capacity audit events are pruned; ``0`` keeps them all."""
 
+    capability_auth_mode: Literal["compat", "enforce"] = "compat"
+    """Whether capability-protected screener endpoints still accept unscoped
+    bearers (``compat``) or require capability-scoped tokens (``enforce``)."""
+
+    capability_signing_key: str | None = None
+    """Optional dedicated HMAC-SHA256 signing key for screener capability tokens
+    (min 32 chars). Falls back to ``controller_api_token`` when unset."""
+
     @property
     def enabled(self) -> bool:
         return self.hotkey is not None and self.api_token is not None
@@ -122,6 +150,10 @@ class ScreenerAuthConfig:
     @property
     def legacy_bearer_accepted(self) -> bool:
         return self.legacy_bearer_enabled and self.enabled
+
+    @property
+    def effective_capability_signing_key(self) -> str | None:
+        return self.capability_signing_key or self.controller_api_token
 
 
 @dataclass(frozen=True)
@@ -204,6 +236,7 @@ class InferenceProxyConfig:
     # Dedicated POST /seed lane grant stamps (SN-508). Overlaid from the
     # operator's ``seed_lane`` board (``apply_settings``).
     seed_model: str | None = None
+    seed_billing_mode: str = "platform"
     seed_prompt_microusd_per_mtok: int = 0
     seed_completion_microusd_per_mtok: int = 0
     seed_cost_ceiling_microusd: int = 0
@@ -498,7 +531,32 @@ class ApiServerConfig:
     """Dark-launchable, platform-owned ticket inference proxy."""
 
     admin_api_token: str | None = None
-    """Bearer token for private Backroom/operator administration endpoints."""
+    """Legacy shared bearer token for private Backroom/operator admin endpoints."""
+
+    admin_legacy_bearer_enabled: bool = True
+    """Accept ``admin_api_token`` during rolling rollout; set false to retire it."""
+
+    admin_signing_keys: Mapping[str, str] = field(default_factory=dict)
+    """Active HMAC-SHA256 signing keys (``kid -> secret``) for short-lived
+    actor-bound ``ditto-admin-v1`` tokens (``DITTO_ADMIN_SIGNING_KEYS`` /
+    ``DITTO_ADMIN_SIGNING_KEY``)."""
+
+    admin_signed_token_max_ttl_seconds: int = DEFAULT_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS
+    """Maximum lifetime ``(exp - iat)`` accepted for signed admin tokens
+    (``DITTO_ADMIN_SIGNED_TOKEN_MAX_TTL_SECONDS``)."""
+
+    admin_operator_tokens: tuple[AdminOperatorToken, ...] = ()
+    """Per-operator named bearer credentials with optional expiry
+    (``DITTO_ADMIN_OPERATOR_TOKENS``)."""
+
+    admin_allowed_cidrs: tuple[IPv4Network | IPv6Network, ...] = ()
+    """Optional IPv4/IPv6 CIDR allowlist enforced on ``/admin/*`` before token
+    validation (``DITTO_ADMIN_ALLOWED_CIDRS``)."""
+
+    cathedral_eval_worker_token: str | None = None
+    """Bearer token the Cathedral eval worker presents to lease, submit results
+    and report infra failures (docs/design/cathedral-eval-offload.md). Unset
+    disables the worker endpoints (503)."""
 
     generator_scorer_token: str | None = None
     """Bearer token the trusted generator-competition scorer presents to lease
@@ -508,6 +566,17 @@ class ApiServerConfig:
     """Bearer token the trusted CPM (model_context) scorer presents to lease
     runs and post results (``DITTO_MODEL_CONTEXT_SCORER_TOKEN``). Unset
     disables the scorer endpoints (503). Never logged."""
+
+    model_training_scorer_token: str | None = None
+    """Bearer token the trusted model_training GPU trainer/scorer presents to
+    lease runs and post results (``DITTO_MODEL_TRAINING_SCORER_TOKEN``). Unset
+    disables the scorer endpoints (503). Never logged."""
+
+    model_training_credits: DittoTrainingCreditsConfig = field(
+        default_factory=DittoTrainingCreditsConfig
+    )
+    """Live Ditto Credits admission fee billing adapter for model_training
+    (off by default; fails closed when unconfigured)."""
 
     ditto_link: DittoLinkConfig = field(
         default_factory=lambda: DittoLinkConfig(
@@ -524,6 +593,7 @@ class ApiServerConfig:
     github_link: GithubLinkConfig = field(default_factory=GithubLinkConfig)
     """Server-side GitHub OAuth; disabled until an identity-only app is configured."""
 
+    alpha_airdrop_policy: str | None = None
     bounty_live_funding_enabled: bool = False
     """Allow publishing/claiming live-funded bounties with Finney chain fee
     verification and custody/manual-reconciled payouts
@@ -535,6 +605,14 @@ class ApiServerConfig:
     live bounty award transfers (``DITTO_BOUNTY_AWARD_FUNDING_COLDKEY``).
     Refunds verify against each revision's ``fee_escrow_coldkey``; awards
     verify against this coldkey and fail closed when unset."""
+
+    bounty_credits: DittoBountyCreditsConfig = field(
+        default_factory=DittoBountyCreditsConfig
+    )
+    """Live Ditto credits bounty payout adapter settings (off by default).
+    Controlled by ``DITTO_BOUNTY_CREDITS_ENABLED``,
+    ``DITTO_BOUNTY_CREDITS_GRANT_URL``, and ``DITTO_BOUNTY_CREDITS_API_TOKEN``;
+    fails closed on dispatch when credentials or URL are unconfigured."""
 
     dashboard_enabled: bool = True
     """Serve the public dashboard SPA (``dashboard/index.html``) at ``/``.
@@ -600,10 +678,29 @@ class ApiServerConfig:
     """Record one public Gamma collector reading per epoch (read-only chain state)."""
 
     public_rate_limit_per_minute: int = 0
-    """Per-client-IP requests per minute on the unauthenticated upload,
-    retrieval, and public read routes (``DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE``).
-    ``0``, the default, installs no limiter. See
-    :mod:`ditto.api_server.middleware.public_rate_limit`."""
+    """Per-client-IP read-tier requests per minute on unauthenticated /
+    wallet-signed routes (``DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE``).
+    ``0``, the default, disables the read tier (and leaves the middleware
+    uninstalled when ``expensive_write_rate_limit_per_minute`` is also ``0``).
+    See :mod:`ditto.api_server.middleware.public_rate_limit`."""
+
+    expensive_write_rate_limit_per_minute: int = 0
+    """Per-client-IP write-tier (``POST``/``PUT``/``PATCH``/``DELETE``)
+    requests per minute on unauthenticated / wallet-signed expensive routes
+    (``DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE``). ``0``, the default,
+    derives a tighter write cap from ``public_rate_limit_per_minute`` when that
+    read cap is positive, or leaves the limiter disabled when both are ``0``.
+    See :mod:`ditto.api_server.middleware.public_rate_limit`."""
+
+    public_read_max_in_flight: int = DEFAULT_PUBLIC_READ_MAX_IN_FLIGHT
+    """Concurrent uncached anonymous ``GET`` reads under ``/api/v1/public/`` and
+    ``/api/v1/generator/`` (``DITTO_PUBLIC_READ_MAX_IN_FLIGHT``). The applied
+    cap is also held to half the database pool. ``0`` disables the gate. See
+    :mod:`ditto.api_server.middleware.public_read_admission` (SN-531)."""
+
+    public_read_queue_seconds: float = DEFAULT_PUBLIC_READ_QUEUE_SECONDS
+    """How long a gated read may wait for a slot before it is answered ``503``
+    (``DITTO_PUBLIC_READ_QUEUE_SECONDS``)."""
 
     request_body_max_bytes: int = DEFAULT_REQUEST_BODY_MAX_BYTES
     """Byte cap on any request body without a tighter route cap
@@ -612,6 +709,19 @@ class ApiServerConfig:
 
     first_seen_log: FirstSeenLogConfig = field(default_factory=FirstSeenLogConfig)
     """Signed append-only first-seen commitment log knobs (SN-521); default-off."""
+
+    transcript_auth_mode: Literal["enforce", "compat"] = "enforce"
+    """Authentication posture for validator transcript PUT uploads
+    (``DITTO_TRANSCRIPT_AUTH_MODE``). ``"enforce"`` (default) requires fresh
+    signed ``X-Validator-Transcript-*`` proof headers and one-time nonce
+    consumption before reading the body. ``"compat"`` is an emergency rollback
+    toggle that allows completely unsigned legacy uploads while still strictly
+    verifying any request that supplies any proof header."""
+
+    heartbeat_require_nonce: bool = False
+    """Reject validator and screener heartbeats missing a one-time nonce
+    (``DITTO_HEARTBEAT_REQUIRE_NONCE``). Default off for rolling coexistence;
+    flip true once the validator and screener fleets emit nonces."""
 
 
 _VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
@@ -665,6 +775,19 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
     )
     screener_controller_api_token = (
         os.environ.get("SCREENER_CONTROLLER_API_TOKEN") or None
+    )
+    screener_capability_auth_mode_raw = (
+        os.environ.get("SCREENER_CAPABILITY_AUTH_MODE", "compat").strip().lower()
+    )
+    if screener_capability_auth_mode_raw not in {"compat", "enforce"}:
+        raise ApiServerConfigError(
+            "SCREENER_CAPABILITY_AUTH_MODE must be 'compat' or 'enforce'"
+        )
+    screener_capability_auth_mode: Literal["compat", "enforce"] = (
+        "enforce" if screener_capability_auth_mode_raw == "enforce" else "compat"
+    )
+    screener_capability_signing_key = (
+        os.environ.get("SCREENER_CAPABILITY_SIGNING_KEY") or None
     )
     try:
         screener_bootstrap_ttl_seconds = int(
@@ -951,6 +1074,47 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         )
 
     try:
+        expensive_write_rate_limit_per_minute = int(
+            os.environ.get("DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE", "0")
+        )
+    except ValueError as error:
+        raise ApiServerConfigError(
+            "DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE must be an integer"
+        ) from error
+    if expensive_write_rate_limit_per_minute < 0:
+        raise ApiServerConfigError(
+            "DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE must be non-negative "
+            "(0 uses read-derived default or disables)"
+        )
+
+    try:
+        public_read_max_in_flight = int(
+            os.environ.get(
+                "DITTO_PUBLIC_READ_MAX_IN_FLIGHT",
+                str(DEFAULT_PUBLIC_READ_MAX_IN_FLIGHT),
+            )
+        )
+        public_read_queue_seconds = float(
+            os.environ.get(
+                "DITTO_PUBLIC_READ_QUEUE_SECONDS",
+                str(DEFAULT_PUBLIC_READ_QUEUE_SECONDS),
+            )
+        )
+    except ValueError as error:
+        raise ApiServerConfigError(
+            "DITTO_PUBLIC_READ_MAX_IN_FLIGHT must be an integer and "
+            "DITTO_PUBLIC_READ_QUEUE_SECONDS a number"
+        ) from error
+    if public_read_max_in_flight < 0:
+        raise ApiServerConfigError(
+            "DITTO_PUBLIC_READ_MAX_IN_FLIGHT must be non-negative (0 disables)"
+        )
+    if not 0 <= public_read_queue_seconds <= 30:
+        raise ApiServerConfigError(
+            "DITTO_PUBLIC_READ_QUEUE_SECONDS must be between 0 and 30"
+        )
+
+    try:
         request_body_max_bytes = int(
             os.environ.get(
                 "DITTO_REQUEST_BODY_MAX_BYTES", str(DEFAULT_REQUEST_BODY_MAX_BYTES)
@@ -965,6 +1129,17 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
             "DITTO_REQUEST_BODY_MAX_BYTES must be at least "
             f"{MIN_REQUEST_BODY_MAX_BYTES}"
         )
+
+    raw_transcript_auth_mode = (
+        os.environ.get("DITTO_TRANSCRIPT_AUTH_MODE", "enforce").strip().lower()
+    )
+    if raw_transcript_auth_mode not in {"enforce", "compat"}:
+        raise ApiServerConfigError(
+            "DITTO_TRANSCRIPT_AUTH_MODE must be 'enforce' or 'compat'"
+        )
+    transcript_auth_mode: Literal["enforce", "compat"] = (
+        "enforce" if raw_transcript_auth_mode == "enforce" else "compat"
+    )
 
     treasury_policy = parse_treasury_shadow_policy()
     treasury_approval, treasury_approved_digest, collector_policy_digest = (
@@ -1019,6 +1194,8 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
             node_reauth_max_dormancy_seconds=screener_node_reauth_max_dormancy_seconds,
             controller_lease_seconds=screener_controller_lease_seconds,
             capacity_event_retention_days=screener_capacity_event_retention_days,
+            capability_auth_mode=screener_capability_auth_mode,
+            capability_signing_key=screener_capability_signing_key,
         ),
         validator_names=parse_validator_names_config_from_env(),
         validator_compatibility=ValidatorCompatibilityConfig(
@@ -1029,12 +1206,28 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         ),
         inference_proxy=inference_proxy,
         admin_api_token=os.environ.get("DITTO_ADMIN_API_TOKEN") or None,
+        admin_legacy_bearer_enabled=(
+            os.environ.get("DITTO_ADMIN_LEGACY_BEARER_ENABLED", "true").strip().lower()
+            in _TRUTHY
+        ),
+        admin_signing_keys=parse_admin_signing_keys_from_env(),
+        admin_signed_token_max_ttl_seconds=parse_admin_signed_token_max_ttl_from_env(),
+        admin_operator_tokens=parse_admin_operator_tokens_from_env(),
+        admin_allowed_cidrs=parse_admin_allowed_cidrs_from_env(),
         generator_scorer_token=os.environ.get("DITTO_GENERATOR_SCORER_TOKEN") or None,
+        cathedral_eval_worker_token=(
+            os.environ.get("DITTO_CATHEDRAL_EVAL_WORKER_TOKEN") or None
+        ),
         model_context_scorer_token=(
             os.environ.get("DITTO_MODEL_CONTEXT_SCORER_TOKEN") or None
         ),
+        model_training_scorer_token=(
+            os.environ.get("DITTO_MODEL_TRAINING_SCORER_TOKEN") or None
+        ),
+        model_training_credits=parse_model_training_credits_config_from_env(),
         ditto_link=parse_ditto_link_config_from_env(),
         github_link=parse_github_link_config_from_env(),
+        alpha_airdrop_policy=os.environ.get("DITTO_ALPHA_AIRDROP_POLICY"),
         bounty_live_funding_enabled=(
             os.environ.get("DITTO_BOUNTY_LIVE_FUNDING_ENABLED", "false").strip().lower()
             in _TRUTHY
@@ -1042,6 +1235,7 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         bounty_award_funding_coldkey=(
             os.environ.get("DITTO_BOUNTY_AWARD_FUNDING_COLDKEY", "").strip() or None
         ),
+        bounty_credits=parse_bounty_credits_config_from_env(),
         dashboard_enabled=dashboard_enabled,
         dashboard_wandb_url=dashboard_wandb_url,
         top5_backoff_base=top5_backoff_base,
@@ -1051,8 +1245,16 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         source_review_queue_slo=parse_source_review_queue_slo_config_from_env(),
         ath_review_queue_slo=parse_ath_review_queue_slo_config_from_env(),
         public_rate_limit_per_minute=public_rate_limit_per_minute,
+        expensive_write_rate_limit_per_minute=expensive_write_rate_limit_per_minute,
+        public_read_max_in_flight=public_read_max_in_flight,
+        public_read_queue_seconds=public_read_queue_seconds,
         request_body_max_bytes=request_body_max_bytes,
         first_seen_log=parse_first_seen_log_config_from_env(),
+        transcript_auth_mode=transcript_auth_mode,
+        heartbeat_require_nonce=(
+            os.environ.get("DITTO_HEARTBEAT_REQUIRE_NONCE", "false").strip().lower()
+            in _TRUTHY
+        ),
     )
 
 
@@ -1163,6 +1365,89 @@ def check_ditto_link_config(config: DittoLinkConfig) -> None:
         )
 
 
+def parse_bounty_credits_config_from_env() -> DittoBountyCreditsConfig:
+    """``DITTO_BOUNTY_CREDITS_*``: live Ditto credits bounty payouts. Off by default."""
+    enabled = (
+        os.environ.get("DITTO_BOUNTY_CREDITS_ENABLED", "false").strip().lower()
+        in _TRUTHY
+    )
+    try:
+        timeout_seconds = float(
+            os.environ.get("DITTO_BOUNTY_CREDITS_TIMEOUT_SECONDS", "10")
+        )
+    except ValueError as error:
+        raise ApiServerConfigError(
+            "DITTO_BOUNTY_CREDITS_TIMEOUT_SECONDS must be numeric"
+        ) from error
+    grant_url = (
+        os.environ.get("DITTO_BOUNTY_CREDITS_GRANT_URL", "").strip().rstrip("/") or None
+    )
+    api_token = os.environ.get("DITTO_BOUNTY_CREDITS_API_TOKEN", "").strip() or None
+    return DittoBountyCreditsConfig(
+        enabled=enabled,
+        grant_url=grant_url,
+        api_token=api_token,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def parse_model_training_credits_config_from_env() -> DittoTrainingCreditsConfig:
+    """``DITTO_MODEL_TRAINING_CREDITS_*``: live Ditto Credits admission fee billing."""
+    enabled = (
+        os.environ.get("DITTO_MODEL_TRAINING_CREDITS_ENABLED", "false").strip().lower()
+        in _TRUTHY
+    )
+    try:
+        timeout_seconds = float(
+            os.environ.get("DITTO_MODEL_TRAINING_CREDITS_TIMEOUT_SECONDS", "10")
+        )
+    except ValueError as error:
+        raise ApiServerConfigError(
+            "DITTO_MODEL_TRAINING_CREDITS_TIMEOUT_SECONDS must be numeric"
+        ) from error
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ApiServerConfigError(
+            "DITTO_MODEL_TRAINING_CREDITS_TIMEOUT_SECONDS must be finite and positive"
+        )
+    charge_url = (
+        os.environ.get("DITTO_MODEL_TRAINING_CREDITS_CHARGE_URL", "")
+        .strip()
+        .rstrip("/")
+        or None
+    )
+    api_token = (
+        os.environ.get("DITTO_MODEL_TRAINING_CREDITS_API_TOKEN", "").strip() or None
+    )
+    return DittoTrainingCreditsConfig(
+        enabled=enabled,
+        charge_url=charge_url,
+        api_token=api_token,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def check_bounty_credits_config(config: DittoBountyCreditsConfig) -> None:
+    if config.grant_url is not None:
+        try:
+            parsed = urlparse(config.grant_url)
+            local_http = parsed.scheme == "http" and parsed.hostname in {
+                "localhost",
+                "127.0.0.1",
+                "::1",
+            }
+            allowed = bool(parsed.hostname) and (parsed.scheme == "https" or local_http)
+        except ValueError:
+            allowed = False
+        if not allowed:
+            raise ApiServerConfigError(
+                "DITTO_BOUNTY_CREDITS_GRANT_URL must be an https URL"
+            )
+    if not 1 <= config.timeout_seconds <= 60:
+        raise ApiServerConfigError(
+            "DITTO_BOUNTY_CREDITS_TIMEOUT_SECONDS must be between 1 and 60"
+        )
+
+
 def check_config(config: ApiServerConfig) -> None:
     """Validate port range + log-level set membership.
 
@@ -1172,6 +1457,7 @@ def check_config(config: ApiServerConfig) -> None:
     """
     check_private_preparation_config(config.private_preparation)
     check_ditto_link_config(config.ditto_link)
+    check_bounty_credits_config(config.bounty_credits)
     check_github_link_config(config.github_link)
     check_first_seen_log_config(config.first_seen_log)
     if not 1 <= config.port <= 65535:
@@ -1180,6 +1466,19 @@ def check_config(config: ApiServerConfig) -> None:
         raise ApiServerConfigError(
             f"log_level must be one of {sorted(_VALID_LOG_LEVELS)}; "
             f"got {config.log_level!r}"
+        )
+    if config.public_rate_limit_per_minute < 0:
+        raise ApiServerConfigError(
+            "DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE must be non-negative (0 disables)"
+        )
+    if config.expensive_write_rate_limit_per_minute < 0:
+        raise ApiServerConfigError(
+            "DITTO_EXPENSIVE_WRITE_RATE_LIMIT_PER_MINUTE must be non-negative "
+            "(0 uses read-derived default or disables)"
+        )
+    if config.transcript_auth_mode not in {"enforce", "compat"}:
+        raise ApiServerConfigError(
+            "DITTO_TRANSCRIPT_AUTH_MODE must be 'enforce' or 'compat'"
         )
     auth = config.screener_auth
     # The hotkey alone still attests Platform-finalized screens, so it may stand
@@ -1205,6 +1504,25 @@ def check_config(config: ApiServerConfig) -> None:
         raise ApiServerConfigError(
             "SCREENER_CONTROLLER_API_TOKEN must be at least 32 characters"
         )
+    if auth.capability_auth_mode not in {"compat", "enforce"}:
+        raise ApiServerConfigError(
+            "SCREENER_CAPABILITY_AUTH_MODE must be 'compat' or 'enforce'"
+        )
+    if (
+        auth.capability_signing_key is not None
+        and len(auth.capability_signing_key) < 32
+    ):
+        raise ApiServerConfigError(
+            "SCREENER_CAPABILITY_SIGNING_KEY must be at least 32 characters"
+        )
+    if (
+        auth.capability_auth_mode == "enforce"
+        and auth.effective_capability_signing_key is None
+    ):
+        raise ApiServerConfigError(
+            "SCREENER_CAPABILITY_AUTH_MODE=enforce requires "
+            "SCREENER_CAPABILITY_SIGNING_KEY or SCREENER_CONTROLLER_API_TOKEN"
+        )
     if not 60 <= auth.bootstrap_ttl_seconds <= 3600:
         raise ApiServerConfigError(
             "SCREENER_BOOTSTRAP_TTL_SECONDS must be between 60 and 3600"
@@ -1221,9 +1539,13 @@ def check_config(config: ApiServerConfig) -> None:
         raise ApiServerConfigError(
             "SCREENER_CONTROLLER_LEASE_SECONDS must be between 60 and 900"
         )
-    if config.admin_api_token is not None and len(config.admin_api_token) < 32:
+    check_admin_auth_config(config)
+    if (
+        config.cathedral_eval_worker_token is not None
+        and len(config.cathedral_eval_worker_token) < 32
+    ):
         raise ApiServerConfigError(
-            "DITTO_ADMIN_API_TOKEN must be at least 32 characters"
+            "DITTO_CATHEDRAL_EVAL_WORKER_TOKEN must be at least 32 characters"
         )
     if (
         config.generator_scorer_token is not None
@@ -1238,6 +1560,13 @@ def check_config(config: ApiServerConfig) -> None:
     ):
         raise ApiServerConfigError(
             "DITTO_MODEL_CONTEXT_SCORER_TOKEN must be at least 32 characters"
+        )
+    if (
+        config.model_training_scorer_token is not None
+        and len(config.model_training_scorer_token) < 32
+    ):
+        raise ApiServerConfigError(
+            "DITTO_MODEL_TRAINING_SCORER_TOKEN must be at least 32 characters"
         )
     names = config.validator_names
     if (names.url is None) != (names.api_key is None):

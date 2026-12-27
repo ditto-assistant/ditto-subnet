@@ -56,7 +56,7 @@ jobs:
 
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
 
-      - uses: terraform-linters/setup-tflint@1cf010d3c7aef302051ccdb68c14c5dc2efa34ef # v6.3.1
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
 
       - name: Check formatting
         run: terraform fmt -check -recursive infra/terraform
@@ -122,7 +122,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Install pinned Ansible collections
         run: uvx --from ansible-core==2.21.2 ansible-galaxy collection install -r requirements.yml
@@ -150,7 +150,7 @@ jobs:
 
       - name: Syntax-check subnet playbooks
         run: |
-          for playbook in playbooks/gcp-platform-pg.yml playbooks/gcp-platform-pg-backup.yml playbooks/gcp-platform-app.yml playbooks/danilabs-relay-binding.yml playbooks/gcp-platform-github-link.yml playbooks/gcp-platform-backup-reader.yml playbooks/gcp-screener.yml playbooks/gcp-screener-capacity.yml playbooks/gcp-generator-scorer.yml playbooks/aws-generator-scorer.yml playbooks/aws-cpm-scorer.yml playbooks/gcp-screener-fleet-dev.yml playbooks/gcp-validator.yml playbooks/gcp-validator-prod.yml playbooks/gcp-coding-executor.yml playbooks/gcp-coding-hosted.yml playbooks/gcp-coding-hosted-image.yml playbooks/gcp-coding-hosted-connectivity.yml playbooks/gcp-coding-hosted-postgres-admission.yml playbooks/gcp-coding-hosted-custody-key.yml playbooks/gcp-coding-hosted-custody-service.yml playbooks/gcp-coding-hosted-postgres-environment.yml playbooks/hetzner-screener-fleet.yml playbooks/hetzner-screener-logs.yml; do
+          for playbook in playbooks/gcp-platform-pg.yml playbooks/gcp-platform-pg-backup.yml playbooks/gcp-platform-app.yml playbooks/danilabs-relay-binding.yml playbooks/gcp-platform-github-link.yml playbooks/gcp-platform-cathedral-eval.yml playbooks/gcp-platform-backup-reader.yml playbooks/gcp-screener.yml playbooks/gcp-screener-capacity.yml playbooks/gcp-generator-scorer.yml playbooks/aws-generator-scorer.yml playbooks/aws-cpm-scorer.yml playbooks/gcp-screener-fleet-dev.yml playbooks/gcp-validator.yml playbooks/gcp-validator-prod.yml playbooks/gcp-coding-executor.yml playbooks/gcp-coding-hosted.yml playbooks/gcp-coding-hosted-image.yml playbooks/gcp-coding-hosted-connectivity.yml playbooks/gcp-coding-hosted-postgres-admission.yml playbooks/gcp-coding-hosted-custody-key.yml playbooks/gcp-coding-hosted-custody-service.yml playbooks/gcp-coding-hosted-postgres-environment.yml playbooks/hetzner-screener-fleet.yml playbooks/hetzner-screener-logs.yml; do
             uvx --from ansible-core==2.21.2 ansible-playbook --syntax-check -i inventory/validator-static.yml "$playbook"
           done
 
@@ -174,6 +174,7 @@ jobs:
       - name: Prove the PostgreSQL collector logs stay bounded and the data disk stays off
         run: |
           python3 tests/test_postgres_log_gc.py
+          python3 tests/test_postgres_disk_probe.py
           uvx --from ansible-core==2.21.2 ansible-playbook --check -i localhost, tests/postgres-log-gc.yml
 
       - name: Prove every Docker apt key fetch is integrity-pinned
@@ -188,6 +189,9 @@ jobs:
 
       - name: Check backup restore workflow
         run: python3 ../scripts/test-platform-pg-backup-workflow.py
+
+      - name: Prove a failed backup, drill or key reaches a person exactly once
+        run: python3 ../scripts/pg-restore/test_monitor.py
 
       - name: Prove recovery collation preserves canonical key order
         run: python3 ../scripts/test-platform-pg-restore-locale.py
