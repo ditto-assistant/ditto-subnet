@@ -312,11 +312,11 @@ def load_pending_payment(
 
 
 def load_pending_payments_for_hotkey(
-    *, network: str, hotkey: str
+    *, network: str, hotkey: str, bucket: str = AGENT_PAYMENTS_BUCKET
 ) -> tuple[PendingUploadPayment, ...]:
     """Discover reusable credits saved by compatible clients for one hotkey."""
     raw = _load_preferences()
-    payments = raw.get(AGENT_PAYMENTS_BUCKET)
+    payments = raw.get(bucket)
     if not isinstance(payments, dict):
         return ()
     found: list[PendingUploadPayment] = []

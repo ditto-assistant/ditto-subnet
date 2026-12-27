@@ -154,6 +154,10 @@ class Upload:
         return [call.args[0] for call in self.api.post_upload_check.call_args_list]
 
 
+def _refused(code: int) -> UploadCheckResponse:
+    return UploadCheckResponse(ok=False, error_codes=[code], messages=["refused"])
+
+
 @pytest.fixture
 def upload(tmp_path, monkeypatch, answers) -> Upload:  # noqa: ARG001
     monkeypatch.setenv("DITTO_CLI_CONFIG_PATH", str(tmp_path / "config.json"))
@@ -374,22 +378,44 @@ def test_a_rejected_saved_payment_offers_the_credit_before_a_new_payment(
     assert upload.used == f"0x{1:064x}"
 
 
-def test_a_hotkey_registered_during_the_upload_is_looked_up_again(upload) -> None:
+def test_a_hotkey_registered_during_the_upload_still_gets_its_credit(upload) -> None:
+    """Platform sees the new owner late: first 1101 twice, then the credit."""
     upload.api.post_upload_credits.side_effect = [
         _answer(registered=False, owner=False),
         _answer(_credit()),
     ]
-    refused = UploadCheckResponse(
-        ok=False, error_codes=[1101], messages=["not registered"]
-    )
-    replies = [refused]
+    codes = [1101, 1101, 1107]
     upload.api.post_upload_check.side_effect = lambda body: (
-        replies.pop() if replies else upload._check(body)
+        _refused(codes.pop(0)) if codes else upload._check(body)
     )
     with patch(f"{U}._register_hotkey", return_value=5):
         assert upload.run("--yes", "--register") == 0
     upload.pay.assert_not_called()
     assert upload.used == f"0x{1:064x}"
+
+
+def test_a_credit_missed_by_a_failed_lookup_is_offered_when_platform_knows(
+    upload, answers
+) -> None:
+    upload.api.post_upload_credits.side_effect = [
+        ApiResponseError("HTTP 500"),
+        _answer(_credit()),
+    ]
+    codes = [1107]
+    upload.api.post_upload_check.side_effect = lambda body: (
+        _refused(codes.pop(0)) if codes else upload._check(body)
+    )
+    answers.append("y")
+    assert upload.run() == 0
+    upload.pay.assert_not_called()
+    assert upload.used == f"0x{1:064x}"
+
+
+def test_platform_refusing_to_quote_never_ends_in_a_payment(upload, capsys) -> None:
+    upload.api.post_upload_check.side_effect = lambda _body: _refused(1107)
+    assert upload.run("--yes") == 1
+    upload.pay.assert_not_called()
+    assert "1107" in capsys.readouterr().err
 
 
 class TestCreditsCommand:

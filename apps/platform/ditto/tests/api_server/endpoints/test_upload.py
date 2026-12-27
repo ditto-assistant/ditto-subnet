@@ -98,8 +98,8 @@ def _stub_ban_check(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     # Real credits: ditto.tests.integration.test_upload_credit_integration.
     monkeypatch.setattr(
-        "ditto.api_server.endpoints.upload.list_owner_upload_credits",
-        AsyncMock(return_value=[]),
+        "ditto.api_server.endpoints.upload.has_unspent_credit",
+        AsyncMock(return_value=False),
     )
 
     async def _settings(_session, *, default_payment_address: str):  # type: ignore[no-untyped-def]

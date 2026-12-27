@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -33,6 +34,13 @@ CREDIT_EXISTS_MESSAGE = (
     "CLI and run `ditto upload` again: it finds the credit and uses it. To pay "
     "instead and keep the credit, update and add --no-credit."
 )
+
+
+# Every lookup reads the chain, and anyone can sign with a new hotkey. These bound
+# the reads in flight; the page has its own, so it cannot slow the CLI down.
+_CLI_READS = asyncio.Semaphore(8)
+_PAGE_READS = asyncio.Semaphore(2)
+_READ_SLOT_WAIT_S = 10.0
 
 
 def upload_credits_payload(
@@ -73,6 +81,29 @@ def _view(row: UploadCreditGrantRow, *, with_proof: bool) -> UploadCreditView:
     )
 
 
+async def _finalized_coldkey(chain: ChainClient, hotkey: str) -> str | None:
+    try:
+        return (await finalized_owner(chain, hotkey)).coldkey
+    except ContributorProofRejected:
+        return None
+
+
+async def has_unspent_credit(
+    session: AsyncSession, chain: ChainClient, *, hotkey: str
+) -> bool:
+    """Whether the finalized owner of ``hotkey`` can still upload for free."""
+    try:
+        owner = await _finalized_coldkey(chain, hotkey)
+    except ChainError as error:
+        raise HTTPException(503, "chain unavailable; retry shortly") from error
+    if owner is None:
+        return False
+    rows = await list_owner_upload_credits(
+        session, miner_coldkey=owner, now=datetime.now(UTC)
+    )
+    return any(row.state == "unspent" for row in rows)
+
+
 async def load_upload_credits(
     session: AsyncSession,
     chain: ChainClient,
@@ -89,14 +120,18 @@ async def load_upload_credits(
         HTTPException: 503 when the chain cannot be read. An outage must never
             look like "no credits", because the miner would then pay.
     """
+    slots = _CLI_READS if with_proof else _PAGE_READS
+    try:
+        await asyncio.wait_for(slots.acquire(), _READ_SLOT_WAIT_S)
+    except TimeoutError as error:
+        raise HTTPException(503, "too many lookups; retry shortly") from error
     try:
         registration = await chain.get_hotkey_registration(hotkey, netuid=netuid)
-        try:
-            owner = (await finalized_owner(chain, hotkey)).coldkey
-        except ContributorProofRejected:
-            owner = None
+        owner = await _finalized_coldkey(chain, hotkey)
     except ChainError as error:
         raise HTTPException(503, "chain unavailable; retry shortly") from error
+    finally:
+        slots.release()
     rows = (
         await list_owner_upload_credits(
             session, miner_coldkey=owner, now=datetime.now(UTC)

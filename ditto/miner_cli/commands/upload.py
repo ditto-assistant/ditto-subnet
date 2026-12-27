@@ -118,6 +118,8 @@ _REGISTRATION_VISIBILITY_DELAYS_S = (5.0, 10.0, 15.0, 20.0, 30.0, 30.0, 30.0, 30
 # Mirrors ditto.api_server.endpoints.upload.ERROR_CODE_HOTKEY_NOT_REGISTERED.
 # The only pre-check rejection the CLI can resolve on the miner's behalf.
 _ERROR_CODE_HOTKEY_NOT_REGISTERED = 1101
+# Platform will not quote a payment: the owner has a free upload credit.
+_ERROR_CODE_UPLOAD_CREDIT_AVAILABLE = 1107
 
 
 def add_subparser(
@@ -341,8 +343,14 @@ def _run_upload(
                 "`ditto cla sign` before upload"
             )
             if explicit_recovery_receipt is None:
+                # A free credit sent with an unconfirmed upload counts too: that
+                # exact upload may be repeated.
                 saved_recovery_candidates = load_pending_payments_for_hotkey(
                     network=network_name, hotkey=handle.hotkey_ss58
+                ) + load_pending_payments_for_hotkey(
+                    network=network_name,
+                    hotkey=handle.hotkey_ss58,
+                    bucket=UPLOAD_CREDITS_BUCKET,
                 )
             if explicit_recovery_receipt is None and not saved_recovery_candidates:
                 raise MinerCliError(cla_error)
@@ -552,6 +560,31 @@ def _run_upload(
                 receipt = offer.receipt
                 receipt_source = "credit" if receipt is not None else None
                 reassigned_payment = None
+
+        def _use_credit_platform_found(
+            response: UploadCheckResponse,
+        ) -> UploadCheckResponse:
+            """Offer a credit the first lookup missed, then check again.
+
+            Platform refuses to quote a payment while a credit exists. That is
+            news when the lookup failed, or when this run registered the hotkey
+            and the chain only now names its owner.
+            """
+            nonlocal offer, receipt, receipt_source
+            if (
+                receipt is not None
+                or _ERROR_CODE_UPLOAD_CREDIT_AVAILABLE not in response.error_codes
+            ):
+                return response
+            offer = _offer_credit()
+            if offer.receipt is None and not offer.pay_without_credit:
+                return response
+            if offer.receipt is not None:
+                receipt = offer.receipt
+                receipt_source = "credit"
+            return _check(receipt)
+
+        check_response = _use_credit_platform_found(check_response)
         if not check_response.ok:
             _print_rejections(check_response)
             if _registration_would_unblock(args, check_response.error_codes):
@@ -563,13 +596,6 @@ def _run_upload(
                     chain_endpoint=chain_endpoint,
                     check_response=check_response,
                 )
-                # The chain names the owner of a new hotkey only now, so a
-                # credit could not be found before.
-                if receipt is None and not offer.owner_known:
-                    offer = _offer_credit()
-                    if offer.receipt is not None:
-                        receipt = offer.receipt
-                        receipt_source = "credit"
                 # The platform confirms registration at a finalized block
                 # through a read it shares for one block, so a just-finalized
                 # registration may not be visible to /upload/check immediately.
@@ -578,6 +604,7 @@ def _run_upload(
                     hotkey_ss58=handle.hotkey_ss58,
                     registered_uid=registered_uid,
                 )
+                check_response = _use_credit_platform_found(check_response)
                 if not check_response.ok:
                     _print_rejections(check_response)
             if not check_response.ok:
@@ -700,14 +727,19 @@ def _run_upload(
         elif receipt_source in _CREDIT_SOURCES:
             # Kept until Platform confirms, so repeating this upload after a lost
             # answer returns the same agent instead of using another credit.
-            save_pending_payment(
+            if not save_pending_payment(
                 network=network_name,
                 hotkey=handle.hotkey_ss58,
                 name=agent_name,
                 sha256=preflight.sha256,
                 payment=receipt,
                 bucket=UPLOAD_CREDITS_BUCKET,
-            )
+            ):
+                print(
+                    "warning: could not save a local note of this upload. If the "
+                    "connection drops, run `ditto credits` before you try again.",
+                    file=sys.stderr,
+                )
             if receipt_source == "saved_credit":
                 print(
                     "repeating your earlier upload with the same free credit; no TAO "
@@ -760,9 +792,9 @@ def _run_upload(
                 else:
                     _clear_saved_credit(receipt)
                     print(
-                        "\nDitto did not accept the upload, so it did not use your "
-                        "free credit and nothing was charged. Fix the problem below "
-                        "and run `ditto upload` again.",
+                        "\nDitto did not accept the upload, and nothing was charged. "
+                        "The reason is below. A refused upload does not use a free "
+                        "credit; `ditto credits` shows what you have.",
                         file=sys.stderr,
                     )
                 raise

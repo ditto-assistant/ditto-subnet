@@ -422,6 +422,15 @@ async def test_the_lookup_finds_the_owners_credit_and_the_upload_uses_it():
             used = await client.post("/api/v1/upload/agent", data=data, files=files)
             assert used.json()["error_code"] == ERROR_CODE_PAYMENT_REPLAYED
             assert "already used" in used.json()["message"]
+            # Another owner gets one answer, whatever became of the credit.
+            for keypair in (stranger, old):
+                data, files = _form(keypair, reference)
+                for refused in (
+                    await client.post("/api/v1/upload/agent", data=data, files=files),
+                    await client.post("/api/v1/upload/check", json=_check_body(data)),
+                ):
+                    assert refused.status_code == 402, refused.text
+                    assert "another coldkey" in refused.json()["message"]
             assert "ditto credits" in used.json()["message"]
 
 
@@ -485,9 +494,11 @@ async def test_two_uploads_at_once_share_one_credit_only_once():
                 return await client.post("/api/v1/upload/agent", data=data, files=files)
 
             answers = await asyncio.gather(upload("first"), upload("second"))
-            assert sorted(answer.status_code == 200 for answer in answers) == [
-                False,
-                True,
+            # The loser is refused by the credit's row lock or, before that, by the
+            # owner's cooldown. It is never a second agent and never a crash.
+            codes = sorted(answer.status_code for answer in answers)
+            assert codes[0] == 200 and codes[1] in {402, 429}, [
+                answer.text for answer in answers
             ]
         async with app.state.session_maker() as session:
             new = (

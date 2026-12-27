@@ -63,9 +63,6 @@ class CreditOffer:
     lookup_failed: bool = False
     """Platform did not answer, so nobody knows whether a credit exists."""
 
-    owner_known: bool = True
-    """``False`` until the hotkey is registered once: look again after that."""
-
 
 def fetch_upload_credits(
     client: ApiClient, *, handle: WalletHandle, live_wallet: bittensor.Wallet
@@ -186,7 +183,7 @@ def offer_upload_credit(
             raise MinerCliError(
                 f"you have no unused free upload credit. Nothing was charged. {hint}"
             )
-        return CreditOffer(owner_known=response.owner_known)
+        return CreditOffer()
     if not (use_credit or assume_yes) and not _ask_to_use(credits):
         print(
             "keeping your free upload credit; you will be asked to pay the fee.",
