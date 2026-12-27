@@ -39,6 +39,7 @@ export const DOCS_SECTIONS = [
   "security-popi",
   "attribution-and-appeals",
   "validators-and-api",
+  "buy-and-stake",
 ] as const;
 
 export type DocsSection = (typeof DOCS_SECTIONS)[number];

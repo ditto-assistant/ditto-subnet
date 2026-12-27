@@ -952,6 +952,89 @@ uv run ditto link-github status`,
       },
     ],
   },
+  "buy-and-stake": {
+    title: "Buy and stake SN118",
+    summary: "What $DITTO is for, how to get it, and what you risk.",
+    blocks: [
+      {
+        id: "pay-with-ditto",
+        title: "What you can do with $DITTO",
+        nodes: [
+          p(
+            "$DITTO is the token of subnet 118, also called SN118 alpha. **You can use it to pay for Ditto credits.** In Ditto on the web or desktop, open **Settings › Usage › Pay with TAO** and choose **Use my $DITTO**. This burns the $DITTO you spend.",
+          ),
+          p(
+            "**You don't need $DITTO or a crypto wallet to use Ditto.** You can sign up and pay without either.",
+          ),
+          {
+            kind: "callout",
+            tone: "danger",
+            title: "You can lose everything you put in",
+            text: "The price of $DITTO can fall to zero. Rewards are not guaranteed and may not cover a price drop. $DITTO is not a share in Ditto the company. This page is a how-to, not financial advice.",
+          },
+          {
+            kind: "callout",
+            tone: "note",
+            title: "Our interest",
+            text: "Ditto wrote this page and runs subnet 118, so we benefit when people buy $DITTO.",
+          },
+        ],
+      },
+      {
+        id: "set-up-a-wallet",
+        title: "1. Set up a Bittensor wallet",
+        nodes: [
+          p(
+            "Install [Crucible](https://chromewebstore.google.com/detail/crucible-wallet/capjnhbneiilplogojhmhepiocnjpgee) for Chrome or [TAO.com](https://apps.apple.com/app/bittensor-wallet/id6476235156) for iPhone. Other companies make both, not Ditto.",
+          ),
+          p(
+            "Write your recovery phrase on paper and keep it offline. Anyone who has it can take your funds. Ditto will never ask for it.",
+          ),
+        ],
+      },
+      {
+        id: "get-tao",
+        title: "2. Get TAO",
+        nodes: [
+          p(
+            "TAO is Bittensor's main token. Buy it on an exchange that serves your region, such as Coinbase or Kraken, then withdraw it to your wallet.",
+          ),
+          ul(
+            "Choose the Bittensor network, not Ethereum or wTAO.",
+            "Paste your wallet address, which starts with 5, and check it.",
+            "Send a small test amount first. Transfers cannot be reversed.",
+          ),
+        ],
+      },
+      {
+        id: "stake-into-118",
+        title: "3. Stake into subnet 118",
+        nodes: [
+          p("Staking TAO into subnet 118 swaps it for $DITTO. Buying and staking are one step."),
+          ol(
+            "In your wallet, find subnet **118**. Go by the number, because names can be copied.",
+            "Choose a validator if your wallet asks. It keeps a share of the rewards, called its take, so compare takes. The choice is yours: we do not recommend one.",
+            "Enter an amount of TAO. Leave some unstaked for network fees.",
+            "Check how much $DITTO you will get and the price impact. Larger orders move the price more.",
+            "Approve it in your wallet. Your $DITTO shows up as stake on subnet 118.",
+          ),
+        ],
+      },
+      {
+        id: "hold-or-sell",
+        title: "4. Hold or sell",
+        nodes: [
+          ul(
+            "**Hold:** staked $DITTO earns a share of the subnet's rewards, minus the validator's take. The rate changes.",
+            "**Sell:** unstake in your wallet to swap back to TAO. There is normally no waiting period, unless you locked your stake.",
+          ),
+          p(
+            "The [Bittensor staking guide](https://www.bittensor.com/docs/guides/staking) covers takes, price limits, and unstaking in more detail.",
+          ),
+        ],
+      },
+    ],
+  },
 };
 
 export const DOCS: readonly DocsSectionContent[] = DOCS_SECTIONS.map((id) => ({

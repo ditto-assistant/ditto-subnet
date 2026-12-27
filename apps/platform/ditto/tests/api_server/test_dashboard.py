@@ -236,6 +236,7 @@ class TestDashboard:
             "/docs/overview",
             "/docs/security-popi",
             "/docs/attribution-and-appeals",
+            "/docs/buy-and-stake",
             "/docs/not-a-section",
             "/docs/security-popi/extra",
         ],

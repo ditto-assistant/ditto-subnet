@@ -332,6 +332,20 @@ describe("security disclosure", () => {
   });
 });
 
+describe("buying guide", () => {
+  it("opens with the credits use, the risk, and Ditto's interest", () => {
+    open("/docs/buy-and-stake");
+    render(() => <DocsPage />);
+    const block = screen.getByRole("heading", { name: "What you can do with $DITTO" });
+    const intro = block.parentElement!;
+    expect(intro).toHaveTextContent("use it to pay for Ditto credits");
+    expect(intro).toHaveTextContent("You don't need $DITTO or a crypto wallet");
+    const [risk, interest] = within(intro).getAllByRole("note");
+    expect(risk).toHaveTextContent("You can lose everything you put in");
+    expect(interest).toHaveTextContent("runs subnet 118");
+  });
+});
+
 describe("quick search", () => {
   it("answers the questions miners ask", () => {
     const expected: Array<[string, DocsSection, string]> = [
@@ -342,6 +356,7 @@ describe("quick search", () => {
       ["ALREADY_SHIPPED_IN_PRODUCT", "agent-popi", "rejection-codes"],
       ["semver", "generator-pobi", "semver"],
       ["discord", "validators-and-api", "get-help"],
+      ["buy ditto", "buy-and-stake", "pay-with-ditto"],
     ];
     for (const [query, section, block] of expected) {
       expect(
@@ -384,9 +399,12 @@ describe("copy", () => {
     expect(text).not.toContain("—");
     const hosts = Array.from(text.matchAll(/https?:\/\/([^/\s"'`)]+)/g)).map((m) => m[1]);
     expect(Array.from(new Set(hosts)).sort()).toEqual([
+      "apps.apple.com",
+      "chromewebstore.google.com",
       "discord.com",
       "dittobench.ai",
       "github.com",
+      "www.bittensor.com",
     ]);
   });
 
