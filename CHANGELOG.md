@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.591.0 (2026-12-27)
+
+### Features
+
+- **platform**: Store what a fingerprint could read, and replay it before use
+  ([#4045](https://github.com/ditto-assistant/ditto-subnet/pull/4045),
+  [`260b513`](https://github.com/ditto-assistant/ditto-subnet/commit/260b5139eed1203af9cd4cc1162876756cf0f406))
+
+
 ## v0.590.2 (2026-12-27)
 
 ### Bug Fixes
