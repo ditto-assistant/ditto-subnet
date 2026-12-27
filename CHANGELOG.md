@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.588.0 (2026-12-27)
+
+### Bug Fixes
+
+- **platform**: Skip the board rebuild while a conversation assessment runs
+  ([#4036](https://github.com/ditto-assistant/ditto-subnet/pull/4036),
+  [`4ae2383`](https://github.com/ditto-assistant/ditto-subnet/commit/4ae2383eb7857d5f5c6801e6397ef230f96ab9fa))
+
+### Features
+
+- **backroom,dashboard**: Show merged contributions as an unpaid preview
+  ([#4035](https://github.com/ditto-assistant/ditto-subnet/pull/4035),
+  [`3d96929`](https://github.com/ditto-assistant/ditto-subnet/commit/3d96929a071126d7aa7400538d6db8d3a98de3f8))
+
+
 ## v0.587.0 (2026-12-27)
 
 ### Features
