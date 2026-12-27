@@ -64,8 +64,8 @@ pre-cutover tree and is stale — check file mtimes before trusting either, and
 re-resolve with `pm2 describe ditto-api` if the layout has moved again.
 `ditto-api.err.log` is empty by design: access lines, app logging, and
 unhandled-exception tracebacks (`error_envelope ... unhandled exception in
-request handler`) all land in `ditto-api.out.log`, which is multi-GB and
-unrotated — never cat it; use the bounded script.
+request handler`) all land in `ditto-api.out.log`, which can be multi-GB and
+is unrotated until the logrotate timer is installed. Never cat it; use the bounded script.
 
 ```bash
 .agents/skills/gcloud-ditto-readonly/scripts/read_platform_logs.sh tail 200
