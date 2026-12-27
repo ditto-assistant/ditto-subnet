@@ -38,7 +38,7 @@ dependencies = [
 # Public wandb telemetry (opt-in). The validator imports wandb lazily and
 # degrades to a no-op when it is absent, so this is only needed to actually
 # publish stats: ``uv sync --extra telemetry`` (or ``pip install ditto[telemetry]``).
-telemetry = ["wandb>=0.17", "GitPython>=3.2.1"]
+telemetry = ["wandb>=0.30.0", "GitPython>=3.2.1"]
 
 [tool.uv]
 # Security floors also cover dependencies pulled in through Bittensor and tooling.
