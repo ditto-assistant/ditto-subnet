@@ -142,13 +142,13 @@ export function MinerFeePanel({
             <table className="w-full min-w-[56rem] text-left text-xs">
               <thead className="bg-[var(--panel-soft)] text-[var(--muted)]">
                 <tr>
-                  <th className="px-5 py-3 font-medium">Address</th><th className="px-5 py-3 text-right font-medium">Submissions</th><th className="px-5 py-3 text-right font-medium">Upload TAO</th><th className="px-5 py-3 text-right font-medium">Readmission TAO</th><th className="px-5 py-3 font-medium">First payment</th><th className="px-5 py-3 font-medium">Latest payment</th>
+                  <th className="px-5 py-3 font-medium">Address</th><th className="px-5 py-3 text-right font-medium">Submissions</th><th className="px-5 py-3 text-right font-medium">Upload TAO</th><th className="px-5 py-3 text-right font-medium">Readmissions</th><th className="px-5 py-3 text-right font-medium">Readmission TAO</th><th className="px-5 py-3 font-medium">First payment</th><th className="px-5 py-3 font-medium">Latest payment</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--line)]">
                 {summary.address_history.map((row) => (
                   <tr key={row.payment_address} className="text-[var(--muted-strong)]">
-                    <td className="px-5 py-3 font-mono">{row.payment_address}{row.is_current ? <span className="ml-2 font-sans text-[var(--acid)]">Current</span> : null}</td><td className="px-5 py-3 text-right tabular-nums">{row.paid_submissions.toLocaleString()}</td><td className="px-5 py-3 text-right font-mono tabular-nums">{tao(row.gross_amount_rao, 9)}</td><td className="px-5 py-3 text-right font-mono tabular-nums">{tao(row.readmission_amount_rao, 9)}</td><td className="px-5 py-3">{dateTime(row.first_payment_at)}</td><td className="px-5 py-3">{dateTime(row.last_payment_at)}</td>
+                    <td className="px-5 py-3 font-mono">{row.payment_address}{row.is_current ? <span className="ml-2 font-sans text-[var(--acid)]">Current</span> : null}</td><td className="px-5 py-3 text-right tabular-nums">{row.paid_submissions.toLocaleString()}</td><td className="px-5 py-3 text-right font-mono tabular-nums">{tao(row.gross_amount_rao, 9)}</td><td className="px-5 py-3 text-right tabular-nums">{row.readmissions.toLocaleString()}</td><td className="px-5 py-3 text-right font-mono tabular-nums">{tao(row.readmission_amount_rao, 9)}</td><td className="px-5 py-3">{dateTime(row.first_payment_at)}</td><td className="px-5 py-3">{dateTime(row.last_payment_at)}</td>
                   </tr>
                 ))}
               </tbody>

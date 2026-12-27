@@ -46,7 +46,7 @@ describe('MinerFeePanel', () => {
               is_current: false,
               paid_submissions: 365,
               gross_amount_rao: 12_991_465_759,
-              readmissions: 1,
+              readmissions: 17,
               readmission_amount_rao: 75_000_000,
               first_payment_at: '2026-07-13T23:14:48Z',
               last_payment_at: '2026-07-20T00:00:00Z',
@@ -65,8 +65,8 @@ describe('MinerFeePanel', () => {
     )
     expect(screen.getByText('2/2')).toBeTruthy()
     const row = screen.getByText('5PreviousAddress').closest('tr')
-    expect(row?.textContent).toContain('12.991465759')
-    expect(row?.textContent).toContain('0.075')
+    const cells = [...(row?.querySelectorAll('td') ?? [])].map((cell) => cell.textContent)
+    expect(cells.slice(1, 5)).toEqual(['365', '12.991465759', '17', '0.075'])
   })
 
   it('reads an older Platform summary and shows a failed export', async () => {
