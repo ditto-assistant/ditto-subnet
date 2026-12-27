@@ -2,9 +2,10 @@
 
 import json
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+import bittensor
 import pytest
 
 from ditto.api_models.miner_ditto_link import MinerDittoLinkAttemptResponse
@@ -160,3 +161,53 @@ def test_ditto_success_survives_an_incomplete_or_racing_proof(
     assert "--expect-github-id 123" in err
     assert "--yes" not in err
     client.start_github_link.assert_not_called()
+
+
+def test_delegated_proof_survives_a_transient_status_lookup(monkeypatch):
+    """The lookup that supplies the netuid is retried like every other poll."""
+    module = "ditto.miner_cli.commands.link_github"
+    key = bittensor.Keypair.create_from_uri("//Alice")
+    attempt_id = uuid4()
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.get_github_link_attempt.return_value = SimpleNamespace(
+        attempt_id=attempt_id,
+        github_user_id=123,
+        github_login="miner",
+        status="accepted",
+        error=None,
+    )
+    client.get_github_link.side_effect = [
+        TransientApiError("try again"),
+        SimpleNamespace(netuid=118, link=None),
+    ]
+    monkeypatch.setattr(f"{module}.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr(f"{module}._print", lambda *_args: None)
+    args = _build_parser().parse_args(
+        [
+            "link-github",
+            f"--ditto-attempt={attempt_id}",
+            "--wallet.name=miner",
+            "--wallet.hotkey=default",
+            "--yes",
+            "--expect-github-id=123",
+        ]
+    )
+    with (
+        patch(
+            f"{module}.load_miner_session",
+            return_value={"token": "t", "hotkey": key.ss58_address},
+        ),
+        patch(f"{module}.ApiClient", return_value=client),
+        patch(
+            f"{module}.load_wallet",
+            return_value=(
+                SimpleNamespace(hotkey_ss58=key.ss58_address),
+                SimpleNamespace(hotkey=key),
+            ),
+        ),
+    ):
+        assert args.func(args) == 0
+    client.start_github_link.assert_not_called()
+    body = client.confirm_github_link.call_args.kwargs["body"]
+    assert (body.netuid, body.link_attempt_id) == (118, attempt_id)

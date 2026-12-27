@@ -16,7 +16,6 @@ from uuid import UUID, uuid4
 from ditto.api_models.contributor_identity import (
     ContributorProof,
     GithubLinkRequest,
-    GithubLinkStart,
     GithubUnlinkRequest,
     github_link_message,
     github_unlink_message,
@@ -246,33 +245,26 @@ def run(args: argparse.Namespace) -> int:
                     "<numeric GitHub user id>"
                 )
             names = _wallet_names(args)
-            ditto_attempt = getattr(args, "ditto_attempt", None)
-            if ditto_attempt is not None:
-                status = client.get_github_link(token=token)
-                started = GithubLinkStart(
-                    netuid=status.netuid,
-                    attempt_id=ditto_attempt,
-                    authorize_url="",
-                    expires_in=600,
-                )
-            else:
+            attempt_id = getattr(args, "ditto_attempt", None)
+            netuid, expires_in = None, 600
+            if attempt_id is None:
                 started = client.start_github_link(token=token)
                 print(
                     f"Approve the GitHub account and this hotkey in your browser: "
                     f"{started.authorize_url}",
                     file=sys.stderr,
                 )
-            if not args.no_browser and not ditto_attempt:
-                with contextlib.suppress(Exception):
-                    webbrowser.open(started.authorize_url, new=2)
-            deadline = time.monotonic() + max(
-                1, min(args.wait, 600, started.expires_in)
-            )
+                if not args.no_browser:
+                    with contextlib.suppress(Exception):
+                        webbrowser.open(started.authorize_url, new=2)
+                attempt_id = started.attempt_id
+                netuid, expires_in = started.netuid, started.expires_in
+            deadline = time.monotonic() + max(1, min(args.wait, 600, expires_in))
             last_transient: TransientApiError | None = None
             while time.monotonic() < deadline:
                 try:
                     attempt = client.get_github_link_attempt(
-                        token=token, attempt_id=started.attempt_id
+                        token=token, attempt_id=attempt_id
                     )
                 except TransientApiError as exc:
                     last_transient = exc
@@ -288,7 +280,7 @@ def run(args: argparse.Namespace) -> int:
                         last_transient = exc
                         time.sleep(min(2, max(0, deadline - time.monotonic())))
                         continue
-                    if link is None or link.link_attempt_id != started.attempt_id:
+                    if link is None or link.link_attempt_id != attempt_id:
                         raise MinerCliError("completed link changed; read its status")
                     if (
                         args.expect_github_id is not None
@@ -324,13 +316,14 @@ def run(args: argparse.Namespace) -> int:
                             f"{args.expect_github_id}; not linked"
                         )
                     try:
-                        current = client.get_github_link(
-                            token=token, retryable=True
-                        ).link
+                        status = client.get_github_link(token=token, retryable=True)
                     except TransientApiError as exc:
                         last_transient = exc
                         time.sleep(min(2, max(0, deadline - time.monotonic())))
                         continue
+                    if netuid is None:
+                        netuid = status.netuid
+                    current = status.link
                     if current is not None:
                         # Any active link is revoked and replaced, even for the
                         # same account (for example after a GitHub rename).
@@ -359,7 +352,7 @@ def run(args: argparse.Namespace) -> int:
                     signer, key = _signing_key(wallet, args.key_kind)
                     nonce, issued = uuid4(), datetime.now(UTC)
                     payload = github_link_message(
-                        netuid=started.netuid,
+                        netuid=netuid,
                         hotkey=hotkey,
                         github_user_id=attempt.github_user_id,
                         github_login=attempt.github_login,
@@ -370,7 +363,7 @@ def run(args: argparse.Namespace) -> int:
                         signer=signer,
                     )
                     body = GithubLinkRequest(
-                        netuid=started.netuid,
+                        netuid=netuid,
                         hotkey=hotkey,
                         github_user_id=attempt.github_user_id,
                         github_login=attempt.github_login,
