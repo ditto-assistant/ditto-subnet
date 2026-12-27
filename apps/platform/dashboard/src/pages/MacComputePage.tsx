@@ -4,6 +4,7 @@ import type { JSX } from "solid-js";
 import { useEndpoint } from "../data/useEndpoint";
 import { num, relTime } from "../lib/format";
 import type {
+  MacComputeJobIsolation,
   MacComputeLeaderboardResponse,
   MacComputeMode,
   MacComputeNodeSource,
@@ -18,6 +19,19 @@ function fmtRamGb(bytes: number): string {
   if (!bytes || bytes <= 0) return "–";
   const gb = bytes / 1024 ** 3;
   return `${gb >= 10 ? Math.round(gb) : gb.toFixed(1)} GB`;
+}
+
+function isolationLabel(isolation: MacComputeJobIsolation | undefined): string {
+  switch (isolation) {
+    case "virtual-machine":
+      return "Jobs run in a virtual machine";
+    case "os-sandbox":
+      return "Sandbox only: jobs are not isolated from the operator";
+    case "none":
+      return "Does not run jobs";
+    default:
+      return "Job isolation not verified";
+  }
 }
 
 function fmtUptimeHours(seconds: number | undefined): string {
@@ -295,6 +309,7 @@ export function MacComputePage(): JSX.Element {
                             {node.tier2_strict_mdm_eligible ? "Tier 2 Strict MDM" : "Tier 2 Ready"}
                           </span>
                         </Show>
+                        <span class="popi-subtext">{isolationLabel(node.job_isolation)}</span>
                         <Show when={node.status !== "active"}>
                           {" "}
                           <span class="popi-badge status-warn">{node.status}</span>
