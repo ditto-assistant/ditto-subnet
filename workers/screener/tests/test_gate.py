@@ -568,9 +568,10 @@ def _make_tar(files: dict[str, bytes]) -> bytes:
 
 
 def _oci_image_save_archive(
-    *, repo_tags: list[str] | None = None
+    *, repo_tags: list[str] | None = None, layer: bytes | None = None
 ) -> tuple[bytes, str, bytes]:
-    layer = _make_tar({"app/ready.txt": b"ready\n"})
+    if layer is None:
+        layer = _make_tar({"app/ready.txt": b"ready\n"})
     compressed_layer = gzip.compress(layer, mtime=0)
     diff_id = "sha256:" + hashlib.sha256(layer).hexdigest()
     config = json.dumps(
@@ -921,11 +922,72 @@ async def test_export_image_strips_attempt_scoped_remote_tag(
     )
     try:
         assert exported.image_id == config_id
-        with tarfile.open(exported.path, mode="r:") as portable:
+        with tarfile.open(exported.path, mode="r:gz") as portable:
             manifest = json.load(portable.extractfile("manifest.json"))
         assert manifest[0]["RepoTags"] is None
     finally:
         os.unlink(exported.path)
+
+
+async def test_export_gzips_the_archive_and_readers_accept_both_forms(
+    make_config: Callable[..., ScreenerConfig], tmp_path: Path
+) -> None:
+    # A real image layer is a plain tar once its own compression is removed.
+    archive, config_id, layer = _oci_image_save_archive(
+        layer=gzip.decompress(_make_tar({"app/ready.txt": b"ready\n"}))
+    )
+    gate = _gate_with(make_config(), _ok_run(), tarball=_valid_tar())
+
+    async def run(args: list[str], **_: Any) -> tuple[int, str]:
+        if args[:3] == ["image", "save", "--output"]:
+            Path(args[3]).write_bytes(archive)
+            return 0, ""
+        return 0, str(len(archive))
+
+    gate._run = run  # type: ignore[method-assign]
+    stored: list[bytes] = []
+    for _ in range(2):
+        exported = await gate._export_image(
+            "sha256:" + "34" * 32,
+            image_ref=f"ditto-screen/{_AGENT}:latest",
+            deadline=None,
+        )
+        try:
+            stored.append(Path(exported.path).read_bytes())
+        finally:
+            os.unlink(exported.path)
+    # The digest and size pin the stored gzip, and equal images stay equal.
+    assert stored[0][:2] == b"\x1f\x8b"
+    assert stored[0] == stored[1]
+    assert exported.sha256 == hashlib.sha256(stored[0]).hexdigest()
+    assert exported.size_bytes == len(stored[0])
+    assert exported.image_id == config_id
+
+    # The replay check and the conversation runtime read stored images, which
+    # are gzip from now on and plain tars before.
+    for name, body in {
+        "gzip": stored[0],
+        "plain": gzip.decompress(stored[0]),
+    }.items():
+        path = tmp_path / name
+        path.write_bytes(body)
+        assert BuildGate._replay_image_config_matches(str(path), config_id)
+        rebuilt = tmp_path / f"{name}.portable"
+        image = BuildGate._portable_image_archive(
+            str(path), str(rebuilt), deadline=None
+        )
+        assert image.image_id == config_id
+        with tarfile.open(rebuilt, mode="r:") as portable:
+            manifest = json.load(portable.extractfile("manifest.json"))
+            assert portable.extractfile(manifest[0]["Layers"][0]).read() == layer
+
+    truncated = tmp_path / "truncated"
+    truncated.write_bytes(stored[0][: len(stored[0]) // 2])
+    assert not BuildGate._replay_image_config_matches(str(truncated), config_id)
+    with pytest.raises(_ScreenedImageExportError):
+        BuildGate._portable_image_archive(
+            str(truncated), str(tmp_path / "out"), deadline=None
+        )
 
 
 async def test_export_rejects_oversize_before_save(

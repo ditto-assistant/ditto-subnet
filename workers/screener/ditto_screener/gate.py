@@ -67,6 +67,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import zlib
 from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
@@ -489,7 +490,11 @@ Deadline = float | None
 
 @dataclass(frozen=True)
 class BuiltImageArtifact:
-    """A locally exported, content-addressed Docker image archive."""
+    """A locally exported, content-addressed Docker image archive.
+
+    ``path`` is a gzipped docker-save tar, and ``sha256`` and ``size_bytes`` pin
+    those stored bytes. The image itself is identified by ``image_id``.
+    """
 
     path: str
     sha256: str
@@ -2838,6 +2843,40 @@ class BuildGate:
     # --- stages -----------------------------------------------------------
 
     @staticmethod
+    def _open_image_archive(path: str) -> tarfile.TarFile:
+        """Open a docker-save tar, gzipped or plain.
+
+        Images stored before the export was gzipped are plain tars.
+        """
+        with open(path, "rb") as probe:
+            gzipped = probe.read(2) == b"\x1f\x8b"
+        if gzipped:
+            return tarfile.open(path, mode="r:gz")
+        return tarfile.open(path, mode="r:")
+
+    @staticmethod
+    def _gzip_image_archive(
+        source_path: str, destination_path: str, *, deadline: Deadline
+    ) -> None:
+        """Compress an archive with fixed metadata, so equal tars stay equal."""
+        with (
+            open(source_path, "rb") as source,
+            open(destination_path, "wb") as raw,
+            gzip.GzipFile(
+                filename="", mode="wb", compresslevel=1, fileobj=raw, mtime=0
+            ) as compressed,
+        ):
+            while chunk := source.read(_IMAGE_HASH_CHUNK_BYTES):
+                expires_at = (
+                    deadline.expires_at
+                    if isinstance(deadline, LeaseDeadline)
+                    else deadline
+                )
+                if expires_at is not None and time.monotonic() >= expires_at:
+                    raise _LeaseDeadlineError("lease expired during image compression")
+                compressed.write(chunk)
+
+    @staticmethod
     def _portable_image_archive(
         source_path: str,
         destination_path: str,
@@ -2908,7 +2947,7 @@ class BuildGate:
             return info
 
         try:
-            with tarfile.open(source_path, mode="r:") as source:
+            with BuildGate._open_image_archive(source_path) as source:
                 all_members = source.getmembers()
                 if len(all_members) > 4096:
                     raise _ScreenedImageExportError(
@@ -3090,7 +3129,7 @@ class BuildGate:
                             ) from error
                         finally:
                             stream.close()
-        except tarfile.TarError as error:
+        except (tarfile.TarError, gzip.BadGzipFile, EOFError, zlib.error) as error:
             raise _ScreenedImageExportError(
                 "Docker image save output is not a readable tar archive"
             ) from error
@@ -3170,15 +3209,19 @@ class BuildGate:
                 portable_path,
                 deadline=deadline,
             )
-            os.unlink(path)
-            path = portable.path
-            portable_path = None
-            size_bytes = os.path.getsize(path)
-            if size_bytes > _MAX_SCREENED_IMAGE_BYTES:
+            # The cap is on the uncompressed archive, which every loader inflates.
+            if os.path.getsize(portable.path) > _MAX_SCREENED_IMAGE_BYTES:
                 raise _ScreenedImageTooLargeError(
                     "screened image archive exceeds "
                     f"{_MAX_SCREENED_IMAGE_BYTES} byte cap"
                 )
+            # Reuse the docker-save file for the compressed copy.
+            await asyncio.to_thread(
+                self._gzip_image_archive, portable.path, path, deadline=deadline
+            )
+            os.unlink(portable.path)
+            portable_path = None
+            size_bytes = os.path.getsize(path)
             sha256 = await self._hash_image_archive(path, deadline=deadline)
             return BuiltImageArtifact(
                 path=path,
@@ -3862,7 +3905,7 @@ class BuildGate:
     def _replay_image_config_matches(path: str, expected_image_id: str) -> bool:
         """Bind the downloaded portable tar to its Platform-pinned config ID."""
         try:
-            with tarfile.open(path, mode="r:") as archive:
+            with BuildGate._open_image_archive(path) as archive:
                 manifest = archive.getmember("manifest.json")
                 if not manifest.isfile() or not 0 < manifest.size <= 1 << 20:
                     return False
@@ -3890,7 +3933,15 @@ class BuildGate:
                     and config_name == f"{digest}.json"
                     and expected_image_id == f"sha256:{digest}"
                 )
-        except (KeyError, OSError, tarfile.TarError, ValueError, TypeError):
+        except (
+            KeyError,
+            OSError,
+            EOFError,
+            zlib.error,
+            tarfile.TarError,
+            ValueError,
+            TypeError,
+        ):
             return False
 
     async def _run_and_probe(

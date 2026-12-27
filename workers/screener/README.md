@@ -59,7 +59,7 @@ credentials, cannot request host networking or insecure BuildKit entitlements,
 and non-root host traffic is denied access to cloud metadata except DNS.
 
 On a pass, the worker exports the exact verified image with `docker image save`,
-hashes the archive, and uploads it sequentially in bounded multipart chunks.
+gzips it, hashes the gzipped archive, and uploads it sequentially in bounded multipart chunks.
 Each storage request has a finite timeout and bounded retry policy; failures
 trigger a best-effort multipart abort and the local archive is always removed.
 The platform streams the completed object to verify the full archive SHA-256
