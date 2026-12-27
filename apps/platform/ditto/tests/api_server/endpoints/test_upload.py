@@ -96,6 +96,11 @@ def _stub_ban_check(monkeypatch: pytest.MonkeyPatch) -> None:
         "ditto.api_server.endpoints.upload.get_upload_admission_for_coldkey",
         AsyncMock(return_value=None),
     )
+    # Real credits: ditto.tests.integration.test_upload_credit_integration.
+    monkeypatch.setattr(
+        "ditto.api_server.endpoints.upload.list_owner_upload_credits",
+        AsyncMock(return_value=[]),
+    )
 
     async def _settings(_session, *, default_payment_address: str):  # type: ignore[no-untyped-def]
         return SimpleNamespace(
@@ -1726,6 +1731,10 @@ class TestUploadAgentReplayHandling:
                     status=AgentStatus.UPLOADED,
                 )
             ),
+        )
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.upload.get_evaluation_payment_for_proof",
+            AsyncMock(return_value=SimpleNamespace(credit_origin=None)),
         )
         data, files = _upload_agent_form()
 

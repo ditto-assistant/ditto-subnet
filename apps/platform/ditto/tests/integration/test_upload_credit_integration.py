@@ -22,6 +22,7 @@ from ditto.api_server.middleware.error_envelope import (
     ERROR_CODE_PAYMENT_REPLAYED,
 )
 from ditto.api_server.upload_credits import upload_credits_payload
+from ditto.chain import HotkeyRegistration
 from ditto.chain.errors import ChainConnectionError, ExtrinsicNotFoundError
 from ditto.db.models import Agent, AgentStatus, EvaluationPayment, UploadCreditGrant
 from ditto.db.queries.submission_settings import effective_submission_settings
@@ -49,6 +50,16 @@ def _set_owners(chain, owners: dict[str, str]) -> None:
             raise ExtrinsicNotFoundError("no Owner entry")
         return owners[hotkey]
 
+    async def registration(hotkey: str, netuid: int, **_: object) -> HotkeyRegistration:
+        return HotkeyRegistration(
+            hotkey=hotkey,
+            netuid=netuid,
+            uid=1,
+            coldkey=owners.get(hotkey, "5StaleCache"),
+            snapshot_block=1,
+        )
+
+    chain.get_hotkey_registration = AsyncMock(side_effect=registration)
     chain.get_finalized_block = AsyncMock(
         return_value=SimpleNamespace(number=13579, hash="0xhead")
     )

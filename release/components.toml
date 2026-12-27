@@ -91,6 +91,7 @@ paths = [
   "ditto/api_models/name_claim.py",
   "ditto/api_models/retrieval.py",
   "ditto/api_models/upload.py",
+  "ditto/api_models/upload_credits.py",
 ]
 
 [components.miner_starter_kit]
