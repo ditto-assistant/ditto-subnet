@@ -9,8 +9,11 @@ name: Backfill Platform anti-copy fingerprints
 #
 # Rollout contract (see the script docstring): deploy first, run `dry-run` and
 # review the counts, then `apply`, then `apply` again as the catch-up pass for
-# uploads that landed meanwhile. Only fingerprint metadata changes; status,
-# scores, attribution and artifacts are never touched.
+# uploads that landed meanwhile. `dry-run` is a database count and takes seconds.
+# `apply` prints progress every 15 seconds and can be cancelled at any time: the
+# last step stops the process on the host, and the next run resumes. Only
+# fingerprint metadata changes; status, scores, attribution and artifacts are
+# never touched.
 
 on:
   workflow_dispatch:
@@ -32,8 +35,8 @@ jobs:
   backfill:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    # A full pass re-fingerprints every stored artifact. apply commits per
-    # batch and skips current rows, so a timed-out run resumes on re-dispatch.
+    # A full pass re-fingerprints every stored artifact. apply saves each row
+    # and skips current ones, so a timed-out run resumes on re-dispatch.
     timeout-minutes: 300
     environment: prod
     permissions:
@@ -91,7 +94,20 @@ jobs:
             fi
             sleep 20
           done
-          grep -E 'fingerprint backfill complete' /tmp/backfill.log >> "$GITHUB_STEP_SUMMARY" || true
+          grep -E 'fingerprint backfill (counts|complete)' /tmp/backfill.log >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Stop the backfill on the host
+        # Cancelling a run only drops its SSH session. The process on the host
+        # must be told to stop, or it would keep using the API server's CPU. The
+        # bracket keeps the pattern from matching this command itself.
+        if: cancelled()
+        run: |
+          gcloud compute ssh "$VM" \
+            --zone "$GCP_ZONE" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-flag="-T" \
+            --command "sudo -iu deploy bash -lc 'pkill -TERM -f \"[b]ackfill_reference_fingerprints.py\"; for i in \$(seq 60); do pgrep -f \"[b]ackfill_reference_fingerprints.py\" >/dev/null || { echo \"backfill stopped\"; exit 0; }; sleep 1; done; echo \"backfill still running\" >&2; exit 1'"
 
       - name: Remove this run's OS Login key
         if: always()
