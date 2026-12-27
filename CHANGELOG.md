@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.586.0 (2026-12-27)
+
+### Features
+
+- **platform**: Approve, mint and preview merged contributions at a zero share
+  ([#4033](https://github.com/ditto-assistant/ditto-subnet/pull/4033),
+  [`d8d1bb8`](https://github.com/ditto-assistant/ditto-subnet/commit/d8d1bb8de3834fb65af9e1c6be85c7568fef7142))
+
+
 ## v0.585.0 (2026-12-27)
 
 ### Features
