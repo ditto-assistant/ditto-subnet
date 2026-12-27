@@ -6,11 +6,36 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
-from ditto.api_models.popi import SLUG_PATTERN, TARGET_REPO_PATTERN, PopiImpactTier
+from ditto.api_models.popi import (
+    SLUG_PATTERN,
+    TARGET_REPO_PATTERN,
+    PopiCouncilVote,
+    PopiImpactTier,
+)
 
 PopiContributionStatus = Literal["blocked", "waiting", "ready"]
+PopiContributionDecisionKind = Literal["propose_tier", "approve", "reject"]
+
+PREVIEW_LABEL = "Preview, not paid"
+PREVIEW_NOTICE = (
+    "This bucket pays nothing. The numbers show what each contribution would have "
+    "received if the bucket had the pretend share below. They are not a promise and "
+    "nobody is owed them."
+)
+REGISTRATION_NOTICE = (
+    "PoPI pays only hotkeys registered on SN118. While a hotkey is not registered, "
+    "its share goes to the other registered PoPI miners, in every bucket. It is not "
+    "held back and is not paid later."
+)
 
 _Reason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=8)]
 _Terms = Annotated[
@@ -51,6 +76,49 @@ class PopiContributionTaskCloseRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reason: _Reason
+
+
+def contribution_mint_confirmation(slug: str) -> str:
+    """Exact phrase required to mint a contribution receipt."""
+    return f"MINT CONTRIBUTION RECEIPT {slug}"
+
+
+class PopiContributionDecisionRequest(BaseModel):
+    """Propose a tier, approve it, or reject the contribution.
+
+    ``check_id`` names the check the operator read, so a decision can never apply
+    to evidence that changed in the meantime.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: PopiContributionDecisionKind
+    check_id: UUID
+    tier: PopiImpactTier | None = None
+    reason: _Reason
+    # Proposals only. The tier must then be the one these votes agree on.
+    council_votes: Annotated[
+        list[PopiCouncilVote] | None, Field(min_length=2, max_length=9)
+    ] = None
+
+    @model_validator(mode="after")
+    def _consistent(self) -> PopiContributionDecisionRequest:
+        if (self.kind == "reject") != (self.tier is None):
+            raise ValueError("a tier goes with a proposal or approval only")
+        if self.council_votes is not None:
+            if self.kind != "propose_tier":
+                raise ValueError("council votes go with a tier proposal")
+            families = {vote.model_family.lower() for vote in self.council_votes}
+            if len(families) != len(self.council_votes):
+                raise ValueError("each council vote needs its own model family")
+        return self
+
+
+class PopiContributionMintRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tier: PopiImpactTier
+    confirmation: Annotated[str, Field(min_length=1, max_length=160)]
 
 
 class PopiContributionRegisterRequest(BaseModel):
@@ -121,6 +189,34 @@ class PopiContributionCheckView(BaseModel):
     evidence_sha256: str
 
 
+class PopiContributionDecisionView(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    decision_id: UUID
+    check_id: UUID
+    kind: PopiContributionDecisionKind
+    source: Literal["operator", "council"]
+    tier: PopiImpactTier | None = None
+    actor: str
+    reason: str
+    council_votes: list[PopiCouncilVote] | None = None
+    created_at: datetime
+
+
+class PopiContributionApprovalView(BaseModel):
+    """Where the contribution stands against the approver rule."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    rejected: bool = False
+    proposed_tier: PopiImpactTier | None = None
+    ditto_review_counts: bool = False
+    human_approvals: int = 0
+    human_approvals_required: int
+    rule: str
+    approved: bool = False
+
+
 class PopiContributionView(BaseModel):
     """Operator view of one pull request offered for one task."""
 
@@ -137,6 +233,12 @@ class PopiContributionView(BaseModel):
     registered_by: str
     registered_at: datetime
     latest_check: PopiContributionCheckView | None = None
+    approval: PopiContributionApprovalView
+    decisions: list[PopiContributionDecisionView] = Field(default_factory=list)
+    receipt_id: UUID | None = None
+    receipt_revoked: bool = False
+    # A receipt that a later check no longer supports.
+    receipt_needs_review: bool = False
 
 
 class PopiContributionPage(BaseModel):
@@ -146,3 +248,57 @@ class PopiContributionPage(BaseModel):
     count: int
     limit: int
     offset: int
+
+
+class PopiContributionPreviewEntry(BaseModel):
+    """What one merged pull request would have received. Nothing is owed."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    pr_url: str
+    pr_number: int
+    github_login: str
+    task_slug: str
+    task_title: str
+    tier: PopiImpactTier
+    tier_basis: Literal["proposed", "approved", "receipt"]
+    status: PopiContributionStatus
+    blockers: list[PopiContributionNote]
+    checked_at: datetime
+    merged_at: datetime
+    hold_ends_at: datetime | None = None
+    hotkey: str | None = None
+    # ``None`` when there is no linked hotkey or registration could not be read.
+    hotkey_registered: bool | None = None
+    active_credit: float
+    # After the per-person cap.
+    counted_credit: float
+    would_have_received_share: Annotated[
+        float,
+        Field(ge=0.0, le=1.0, description="Pretend fraction of the PoPI pool."),
+    ]
+
+
+class PopiContributionPreview(BaseModel):
+    """Public preview of the merged-contribution bucket."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    as_of: datetime
+    label: str = PREVIEW_LABEL
+    notice: str = PREVIEW_NOTICE
+    registration_notice: str = REGISTRATION_NOTICE
+    # The live share, 0 unless the owner funds the bucket.
+    paid_share_bps: int
+    preview_share_bps: int
+    policy_owner_confirmed: bool
+    agreement_published: bool
+    target_repos: list[str]
+    hold_days: int
+    max_active_credits_per_person: float
+    target_active_credits: float
+    tier_credits: dict[PopiImpactTier, float]
+    open_tasks: int
+    # Merged pull requests that no tier has been proposed for yet.
+    awaiting_tier: int
+    entries: list[PopiContributionPreviewEntry]

@@ -25,14 +25,12 @@ from ditto.api_models.popi import PopiContributionPolicy
 from ditto.api_models.popi_contributions import (
     PopiContributionCheckView,
     PopiContributionNote,
-    PopiContributionPage,
     PopiContributionRegisterRequest,
     PopiContributionStatus,
     PopiContributionTaskCloseRequest,
     PopiContributionTaskPage,
     PopiContributionTaskRequest,
     PopiContributionTaskView,
-    PopiContributionView,
     contribution_task_confirmation,
 )
 from ditto.api_server import popi as lane
@@ -176,24 +174,8 @@ def check_view(check: PopiContributionCheck) -> PopiContributionCheckView:
     )
 
 
-def contribution_view(
-    contribution: PopiContribution,
-    task: PopiContributionTask,
-    check: PopiContributionCheck | None,
-) -> PopiContributionView:
-    return PopiContributionView(
-        contribution_id=contribution.contribution_id,
-        task=task_view(task),
-        repo=contribution.repo,
-        pr_number=contribution.pr_number,
-        pr_url=f"https://github.com/{contribution.repo}/pull/{contribution.pr_number}",
-        github_user_id=contribution.github_user_id,
-        github_login=contribution.github_login,
-        pr_created_at=contribution.pr_created_at,
-        registered_by=contribution.registered_by,
-        registered_at=contribution.registered_at,
-        latest_check=check_view(check) if check is not None else None,
-    )
+def pr_url(contribution: PopiContribution) -> str:
+    return f"https://github.com/{contribution.repo}/pull/{contribution.pr_number}"
 
 
 async def latest_checks(
@@ -232,33 +214,6 @@ async def list_tasks(
     )
     return PopiContributionTaskPage(
         items=[task_view(row) for row in rows],
-        count=count or 0,
-        limit=limit,
-        offset=offset,
-    )
-
-
-async def list_contributions(
-    session: AsyncSession, *, limit: int, offset: int
-) -> PopiContributionPage:
-    rows = (
-        await session.execute(
-            select(PopiContribution, PopiContributionTask)
-            .join(
-                PopiContributionTask,
-                PopiContributionTask.task_id == PopiContribution.task_id,
-            )
-            .order_by(
-                PopiContribution.registered_at.desc(), PopiContribution.contribution_id
-            )
-            .limit(limit)
-            .offset(offset)
-        )
-    ).all()
-    checks = await latest_checks(session, [c.contribution_id for c, _ in rows])
-    count = await session.scalar(select(func.count()).select_from(PopiContribution))
-    return PopiContributionPage(
-        items=[contribution_view(c, t, checks.get(c.contribution_id)) for c, t in rows],
         count=count or 0,
         limit=limit,
         offset=offset,
@@ -333,7 +288,7 @@ async def register_contribution(
     github: GithubLinkClient,
     body: PopiContributionRegisterRequest,
     actor: str,
-) -> PopiContributionView:
+) -> UUID:
     """Record a pull request for a task that was published before it opened."""
     async with maker() as session:
         task = await session.get(PopiContributionTask, body.task_id)
@@ -369,10 +324,9 @@ async def register_contribution(
                     422, "the pull request was opened after the task closed"
                 )
             session.add(contribution)
-            await session.flush()
-            return contribution_view(contribution, current, None)
     except IntegrityError as exc:
         raise HTTPException(409, "this pull request is already registered") from exc
+    return contribution.contribution_id
 
 
 async def _pull(github: GithubLinkClient, repo: str, number: int) -> PullRequest:
@@ -398,8 +352,8 @@ async def check_contribution(
     chain: ChainClient,
     netuid: int,
     contribution_id: UUID,
-) -> PopiContributionView:
-    """Read every fact again and append the result.
+) -> UUID:
+    """Read every fact again, append the result and return its id.
 
     A provider that cannot answer is a 503 and writes nothing, so an outage never
     becomes a recorded verdict.
@@ -522,8 +476,7 @@ async def check_contribution(
             evidence_sha256=digest,
         )
         session.add(check)
-        await session.flush()
-        return contribution_view(contribution, task, check)
+    return check.check_id
 
 
 def _blockers(

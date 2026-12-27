@@ -20,7 +20,7 @@ import json
 import logging
 import math
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Final
@@ -88,6 +88,7 @@ from ditto.api_server import popi_impact
 from ditto.db.models import (
     Agent,
     GeneratorSubmission,
+    MinerGithubLink,
     PopiCapability,
     PopiEvaluation,
     PopiImpactRecord,
@@ -232,57 +233,123 @@ def _bucket_utilization(
     )
 
 
+# One (coldkey, GitHub account id) pair that belongs to the same person.
+ContributorLink = tuple[str, int]
+
+
+class ContributorPeople:
+    """Groups GitHub accounts and coldkeys that any link connects."""
+
+    def __init__(self, links: Iterable[ContributorLink] = ()) -> None:
+        self._parent: dict[tuple[str, str], tuple[str, str]] = {}
+        for coldkey, account in links:
+            self.join(coldkey, account)
+
+    def _find(self, node: tuple[str, str]) -> tuple[str, str]:
+        self._parent.setdefault(node, node)
+        while self._parent[node] != node:
+            self._parent[node] = self._parent[self._parent[node]]
+            node = self._parent[node]
+        return node
+
+    def join(self, coldkey: str, account: int) -> None:
+        self._parent[self._find(("github", str(account)))] = self._find(
+            ("coldkey", coldkey)
+        )
+
+    def of_account(self, account: int) -> tuple[str, str]:
+        return self._find(("github", str(account)))
+
+    def of_coldkey(self, coldkey: str) -> tuple[str, str]:
+        return self._find(("coldkey", coldkey))
+
+
+def tapered_credit(
+    tier: PopiImpactTier,
+    started_at: datetime,
+    *,
+    settings: PopiSettingsValues,
+    as_of: datetime,
+) -> float:
+    age_days = max(0.0, (_utc(as_of) - _utc(started_at)).total_seconds() / 86400)
+    return float(settings.tier_credits[tier]) * compute_taper(age_days, settings)
+
+
+def cap_credits(
+    held: Sequence[tuple[tuple[str, str], float]], *, cap: float
+) -> list[float]:
+    """Scale each ``(person, credit)`` so no person holds more than ``cap``."""
+    totals: dict[tuple[str, str], float] = {}
+    for person, credit in held:
+        totals[person] = totals.get(person, 0.0) + credit
+    return [
+        credit * min(1.0, cap / totals[person]) if credit > 0.0 else 0.0
+        for person, credit in held
+    ]
+
+
 def contribution_active_credits(
     receipts: Sequence[PopiReceipt],
     *,
     settings: PopiSettingsValues,
     as_of: datetime,
+    links: Iterable[ContributorLink] = (),
 ) -> dict[str, float]:
     """Tapered merged-contribution credits per hotkey, capped per person.
 
-    GitHub accounts and coldkeys that share a receipt are one person, however
-    many receipts connect them, so splitting work across keys does not raise the
-    cap. Credits over the cap are left out until older ones taper.
+    GitHub accounts and coldkeys that a receipt or a GitHub link connects are one
+    person, however long the chain, so splitting work across keys does not raise
+    the cap. Credits over the cap are left out until older ones taper.
     """
-    now_utc = as_of.astimezone(UTC) if as_of.tzinfo else as_of.replace(tzinfo=UTC)
-    parent: dict[tuple[str, str], tuple[str, str]] = {}
-
-    def find(node: tuple[str, str]) -> tuple[str, str]:
-        parent.setdefault(node, node)
-        while parent[node] != node:
-            parent[node] = parent[parent[node]]
-            node = parent[node]
-        return node
-
-    held: list[tuple[tuple[str, str], str, float]] = []
-    # Revoked receipts earn nothing but still show which keys are one person.
-    # The order is fixed so every reader sums the same floats alike.
-    for receipt in sorted(
+    people = ContributorPeople(links)
+    # A fixed order, so every reader sums the same floats alike.
+    ordered = sorted(
         (r for r in receipts if r.track == MERGED_CONTRIBUTION_TRACK),
         key=lambda r: (receipt_clock_start(r), str(r.receipt_id)),
-    ):
-        coldkey = ("coldkey", receipt.miner_coldkey)
-        account = ("github", str(receipt.contributor_github_user_id))
-        parent[find(account)] = find(coldkey)
-        if receipt.revoked_at is not None:
-            continue
-        started = receipt_clock_start(receipt)
-        age_days = max(0.0, (now_utc - started).total_seconds() / 86400.0)
-        tier: PopiImpactTier = receipt.impact_tier  # type: ignore[assignment]
-        credit = float(settings.tier_credits[tier]) * compute_taper(age_days, settings)
-        if credit > 0.0:
-            held.append((coldkey, receipt.miner_hotkey, credit))
-
-    totals: dict[tuple[str, str], float] = {}
-    for coldkey, _, credit in held:
-        person = find(coldkey)
-        totals[person] = totals.get(person, 0.0) + credit
-    cap = settings.contribution_policy.max_active_credits_per_person
+    )
+    for receipt in ordered:
+        # The database requires the account on every receipt of this track.
+        assert receipt.contributor_github_user_id is not None
+        people.join(receipt.miner_coldkey, receipt.contributor_github_user_id)
+    active = [r for r in ordered if r.revoked_at is None]
+    capped = cap_credits(
+        [
+            (
+                people.of_coldkey(receipt.miner_coldkey),
+                tapered_credit(
+                    receipt.impact_tier,  # type: ignore[arg-type]
+                    receipt_clock_start(receipt),
+                    settings=settings,
+                    as_of=as_of,
+                ),
+            )
+            for receipt in active
+        ],
+        cap=settings.contribution_policy.max_active_credits_per_person,
+    )
     credits: dict[str, float] = {}
-    for coldkey, hotkey, credit in held:
-        scale = min(1.0, cap / totals[find(coldkey)])
-        credits[hotkey] = credits.get(hotkey, 0.0) + credit * scale
+    for receipt, credit in zip(active, capped, strict=True):
+        if credit > 0.0:
+            hotkey = receipt.miner_hotkey
+            credits[hotkey] = credits.get(hotkey, 0.0) + credit
     return credits
+
+
+async def contributor_links(session: AsyncSession) -> list[ContributorLink]:
+    """Every verified link, revoked ones included: they still name one person."""
+    rows = await session.execute(
+        select(MinerGithubLink.coldkey, MinerGithubLink.github_user_id).distinct()
+    )
+    return sorted((coldkey, account) for coldkey, account in rows)
+
+
+async def paid_contributor_links(
+    session: AsyncSession, settings: PopiSettingsValues
+) -> list[ContributorLink]:
+    """The links the live fold needs: none, and no query, at a zero share."""
+    if settings.contribution_popi_share_bps == 0:
+        return []
+    return await contributor_links(session)
 
 
 def compute_popi_weights(
@@ -291,6 +358,7 @@ def compute_popi_weights(
     gate_evaluations: Sequence[PopiEvaluation],
     settings: PopiSettingsValues,
     as_of: datetime,
+    links: Iterable[ContributorLink] = (),
 ) -> PopiWeightComputation:
     """Deterministic, Sybil-proof lifetime PoPI/PoBI + Gate Slice weight fold.
 
@@ -383,7 +451,9 @@ def compute_popi_weights(
     gate_total = sum(gate_raw.values())
     pays_contributions = settings.contribution_popi_share_bps > 0
     contribution_raw = (
-        contribution_active_credits(receipts, settings=settings, as_of=now_utc)
+        contribution_active_credits(
+            receipts, settings=settings, as_of=now_utc, links=links
+        )
         if pays_contributions
         else {}
     )
@@ -1963,6 +2033,7 @@ async def build_weight_envelope(
             receipts=receipts,
             gate_evaluations=evals,
             settings=values,
+            links=await paid_contributor_links(session, values),
             as_of=ts,
         )
         weights = computed.weights
@@ -2006,6 +2077,7 @@ async def build_status(
         receipts=active_receipts,
         gate_evaluations=gate_evals,
         settings=values,
+        links=await paid_contributor_links(session, values),
         as_of=ts,
     )
 
@@ -2142,6 +2214,7 @@ async def build_public_tracks(
         receipts=active_receipts,
         gate_evaluations=gate_evals,
         settings=values,
+        links=await paid_contributor_links(session, values),
         as_of=ts,
     )
 

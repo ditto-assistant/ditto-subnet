@@ -213,6 +213,7 @@ async def fx(app, client, session_maker) -> Fixture:
     world, repo = World(app, client, session_maker), Repo()
     app.state.github_link.public_json = repo.get
     app.state.chain.get_subnet_owner_coldkey = AsyncMock(return_value="subnet-owner")
+    app.state.chain.get_recent_neurons = AsyncMock(return_value=[])
     return Fixture(world, repo)
 
 

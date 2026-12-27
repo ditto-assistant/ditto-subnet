@@ -975,6 +975,7 @@ async def _load_popi_context(
         receipts=active_receipts,
         gate_evaluations=gate_evals,
         settings=settings,
+        links=await popi_lane.paid_contributor_links(session, settings),
         as_of=now,
     )
     return PopiEmissionsContext(
