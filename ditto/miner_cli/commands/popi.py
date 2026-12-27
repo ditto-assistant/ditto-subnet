@@ -310,7 +310,7 @@ def _run_capabilities(args: argparse.Namespace) -> int:
     items: list[dict[str, Any]] = data.get("items") or []
     count = data.get("count", len(items))
     track_note = f" (track={args.track})" if args.track else ""
-    print(f"PoPI Shipped Capabilities{track_note}: {format_int(count)} total")
+    print(f"PoPI Capabilities{track_note}: {format_int(count)} total")
     if args.track in (None, "mac_runner_security"):
         print("")
         print(
@@ -326,7 +326,7 @@ def _run_capabilities(args: argparse.Namespace) -> int:
         )
         print("")
     if not items:
-        print("(no shipped capabilities found)")
+        print("(no capabilities found)")
         return 0
 
     rows = [
@@ -334,12 +334,13 @@ def _run_capabilities(args: argparse.Namespace) -> int:
             str(item.get("track") or "-"),
             str(item.get("slug") or "-"),
             str(item.get("title") or "-"),
+            str(item.get("state_label") or "Live"),
             short_ts(item.get("shipped_at")),
             str(item.get("blog_post_url") or "-"),
         ]
         for item in items
     ]
-    print(format_table(["TRACK", "SLUG", "TITLE", "SHIPPED", "BLOG"], rows))
+    print(format_table(["TRACK", "SLUG", "TITLE", "STATE", "SHIPPED", "BLOG"], rows))
     return 0
 
 
@@ -374,11 +375,14 @@ def _run_receipts(args: argparse.Namespace) -> int:
                 str(item.get("impact_tier") or "-"),
                 _fmt_num(item.get("current_effective_credit")),
                 label,
+                str(item.get("state_label") or "Live"),
                 short_ts(item.get("shipped_at")),
             ]
         )
     print(
-        format_table(["TRACK", "FEATURE", "TIER", "CREDIT", "IMPACT", "SHIPPED"], rows)
+        format_table(
+            ["TRACK", "FEATURE", "TIER", "CREDIT", "IMPACT", "STATE", "SHIPPED"], rows
+        )
     )
     for item in items:
         if item.get("impact_override_reason"):

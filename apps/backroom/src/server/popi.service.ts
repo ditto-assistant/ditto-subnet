@@ -4,6 +4,7 @@ import {
   listPopiEvaluationsInputSchema,
   listPopiImpactInputSchema,
   listPopiPendingCandidatesInputSchema,
+  listPopiReadyToRewardInputSchema,
   listPopiReceiptAuditInputSchema,
   listPopiReceiptsInputSchema,
   mintPopiReceiptInputSchema,
@@ -15,6 +16,7 @@ import {
   popiImpactPageSchema,
   popiImpactRowSchema,
   popiPendingCandidatePageSchema,
+  popiReadyToRewardPageSchema,
   popiReceiptAuditPageSchema,
   popiReceiptPageSchema,
   popiReceiptRowSchema,
@@ -282,6 +284,17 @@ export async function updatePopiReceipt(rawInput: unknown, actor: string) {
     },
   )
   return popiReceiptRowSchema.parse(payload)
+}
+
+export async function listPopiReadyToReward(rawInput: unknown = {}) {
+  const input = listPopiReadyToRewardInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    limit: String(input.limit),
+    offset: String(input.offset),
+  })
+  return popiReadyToRewardPageSchema.parse(
+    await platformAdminRequest(`${BASE}/ready-to-reward?${params}`),
+  )
 }
 
 export async function listPopiReceiptAudit(rawInput: unknown = {}) {

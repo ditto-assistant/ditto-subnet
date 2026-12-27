@@ -256,14 +256,32 @@ A later threshold change that leaves out `owner_confirmed` resets it to `false`.
 ### Minting an agent receipt
 
 1. Find the accepted evaluation with `list_popi_evaluations` and note its `evaluation_id`.
-2. Run the on/off test on the build that will ship. Commit to the question set before the run.
+2. Run the on/off test on the build you plan to ship. It does not have to be merged. Commit to the question set before the run.
 3. Call `record_popi_impact` with `evaluation_id`, `feature_slug`, `metric`, `sample_size`, `off_value`, `on_value`, the interval, `eval_set_commitment`, `code_revision`, and `confirmation: "RECORD POPI IMPACT <feature_slug>"`. Values are fractions, so 2 points is `0.02`. Add `blind_comparison` counts if a comparison was run.
 4. Read `outcome` and `mintable` in the response. `outcome_detail` says which rule decided it.
-5. If `mintable` is `true`, call `mint_popi_receipt` with the same `submission_id`, `source_sha256` and `feature_slug`. Platform finds the record itself.
+5. If `mintable` is `true`, open **Ready to reward** in Backroom, or call `list_popi_ready_to_reward`. Each item has the mint request filled in. Rewrite the title and summary in plain words, then confirm with `MINT POPI RECEIPT <feature_slug>`. Nothing is minted automatically.
 
 To correct a record or measure a fixed feature again, call `record_popi_impact` with `supersedes_id` set to the current record and a `correction_reason`. The old record stays, and the newest one decides. `list_popi_impact` shows the full history.
 
 A record must also meet the thresholds in force on the day of minting.
+
+### Shipping details
+
+`blog_post_url`, `private_merge_attestation_sha` and `shipped_at` are optional when minting. Leave them out until they are real. Placeholders are refused.
+
+| State | When | Meaning |
+|---|---|---|
+| Improvement confirmed | No merge proof, no shipped date | The miner is paid. The feature is not merged |
+| Merged | Merge proof only | The code is merged but may be switched off |
+| Live | `shipped_at` is set | Users have it |
+
+Add, correct or clear them with `update_popi_receipt`. Pass `expectedVersion` from `list_popi_receipts`, a `reason`, and `confirmation: "UPDATE POPI RECEIPT <receipt_id>"`. A field left out is kept, and `null` clears it. Nothing else on a receipt can be updated.
+
+**Payout clock.** The taper counts from `taper_started_at`, which is set when the receipt is minted. A database trigger refuses any change to it. Receipts minted before 2026-12-27 keep the date they already tapered from.
+
+**Receipt log.** Every mint, update and revocation is added to `popi_receipt_audit`, which is append-only. `GET /api/v1/public/popi/receipt-audit` and the PoPI page show it with your reason but not your email. Private repo names and commit hashes are removed from the public text, but still write reasons for the public.
+
+**Catalog.** The feature enters the catalog at mint in the same state as the receipt. The public list shows live features only, unless `include_unshipped=true` is passed. The council reads every state, so a copy is rejected before the original ships. Revoking a receipt that was never merged frees its feature again. Security fixes that are not merged are left out of both.
 
 ### Overrides
 

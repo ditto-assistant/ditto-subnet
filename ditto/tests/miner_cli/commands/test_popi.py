@@ -249,7 +249,7 @@ def test_popi_capabilities_filter_and_json(capsys: pytest.CaptureFixture[str]) -
     rc = cli_main(["popi", "capabilities", "--track", "agent"])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "PoPI Shipped Capabilities (track=agent): 1 total" in out
+    assert "PoPI Capabilities (track=agent): 1 total" in out
     assert "episodic-memory-rerank" in out
     assert "https://heyditto.ai/blog/episodic-memory-rerank" in out
     assert _FakePopiClient.calls == [
@@ -331,7 +331,7 @@ def test_api_client_popi_methods_http_transport() -> None:
     )
     assert seen[1] == (
         "GET",
-        "https://api.example.test/api/v1/public/popi/capabilities?limit=50&offset=0&track=agent",
+        "https://api.example.test/api/v1/public/popi/capabilities?limit=50&offset=0&include_unshipped=true&track=agent",
     )
     assert seen[2] == (
         "GET",

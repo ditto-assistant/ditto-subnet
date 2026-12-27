@@ -4573,6 +4573,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/popi/ready-to-reward": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Popi Ready To Reward
+         * @description Accepted evaluations with a qualifying impact record and a mint draft.
+         */
+        get: operations["list_popi_ready_to_reward_api_v1_admin_popi_ready_to_reward_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/popi/receipt-audit": {
         parameters: {
             query?: never;
@@ -44083,6 +44103,34 @@ export interface components {
             total_weight: number;
         };
         /**
+         * PopiMintDraft
+         * @description A mint request filled in from an evaluation and its impact record.
+         */
+        PopiMintDraft: {
+            council_verdict: components["schemas"]["PopiCouncilVerdictSummary"];
+            /** Feature Slug */
+            feature_slug: string;
+            /** Feature Summary */
+            feature_summary: string;
+            /** Feature Title */
+            feature_title: string;
+            /** Impact Tier */
+            impact_tier?: ("T1" | "T2" | "T3") | null;
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Submission Id */
+            submission_id: string;
+            /**
+             * Track
+             * @enum {string}
+             */
+            track: "agent" | "generator" | "mac_runner_security";
+        };
+        /**
          * PopiNetProfitMetrics
          * @description Fully-loaded net profit after prorated fixed infrastructure costs.
          */
@@ -44440,6 +44488,39 @@ export interface components {
             tracks_by_id: {
                 [key: string]: components["schemas"]["PopiPublicTrackManifest"];
             };
+        };
+        /** PopiReadyToRewardItem */
+        PopiReadyToRewardItem: {
+            /** Catalog State */
+            catalog_state?: ("confirmed" | "merged" | "live") | null;
+            /** Confirmation */
+            confirmation: string;
+            /**
+             * Evaluated At
+             * Format: date-time
+             */
+            evaluated_at: string;
+            /**
+             * Evaluation Id
+             * Format: uuid
+             */
+            evaluation_id: string;
+            impact: components["schemas"]["PopiImpactRecordRow"];
+            mint_request: components["schemas"]["PopiMintDraft"];
+        };
+        /**
+         * PopiReadyToRewardPage
+         * @description Accepted evaluations with a qualifying impact record and no receipt.
+         */
+        PopiReadyToRewardPage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["PopiReadyToRewardItem"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
         };
         /** PopiReceiptAuditPage */
         PopiReceiptAuditPage: {
@@ -72771,6 +72852,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PopiPendingCandidatePage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_popi_ready_to_reward_api_v1_admin_popi_ready_to_reward_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PopiReadyToRewardPage"];
                 };
             };
             /** @description Validation Error */

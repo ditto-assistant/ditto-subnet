@@ -983,6 +983,7 @@ describe('Backroom MCP tools', () => {
         'mint_popi_receipt',
         'update_popi_receipt',
         'list_popi_receipt_audit',
+        'list_popi_ready_to_reward',
         'get_mac_compute_status',
         'get_mac_compute_settings',
         'list_mac_compute_nodes',

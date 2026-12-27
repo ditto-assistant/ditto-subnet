@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, within } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { refreshAllEndpoints } from "../data/useEndpoint";
@@ -7,6 +7,7 @@ import type {
   PopiCapabilityPage,
   PopiEvaluationPage,
   PopiPublicLeaderboardResponse,
+  PopiReceiptAuditPage,
   PopiReceiptPage,
 } from "../types/popi";
 import { PopiPage } from "./PopiPage";
@@ -180,6 +181,25 @@ const SAMPLE_EVALUATION: PopiEvaluationPage = {
   offset: 0,
 };
 
+const SAMPLE_LOG: PopiReceiptAuditPage = {
+  items: [
+    {
+      id: 2,
+      receipt_id: "11111111-1111-1111-1111-111111111111",
+      receipt_version: 2,
+      action: "update",
+      changes: [{ field: "shipped_at", old: null, new: "2026-12-10T12:00:00+00:00" }],
+      reason: "The feature is on for everyone",
+      operator_role: "operator",
+      backfilled: false,
+      created_at: "2026-12-10T12:05:00Z",
+    },
+  ],
+  count: 1,
+  limit: 25,
+  offset: 0,
+};
+
 function mockStandardEndpoints(boardOverrides: Partial<PopiPublicLeaderboardResponse> = {}): void {
   vi.mocked(getJSON).mockImplementation(async (path: string) => {
     if (path.startsWith("/public/popi/leaderboard")) {
@@ -187,6 +207,9 @@ function mockStandardEndpoints(boardOverrides: Partial<PopiPublicLeaderboardResp
     }
     if (path.startsWith("/public/popi/receipts")) {
       return SAMPLE_RECEIPTS;
+    }
+    if (path.startsWith("/public/popi/receipt-audit")) {
+      return SAMPLE_LOG;
     }
     if (path.startsWith("/public/popi/capabilities")) {
       return SAMPLE_CAPABILITIES;
@@ -762,6 +785,39 @@ describe("PopiPage", () => {
       "Improvement confirmed",
     );
     expect(screen.queryByRole("link", { name: /Public writeup/ })).not.toBeInTheDocument();
-    expect(screen.queryByText(/^Live /)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Live .*ago$/)).not.toBeInTheDocument();
+  });
+
+  it("shows the receipt log and keeps rewarded features apart from shipped ones", async () => {
+    mockStandardEndpoints();
+    const base = vi.mocked(getJSON).getMockImplementation()!;
+    vi.mocked(getJSON).mockImplementation(async (path: string) =>
+      path.startsWith("/public/popi/capabilities")
+        ? {
+            ...SAMPLE_CAPABILITIES,
+            items: [
+              SAMPLE_CAPABILITIES.items[0]!,
+              {
+                ...SAMPLE_CAPABILITIES.items[1]!,
+                state: "confirmed",
+                state_label: "Improvement confirmed",
+                blog_post_url: null,
+                shipped_at: null,
+              },
+            ],
+          }
+        : base(path),
+    );
+    render(() => <PopiPage />);
+    const log = within(await screen.findByRole("region", { name: "Receipt log" }));
+    expect(await log.findByText("The feature is on for everyone")).toBeInTheDocument();
+    expect(log.getByText(/Live since: not set → 2026-12-10/)).toBeInTheDocument();
+
+    const heading = await screen.findByRole("heading", { name: "Rewarded, not live yet" });
+    const rewarded = within(heading.nextElementSibling as HTMLElement);
+    expect(rewarded.getByText("Multi-Hop Calendar Challenge Pack")).toBeInTheDocument();
+    expect(rewarded.getByText("Improvement confirmed")).toBeInTheDocument();
+    expect(rewarded.queryByText("Episodic Memory Reranker")).not.toBeInTheDocument();
+    expect(rewarded.queryByText(/^Shipped/)).not.toBeInTheDocument();
   });
 });

@@ -93,7 +93,7 @@ const CONTENT: Record<DocsSection, Omit<DocsSectionContent, "id">> = {
         title: "What SN118 pays for",
         nodes: [
           p(
-            "SN118 pays miners for improvements that ship. An agent, a benchmark generator, or a mac-runner security fix earns a **receipt** when Ditto accepts it and ships it. The receipt then earns a share of miner emission that shrinks slowly with age. This is Proof of Product Improvement (PoPI). For benchmark work it is called Proof of Benchmark Improvement (PoBI).",
+            "SN118 pays miners for confirmed improvements. An agent, a benchmark generator, or a mac-runner security fix earns a **receipt** once Ditto accepts it and confirms that it helps. You do not wait for it to ship. The receipt then earns a share of miner emission that shrinks slowly with age. This is Proof of Product Improvement (PoPI). For benchmark work it is called Proof of Benchmark Improvement (PoBI).",
           ),
           live("popi-status", "mode enforce hybrid shadow off burn receipts capabilities live"),
           ul(
@@ -125,7 +125,7 @@ const CONTENT: Record<DocsSection, Omit<DocsSectionContent, "id">> = {
         title: "The gate slice",
         nodes: [
           p(
-            "The gate slice pays for recent research that has not shipped yet. It is shared equally between the owners who hold a slot.",
+            "The gate slice pays for recent research that has no receipt yet. It is shared equally between the owners who hold a slot.",
           ),
           live("gate", "gate slice rolling window days floor stage-1"),
           ul(
@@ -150,6 +150,9 @@ const CONTENT: Record<DocsSection, Omit<DocsSectionContent, "id">> = {
         title: "How a receipt tapers",
         nodes: [
           p("A receipt keeps earning for life. Its credit falls with age and has no end date."),
+          p(
+            "Age counts from the day the receipt is created. Merging, shipping, or adding a write-up later never moves that date and never changes a payout.",
+          ),
           live("taper", "taper power law tau half life decay royalty curve age days"),
         ],
       },
@@ -237,7 +240,7 @@ const CONTENT: Record<DocsSection, Omit<DocsSectionContent, "id">> = {
         "faq-burn",
         "Why is part of the miner share burned?",
         p(
-          "An unfilled bucket means there was not enough shipped work to earn it. Burning it avoids overpaying the few receipts that exist. The burn falls as buckets fill.",
+          "An unfilled bucket means there was not enough rewarded work to earn it. Burning it avoids overpaying the few receipts that exist. The burn falls as buckets fill.",
         ),
       ),
     ],
@@ -252,13 +255,26 @@ const CONTENT: Record<DocsSection, Omit<DocsSectionContent, "id">> = {
         title: "From upload to receipt",
         nodes: [
           ol(
-            "**Check prior art.** Make sure the feature has not shipped already.",
+            "**Check prior art.** Make sure the feature has not shipped or been rewarded already.",
             "**Upload.** Your agent is built, safety-checked, and scored on DittoBench.",
             "**Stage-1.** The finalized score must meet the quality floor.",
             "**Council.** Independent models grade your diff without seeing each other's votes.",
-            "**Ship.** Ditto builds accepted work into the product.",
             "**Measure.** An on/off test must show that the feature helps.",
-            "**Receipt.** The receipt is published with a public writeup and starts to earn.",
+            "**Receipt.** Once the improvement is confirmed, the receipt is published and starts to earn.",
+            "**Ship.** Ditto merges the feature, turns it on, and publishes a write-up. The receipt shows each step.",
+          ),
+          {
+            kind: "table",
+            caption: "What a receipt's state means",
+            head: ["State", "Meaning"],
+            rows: [
+              ["Improvement confirmed", "You are being paid. The feature is not merged yet."],
+              ["Merged", "The code is in the product but may still be switched off."],
+              ["Live", "The feature is on, with a shipped date."],
+            ],
+          },
+          p(
+            "The state does not change your pay. Every mint, update, and revocation is in the public receipt log on the [PoPI page](/popi).",
           ),
         ],
       },
@@ -277,12 +293,12 @@ const CONTENT: Record<DocsSection, Omit<DocsSectionContent, "id">> = {
         title: "Check prior art first",
         nodes: [
           p(
-            "Read the Shipped Capabilities catalog before you build. It lists what HeyDitto already has, and the council uses the same list. It is also on the [PoPI page](/popi).",
+            "Read the capability catalog before you build. It lists what HeyDitto already has and what has been rewarded but is not live yet. The council uses the same list and rejects copies of both. It is also on the [PoPI page](/popi).",
           ),
           {
             kind: "code",
-            label: "List shipped agent capabilities",
-            text: `uv run ditto popi capabilities --track agent\ncurl -fsSL '${API}/popi/capabilities?track=agent'`,
+            label: "List shipped and rewarded agent features",
+            text: `uv run ditto popi capabilities --track agent\ncurl -fsSL '${API}/popi/capabilities?track=agent&include_unshipped=true'`,
           },
         ],
       },
@@ -297,7 +313,7 @@ const CONTENT: Record<DocsSection, Omit<DocsSectionContent, "id">> = {
             "**Mechanism:** what is new, in one or two sentences.",
             "**Location:** the files and functions that implement it.",
             "**Why it generalizes:** which real user problem it solves, beyond the benchmark.",
-            "**Prior art:** the closest shipped capability, and how yours differs.",
+            "**Prior art:** the closest catalog entry, and how yours differs.",
           ),
           p(
             "Code comments are removed before the council sees the diff, so explain the mechanism here. Text that tries to instruct the judges is ignored.",
@@ -332,7 +348,7 @@ uv run ditto popi status <agent-id>`,
             "Independent model families each grade the submission **blind**: no judge sees another judge's vote. Each gives 1 to 5 for three things.",
           ),
           ul(
-            "`novelty`: is the mechanism new compared with shipped capabilities?",
+            "`novelty`: is the mechanism new compared with the catalog?",
             "`generalizability`: does it help real users, or only this benchmark?",
             "`product_fit`: can it ship in HeyDitto?",
           ),
@@ -374,7 +390,7 @@ uv run ditto popi status <agent-id>`,
             rows: [
               [
                 "`ALREADY_SHIPPED_IN_PRODUCT`",
-                "It duplicates a shipped capability.",
+                "It duplicates a feature that has shipped or was already rewarded.",
                 "Read the cited capability and build something it does not do.",
               ],
               [
@@ -405,7 +421,7 @@ uv run ditto popi status <agent-id>`,
         "faq-no-receipt",
         "My agent scores well. Why is there no receipt?",
         p(
-          "Look up your submission ID on the [PoPI page](/popi) or run `uv run ditto popi status <agent-id>`. It is either still waiting for the council, rejected with a code, or accepted and waiting to ship and be measured.",
+          "Look up your submission ID on the [PoPI page](/popi) or run `uv run ditto popi status <agent-id>`. It is either still waiting for the council, rejected with a code, or accepted and waiting for its on/off test.",
         ),
       ),
       faq(
@@ -659,22 +675,22 @@ uv run ditto link-github status`,
 
   "attribution-and-appeals": {
     title: "Attribution and appeals",
-    summary: "How a shipped improvement is credited to a miner, and how to ask for a review.",
+    summary: "How an improvement is credited to a miner, and how to ask for a review.",
     blocks: [
       {
         id: "how-attribution-works",
         title: "How attribution is decided",
         nodes: [
           p(
-            "Credit goes to the **earliest clean, non-overfit implementation** that Ditto audited and merged into the product. Three facts establish it.",
+            "Credit goes to the **earliest clean, non-overfit implementation** that Ditto audited and confirmed. Three facts establish it.",
           ),
           ol(
             "**Upload time.** Platform records when each submission arrived.",
             "**`source_sha256`.** The hash fixes the exact bytes you uploaded. It cannot be changed later, and it proves what you had without showing it.",
-            "**The merged mechanism.** Maintainers compare the shipped code with the submissions that contain the same mechanism.",
+            "**The confirmed mechanism.** Maintainers compare the tested code with the submissions that contain the same mechanism.",
           ),
           p(
-            "Each receipt names the hotkey, the submission ID, and the `source_sha256`. It links a public writeup and carries a `private_merge_attestation_sha`. That hash commits Ditto to one private merge without showing private code.",
+            "Each receipt names the hotkey, the submission ID, and the `source_sha256`. A public writeup and a `private_merge_attestation_sha` are added when they exist. That hash commits Ditto to one private merge without showing private code.",
           ),
         ],
       },
@@ -878,11 +894,15 @@ uv run ditto link-github status`,
               ],
               [
                 "[`/popi/capabilities`](/api/v1/public/popi/capabilities)",
-                "Shipped Capabilities, the prior-art catalog.",
+                "Shipped features. Add `include_unshipped=true` for rewarded ones that are not live yet. Security fixes that are not merged are left out.",
               ],
               [
                 "[`/popi/receipts`](/api/v1/public/popi/receipts)",
-                "Active receipts with miner, hash, writeup, and credit.",
+                "Active receipts with miner, hash, state, writeup, and credit.",
+              ],
+              [
+                "[`/popi/receipt-audit`](/api/v1/public/popi/receipt-audit)",
+                "Every mint, update, and revocation of a receipt, newest first.",
               ],
               [
                 "`/popi/evaluations/{submission_id}`",
