@@ -334,8 +334,8 @@ The host stores no GitHub token or CI SSH private key. Inspect the last accepted
 descriptor and timer state without printing a secret:
 
 ```bash
-sudo systemctl status ditto-screener-fleet-auto-update.timer
-sudo systemctl status ditto-screener-fleet-auto-update.service
+systemctl status --no-pager ditto-screener-fleet-auto-update.timer
+systemctl status --no-pager ditto-screener-fleet-auto-update.service
 sudo sed -n 's/^\(DESCRIPTOR\|REVISION\|VERSION\|UPDATED_AT\)=/\1=/p' \
   /var/lib/ditto-screener-fleet/updater/managed-release.env
 ```

@@ -43,10 +43,11 @@
     comment: "Ditto Deploy"
     password: "*"  # disabled password
 
-- name: Ensure team members exist with sudo + ditto group
+# systemd-journal lets members run journalctl and systemctl status without sudo.
+- name: Ensure team members exist with sudo, ditto and journal groups
   ansible.builtin.user:
     name: "{{ item }}"
-    groups: "{{ [deploy_group | default('ditto'), 'sudo'] }}"
+    groups: "{{ [deploy_group | default('ditto'), 'sudo', 'systemd-journal'] }}"
     shell: /bin/bash
     state: present
     create_home: true
@@ -74,23 +75,13 @@
   loop_control:
     label: "{{ item.0.key }}"
 
+# The deploy account runs the internet-facing services and needs no root command,
+# so it is excluded although it is in the ditto group.
 - name: Ensure team sudoers grant
-  ansible.builtin.copy:
+  ansible.builtin.template:
+    src: ditto-team.sudoers.j2
     dest: /etc/sudoers.d/ditto-team
     owner: root
     group: root
     mode: "0440"
     validate: /usr/sbin/visudo -cf %s
-    content: |
-      # Managed by infra/ansible/roles/base. Edits here are wiped on next run.
-      # Service management without password
-      %ditto ALL=(ALL) NOPASSWD: /bin/systemctl restart ditto-*
-      %ditto ALL=(ALL) NOPASSWD: /bin/systemctl stop ditto-*
-      %ditto ALL=(ALL) NOPASSWD: /bin/systemctl start ditto-*
-      %ditto ALL=(ALL) NOPASSWD: /bin/systemctl status ditto-*
-      %ditto ALL=(ALL) NOPASSWD: /bin/systemctl daemon-reload
-      %ditto ALL=(ALL) NOPASSWD: /bin/systemctl reload caddy
-      %ditto ALL=(ALL) NOPASSWD: /bin/journalctl *
-
-      # Switch to deploy user
-      %ditto ALL=(deploy) NOPASSWD: ALL

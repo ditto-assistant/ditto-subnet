@@ -62,6 +62,55 @@ base_team_members: "{{ team_members | default(['peyton', 'omar', 'nick', 'nickan
 # something a later converge re-asserts.
 base_team_ssh_keys: "{{ team_ssh_keys | default({}) }}"
 
+# Units a team member may start, stop or restart as root without a password.
+# sudoers has no unit wildcard on purpose: `ditto-*` there also matches spaces, so
+# it accepted extra units and options. Add new units here. Guards and units that
+# need a separate approval are listed as excluded in infra/ansible/tests/test_team_sudoers.py.
+# A plain name also covers `<name>.service`.
+base_team_units:
+  - ditto-cathedral-eval
+  - ditto-coding-executor-artifact-canary
+  - ditto-coding-executor-mtls-transport
+  - ditto-coding-executor-scorer
+  - ditto-cpm-scorer
+  - ditto-cpm-scorer-auto-update
+  - ditto-cpm-scorer-auto-update.timer
+  - ditto-generator-scorer
+  - ditto-generator-scorer-auto-update
+  - ditto-generator-scorer-auto-update.timer
+  - ditto-platform-logrotate
+  - ditto-platform-logrotate.timer
+  - ditto-postgres-backup
+  - ditto-postgres-backup.timer
+  - ditto-postgres-disk-probe
+  - ditto-postgres-disk-probe.timer
+  - ditto-postgres-log-gc
+  - ditto-postgres-log-gc.timer
+  - ditto-pylon
+  - ditto-screener
+  - ditto-screener-cache-gc
+  - ditto-screener-cache-gc.timer
+  - ditto-screener-capacity
+  - ditto-screener-enroll
+  - ditto-screener-fleet-agent
+  - ditto-screener-fleet-auto-update
+  - ditto-screener-fleet-auto-update.timer
+  - ditto-screener-idle-shutdown
+  - ditto-screener-idle-shutdown.timer
+  - ditto-screener-source-review-secret
+  - ditto-screener-source-review-secret.timer
+  # One instance, 1-99. A bracket matches exactly one character.
+  - ditto-screener-worker@[1-9]
+  - ditto-screener-worker@[1-9][0-9]
+  - ditto-validator
+  - ditto-validator-stack-auto-update
+  - ditto-validator-stack-auto-update.timer
+  - ditto-validator-stack-prefetch
+  - ditto-validator-stack-prefetch.timer
+  - ditto-validator-stack-updater-refresh
+  - ditto-validator-stack-updater-refresh.timer
+  - ditto-worker
+
 # SSH hardening (matches scripts/dittobox/bootstrap.sh sshd_config.d/ditto.conf).
 base_ssh_allow_users: "{{ base_team_members + ['deploy'] }}"
 
