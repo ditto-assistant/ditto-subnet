@@ -65,7 +65,7 @@ def upgrade() -> None:
     op.create_index(
         "popi_reward_decisions_submission_idx",
         "popi_reward_decisions",
-        ["track", "submission_id", "id"],
+        ["submission_id", "id"],
     )
     op.execute(
         """CREATE FUNCTION guard_popi_reward_decisions_append_only()

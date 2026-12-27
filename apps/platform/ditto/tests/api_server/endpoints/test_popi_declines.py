@@ -231,6 +231,33 @@ async def test_one_declined_feature_does_not_hide_the_other(api: AsyncClient) ->
     assert (await _mint(api, ACUITY)).status_code == 201
 
 
+async def test_an_unrelated_feature_cannot_be_declined(api: AsyncClient) -> None:
+    ev = await _evaluate(api)
+    unmeasured = await _decide(api, ev, "decline", "typo")
+    assert unmeasured.status_code == 409
+    assert "decline the whole submission" in unmeasured.text
+    for slug in (ACUITY, LEDGER):
+        await _measure(api, ev, slug)
+    assert (await _mint(api, ACUITY)).status_code == 201
+    wrong = await _decide(api, ev, "decline", "typo")
+    assert wrong.status_code == 409
+    assert LEDGER in wrong.text
+    [shown] = (await api.get(f"{PUBLIC}/evaluations/{SUB}")).json()["items"]
+    assert shown["not_rewarded"] == []
+    assert (await _decide(api, ev, "decline", LEDGER)).status_code == 200
+
+
+async def test_the_unmeasured_rest_of_a_paid_submission_can_be_declined(
+    api: AsyncClient,
+) -> None:
+    ev = await _evaluate(api)
+    await _measure(api, ev, ACUITY)
+    assert (await _mint(api, ACUITY)).status_code == 201
+    done = await _decide(api, ev, "decline", LEDGER)
+    assert done.status_code == 200, done.text
+    assert (await _mint(api, LEDGER)).status_code == 409
+
+
 async def test_the_miner_sees_the_public_reason_only(api: AsyncClient) -> None:
     ev = await _evaluate(api)
     await _decide(api, ev, "decline")

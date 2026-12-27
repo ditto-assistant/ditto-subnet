@@ -2099,8 +2099,48 @@ async def _require_declinable(
         )
     elif slug in rewarded:
         problem = "this feature has a receipt; revoke the receipt instead"
+    elif slug is not None:
+        problem = await _unknown_feature(session, ev, slug, rewarded, decisions)
     if problem is not None:
         raise HTTPException(status_code=409, detail=problem)
+
+
+async def _unknown_feature(
+    session: AsyncSession,
+    ev: PopiEvaluation,
+    slug: str,
+    rewarded: set[str],
+    decisions: RewardDecisions,
+) -> str | None:
+    """Say why ``slug`` cannot be a feature of this submission, if so.
+
+    Only impact records name features before a receipt does. The unpaid rest of a
+    partly paid submission may never have been measured, so it is accepted once no
+    measured feature is waiting that the operator could have meant instead.
+    """
+    measured: set[str] = set()
+    if ev.track == "agent":
+        measured = set(
+            await session.scalars(
+                select(PopiImpactRecord.feature_slug).where(
+                    PopiImpactRecord.submission_id == ev.submission_id
+                )
+            )
+        )
+    if slug in measured:
+        return None
+    waiting = sorted(s for s in measured - rewarded if not decisions.blocks(s))
+    if waiting:
+        return (
+            "no impact record of this submission has this feature_slug; "
+            f"features waiting for a decision: {', '.join(waiting)}"
+        )
+    if not rewarded:
+        return (
+            "this submission has no feature with this slug; leave feature_slug out "
+            "to decline the whole submission"
+        )
+    return None
 
 
 async def load_active_gate_evaluations(

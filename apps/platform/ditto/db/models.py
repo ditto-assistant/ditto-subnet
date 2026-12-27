@@ -19331,7 +19331,7 @@ class PopiRewardDecision(Base):
             "operator_proof IN ('verified', 'missing', 'invalid', 'unavailable')",
             name="popi_reward_decisions_operator_proof_check",
         ),
-        Index("popi_reward_decisions_submission_idx", "track", "submission_id", "id"),
+        Index("popi_reward_decisions_submission_idx", "submission_id", "id"),
     )
 
 

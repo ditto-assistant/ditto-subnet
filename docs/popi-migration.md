@@ -294,7 +294,7 @@ When accepted work will not be rewarded, record that with `decide_popi_reward`. 
 }
 ```
 
-- **Scope.** Without `featureSlug`, the whole submission is declined. With it, only that feature is, and the slug is added at the end of the confirmation. Use the slug on the impact record. Once one feature has a receipt, only the others can be declined, one by one.
+- **Scope.** Without `featureSlug`, the whole submission is declined. With it, only that feature is, and the slug is added at the end of the confirmation. Use the slug on the impact record. A slug without one is accepted only for the rest of a partly paid submission, when no measured feature is still waiting. Once one feature has a receipt, only the others can be declined, one by one.
 - **Effect.** The work leaves **Ready to reward** and `accepted_unminted_count`, and minting it returns 409. `accepted_declined_count` counts submissions declined as a whole. The public evaluation shows "Not rewarded" with the public reason.
 - **What stays the same.** The council's verdict and votes, the score, the gate slice, every receipt and the catalog. A decline belongs to one submission, so a later version starts fresh.
 - **Undo.** Use `"action": "undo"` without `publicReason`, and `UNDO POPI DECLINE <evaluation_id>`. Both steps stay in the append-only log, shown as `reward_decisions` in `list_popi_evaluations`.

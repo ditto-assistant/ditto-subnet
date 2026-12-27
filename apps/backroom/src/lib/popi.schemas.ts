@@ -342,6 +342,10 @@ export const decidePopiRewardInputSchema = z
     confirmation: z.string().min(1).max(256),
   })
   .strict()
+  .refine((input) => (input.action === 'decline') === (input.publicReason !== undefined), {
+    path: ['publicReason'],
+    message: 'publicReason is required to decline and must be left out to undo',
+  })
 
 export const upsertPopiCapabilityInputSchema = z
   .object({

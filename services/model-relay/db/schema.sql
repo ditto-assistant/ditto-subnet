@@ -17383,7 +17383,7 @@ CREATE INDEX popi_receipts_track_shipped_idx ON public.popi_receipts USING btree
 -- Name: popi_reward_decisions_submission_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX popi_reward_decisions_submission_idx ON public.popi_reward_decisions USING btree (track, submission_id, id);
+CREATE INDEX popi_reward_decisions_submission_idx ON public.popi_reward_decisions USING btree (submission_id, id);
 
 
 --
