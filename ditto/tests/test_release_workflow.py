@@ -1129,7 +1129,8 @@ def test_compat_channel_is_automatically_published_for_frozen_updaters() -> None
     assert 'candidate="$STACK_REPOSITORY:candidate-compat-$COMPATIBILITY_EPOCH"' in (
         staging
     )
-    assert 'test "$staged" = "$STACK_DIGEST"' in staging
+    # The script fails the job unless the tag resolves to exactly this digest.
+    assert 'verify-image-tag.sh "$candidate" "$STACK_DIGEST"' in staging
     assert jobs["stage-stack-release"]["needs"] == [
         "plan",
         "release",
@@ -1139,7 +1140,7 @@ def test_compat_channel_is_automatically_published_for_frozen_updaters() -> None
     assert "smoke-validator-arm64" in jobs["promote-stack-release"]["needs"]
     assert "stage-stack-release" in jobs["promote-stack-release"]["needs"]
     assert '--tag "$STACK_REPOSITORY:compat-$COMPATIBILITY_EPOCH"' in promotion
-    assert 'test "$promoted" = "$STACK_DIGEST"' in promotion
+    assert 'verify-image-tag.sh "$STACK_REPOSITORY:$tag" "$STACK_DIGEST"' in promotion
 
 
 def test_frozen_updater_descriptor_uses_direct_platform_manifests() -> None:
