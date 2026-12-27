@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.594.0 (2026-12-27)
+
+### Chores
+
+- **infra**: Require verified operators on production PoPI writes
+  ([#4049](https://github.com/ditto-assistant/ditto-subnet/pull/4049),
+  [`d77ae92`](https://github.com/ditto-assistant/ditto-subnet/commit/d77ae92b7d56aab8281e4e4870a209b57a8bd249))
+
+### Features
+
+- **platform**: Let any registered hotkey of the owner use a granted credit
+  ([#4048](https://github.com/ditto-assistant/ditto-subnet/pull/4048),
+  [`5d3392f`](https://github.com/ditto-assistant/ditto-subnet/commit/5d3392fd4ef834727920839b505ddbb493782b0c))
+
+
 ## v0.593.0 (2026-12-27)
 
 ### Features
