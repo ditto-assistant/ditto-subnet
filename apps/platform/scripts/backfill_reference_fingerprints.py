@@ -16,8 +16,8 @@ order the gates need them:
 1. ``active``: agents in flight or held, agents scored on the newest bench
    version, and every king (their released source is an alibi for later miners);
 2. ``history``: every other scored or rejected-by-an-operator agent, newest first;
-3. ``unread``: rows no copy gate reads, and rows with no stored fingerprint
-   (nearly all exceed the size caps and stay without one).
+3. ``unread``: rows no copy gate reads, and other rows with no stored
+   fingerprint (nearly all exceed the size caps and stay without one).
 
 The run is safe beside the live API: the CPU work happens in a few processes at
 the lowest priority, no transaction stays open while an artifact is processed,
@@ -53,7 +53,6 @@ from ditto.api_server.fingerprint import (
     reference_corpus_provenance,
 )
 from ditto.api_server.storage import (
-    ObjectDownloadFailedError,
     create_storage_client,
     parse_storage_config_from_env,
 )
@@ -169,8 +168,6 @@ async def list_stale(session: AsyncSession) -> tuple[int, list[StaleRow]]:
     newest_bench = select(func.max(Score.bench_version)).scalar_subquery()
     scored_on_newest = select(Score.agent_id).where(Score.bench_version == newest_bench)
     tier = case(
-        # A JSON null and an SQL NULL both read as no stored version.
-        (content["v"].as_string().is_(None), 2),
         (
             or_(
                 Agent.agent_id.in_(scored_on_newest),
@@ -178,6 +175,8 @@ async def list_stale(session: AsyncSession) -> tuple[int, list[StaleRow]]:
             ),
             0,
         ),
+        # A JSON null and an SQL NULL both read as no stored version.
+        (content["v"].as_string().is_(None), 2),
         (Agent.status.in_([AgentStatus.SCORED, AgentStatus.BANNED]), 1),
         (Agent.status.in_([AgentStatus.REJECTED, AgentStatus.SCREENING_FAILED]), 2),
         else_=0,
@@ -213,7 +212,10 @@ async def _recompute(
                 key=f"{row.agent_id}/agent.tar.gz",
                 max_bytes=DEFAULT_MAX_TARBALL_SIZE_BYTES,
             )
-        except ObjectDownloadFailedError:
+        except Exception as error:
+            # The client wraps S3 errors, but a connection that drops while the
+            # body streams escapes it raw. One bad download must not end the pass.
+            logger.warning("artifact download failed (%s)", type(error).__name__)
             progress.download_failed += 1
             progress.done_by_tier[row.tier] += 1
             continue

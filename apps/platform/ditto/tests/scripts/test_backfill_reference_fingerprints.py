@@ -167,21 +167,23 @@ async def test_stale_rows_come_in_the_order_the_gates_need(
     banned = await _seed(session, stored=old, status=AgentStatus.BANNED, age_hours=5)
     king = await _seed(session, stored=old, king=True, age_hours=99)
     in_flight = await _seed(session, stored=old, status=AgentStatus.EVALUATING)
+    bare_king = await _seed(session, stored=None, king=True, age_hours=100)
     no_lines = await _seed(
         session, stored={**_stored(current), "lines": None}, age_hours=3
     )
 
     total, stale = await script.list_stale(session)
 
-    assert total == 8
-    assert [(row.agent_id, row.tier) for row in stale[:5]] == [
+    assert total == 9
+    assert [(row.agent_id, row.tier) for row in stale[:6]] == [
         (in_flight, 0),
         (king, 0),
+        (bare_king, 0),
         (no_lines, 1),
         (banned, 1),
         (older, 1),
     ]
-    assert {(row.agent_id, row.tier) for row in stale[5:]} == {
+    assert {(row.agent_id, row.tier) for row in stale[6:]} == {
         (rejected, 2),
         (missing, 2),
     }
@@ -231,6 +233,24 @@ async def test_missing_artifact_fails_the_run(session: AsyncSession) -> None:
     result = _run("--apply")
     assert result.returncode == 1
     assert "updated=0 unfingerprintable=0 download_failed=1" in result.stdout
+
+
+async def test_a_dropped_download_does_not_end_the_pass(script: ModuleType) -> None:
+    class DroppingStorage:
+        async def get_object(self, *, key: str, max_bytes: int) -> bytes:
+            raise ConnectionResetError(f"{key} {max_bytes}")
+
+    rows = [script.StaleRow(agent_id=uuid4(), tier=tier) for tier in (0, 1)]
+    progress = script.Progress(total=2)
+    await script._recompute(
+        iter(rows),
+        session_maker=None,
+        storage=DroppingStorage(),
+        pool=None,
+        progress=progress,
+    )
+    assert progress.download_failed == 2
+    assert progress.done_by_tier == {0: 1, 1: 1}
 
 
 @pytest.mark.usefixtures("object_storage")
