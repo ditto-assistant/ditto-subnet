@@ -701,7 +701,7 @@ async def test_expired_season_rows_are_opt_in_for_the_ledger(
                     columns=[],
                 )
             )
-    agents = []
+    agents: list[UUID] = []
     for season_id in seasons:
         agent = Agent(
             agent_id=uuid4(),
