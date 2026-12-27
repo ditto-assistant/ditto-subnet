@@ -799,3 +799,34 @@ func repeatHex(pair string, count int) string {
 	}
 	return result
 }
+
+func TestLoadScreenedImageHoldsTheImageUntilRelease(t *testing.T) {
+	archive, imageID := makeScreenedImageArchive(t)
+	digest := sha256.Sum256(archive)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(archive)
+	}))
+	defer server.Close()
+	src := Source{
+		ScreenedImageURL: server.URL, ScreenedImageSHA256: hex.EncodeToString(digest[:]),
+		ScreenedImageSize: int64(len(archive)), ScreenedImageID: imageID,
+		ScreenedImageRef: testScreenedImageRef,
+	}
+	for _, mode := range []string{"", "volumes"} {
+		logPath := installFakeDocker(t, mode, imageID)
+		docker := &LocalDocker{AllowPrivate: true, images: &agentImages{}}
+		ref, _, err := docker.loadScreenedImage(context.Background(), src, t.TempDir())
+		if mode == "" {
+			if err != nil || !docker.images.holds(ref) {
+				t.Fatalf("a loaded image must be held for its job: ref=%q err=%v", ref, err)
+			}
+			docker.Release(context.Background(), ref)
+		} else if err == nil {
+			t.Fatal("expected the volume policy to reject the image")
+		}
+		if len(docker.images.held) != 0 {
+			log, _ := os.ReadFile(logPath)
+			t.Fatalf("mode %q left images held: %v\n%s", mode, docker.images.held, log)
+		}
+	}
+}

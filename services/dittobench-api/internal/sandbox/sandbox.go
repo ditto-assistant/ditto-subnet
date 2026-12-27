@@ -419,6 +419,8 @@ type LocalDocker struct {
 	// appArmorFallbackLogged deduplicates the one-time notice when
 	// AppArmorProfile="auto" runs on a daemon without AppArmor support.
 	appArmorFallbackLogged *atomic.Bool
+	// images are the request images a job of this process still needs.
+	images *agentImages
 }
 
 // NewLocalDocker returns a LocalDocker with sensible defaults.
@@ -457,6 +459,7 @@ func NewLocalDocker() *LocalDocker {
 			os.Getenv("DITTOBENCH_OPENROUTER_SHIM_CA_BUNDLE_PATH"),
 		),
 		appArmorFallbackLogged: &atomic.Bool{},
+		images:                 &agentImages{},
 	}
 }
 
@@ -782,7 +785,8 @@ func (d *LocalDocker) Build(ctx context.Context, src Source) (string, string, *p
 	if err != nil {
 		return "", "", nil, err
 	}
-	image := "dittobench-sub:" + safeTag(src) + "-" + buildIdentity
+	image := agentImagePrefix + safeTag(src) + "-" + buildIdentity
+	d.images.hold(image)
 	args := []string{"build", "-t", image}
 	args = append(args, contextDir)
 
@@ -792,6 +796,7 @@ func (d *LocalDocker) Build(ctx context.Context, src Source) (string, string, *p
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
 	if err := cmd.Run(); err != nil {
+		d.images.drop(image)
 		return "", tail(buf.String(), 4000), nil, fmt.Errorf("docker build failed: %w", err)
 	}
 	return image, tail(buf.String(), 2000), fingerprint, nil
@@ -1598,12 +1603,15 @@ func (d *LocalDocker) StopRetainingImage(ctx context.Context, h *Handle) error {
 func (d *LocalDocker) Release(ctx context.Context, image string) {
 	// Only delete images in the namespace Build owns. Run remains safe to use
 	// with an operator-managed image without unexpectedly deleting it.
-	if !strings.HasPrefix(image, "dittobench-sub:") {
+	if !strings.HasPrefix(image, agentImagePrefix) {
 		return
 	}
-	cleanupCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	_ = exec.CommandContext(cleanupCtx, "docker", "image", "rm", image).Run()
+	// The job is done with it even if removal fails: the hourly sweep then
+	// retries it, because nothing holds it any more.
+	d.images.drop(image)
+	if err := removeImageRef(ctx, image); err != nil {
+		log.Printf("sandbox image cleanup failed: %v", err)
+	}
 }
 
 // safeTag derives a docker-safe tag from the source ref.
