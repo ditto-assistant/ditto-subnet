@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
@@ -23,6 +24,7 @@ from ditto.api_models.mac_compute import (
     DEFAULT_V126_BINARY_SHA256,
     DEFAULT_V1261_BINARY_SHA256,
     MacComputeAttestationReportWire,
+    MacComputeSettingsUpdate,
     MacComputeSettingsValues,
     mac_compute_settings_confirmation,
 )
@@ -791,6 +793,19 @@ def _make_node(**overrides: Any) -> Any:
         "updated_at": now,
     }
     defaults.update(overrides)
+    # Scoring reads hourly buckets; spell the totals above out as buckets.
+    hour = int(now.timestamp()) // 3600
+    day, week = defaults["uptime_seconds_24h"], defaults["uptime_seconds_7d"]
+    buckets: dict[str, int] = {}
+    for start, count, seconds in ((0, 24, day), (24, 144, week - day)):
+        for i in range(start, start + count):
+            take = min(3600, max(0, seconds))
+            buckets[str(hour - i)] = take
+            seconds -= take
+    defaults.setdefault("uptime_hours", buckets)
+    defaults.setdefault(
+        "restart_hours", {str(hour): defaults["unscheduled_restarts_7d"]}
+    )
     return MacComputeNode(**defaults)
 
 
@@ -1201,7 +1216,7 @@ async def test_im_v2_e2e_network_probes_lease_outcomes_and_audit_settings(
         uptime_seconds_24h=43_200,
         uptime_seconds_7d=200_000,
         consecutive_uptime_seconds=7200,
-        unscheduled_restarts_7d=4,
+        restart_hours={str(int(datetime.now(UTC).timestamp()) // 3600): 4},
     )
 
     # 2. Active network probes: fiber vs high-latency low-bandwidth Wi-Fi
@@ -1540,7 +1555,7 @@ async def test_offline_node_yields_weight_and_capacity_on_reads(
 async def test_im_v2_delayed_heartbeat_not_counted_as_unscheduled_restart(
     session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
-    """A long gap is not a restart, but it ends the streak and earns little."""
+    """A long gap is not a restart, but it ends the streak and earns nothing."""
     from ditto.api_models.mac_compute import (
         MacComputeChallengeRequest,
         MacComputeHeartbeatRequest,
@@ -1589,8 +1604,8 @@ async def test_im_v2_delayed_heartbeat_not_counted_as_unscheduled_restart(
         )
         assert delayed.unscheduled_restarts_7d == 0
         assert delayed.consecutive_uptime_seconds == 0
-        assert delayed.uptime_seconds_24h == 7200 + 120
-        assert delayed.uptime_seconds_7d == 7200 + 120
+        assert delayed.uptime_seconds_24h == 7200
+        assert delayed.uptime_seconds_7d == 7200
 
         # Explicit unscheduled_restart still increments counter and resets streak
         restarted = await mac_lane.heartbeat_node(
@@ -2034,7 +2049,7 @@ async def test_uptime_cannot_be_farmed_by_toggling_or_sparse_heartbeats(
         )
         assert silent.breakdowns[node_id].policy_eligible is False
         row = await beat(at + timedelta(seconds=1))
-        assert row.uptime_seconds_7d == 120
+        assert row.uptime_seconds_7d == 0
         assert row.consecutive_uptime_seconds == 0
 
 
@@ -2122,3 +2137,215 @@ async def test_concurrent_heartbeats_from_different_nodes_do_not_deadlock(
             ]
         )
         assert [r.status_code for r in results] == [200] * len(nodes)
+
+
+REPORTER_TOKEN = "test-mac-compute-reporter-token-32-characters"
+
+
+def _report(node_id: str, **overrides: Any) -> dict[str, Any]:
+    return {
+        "event_id": str(uuid4()),
+        "node_id": node_id,
+        "lease_id": str(uuid4()),
+        "outcome": "lease_completed",
+        "duration_seconds": 12.5,
+        "occurred_at": datetime.now(UTC).isoformat(),
+        "jobs_completed": 3,
+        "jobs_failed": 0,
+        "self_requested": False,
+        **overrides,
+    }
+
+
+@pytest.mark.asyncio
+async def test_job_reports_need_their_own_token_and_grant_nothing_else(
+    app: FastAPI, mac_compute_client: AsyncClient
+) -> None:
+    client = mac_compute_client
+    url = "/api/v1/mac-compute/lease-outcomes"
+    _, _, node_id = await _register(client, "hk_report", fp="fp-report")
+    reporter = {"Authorization": f"Bearer {REPORTER_TOKEN}"}
+    body = _report(node_id)
+
+    assert (await client.post(url, json=body, headers=reporter)).status_code == 503
+    app.state.config = replace(
+        app.state.config, mac_compute_reporter_token=REPORTER_TOKEN
+    )
+    for headers in (
+        {},
+        ADMIN_HEADERS,
+        {"Authorization": "Bearer "},
+        {"Authorization": REPORTER_TOKEN},
+        {"Authorization": f"Basic {REPORTER_TOKEN}"},
+        {"Authorization": f"Bearer {REPORTER_TOKEN} "},
+    ):
+        assert (await client.post(url, json=body, headers=headers)).status_code == 401
+    for bad in (
+        {"outcome": "lease_graceful_drain"},
+        {"node_id": "not-a-node"},
+    ):
+        refused = await client.post(url, json={**body, **bad}, headers=reporter)
+        assert refused.status_code == 422, bad
+
+    # Unknown fields are ignored, and cannot replace what the server sets.
+    extra = {**body, "actor": "someone", "details": {"self_requested": True}}
+    first = await client.post(url, json=extra, headers=reporter)
+    assert first.status_code == 201
+    assert first.json()["recorded_by"] == "compute_router"
+    assert first.json()["details"] == {
+        "jobs_completed": 3,
+        "jobs_failed": 0,
+        "self_requested": False,
+    }
+    again = await client.post(url, json=body, headers=reporter)
+    assert again.json()["idempotent_replay"] is True
+    node = (await client.get(f"/api/v1/mac-compute/nodes/{node_id}")).json()
+    assert node["lease_completed_count"] == 1
+
+    unknown = _report("node-" + "0" * 32)
+    assert (await client.post(url, json=unknown, headers=reporter)).status_code == 404
+    admin = await client.get("/api/v1/admin/mac-compute/settings", headers=reporter)
+    assert admin.status_code in (401, 403)
+
+
+@pytest.mark.asyncio
+async def test_work_for_yourself_is_recorded_but_never_scored(
+    app: FastAPI, mac_compute_client: AsyncClient
+) -> None:
+    client = mac_compute_client
+    app.state.config = replace(
+        app.state.config, mac_compute_reporter_token=REPORTER_TOKEN
+    )
+    headers = {"Authorization": f"Bearer {REPORTER_TOKEN}"}
+    _, _, node_id = await _register(client, "hk_self", fp="fp-self")
+    node_url = f"/api/v1/mac-compute/nodes/{node_id}"
+    before = (await client.get(node_url)).json()
+    for outcome in ("lease_completed", "lease_failed_start", "lease_node_lost"):
+        sent = await client.post(
+            "/api/v1/mac-compute/lease-outcomes",
+            json=_report(node_id, outcome=outcome, self_requested=True),
+            headers=headers,
+        )
+        assert sent.status_code == 201
+        assert sent.json()["details"]["self_requested"] is True
+    after = (await client.get(node_url)).json()
+    for field in (
+        "lease_completed_count",
+        "lease_failed_start_count",
+        "lease_node_lost_count",
+    ):
+        assert after[field] == 0
+    assert (
+        after["score_breakdown"]["reliability_factor"]
+        == before["score_breakdown"]["reliability_factor"]
+    )
+    listed = await client.get(
+        "/api/v1/admin/mac-compute/lease-outcomes",
+        headers=ADMIN_HEADERS,
+        params={"node_id": node_id},
+    )
+    assert listed.json()["count"] == 3
+
+
+@pytest.mark.parametrize("isolation", ["none", "unattested"])
+def test_tier1_policy_never_admits_a_node_that_cannot_say_where_jobs_run(
+    isolation: str,
+) -> None:
+    now = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+    settings = MacComputeSettingsValues(min_tier="tier1")
+    assert mac_lane.node_meets_policy(_make_node(), settings, now=now)
+    assert not mac_lane.node_meets_policy(
+        _make_node(job_isolation=isolation), settings, now=now
+    )
+
+
+def test_empty_runner_allowlist_is_refused_and_never_fails_open() -> None:
+    empty = MacComputeSettingsValues(allowed_binary_sha256s=[])
+    with pytest.raises(ValueError, match="at least one runner"):
+        MacComputeSettingsUpdate(
+            expected_version=1,
+            settings=empty,
+            reason="remove every runner",
+            confirmation=mac_compute_settings_confirmation("shadow"),
+        )
+    challenge = "d" * 64
+    raw, _, _ = _make_signed_v126_report(challenge=challenge)
+    verdict = mac_lane.verify_mac_runner_attestation(
+        MacComputeAttestationReportWire.model_validate(raw),
+        expected_challenge=challenge,
+        settings=empty,
+    )
+    assert verdict.is_valid is False
+
+
+def test_restarts_expire_after_seven_days_and_time_never_counts_twice() -> None:
+    now = datetime(2026, 12, 27, 18, 0, 30, tzinfo=UTC)
+    hour = int(now.timestamp()) // 3600
+    assert mac_lane.restarts_7d({str(hour): 2, str(hour - 168): 9}, now=now) == 2
+    # A minute that crosses the hour is split between the two hours.
+    split = mac_lane.record_uptime({}, end=now, seconds=60)
+    assert split == {str(hour): 30, str(hour - 1): 30}
+
+
+@pytest.mark.asyncio
+async def test_re_registration_keeps_measured_speed_and_bad_hotkeys_are_refused(
+    mac_compute_client: AsyncClient, session_maker: async_sessionmaker[AsyncSession]
+) -> None:
+    client = mac_compute_client
+    _, key, node_id = await _register(client, "hk_speed", fp="fp-speed")
+    await _set_node(session_maker, node_id, metal_gflops=5000.0)
+    await _set_node(session_maker, node_id, verified_probe_passes=1)
+    again, _, _ = await _register(client, "hk_speed", fp="fp-speed", key=key)
+    assert again.json()["metal_gflops"] == 5000.0
+    for hotkey in ("a b", "a\nb", "ü"):
+        refused = await client.post(
+            "/api/v1/mac-compute/challenge", json={"miner_hotkey": hotkey}
+        )
+        assert refused.status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["", "unknown", "true", 2, {}, [], None])
+async def test_odd_outcome_details_cannot_break_scoring(
+    mac_compute_client: AsyncClient, value: Any
+) -> None:
+    client = mac_compute_client
+    _, _, node_id = await _register(client, "hk_odd", fp="fp-odd")
+    recorded = await client.post(
+        "/api/v1/admin/mac-compute/lease-outcome",
+        headers=ADMIN_HEADERS,
+        json={
+            "event_id": "odd",
+            "node_id": node_id,
+            "lease_id": "odd",
+            "outcome": "lease_node_lost",
+            "details": {"self_requested": value},
+        },
+    )
+    assert recorded.status_code == 201
+    node = await client.get(f"/api/v1/mac-compute/nodes/{node_id}")
+    assert node.status_code == 200
+    # Only a real true skips scoring, in the counter and in the score alike.
+    assert node.json()["lease_node_lost_count"] == 1
+    assert node.json()["score_breakdown"]["decayed_node_lost_faults"] > 0.9
+
+
+@pytest.mark.asyncio
+async def test_revoked_or_mismatched_heartbeats_never_take_the_fleet_lock(
+    mac_compute_client: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = mac_compute_client
+    _, key, node_id = await _register(client, "hk_lock", fp="fp-lock")
+
+    async def no_lock(_: AsyncSession) -> None:
+        raise AssertionError("refused heartbeat took the fleet lock")
+
+    monkeypatch.setattr(mac_lane, "lock_fleet", no_lock)
+    url = "/api/v1/mac-compute/heartbeat"
+    other = _heartbeat(key, node_id, "hk_someone_else")
+    assert (await client.post(url, json=other)).status_code == 403
+    await _set_node(session_maker, node_id, status="revoked")
+    revoked = _heartbeat(key, node_id, "hk_lock")
+    assert (await client.post(url, json=revoked)).status_code == 403

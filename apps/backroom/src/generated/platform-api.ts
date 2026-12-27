@@ -9158,6 +9158,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mac-compute/lease-outcomes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Report Mac Compute Lease Outcome */
+        post: operations["report_mac_compute_lease_outcome_api_v1_mac_compute_lease_outcomes_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mac-compute/nodes/{node_id}": {
         parameters: {
             query?: never;
@@ -38590,6 +38607,48 @@ export interface components {
             limit: number;
             /** Offset */
             offset: number;
+        };
+        /**
+         * MacComputeLeaseOutcomeReport
+         * @description What Ditto's Compute Router may report about one finished Mac lease.
+         */
+        MacComputeLeaseOutcomeReport: {
+            /** Duration Seconds */
+            duration_seconds?: number | null;
+            /**
+             * Event Id
+             * Format: uuid
+             */
+            event_id: string;
+            /**
+             * Jobs Completed
+             * @default 0
+             */
+            jobs_completed: number;
+            /**
+             * Jobs Failed
+             * @default 0
+             */
+            jobs_failed: number;
+            /**
+             * Lease Id
+             * Format: uuid
+             */
+            lease_id: string;
+            /** Node Id */
+            node_id: string;
+            /**
+             * Occurred At
+             * Format: date-time
+             */
+            occurred_at: string;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "lease_completed" | "lease_failed_start" | "lease_node_lost";
+            /** Self Requested */
+            self_requested: boolean;
         };
         /**
          * MacComputeLeaseOutcomeRequest
@@ -83179,6 +83238,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MacComputeLeaderboardResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    report_mac_compute_lease_outcome_api_v1_mac_compute_lease_outcomes_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MacComputeLeaseOutcomeReport"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MacComputeLeaseOutcomeRow"];
                 };
             };
             /** @description Validation Error */

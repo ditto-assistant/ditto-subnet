@@ -237,6 +237,9 @@ secret_backroom_platform_operator_proof: ""
 # (DITTO_CATHEDRAL_EVAL_WORKER_TOKEN, >= 32 chars). Empty leaves the worker
 # lease endpoints dark (503) until a secret version is installed and wired.
 secret_cathedral_eval_worker_token: ""
+# Optional bearer token Ditto's backend uses to report Mac Compute job results
+# (DITTO_MAC_COMPUTE_REPORTER_TOKEN, >= 32 chars). Empty keeps the endpoint off.
+secret_mac_compute_reporter_token: ""
 # Manual bridge activation is separate from Gamma weights and recurring timers.
 platform_treasury_manual_enabled: false
 platform_treasury_manual_project: sn118-gamma-custody

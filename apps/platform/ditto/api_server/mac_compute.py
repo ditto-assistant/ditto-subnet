@@ -28,6 +28,7 @@ import base64
 import hashlib
 import json
 import math
+import re
 import secrets
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -54,6 +55,7 @@ from ditto.api_models.mac_compute import (
     MacComputeJobIsolation,
     MacComputeLeaderboardResponse,
     MacComputeLeaseOutcomePage,
+    MacComputeLeaseOutcomeReport,
     MacComputeLeaseOutcomeRequest,
     MacComputeLeaseOutcomeRow,
     MacComputeNodePage,
@@ -96,6 +98,7 @@ HEARTBEAT_MAX_AGE_MS: Final = 120_000
 HEARTBEAT_MAX_FUTURE_MS: Final = 60_000
 # Heartbeats arrive every 30s and back off to 60s. A longer gap counts as this much.
 HEARTBEAT_MAX_CREDIT_SECONDS: Final = 120
+_HEX64: Final = re.compile(r"[0-9a-f]{64}")
 UPTIME_WINDOW_HOURS: Final = 168
 _FLEET_LOCK_KEY: Final = "mac-compute-fleet"
 _ISOLATION_BLOCK_PREFIX: Final = "job-isolation-"
@@ -333,6 +336,8 @@ def verify_mac_runner_attestation(
         else "software-fallback"
     )
     dev_override = bool(payload.get("devOverride", False))
+    if len(hw_fingerprint) > 256:
+        crypto_failures.append("hardware-fingerprint-too-long")
 
     # 1. Signature algorithm & public key parsing
     if report.signatureAlgorithm != EXPECTED_SIGNATURE_ALGORITHM:
@@ -493,11 +498,10 @@ def verify_mac_runner_attestation(
                 tier2_blocks.append("binary-sha256-inconsistent")
 
             effective_binary_sha = top_binary_sha_norm or posture_sha_norm
-            if settings.allowed_binary_sha256s:
-                if effective_binary_sha is None:
-                    tier2_blocks.append("binary-sha256-missing")
-                elif effective_binary_sha not in settings.allowed_binary_sha256s:
-                    tier2_blocks.append("binary-sha256-not-allowlisted")
+            if effective_binary_sha is None:
+                tier2_blocks.append("binary-sha256-missing")
+            elif effective_binary_sha not in settings.allowed_binary_sha256s:
+                tier2_blocks.append("binary-sha256-not-allowlisted")
 
         # 7e. Anti-tamper, Secure Enclave posture flag, VM lockdown
         if posture.get("debuggerAttached") is not False:
@@ -565,6 +569,9 @@ def verify_mac_runner_attestation(
         _derive_node_id(x963_bytes) if x963_bytes is not None else "unknown"
     )
     fingerprint = hw_fingerprint or derived_id
+    if effective_binary_sha and not _HEX64.fullmatch(effective_binary_sha):
+        effective_binary_sha = None
+    team_identifier = team_identifier[:64] if team_identifier else None
     pub_b64 = (
         base64.b64encode(x963_bytes).decode("ascii")
         if x963_bytes is not None
@@ -818,8 +825,7 @@ def compute_node_score_breakdown(
     capacity_factor = round(hw_core * slot_avail_factor * mdm_bonus, 6)
 
     # 2. Multi-window uptime & continuity factor
-    u24_sec = _safe_nonneg_int(node.uptime_seconds_24h)
-    u7d_sec = max(u24_sec, _safe_nonneg_int(node.uptime_seconds_7d))
+    u24_sec, u7d_sec = uptime_windows(node.uptime_hours or {}, now=ts)
     u24_ratio = min(1.0, float(u24_sec) / 86_400.0)
     u7d_ratio = min(1.0, float(u7d_sec) / 604_800.0)
     u_wsum = p.uptime_24h_weight + p.uptime_7d_weight
@@ -831,7 +837,7 @@ def compute_node_score_breakdown(
     streak_mult = (
         p.uptime_streak_floor + (1.0 - p.uptime_streak_floor) * streak_progress
     )
-    restarts = _safe_nonneg_int(node.unscheduled_restarts_7d)
+    restarts = restarts_7d(node.restart_hours or {}, now=ts)
     restart_mult = max(
         p.uptime_restart_floor,
         math.exp(-p.uptime_restart_penalty_rate * float(restarts)),
@@ -1028,6 +1034,8 @@ async def score_fleet(
                 MacComputeLeaseOutcome.outcome.in_(
                     ("lease_node_lost", "lease_failed_start")
                 ),
+                # Containment never fails on an odd value, unlike a boolean cast.
+                ~MacComputeLeaseOutcome.details_json.contains({"self_requested": True}),
             )
         )
     ).all()
@@ -1259,7 +1267,7 @@ def node_to_row(
         uptime_seconds_24h=uptime_24h,
         uptime_seconds_7d=uptime_7d,
         consecutive_uptime_seconds=int(node.consecutive_uptime_seconds),
-        unscheduled_restarts_7d=int(node.unscheduled_restarts_7d),
+        unscheduled_restarts_7d=restarts_7d(node.restart_hours or {}, now=now),
         network_latency_ewma_ms=node.network_latency_ewma_ms,
         network_latency_p95_ms=node.network_latency_p95_ms,
         network_jitter_ms=node.network_jitter_ms,
@@ -1533,7 +1541,7 @@ def record_uptime(
     hours: Mapping[str, int], *, end: datetime, seconds: int
 ) -> dict[str, int]:
     """Credit ``seconds`` ending at ``end`` to hourly buckets and drop old ones."""
-    last = int(end.timestamp())
+    last = int(_as_utc(end).timestamp())
     kept = {
         hour: int(value)
         for hour, value in hours.items()
@@ -1556,6 +1564,24 @@ def uptime_windows(hours: Mapping[str, int], *, now: datetime) -> tuple[int, int
     return min(day, 86_400), min(week, 604_800)
 
 
+def restarts_7d(hours: Mapping[str, int], *, now: datetime) -> int:
+    current = int(_as_utc(now).timestamp()) // 3600
+    return sum(
+        int(v) for h, v in hours.items() if int(h) > current - UPTIME_WINDOW_HOURS
+    )
+
+
+def _check_heartbeat_sender(
+    node: MacComputeNode, payload: MacComputeHeartbeatRequest
+) -> None:
+    if node.owner_hotkey != payload.miner_hotkey:
+        raise HTTPException(
+            status_code=403, detail="node does not belong to miner_hotkey"
+        )
+    if node.status == "revoked":
+        raise HTTPException(status_code=403, detail="Mac Compute node is revoked")
+
+
 async def heartbeat_node(
     session: AsyncSession,
     payload: MacComputeHeartbeatRequest,
@@ -1564,17 +1590,20 @@ async def heartbeat_node(
 ) -> MacComputeNodeRow:
     """Verify a signed heartbeat, then update slots, uptime and drain/pause state."""
     ts = _as_utc(now or datetime.now(UTC))
+    # Anyone can call this, so check the signature before taking the fleet lock.
+    known = await session.get(MacComputeNode, payload.node_id)
+    if known is None:
+        raise HTTPException(status_code=404, detail="Mac Compute node not found")
+    _check_heartbeat_sender(known, payload)
+    _verify_heartbeat(known, payload, now=ts)
     await lock_fleet(session)
     settings, _ = await load_settings(session)
-    node = await session.get(MacComputeNode, payload.node_id, with_for_update=True)
+    node = await session.get(
+        MacComputeNode, payload.node_id, with_for_update=True, populate_existing=True
+    )
     if node is None:
         raise HTTPException(status_code=404, detail="Mac Compute node not found")
-    if node.owner_hotkey != payload.miner_hotkey:
-        raise HTTPException(
-            status_code=403, detail="node does not belong to miner_hotkey"
-        )
-    if node.status == "revoked":
-        raise HTTPException(status_code=403, detail="Mac Compute node is revoked")
+    _check_heartbeat_sender(node, payload)
     _verify_heartbeat(node, payload, now=ts)
 
     if payload.attestation_report is not None and payload.challenge is not None:
@@ -1620,18 +1649,29 @@ async def heartbeat_node(
     gap = 0.0
     if node.last_heartbeat_at is not None:
         gap = max(0.0, (ts - _as_utc(node.last_heartbeat_at)).total_seconds())
-    counted = node.status == "active" and not payload.unscheduled_restart
+    counted = (
+        node.status == "active"
+        and not payload.unscheduled_restart
+        and gap <= NODE_OFFLINE_AFTER_SECONDS
+    )
     step = min(int(gap), HEARTBEAT_MAX_CREDIT_SECONDS) if counted else 0
     node.uptime_hours = record_uptime(node.uptime_hours or {}, end=ts, seconds=step)
     node.uptime_seconds_24h, node.uptime_seconds_7d = uptime_windows(
         node.uptime_hours, now=ts
     )
+    hour = int(ts.timestamp()) // 3600
+    restarts = {
+        h: int(v)
+        for h, v in (node.restart_hours or {}).items()
+        if int(h) > hour - UPTIME_WINDOW_HOURS
+    }
     if payload.unscheduled_restart:
-        node.unscheduled_restarts_7d = int(node.unscheduled_restarts_7d) + 1
-    if not counted or gap > NODE_OFFLINE_AFTER_SECONDS:
-        node.consecutive_uptime_seconds = 0
-    else:
-        node.consecutive_uptime_seconds = int(node.consecutive_uptime_seconds) + step
+        restarts[str(hour)] = restarts.get(str(hour), 0) + 1
+    node.restart_hours = restarts
+    node.unscheduled_restarts_7d = sum(restarts.values())
+    node.consecutive_uptime_seconds = (
+        int(node.consecutive_uptime_seconds) + step if counted else 0
+    )
 
     if payload.draining:
         node.status = "drained"
@@ -1639,7 +1679,9 @@ async def heartbeat_node(
         node.status = "paused"
     else:
         node.status = "active"
-    node.last_heartbeat_at = ts
+    # A server clock that steps back must not let the same time count twice.
+    previous = node.last_heartbeat_at
+    node.last_heartbeat_at = max(ts, _as_utc(previous)) if previous else ts
     node.updated_at = ts
 
     await session.flush()
@@ -1799,6 +1841,29 @@ def _validate_lease_outcome_replay(
         )
 
 
+async def report_lease_outcome(
+    session: AsyncSession, report: MacComputeLeaseOutcomeReport
+) -> MacComputeLeaseOutcomeRow:
+    """Record a lease result from Ditto's Compute Router."""
+    return await record_lease_outcome(
+        session,
+        MacComputeLeaseOutcomeRequest(
+            event_id=str(report.event_id),
+            node_id=report.node_id,
+            lease_id=str(report.lease_id),
+            outcome=report.outcome,
+            duration_seconds=report.duration_seconds,
+            occurred_at=report.occurred_at,
+            details={
+                "jobs_completed": report.jobs_completed,
+                "jobs_failed": report.jobs_failed,
+                "self_requested": report.self_requested,
+            },
+            actor="compute_router",
+        ),
+    )
+
+
 async def record_lease_outcome(
     session: AsyncSession,
     payload: MacComputeLeaseOutcomeRequest,
@@ -1861,7 +1926,9 @@ async def record_lease_outcome(
     if evt is None or node is None:
         raise HTTPException(status_code=404, detail="Mac Compute node not found")
 
-    if payload.outcome == "lease_completed":
+    if payload.details.get("self_requested") is True:
+        pass  # Recorded above. Work for yourself neither earns nor costs score.
+    elif payload.outcome == "lease_completed":
         node.lease_completed_count = int(node.lease_completed_count) + 1
     elif payload.outcome == "lease_failed_start":
         node.lease_failed_start_count = int(node.lease_failed_start_count) + 1
@@ -1930,11 +1997,7 @@ def _aggregate_hotkeys(
 
     out: list[MacComputeHotkeyWeightRow] = []
     for hk, items in by_hk.items():
-        vm_nodes = [
-            n
-            for n in items
-            if n.status == "active" and n.job_isolation == "virtual-machine"
-        ]
+        vm_nodes = [n for n in items if n.status == "active" and n.tier2_eligible]
         out.append(
             MacComputeHotkeyWeightRow(
                 owner_hotkey=hk,
@@ -1972,7 +2035,7 @@ async def build_leaderboard(
     hotkeys = _aggregate_hotkeys(rows)
     live_active = live_emissions_active(settings.mode)
     active_nodes = [n for n in rows if n.status == "active"]
-    vm_nodes = [n for n in active_nodes if n.job_isolation == "virtual-machine"]
+    vm_nodes = [n for n in active_nodes if n.tier2_eligible]
     active_tier2 = [n for n in active_nodes if n.tier2_eligible]
 
     return MacComputeLeaderboardResponse(
@@ -2035,7 +2098,7 @@ async def build_status(
 
     live_active = live_emissions_active(settings.mode)
     active_nodes = [n for n in rows if n.status == "active"]
-    vm_nodes = [n for n in active_nodes if n.job_isolation == "virtual-machine"]
+    vm_nodes = [n for n in active_nodes if n.tier2_eligible]
 
     return MacComputeStatusResponse(
         mode=settings.mode,

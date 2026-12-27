@@ -254,7 +254,7 @@ class MacComputeSettingsValues(BaseModel):
         DEFAULT_EXPECTED_TEAM_ID
     )
     allowed_binary_sha256s: list[str] = Field(
-        default_factory=lambda: list(DEFAULT_ALLOWED_BINARY_SHA256S), min_length=1
+        default_factory=lambda: list(DEFAULT_ALLOWED_BINARY_SHA256S)
     )
     require_strict_mdm: bool = False
     min_tier: MacComputeTier = "tier2"
@@ -316,6 +316,16 @@ class MacComputeSettingsUpdate(BaseModel):
     reason: Annotated[str, Field(min_length=8)]
     actor: Annotated[str, Field(min_length=1, max_length=320)] = "admin_api"
     confirmation: Annotated[str, Field(min_length=1, max_length=128)]
+
+    @field_validator("settings")
+    @classmethod
+    def _needs_an_allowed_runner(
+        cls, value: MacComputeSettingsValues
+    ) -> MacComputeSettingsValues:
+        # Checked on writes only, so an old stored value can still be read and fixed.
+        if not value.allowed_binary_sha256s:
+            raise ValueError("allowed_binary_sha256s must name at least one runner")
+        return value
 
 
 class MacComputeChallengeRequest(BaseModel):
@@ -622,6 +632,26 @@ class MacComputeLeaseOutcomeRequest(BaseModel):
     @classmethod
     def _check_duration_finite(cls, value: float | None) -> float | None:
         return _require_finite(value, "duration_seconds")
+
+
+class MacComputeLeaseOutcomeReport(BaseModel):
+    """What Ditto's Compute Router may report about one finished Mac lease."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    event_id: UUID
+    node_id: Annotated[str, Field(pattern=r"^node-[0-9a-f]{32}$")]
+    lease_id: UUID
+    outcome: Literal["lease_completed", "lease_failed_start", "lease_node_lost"]
+    duration_seconds: Annotated[
+        float | None, Field(default=None, ge=0.0, allow_inf_nan=False)
+    ] = None
+    occurred_at: datetime
+    jobs_completed: Annotated[int, Field(ge=0, le=2**31 - 1)] = 0
+    jobs_failed: Annotated[int, Field(ge=0, le=2**31 - 1)] = 0
+    # The renter and the Mac's owner are the same person or linked accounts. The
+    # result is recorded but never affects the node's score.
+    self_requested: bool
 
 
 class MacComputeLeaseOutcomeRow(BaseModel):

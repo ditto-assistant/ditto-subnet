@@ -73,7 +73,7 @@ export const macComputeSettingsPatchSchema = z.object({
   mode: macComputeMode.optional(),
   shadow_emission_share_bps: z.number().int().min(0).max(10000).optional(),
   expected_team_id: z.string().min(1).max(64).optional(),
-  allowed_binary_sha256s: z.array(sha256).optional(),
+  allowed_binary_sha256s: z.array(sha256).min(1).optional(),
   require_strict_mdm: z.boolean().optional(),
   min_tier: macComputeTier.optional(),
   scoring_params: macComputeScoringParamsPatchSchema.optional(),
