@@ -189,10 +189,11 @@ func beginInferenceRequest(ctx context.Context, tx pgx.Tx, q *postgres.Queries, 
 		}
 		return nil, nil, err
 	}
-	// Step 3: ticket FOR UPDATE (lock rank 1). A missing ticket is legal
+	// Step 3: ticket FOR SHARE (lock rank 1; Python takes FOR UPDATE, which
+	// is stricter and safe to mix). A missing ticket is legal
 	// here; the liveness gate below fails closed.
 	var ticket *postgres.ValidatorTicket
-	ticketRow, err := q.GetValidatorTicketForUpdate(ctx, postgres.GetValidatorTicketForUpdateParams{
+	ticketRow, err := q.GetValidatorTicketForShare(ctx, postgres.GetValidatorTicketForShareParams{
 		AgentID:         snapshot.AgentID,
 		BenchVersion:    snapshot.BenchVersion,
 		ValidatorHotkey: snapshot.ValidatorHotkey,
