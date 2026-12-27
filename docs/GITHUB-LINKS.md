@@ -113,16 +113,18 @@ is `GET /api/v1/public/github-account/{github_user_id}`. Both are `no-store`.
 Backroom provides `get_miner_github_link` and `get_github_contributor_status`
 with `backroom:read`. The latter combines the linked hotkey with its CLA status.
 
-Bounty claiming remains a proposed subsystem (#2045 / #2074). Its acceptance
-flow must call `prepare_bounty_identity` from
-`apps/platform/ditto/api_server/bounty_identity.py` after verifying the signed
-claim, before opening its acceptance transaction. This releases the temporary
-proof-read connection before contacting GitHub. Pass that helper's in-process
-evidence to `require_verified_bounty_contributor` inside the transaction that
-records the claim; never construct evidence from client JSON. Evidence expires
+Bounty claiming is implemented (see [bounty claims](bounty-claims.md)), but no
+bounty is open yet. The claim flow in
+`apps/platform/ditto/api_server/bounty_claims.py` calls `prepare_bounty_identity`
+from `apps/platform/ditto/api_server/bounty_identity.py` after verifying the
+signed claim, before opening its acceptance transaction. This releases the
+temporary proof-read connection before contacting GitHub. It then passes that
+helper's in-process evidence to `require_verified_bounty_contributor` inside the
+transaction that records the claim. Any new caller must do the same and never
+construct evidence from client JSON. Evidence expires
 after two minutes. The guard rejects absent links, mismatched
-logins, renamed/reassigned logins, unavailable GitHub evidence and missing
-current consent when CLA enforcement is enabled. It checks the public login's
+logins, renamed/reassigned logins, unavailable GitHub evidence and a
+missing current CLA signature, whatever the upload gate's mode. It checks the public login's
 current numeric id against the OAuth-proven id.
 
 The fresh public-data request uses the OAuth app's server-only client credentials
