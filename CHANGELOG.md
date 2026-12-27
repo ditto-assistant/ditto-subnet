@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.583.0 (2026-12-27)
+
+### Features
+
+- **platform**: Add the merged-contribution PoPI bucket at a zero share
+  ([#4016](https://github.com/ditto-assistant/ditto-subnet/pull/4016),
+  [`211121c`](https://github.com/ditto-assistant/ditto-subnet/commit/211121c68c93918169e3717059d554ace0b1058e))
+
+
 ## v0.582.0 (2026-12-27)
 
 ### Features
