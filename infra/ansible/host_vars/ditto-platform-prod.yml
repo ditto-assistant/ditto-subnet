@@ -61,6 +61,7 @@ secret_pylon_token: platform-prod-pylon-open-access-token
 # Payload version 1 exists. The protected Terraform apply grants runtime read
 # access before the managed app role consumes this shared proof binding.
 secret_backroom_platform_operator_proof: backroom-platform-operator-proof
+platform_popi_operator_proof_mode: require
 
 # Platform-operated screener auth: allowlist the dedicated prod screener hotkey
 # and share its bearer token (the same SCREENER_API_TOKEN configured on
