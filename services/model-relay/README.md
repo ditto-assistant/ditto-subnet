@@ -293,7 +293,7 @@ policy is a separate decision.
 ```bash
 make build vet test          # go build/vet/test (pg tests skip without Postgres)
 make gen-schema              # re-render db/schema.sql from the Alembic chain
-make sqlc-generate           # gen-schema + sqlc (pinned v1.30.0 via go.mod tool)
+make sqlc-generate           # gen-schema + sqlc (pinned v1.31.1 via go.mod tool)
 make sqlc-check              # CI drift check
 make release-build           # CGO_ENABLED=0 linux/amd64 binary named model-relay
 go run ./cmd/pprofctl list --probe  # inspect deployed loopback pprof listeners
