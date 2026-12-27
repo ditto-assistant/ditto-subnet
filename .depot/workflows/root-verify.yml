@@ -72,6 +72,12 @@ jobs:
         working-directory: infra/ansible
         run: uvx --from ansible-core==2.21.2 ansible-playbook -i localhost, tests/base-go-version.yml
 
+      # Same reason: a policy visudo rejects, or a widened root grant, must not
+      # wait for a dispatched run.
+      - name: Check the team sudoers policy
+        working-directory: infra/ansible
+        run: uvx --from ansible-core==2.21.2 python3 tests/test_team_sudoers.py
+
   tests:
     needs: validate
     if: inputs.mode == 'full'

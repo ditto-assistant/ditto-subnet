@@ -1,0 +1,16 @@
+# Managed by infra/ansible/roles/base. Edits here are wiped on next run.
+# Every command is one exact unit as root (base_team_units). There is no
+# journalctl or `systemctl status` rule: both can open a pager, which is a root
+# shell. Members read the journal through the systemd-journal group instead.
+{% for verb in ['start', 'stop', 'restart'] %}
+{% for unit in base_team_units %}
+{% for name in ([unit] if unit.endswith('.timer') else [unit, unit ~ '.service']) %}
+%{{ deploy_group | default('ditto') }}, !{{ deploy_user | default('deploy') }} ALL=(root) NOPASSWD: /bin/systemctl {{ verb }} {{ name }}
+{% endfor %}
+{% endfor %}
+{% endfor %}
+%{{ deploy_group | default('ditto') }}, !{{ deploy_user | default('deploy') }} ALL=(root) NOPASSWD: /bin/systemctl daemon-reload
+%{{ deploy_group | default('ditto') }}, !{{ deploy_user | default('deploy') }} ALL=(root) NOPASSWD: /bin/systemctl reload caddy
+
+# Switch to deploy user
+%{{ deploy_group | default('ditto') }} ALL=({{ deploy_user | default('deploy') }}) NOPASSWD: ALL
