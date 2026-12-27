@@ -2187,6 +2187,38 @@ class ChainClient:
             )
         return str(coldkey)
 
+    async def get_subnet_owner_coldkey(self, netuid: int, block_hash: str) -> str:
+        """Read ``SubtensorModule.SubnetOwner(netuid)`` at ``block_hash``.
+
+        Raises:
+            ChainConnectionError: When the node is unreachable or has no owner
+                for the subnet, which is never a valid answer for a live one.
+            ChainTimeoutError: When the query exceeds its timeout.
+        """
+        from async_substrate_interface import AsyncSubstrateInterface
+
+        try:
+            result = await self._query_historical_storage(
+                AsyncSubstrateInterface,
+                module=_SUBTENSOR_MODULE,
+                storage_function="SubnetOwner",
+                params=[netuid],
+                block_hash=block_hash,
+            )
+        except TimeoutError as e:
+            raise ChainTimeoutError(
+                f"get_subnet_owner_coldkey({netuid}, {block_hash}) timed out"
+            ) from e
+        except Exception as e:
+            raise ChainConnectionError(
+                f"get_subnet_owner_coldkey({netuid}, {block_hash}) failed: "
+                f"{self._safe_rpc_error(e)}"
+            ) from e
+        coldkey = _unwrap_substrate_value(result)
+        if not coldkey:
+            raise ChainConnectionError(f"subnet {netuid} has no owner on chain")
+        return str(coldkey)
+
     async def get_hotkey_commitment(
         self, hotkey: str, netuid: int
     ) -> HotkeyCommitment | None:
