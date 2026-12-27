@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.594.1 (2026-12-27)
+
+### Bug Fixes
+
+- **dashboard**: Show the current SN118 emission split
+  ([#4050](https://github.com/ditto-assistant/ditto-subnet/pull/4050),
+  [`b33edb5`](https://github.com/ditto-assistant/ditto-subnet/commit/b33edb54c6cec2bd16749733875bfbfd58c21e63))
+
+
 ## v0.594.0 (2026-12-27)
 
 ### Chores
