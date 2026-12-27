@@ -718,6 +718,18 @@ export async function fetchMinerFeeSummary() {
   return minerFeeSummarySchema.parse(payload)
 }
 
+export async function fetchMinerFeeCsv() {
+  const { bytes } = await platformAdminBinaryRequest(
+    '/api/v1/admin/miner-fees/export.csv',
+    { maxBytes: 16 * 1024 * 1024 },
+  )
+  const csv = new TextDecoder().decode(bytes)
+  if (!csv.startsWith('timestamp_utc,')) {
+    throw new Error('The platform returned an invalid miner fee export')
+  }
+  return csv
+}
+
 const SUBMISSION_DEPOSIT_ADDRESS_PATH = '/api/v1/admin/submission-deposit-address'
 
 export async function fetchSubmissionDepositAddressControl() {

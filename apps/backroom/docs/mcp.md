@@ -1224,6 +1224,14 @@ admission's `origin` (`operator_stranded_admission` or `paid_readmission`),
 `category`. The miner-fee panel and `/admin/miner-fees` report the readmission
 lane beside the upload totals, counting each proof once.
 
+`get_miner_fee_summary` returns the same totals plus `address_history`: one row
+per collection address (current, earlier, and configured but never paid) with
+its upload fees, readmission fees and first and last payment. They are payment
+records, not wallet balances. The Miner submission fees page also exports the
+upload and readmission ledger as CSV, one row per payment proof, with exact rao,
+UTC times and the captured TAO/USD rate (blank when none was captured).
+Generator upload fees are in neither.
+
 ## Upload payment proofs
 
 When a miner reports a 3201, 3207 or 3208 after paying, call

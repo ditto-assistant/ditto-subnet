@@ -1,4 +1,5 @@
-import { CalendarDays, CircleDollarSign, Coins, Users } from 'lucide-react'
+import { useState } from 'react'
+import { CalendarDays, CircleDollarSign, Coins, Download, Users } from 'lucide-react'
 import type { MinerFeeSummary } from '../lib/miner-fees'
 import { MetricCard } from './MetricCard'
 
@@ -18,7 +19,52 @@ const dateTime = (value: string | null) =>
       }).format(new Date(value))} UTC`
     : 'No payments yet'
 
-export function MinerFeePanel({ summary }: { summary: MinerFeeSummary }) {
+function ExportButton({ onExport }: { onExport: () => Promise<string> }) {
+  const [exporting, setExporting] = useState(false)
+  const [error, setError] = useState('')
+
+  async function download() {
+    setExporting(true)
+    setError('')
+    try {
+      const url = URL.createObjectURL(
+        new Blob([await onExport()], { type: 'text/csv;charset=utf-8' }),
+      )
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = 'miner-submission-fees.csv'
+      anchor.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Export failed. Try again.')
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  return (
+    <div className="flex shrink-0 flex-col items-start gap-1 sm:items-end">
+      <button
+        type="button"
+        onClick={() => void download()}
+        disabled={exporting}
+        className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-[var(--line)] px-4 text-sm disabled:opacity-50"
+      >
+        <Download className="h-4 w-4" aria-hidden />
+        {exporting ? 'Exporting…' : 'Export all payments (CSV)'}
+      </button>
+      {error ? <p role="alert" className="text-xs text-[var(--red)]">{error}</p> : null}
+    </div>
+  )
+}
+
+export function MinerFeePanel({
+  summary,
+  onExport,
+}: {
+  summary: MinerFeeSummary
+  onExport?: () => Promise<string>
+}) {
   const averageRao = summary.paid_submissions
     ? summary.gross_amount_rao / summary.paid_submissions
     : 0
@@ -81,6 +127,34 @@ export function MinerFeePanel({ summary }: { summary: MinerFeeSummary }) {
             </div>
           ))}
         </dl>
+      </section>
+
+      <section aria-label="Collection addresses" className="overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--panel)]">
+        <div className="flex flex-col gap-4 border-b border-[var(--line)] px-5 py-4 sm:flex-row sm:items-start sm:justify-between">
+          <div>
+            <h2 className="text-sm font-semibold">Collection addresses</h2>
+            <p className="mt-1 text-xs leading-5 text-[var(--muted)]">Upload fees here are already in the gross total above. Readmission fees are extra. These are recorded payments, not wallet balances, and the dates are payment dates, not when an address was set.</p>
+          </div>
+          {onExport ? <ExportButton onExport={onExport} /> : null}
+        </div>
+        {summary.address_history ? (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[56rem] text-left text-xs">
+              <thead className="bg-[var(--panel-soft)] text-[var(--muted)]">
+                <tr>
+                  <th className="px-5 py-3 font-medium">Address</th><th className="px-5 py-3 text-right font-medium">Submissions</th><th className="px-5 py-3 text-right font-medium">Upload TAO</th><th className="px-5 py-3 text-right font-medium">Readmissions</th><th className="px-5 py-3 text-right font-medium">Readmission TAO</th><th className="px-5 py-3 font-medium">First payment</th><th className="px-5 py-3 font-medium">Latest payment</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--line)]">
+                {summary.address_history.map((row) => (
+                  <tr key={row.payment_address} className="text-[var(--muted-strong)]">
+                    <td className="px-5 py-3 font-mono">{row.payment_address}{row.is_current ? <span className="ml-2 font-sans text-[var(--acid)]">Current</span> : null}</td><td className="px-5 py-3 text-right tabular-nums">{row.paid_submissions.toLocaleString()}</td><td className="px-5 py-3 text-right font-mono tabular-nums">{tao(row.gross_amount_rao, 9)}</td><td className="px-5 py-3 text-right tabular-nums">{row.readmissions.toLocaleString()}</td><td className="px-5 py-3 text-right font-mono tabular-nums">{tao(row.readmission_amount_rao, 9)}</td><td className="px-5 py-3">{dateTime(row.first_payment_at)}</td><td className="px-5 py-3">{dateTime(row.last_payment_at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : <p className="px-5 py-4 text-sm text-[var(--amber)]">This Platform version does not report fees per address. The gross total still covers every address.</p>}
       </section>
 
       <section className="overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--panel)]">

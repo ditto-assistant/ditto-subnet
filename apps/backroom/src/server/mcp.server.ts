@@ -476,6 +476,7 @@ import {
   fetchBenchmarkContractRefresh,
   fetchStrandedPreviousEra,
   fetchStrandedAdmissions,
+  fetchMinerFeeSummary,
   fetchReadmissions,
   admitStrandedSubmission,
   fetchOwnerCooldowns,
@@ -851,7 +852,7 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   set_queue_policy_settings:
     'CAS/"APPLY QUEUE POLICY SETTINGS". NEVER resizes an in-flight rollout; locked fields REFUSED while a benchmark rollout is open. similarity_budget: queue-fairness and capacity rail; prev_gen_carryover ships DISABLED. The whole nested block is required. Ditto app flags not served by this server.',
   set_continual_retest_settings:
-    'CAS/"APPLY CONTINUAL RETEST SETTINGS". wave_membership CHANGES WHAT VALIDATORS WEIGHT; every one of these fields is required. Check field_support first. Write.',
+    'CAS/"APPLY CONTINUAL RETEST SETTINGS". wave_membership CHANGES WHAT VALIDATORS WEIGHT; every one of these fields is required. Check field_support first.',
   evict_live_validator_leases:
     'REVERSIBLE capacity escape hatch for a 90-minute lease. Unlike remove_failed_submission_from_queue, handles rows that can still reach quorum automatically; NOT deletion, NOT rejection, and NOT rescreening; does NOT mint a no-fault retry grant. Confirm "EVICT LIVE VALIDATOR LEASES", never "REMOVE FROM VALIDATOR QUEUE". Reverse: reinstate_evicted_submission_to_queue.',
   get_validation_retry:
@@ -999,7 +1000,7 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   amend_screening_reject_reason: 'Amend public reject reason; confirm AMEND PUBLIC REJECT REASON. Write.',
   get_queue_policy_settings: 'Queue policy, rollout locks, defaults, optional history.',
   get_continual_retest_settings: 'Retest policy, fleet support, optional history.',
-  get_agent_scores: 'Accepted scores/seeds/aggregates (current bench default).',
+  get_agent_scores: 'Accepted scores, seeds, aggregates.',
   get_validator_score_replacement: 'Inspect accepted validator score + snapshot before replacement.',
   replace_validator_score: 'Request same-validator re-test for infra failure using snapshot + runId. Write.',
   void_infra_scores: 'Void outage-contaminated retest/canonical scores (dryRun default). Write.',
@@ -1128,6 +1129,7 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   list_stranded_previous_era_submissions: 'Scored prior-bench agents active era never admits.',
   admit_stranded_submission: 'Admit one stranded prior-bench agent; guards + phrase. Write.',
   get_stranded_admissions: 'Audited stranded admissions and lease progress.',
+  get_miner_fee_summary: 'Miner fees by collection address.',
   list_readmissions: 'SN-485 readmissions: paid, credited, classified uploads.',
   start_benchmark_rollout: 'Start forward-only rollout; confirm START BENCHMARK V{n}. Write.',
   list_benchmark_canaries: 'Page isolated benchmark canaries.',
@@ -2695,6 +2697,18 @@ export function createBackroomMcpServer(props: McpGrantProps) {
       annotations: toolAnnotations('read'),
     },
     async (input) => result(compactMinerOwnerFootprint(await fetchOwnerFootprint(input))),
+  )
+
+  registerTool(
+    'get_miner_fee_summary',
+    {
+      title: 'Get miner fee summary',
+      description:
+        'Read recorded miner fees: all-time upload totals, the last 30 days by day, the readmission lane, and address_history, one row per collection address (current, earlier and configured). gross_amount_rao is the upload lane; add readmission_amount_rao per address, not readmission.admitted_amount_rao, which can repeat a credit already in uploads. Generator upload fees are not included. These are payment records, not wallet balances, and first_payment_at is not when an address was set. The full ledger is a CSV on the Miner submission fees page. address_history=null means the Platform predates it. Requires backroom:read and changes nothing.',
+      inputSchema: z.object({}),
+      annotations: toolAnnotations('read'),
+    },
+    async () => result(await fetchMinerFeeSummary()),
   )
 
   registerTool(
