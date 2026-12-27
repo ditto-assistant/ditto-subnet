@@ -94,6 +94,10 @@ NODE_OFFLINE_AFTER_SECONDS: Final = 900
 HEARTBEAT_SIGNATURE_DOMAIN: Final = "mac-runner:sn118-heartbeat:v1"
 HEARTBEAT_MAX_AGE_MS: Final = 120_000
 HEARTBEAT_MAX_FUTURE_MS: Final = 60_000
+# Heartbeats arrive every 30s and back off to 60s. A longer gap counts as this much.
+HEARTBEAT_MAX_CREDIT_SECONDS: Final = 120
+UPTIME_WINDOW_HOURS: Final = 168
+_FLEET_LOCK_KEY: Final = "mac-compute-fleet"
 _ISOLATION_BLOCK_PREFIX: Final = "job-isolation-"
 
 _TIER_RANK: Final[dict[str, int]] = {
@@ -614,6 +618,8 @@ def node_meets_policy(
     """Whether a registered node satisfies the active tier & liveness gates."""
     if effective_node_status(node, now=now) != "active":
         return False
+    if node.job_isolation not in ("virtual-machine", "os-sandbox"):
+        return False
     if settings.require_strict_mdm or settings.min_tier == "tier2-mdm":
         return bool(node.tier2_strict_mdm_eligible)
     if settings.min_tier == "tier2":
@@ -973,6 +979,14 @@ class FleetScores:
     weight_bps: dict[str, int]
 
 
+async def lock_fleet(session: AsyncSession) -> None:
+    """Serialize fleet writers. Each rewrites every node's weight, so two that
+    first locked different nodes would deadlock."""
+    await session.execute(
+        select(func.pg_advisory_xact_lock(func.hashtextextended(_FLEET_LOCK_KEY, 0)))
+    )
+
+
 async def score_fleet(
     session: AsyncSession,
     *,
@@ -1165,6 +1179,7 @@ async def apply_settings(
             detail=f"confirmation must match exact phrase: {expected_phrase!r}",
         )
     ts = _as_utc(now or datetime.now(UTC))
+    await lock_fleet(session)
     row = await session.get(MacComputeImSettings, SETTINGS_ID, with_for_update=True)
     if row is None:
         row = MacComputeImSettings(id=SETTINGS_ID, version=0)
@@ -1216,6 +1231,7 @@ def node_to_row(
 ) -> MacComputeNodeRow:
     live_active = live_emissions_active(settings.mode)
     breakdown = fleet.breakdowns[node.node_id]
+    uptime_24h, uptime_7d = uptime_windows(node.uptime_hours or {}, now=now)
     weight_bps = fleet.weight_bps.get(node.node_id, 0)
     return MacComputeNodeRow(
         node_id=node.node_id,
@@ -1240,8 +1256,8 @@ def node_to_row(
         status=effective_node_status(node, now=now),  # type: ignore[arg-type]
         last_attestation_at=node.last_attestation_at,
         last_heartbeat_at=node.last_heartbeat_at,
-        uptime_seconds_24h=int(node.uptime_seconds_24h),
-        uptime_seconds_7d=int(node.uptime_seconds_7d),
+        uptime_seconds_24h=uptime_24h,
+        uptime_seconds_7d=uptime_7d,
         consecutive_uptime_seconds=int(node.consecutive_uptime_seconds),
         unscheduled_restarts_7d=int(node.unscheduled_restarts_7d),
         network_latency_ewma_ms=node.network_latency_ewma_ms,
@@ -1331,6 +1347,7 @@ async def register_node(
 ) -> MacComputeNodeRow:
     """Consume single-use challenge, verify attestation report, and register node."""
     ts = _as_utc(now or datetime.now(UTC))
+    await lock_fleet(session)
     settings, _ = await load_settings(session)
 
     await _consume_challenge(
@@ -1422,6 +1439,8 @@ async def register_node(
                 status_code=403,
                 detail="node_id is registered to a different owner_hotkey",
             )
+        if existing.status == "revoked":
+            raise HTTPException(status_code=403, detail="Mac Compute node is revoked")
         existing.source = payload.source
         existing.public_key_pem = verdict.public_key_pem
         existing.public_key_base64 = verdict.public_key_base64
@@ -1430,7 +1449,8 @@ async def register_node(
         existing.hardware_model = caps.hardware_model
         existing.unified_memory_bytes = caps.unified_memory_bytes
         existing.total_physical_cores = caps.total_physical_cores
-        existing.metal_gflops = caps.metal_gflops
+        if not existing.verified_probe_passes:
+            existing.metal_gflops = caps.metal_gflops
         existing.max_vm_slots = max_slots
         existing.available_vm_slots = avail_slots
         existing.security_tier = verdict.security_tier
@@ -1440,10 +1460,9 @@ async def register_node(
         existing.team_identifier = verdict.team_identifier
         existing.blocking_reasons = list(verdict.blocking_reasons)
         existing.job_isolation = verdict.job_isolation
-        if existing.status != "revoked":
-            existing.status = "active"
+        # Only a heartbeat changes liveness or status, so re-registering cannot
+        # hide downtime or a drain.
         existing.last_attestation_at = ts
-        existing.last_heartbeat_at = ts
         existing.updated_at = ts
         node = existing
 
@@ -1455,6 +1474,12 @@ async def register_node(
 def heartbeat_signing_bytes(payload: MacComputeHeartbeatRequest) -> bytes:
     """Bytes the node key signs. Field order and spelling are the wire contract."""
     slots = payload.max_vm_slots
+    report = payload.attestation_report
+    attestation = (
+        hashlib.sha256(report.signatureBase64.encode("utf-8")).hexdigest()
+        if report is not None
+        else ""
+    )
     return "\n".join(
         (
             HEARTBEAT_SIGNATURE_DOMAIN,
@@ -1467,6 +1492,7 @@ def heartbeat_signing_bytes(payload: MacComputeHeartbeatRequest) -> bytes:
             f"draining={int(payload.draining)}",
             f"unscheduled_restart={int(payload.unscheduled_restart)}",
             f"challenge={payload.challenge or ''}",
+            f"attestation_sha256={attestation}",
         )
     ).encode("ascii")
 
@@ -1503,10 +1529,31 @@ def _verify_heartbeat(
         )
 
 
-def _accrue_window(current: int, *, step: int, missed: int, window: int) -> int:
-    """Add observed time and let unobserved time age out of a rolling window."""
-    kept = int(current * max(0.0, 1.0 - missed / window))
-    return min(window, kept + step)
+def record_uptime(
+    hours: Mapping[str, int], *, end: datetime, seconds: int
+) -> dict[str, int]:
+    """Credit ``seconds`` ending at ``end`` to hourly buckets and drop old ones."""
+    last = int(end.timestamp())
+    kept = {
+        hour: int(value)
+        for hour, value in hours.items()
+        if int(hour) > last // 3600 - UPTIME_WINDOW_HOURS
+    }
+    start = last - seconds
+    while start < last:
+        hour = start // 3600
+        stop = min(last, (hour + 1) * 3600)
+        kept[str(hour)] = min(3600, kept.get(str(hour), 0) + stop - start)
+        start = stop
+    return kept
+
+
+def uptime_windows(hours: Mapping[str, int], *, now: datetime) -> tuple[int, int]:
+    """Observed seconds in the last 24 hours and 7 days, to the clock hour."""
+    current = int(_as_utc(now).timestamp()) // 3600
+    day = sum(int(v) for h, v in hours.items() if int(h) > current - 24)
+    week = sum(int(v) for h, v in hours.items() if int(h) > current - 168)
+    return min(day, 86_400), min(week, 604_800)
 
 
 async def heartbeat_node(
@@ -1517,6 +1564,7 @@ async def heartbeat_node(
 ) -> MacComputeNodeRow:
     """Verify a signed heartbeat, then update slots, uptime and drain/pause state."""
     ts = _as_utc(now or datetime.now(UTC))
+    await lock_fleet(session)
     settings, _ = await load_settings(session)
     node = await session.get(MacComputeNode, payload.node_id, with_for_update=True)
     if node is None:
@@ -1528,14 +1576,8 @@ async def heartbeat_node(
     if node.status == "revoked":
         raise HTTPException(status_code=403, detail="Mac Compute node is revoked")
     _verify_heartbeat(node, payload, now=ts)
-    node.last_heartbeat_sequence = payload.sequence
 
-    if payload.attestation_report is not None:
-        if payload.challenge is None:
-            raise HTTPException(
-                status_code=400,
-                detail="challenge is required when supplying attestation_report",
-            )
+    if payload.attestation_report is not None and payload.challenge is not None:
         await _consume_challenge(
             session,
             challenge=payload.challenge,
@@ -1565,6 +1607,7 @@ async def heartbeat_node(
         node.blocking_reasons = list(verdict.blocking_reasons)
         node.job_isolation = verdict.job_isolation
         node.last_attestation_at = ts
+    node.last_heartbeat_sequence = payload.sequence
 
     if payload.max_vm_slots is not None:
         node.max_vm_slots = max(0, int(payload.max_vm_slots))
@@ -1572,26 +1615,20 @@ async def heartbeat_node(
         node.max_vm_slots, max(0, int(payload.available_vm_slots))
     )
 
-    # Multi-window uptime & continuity accrual
-    delta = 0
+    # Time counts only if the node was already active when it began, so toggling
+    # to active just before a heartbeat earns nothing.
+    gap = 0.0
     if node.last_heartbeat_at is not None:
-        prev = _as_utc(node.last_heartbeat_at)
-        delta = max(0, int((ts - prev).total_seconds()))
-
+        gap = max(0.0, (ts - _as_utc(node.last_heartbeat_at)).total_seconds())
+    counted = node.status == "active" and not payload.unscheduled_restart
+    step = min(int(gap), HEARTBEAT_MAX_CREDIT_SECONDS) if counted else 0
+    node.uptime_hours = record_uptime(node.uptime_hours or {}, end=ts, seconds=step)
+    node.uptime_seconds_24h, node.uptime_seconds_7d = uptime_windows(
+        node.uptime_hours, now=ts
+    )
     if payload.unscheduled_restart:
         node.unscheduled_restarts_7d = int(node.unscheduled_restarts_7d) + 1
-
-    # Cap per-heartbeat accrual at 300s so stale nodes cannot jump to 24h/7d in one hop
-    counted = not (payload.unscheduled_restart or payload.paused or payload.draining)
-    step = min(delta, 300) if counted else 0
-    missed = delta - step
-    node.uptime_seconds_24h = _accrue_window(
-        int(node.uptime_seconds_24h), step=step, missed=missed, window=86_400
-    )
-    node.uptime_seconds_7d = _accrue_window(
-        int(node.uptime_seconds_7d), step=step, missed=missed, window=604_800
-    )
-    if payload.unscheduled_restart:
+    if not counted or gap > NODE_OFFLINE_AFTER_SECONDS:
         node.consecutive_uptime_seconds = 0
     else:
         node.consecutive_uptime_seconds = int(node.consecutive_uptime_seconds) + step
@@ -1618,6 +1655,7 @@ async def record_probe_receipt(
 ) -> MacComputeProbeReceiptRow:
     """Record a verified synthetic/network probe receipt and update IM v2 scoring."""
     ts = _as_utc(now or datetime.now(UTC))
+    await lock_fleet(session)
     settings, _ = await load_settings(session)
     node = await session.get(MacComputeNode, payload.node_id, with_for_update=True)
     if node is None:
@@ -1770,6 +1808,7 @@ async def record_lease_outcome(
     """Idempotently record a Compute Router lease outcome and recompute weights."""
     ts = _as_utc(now or datetime.now(UTC))
     occurred_at = min(_as_utc(payload.occurred_at), ts) if payload.occurred_at else ts
+    await lock_fleet(session)
     settings, _ = await load_settings(session)
 
     existing = await session.get(MacComputeLeaseOutcome, payload.event_id)
@@ -1891,6 +1930,11 @@ def _aggregate_hotkeys(
 
     out: list[MacComputeHotkeyWeightRow] = []
     for hk, items in by_hk.items():
+        vm_nodes = [
+            n
+            for n in items
+            if n.status == "active" and n.job_isolation == "virtual-machine"
+        ]
         out.append(
             MacComputeHotkeyWeightRow(
                 owner_hotkey=hk,
@@ -1898,15 +1942,9 @@ def _aggregate_hotkeys(
                 tier2_node_count=sum(
                     1 for n in items if n.status == "active" and n.tier2_eligible
                 ),
-                total_vm_slots=sum(
-                    n.max_vm_slots for n in items if n.status == "active"
-                ),
-                available_vm_slots=sum(
-                    n.available_vm_slots for n in items if n.status == "active"
-                ),
-                total_metal_gflops=round(
-                    sum(n.metal_gflops for n in items if n.status == "active"), 2
-                ),
+                total_vm_slots=sum(n.max_vm_slots for n in vm_nodes),
+                available_vm_slots=sum(n.available_vm_slots for n in vm_nodes),
+                total_metal_gflops=round(sum(n.metal_gflops for n in vm_nodes), 2),
                 shadow_score=round(sum(n.shadow_score for n in items), 6),
                 shadow_weight_bps=min(
                     BASIS_POINT_SCALE, sum(n.shadow_weight_bps for n in items)
@@ -1934,6 +1972,7 @@ async def build_leaderboard(
     hotkeys = _aggregate_hotkeys(rows)
     live_active = live_emissions_active(settings.mode)
     active_nodes = [n for n in rows if n.status == "active"]
+    vm_nodes = [n for n in active_nodes if n.job_isolation == "virtual-machine"]
     active_tier2 = [n for n in active_nodes if n.tier2_eligible]
 
     return MacComputeLeaderboardResponse(
@@ -1951,9 +1990,9 @@ async def build_leaderboard(
         as_of=ts,
         total_nodes=len(rows),
         active_tier2_nodes=len(active_tier2),
-        total_vm_slots=sum(n.max_vm_slots for n in active_nodes),
-        available_vm_slots=sum(n.available_vm_slots for n in active_nodes),
-        total_metal_gflops=round(sum(n.metal_gflops for n in active_nodes), 2),
+        total_vm_slots=sum(n.max_vm_slots for n in vm_nodes),
+        available_vm_slots=sum(n.available_vm_slots for n in vm_nodes),
+        total_metal_gflops=round(sum(n.metal_gflops for n in vm_nodes), 2),
         nodes=rows[:limit],
         hotkeys=hotkeys[:limit],
     )
@@ -1996,6 +2035,7 @@ async def build_status(
 
     live_active = live_emissions_active(settings.mode)
     active_nodes = [n for n in rows if n.status == "active"]
+    vm_nodes = [n for n in active_nodes if n.job_isolation == "virtual-machine"]
 
     return MacComputeStatusResponse(
         mode=settings.mode,
@@ -2021,9 +2061,9 @@ async def build_status(
         ),
         ditto_desktop_nodes=sum(1 for n in rows if n.source == "ditto_desktop_sidecar"),
         standalone_miner_nodes=sum(1 for n in rows if n.source == "standalone_miner"),
-        total_vm_slots=sum(n.max_vm_slots for n in active_nodes),
-        available_vm_slots=sum(n.available_vm_slots for n in active_nodes),
-        total_metal_gflops=round(sum(n.metal_gflops for n in active_nodes), 2),
+        total_vm_slots=sum(n.max_vm_slots for n in vm_nodes),
+        available_vm_slots=sum(n.available_vm_slots for n in vm_nodes),
+        total_metal_gflops=round(sum(n.metal_gflops for n in vm_nodes), 2),
         total_probe_receipts=total_probes,
         passed_probe_receipts=passed_probes,
         total_lease_outcomes=total_lease_outcomes,

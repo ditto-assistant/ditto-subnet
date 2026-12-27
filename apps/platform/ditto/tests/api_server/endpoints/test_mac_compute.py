@@ -183,6 +183,10 @@ def _heartbeat(
         **fields,
     }
     max_slots = body.get("max_vm_slots")
+    report = body.get("attestation_report")
+    attestation = (
+        hashlib.sha256(report["signatureBase64"].encode()).hexdigest() if report else ""
+    )
     message = (
         "mac-runner:sn118-heartbeat:v1\n"
         f"node_id={node_id}\n"
@@ -193,11 +197,17 @@ def _heartbeat(
         f"paused={1 if body.get('paused') else 0}\n"
         f"draining={1 if body.get('draining') else 0}\n"
         f"unscheduled_restart={1 if body.get('unscheduled_restart') else 0}\n"
-        f"challenge={body.get('challenge') or ''}"
+        f"challenge={body.get('challenge') or ''}\n"
+        f"attestation_sha256={attestation}"
     )
     signature = key.sign(message.encode("ascii"), ec.ECDSA(hashes.SHA256()))
     body["signature_base64"] = base64.b64encode(signature).decode("ascii")
     return body
+
+
+def _full_hours(count: int, *, now: datetime | None = None) -> dict[str, int]:
+    hour = int((now or datetime.now(UTC)).timestamp()) // 3600
+    return {str(hour - i): 3600 for i in range(count)}
 
 
 async def _set_node(
@@ -754,6 +764,7 @@ def _make_node(**overrides: Any) -> Any:
         "runner_binary_sha256": DEFAULT_V1261_BINARY_SHA256,
         "team_identifier": DEFAULT_EXPECTED_TEAM_ID,
         "blocking_reasons": [],
+        "job_isolation": "virtual-machine",
         "status": "active",
         "last_attestation_at": now,
         "last_heartbeat_at": now,
@@ -1178,6 +1189,7 @@ async def test_im_v2_e2e_network_probes_lease_outcomes_and_audit_settings(
     await _set_node(
         session_maker,
         fiber_id,
+        uptime_hours=_full_hours(168),
         uptime_seconds_24h=86_400,
         uptime_seconds_7d=604_800,
         consecutive_uptime_seconds=604_800,
@@ -1185,6 +1197,7 @@ async def test_im_v2_e2e_network_probes_lease_outcomes_and_audit_settings(
     await _set_node(
         session_maker,
         flaky_id,
+        uptime_hours=_full_hours(12),
         uptime_seconds_24h=43_200,
         uptime_seconds_7d=200_000,
         consecutive_uptime_seconds=7200,
@@ -1527,7 +1540,7 @@ async def test_offline_node_yields_weight_and_capacity_on_reads(
 async def test_im_v2_delayed_heartbeat_not_counted_as_unscheduled_restart(
     session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
-    """A delayed heartbeat >900s without explicit restart preserves continuity."""
+    """A long gap is not a restart, but it ends the streak and earns little."""
     from ditto.api_models.mac_compute import (
         MacComputeChallengeRequest,
         MacComputeHeartbeatRequest,
@@ -1561,7 +1574,7 @@ async def test_im_v2_delayed_heartbeat_not_counted_as_unscheduled_restart(
         )
         node = await session.get(MacComputeNode, node_id)
         assert node is not None
-        node.uptime_seconds_24h = node.uptime_seconds_7d = 7200
+        node.uptime_hours = _full_hours(2, now=t0 - timedelta(hours=1))
         node.consecutive_uptime_seconds = 7200
 
         # Delayed heartbeat 1800s later (>900s) without explicit restart flag
@@ -1575,11 +1588,9 @@ async def test_im_v2_delayed_heartbeat_not_counted_as_unscheduled_restart(
             now=t0 + timedelta(seconds=1800),
         )
         assert delayed.unscheduled_restarts_7d == 0
-        assert delayed.consecutive_uptime_seconds == 7500  # 7200 + capped 300s
-
-        # The 1500 unobserved seconds age out of each window instead of counting.
-        assert delayed.uptime_seconds_24h == 7375
-        assert delayed.uptime_seconds_7d == 7482
+        assert delayed.consecutive_uptime_seconds == 0
+        assert delayed.uptime_seconds_24h == 7200 + 120
+        assert delayed.uptime_seconds_7d == 7200 + 120
 
         # Explicit unscheduled_restart still increments counter and resets streak
         restarted = await mac_lane.heartbeat_node(
@@ -1837,7 +1848,6 @@ async def test_heartbeat_requires_the_registered_node_key(
         {"available_vm_slots": 0},
         {"max_vm_slots": 1},
         {"sequence": good["sequence"] + 1},
-        {"challenge": "a" * 64},
         {"signature_base64": "not base64"},
     ):
         tampered = await client.post(url, json={**good, **change})
@@ -1926,3 +1936,189 @@ async def test_only_virtual_machine_isolation_is_listed_as_tier2(
     assert reason in node["blocking_reasons"]
     assert node["shadow_score"] == 0
     assert node["shadow_weight_bps"] == 0
+
+
+def test_uptime_buckets_age_out_and_never_exceed_their_window() -> None:
+    now = datetime(2026, 12, 27, 18, 30, 0, tzinfo=UTC)
+    hours: dict[str, int] = {}
+    for minute in range(0, 9 * 24 * 60):
+        end = now + timedelta(minutes=minute)
+        hours = mac_lane.record_uptime(hours, end=end, seconds=60)
+    end = now + timedelta(days=9)
+    day, week = mac_lane.uptime_windows(hours, now=end)
+    # Up to one clock hour is still in progress.
+    assert 86_400 - 3600 <= day <= 86_400
+    assert 604_800 - 3600 <= week <= 604_800
+    assert len(hours) <= 168
+
+    assert mac_lane.uptime_windows(hours, now=end + timedelta(days=1))[0] == 0
+    assert mac_lane.uptime_windows(hours, now=end + timedelta(days=7)) == (0, 0)
+    # Crediting the same time twice cannot overfill an hour.
+    twice = mac_lane.record_uptime({}, end=now, seconds=1800)
+    for _ in range(5):
+        twice = mac_lane.record_uptime(twice, end=now, seconds=1800)
+    assert max(twice.values()) <= 3600
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("idle", ["paused", "draining"])
+async def test_uptime_cannot_be_farmed_by_toggling_or_sparse_heartbeats(
+    session_maker: async_sessionmaker[AsyncSession], idle: str
+) -> None:
+    from ditto.api_models.mac_compute import (
+        MacComputeChallengeRequest,
+        MacComputeHeartbeatRequest,
+        MacComputeRegisterRequest,
+    )
+
+    t0 = datetime(2026, 12, 21, 18, 0, 0, tzinfo=UTC)
+    async with session_maker() as session:
+
+        async def register(at: datetime) -> str:
+            challenge = await mac_lane.mint_challenge(
+                session, MacComputeChallengeRequest(miner_hotkey="hk_farm"), now=at
+            )
+            report, _, node_id = _make_signed_v126_report(
+                private_key=key,
+                challenge=challenge.challenge,
+                timestamp=at,
+                hardware_fingerprint="fp-farm",
+            )
+            await mac_lane.register_node(
+                session,
+                MacComputeRegisterRequest.model_validate(
+                    {
+                        "miner_hotkey": "hk_farm",
+                        "challenge": challenge.challenge,
+                        "attestation_report": report,
+                    }
+                ),
+                now=at,
+            )
+            return node_id
+
+        async def beat(at: datetime, **fields: Any) -> Any:
+            return await mac_lane.heartbeat_node(
+                session,
+                MacComputeHeartbeatRequest.model_validate(
+                    _heartbeat(key, node_id, "hk_farm", now=at, **fields)
+                ),
+                now=at,
+            )
+
+        key = ec.generate_private_key(ec.SECP256R1())
+        node_id = await register(t0)
+
+        # Idle for five minutes, active for a millisecond, repeated.
+        at = t0
+        for _ in range(12):
+            await beat(at + timedelta(milliseconds=1), **{idle: True})
+            at += timedelta(minutes=5)
+            # Re-registering while idle must not count as being active either.
+            await register(at - timedelta(milliseconds=5))
+            row = await beat(at)
+        assert row.uptime_seconds_24h == 0
+        assert row.consecutive_uptime_seconds == 0
+
+        # One heartbeat every ten minutes earns two minutes, not ten.
+        for _ in range(6):
+            at += timedelta(minutes=10)
+            row = await beat(at)
+        assert row.uptime_seconds_24h == 6 * 120
+
+        # Coming back through registration does not hide a week offline.
+        at += timedelta(days=8)
+        await register(at)
+        silent = await mac_lane.score_fleet(
+            session, settings=MacComputeSettingsValues(), now=at
+        )
+        assert silent.breakdowns[node_id].policy_eligible is False
+        row = await beat(at + timedelta(seconds=1))
+        assert row.uptime_seconds_7d == 120
+        assert row.consecutive_uptime_seconds == 0
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_attestation_cannot_be_stripped_or_swapped(
+    mac_compute_client: AsyncClient,
+) -> None:
+    client = mac_compute_client
+    url = "/api/v1/mac-compute/heartbeat"
+    _, key, node_id = await _register(client, "hk_strip", fp="fp-strip")
+
+    async def attested() -> dict[str, Any]:
+        challenge = (
+            await client.post(
+                "/api/v1/mac-compute/challenge", json={"miner_hotkey": "hk_strip"}
+            )
+        ).json()["challenge"]
+        report, _, _ = _make_signed_v126_report(
+            private_key=key,
+            challenge=challenge,
+            hardware_fingerprint="fp-strip",
+            job_isolation="os-sandbox",
+        )
+        return _heartbeat(
+            key, node_id, "hk_strip", challenge=challenge, attestation_report=report
+        )
+
+    first, second = await attested(), await attested()
+    no_report = {k: v for k, v in first.items() if k != "attestation_report"}
+    assert (await client.post(url, json=no_report)).status_code == 422
+    del no_report["challenge"]
+    assert (await client.post(url, json=no_report)).status_code == 403
+    swapped = {**first, "attestation_report": second["attestation_report"]}
+    assert (await client.post(url, json=swapped)).status_code == 403
+
+    accepted = await client.post(url, json=first)
+    assert accepted.status_code == 200
+    assert accepted.json()["tier2_eligible"] is False
+    assert accepted.json()["job_isolation"] == "os-sandbox"
+
+
+@pytest.mark.asyncio
+async def test_nodes_without_vm_isolation_are_not_counted_as_vm_capacity(
+    mac_compute_client: AsyncClient,
+) -> None:
+    client = mac_compute_client
+    await _register(client, "hk_vm", fp="fp-vm")
+    for isolation in ("os-sandbox", "none", None):
+        await _register(
+            client, f"hk_{isolation}", fp=f"fp-{isolation}", job_isolation=isolation
+        )
+    status = (await client.get("/api/v1/mac-compute/status")).json()
+    board = (await client.get("/api/v1/mac-compute/leaderboard")).json()
+    assert status["active_nodes"] == 4
+    assert status["active_tier2_nodes"] == 1
+    assert status["total_vm_slots"] == board["total_vm_slots"] == 2
+    by_hotkey = {h["owner_hotkey"]: h for h in board["hotkeys"]}
+    assert by_hotkey["hk_os-sandbox"]["total_vm_slots"] == 0
+
+
+@pytest.mark.asyncio
+async def test_revoked_node_cannot_re_register(
+    mac_compute_client: AsyncClient, session_maker: async_sessionmaker[AsyncSession]
+) -> None:
+    _, key, node_id = await _register(mac_compute_client, "hk_gone", fp="fp-gone")
+    await _set_node(session_maker, node_id, status="revoked")
+    again, _, _ = await _register(mac_compute_client, "hk_gone", fp="fp-gone", key=key)
+    assert again.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_concurrent_heartbeats_from_different_nodes_do_not_deadlock(
+    mac_compute_client: AsyncClient,
+) -> None:
+    client = mac_compute_client
+    nodes = [await _register(client, f"hk_{i}", fp=f"fp-many-{i}") for i in range(6)]
+    for _ in range(3):
+        results = await asyncio.gather(
+            *[
+                client.post(
+                    "/api/v1/mac-compute/heartbeat",
+                    json=_heartbeat(key, node_id, f"hk_{i}"),
+                )
+                for i, (_, key, node_id) in enumerate(nodes)
+            ]
+        )
+        assert [r.status_code for r in results] == [200] * len(nodes)

@@ -19639,6 +19639,10 @@ class MacComputeNode(Base):
     last_heartbeat_sequence: Mapped[int] = mapped_column(
         BigInteger, nullable=False, default=0, server_default="0"
     )
+    # Seconds observed online, keyed by the hour (Unix time // 3600) they fell in.
+    uptime_hours: Mapped[dict[str, int]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
     uptime_seconds_24h: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     uptime_seconds_7d: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     consecutive_uptime_seconds: Mapped[int] = mapped_column(

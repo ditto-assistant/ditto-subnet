@@ -46,6 +46,8 @@ DEFAULT_ALLOWED_BINARY_SHA256S: tuple[str, ...] = (
 )
 
 _Hex64 = Annotated[str, Field(pattern=HEX64_PATTERN)]
+# No whitespace or control characters: the hotkey is a line in a signed message.
+_Hotkey = Annotated[str, Field(pattern=r"^[!-~]{1,128}$")]
 _Bps = Annotated[int, Field(ge=0, le=BASIS_POINT_SCALE)]
 
 
@@ -252,7 +254,7 @@ class MacComputeSettingsValues(BaseModel):
         DEFAULT_EXPECTED_TEAM_ID
     )
     allowed_binary_sha256s: list[str] = Field(
-        default_factory=lambda: list(DEFAULT_ALLOWED_BINARY_SHA256S)
+        default_factory=lambda: list(DEFAULT_ALLOWED_BINARY_SHA256S), min_length=1
     )
     require_strict_mdm: bool = False
     min_tier: MacComputeTier = "tier2"
@@ -321,7 +323,7 @@ class MacComputeChallengeRequest(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    miner_hotkey: Annotated[str, Field(min_length=1, max_length=128)]
+    miner_hotkey: _Hotkey
 
 
 class MacComputeChallengeResponse(BaseModel):
@@ -373,7 +375,7 @@ class MacComputeRegisterRequest(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    miner_hotkey: Annotated[str, Field(min_length=1, max_length=128)]
+    miner_hotkey: _Hotkey
     challenge: _Hex64
     source: MacComputeNodeSource = "standalone_miner"
     attestation_report: MacComputeAttestationReportWire
@@ -392,7 +394,7 @@ class MacComputeHeartbeatRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     node_id: Annotated[str, Field(pattern=r"^node-[0-9a-f]{32}$")]
-    miner_hotkey: Annotated[str, Field(pattern=r"^[!-~]{1,128}$")]
+    miner_hotkey: _Hotkey
     available_vm_slots: Annotated[int, Field(ge=0, le=64)]
     max_vm_slots: Annotated[int | None, Field(default=None, ge=0, le=64)] = None
     paused: bool = False
@@ -401,8 +403,15 @@ class MacComputeHeartbeatRequest(BaseModel):
     # Sender's Unix time in milliseconds. Must increase with every heartbeat.
     sequence: Annotated[int, Field(gt=0, le=2**53 - 1)]
     signature_base64: Annotated[str, Field(min_length=1, max_length=1024)]
+    # A fresh attestation needs both; the signature covers both.
     challenge: _Hex64 | None = None
     attestation_report: MacComputeAttestationReportWire | None = None
+
+    @model_validator(mode="after")
+    def _attestation_is_complete(self) -> MacComputeHeartbeatRequest:
+        if (self.challenge is None) != (self.attestation_report is None):
+            raise ValueError("challenge and attestation_report must be sent together")
+        return self
 
 
 class MacComputeNodeRow(BaseModel):
