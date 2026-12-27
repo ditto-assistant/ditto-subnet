@@ -123,8 +123,8 @@ helper's in-process evidence to `require_verified_bounty_contributor` inside the
 transaction that records the claim. Any new caller must do the same and never
 construct evidence from client JSON. Evidence expires
 after two minutes. The guard rejects absent links, mismatched
-logins, renamed/reassigned logins, unavailable GitHub evidence and missing
-current consent when CLA enforcement is enabled. It checks the public login's
+logins, renamed/reassigned logins, unavailable GitHub evidence and a
+missing current CLA signature, whatever the upload gate's mode. It checks the public login's
 current numeric id against the OAuth-proven id.
 
 The fresh public-data request uses the OAuth app's server-only client credentials
