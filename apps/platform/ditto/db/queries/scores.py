@@ -2101,6 +2101,7 @@ async def list_eligible_ledger(
     active_version: int | None = None,
     diagnostic_scored_agent_ids: frozenset[UUID] = frozenset(),
     diagnostic_excluded_agent_ids: frozenset[UUID] = frozenset(),
+    include_expired_seasons: bool = False,
 ) -> list[LedgerRow]:
     """Return the best eligible score per payment-time coldkey.
 
@@ -2146,6 +2147,12 @@ async def list_eligible_ledger(
     with NULL. Queue-floor, cleanup, and efficiency-cohort consumers need only
     scalar ranking fields; avoiding the per-case blob keeps those frequently
     polled reads from detoasting and transferring audit payloads they discard.
+
+    ``include_expired_seasons=True`` keeps bench v16+ rows whose scores have left
+    the dueling season window. That window is a *ranking* rule (scores of
+    different generator sets do not compare). Copy moderation compares source,
+    which does not expire, so the score-finalization gate is the one caller that
+    must see every season; no board, weight or queue read may pass it.
 
     ``include_family_members=True`` reuses the already-computed recursive owner
     roots to attach only each member's id, display name/version, and canonical
@@ -2287,7 +2294,9 @@ async def list_eligible_ledger(
         Score.bench_version.in_(candidate_versions),
         # Bench v16+: a score expires from the authoritative ledger one season
         # after the season it was scored in (dueling_season_window).
-        await _score_season_scope(session, candidate_versions),
+        true()
+        if include_expired_seasons
+        else await _score_season_scope(session, candidate_versions),
     )
     if v9_enforce:
         agent_best_stmt = (

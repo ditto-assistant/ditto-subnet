@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import random
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import func, select, update
@@ -23,6 +23,7 @@ from ditto.db.models import (
     Agent,
     BenchmarkRollout,
     BenchmarkRolloutMember,
+    DuelingSeason,
     EvaluationPayment,
     Score,
 )
@@ -674,3 +675,60 @@ class TestPublicScoreProjection:
             assert score.composite == pytest.approx(0.7)
             with pytest.raises(InvalidRequestError):
                 _ = score.details
+
+
+async def test_expired_season_rows_are_opt_in_for_the_ledger(
+    session: AsyncSession,
+) -> None:
+    """Ranking drops a score after its season; copy moderation asks for it back."""
+    seasons = [uuid4() for _ in range(3)]
+    async with session.begin():
+        for index, season_id in enumerate(seasons, start=1):
+            session.add(
+                DuelingSeason(
+                    id=season_id,
+                    bench_version=18,
+                    season_index=index,
+                    shadow=False,
+                    status="closed" if index < 3 else "open",
+                    commitment="ab" * 32,
+                    secret=bytes(32),
+                    committed_at=_GEN_AT,
+                    rounds_per_season=1,
+                    anchor_block=index,
+                    anchor_block_hash="0x" + "ef" * 32,
+                    season_seed=f"{index:02x}" * 32,
+                    columns=[],
+                )
+            )
+    agents = []
+    for season_id in seasons:
+        agent = Agent(
+            agent_id=uuid4(),
+            miner_hotkey=f"5Season{len(agents)}",
+            name="alpha",
+            sha256=f"{len(agents):02x}" * 32,
+            status=AgentStatus.SCORED,
+            created_at=datetime.now(UTC),
+        )
+        async with session.begin():
+            session.add(agent)
+        for validator in range(3):
+            await _upsert(
+                session,
+                agent.agent_id,
+                validator_hotkey=f"5Validator{validator}",
+                bench_version=18,
+                dueling_season_id=season_id,
+                n=350,
+            )
+        agents.append(agent.agent_id)
+
+    async def pool(*, expired: bool) -> set[UUID]:
+        rows = await list_eligible_ledger(
+            session, bench_version=18, include_expired_seasons=expired
+        )
+        return {row.agent_id for row in rows}
+
+    assert await pool(expired=False) == set(agents[1:])
+    assert await pool(expired=True) == set(agents)

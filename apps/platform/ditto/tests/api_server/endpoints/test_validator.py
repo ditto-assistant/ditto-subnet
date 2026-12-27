@@ -26,7 +26,7 @@ import bittensor
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import event, func, select, text
+from sqlalchemy import event, false, func, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -5477,6 +5477,45 @@ class TestAntiCopyGate:
             assert agent is not None
             assert agent.status == AgentStatus.SCORED
             assert review is None
+
+    async def test_copy_of_an_agent_whose_scores_expired_is_held(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The dueling season window ranks agents; it must not hide their source.
+
+        Three agents reached ``scored`` in November without a copy check because
+        every matching agent had left that window hours before.
+        """
+        _install_db(app, session_maker)
+        _install_chain(app)
+        incumbent = await _seed_agent(
+            session_maker, status=AgentStatus.EVALUATING, sha256="cd" * 32
+        )
+        await self._score(
+            client, incumbent, maker=session_maker, run_id="run_inc_ex", composite=0.80
+        )
+        copy = await _seed_agent(
+            session_maker,
+            status=AgentStatus.EVALUATING,
+            miner_hotkey=_MINER_B,
+            sha256="cd" * 32,
+        )
+        monkeypatch.setattr(
+            "ditto.db.queries.scores._score_season_scope",
+            AsyncMock(return_value=false()),
+        )
+        resp = await self._score(
+            client, copy, maker=session_maker, run_id="run_copy_ex", composite=0.80
+        )
+        assert resp.json()["status"] == AgentStatus.ATH_PENDING_REVIEW
+        async with session_maker() as s:
+            held = await s.get(Agent, copy)
+            assert held is not None
+            assert held.duplicate_of == incumbent
 
     async def test_exact_copy_is_still_held_with_source_review_bypassed(
         self,
