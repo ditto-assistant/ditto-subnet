@@ -39,6 +39,9 @@ PUBLIC_CHECKS = frozenset(
         "two_user_isolation",
     }
 )
+# Renewal opens ten minutes before expiry. One failed call must not cost the
+# rest of the lease, so retry inside that window until the deadline passes.
+RENEW_RETRY_SECONDS = 15.0
 logger = logging.getLogger(__name__)
 
 
@@ -141,11 +144,15 @@ class ReplayPublicRunner:
             renewal_stop = asyncio.Event()
 
             async def keep_lease() -> None:
+                min_wait = 1.0
                 while not renewal_stop.is_set():
                     remaining = deadline.expires_at - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        return
                     try:
                         await asyncio.wait_for(
-                            renewal_stop.wait(), timeout=max(1.0, remaining - 540.0)
+                            renewal_stop.wait(),
+                            timeout=max(min_wait, remaining - 540.0),
                         )
                         return
                     except TimeoutError:
@@ -154,12 +161,15 @@ class ReplayPublicRunner:
                         renewed = ReplayLease.model_validate(
                             await self._api.renew(lease.replay_id)
                         )
-                    except Exception:  # noqa: BLE001 - gate retains old deadline
+                    except Exception as error:  # noqa: BLE001 - gate retains old deadline
                         logger.warning(
-                            "public replay renewal failed replay_id=%s",
+                            "public replay renewal failed replay_id=%s error_type=%s",
                             lease.replay_id,
+                            type(error).__name__,
                         )
-                        return
+                        min_wait = RENEW_RETRY_SECONDS
+                        continue
+                    min_wait = 1.0
                     if (
                         renewed.replay_id != lease.replay_id
                         or renewed.agent_id != lease.agent_id

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -16,8 +17,9 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from ditto_screener import replay_main
+from ditto_screener import replay_main, replay_public
 from ditto_screener.config import ScreenerConfig
+from ditto_screener.errors import PlatformError
 from ditto_screener.gate import BuildGate, BuiltImageArtifact
 from ditto_screener.heartbeat import FleetRelease, HostSpecs, ScreenerHeartbeatRequest
 from ditto_screener.policy import ScreeningOutcome
@@ -208,6 +210,65 @@ async def test_public_replay_refuses_changed_verified_image(tmp_path: Path) -> N
     assert api.finished is not None
     assert api.finished["status"] == "failed"
     assert api.finished["failure_code"] == "verified-image-replay-download-failed"
+
+
+class RenewingApi(FakeApi):
+    """Fail the first ``failures`` renewals, then extend the lease."""
+
+    def __init__(self, lease: ReplayLease, *, failures: int) -> None:
+        super().__init__(lease)
+        self.failures = failures
+        self.renewals = 0
+
+    async def renew(self, _replay_id: Any) -> dict[str, Any]:
+        self.renewals += 1
+        if self.renewals <= self.failures:
+            raise PlatformError("verification replay renew returned HTTP 502")
+        renewed = self.lease.model_copy(
+            update={"lease_deadline": datetime.now(UTC) + timedelta(minutes=30)}
+        )
+        return renewed.model_dump(mode="json")
+
+
+class WaitingGate(FakeGate):
+    """Hold the gate open until the lease is extended or ``wait`` runs out."""
+
+    def __init__(self, image_path: Path, *, wait: float) -> None:
+        super().__init__(image_path)
+        self.wait = wait
+        self.extended = False
+
+    async def screen(self, **kwargs: Any) -> Any:
+        deadline = kwargs["deadline"]
+        first = deadline.expires_at
+        loop = asyncio.get_running_loop()
+        give_up = loop.time() + self.wait
+        while loop.time() < give_up and not self.extended:
+            await asyncio.sleep(0.02)
+            self.extended = deadline.expires_at > first
+        return await super().screen(**kwargs)
+
+
+async def test_lease_renewal_retries_after_a_transient_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(replay_public, "RENEW_RETRY_SECONDS", 0.05)
+    lease = _lease()
+    lease.lease_deadline = datetime.now(UTC) + timedelta(minutes=2)
+    api = RenewingApi(lease, failures=2)
+    image = tmp_path / "image.tar"
+    image.write_bytes(b"isolated-image")
+    gate = WaitingGate(image, wait=10.0)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200))
+    ) as http:
+        runner = ReplayPublicRunner(
+            api=cast(ReplayApiClient, api), gate=cast(BuildGate, gate), http=http
+        )
+        await runner.run_lease(lease)
+    assert gate.extended
+    assert api.renewals == 3
+    assert api.finished is not None and api.finished["status"] == "reported"
 
 
 def test_preverified_image_tar_must_match_pinned_config_id(tmp_path: Path) -> None:
