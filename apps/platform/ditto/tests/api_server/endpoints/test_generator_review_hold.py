@@ -455,7 +455,7 @@ async def test_a_held_generators_battery_waits_and_blocks_no_other_season(
     async def leased() -> list[UUID]:
         async with session_maker() as session, session.begin():
             work = await lease_battery_work(session, now=now)
-            return [c.submission_id for c in work.candidates] if work else []
+            return [c.submission_id for c in (work and work.candidates) or ()]
 
     assert await leased() == [other]
     assert await leased() == []
