@@ -37,6 +37,7 @@ from ditto.api_server.generator_source_releases import (
 from ditto.db.models import (
     DuelingSeason,
     GeneratorCompetitionSettingsRevision,
+    GeneratorOperatorAction,
     GeneratorPaymentReplayState,
     GeneratorRound,
     GeneratorSourceRelease,
@@ -340,6 +341,31 @@ class TestFirstPaid:
             paid = await first_paid_generators(session, now=_NOW)
         # Both scored before the T0+7h pin: only the owner's latest is paid.
         assert set(paid) == {new.submission_id}
+
+    async def test_a_cleared_review_hold_never_counts_as_paid_time(
+        self, session_maker: async_sessionmaker[AsyncSession]
+    ) -> None:
+        await _paid_lane(session_maker)
+        gen = await _miner(session_maker, salt="reviewed")
+        await _round(
+            session_maker, index=500, scored_at=_T0 + timedelta(hours=8), subs=[gen]
+        )
+        # Held over the pins at T0+13h and T0+19h; the row keeps no trace.
+        async with session_maker() as session, session.begin():
+            for action, hours in (("hold_for_review", 9), ("clear_copy_hold", 20)):
+                session.add(
+                    GeneratorOperatorAction(
+                        action=action,
+                        subject=str(gen.submission_id),
+                        actor="backroom:test",
+                        reason="a closer look",
+                        created_at=_T0 + timedelta(hours=hours),
+                    )
+                )
+                await session.flush()
+        async with session_maker() as session:
+            paid = await first_paid_generators(session, now=_NOW)
+        assert paid[gen.submission_id].paid_at == _T0 + timedelta(hours=25)
 
     async def test_unqualified_copy_held_rejected_and_stale_are_not_paid(
         self, session_maker: async_sessionmaker[AsyncSession]

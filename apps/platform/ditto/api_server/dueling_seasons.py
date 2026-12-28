@@ -322,7 +322,11 @@ async def season_candidates(
         if sub.status != "active":
             why = f"submission is {sub.status}"
         elif sub.copy_held_at is not None:
-            why = "submission is held for copy review"
+            why = (
+                "submission is held for operator review"
+                if sub.review_held
+                else "submission is held for copy review"
+            )
         elif sub.qualified_at is None:
             why = "submission is not qualified"
         if why is None:
@@ -2700,6 +2704,9 @@ async def lease_battery_work(
             _finish_battery(
                 row, ok=False, error="source is no longer available", now=now
             )
+            continue
+        if sub.copy_held_at is not None:
+            _finish_battery(row, ok=False, error="submission is held", now=now)
             continue
         row.status = "leased"
         row.lease_id = lease_id

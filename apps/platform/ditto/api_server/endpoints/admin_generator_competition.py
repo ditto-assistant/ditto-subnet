@@ -463,6 +463,7 @@ async def admin_submission_detail(
         copy_hold_matched_submission_id=row.copy_hold_matched_submission_id,
         copy_hold_cleared_at=row.copy_hold_cleared_at,
         copy_hold_cleared_by=row.copy_hold_cleared_by,
+        review_held_at=row.copy_held_at if row.review_held else None,
     )
 
 
@@ -861,6 +862,10 @@ async def rescore_submission(
     row, reason, actor = await _locked_submission(session, submission_id, payload)
     if row.status != "active":
         raise HTTPException(status_code=409, detail="only an active generator runs")
+    if row.copy_held_at is not None:
+        raise HTTPException(
+            status_code=409, detail="submission is held; clear the hold first"
+        )
     now = datetime.now(UTC)
     row.next_run_at = now
     row.qualified_at = None
@@ -950,7 +955,18 @@ async def hold_submission_for_review(
     if row.copy_held_at is not None:
         raise HTTPException(status_code=409, detail="submission is already held")
     now = datetime.now(UTC)
-    previous_status_reason = row.status_reason
+    detail = {
+        "previous_status_reason": row.status_reason,
+        "previous_matched_submission_id": (
+            str(row.copy_hold_matched_submission_id)
+            if row.copy_hold_matched_submission_id
+            else None
+        ),
+    }
+    if row.lease_run_id is not None:
+        # Its result would overwrite the hold; it qualifies after the review.
+        await abandon_run(session, row.lease_run_id, now=now)
+        clear_lease(row, now=now)
     row.copy_held_at = now
     row.copy_hold_reason = REVIEW_HOLD_NOTICE
     row.copy_hold_matched_submission_id = None
@@ -962,7 +978,7 @@ async def hold_submission_for_review(
         subject=str(row.submission_id),
         actor=actor,
         reason=reason,
-        detail={"previous_status_reason": previous_status_reason},
+        detail=detail,
     )
     await session.commit()
     return await admin_submission_detail(submission_id, _admin, session)
@@ -996,7 +1012,7 @@ async def clear_submission_copy_hold(
     if row.status != "active" or row.copy_held_at is None:
         raise HTTPException(
             status_code=409,
-            detail="submission does not have an active copy hold",
+            detail="submission does not have an active hold",
         )
     now = datetime.now(UTC)
     previous_reason = row.copy_hold_reason
@@ -1015,8 +1031,10 @@ async def clear_submission_copy_hold(
     latest = next((r for r in runs if r.status != "abandoned"), None)
     probe = await current_probe_epoch(session, create=False)
     if review:
-        # Its place in line is its qualification time: leave it.
-        pass
+        # Its place in line is its qualification time: leave it. One held
+        # before it qualified runs now.
+        if row.qualified_at is None:
+            row.next_run_at = now
     elif (
         latest is not None
         and latest.status == "qualified"
@@ -1104,7 +1122,11 @@ async def list_generator_unreleased_copy_signals(
                 owner_key=sub.owner_key,
                 name=sub.name,
                 status=sub.status,
-                copy_held=(sub.status == "active" and sub.copy_held_at is not None),
+                copy_held=(
+                    sub.status == "active"
+                    and sub.copy_held_at is not None
+                    and not sub.review_held
+                ),
                 submitted_at=sub.submitted_at,
                 mode=sig.mode,
                 flagged=sig.flagged,
@@ -1154,7 +1176,9 @@ async def get_generator_unreleased_copy_signal(
     recorded = await session.get(
         GeneratorUnreleasedCopySignal, (submission_id, SIGNAL_VERSION)
     )
-    copy_held = sub.status == "active" and sub.copy_held_at is not None
+    copy_held = (
+        sub.status == "active" and sub.copy_held_at is not None and not sub.review_held
+    )
     sub_id = sub.submission_id
     miner_hotkey = sub.miner_hotkey
     owner_key = sub.owner_key
@@ -1299,7 +1323,8 @@ async def reinstate_submission(
         session, miner_hotkey=row.miner_hotkey, keep=row.submission_id, now=now
     )
     row.status = "active"
-    row.status_reason = None
+    # A hold set before the rejection still applies until it is cleared.
+    row.status_reason = row.copy_hold_reason if row.copy_held_at is not None else None
     row.qualified_at = None
     row.attempts = 0
     row.next_run_at = now

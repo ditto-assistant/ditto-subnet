@@ -848,7 +848,8 @@ async def generator_index_coverage(
                   (SELECT count(*) FROM generator_unreleased_copy_signals
                     WHERE signal_version = :sv AND flagged) AS flagged,
                   (SELECT count(*) FROM generator_submissions
-                    WHERE status = 'active' AND copy_held_at IS NOT NULL) AS held
+                    WHERE status = 'active' AND copy_held_at IS NOT NULL
+                      AND copy_hold_matched_submission_id IS NOT NULL) AS held
                 """
             ),
             {"iv": ITEMS_VERSION, "sv": signal_version},

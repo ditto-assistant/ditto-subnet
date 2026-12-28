@@ -15,23 +15,30 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.generator import (
     CLEAR_COPY_HOLD_CONFIRMATION,
+    REINSTATE_SUBMISSION_CONFIRMATION,
+    REJECT_SUBMISSION_CONFIRMATION,
     REVIEW_HOLD_CONFIRMATION,
     REVIEW_HOLD_NOTICE,
 )
+from ditto.api_server import popi as popi_lane
 from ditto.api_server.dueling_seasons import freeze_columns, season_candidates
 from ditto.api_server.generator_competition import load_settings
 from ditto.api_server.generator_rounds import (
     build_round_ledger,
     select_round_columns,
 )
+from ditto.api_server.generator_single_pass import apply_scores, waiting_generators
+from ditto.api_server.popi_council_loop import _select_generator_candidates
 from ditto.db.models import (
     DuelingSeason,
     DuelingSeasonBattery,
     GeneratorOperatorAction,
     GeneratorSubmission,
 )
+from ditto.db.queries.generator import restore_superseded
 from ditto.tests.api_server.endpoints.test_generator_rounds import (
     _ADMIN,
+    _SCORER,
     _advance,
     _apply_settings,
     _install,
@@ -253,3 +260,137 @@ async def test_a_held_generator_is_not_paid_and_fills_no_dueling_column(
     eligible, candidates, columns = await state()
     assert eligible == [True] and candidates == [miner]
     assert columns == {str(miner), str(default)}
+
+
+async def test_a_hold_stops_a_leased_run_and_it_qualifies_after_the_review(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    _install(app, session_maker)
+    app.state.generator_round_loop = None
+    await _apply_settings(client)
+    miner = await _seed_generator(
+        session_maker,
+        hotkey="5GenHoldC",
+        owner="coldkey:hc",
+        salt="hc",
+        qualified=False,
+    )
+
+    async def work() -> dict[str, Any] | None:
+        resp = await client.get("/api/v1/generator-scorer/work", headers=_SCORER)
+        assert resp.status_code == 200, resp.text
+        return resp.json()["work"]
+
+    leased = await work()
+    assert leased is not None and leased["submission_id"] == str(miner)
+    body = await _hold(client, miner)
+    assert body["lease_run_id"] is None and body["review_held_at"] is not None
+    assert body["runs"][0]["status"] == "abandoned"
+    assert await work() is None
+    await _act(client, miner, "rescore", "", status=409)
+
+    await _clear(client, miner)
+    again = await work()
+    assert again is not None and again["submission_id"] == str(miner)
+
+
+async def test_a_hold_and_its_notice_outlive_a_replacement_and_a_rejection(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    _install(app, session_maker)
+    await _apply_settings(client)
+    miner = await _seed_generator(
+        session_maker, hotkey="5GenHoldD", owner="coldkey:hd", salt="hd"
+    )
+    await _hold(client, miner)
+    newer = await _seed_generator(
+        session_maker, hotkey="5GenHoldD2", owner="coldkey:hd", salt="hd2"
+    )
+    now = datetime.now(UTC)
+    async with session_maker() as session, session.begin():
+        replacement = await session.get(GeneratorSubmission, newer)
+        held = await session.get(GeneratorSubmission, miner)
+        assert replacement is not None and held is not None
+        replacement.status = "rejected"
+        await session.flush()
+        replacement.miner_hotkey = held.miner_hotkey
+        held.status = "superseded"
+        held.status_reason = f"superseded by {newer}"
+        await session.flush()
+        assert await restore_superseded(session, replacement, now=now) == miner
+        assert held.status == "active" and held.review_held
+        assert held.status_reason == REVIEW_HOLD_NOTICE
+
+    await _act(client, miner, "reject", REJECT_SUBMISSION_CONFIRMATION)
+    async with session_maker() as session, session.begin():
+        gone = await session.get(GeneratorSubmission, newer)
+        assert gone is not None
+        gone.submitted_at = now - timedelta(days=1)
+        row = await session.get(GeneratorSubmission, miner)
+        assert row is not None
+        reason = row.status_reason
+    resp = await client.post(
+        f"{_URL}/{miner}/reinstate",
+        headers=_ADMIN,
+        json={
+            "expected_status": "rejected",
+            "expected_status_reason": reason,
+            "reason": _REASON,
+            "actor": "backroom:test",
+            "confirmation": REINSTATE_SUBMISSION_CONFIRMATION,
+            "override_operator_ruling": True,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["summary"]["review_held"] is True
+    assert resp.json()["summary"]["status_reason"] == REVIEW_HOLD_NOTICE
+
+
+async def test_a_held_generator_is_not_scored_or_judged(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    _install(app, session_maker)
+    await _apply_settings(client, single_pass_mode="enforce")
+    miner = await _seed_generator(
+        session_maker, hotkey="5GenHoldE", owner="coldkey:he", salt="he"
+    )
+    now = datetime.now(UTC)
+
+    async def seen() -> tuple[list[UUID], int, list[UUID]]:
+        async with session_maker() as session, session.begin():
+            settings = (await load_settings(session)).settings
+            waiting = [
+                w.row.submission_id for w in await waiting_generators(session, settings)
+            ]
+            row = await session.get(GeneratorSubmission, miner)
+            assert row is not None
+            row.single_pass_score, row.single_pass_final_at = 0.5, now
+            await session.flush()
+            applied = await apply_scores(session, settings, now=now)
+            row.round_score = 0.5
+            await session.flush()
+            popi, _ = await popi_lane.load_settings(session)
+            judged = [
+                candidate.submission_uuid
+                for candidate in await _select_generator_candidates(
+                    session,
+                    settings=popi,
+                    window_start=now - timedelta(days=1),
+                    limit=10,
+                )
+            ]
+            await session.refresh(row)
+            row.single_pass_score = row.single_pass_final_at = row.round_score = None
+        return waiting, applied, judged
+
+    assert await seen() == ([miner], 1, [miner])
+    await _hold(client, miner)
+    assert await seen() == ([], 0, [])
+    await _clear(client, miner)
+    assert await seen() == ([miner], 1, [miner])

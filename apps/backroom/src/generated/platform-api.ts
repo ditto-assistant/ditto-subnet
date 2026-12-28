@@ -17252,6 +17252,8 @@ export interface components {
             owner_key: string;
             /** Reinstate Blockers */
             reinstate_blockers?: string[];
+            /** Review Held At */
+            review_held_at?: string | null;
             /** Runs */
             runs: components["schemas"]["GeneratorRunSummary"][];
             summary: components["schemas"]["GeneratorSubmissionSummary"];

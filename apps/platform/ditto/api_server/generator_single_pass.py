@@ -289,6 +289,7 @@ async def failed_generators(
         .options(defer(GeneratorSubmission.source_bytes, raiseload=True))
         .where(
             GeneratorSubmission.status == "active",
+            GeneratorSubmission.copy_held_at.is_(None),
             GeneratorSubmission.round_score.is_(None),
             GeneratorSubmission.single_pass_score.is_(None),
             GeneratorPrescreen.status == "scored",

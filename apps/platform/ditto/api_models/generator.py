@@ -999,6 +999,8 @@ class AdminGeneratorSubmissionDetail(GeneratorModel):
     """When an operator cleared a copy hold on this submission."""
     copy_hold_cleared_by: str | None = None
     """Operator actor who cleared the copy hold."""
+    review_held_at: datetime | None = None
+    """When the operator review hold on this submission was set, while it lasts."""
 
 
 class AdminGeneratorSubmissionListResponse(GeneratorModel):

@@ -83,6 +83,7 @@ from ditto.db.models import (
     DuelingSeasonBattery,
     DuelingSlicePreparation,
     GeneratorCompetitionSettingsRevision,
+    GeneratorOperatorAction,
     GeneratorPaymentReplayState,
     GeneratorRound,
     GeneratorSourceRelease,
@@ -97,7 +98,7 @@ from ditto.db.queries.artifact_release_settings import (
 from ditto_screening_protocol.dueling import DUELING_MIN_BENCH_VERSION, slice_seed
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.sql.elements import ColumnClause
@@ -453,12 +454,54 @@ async def new_first_payments(
     return paid
 
 
+async def _review_holds(
+    session: AsyncSession, submission_ids: Iterable[UUID]
+) -> dict[UUID, list[tuple[datetime, datetime | None]]]:
+    """Every review hold of each submission, from the operator audit: when it
+    was set and when it was cleared (None while it lasts). The row itself keeps
+    no trace of a cleared one, and it earned nothing meanwhile."""
+    ids = {str(submission_id) for submission_id in submission_ids}
+    holds: dict[UUID, list[tuple[datetime, datetime | None]]] = {}
+    if not ids:
+        return holds
+    for action, subject, at in await session.execute(
+        select(
+            GeneratorOperatorAction.action,
+            GeneratorOperatorAction.subject,
+            GeneratorOperatorAction.created_at,
+        )
+        .where(
+            GeneratorOperatorAction.action.in_(("hold_for_review", "clear_copy_hold")),
+            GeneratorOperatorAction.subject.in_(ids),
+        )
+        .order_by(GeneratorOperatorAction.id)
+    ):
+        held = holds.setdefault(UUID(subject), [])
+        if action == "hold_for_review":
+            held.append((at, None))
+        elif held and held[-1][1] is None:
+            held[-1] = (held[-1][0], at)
+    return holds
+
+
+def _held_at(
+    at: datetime,
+    copy_held_at: datetime | None,
+    holds: Sequence[tuple[datetime, datetime | None]],
+) -> bool:
+    """Whether a submission was held, and so unpaid, at ``at``."""
+    return (copy_held_at is not None and copy_held_at <= at) or any(
+        start <= at and (end is None or at < end) for start, end in holds
+    )
+
+
 @dataclass(frozen=True)
 class _Upload:
     submission_id: UUID
     submitted_at: datetime
     status: str
     copy_held_at: datetime | None
+    holds: tuple[tuple[datetime, datetime | None], ...] = ()
 
 
 @dataclass
@@ -510,29 +553,34 @@ class _SupersededGrace:
         successor: dict[UUID, _Upload] = {}
         if hotkeys:
             by_hotkey: dict[str, list[_Upload]] = {}
-            for row in await session.execute(
-                select(
-                    GeneratorSubmission.miner_hotkey,
-                    GeneratorSubmission.submission_id,
-                    GeneratorSubmission.submitted_at,
-                    GeneratorSubmission.status,
-                    GeneratorSubmission.copy_held_at,
+            uploaded = (
+                await session.execute(
+                    select(
+                        GeneratorSubmission.miner_hotkey,
+                        GeneratorSubmission.submission_id,
+                        GeneratorSubmission.submitted_at,
+                        GeneratorSubmission.status,
+                        GeneratorSubmission.copy_held_at,
+                    )
+                    .where(
+                        GeneratorSubmission.miner_hotkey.in_(hotkeys),
+                        GeneratorSubmission.public_default.is_(False),
+                    )
+                    .order_by(
+                        GeneratorSubmission.submitted_at,
+                        GeneratorSubmission.submission_id,
+                    )
                 )
-                .where(
-                    GeneratorSubmission.miner_hotkey.in_(hotkeys),
-                    GeneratorSubmission.public_default.is_(False),
-                )
-                .order_by(
-                    GeneratorSubmission.submitted_at,
-                    GeneratorSubmission.submission_id,
-                )
-            ):
+            ).all()
+            holds = await _review_holds(session, (r.submission_id for r in uploaded))
+            for row in uploaded:
                 by_hotkey.setdefault(row.miner_hotkey, []).append(
                     _Upload(
                         submission_id=row.submission_id,
                         submitted_at=row.submitted_at,
                         status=row.status,
                         copy_held_at=row.copy_held_at,
+                        holds=tuple(holds.get(row.submission_id, ())),
                     )
                 )
             for uploads in by_hotkey.values():
@@ -614,7 +662,7 @@ class _SupersededGrace:
             replacement.submitted_at <= sub.submitted_at
             or (trailing is not None and trailing.submitted_at <= at)
             or replacement.status == "rejected"
-            or (replacement.copy_held_at is not None and replacement.copy_held_at <= at)
+            or _held_at(at, replacement.copy_held_at, replacement.holds)
             or (
                 sub.status_reason is not None
                 and sub.status_reason != f"superseded by {replacement.submission_id}"
@@ -750,6 +798,7 @@ async def _replay_first_paid(
             )
         ).all()
     }
+    review_holds = await _review_holds(session, subs)
     by_owner: dict[str, list[UUID]] = {}
     for sid, sub in subs.items():
         by_owner.setdefault(sub.owner_key, []).append(sid)
@@ -803,7 +852,7 @@ async def _replay_first_paid(
             sub = subs[sid]
             if sub.qualified_at is None or sub.qualified_at > at:
                 continue
-            if sub.copy_held_at is not None and sub.copy_held_at <= at:
+            if _held_at(at, sub.copy_held_at, review_holds.get(sid, ())):
                 continue
             if not grace.paid_at(
                 sub,

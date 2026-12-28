@@ -1964,9 +1964,7 @@ async def _validate_retry_eligibility(
     if gen_row.copy_held_at is not None:
         raise HTTPException(
             status_code=409,
-            detail=(
-                "Copy-held generator submissions cannot be retried by the council loop"
-            ),
+            detail=("Held generator submissions cannot be retried by the council loop"),
         )
 
 

@@ -331,7 +331,12 @@ async def restore_superseded(
     if prior is None:
         return None
     prior.status = "active"
-    prior.status_reason = restored_reason(rejected.submission_id)
+    # A hold outlives the replacement, so its notice does too.
+    prior.status_reason = (
+        prior.copy_hold_reason
+        if prior.copy_held_at is not None
+        else restored_reason(rejected.submission_id)
+    )
     prior.qualified_at = None
     prior.attempts = 0
     prior.next_run_at = now

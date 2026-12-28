@@ -363,6 +363,7 @@ export const generatorSubmissionDetailSchema = z.object({
   attempts: z.number().int(),
   lease_run_id: uuid.nullable(),
   lease_expires_at: z.string().nullable(),
+  review_held_at: z.string().nullable().optional(),
   runs: z.array(runSummarySchema),
   // Older Platforms omit both; a missing field reads as "not computed".
   operator_ruling: z.boolean().optional(),

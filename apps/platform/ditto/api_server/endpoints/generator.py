@@ -784,6 +784,7 @@ async def public_challenger_queue(
             select(func.count()).where(
                 GeneratorSubmission.status == "active",
                 GeneratorSubmission.qualified_at.is_(None),
+                GeneratorSubmission.copy_held_at.is_(None),
                 GeneratorSubmission.public_default.is_(False),
             )
         )
