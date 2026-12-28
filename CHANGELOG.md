@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.599.0 (2026-12-28)
+
+### Features
+
+- **platform**: Let an operator hold a generator for review
+  ([#4063](https://github.com/ditto-assistant/ditto-subnet/pull/4063),
+  [`4109f61`](https://github.com/ditto-assistant/ditto-subnet/commit/4109f61f9fb7db71f6721732751f9b9572ab4282))
+
+
 ## v0.598.1 (2026-12-28)
 
 ### Bug Fixes
