@@ -2,6 +2,39 @@
 
 <!-- version list -->
 
+## v0.597.1 (2026-12-28)
+
+### Bug Fixes
+
+- **infra**: Retire idle SN118 preview network and controller launch access
+  ([#4061](https://github.com/ditto-assistant/ditto-subnet/pull/4061),
+  [`af10723`](https://github.com/ditto-assistant/ditto-subnet/commit/af107237c25bdeceaf342024d68e6889f8f131b1))
+
+### Chores
+
+- **deps**: Bump backroom react-query and workers-types
+  ([#4030](https://github.com/ditto-assistant/ditto-subnet/pull/4030),
+  [`c6ab846`](https://github.com/ditto-assistant/ditto-subnet/commit/c6ab8468d5ce53b8beb407f4a326aa62219e417e))
+
+- **deps**: Bump dashboard solid-js to 1.9.21
+  ([#4029](https://github.com/ditto-assistant/ditto-subnet/pull/4029),
+  [`069a249`](https://github.com/ditto-assistant/ditto-subnet/commit/069a24991b72239508219bbe7ec45ba0e3514d0e))
+
+- **deps**: Bump google-github-actions/auth and create-github-app-token
+  ([#4014](https://github.com/ditto-assistant/ditto-subnet/pull/4014),
+  [`2d715f5`](https://github.com/ditto-assistant/ditto-subnet/commit/2d715f538cd591a58b8d351619aedce20b3fe414))
+
+- **deps**: Bump wandb from 0.28.0 to 0.30.0
+  ([#4027](https://github.com/ditto-assistant/ditto-subnet/pull/4027),
+  [`738408f`](https://github.com/ditto-assistant/ditto-subnet/commit/738408f70c3a768925b771f9eb2dc404ec0c9aa8))
+
+### Documentation
+
+- **skills**: Say that the CLI asks before it uses a credit
+  ([#4057](https://github.com/ditto-assistant/ditto-subnet/pull/4057),
+  [`1264a04`](https://github.com/ditto-assistant/ditto-subnet/commit/1264a045307897c6ee5bb3af8f4166ed1b0e351c))
+
+
 ## v0.597.0 (2026-12-28)
 
 ### Features
