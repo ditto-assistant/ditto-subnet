@@ -328,30 +328,46 @@ def frontier_columns(row: GeneratorRound) -> set[str]:
 
 
 async def held_single_pass_submissions(session: AsyncSession) -> dict[UUID, int]:
-    """Every generator still keeping its single-pass score for a round
-    (:data:`HELD_SINGLE_PASS_KEY`), with its earliest such round. One that
-    another round has scored since is no longer held."""
-    held: dict[UUID, int] = {}
-    for round_index, submissions in await session.execute(
-        select(
-            GeneratorRound.round_index, GeneratorRound.frontier[HELD_SINGLE_PASS_KEY]
+    """Every generator whose score a round will still replace when it settles
+    (:data:`HELD_SINGLE_PASS_KEY`), with its earliest such round. A round no
+    longer holds one that the same or a newer round has scored since; an older
+    round's late score does not end the hold, as :func:`settle_frontier` still
+    replaces it."""
+    rounds = [
+        (int(round_index), [UUID(value) for value in submissions or ()])
+        for round_index, submissions in await session.execute(
+            select(
+                GeneratorRound.round_index,
+                GeneratorRound.frontier[HELD_SINGLE_PASS_KEY],
+            )
+            .where(GeneratorRound.status == "scored", _open_frontier())
+            .order_by(GeneratorRound.round_index)
         )
-        .where(GeneratorRound.status == "scored", _open_frontier())
-        .order_by(GeneratorRound.round_index)
-    ):
-        for submission_id in submissions or ():
-            held.setdefault(UUID(submission_id), int(round_index))
-    if not held:
-        return held
-    unscored = set(
-        await session.scalars(
-            select(GeneratorSubmission.submission_id).where(
-                GeneratorSubmission.submission_id.in_(held),
-                GeneratorSubmission.round_scored_index.is_(None),
+    ]
+    ids = {submission_id for _, held in rounds for submission_id in held}
+    if not ids:
+        return {}
+    scored: dict[UUID, int | None] = dict(
+        (
+            await session.execute(
+                select(
+                    GeneratorSubmission.submission_id,
+                    GeneratorSubmission.round_scored_index,
+                ).where(GeneratorSubmission.submission_id.in_(ids))
             )
         )
+        .tuples()
+        .all()
     )
-    return {key: index for key, index in held.items() if key in unscored}
+    out: dict[UUID, int] = {}
+    for round_index, held in rounds:
+        for submission_id in held:
+            if submission_id not in scored:
+                continue
+            index = scored[submission_id]
+            if index is None or index < round_index:
+                out.setdefault(submission_id, round_index)
+    return out
 
 
 async def lock_round_submissions(session: AsyncSession, row: GeneratorRound) -> None:

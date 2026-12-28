@@ -2943,7 +2943,10 @@ class TestSinglePassScoreHeldUntilSettled:
             assert sub is not None
             sub.round_score, sub.round_scored_index = 0.3, other
             await session.flush()
-            assert await held_single_pass_submissions(session) == {}
+            # An older round's late score does not end the hold; a newer one's does.
+            assert await held_single_pass_submissions(session) == (
+                {} if newer else {lane.submission: index}
+            )
         await lane.tick(now=datetime.now(UTC) + timedelta(hours=25))
         settled = (await lane.frontier(index))["column_scores"][lane.miner_column]
         assert settled > 0.3
