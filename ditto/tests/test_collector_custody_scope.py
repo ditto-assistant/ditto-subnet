@@ -412,7 +412,7 @@ class ProductionOwnership(unittest.TestCase):
         self.assertNotIn("cloudflare", (CUSTODY / "providers.tf").read_text())
         self.assertNotIn("cloudflare", (CUSTODY / ".terraform.lock.hcl").read_text())
 
-    def test_all_sixteen_live_preview_resource_definitions_are_unchanged(self):
+    def test_preview_retirement_preserves_remaining_definitions(self):
         preview = ROOT / "infra/terraform/stacks/gcp-preview"
         baseline = json.loads(
             (
@@ -422,6 +422,17 @@ class ProductionOwnership(unittest.TestCase):
             ).read_text()
         )["definitions"]
         self.assertEqual(len(baseline), 16)
+        retired = {
+            "google_compute_firewall.allow_internet",
+            "google_compute_firewall.deny_internal",
+            "google_compute_firewall.web",
+            "google_compute_network.preview",
+            "google_compute_subnetwork.preview",
+            "google_project_iam_member.controller_compute",
+            "google_service_account_iam_member.controller_act_as_runtime",
+            "google_service_account_iam_member.controller_wif",
+        }
+        self.assertTrue(retired.issubset(baseline))
         source = (preview / "main.tf").read_text()
         for address, digest in baseline.items():
             resource_type, name = address.split(".")
@@ -433,6 +444,9 @@ class ProductionOwnership(unittest.TestCase):
                 + r'" \{.*?^}\n'
             )
             match = re.search(pattern, source)
+            if address in retired:
+                self.assertIsNone(match, address)
+                continue
             self.assertIsNotNone(match, address)
             assert match
             self.assertEqual(
