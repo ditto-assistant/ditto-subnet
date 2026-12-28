@@ -57,6 +57,7 @@ from ditto.api_server.generator_frontier import (
     frontier_hold_reason,
     held_single_pass_submissions,
     oracle_inference_refusal,
+    plan_frontier_affected_reselection,
     rerun_frontier_oracle,
     round_frontier_broken_reason,
     rule_audit,
@@ -2896,6 +2897,45 @@ class TestSinglePassScoreHeldUntilSettled:
         settled = frontier["column_scores"][lane.miner_column]
         assert frontier["state"] == STATE_SETTLED and settled > 0
         assert await self._score(lane) == (settled, index)
+
+    async def test_it_holds_back_only_itself_not_its_owner(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        lane, index = await self._scored(app, client, session_maker, monkeypatch)
+        best = await _seed_generator(
+            session_maker, hotkey="5GenMinerB", owner="coldkey:gb", salt="b"
+        )
+        sibling = await _seed_generator(
+            session_maker, hotkey="5GenMinerA2", owner="coldkey:ga", salt="a2"
+        )
+        async with session_maker() as session, session.begin():
+            for submission_id, score in ((best, 0.9), (sibling, 0.1)):
+                sub = await session.get(GeneratorSubmission, submission_id)
+                assert sub is not None
+                sub.round_score, sub.round_scored_index = score, 0
+        async with session_maker() as session:
+            settings = (await load_settings(session)).settings.model_copy(
+                update={"counted_columns": 1, "challenger_columns": 2}
+            )
+            selection = await select_round_columns(session, settings)
+            report = await plan_frontier_affected_reselection(
+                session,
+                settings=settings,
+                now=datetime.now(UTC),
+                submission_ids=[lane.submission, sibling],
+            )
+        # The sibling takes the place kept for a scored generator that waits.
+        assert [c["submission_id"] for c in selection.columns] == [
+            str(best),
+            str(sibling),
+        ]
+        why = {row.submission_id: row.disposition for row in report.items}
+        assert why[lane.submission] == "in_flight"
+        assert why.get(sibling) != "owner_in_flight"
 
     async def test_a_lower_settled_score_still_replaces_it(
         self,

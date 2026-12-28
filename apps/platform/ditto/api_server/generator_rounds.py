@@ -2517,6 +2517,7 @@ async def record_round_score(
         await reconcile_voided_round_scores(session, row.round_index, now=now)
         await session.flush()
         return row
+    await lock_round_submissions(session, row, (c.column_id for c in scored_columns))
     for column_score in scored_columns:
         column = frozen[column_score.column_id]
         for position, verdict in enumerate(column_score.pack.cases):
@@ -2547,7 +2548,6 @@ async def record_round_score(
     # (generator_frontier), under the policy the round opened with.
     begin_frontier(row, await round_settings(session, row), now=now)
     open_columns = frontier_columns(row)
-    await lock_round_submissions(session, row)
     held: list[str] = []
     for column_score in scored_columns:
         column = frozen[column_score.column_id]

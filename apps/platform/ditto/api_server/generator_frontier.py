@@ -370,14 +370,21 @@ async def held_single_pass_submissions(session: AsyncSession) -> dict[UUID, int]
     return out
 
 
-async def lock_round_submissions(session: AsyncSession, row: GeneratorRound) -> None:
-    """Lock the round's miner generators in id order, so two transactions that
-    write several of them never wait on each other."""
+async def lock_round_submissions(
+    session: AsyncSession, row: GeneratorRound, columns: Iterable[str]
+) -> None:
+    """Lock the miner generators of ``columns``, the ones the caller is about to
+    write, in id order, so two rounds that share several never deadlock."""
+    wanted = set(columns)
     ids = [
         UUID(column["submission_id"])
         for column in row.columns or ()
-        if not column.get("public_default")
+        if column["column_id"] in wanted
+        and not column.get("public_default")
+        and column.get("submission_id")
     ]
+    if not ids:
+        return
     await session.execute(
         select(GeneratorSubmission.submission_id)
         .where(GeneratorSubmission.submission_id.in_(ids))
@@ -965,7 +972,17 @@ async def settle_frontier(
     base_columns = copy.deepcopy(score.get("columns", []))
     post_params = {**params, "frontier_weight": frontier.get("frontier_weight", 0.0)}
     frozen = {column["column_id"]: column for column in row.columns or ()}
-    await lock_round_submissions(session, row)
+    held = set(frontier.get(HELD_SINGLE_PASS_KEY) or ())
+    await lock_round_submissions(
+        session,
+        row,
+        {column_id for column_id, case_ids in applied.items() if case_ids}
+        | {
+            column_id
+            for column_id, column in frozen.items()
+            if column.get("submission_id") in held
+        },
+    )
     for column in score.get("columns", []):
         case_ids = applied.get(column["column_id"])
         if not case_ids:
@@ -1004,7 +1021,6 @@ async def settle_frontier(
             if sub is not None and sub.round_scored_index == row.round_index:
                 sub.round_score = float(after["score"])
                 sub.updated_at = now
-    held = set(frontier.get(HELD_SINGLE_PASS_KEY) or ())
     for column in score.get("columns", []):
         submission_id = (frozen.get(column["column_id"]) or {}).get("submission_id")
         if submission_id not in held:
@@ -1153,6 +1169,7 @@ async def rerun_frontier_oracle(
             verdict.status = str(base_case["status"])
             verdict.credit = float(base_case["credit"])
         frozen = {column["column_id"]: column for column in row.columns or ()}
+        await lock_round_submissions(session, row, frozen)
         for base_col in sorted(
             revert_base_columns, key=lambda column: str(column["column_id"])
         ):
