@@ -55,7 +55,9 @@ from ditto.api_server.generator_frontier import (
     audit_views,
     frontier_audit_sample,
     frontier_hold_reason,
+    held_single_pass_submissions,
     oracle_inference_refusal,
+    rerun_frontier_oracle,
     round_frontier_broken_reason,
     rule_audit,
     settle_frontier,
@@ -2871,9 +2873,19 @@ class TestSinglePassScoreHeldUntilSettled:
             assert [(e.submission_id, e.score) for e in ledger.entries] == [
                 (lane.submission, 0.0)
             ]
-            # The round is still measuring it, so it is no challenger again.
+        # The round is still measuring it: the next one seats its owner's other
+        # generator, not this one again.
+        sibling = await _seed_generator(
+            session_maker, hotkey="5GenMinerA2", owner="coldkey:ga", salt="a2"
+        )
+        async with session_maker() as session:
             selection = await select_round_columns(session, resolved.settings)
-        assert [e.in_flight_round for e in selection.queue] == [index]
+        seated = [c["submission_id"] for c in selection.columns]
+        assert str(sibling) in seated and str(lane.submission) not in seated
+        assert {e.row.submission_id: e.in_flight_round for e in selection.queue} == {
+            sibling: None,
+            lane.submission: index,
+        }
 
         await lane.report_oracle(await lane.lease_oracle(), set(lane.candidates))
         await lane.tick()
@@ -2910,6 +2922,59 @@ class TestSinglePassScoreHeldUntilSettled:
         await lane.tick()
         # Nothing was credited, and that is now a finding, not a missing answer.
         assert await self._score(lane) == (0.0, index)
+
+    @pytest.mark.parametrize("newer", [False, True])
+    async def test_settling_never_replaces_a_newer_rounds_score(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+        newer: bool,
+    ) -> None:
+        lane, index = await self._scored(app, client, session_maker, monkeypatch)
+        await lane.report_oracle(await lane.lease_oracle(), set(lane.candidates))
+        other = index + 1 if newer else index - 1
+        async with session_maker() as session, session.begin():
+            assert await held_single_pass_submissions(session) == {
+                lane.submission: index
+            }
+            sub = await session.get(GeneratorSubmission, lane.submission)
+            assert sub is not None
+            sub.round_score, sub.round_scored_index = 0.3, other
+            await session.flush()
+            assert await held_single_pass_submissions(session) == {}
+        await lane.tick(now=datetime.now(UTC) + timedelta(hours=25))
+        settled = (await lane.frontier(index))["column_scores"][lane.miner_column]
+        assert settled > 0.3
+        assert await self._score(lane) == ((0.3, other) if newer else (settled, index))
+
+    async def test_a_rerun_of_a_held_lane_keeps_the_score(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        lane, index = await self._scored(app, client, session_maker, monkeypatch)
+        late = datetime.now(UTC) + timedelta(hours=13)
+        await lane.tick(now=late)
+        assert await self._score(lane) == (0.8, None)
+        async with session_maker() as session, session.begin():
+            row = await get_round(session, index, for_update=True)
+            assert row is not None
+            await rerun_frontier_oracle(
+                session,
+                row,
+                settings=(await load_settings(session)).settings,
+                reason="the oracle timed out",
+                actor="backroom:test",
+                now=late,
+            )
+            assert await held_single_pass_submissions(session) == {
+                lane.submission: index
+            }
+        assert await self._score(lane) == (0.8, None)
 
     @pytest.mark.parametrize(
         ("score", "index", "settings"),

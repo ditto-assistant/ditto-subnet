@@ -125,6 +125,7 @@ from ditto.api_server.generator_frontier import (
     frontier_columns,
     held_single_pass_submissions,
     live_oracle_lease,
+    lock_round_submissions,
     pending_broken_oracle_reselections,
     round_frontier_broken_reason,
 )
@@ -362,9 +363,8 @@ IN_FLIGHT_ROUND_STATUSES = ("generating", "running", "scoring")
 
 async def _in_flight_submissions(session: AsyncSession) -> dict[UUID, int]:
     """Miner generators holding a column in a round that has not finished,
-    each with the earliest such round. One that keeps its single-pass score
-    until its round's oracle credit settles is still being measured too."""
-    held = await held_single_pass_submissions(session)
+    each with the earliest such round."""
+    held: dict[UUID, int] = {}
     for round_index, columns in await session.execute(
         select(GeneratorRound.round_index, GeneratorRound.columns)
         .where(GeneratorRound.status.in_(IN_FLIGHT_ROUND_STATUSES))
@@ -500,9 +500,13 @@ async def select_round_columns(
     qualified = await _qualified_generators(session)
     effective_scores = await _effective_submission_scores(session, qualified)
     in_flight = await _in_flight_submissions(session)
+    # A generator that keeps its single-pass score until a scored round settles
+    # is still being measured too. That can take a day, so unlike a running
+    # round it holds back only the generator, not its owner's others.
+    held = await held_single_pass_submissions(session)
     queue = challenger_queue(
         qualified,
-        in_flight,
+        {**held, **in_flight},
         await _probe_fingerprints(session, qualified),
         score_overrides={sid: score for sid, (score, _) in effective_scores.items()},
     )
@@ -519,7 +523,12 @@ async def select_round_columns(
             str(row.submission_id),
         ),
     )
-    fresh = [row for row in qualified if effective_scores[row.submission_id][0] is None]
+    fresh = [
+        row
+        for row in qualified
+        if effective_scores[row.submission_id][0] is None
+        and row.submission_id not in held
+    ]
     used_owners: set[str] = set()
     used_ids: set[UUID] = set()
     columns: list[dict[str, Any]] = []
@@ -2538,6 +2547,7 @@ async def record_round_score(
     # (generator_frontier), under the policy the round opened with.
     begin_frontier(row, await round_settings(session, row), now=now)
     open_columns = frontier_columns(row)
+    await lock_round_submissions(session, row)
     held: list[str] = []
     for column_score in scored_columns:
         column = frozen[column_score.column_id]

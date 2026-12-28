@@ -328,7 +328,9 @@ def frontier_columns(row: GeneratorRound) -> set[str]:
 
 
 async def held_single_pass_submissions(session: AsyncSession) -> dict[UUID, int]:
-    """Every :data:`HELD_SINGLE_PASS_KEY` generator, with its earliest round."""
+    """Every generator still keeping its single-pass score for a round
+    (:data:`HELD_SINGLE_PASS_KEY`), with its earliest such round. One that
+    another round has scored since is no longer held."""
     held: dict[UUID, int] = {}
     for round_index, submissions in await session.execute(
         select(
@@ -339,7 +341,33 @@ async def held_single_pass_submissions(session: AsyncSession) -> dict[UUID, int]
     ):
         for submission_id in submissions or ():
             held.setdefault(UUID(submission_id), int(round_index))
-    return held
+    if not held:
+        return held
+    unscored = set(
+        await session.scalars(
+            select(GeneratorSubmission.submission_id).where(
+                GeneratorSubmission.submission_id.in_(held),
+                GeneratorSubmission.round_scored_index.is_(None),
+            )
+        )
+    )
+    return {key: index for key, index in held.items() if key in unscored}
+
+
+async def lock_round_submissions(session: AsyncSession, row: GeneratorRound) -> None:
+    """Lock the round's miner generators in id order, so two transactions that
+    write several of them never wait on each other."""
+    ids = [
+        UUID(column["submission_id"])
+        for column in row.columns or ()
+        if not column.get("public_default")
+    ]
+    await session.execute(
+        select(GeneratorSubmission.submission_id)
+        .where(GeneratorSubmission.submission_id.in_(ids))
+        .order_by(GeneratorSubmission.submission_id)
+        .with_for_update()
+    )
 
 
 def oracle_is_current(frontier: dict[str, Any] | None) -> bool:
@@ -921,6 +949,7 @@ async def settle_frontier(
     base_columns = copy.deepcopy(score.get("columns", []))
     post_params = {**params, "frontier_weight": frontier.get("frontier_weight", 0.0)}
     frozen = {column["column_id"]: column for column in row.columns or ()}
+    await lock_round_submissions(session, row)
     for column in score.get("columns", []):
         case_ids = applied.get(column["column_id"])
         if not case_ids:
@@ -967,8 +996,10 @@ async def settle_frontier(
         sub = await session.get(
             GeneratorSubmission, UUID(submission_id), with_for_update=True
         )
-        # A newer round may have scored it since.
-        if sub is not None and sub.round_scored_index is None:
+        # An older round may have settled first; a newer one's score stands.
+        if sub is not None and (
+            sub.round_scored_index is None or sub.round_scored_index < row.round_index
+        ):
             sub.round_score = float(column["pack"]["score"])
             sub.round_scored_index = row.round_index
             sub.updated_at = now
@@ -1507,6 +1538,7 @@ async def plan_frontier_affected_reselection(
 
     qualified = await _qualified_generators(session)
     in_flight = await _in_flight_submissions(session)
+    held_single_pass = await held_single_pass_submissions(session)
     selection = await select_round_columns(session, settings)
     counted_ids = {
         UUID(c["submission_id"])
@@ -1634,6 +1666,14 @@ async def plan_frontier_affected_reselection(
                 row,
                 "in_counted_top_n",
                 "submission currently holds a top-N counted column",
+            )
+            continue
+        if row.submission_id in held_single_pass:
+            _note_skip(
+                row,
+                "in_flight",
+                "submission keeps its single-pass score until round "
+                f"{held_single_pass[row.submission_id]} settles",
             )
             continue
         if row.round_score is None or row.round_scored_index is None:
