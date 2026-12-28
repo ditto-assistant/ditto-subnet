@@ -37,7 +37,6 @@ from ditto.api_server.generator_source_releases import (
 from ditto.db.models import (
     DuelingSeason,
     GeneratorCompetitionSettingsRevision,
-    GeneratorOperatorAction,
     GeneratorPaymentReplayState,
     GeneratorRound,
     GeneratorSourceRelease,
@@ -47,7 +46,11 @@ from ditto.db.models import (
 from ditto.db.queries.artifact_release_settings import (
     ArtifactReleasePolicy,
 )
-from ditto.db.queries.generator import restore_superseded, supersede_active
+from ditto.db.queries.generator import (
+    record_operator_action,
+    restore_superseded,
+    supersede_active,
+)
 from ditto.tests.api_server.endpoints.test_generator_competition import (
     _ADMIN,
     _install,
@@ -341,31 +344,6 @@ class TestFirstPaid:
             paid = await first_paid_generators(session, now=_NOW)
         # Both scored before the T0+7h pin: only the owner's latest is paid.
         assert set(paid) == {new.submission_id}
-
-    async def test_a_cleared_review_hold_never_counts_as_paid_time(
-        self, session_maker: async_sessionmaker[AsyncSession]
-    ) -> None:
-        await _paid_lane(session_maker)
-        gen = await _miner(session_maker, salt="reviewed")
-        await _round(
-            session_maker, index=500, scored_at=_T0 + timedelta(hours=8), subs=[gen]
-        )
-        # Held over the pins at T0+13h and T0+19h; the row keeps no trace.
-        async with session_maker() as session, session.begin():
-            for action, hours in (("hold_for_review", 9), ("clear_copy_hold", 20)):
-                session.add(
-                    GeneratorOperatorAction(
-                        action=action,
-                        subject=str(gen.submission_id),
-                        actor="backroom:test",
-                        reason="a closer look",
-                        created_at=_T0 + timedelta(hours=hours),
-                    )
-                )
-                await session.flush()
-        async with session_maker() as session:
-            paid = await first_paid_generators(session, now=_NOW)
-        assert paid[gen.submission_id].paid_at == _T0 + timedelta(hours=25)
 
     async def test_unqualified_copy_held_rejected_and_stale_are_not_paid(
         self, session_maker: async_sessionmaker[AsyncSession]
@@ -1010,6 +988,29 @@ async def _recorded(
         }
 
 
+async def _review(
+    maker: async_sessionmaker[AsyncSession],
+    sub: GeneratorSubmission,
+    action: str,
+    *,
+    hours: int,
+) -> None:
+    """Set or clear a review hold at T0 + ``hours``, as the endpoints do."""
+    at = _T0 + timedelta(hours=hours)
+    async with maker() as session, session.begin():
+        row = await session.get(GeneratorSubmission, sub.submission_id)
+        assert row is not None
+        row.copy_held_at = at if action == "hold_for_review" else None
+        record_operator_action(
+            session,
+            action=action,
+            subject=str(sub.submission_id),
+            actor="backroom:test",
+            reason="a closer look",
+            created_at=at,
+        )
+
+
 async def _full_replay(
     maker: async_sessionmaker[AsyncSession], now: datetime
 ) -> dict[UUID, tuple[datetime | None, int | None]]:
@@ -1307,6 +1308,55 @@ class TestIncrementalReplay:
             _T0 + timedelta(hours=7),
             500,
         )
+
+    @pytest.mark.parametrize("seen_while_held", [False, True])
+    async def test_a_review_hold_is_never_paid_time_whenever_ticks_ran(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        replayed: list[int],
+        seen_while_held: bool,
+    ) -> None:
+        """Held over the pins at T0+13h and T0+19h: a tick during the hold and
+        one that sees it only afterwards record what a full replay finds."""
+        await _paid_lane(session_maker)
+        gen = await _miner(session_maker, salt="reviewed")
+        await _round(
+            session_maker, index=500, scored_at=_T0 + timedelta(hours=8), subs=[gen]
+        )
+        if not seen_while_held:
+            await _sync(session_maker, _T0 + timedelta(hours=8, minutes=30))
+        await _review(session_maker, gen, "hold_for_review", hours=9)
+        if seen_while_held:
+            await _sync(session_maker, _T0 + timedelta(hours=14))
+            assert await _recorded(session_maker) == {}
+        await _review(session_maker, gen, "clear_copy_hold", hours=20)
+        await _sync(session_maker, _NOW)
+        # Only a hold that a processed tick saw makes the history change.
+        assert replayed[-1] == (36 if seen_while_held else 34)
+        recorded = await _recorded(session_maker)
+        assert recorded == {gen.submission_id: (_T0 + timedelta(hours=25), 500)}
+        assert recorded == await _full_replay(session_maker, _NOW)
+
+    async def test_a_held_replacement_gives_no_grace_even_once_cleared(
+        self, session_maker: async_sessionmaker[AsyncSession]
+    ) -> None:
+        await _paid_lane(session_maker)
+        old = await _miner(session_maker, salt="before")
+        await _round(
+            session_maker, index=500, scored_at=_T0 + timedelta(hours=8), subs=[old]
+        )
+        async with session_maker() as session, session.begin():
+            row = await session.get(GeneratorSubmission, old.submission_id)
+            assert row is not None
+            row.status = "superseded"
+        new = await _miner(
+            session_maker, salt="after", submitted_at=_T0 + timedelta(hours=10)
+        )
+        await _review(session_maker, new, "hold_for_review", hours=11)
+        await _review(session_maker, new, "clear_copy_hold", hours=20)
+        assert await _full_replay(session_maker, _NOW) == {
+            old.submission_id: (_T0 + timedelta(hours=25), 500)
+        }
 
     async def test_a_hold_placed_after_the_watermark_needs_no_replay(
         self, session_maker: async_sessionmaker[AsyncSession], replayed: list[int]

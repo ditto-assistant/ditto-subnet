@@ -98,7 +98,7 @@ from ditto.db.queries.artifact_release_settings import (
 from ditto_screening_protocol.dueling import DUELING_MIN_BENCH_VERSION, slice_seed
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.sql.elements import ColumnClause
@@ -313,7 +313,13 @@ _HISTORY_FINGERPRINT = text(
                 CASE WHEN copy_held_at <= :w THEN copy_held_at END)::text, ''),
            ',' ORDER BY submission_id)), '')
          FROM generator_submissions
-         WHERE qualified_at <= :w OR copy_held_at <= :w)
+         WHERE qualified_at <= :w OR copy_held_at <= :w),
+      (SELECT count(*) || ':' || coalesce(md5(string_agg(
+           subject || '|' || action || '|' || extract(epoch FROM created_at)::text,
+           ',' ORDER BY id)), '')
+         FROM generator_operator_actions
+         WHERE action IN ('hold_for_review', 'clear_copy_hold')
+           AND created_at <= :w)
     """
 )
 
@@ -455,15 +461,13 @@ async def new_first_payments(
 
 
 async def _review_holds(
-    session: AsyncSession, submission_ids: Iterable[UUID]
+    session: AsyncSession,
 ) -> dict[UUID, list[tuple[datetime, datetime | None]]]:
-    """Every review hold of each submission, from the operator audit: when it
-    was set and when it was cleared (None while it lasts). The row itself keeps
-    no trace of a cleared one, and it earned nothing meanwhile."""
-    ids = {str(submission_id) for submission_id in submission_ids}
+    """Every review hold ever set, by submission, from the operator audit: when
+    it was set and when it was cleared (None while it lasts). The submission
+    keeps no trace of a cleared one, and it earned nothing meanwhile. Operators
+    set these by hand, so they are few."""
     holds: dict[UUID, list[tuple[datetime, datetime | None]]] = {}
-    if not ids:
-        return holds
     for action, subject, at in await session.execute(
         select(
             GeneratorOperatorAction.action,
@@ -471,8 +475,7 @@ async def _review_holds(
             GeneratorOperatorAction.created_at,
         )
         .where(
-            GeneratorOperatorAction.action.in_(("hold_for_review", "clear_copy_hold")),
-            GeneratorOperatorAction.subject.in_(ids),
+            GeneratorOperatorAction.action.in_(("hold_for_review", "clear_copy_hold"))
         )
         .order_by(GeneratorOperatorAction.id)
     ):
@@ -543,6 +546,7 @@ class _SupersededGrace:
         subs: dict[UUID, Any],
         rounds: list[tuple[int, datetime]],
         skips: list[tuple[datetime, int, int]],
+        holds: Mapping[UUID, Sequence[tuple[datetime, datetime | None]]],
         through: datetime,
     ) -> _SupersededGrace:
         hotkeys = {
@@ -572,7 +576,6 @@ class _SupersededGrace:
                     )
                 )
             ).all()
-            holds = await _review_holds(session, (r.submission_id for r in uploaded))
             for row in uploaded:
                 by_hotkey.setdefault(row.miner_hotkey, []).append(
                     _Upload(
@@ -798,7 +801,7 @@ async def _replay_first_paid(
             )
         ).all()
     }
-    review_holds = await _review_holds(session, subs)
+    review_holds = await _review_holds(session)
     by_owner: dict[str, list[UUID]] = {}
     for sid, sub in subs.items():
         by_owner.setdefault(sub.owner_key, []).append(sid)
@@ -807,6 +810,7 @@ async def _replay_first_paid(
         subs=subs,
         rounds=[(int(r[0]), r[3]) for r in rounds],
         skips=skips,
+        holds=review_holds,
         through=pins[-1],
     )
 

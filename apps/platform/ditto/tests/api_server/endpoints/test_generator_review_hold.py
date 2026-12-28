@@ -163,6 +163,9 @@ async def test_a_held_generator_keeps_its_place_and_others_only_move_up(
                 .order_by(GeneratorOperatorAction.created_at)
             )
         ).all()
+    # The payment replay dates the hold by the audit, so both times must agree.
+    assert datetime.fromisoformat(body["review_held_at"]) == actions[0].created_at
+    assert body["copy_hold_reason"] is None
     assert [(a.action, a.reason, a.actor) for a in actions] == [
         ("hold_for_review", _REASON, "backroom:test"),
         ("clear_copy_hold", _REASON, "backroom:test"),

@@ -459,11 +459,13 @@ async def admin_submission_detail(
         ],
         operator_ruling=ruling,
         reinstate_blockers=blockers,
-        copy_hold_reason=row.copy_hold_reason,
+        copy_hold_reason=None if row.review_held else row.copy_hold_reason,
         copy_hold_matched_submission_id=row.copy_hold_matched_submission_id,
         copy_hold_cleared_at=row.copy_hold_cleared_at,
         copy_hold_cleared_by=row.copy_hold_cleared_by,
-        review_held_at=row.copy_held_at if row.review_held else None,
+        review_held_at=(
+            row.copy_held_at if row.status == "active" and row.review_held else None
+        ),
     )
 
 
@@ -979,6 +981,8 @@ async def hold_submission_for_review(
         actor=actor,
         reason=reason,
         detail=detail,
+        # The payment replay reads the hold's start and end from the audit.
+        created_at=now,
     )
     await session.commit()
     return await admin_submission_detail(submission_id, _admin, session)
@@ -1057,6 +1061,7 @@ async def clear_submission_copy_hold(
             "matched_submission_id": str(matched_id) if matched_id else None,
             "qualified_immediately": row.qualified_at is not None,
         },
+        created_at=now,
     )
     await session.commit()
     return await admin_submission_detail(submission_id, _admin, session)
