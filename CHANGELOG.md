@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.598.0 (2026-12-28)
+
+### Features
+
+- **platform**: Allow an occasional generator round while rounds are paused
+  ([#4060](https://github.com/ditto-assistant/ditto-subnet/pull/4060),
+  [`8de121d`](https://github.com/ditto-assistant/ditto-subnet/commit/8de121de346ea3fdc368f6d5b25aefc7419f91b4))
+
+
 ## v0.597.1 (2026-12-28)
 
 ### Bug Fixes
